@@ -535,6 +535,12 @@ async fn the_portal_lists_only_the_customers_live_subscriptions() {
         b.ok("POST", &format!("{base}/recurring"), Some(body)).await["id"].as_str().unwrap().to_string()
     }
     subscribe(&mut ceo, &base, &oasis, "Analytics", "1000", next).await;
+    let start = today() - Duration::days(70);
+    let expired = subscribe(&mut ceo, &base, &oasis, "Short plan", "200", start).await;
+    let path = format!("{base}/recurring/{expired}");
+    let mut fixed = ceo.ok("GET", &path, None).await;
+    fixed["end_date"] = json!(start.to_string());
+    ceo.ok("PUT", &path, Some(fixed)).await;
     let legacy = subscribe(&mut ceo, &base, &oasis, "Legacy", "200", today() - Duration::days(40)).await;
     subscribe(&mut ceo, &base, &mirage, "Mirage plan", "300", next).await;
     ceo.ok("POST", &format!("{base}/recurring/{legacy}/cancel"), Some(json!({ "date": today().to_string() }))).await;

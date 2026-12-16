@@ -367,7 +367,7 @@ async fn backup_round_trip_keeps_every_figure() {
         )
         .await;
     let run = id(&co.owner.post(&co.p("payroll/runs"), json!({ "month": "2026-10" })).await);
-    co.owner.post(&co.p(&format!("payroll/runs/{run}/approve")), json!({})).await;
+    co.owner.b.approve_payroll(&co.p(&format!("payroll/runs/{run}"))).await;
     co.owner
         .put(
             &co.p("payroll/settings"),

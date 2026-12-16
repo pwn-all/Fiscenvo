@@ -5,8 +5,8 @@
 	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { percentOf, suggestVat } from '#lib/calc.ts';
-	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
+	import { recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
+	import { clean, isDate, isDecimal, length, optTrn, recoveryPercent } from '#lib/validators.ts';
 	import {
 		BLOCKED_CATEGORIES,
 		CURRENCIES,
@@ -21,7 +21,7 @@
 		type PurchaseLine,
 		type VatRecoverySettings
 	} from '#lib/types.ts';
-	import type { ProjectList } from '#lib/projects.ts';
+	import { purchaseProject, type ProjectList } from '#lib/projects.ts';
 	import type { BankOverview } from '#lib/bank.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
@@ -154,17 +154,37 @@
 	});
 	let more = $state(initialMore());
 	// Lines of one supplier document (B001): each with its own category, VAT treatment, amounts and account.
-	type LineForm = { key: number; description: string; category: string; treatment: string; net_amount: string; vat_amount: string; recoverable_percent: string; account: string; dims: Record<string, string> };
+	type LineForm = {
+		key: number;
+		description: string;
+		category: string;
+		treatment: string;
+		customs: PurchaseLine['customs'];
+		net_amount: string;
+		vat_amount: string;
+		recoverable_percent: string;
+		account: string;
+		project_id: string;
+		attribution: string;
+		deductibility: string;
+		employee_benefit: PurchaseLine['employee_benefit'];
+		dims: Record<string, string>;
+	};
 	let lineKey = 0;
 	const lineForm = (l?: Partial<PurchaseLine>): LineForm => ({
 		key: ++lineKey,
 		description: l?.description ?? '',
 		category: l?.category ?? 'other',
 		treatment: l?.treatment ?? 'standard',
+		customs: l?.customs,
 		net_amount: l?.net_amount ?? '',
 		vat_amount: l?.vat_amount ?? '',
 		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
 		account: l?.account ?? '',
+		project_id: l?.project_id ?? '',
+		attribution: l?.attribution ?? x.attribution,
+		deductibility: l?.deductibility ?? '',
+		employee_benefit: l?.employee_benefit,
 		dims: { ...(l?.dims ?? {}) }
 	});
 	// svelte-ignore state_referenced_locally
@@ -173,18 +193,45 @@
 	let split = $state(startLines.length > 1);
 	function splitLines() {
 		lines = [
-			lineForm({ description: x.description, category: x.category as PurchaseLine['category'], treatment: x.treatment as PurchaseLine['treatment'], net_amount: x.net_amount, vat_amount: x.vat_amount, recoverable_percent: x.recoverable_percent, account: more.account || null, dims: more.dims }),
+			lineForm({
+				description: x.description,
+				category: x.category as PurchaseLine['category'],
+				treatment: x.treatment as PurchaseLine['treatment'],
+				customs: x.customs as PurchaseLine['customs'],
+				net_amount: x.net_amount,
+				vat_amount: x.vat_amount,
+				recoverable_percent: x.recoverable_percent,
+				account: more.account || null,
+				deductibility: more.deductibility,
+				employee_benefit: benefit,
+				dims: more.dims
+			}),
 			lineForm()
 		];
 		split = true;
 	}
+	const mergedProject = $derived(purchaseProject(lines, more.project_id));
 	function oneLine() {
+		if (mergedProject === null) return;
+		more.project_id = mergedProject;
 		const l = lines[0];
-		if (l) Object.assign(x, { category: l.category, treatment: l.treatment, net_amount: sumAmounts(lines.map((m) => m.net_amount)), vat_amount: sumAmounts(lines.map((m) => m.vat_amount)), recoverable_percent: l.recoverable_percent });
+		if (l) {
+			more.deductibility = l.deductibility;
+			benefit = { exception: 'none', ...l.employee_benefit };
+			Object.assign(x, {
+				attribution: l.attribution,
+				category: l.category,
+				treatment: l.treatment,
+				customs: l.customs ?? 'reverse_charge',
+				net_amount: sumAmounts(lines.map((m) => m.net_amount)),
+				vat_amount: sumPurchaseVat(lines.map((m) => m.vat_amount)),
+				recoverable_percent: l.recoverable_percent
+			});
+		}
 		split = false;
 	}
 	const lineNet = $derived(sumAmounts(lines.map((l) => decimalInput(l.net_amount))));
-	const lineVat = $derived(sumAmounts(lines.map((l) => decimalInput(l.vat_amount))));
+	const lineVat = $derived(sumPurchaseVat(lines.map((l) => decimalInput(l.vat_amount))));
 	// svelte-ignore state_referenced_locally
 	let benefit = $state<EmployeeBenefit>({ exception: 'none', ...(expense?.employee_benefit ?? {}) });
 	// svelte-ignore state_referenced_locally
@@ -217,6 +264,10 @@
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
 	const BILL_METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
 	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
+	const deductOptions = (category: string) => [
+		{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${category === 'entertainment' ? 'client_entertainment' : 'normal'}`) }) },
+		...DEDUCTIBILITY.map((d) => ({ value: d, label: t(`lg.deduct.${d}`) }))
+	];
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -226,7 +277,7 @@
 		// Posted under "corrections by adjusting entries only": what reaches the books stays (docs/LEDGER.md).
 		frozen: !!expense?.adjusting_only && !correcting,
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
-		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs) : filledFrom(prefill).includes('vat_amount'),
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency) : filledFrom(prefill).includes('vat_amount'),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
 	const { readOnly, frozen } = init();
@@ -239,13 +290,13 @@
 		return fits.find((p) => p.id === expense?.supplier_id) ?? (fits.length === 1 ? fits[0] : undefined);
 	});
 	const offices = $derived(supplierProfile?.offices ?? []);
-	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}`;
+	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}`;
 	let lastCategory = x.category;
 	$effect(() => {
-		const key = `${x.net_amount}|${x.treatment}|${x.customs}`;
+		const key = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}`;
 		if (key === lastVatKey) return;
 		lastVatKey = key;
-		const s = suggestVat(x.net_amount, x.treatment, x.customs);
+		const s = suggestVat(x.net_amount, x.treatment, x.customs, x.currency);
 		// Goods under a customs suspension carry no VAT: the suggestion wins even over a typed amount.
 		if ((!vatTouched || (x.treatment === 'import_goods' && x.customs === 'suspended')) && s) x.vat_amount = s;
 	});
@@ -284,6 +335,11 @@
 	});
 
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
+	function projectOptions(selected: string, inherit = false) {
+		const choices = projects.filter((p) => p.active || p.id === selected).map((p) => ({ value: p.id, label: p.name }));
+		if (selected && !choices.some((p) => p.value === selected)) choices.push({ value: selected, label: t('pj.saved_project') });
+		return [{ value: '', label: t(inherit && more.project_id ? 'pj.purchase_project' : 'pj.none') }, ...choices];
+	}
 	onMount(() => {
 		get<ProjectList>(`/api/companies/${cid}/projects`).then(
 			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
@@ -406,9 +462,9 @@
 			document_number: length(x.document_number, 0, 100, false),
 			description: length(x.description, 1, 500),
 			exchange_rate: x.currency !== 'AED' && !(isDecimal(x.exchange_rate, 6) && Number(x.exchange_rate) > 0) ? 'invalid_decimal' : null,
-			net_amount: !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
-			vat_amount: !x.vat_amount.trim() || isDecimal(x.vat_amount, 2) ? null : 'invalid_decimal',
-			recoverable_percent: isDecimal(x.recoverable_percent, 2) && Number(x.recoverable_percent) <= 100 ? null : 'out_of_range',
+			net_amount: split ? null : !x.net_amount.trim() ? 'required' : isDecimal(x.net_amount, 2) ? null : 'invalid_decimal',
+			vat_amount: split || !x.vat_amount.trim() || isDecimal(x.vat_amount, purchaseVatDp(x.currency, x.treatment, x.customs)) ? null : 'invalid_decimal',
+			recoverable_percent: split || recoveryPercent(x.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range',
 			notes: length(x.notes, 0, 2000, false),
 			original_document: more.doc !== 'invoice' ? length(x.original_document, 0, 100, false) : null,
 			permit_no: x.treatment === 'import_goods' ? length(x.permit_no, 0, 20, false) : null,
@@ -433,8 +489,8 @@
 		lines.forEach((l, i) => {
 			out[`lines.${i}.description`] = length(l.description, 1, 500);
 			out[`lines.${i}.net_amount`] = isDecimal(decimalInput(l.net_amount), 2, true) ? null : 'invalid_decimal';
-			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), 2, true) ? null : 'invalid_decimal';
-			out[`lines.${i}.recoverable_percent`] = isDecimal(l.recoverable_percent, 2) && Number(l.recoverable_percent) <= 100 ? null : 'out_of_range';
+			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), purchaseVatDp(x.currency, l.treatment, l.customs), true) ? null : 'invalid_decimal';
+			out[`lines.${i}.recoverable_percent`] = recoveryPercent(l.recoverable_percent, more.payment_method, more.doc === 'credit_note') ? null : 'out_of_range';
 		});
 		if (Number(lineNet) < 0) out.lines = 'out_of_range';
 		return out;
@@ -457,17 +513,21 @@
 			net_amount: split ? lineNet : x.net_amount.trim(),
 			vat_amount: split ? lineVat : x.vat_amount.trim() || '0',
 			treatment: (split ? lines[0].treatment : x.treatment) as ExpenseInput['treatment'],
-			recoverable_percent: x.recoverable_percent.trim(),
+			recoverable_percent: (split ? lines[0].recoverable_percent : x.recoverable_percent).trim(),
 			lines: split
 				? lines.map((l) => ({
 						description: l.description.trim(),
 						category: l.category as PurchaseLine['category'],
 						treatment: l.treatment as PurchaseLine['treatment'],
+						customs: l.customs,
 						net_amount: decimalInput(l.net_amount).trim(),
 						vat_amount: decimalInput(l.vat_amount).trim() || '0',
 						recoverable_percent: l.recoverable_percent.trim(),
 						account: l.account || null,
-						attribution: x.attribution as PurchaseLine['attribution'],
+						project_id: l.project_id || null,
+						attribution: l.attribution as PurchaseLine['attribution'],
+						deductibility: l.deductibility || null,
+						employee_benefit: l.category === 'employee_benefits' ? l.employee_benefit : undefined,
 						dims: l.dims
 					}))
 				: undefined,
@@ -534,7 +594,8 @@
 			onsaved(saved);
 		} catch (err) {
 			error = errorText(err);
-			errors = fieldErrors(err);
+			// The document inbox wraps this form in an expense object.
+			errors = Object.fromEntries(Object.entries(fieldErrors(err)).map(([key, code]) => [key.replace(/^expense\./, ''), code]));
 		} finally {
 			busy = false;
 		}
@@ -551,7 +612,7 @@
 		}))
 	);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
-	const recoverable = $derived(percentOf(x.vat_amount, x.recoverable_percent || '0'));
+	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
 	const imported = $derived(x.treatment === 'import_goods');
 	const release = $derived(imported && x.customs !== 'suspended' && more.customs_release);
 	const claimsVat = $derived(['standard', 'reverse_charge'].includes(x.treatment) || (imported && x.customs !== 'suspended'));
@@ -562,7 +623,8 @@
 	);
 	const valueAed = $derived(Number(split ? lineNet : decimalInput(x.net_amount)) * (x.currency === 'AED' ? 1 : Number(x.exchange_rate) || 0));
 	const cashOver = $derived(inCash && x.date >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
-	const showAttribution = $derived(claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
+	const splitAttribution = $derived(exemptSupplies || startLines.some((l) => l.attribution && l.attribution !== 'taxable') || x.attribution !== 'taxable');
+	const showAttribution = $derived(!split && claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
 	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
 	const customsOptions = $derived(IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`), hint: t(`vr.customs.${c}_hint`) })));
 	const isImage = (type?: string) => !!type && type.startsWith('image/');
@@ -660,7 +722,7 @@
 						id="ex-project"
 						label={t('pj.project')}
 						bind:value={more.project_id}
-						options={[{ value: '', label: t('pj.none') }, ...projects.filter((p) => p.active || p.id === more.project_id).map((p) => ({ value: p.id, label: p.name }))]}
+						options={projectOptions(more.project_id)}
 					/>
 				</div>
 			{/if}
@@ -687,8 +749,9 @@
 				<div class="span2 stack tight">
 					<div class="row between wrap">
 						<span class="label">{t('bill.lines')}</span>
-						{#if !frozen}<button type="button" class="btn sm ghost" onclick={oneLine}>{t('bill.one_line')}</button>{/if}
+						{#if !frozen}<button type="button" class="btn sm ghost" disabled={mergedProject === null} onclick={oneLine}>{t('bill.one_line')}</button>{/if}
 					</div>
+					{#if !frozen && mergedProject === null}<span class="hint" dir="auto">{t('pj.merge_projects')}</span>{/if}
 					{#if errors.lines}<span class="err" role="alert">{tc('v', errors.lines)}</span>{/if}
 					{#each lines as l, i (l.key)}
 						<div class="card line stack tight">
@@ -706,6 +769,12 @@
 								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
 								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
 								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />
+								{#if projects.length || l.project_id || more.project_id}
+									<Field id="ex-l{i}-project" label={t('pj.project')} bind:value={l.project_id} options={projectOptions(l.project_id, true)} />
+								{/if}
+								{#if splitAttribution}
+									<Field id="ex-l{i}-attribution" disabled={frozen} label={t('vr.attribution')} bind:value={l.attribution} options={attributions} error={errors[`lines.${i}.attribution`]} />
+								{/if}
 								<DimsPicker {cid} id="ex-l{i}-dims" bind:value={l.dims} required="purchases" disabled={frozen} error={errors[`lines.${i}.dims`]} />
 							</div>
 						</div>
@@ -767,7 +836,7 @@
 		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
 		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
-		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
+		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable) })}</p>{/if}
 
 		<div class="stack tight">
 			<div class="grid c2">
@@ -836,16 +905,20 @@
 		<details class="ct">
 			<summary>{t('lg.exp.ct_section')}</summary>
 			<div class="stack tight">
-				<Field
-					id="ex-deduct"
-					label={t('lg.exp.deductibility')}
-					bind:value={more.deductibility}
-					options={[
-						{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${x.category === 'entertainment' ? 'client_entertainment' : 'normal'}`) }) },
-						...DEDUCTIBILITY.map((d) => ({ value: d, label: t(`lg.deduct.${d}`) }))
-					]}
-					hint={t('lg.exp.deductibility_hint')}
-				/>
+				{#if split}
+					{#each lines as l, i (l.key)}
+						<Field
+							id="ex-l{i}-deduct"
+							label="{t('bill.line_n', { n: i + 1 })} · {t('lg.exp.deductibility')}"
+							bind:value={l.deductibility}
+							options={deductOptions(l.category)}
+							error={errors[`lines.${i}.deductibility`]}
+						/>
+					{/each}
+					<span class="hint">{t('lg.exp.deductibility_hint')}</span>
+				{:else}
+					<Field id="ex-deduct" label={t('lg.exp.deductibility')} bind:value={more.deductibility} options={deductOptions(x.category)} hint={t('lg.exp.deductibility_hint')} />
+				{/if}
 				<div class="grid c2">
 					<Field id="ex-private" label={t('lg.exp.private_percent')} bind:value={more.private_percent} inputmode="decimal" dir="ltr" hint={t('lg.exp.private_hint')} error={errors.private_percent} />
 					<label class="check"><input type="checkbox" bind:checked={more.connected_person} /><span>{t('lg.exp.connected')}</span></label>

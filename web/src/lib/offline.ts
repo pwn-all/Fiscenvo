@@ -9,7 +9,18 @@
 // dumps, backups and other origins, not away from malware running as the user or a script injected into the app.
 // The server repeats every check when a sale arrives.
 
+type Settlement = {
+	counter: string;
+	key: string;
+	seq: number;
+	ticket?: string;
+	outcome: 'issued' | 'refused' | 'waiting';
+};
+
+type CloseMark = 'closed' | 'uncertain' | number | { id: string; at: number; retry: boolean };
+
 export type Store = {
+	readonly durable: boolean;
 	get<T>(store: string, key: string): Promise<T | undefined>;
 	put(store: string, key: string, value: unknown): Promise<void>;
 	/** Reads, changes and writes one record in one transaction (tabs of one browser never interleave). */
@@ -18,23 +29,29 @@ export type Store = {
 	keys(store: string): Promise<string[]>;
 	/**
 	 * In one transaction: takes number `seq` of the counter `meta[counter]` (only if the counter is below it) and
-	 * adds the queue record under `key` (never replacing one), unless `meta[closing]` holds a time within the
-	 * last two minutes (`'closing'`). `'taken'`: another tab took the number first; nothing was written.
+	 * adds the queue record under `key` (never replacing one), unless the register is closing or closed
+	 * (`'closing'`). `'taken'`: another tab took the number first; nothing was written.
 	 */
 	claim(c: { counter: string; closing: string; seq: number; key: string; value: unknown }): Promise<'ok' | 'taken' | 'closing'>;
+	/** Only the owner of the reservation can release an unprinted number, and only if it is still last. */
+	settle(c: Settlement): Promise<boolean>;
 	/** In one transaction: marks `meta[flag]` with the time when no queue key starts with `prefix` (`false` otherwise). */
-	closing(flag: string, prefix: string): Promise<boolean>;
+	closing(flag: string, prefix: string, id: string): Promise<boolean>;
 };
 
 const STORES = ['meta', 'cache', 'queue', 'log'];
-/** A register closing in another tab blocks new offline sales; a mark older than this was left by a closed tab. */
-const CLOSING_MS = 120_000;
-/** The mark of a register closing (a time) or closed (`'closed'`, kept for good: a stale tab queues nothing). */
-const closingNow = (mark: unknown) => mark === 'closed' || (typeof mark === 'number' && Date.now() - mark < CLOSING_MS);
+// A crashed tab may have sent the close before disappearing. After two minutes another
+// tab may finish closing, but no receipt can be issued against an uncertain register.
+function startClose(mark: CloseMark | undefined, id: string) {
+	if (mark === 'closed') return;
+	const at = typeof mark === 'number' ? mark : typeof mark === 'object' ? mark.at : 0;
+	if (at && Date.now() - at < 120_000) return;
+	return { id, at: Date.now(), retry: !!mark };
+}
 
 /**
  * The browser's IndexedDB (database `fiscenvo-pos`). Every call is one transaction and settles only when the
- * transaction does: a write is durable once it resolves, and a transaction that aborts (quota, disk) rejects.
+ * transaction does. Ask for a disk flush before completion. A transaction that aborts (quota, disk) rejects.
  */
 export function idbStore(): Store {
 	const open = () =>
@@ -49,7 +66,7 @@ export function idbStore(): Store {
 		open().then(
 			(db) =>
 				new Promise<T>((resolve, reject) => {
-					const t = db.transaction(stores, mode);
+					const t = db.transaction(stores, mode, mode === 'readwrite' ? { durability: 'strict' } : undefined);
 					const result = body(t);
 					t.oncomplete = () => (db.close(), resolve(result()));
 					t.onabort = () => (db.close(), reject(t.error ?? new DOMException('Transaction aborted', 'AbortError')));
@@ -61,6 +78,7 @@ export function idbStore(): Store {
 			return () => req.result as T;
 		});
 	return {
+		durable: true,
 		get: (store, key) => one(store, 'readonly', (s) => s.get(key)),
 		put: (store, key, value) => one<unknown>(store, 'readwrite', (s) => s.put(value, key)).then(() => {}),
 		update: <T>(store: string, key: string, change: (old: T | undefined) => T) =>
@@ -81,7 +99,7 @@ export function idbStore(): Store {
 				last.onsuccess = () => {
 					const mark = meta.get(c.closing);
 					mark.onsuccess = () => {
-						if (closingNow(mark.result)) return void (out = 'closing');
+						if (mark.result) return void (out = 'closing');
 						if (((last.result as number | undefined) ?? 0) >= c.seq) return; // taken by another tab
 						meta.put(c.seq, c.counter);
 						t.objectStore('queue').add(c.value, c.key); // a key already there aborts it all
@@ -90,14 +108,37 @@ export function idbStore(): Store {
 				};
 				return () => out;
 			}),
-		closing: (flag, prefix) =>
+		settle: (c) =>
+			run(['meta', 'queue'], 'readwrite', (t) => {
+				let done = false;
+				const meta = t.objectStore('meta');
+				const queue = t.objectStore('queue');
+				const read = queue.get(c.key);
+				read.onsuccess = () => {
+					const value = read.result as QueuedRecord | undefined;
+					if (!value || value.ticket !== c.ticket) return;
+					const last = meta.get(c.counter);
+					last.onsuccess = () => {
+						done = settleRecord(c, value, last.result, (v) => queue.put(v, c.key),
+							() => queue.delete(c.key), (n) => meta.put(n, c.counter));
+					};
+				};
+				return () => done;
+			}),
+		closing: (flag, prefix, id) =>
 			run(['meta', 'queue'], 'readwrite', (t) => {
 				let out = false;
 				const keys = t.objectStore('queue').getAllKeys();
 				keys.onsuccess = () => {
 					if (keys.result.some((k) => String(k).startsWith(prefix))) return;
-					t.objectStore('meta').put(Date.now(), flag);
-					out = true;
+					const meta = t.objectStore('meta');
+					const current = meta.get(flag);
+					current.onsuccess = () => {
+						const mark = startClose(current.result, id);
+						if (!mark) return;
+						meta.put(mark, flag);
+						out = true;
+					};
 				};
 				return () => out;
 			})
@@ -124,6 +165,7 @@ export function memoryStore(): Store & { abortNext(): void } {
 		}
 	};
 	return {
+		durable: false,
 		abortNext: () => void (abort = true),
 		get: async <T>(s: string, key: string) => data.get(k(s, key)) as T | undefined,
 		put: (s, key, value) => write(() => void data.set(k(s, key), value)),
@@ -137,17 +179,28 @@ export function memoryStore(): Store & { abortNext(): void } {
 		keys: async (s) => [...data.keys()].filter((x) => x.startsWith(`${s}\u0000`)).map((x) => x.slice(s.length + 1)),
 		claim: (c) =>
 			write(() => {
-				if (closingNow(data.get(k('meta', c.closing)))) return 'closing' as const;
+				if (data.get(k('meta', c.closing))) return 'closing' as const;
 				if (((data.get(k('meta', c.counter)) as number | undefined) ?? 0) >= c.seq) return 'taken' as const;
 				if (data.has(k('queue', c.key))) throw new DOMException('Key already exists', 'ConstraintError');
 				data.set(k('meta', c.counter), c.seq);
 				data.set(k('queue', c.key), c.value);
 				return 'ok' as const;
 			}),
-		closing: (flag, prefix) =>
+		settle: (c) =>
+			write(() => {
+				const key = k('queue', c.key);
+				const counter = k('meta', c.counter);
+				const value = data.get(key) as QueuedRecord | undefined;
+				if (!value || value.ticket !== c.ticket) return false;
+				return settleRecord(c, value, data.get(counter), (v) => data.set(key, v),
+					() => data.delete(key), (n) => data.set(counter, n));
+			}),
+		closing: (flag, prefix, id) =>
 			write(() => {
 				if ([...data.keys()].some((x) => x.startsWith(`queue\u0000${prefix}`))) return false;
-				data.set(k('meta', flag), Date.now());
+				const mark = startClose(data.get(k('meta', flag)) as CloseMark | undefined, id);
+				if (!mark) return false;
+				data.set(k('meta', flag), mark);
 				return true;
 			})
 	};
@@ -185,8 +238,31 @@ export async function unseal<T>(key: CryptoKey, label: string, sealed: Sealed): 
 	return JSON.parse(new TextDecoder().decode(plain)) as T;
 }
 
-/** A sale waiting to be sent: the request body (with `offline.seq` and `sold_at`) and the receipt printed. */
-export type Queued<B = unknown, R = unknown> = { seq: number; body: B; receipt: R };
+type QueuedRecord = Sealed & { ticket?: string; sendingUntil?: number; refused?: boolean };
+
+/** A later receipt already printed needs its predecessor voided. Never reuse that earlier number. */
+function settleRecord(c: Settlement, value: QueuedRecord, last: unknown,
+	put: (entry: QueuedRecord) => void, remove: () => void, setLast: (n: number) => void) {
+	if (c.outcome === 'waiting') {
+		put({ ...value, sendingUntil: undefined });
+		return true;
+	}
+	if (c.outcome === 'refused') {
+		if (last !== c.seq) {
+			put({ ...value, refused: true, sendingUntil: undefined });
+			return false;
+		}
+		setLast(c.seq - 1);
+	}
+	remove();
+	return true;
+}
+
+/** A numbered sale waiting for a reply or for the network. The random ticket identifies this write only. */
+export type Queued<B = unknown, R = unknown> = {
+	seq: number; body: B; receipt: R; ticket?: string; sendingUntil?: number; refused?: boolean;
+};
+export type Reservation = Pick<Queued, 'seq' | 'ticket'>;
 export type LogEntry = { at: string; number: string; status: 'queued' | 'synced' | 'failed'; message?: string };
 
 const pad = (n: number) => String(n).padStart(6, '0');
@@ -225,25 +301,46 @@ export class Till {
 	 * (a closed browser, a full disk) nor by two tabs, and a queued sale is never replaced. `next` is the
 	 * server's next number, which the counter never falls behind. Refused while the register is closing.
 	 */
-	async enqueue<B, R>(next: number, build: (seq: number) => Promise<{ entry: Queued<B, R>; number: string }>) {
+	async enqueue<B, R>(next: number, build: (seq: number) => Promise<{ entry: Queued<B, R>; number: string }>, online = false) {
+		if (!this.store.durable && !online) throw new DOMException('Offline receipts require durable storage', 'InvalidStateError');
 		const counter = `seq:${this.session}`;
 		for (;;) {
 			const seq = Math.max(((await this.store.get<number>('meta', counter)) ?? 0) + 1, next);
 			const { entry, number } = await build(seq);
 			const key = this.label('queue', pad(seq));
-			const value = await seal(this.key, key, { ...entry, seq });
+			const ticket = crypto.randomUUID();
+			const value: QueuedRecord = {
+				...await seal(this.key, key, { ...entry, seq }), ticket,
+				// Let the initiating tab send first. A reload can recover an interrupted request.
+				sendingUntil: online ? Date.now() + 30_000 : undefined
+			};
 			const got = await this.store.claim({ counter, closing: `closing:${this.session}`, seq, key, value });
 			if (got === 'closing') throw new DOMException('The register is closing', 'InvalidStateError');
 			if (got === 'ok') {
-				await this.log({ at: new Date().toISOString(), number, status: 'queued' }).catch(() => {});
-				return entry;
+				if (!online) await this.log({ at: new Date().toISOString(), number, status: 'queued' }).catch(() => {});
+				return { ...entry, seq, ticket };
 			}
 		}
 	}
 
-	/** Marks the register closing, so no tab queues a sale meanwhile: `false` while sales wait to be sent. */
-	beginClose(): Promise<boolean> {
-		return this.store.closing(`closing:${this.session}`, this.label('queue', ''));
+	settle(q: Reservation, outcome: Settlement['outcome']) {
+		return this.store.settle({
+			key: this.label('queue', pad(q.seq)), counter: `seq:${this.session}`, seq: q.seq, ticket: q.ticket, outcome
+		});
+	}
+
+	private closeAttempt?: string;
+
+	async closing() {
+		return !!(await this.store.get<CloseMark>('meta', `closing:${this.session}`));
+	}
+
+	/** Marks the register closing in the same transaction that checks the queue. */
+	async beginClose(): Promise<boolean> {
+		const id = crypto.randomUUID();
+		if (!await this.store.closing(`closing:${this.session}`, this.label('queue', ''), id)) return false;
+		this.closeAttempt = id;
+		return true;
 	}
 
 	/** The register is closed on the server: no tab, however stale, queues a sale for it again. */
@@ -251,9 +348,12 @@ export class Till {
 		await this.store.put('meta', `closing:${this.session}`, 'closed');
 	}
 
-	/** The close did not happen: offline sales may be queued again. */
-	async endClose() {
-		await this.store.del('meta', `closing:${this.session}`);
+	/** Only a definite refusal of the original attempt permits another sale. */
+	async endClose(refused = true) {
+		await this.store.update<CloseMark>('meta', `closing:${this.session}`, (mark) => {
+			if (typeof mark !== 'object' || mark.id !== this.closeAttempt) return mark ?? 0;
+			return refused && !mark.retry ? 0 : 'uncertain';
+		});
 	}
 
 	/** Sales waiting, in the register's order. */
@@ -262,8 +362,11 @@ export class Till {
 		const keys = (await this.store.keys('queue')).filter((k) => k.startsWith(prefix)).sort();
 		const out: Queued<B, R>[] = [];
 		for (const k of keys) {
-			const sealed = await this.store.get<Sealed>('queue', k);
-			if (sealed) out.push(await unseal<Queued<B, R>>(this.key, k, sealed));
+			const sealed = await this.store.get<QueuedRecord>('queue', k);
+			if (sealed) {
+				const { ticket, sendingUntil, refused } = sealed;
+				out.push({ ...await unseal<Queued<B, R>>(this.key, k, sealed), ticket, sendingUntil, refused });
+			}
 		}
 		return out;
 	}
@@ -295,27 +398,30 @@ export class Till {
 		numberOf: (q: Queued<B, R>) => string,
 		isNetwork: (e: unknown) => boolean,
 		describe: (e: unknown) => string
-	): Promise<{ sent: number; failed: boolean }> {
+	): Promise<{ sent: number; failed: Reservation | null }> {
 		let sent = 0;
 		for (const q of await this.pending<B, R>()) {
+			if (q.refused) return { sent, failed: { seq: q.seq, ticket: q.ticket } };
+			if (q.sendingUntil && q.sendingUntil > Date.now()) break;
 			try {
 				const r = await send(q.body);
-				await this.store.del('queue', this.label('queue', pad(q.seq)));
+				await this.settle(q, 'issued');
 				const message = r.conflicts?.length ? r.conflicts.join('; ') : undefined;
 				await this.log({ at: new Date().toISOString(), number: r.number, status: 'synced', message });
 				sent++;
 			} catch (e) {
-				if (isNetwork(e)) return { sent, failed: false };
+				if (isNetwork(e)) return { sent, failed: null };
 				await this.log({ at: new Date().toISOString(), number: numberOf(q), status: 'failed', message: describe(e) });
-				return { sent, failed: true };
+				return { sent, failed: { seq: q.seq, ticket: q.ticket } };
 			}
 		}
-		return { sent, failed: false };
+		return { sent, failed: null };
 	}
 
 	/** Drops one waiting sale (a manager's decision after a refusal); it stays in the log. */
-	async drop(seq: number, number: string, reason: string) {
-		await this.store.del('queue', this.label('queue', pad(seq)));
+	async drop(q: Reservation, number: string, reason: string) {
+		// A different tab may have resolved the failure and reused its unprinted number.
+		if (!await this.settle(q, 'issued')) return;
 		await this.log({ at: new Date().toISOString(), number, status: 'failed', message: reason });
 	}
 

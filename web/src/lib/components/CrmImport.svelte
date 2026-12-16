@@ -24,6 +24,8 @@
 	const ACTIVITIES = ['note', 'call', 'meeting', 'email', 'task'];
 	let step = $state(1);
 	let source = $state<CrmSource>('salesforce');
+	let namespace = $state('');
+	let adopt = $state<boolean>();
 	let method = $state<'files' | 'api'>('files');
 	let files = $state.raw<CrmFile[]>([]);
 	let unreadable = $state<string[]>([]);
@@ -46,7 +48,8 @@
 	const bundle = $derived(method === 'files' && files.length ? toBundle(files, fmt) : null);
 	const found = $derived(bundle ? counts(bundle) : null);
 	const tooBig = $derived(!!bundle && JSON.stringify(bundle).length > TOO_BIG);
-	const ready = $derived(method === 'files' ? !!found && Object.values(found).some((n) => n > 0) && !tooBig : job?.status === 'ready');
+	const prior = $derived(overview?.unscoped?.[source] ?? 0);
+	const ready = $derived((!prior || adopt !== undefined) && (method === 'files' ? !!namespace.trim() && !!found && Object.values(found).some((n) => n > 0) && !tooBig : job?.status === 'ready'));
 
 	$effect(() => {
 		if (open) void start();
@@ -88,6 +91,8 @@
 	function pickSource(s: string) {
 		source = s as CrmSource;
 		method = 'files';
+		namespace = '';
+		adopt = undefined;
 		fmt = PRESETS[source].date;
 		files = [];
 		unreadable = [];
@@ -156,12 +161,14 @@
 		report = null;
 		files = [];
 		unreadable = [];
+		namespace = '';
+		adopt = undefined;
 		step = 1;
 	}
 
 	function body(dry_run: boolean) {
-		const data = method === 'api' && job ? { job: job.id } : { source, bundle };
-		return { ...data, stages, owners, dry_run };
+		const data = method === 'api' && job ? { job: job.id } : { source, namespace: namespace.trim(), bundle };
+		return { ...data, adopt_legacy: prior ? adopt : undefined, stages, owners, dry_run };
 	}
 
 	async function check() {
@@ -189,6 +196,8 @@
 			job = null;
 			report = null;
 			files = [];
+			namespace = '';
+			adopt = undefined;
 			step = 1;
 			open = false;
 			onimported();
@@ -248,6 +257,7 @@
 				{#if API_SOURCES[source] && !isAdmin()}<p class="small muted">{t('crmi.admin_only')}</p>{/if}
 			</fieldset>
 		{:else if step === 2 && method === 'files'}
+			<Field id="crmi-namespace" label={t('crmi.namespace')} hint={t('crmi.namespace_hint')} bind:value={namespace} maxlength={200} oninput={() => { report = null; adopt = undefined; }} />
 			<p class="small muted">{t(`crmi.where.${source}`)}</p>
 			<div class="row">
 				<label class="btn">
@@ -409,6 +419,13 @@
 			{/if}
 		{/if}
 
+		{#if step === 2 && prior && (method === 'files' || job?.status === 'ready')}
+			<fieldset class="stack tight">
+				<legend class="label">{t('crmi.legacy')}</legend>
+				<label class="check"><input type="radio" name="crmi-prior" value={true} bind:group={adopt} onchange={() => (report = null)} /><span>{t('crmi.legacy_link')}</span></label>
+				<label class="check"><input type="radio" name="crmi-prior" value={false} bind:group={adopt} onchange={() => (report = null)} /><span>{t('crmi.legacy_separate')}</span></label>
+			</fieldset>
+		{/if}
 		<div class="row between">
 			{#if step > 1}<button type="button" class="btn ghost" onclick={() => (step -= 1)} disabled={busy}>{t('common.back')}</button>{:else}<span></span>{/if}
 			{#if step < 4}

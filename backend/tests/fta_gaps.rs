@@ -173,7 +173,7 @@ async fn closing_the_books_locks_every_module() {
     // Payroll: a run for the closed month, and a payment dated in it.
     refused(&mut owner, "POST", format!("{base}/payroll/runs"), Some(json!({ "month": "2026-02" }))).await;
     let pay_run = id(&owner.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-03" }))).await);
-    owner.ok("POST", &format!("{base}/payroll/runs/{pay_run}/approve"), None).await;
+    owner.approve_payroll(&format!("{base}/payroll/runs/{pay_run}")).await;
     let paid = format!("{base}/payroll/runs/{pay_run}/paid");
     refused(&mut owner, "POST", paid.clone(), Some(json!({ "date": "2026-02-27" }))).await;
 
@@ -3338,6 +3338,64 @@ async fn the_tax_archive_and_the_close_checklist() {
         archive["periods"].as_array().unwrap().iter().any(|p| p["name"] == "Books closed 2026-01-01 – 2026-05-31"),
         "{archive}"
     );
+}
+
+#[tokio::test]
+async fn the_tax_archive_keeps_every_audit_entry_in_sealed_parts() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let company = base.trim_start_matches("/api/companies/");
+    sqlx::query(
+        "INSERT INTO audit_log(company_id,action,created_at) \
+        SELECT $1::uuid, 'archive.entry', '2026-01-01 00:00:00+04' FROM generate_series(1,100001)",
+    )
+    .bind(company)
+    .execute(&db)
+    .await
+    .unwrap();
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let files = archive["periods"][0]["files"].as_array().unwrap();
+    let mut parts: Vec<_> = files.iter().filter(|f| f["name"].as_str().unwrap().starts_with("audit-trail-")).collect();
+    assert!(parts.len() > 1, "the manual export limit must not truncate an archive");
+    parts.sort_by_key(|f| f["name"].as_str().unwrap());
+    let mut count = 0;
+    let mut previous = 0;
+    for file in parts {
+        let bytes = download(&b, &format!("{base}/files/{}/content", id(file))).await;
+        let encoded = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+        let check = b.ok("POST", &format!("{base}/filings/check-file"), Some(json!({"file":encoded}))).await;
+        assert_eq!(check["status"], "unchanged");
+        for row in std::str::from_utf8(&bytes).unwrap().lines().filter(|s| s.contains("\"archive.entry\"")) {
+            let id: i64 = row.split(',').next().unwrap().trim_matches('"').parse().unwrap();
+            assert!(id > previous);
+            previous = id;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 100001);
+}
+
+#[tokio::test]
+async fn closing_six_years_archives_adjacent_files_from_the_first_open_day() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let settings = format!("{base}/ledger/settings");
+    for end in ["2019-12-31", "2025-12-31"] {
+        b.ok("PUT", &settings, Some(json!({"books_closed_until":end}))).await;
+    }
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let period = archive["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Books closed 2020-01-01 – 2025-12-31")
+        .expect("all six years are covered");
+    let names: Vec<_> = period["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    for span in ["2020-01-01_2024-12-31", "2025-01-01_2025-12-31"] {
+        let file = format!("100123456700003_FAF_{span}.csv");
+        assert!(names.contains(&file.as_str()) && names.contains(&format!("{file}.seal").as_str()));
+    }
+    assert!(names.iter().any(|name| name.starts_with("audit-trail-2020-01-01-")));
 }
 
 /// B100: a purchase a bank line is matched to is reversed and entered again in one step, the match moving to the

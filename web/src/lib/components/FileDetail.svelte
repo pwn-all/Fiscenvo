@@ -60,23 +60,49 @@
 		untrack(() => load(url));
 	});
 
+	let generation = 0;
+	let previewVersion = $state('');
+	let requestedVersion = $state('');
+
+	function clearPreview() {
+		if (preview) URL.revokeObjectURL(preview);
+		preview = null;
+		previewVersion = '';
+	}
+
 	async function load(url: string) {
+		const request = ++generation;
+		error = '';
+		if (file?.id !== id) {
+			file = null;
+			panel = null;
+			clearPreview();
+		}
 		try {
 			const f = await get<FileDetail>(url);
-			if (url !== base) return;
+			if (request !== generation || url !== base) return;
 			set(f);
-			if (previewable(f.mime)) {
-				const blob = await getBlob(`${url}/content`);
-				if (preview) URL.revokeObjectURL(preview);
+			if (previewable(f.mime) && previewVersion !== f.version_id) {
+				const blob = await getBlob(`${url}/content?version=${f.version_id}`);
+				if (request !== generation || url !== base || file?.version_id !== f.version_id) return;
+				clearPreview();
 				preview = URL.createObjectURL(blob);
+				previewVersion = f.version_id;
 			}
 		} catch (e) {
-			error = e instanceof ApiError ? e.message : String(e);
+			if (request === generation && url === base) error = e instanceof ApiError ? e.message : String(e);
 		}
 	}
-	onDestroy(() => preview && URL.revokeObjectURL(preview));
+	onDestroy(() => {
+		generation++;
+		clearPreview();
+	});
 
 	function set(f: FileDetail) {
+		if (file?.version_id !== f.version_id) {
+			clearPreview();
+			if (panel === 'sign') panel = null;
+		}
 		file = f;
 		name = f.name;
 		folderId = f.folder_id ?? '';
@@ -197,8 +223,9 @@
 	async function download(version?: { id: string; filename: string }) {
 		if (!file) return;
 		try {
-			const blob = await getBlob(`${base}/content${version ? `?version=${version.id}` : ''}`);
-			downloadBlob(blob, version?.filename || file.history[0]?.filename || file.name);
+			const current = file;
+			const blob = await getBlob(`${base}/content?version=${version?.id ?? current.version_id}`);
+			downloadBlob(blob, version?.filename || current.history.find((v) => v.id === current.version_id)?.filename || current.name);
 		} catch (e) {
 			toastError(e);
 		}
@@ -250,11 +277,18 @@
 	let signed = $state<(PublicLink & { emailed?: boolean }) | null>(null);
 	async function requestSignature(e: SubmitEvent) {
 		e.preventDefault();
+		if (!requestedVersion || requestedVersion !== file?.version_id || requestedVersion !== previewVersion) return;
 		signErrors = {};
 		try {
-			signed = await post<PublicLink & { emailed?: boolean }>(`${base}/signature`, { name: signer, email: signerEmail || null, message: signMessage || null, send: signSend, method: signMethod });
+			signed = await post<PublicLink & { emailed?: boolean }>(`${base}/signature`, { version_id: requestedVersion, name: signer, email: signerEmail || null, message: signMessage || null, send: signSend, method: signMethod });
 			load(base);
 		} catch (err) {
+			if (err instanceof ApiError && err.error === 'version_changed') {
+				panel = null;
+				toast(t('fl.version_changed'), 'err');
+				void load(base);
+				return;
+			}
 			signErrors = fieldErrors(err);
 			if (!Object.keys(signErrors).length) toastError(err);
 		}
@@ -292,7 +326,7 @@
 				<div class="row actions">
 					<button class="btn sm" class:primary={panel === 'share'} onclick={() => (panel = panel === 'share' ? null : 'share')}><Icon name="link" size={16} />{t('fl.share')}</button>
 					{#if previewable(f.mime)}
-						<button class="btn sm" class:primary={panel === 'sign'} onclick={() => ((panel = panel === 'sign' ? null : 'sign'), (signed = null))}><Icon name="pen" size={16} />{t('fl.sign')}</button>
+						<button class="btn sm" disabled={previewVersion !== f.version_id} class:primary={panel === 'sign'} onclick={() => ((requestedVersion = previewVersion), (panel = panel === 'sign' ? null : 'sign'), (signed = null))}><Icon name="pen" size={16} />{t('fl.sign')}</button>
 						{#if purchases}<button class="btn sm" onclick={toExpense} title={t('fl.to_expense_hint')}><Icon name="receipt" size={16} />{t('fl.to_expense')}</button>{/if}
 					{/if}
 					<button class="btn sm ghost" onclick={() => save({ archived: !f.archived })}><Icon name="box" size={16} />{f.archived ? t('fl.unarchive') : t('fl.archive')}</button>

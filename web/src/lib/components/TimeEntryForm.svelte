@@ -30,7 +30,8 @@
 		duration: entry ? formatDuration(entry.minutes) : '',
 		task: entry?.task ?? '',
 		description: entry?.description ?? '',
-		billable: entry?.billable ?? hourly
+		billable: entry?.billable ?? hourly,
+		reprice: false
 	});
 	let f = $state(init());
 	let errors = $state<Record<string, string>>({});
@@ -44,7 +45,7 @@
 		if (!f.project_id) errors.project_id = 'required';
 		if (!minutes || minutes > 1440) errors.minutes = minutes === null ? 'invalid' : 'out_of_range';
 		if (Object.keys(errors).length) return;
-		const body = { project_id: f.project_id, date: f.date, minutes, task: f.task.trim() || null, description: f.description.trim() || null, billable: f.billable };
+		const body = { project_id: f.project_id, date: f.date, minutes, task: f.task.trim() || null, description: f.description.trim() || null, billable: f.billable, reprice: f.reprice, updated_at: entry?.updated_at };
 		busy = true;
 		error = '';
 		try {
@@ -81,6 +82,9 @@
 		<Field id="te-task" label={t('pj.task')} bind:value={f.task} optional />
 	</div>
 	<Field id="te-desc" label={t('pj.description')} type="textarea" rows={2} bind:value={f.description} optional />
+	{#if entry && f.project_id === entry.project_id}
+		<label class="check"><input type="checkbox" bind:checked={f.reprice} /><span>{t('pj.reprice')}</span></label>
+	{/if}
 	{#if hourly}<label class="check"><input type="checkbox" bind:checked={f.billable} /><span>{t('pj.billable')}</span></label>{/if}
 	<div class="row end">
 		{#if entry}<button type="button" class="btn ghost danger-text" onclick={remove}>{t('common.delete')}</button><span class="grow"></span>{/if}

@@ -19,7 +19,12 @@ Code: `backend/src/projects.rs`, migration `0016_projects.sql`, UI `web/src/rout
 | `non_billable` | no | – |
 
 Each time entry keeps a snapshot of its billing rate and cost rate when it is logged, so changing a
-rate later does not reprice old work. Billable projects need a customer.
+rate later does not reprice old work. A memo or duration edit, including a timesheet correction,
+preserves those rates. Choose **Use current billing and cost rates** (`reprice: true` on PUT) to
+price the entry again. Moving the entry uses the destination project's rates and currency.
+Time can be tracked without a rate, but billing fails for the entire selection if a billable entry
+has no recorded rate (`422 entry_ids missing_rate`). Set a member or fallback rate and reprice that entry.
+The project currency stays fixed while the project has time entries. Billable projects need a customer.
 
 ## Data and encryption
 
@@ -27,17 +32,26 @@ rate later does not reprice old work. Billable projects need a customer.
 | ----- | --------- | ----------------------------------------------- |
 | `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates, R&D pre-approval |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
-| `project_expense_billings` | expense id, company, invoice id | – |
+| `project_time_billings` | company, invoice, entry id and version | – |
+| `project_expense_billings` | expense id, company, invoice id, project id, purchase line numbers, invalidation time | – |
 
 Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
 backup. Projects are archived, never deleted.
 
 **Billed is derived, not stored.** An entry or expense counts as billed while the invoice that billed
-it is not in the trash. Deleting the draft releases the work automatically, and restoring it from the
-trash bills it again. Billed entries cannot be edited or deleted.
+it is not in the trash. Deleting a draft releases the work but preserves its original links. Restoration
+and issue recheck the entry versions and expense allocations. If released time has changed, disappeared
+or been billed elsewhere, or the costs are no longer available, the draft is refused
+(`409 project_work_changed`). Changing the project, position or AED net of a released purchase line
+invalidates that draft’s allocation. Make a new draft for the corrected work. Editing notes or
+another project’s share leaves the allocation intact. Billed entries cannot be edited or deleted.
 
-Expenses gained an optional `project_id`; invoice lines gained an optional `project_id`. Neither is
-validated against the project list: an unknown id is simply never counted.
+The purchase project is the default for its lines. Choose a different project on a line to
+override it or leave the purchase project blank and tag individual lines. To combine lines,
+choose the same project on each. The editor keeps each line’s VAT attribution, Corporate Tax
+classification and employee-benefit evidence when you update its project or the purchase notes.
+Invoice lines also accept `project_id`. An unknown project id
+is never counted.
 
 ## Roles
 
@@ -58,9 +72,15 @@ lives on the server, so it survives reloads, other devices and the AI assistant.
 currency:
 
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
-  was first done, quantity in hours (2 decimals), unit `HUR`;
-- one line per selected expense at its net AED amount (converted at `exchange_rate` for non-AED
-  projects); supplier credit notes lower the project's cost but are not re-billed, nor are releases of
+  was first done. The net equals the sum of the selected entries valued in minutes and rounded to fils.
+  Lines use hours (`HUR`) when exact, otherwise minutes (`MIN`). If a four-decimal minute price would
+  change the net, one service (`C62`) states the minutes and hourly rate in its description. VAT is
+  calculated on the resulting net (VAT Executive Regulation Art. 61).
+- one line for the unbilled share of each selected expense in this project, converted from AED at `exchange_rate`
+  for non-AED projects. A split purchase can be billed independently to each project. While the invoice
+  or draft is live, a billed purchase line keeps its position, project and AED net (`409 project_cost_billed`).
+  You can still change unbilled lines and notes. Older invoices with an
+  ambiguous project still reserve the full expense. Supplier credit notes lower the project's cost but are not re-billed, nor are releases of
   imported goods from a customs suspension (see Limits);
 - for fixed-fee projects, one line for `fixed_amount`.
 
@@ -68,7 +88,9 @@ Lines carry the project's VAT category (with its exemption reason on an exempt `
 `project_id`. A project cannot use the domestic reverse charge (`AE`), which covers listed goods only
 (Decree-Law Art. 48). The draft is created and the entries and expenses are marked billed in one
 transaction; if another request billed some of them first, nothing is created and the call fails with
-`409 already_billed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
+`409 already_billed`. Selected entries are locked and checked against the versions used to price them.
+Send `entry_versions` (entry id to `updated_at`) to check the versions shown when selecting time as well.
+A changed entry returns `409 time_changed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
 being edited or deleted keeps its invoice (`409 billed`).
 
 ## Profitability
@@ -86,7 +108,14 @@ All amounts in AED, net of VAT, except where noted.
 | `margin` | `revenue − expenses − time_cost` (`margin_percent` of revenue) |
 | `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies |
 | `hours_used_percent`, `amount_used_percent` | budget burn |
-| `fee_remaining` | fixed fee minus project lines invoiced so far, drafts included (project currency) |
+| `fee_remaining` | fixed fee minus the project's share of invoiced work, drafts included (project currency) |
+
+Revenue and drafts include document discounts and charges in proportion to each project's net lines,
+including unassigned lines in the allocation (IFRS 15.47, 81 and VAT Decree-Law Art. 39). Charges for
+third parties are excluded. The AED figures use the invoice's booked exchange rate (VAT Decree-Law
+Art. 69). For the remaining fee, a matching invoice currency needs no conversion. Other currencies
+use the booked AED amount and the same project rate as `used_amount`. Without that rate the remaining
+fee is unavailable.
 
 ## R&D projects
 
@@ -108,10 +137,10 @@ All routes are under `/api/companies/:cid`.
 | POST | `/projects` | `ProjectData` | `201 ProjectDetail` |
 | GET | `/projects/:id` | – | `ProjectDetail`: the project, `figures`, `entries` (newest first), `expenses`, `invoices`, `team` |
 | PUT | `/projects/:id` | `ProjectData` | `ProjectDetail` |
-| POST | `/projects/:id/invoice` | `{ entry_ids, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
+| POST | `/projects/:id/invoice` | `{ entry_ids, entry_versions?, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
 | GET | `/time-entries?project_id=&from=&to=&mine=true` | – | `TimeEntry[]` (at most 500) |
 | POST | `/time-entries` | `{ project_id, date, minutes, task?, description?, billable?, user_id? }` | `201 TimeEntry` |
-| PUT | `/time-entries/:id` | same | `TimeEntry` |
+| PUT | `/time-entries/:id` | same plus `updated_at?` and `reprice?` | `TimeEntry` |
 | DELETE | `/time-entries/:id` | – | `204` |
 | GET | `/timer` | – | `{ running: TimeEntry \| null }` |
 | POST | `/timer` | `{ project_id, task?, description? }` | `{ running, stopped }` |

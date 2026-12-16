@@ -1054,7 +1054,7 @@ pub(crate) async fn book_fees(
         let mut draft = expense_draft(&t, &a, supplier, "bank_charges", &treatment);
         if t.data.amount > Decimal::ZERO {
             draft.credit_note = true;
-            (draft.net_amount, draft.vat_amount) = split_vat(t.data.amount, &treatment);
+            (draft.net_amount, draft.vat_amount) = split_vat(t.data.amount, &treatment, &a.currency);
         }
         if treatment == "standard" && !a.fee_tax_invoice {
             draft.recoverable_percent = Decimal::ZERO; // Decree-Law Art. 55(1)(a): no tax invoice, no recovery
@@ -4216,7 +4216,7 @@ async fn payroll_candidates(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &Account
         }
     }
     if wps && ctx.role >= Role::Admin && ctx.reaches(Area::Payroll, true) {
-        for (run, employee, label, paid) in crate::payroll::returnable(st, ctx, aed).await? {
+        for (run, employee, label, paid) in crate::payroll::returnable(st, ctx, aed, t.date).await? {
             let mut c = candidate("payroll_return", run, label, paid, aed.abs(), 70, vec!["amount", "name"]);
             c.employee_id = Some(employee);
             out.push(c);
@@ -4952,19 +4952,19 @@ async fn create_expense(
 
 /// Net and VAT from the amount paid: VAT-inclusive for a UAE supplier; reverse charge and imports pay
 /// the supplier the net only and self-assess 5% on it (boxes 3/6 and 10).
-fn split_vat(total: Decimal, treatment: &str) -> (Decimal, Decimal) {
+fn split_vat(total: Decimal, treatment: &str, currency: &str) -> (Decimal, Decimal) {
     match treatment {
         "standard" => {
             let net = round2(total * Decimal::ONE_HUNDRED / Decimal::from(105));
             (net, total - net)
         }
-        "reverse_charge" | "import_goods" => (total, round2(total * Decimal::new(5, 2))),
+        "reverse_charge" | "import_goods" => (total, expenses::self_assessed_vat(total, currency)),
         _ => (total, Decimal::ZERO),
     }
 }
 
 fn expense_draft(t: &Tx, a: &AccountData, supplier: &str, category: &str, treatment: &str) -> ExpenseData {
-    let (net, vat) = split_vat(-t.data.amount, treatment);
+    let (net, vat) = split_vat(-t.data.amount, treatment, &a.currency);
     ExpenseData {
         date: t.date.to_string(),
         supplier_name: supplier.chars().take(200).collect(),
@@ -5046,7 +5046,7 @@ async fn ai_suggest(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &AccountData) ->
         json!({ "kind": kind, "account": kind_account(&kind), "confidence": raw["confidence"], "notes": raw["notes"] });
     if kind == "expense" && t.data.amount < Decimal::ZERO {
         let treatment = raw["treatment"].as_str().unwrap_or("standard");
-        let (net, vat) = split_vat(-t.data.amount, treatment);
+        let (net, vat) = split_vat(-t.data.amount, treatment, &a.currency);
         let mut fields = raw.clone();
         fields["date"] = json!(t.date.to_string());
         fields["currency"] = json!(a.currency);
@@ -6385,11 +6385,11 @@ mod tests {
         assert_ne!(k[0], k[1], "two identical coffees are two lines");
         assert_eq!(dedupe_keys("salt", std::slice::from_ref(&l))[0], k[0]);
         assert_ne!(dedupe_keys("other", &[l])[0], k[0]);
-        assert_eq!(split_vat(d("1050.00"), "standard"), (d("1000.00"), d("50.00")));
-        assert_eq!(split_vat(d("99.99"), "out_of_scope"), (d("99.99"), d("0")));
+        assert_eq!(split_vat(d("1050.00"), "standard", "AED"), (d("1000.00"), d("50.00")));
+        assert_eq!(split_vat(d("99.99"), "out_of_scope", "AED"), (d("99.99"), d("0")));
         // The supplier is paid the net; the 5% is self-assessed on top.
-        assert_eq!(split_vat(d("10000.00"), "reverse_charge"), (d("10000.00"), d("500.00")));
-        assert_eq!(split_vat(d("10000.00"), "import_goods"), (d("10000.00"), d("500.00")));
+        assert_eq!(split_vat(d("10000.00"), "reverse_charge", "AED"), (d("10000.00"), d("500.00")));
+        assert_eq!(split_vat(d("10000.00"), "import_goods", "AED"), (d("10000.00"), d("500.00")));
     }
 
     #[test]

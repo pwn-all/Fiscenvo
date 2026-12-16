@@ -349,6 +349,11 @@ fn qty(d: Decimal) -> String {
 }
 
 pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
+    let (layout, label) = invoice_layout(d);
+    finish(&layout, &label)
+}
+
+fn invoice_layout(d: &Doc) -> (Layout, String) {
     let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
     let (s, i, t) = (&d.seller, &d.input, &d.totals);
     let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
@@ -535,24 +540,15 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         for a in &line.attributes {
             desc.extend(l.sh.wrap(&format!("{}: {}", a.name, a.value), 7.5, false, desc_w - 8.0));
         }
-        let h = desc.len().max(1) as f32 * 12.0 + 8.0;
-        if y + h > BOTTOM {
+        let row_height = |count: usize| count as f32 * 12.0 + 8.0;
+        let count = desc.len().max(1);
+        // Keep ordinary rows together. A row taller than a fresh page can start in the remaining space.
+        if y + row_height(1) > BOTTOM || (y + row_height(count) > BOTTOM && M + 28.0 + row_height(count) <= BOTTOM) {
             l.pages.push(Vec::new());
             y = header(&mut l, M);
         }
         let base = y + 13.0;
         l.text(xs[0] + 4.0, base, 8.5, false, MUTED, &(n + 1).to_string());
-        for (k, text) in desc.iter().enumerate() {
-            let muted = k >= plain;
-            l.text(
-                xs[1] + 4.0,
-                base + k as f32 * 12.0,
-                if muted { 7.5 } else { 8.5 },
-                false,
-                if muted { MUTED } else { INK },
-                text,
-            );
-        }
         let rate = match line.tax_category.as_str() {
             "S" | "AE" => "5%",
             // VAT is on the margin and its amount is not shown (Executive Regulation Art. 29(7)).
@@ -570,8 +566,32 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         for (c, cell) in cells.iter().enumerate().take(columns - 2) {
             l.right(xs[c + 3] - 4.0, base, 8.5, false, INK, cell);
         }
-        y += h;
-        l.rect(M, y, content, 0.6, RULE);
+        let mut first = 0;
+        loop {
+            let capacity = ((BOTTOM - y - 8.0) / 12.0).floor() as usize;
+            let end = (first + capacity.max(1)).min(count);
+            for (k, text) in desc.iter().enumerate().take(end).skip(first) {
+                let muted = k >= plain;
+                l.text(
+                    xs[1] + 4.0,
+                    y + 13.0 + (k - first) as f32 * 12.0,
+                    if muted { 7.5 } else { 8.5 },
+                    false,
+                    if muted { MUTED } else { INK },
+                    text,
+                );
+            }
+            y += row_height(end - first);
+            l.rect(M, y, content, 0.6, RULE);
+            if end == count {
+                break;
+            }
+            // Repeat the heading and line number on continuation pages. Quantities and amounts print once.
+            first = end;
+            l.pages.push(Vec::new());
+            y = header(&mut l, M);
+            l.text(xs[0] + 4.0, y + 13.0, 8.5, false, MUTED, &(n + 1).to_string());
+        }
     }
     y += 16.0;
 
@@ -817,12 +837,23 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         let ops = footer.pages.pop().unwrap_or_default();
         page.extend(ops);
     }
-    finish(&l, &format!("{title_en} {}", d.number))
+    (l, label)
 }
 
 /// The document's title in English and Arabic.
 fn title(d: &Doc) -> (&'static str, &'static str) {
-    match (d.kind.as_str(), d.type_code.as_deref()) {
+    // Drafts have no frozen document type. Use the same exempt/out-of-scope test as issue.
+    let code = d.type_code.as_deref().or_else(|| {
+        if !matches!(d.kind.as_str(), "invoice" | "credit_note") {
+            return None;
+        }
+        if !d.seller.vat_registered || matches!(crate::pint_ae::type_code(&d.input), "480" | "81") {
+            Some(if d.kind == "credit_note" { "81" } else { "480" })
+        } else {
+            None
+        }
+    });
+    match (d.kind.as_str(), code) {
         // A request for payment before the supply, never a tax invoice (Executive Regulation Art. 59).
         ("quote" | "sales_order", _) if d.proforma => ("Proforma Invoice", "الفاتورة الأولية"),
         ("quote", _) => ("Quotation", "عرض سعر"),
@@ -2635,6 +2666,60 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_invoice_line_keeps_every_serial_on_the_page() {
+        let serials: Vec<_> = (0..180).map(|n| format!("S{n:03}")).collect();
+        let lines = vec![Line {
+            description: serials.join("\n"),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: Decimal::from(1234),
+            tax_category: "S".into(),
+            ..Default::default()
+        }];
+        let doc = Doc {
+            kind: "invoice".into(),
+            draft: false,
+            number: "INV-001".into(),
+            type_code: Some("380".into()),
+            totals: crate::calc::compute(&lines, &[], Decimal::ONE),
+            input: InvoiceInput {
+                issue_date: "2026-01-15".into(),
+                currency: "AED".into(),
+                lines,
+                ..Default::default()
+            },
+            seller: CompanyProfile::default(),
+            buyer: None,
+            pay_url: None,
+            uuid: None,
+            simplified: false,
+            principal: None,
+            fields: Vec::new(),
+            proforma: false,
+        };
+        let (layout, _) = invoice_layout(&doc);
+        let mut printed = Vec::new();
+        let mut quantities = 0;
+        for page in &layout.pages {
+            let mut columns = false;
+            for op in page {
+                if let Op::Text { text, y, .. } = op {
+                    columns |= text == "Description";
+                    if text.starts_with('S') && text.len() == 4 && text[1..].parse::<u32>().is_ok() {
+                        assert!(columns && (M..BOTTOM).contains(y), "{text} at {y}");
+                        printed.push(text.clone());
+                    }
+                    if text == &format!("1 {}", unit("C62")) {
+                        quantities += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(printed, serials);
+        assert_eq!(quantities, 1);
+    }
+
+    #[test]
     fn long_invoice_with_arabic_buyer_spans_pages() {
         let lines: Vec<Line> = (0..60)
             .map(|n| Line {
@@ -2722,6 +2807,14 @@ mod tests {
         let mut advance = doc.clone();
         advance.input.deposit = true;
         assert_eq!(title(&advance).0, "Tax Invoice · Advance Payment");
+        let mut outside = Doc { type_code: None, draft: true, ..advance.clone() };
+        for l in &mut outside.input.lines {
+            l.tax_category = "O".into();
+        }
+        assert_eq!(title(&outside).0, "Invoice · Advance Payment");
+        outside.input.deposit = false;
+        outside.kind = "credit_note".into();
+        assert_eq!(title(&outside).0, "Credit Note");
         assert_eq!(title(&Doc { type_code: Some("480".into()), ..advance }).0, "Invoice · Advance Payment");
         // Executive Regulation Art. 59(9)(d).
         assert_eq!(title(&Doc { kind: "self_billed".into(), ..doc.clone() }).0, "Tax Invoice raised by buyer");

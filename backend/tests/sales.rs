@@ -906,6 +906,62 @@ async fn draft(ceo: &mut Browser, base: &str, cust: &str, price: &str) -> String
     d["id"].as_str().unwrap().to_string()
 }
 
+#[tokio::test]
+async fn future_collections_do_not_free_credit_today() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("dated").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    let (inv, _) = invoice(&mut ceo, &base, &c, &day(0), &day(30), "1000", false).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{inv}/payments"),
+        Some(json!({"date":day(1),"amount":"1050","method":"30"})),
+    )
+    .await;
+    let next = draft(&mut ceo, &base, &c, "0.01").await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+    assert_eq!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"]["owed"], "1050.00");
+}
+
+#[tokio::test]
+async fn reopening_checks_only_the_unbilled_order_commitment() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("reopen").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
+        .await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
+    let confirm = async |u: &mut Browser, price: &str| {
+        let o = u.ok("POST",&format!("{base}/sales-orders"),Some(json!({"customer_id":c,"issue_date":day(0),"currency":"AED","payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Works","item_type":"S","quantity":"1","unit_code":"C62","unit_price":price,"tax_category":"S"}]}))).await;
+        let path = format!("{base}/sales-orders/{}", o["id"].as_str().unwrap());
+        u.ok("POST", &format!("{path}/status"), Some(json!({"status":"confirmed"}))).await;
+        path
+    };
+    let first = confirm(&mut ceo, "800").await;
+    let inv = ceo.ok("POST", &format!("{first}/invoice"), Some(json!({"percent":"50"}))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", inv["invoice_id"].as_str().unwrap()), None).await;
+    let path = format!("{first}/status");
+    let close = json!({"status":"closed"});
+    ceo.ok("POST", &path, Some(close.clone())).await;
+    confirm(&mut ceo, "600").await;
+    let reopen = json!({"status":"confirmed"});
+    let (status, err) = ceo.call("POST", &path, Some(reopen.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")));
+    // 420 invoiced + 630 second order + 420 first order still open.
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1470"})).await;
+    ceo.ok("POST", &path, Some(reopen.clone())).await;
+    ceo.ok("POST", &path, Some(close)).await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_hold":true})).await;
+    assert_eq!(ceo.call("POST", &path, Some(reopen)).await.1["error"], "credit_hold");
+    let over =
+        ceo.ok("POST", &path, Some(json!({"status":"confirmed","credit_override_reason":"Bank guarantee"}))).await;
+    assert_eq!(over["credit_check"]["outcome"], "overridden");
+}
+
 /// B073 and B074: credit limits and holds on invoices and sales orders (warn, block, override, two at once), the
 /// recurring invoice they hold back; dunning levels before and after the due date, one letter per customer with the
 /// statement, pauses, escalation to a hold, overlapping runs.
@@ -1545,6 +1601,68 @@ async fn subscription(ceo: &mut Browser, base: &str, lines: Value, start: time::
 fn plan_line(price: &str, category: &str) -> Value {
     json!({ "description": format!("Analytics {category}"), "item_type": "S", "quantity": "1", "unit_code": "C62",
             "unit_price": price, "tax_category": category })
+}
+
+#[tokio::test]
+async fn stale_edits_cannot_restart_a_cancelled_subscription() {
+    let Some((_app, db, _inbox, mut ceo, base, _run)) = company("stopplan").await else { return };
+    let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), month_start(1), None).await;
+    let path = format!("{base}/recurring/{id}");
+    let mut stale = ceo.ok("GET", &path, None).await;
+    stale["name"] = json!("New memo");
+    let end = month_start(0);
+    let mut current = ceo.ok("POST", &format!("{path}/cancel"), Some(json!({"date": end.to_string()}))).await;
+    let (status, err) = ceo.call("PUT", &path, Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("recurring_changed")));
+
+    current["end_date"] = Value::Null;
+    let saved = ceo.ok("PUT", &path, Some(current)).await;
+    assert_eq!(saved["end_date"], (end - Duration::DAY).to_string());
+    assert_eq!(saved["upcoming"], json!([month_start(1).to_string()]));
+    let mut plain = saved;
+    plain["subscription"] = Value::Null;
+    assert!(!ceo.call("PUT", &path, Some(plain)).await.0.is_success());
+
+    // A next date left over from an older edit is never claimed or invoiced.
+    sqlx::query("UPDATE recurring SET next_run = $2 WHERE id = $1::uuid")
+        .bind(&id)
+        .bind(end)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let detail = ceo.ok("GET", &path, None).await;
+    assert!(detail["next_run"].is_null());
+    assert_eq!(detail["history"], json!([]));
+}
+
+#[tokio::test]
+async fn fixed_term_revenue_ends_after_the_last_service_period() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("fixedterm").await else { return };
+    let start = month_start(4);
+    let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), start, Some(3)).await;
+    let from = &start.to_string()[..7];
+    let to = &month_start(0).to_string()[..7];
+    let path = format!("{base}/recurring/{id}");
+    let report = format!("{base}/reports/mrr?from={from}&to={to}");
+    for max_runs in [true, false] {
+        let detail = ceo.ok("GET", &path, None).await;
+        let data = ceo.ok("GET", &report, None).await;
+        let m = &data["months"];
+        assert_eq!(m[2]["mrr"], "100.00", "the entire final period counts");
+        assert_eq!(m[3]["churn"], "100.00", "{data}");
+        assert_eq!(m[4]["active"], 0);
+        for amount in [&m[4]["mrr"], &m[4]["arr"], &data["subscriptions"][0]["mrr"], &detail["mrr"]] {
+            assert!(dec(amount).is_zero());
+        }
+        assert_eq!(detail["subscription"]["changes"].as_array().unwrap().len(), 1);
+        if max_runs {
+            let mut by_date = detail;
+            by_date["max_runs"] = Value::Null;
+            by_date["end_date"] = json!(month_start(2).to_string());
+            ceo.ok("PUT", &path, Some(by_date)).await;
+        }
+    }
 }
 
 /// The invoice the run of `day` made.

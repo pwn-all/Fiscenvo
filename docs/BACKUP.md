@@ -184,12 +184,18 @@ names would let a file probe which accounts exist and show their names in the hi
 The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) is still restored by
 `POST /import/backup` (Settings → Import / Export → Backup file from an earlier version): customers, invoices and
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
-with the same number, a customer with the same TRN or name, an expense with the same supplier, document number
+with the same number, a draft with the same source UUID, a customer with the same TRN or name,
+an expense with the same supplier, document number
 and date (without a number, the same amounts and description), each matched once. Every expense of the file
 comes back, the same supplier document on two dates included, and restoring a file twice adds nothing. Those files do not hold deleted customers, so an issued document
 whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.
+
+A draft must carry its source `id` (UUID). Two identical drafts with distinct IDs are separate records. The
+first import keeps that ID alongside the new invoice so even issuing it or moving it to the trash cannot make
+the original draft import again. Check the trash before restoring a missing draft. Old imports that discarded
+the source ID cannot be matched reliably. Check their drafts before importing an older file again.
 
 ## Jobs, memory and storage
 

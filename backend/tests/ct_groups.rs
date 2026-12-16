@@ -2729,6 +2729,33 @@ async fn a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns
 /// A Tax Group's dates keep the returns it marked filed (they are what later periods replay from): a start after a filed
 /// return or an end before one is refused.
 #[tokio::test]
+async fn automatic_group_ownership_uses_the_formation_date() {
+    let Some((mut ceo, _)) = owner("ctg-register").await else { return };
+    let p = company(&mut ceo, "Falcon Labs LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let holders = format!("/api/companies/{s}/registers/shareholders");
+    for (date, name) in [("2025-01-01", "Another Holding"), ("2026-01-01", "Falcon Labs LLC")] {
+        ceo.ok(
+            "PUT",
+            &holders,
+            Some(json!({"effective_on":date,
+            "people":[{"name":name,"kind":"legal","percent":"100"}]})),
+        )
+        .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Labs", "companies": [p, s] }))).await;
+    let path = format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap());
+    let form = |date: &str| json!({"parent":p,"effective_from":date});
+    let (status, err) = ceo.call("PUT", &path, Some(form("2025-01-01"))).await;
+    assert_eq!(
+        (status, err["fields"][format!("tax_group.ownership.{s}")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("ownership_below_95"))
+    );
+    let saved = ceo.ok("PUT", &path, Some(form("2026-01-01"))).await;
+    assert_eq!(saved["tax_group"]["ownership"][&s], "100");
+}
+
+#[tokio::test]
 async fn a_tax_groups_dates_keep_its_filed_returns() {
     let Some((mut ceo, _)) = owner("ctg-dates").await else { return };
     let (p, s, gid, _) = filed_group(&mut ceo, &[]).await;

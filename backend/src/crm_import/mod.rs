@@ -2,7 +2,7 @@
 //! Dynamics 365 Sales, Freshsales, Bitrix24, Kommo or any CSV. Export files are read and mapped in the
 //! browser and sent as one normalised [`Bundle`]; API connections read the same bundle here, in the
 //! background (`apis`). Either way one plan (the dry run) and one transaction write customers, deals,
-//! timeline notes and tasks, and remember every source id in `migration_records` (source `crm:<app>`),
+//! timeline notes and tasks, and remember every source id in `migration_records` (source `crm:<app>:<account hash>`),
 //! so running the import again brings nothing twice.
 
 mod apis;
@@ -172,6 +172,8 @@ pub struct SrcStage {
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 struct JobData {
+    /// A stable account identifier, never the API credential.
+    account: Option<String>,
     /// API token or key; for Bitrix24 the inbound webhook URL.
     token: Option<String>,
     /// The account's host (Pipedrive, Freshsales, Kommo) or the Salesforce login host.
@@ -284,8 +286,9 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     .bind(ctx.id)
     .fetch_optional(&st.db)
     .await?;
-    let imported: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT substr(source, 5), count(*) FROM migration_records WHERE company_id = $1 AND source LIKE 'crm:%' GROUP BY 1",
+    let totals: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT split_part(source, ':', 2), count(*), count(*) FILTER(WHERE split_part(source, ':', 3)='') \
+        FROM migration_records WHERE company_id = $1 AND source LIKE 'crm:%' GROUP BY 1",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -294,7 +297,8 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         "apis": APIS,
         "redirect_uri": redirect_uri(&st),
         "current": current.map(|(id, source, status)| json!({ "id": id, "source": source, "status": status })),
-        "imported": imported.into_iter().collect::<BTreeMap<_, _>>(),
+        "imported": totals.iter().map(|(app,n,_)|(app,n)).collect::<BTreeMap<_,_>>(),
+        "unscoped": totals.iter().filter(|(_,_,n)|*n>0).map(|(app,_,n)|(app,n)).collect::<BTreeMap<_,_>>(),
     })))
 }
 
@@ -534,6 +538,8 @@ async fn cancel(
 #[serde(default)]
 struct ImportIn {
     source: String,
+    namespace: String,
+    adopt_legacy: Option<bool>,
     /// The mapped files.
     bundle: Option<Bundle>,
     /// Or what a connection read.
@@ -582,7 +588,20 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
         }
         (None, None) => return Err(AppError::field("bundle", "required")),
     };
-    let p = plan(st, ctx, &source, &bundle, &req.stages, &req.owners).await?;
+    let account = if let Some(j) = &job {
+        // Older reads may have discarded the account along with their credentials.
+        j.data
+            .account
+            .as_deref()
+            .ok_or_else(|| AppError::conflict("import_not_ready", "Reconnect to identify the source account"))?
+    } else {
+        let mut errors = v::Errors::default();
+        errors.text("namespace", req.namespace.trim(), 1, 200);
+        errors.finish()?;
+        req.namespace.trim()
+    };
+    let scope = Scope::new(st, ctx, &source, account, req.adopt_legacy).await?;
+    let p = plan(st, ctx, &scope, &bundle, &req.stages, &req.owners).await?;
     if req.dry_run {
         return Ok(Json(json!({ "dry_run": true, "report": p.report })));
     }
@@ -619,7 +638,50 @@ async fn members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Member>> {
     Ok(rows.iter().map(|r| Member { id: r.get("id"), name: r.get("name"), email: r.get("email") }).collect())
 }
 
+/// Previous imports recorded only the app. Moving that history to an account requires
+/// explicit confirmation because the external ids themselves are ambiguous.
+struct Scope {
+    source: String,
+    tag: String,
+    adopt: Option<String>,
+}
+
+impl Scope {
+    async fn new(st: &AppState, ctx: &CompanyCtx, source: &str, account: &str, adopt: Option<bool>) -> AppResult<Self> {
+        let legacy = format!("crm:{source}");
+        let hash = crypto::hex(&crypto::sha256(fold(account).as_bytes()));
+        let tag = format!("{legacy}:{hash}");
+        let old: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM migration_records WHERE company_id=$1 AND source=$2)")
+                .bind(ctx.id)
+                .bind(&legacy)
+                .fetch_one(&st.db)
+                .await?;
+        if old && adopt.is_none() {
+            return Err(AppError::field("adopt_legacy", "required"));
+        }
+        let claim = adopt == Some(true);
+        if claim {
+            let used: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM migration_records WHERE company_id=$1 AND source=$2)")
+                    .bind(ctx.id)
+                    .bind(&tag)
+                    .fetch_one(&st.db)
+                    .await?;
+            if !old || used {
+                return Err(AppError::conflict(
+                    "changed",
+                    "Previous records cannot be moved to this account. Reload the import",
+                ));
+            }
+        }
+        Ok(Self { source: source.into(), tag, adopt: claim.then_some(legacy) })
+    }
+}
+
 struct Plan {
+    tag: String,
+    adopt: Option<String>,
     report: Value,
     customers: Vec<(Uuid, CustomerData)>,
     deals: Vec<(Uuid, DealData, OffsetDateTime)>,
@@ -742,7 +804,7 @@ impl Builder {
     }
     /// Where an imported record came from, kept in it for traceability.
     fn source(&self, kind: &str, key: &str) -> Option<String> {
-        Some(format!("{}:{kind}:{key}", &self.tag[4..]))
+        Some(format!("{}:{kind}:{key}", self.tag))
     }
 }
 
@@ -1052,17 +1114,18 @@ fn suggest_stage(ours: &[Stage], name: &str, kind: &str) -> String {
 async fn plan(
     st: &AppState,
     ctx: &CompanyCtx,
-    source: &str,
+    scope: &Scope,
     b: &Bundle,
     stage_map: &HashMap<String, String>,
     owner_map: &HashMap<String, Uuid>,
 ) -> AppResult<Plan> {
-    let tag = format!("crm:{source}");
+    let source = &scope.source;
+    let tag = scope.adopt.as_ref().unwrap_or(&scope.tag);
     let done: HashMap<(String, String), Uuid> = sqlx::query_as::<_, (String, String, String)>(
         "SELECT kind, source_id, target FROM migration_records WHERE company_id = $1 AND source = $2",
     )
     .bind(ctx.id)
-    .bind(&tag)
+    .bind(tag)
     .fetch_all(&st.db)
     .await?
     .into_iter()
@@ -1086,7 +1149,7 @@ async fn plan(
         live.insert(id);
     }
     let mut x = Builder {
-        tag,
+        tag: source.clone(),
         done,
         live,
         index: io::CustomerIndex::new(&existing),
@@ -1459,7 +1522,16 @@ async fn plan(
         "members": members.iter().map(|m| json!({ "id": m.id, "name": m.name, "email": m.email })).collect::<Vec<_>>(),
         "problems": x.problems.iter().map(|(code, n)| json!({ "code": code, "count": n })).collect::<Vec<_>>(),
     });
-    Ok(Plan { report, customers: x.customers, deals, notes, tasks, records: x.records })
+    Ok(Plan {
+        tag: scope.tag.clone(),
+        adopt: scope.adopt.clone(),
+        report,
+        customers: x.customers,
+        deals,
+        notes,
+        tasks,
+        records: x.records,
+    })
 }
 
 fn capital(kind: &str) -> &'static str {
@@ -1528,14 +1600,24 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, p: &Plan, job: Option<&Job>) -> 
         .execute(&mut *tx)
         .await?;
     }
-    let tag = format!("crm:{}", p.report["source"].as_str().unwrap_or_default());
+    if let Some(old) = &p.adopt {
+        let changed = sqlx::query("UPDATE migration_records SET source=$3 WHERE company_id=$1 AND source=$2")
+            .bind(ctx.id)
+            .bind(old)
+            .bind(&p.tag)
+            .execute(&mut *tx)
+            .await?;
+        if changed.rows_affected() == 0 {
+            return Err(AppError::conflict("changed", "Previous records have already been assigned"));
+        }
+    }
     for (kind, source_id, target) in &p.records {
         sqlx::query(
             "INSERT INTO migration_records (company_id, source, kind, source_id, target) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT DO NOTHING",
         )
         .bind(ctx.id)
-        .bind(&tag)
+        .bind(&p.tag)
         .bind(kind)
         .bind(source_id)
         .bind(target.to_string())

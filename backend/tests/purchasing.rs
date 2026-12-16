@@ -679,6 +679,39 @@ async fn three_way_matching() {
     let b4 = sara.ok("POST", &format!("{po2}/bill"), Some(priced("GP-4", "10.20"))).await;
     assert_eq!(b4["purchase_order"]["bills"][1]["variances"], json!([]), "2% is within the tolerance");
 
+    // An enlarged bill is a different exception, even with expense approvals off and another bill on this order.
+    let revised = format!("{base}/expenses/{bill3}");
+    let release = format!("{po2}/bills/{bill3}/approve");
+    let before = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let stale = find(&before["requests"], "record_id", bill3).unwrap();
+    let mut bill = omar.ok("GET", &revised, None).await;
+    bill["net_amount"] = json!("1030");
+    bill["vat_amount"] = json!("51.50");
+    let mut changed = omar.ok("PUT", &revised, Some(bill)).await;
+    let (status, err) = ceo.call("POST", &release, Some(json!({"updated_at":stale["updated_at"]}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed")));
+    let waiting = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let now = find(&waiting["requests"], "record_id", bill3).unwrap();
+    assert_eq!(num(&now["amount_aed"]), Decimal::new(108150, 2));
+    assert_eq!(num(&now["variances"][0]["actual"]), Decimal::from(1030));
+    ceo.ok("POST", &release, Some(json!({"updated_at":now["updated_at"]}))).await;
+    changed["net_amount"] = json!("1100");
+    changed["vat_amount"] = json!("55");
+    omar.ok("PUT", &revised, Some(changed)).await;
+    let row = ceo.ok("GET", &due, None).await;
+    assert_eq!(find(&row["bills"], "id", bill3).unwrap()["state"], "on_hold");
+    let p = ceo.ok("GET", &po2, None).await;
+    assert_eq!(p["bills"][0]["hold"], "pending");
+    assert_eq!(num(&p["bills"][0]["variances"][0]["actual"]), Decimal::from(1100));
+    // A formerly compliant bill also acquires a hold when edited above the tolerance.
+    let bill4 = b4["expense"]["id"].as_str().unwrap();
+    let edit4 = format!("{base}/expenses/{bill4}");
+    let mut matched = omar.ok("GET", &edit4, None).await;
+    matched["net_amount"] = json!("103");
+    matched["vat_amount"] = json!("5.15");
+    omar.ok("PUT", &edit4, Some(matched)).await;
+    assert_eq!(find(&ceo.ok("GET", &due, None).await["bills"], "id", bill4).unwrap()["state"], "on_hold");
+
     // (4) Approving the exception releases it for payment; the decision stays traceable.
     let queue = ceo.ok("GET", &format!("{base}/approvals"), None).await;
     let req = find(&queue["requests"], "record_id", &held).expect("queued").clone();
@@ -842,7 +875,7 @@ fn tb_amount(tb: &Value, code: &str) -> Decimal {
 /// a version changed after it was submitted is not approved; no assistant tool approves.
 #[tokio::test]
 async fn document_approvals() {
-    let Some((app, inbox, _db)) = start().await else { return };
+    let Some((app, inbox, db)) = start().await else { return };
     let (mut ceo, base, run) = company(&app, &inbox, "docapr").await;
     let mut sara = member(&app, &mut ceo, &base, &inbox, ("Sara", "admin", &run)).await;
     let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
@@ -853,7 +886,12 @@ async fn document_approvals() {
     let saved = ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
     assert_eq!((saved["invoices"]["threshold_aed"].as_str(), saved["enabled"].as_bool()), (Some("50000"), Some(false)));
     // The expense route changes only the expenses' rule.
-    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expense-approvals/settings"),
+        Some(json!({ "enabled": false, "updated_at":saved["updated_at"] })),
+    )
+    .await;
     let s = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
     assert_eq!(s["journals"]["enabled"], true);
 
@@ -900,6 +938,23 @@ async fn document_approvals() {
         "the badge counts it"
     );
     assert_eq!(omar.call("POST", &format!("{invoices}/{big}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // An unchanged draft resubmitted during approval changes the request version. A failed
+    // decision cannot consume an invoice number or let the invoice out of the queue.
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "UPDATE approval_requests SET updated_at=updated_at+interval '1 second' WHERE id=$1::uuid RETURNING pg_backend_pid()"
+    ).bind(req["id"].as_str().unwrap()).fetch_one(&mut *tx).await.unwrap();
+    let path = format!("{invoices}/{big}/approve");
+    let (stale, ()) = tokio::join!(sara.call("POST", &path, Some(json!({"updated_at":req["updated_at"]}))), async {
+        common::wait_behind(&db, holder, 1).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    let unchanged = ceo.ok("GET", &format!("{invoices}/{big}"), None).await;
+    assert_eq!(unchanged["status"], "draft");
+    assert!(unchanged["number"].is_null());
+    let queue = sara.ok("GET", &format!("{base}/approvals"), None).await;
+    let req = find(&queue["requests"], "record_id", &big).expect("still pending");
     // (2) An admin's approval issues it with the next number of the series.
     sara.ok("POST", &format!("{invoices}/{big}/approve"), Some(json!({ "updated_at": req["updated_at"] }))).await;
     let issued = ceo.ok("GET", &format!("{invoices}/{big}"), None).await;
@@ -1100,6 +1155,29 @@ async fn an_approval_issues_only_the_version_approved() {
     assert_eq!((status, out["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{out}");
     let now = ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await;
     assert_eq!((now["status"].as_str(), now["number"].as_str()), (Some("draft"), None), "{now}");
+}
+
+#[tokio::test]
+async fn stale_approval_settings_cannot_replace_the_other_rules() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut owner, base, _) = company(&app, &inbox, "rules").await;
+    let docs = format!("{base}/approvals/settings");
+    let costs = format!("{base}/expense-approvals/settings");
+    let mut stale = owner.ok("PUT", &docs, Some(json!({"enabled":false}))).await;
+    let fresh = owner
+        .ok("PUT", &costs, Some(json!({"enabled":true, "threshold_aed":"500", "updated_at":stale["updated_at"]})))
+        .await;
+    stale["invoices"]["enabled"] = json!(true);
+    let (status, err) = owner.call("PUT", &docs, Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("approvals_changed")));
+    let mut latest = owner.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    assert_eq!(latest["threshold_aed"], "500");
+    latest["invoices"]["enabled"] = json!(true);
+    owner.ok("PUT", &docs, Some(latest)).await;
+    assert_eq!(
+        owner.call("PUT", &costs, Some(json!({"enabled":false,"updated_at":fresh["updated_at"]}))).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 /// The first day of the month `back` months before this one (UAE time), and the last day of that month.

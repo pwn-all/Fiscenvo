@@ -126,7 +126,7 @@ async fn two_shops_one_company() {
         .await;
     }
     let run = u.post(&p("payroll/runs"), json!({ "month": "2027-01" })).await;
-    u.post(&p(&format!("payroll/runs/{}/approve", id(&run))), json!({})).await;
+    u.b.approve_payroll(&p(&format!("payroll/runs/{}", id(&run)))).await;
     u.post(&p(&format!("payroll/runs/{}/paid", id(&run))), json!({ "date": "2027-01-28" })).await;
     u.post(
         &p(&format!("bank/accounts/{acc}/entries")),

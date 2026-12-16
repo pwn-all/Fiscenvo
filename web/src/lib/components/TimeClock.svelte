@@ -9,6 +9,7 @@
 	import { date, monthLabel } from '#lib/format.ts';
 	import { hm, LEAVE_KINDS, ltr, nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type DayLine, type Me, type PunchKind, type Shift } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
+	import ShiftBreaks from './ShiftBreaks.svelte';
 	import Picker from './Picker.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
@@ -69,10 +70,11 @@
 
 	// --- Asking for a correction -------------------------------------------------------------------
 	let fixOpen = $state(false);
-	let fix = $state({ shift_id: '' as string | null, date: '', in: '', break_start: '', break_end: '', out: '', reason: '' });
+	let fix = $state({ shift_id: '' as string | null, date: '', ...timesOf([]), original: [] as Shift['punches'], reason: '' });
 	let fixErrors = $state<Record<string, string>>({});
 	function askFix(day: string, shift?: Shift) {
-		fix = { shift_id: shift?.id ?? null, date: day, ...(shift ? timesOf(shift.request?.punches ?? shift.punches) : { in: '', break_start: '', break_end: '', out: '' }), reason: '' };
+		const original = shift?.request?.punches ?? shift?.punches ?? [];
+		fix = { shift_id: shift?.id ?? null, date: day, ...timesOf(original), original, reason: '' };
 		fixErrors = {};
 		fixOpen = true;
 	}
@@ -81,7 +83,7 @@
 		busy = true;
 		fixErrors = {};
 		try {
-			const punches = punchesFrom(fix.date, { in: fix.in, break_start: fix.break_start || undefined, break_end: fix.break_end || undefined, out: fix.out });
+			const punches = punchesFrom(fix.date, fix, fix.original);
 			me = await post<Me>(`${base}/requests`, { shift_id: fix.shift_id, date: fix.date, punches, reason: fix.reason });
 			fixOpen = false;
 			toast(t('att.fix_sent'));
@@ -258,9 +260,8 @@
 			<div class="grid c2">
 				<Field id="fix-in" label={t('att.action.in')} type="time" bind:value={fix.in} />
 				<Field id="fix-out" label={t('att.action.out')} type="time" bind:value={fix.out} />
-				<Field id="fix-bs" label={t('att.action.break_start')} type="time" bind:value={fix.break_start} optional />
-				<Field id="fix-be" label={t('att.action.break_end')} type="time" bind:value={fix.break_end} optional />
 			</div>
+			<ShiftBreaks idp="fix" bind:breaks={fix.breaks} />
 			{#if fixErrors.punches}<p class="err">{tc('att.punch_err', fixErrors.punches)}</p>{/if}
 			<Field id="fix-reason" label={t('att.reason')} type="textarea" rows={2} bind:value={fix.reason} error={fixErrors.reason} />
 			<div class="row end">

@@ -40,6 +40,8 @@ draft → submitted → approved → reimbursed, or submitted → rejected → (
 
 - Only the claimant changes a claim, and only a draft or a rejected one (`409 not_editable` otherwise).
 - Submitting needs at least one receipt (`422 receipts: required`).
+- Approve or reject with the exact `updated_at` on the submitted claim you reviewed. If someone
+  resubmitted it, reopen it to check the receipts and amount before deciding (`409 claim_changed`).
 - A claim holds at most 50 receipts.
 - Numbers are `EC-00001`, per company, and are never reused.
 
@@ -56,7 +58,7 @@ encrypted, with the receipt.
 | Kind of receipt (`vat_document`) | `full`, `simplified` or `none`; see [Input VAT](#input-vat) |
 | Category, project, notes ("what was it for?") | Optional, except the category |
 | Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at (`exchange_rate`): the employee is reimbursed at it |
-| Exchange rate on the tax invoice (`tax_exchange_rate`) | For a full tax invoice in another currency only: the rate the invoice states for its VAT in AED |
+| Exchange rate for VAT (`tax_exchange_rate`) | For a full tax invoice in another currency, enter the rate used for AED tax. For foreign-currency reverse charge, supply the UAE Central Bank rate on the supply date |
 | Paid in cash (`paid_in_cash`) | Banknotes, coins or any payment no bank can trace. The booked expense carries it: a supply of more than AED 100,000 paid in cash recovers no input VAT, and cash supplies count towards AED 1,000,000 in 12 months (MD 256/2026; [TAX-FILING.md](TAX-FILING.md#cash-payments)) |
 
 **Reading the receipt.** The receipt reader of the expense form and the document inbox does this:
@@ -67,12 +69,36 @@ encrypted, with the receipt.
   switched AI on (`POST /claims/extract`).
 
 The values read are suggestions, highlighted for the claimant to check. A receipt that shows the
-seller's TRN and VAT is assumed to be a simplified tax invoice. A foreign receipt (reverse charge or import)
-is claimed at what was paid, without VAT: that VAT is self-assessed, never paid to the seller.
+seller's TRN and VAT is assumed to be a simplified tax invoice. A scan marked for reverse charge carries that choice over for confirmation. The employee receives only the amount paid to the supplier.
+
+## Imported services and goods
+
+A UAE VAT registrant buying a taxable service from abroad for its business may have to account
+for VAT itself (VAT Decree-Law Arts. 30 and 48). Choose **Reverse charge on services** when the
+place of supply is the UAE and the standard rate applies. Check the place of supply first. A hotel
+stay abroad, for example, is an ordinary foreign receipt. For imported goods, use **Goods imported
+under reverse charge** only if VAT is deferred and the customs taxable amount equals what the
+employee paid. Use Purchases for separate customs adjustments or VAT paid at customs.
+
+A reverse-charge notice on a foreign receipt does not mean that VAT is included in the price.
+A scanned USD 100.10 service with that notice suggests a reimbursement of USD 100.10. Check the
+supplier, treatment and total before you submit the receipt.
+
+For a foreign-currency service, use the UAE Central Bank rate for the supply date
+([VATP004](https://tax.gov.ae/DataFolder/Files/Pdf/2022/AR/04-use-of-exchange-rates.pdf#page=4)).
+The company rounds the self-assessed tax to the nearest fil after conversion. For example, USD 100.10
+at 3.6725 gives AED 18.38 of tax. Rounding the USD tax first would give AED 18.40.
+
+The company accounts for 5% separately. For AED 1,000 in services the employee is owed AED 1,000
+and Box 3 includes AED 50 of output tax. Confirm that the company retains the supplier's invoice
+(and import documents for goods) and that the purchase qualifies in full to recover the tax in
+Box 10 (Arts. 54 and 55(1)(a)(2)–(3)). Otherwise the output tax still applies, with no automatic
+recovery. Category restrictions below still apply. An accountant can adjust partial recovery on
+the booked expense.
 
 ## Input VAT
 
-An approved receipt becomes an expense. Its VAT is recoverable input tax only when **all** of these hold.
+An approved receipt becomes an expense. VAT charged by the seller is recoverable only when **all** of these hold.
 Otherwise the VAT is part of the cost.
 
 1. The company is VAT registered (company profile).
@@ -104,12 +130,13 @@ How each receipt is booked:
 | ------- | --------- | ----------- |
 | UAE seller, VAT shown, rules above met | standard: net = total − VAT | 100% (VAT 201 box 9) |
 | UAE seller, VAT shown, a rule not met | standard | 0%: the VAT is part of the cost |
-| No VAT, or a foreign seller | out of scope: net = total | none |
+| Imported service or goods marked for self-assessment | reverse charge on the amount paid | Box 10 when supported and eligible |
+| Other receipts with no UAE VAT | out of scope: net = total | none |
 
 The claim shows, per receipt, whether its VAT is recoverable before it is submitted.
 
-- The VAT return warns as usual: `expense_missing_trn` cannot happen, because a receipt without a TRN
-  never recovers.
+- A standard-rated domestic receipt needs the seller's TRN for recovery. A foreign service invoice
+  supporting self-assessment can qualify without a UAE TRN.
 - Receipts are booked as used for taxable supplies. For a company with exempt supplies, change the booked
   expense's *used for* ([TAX-FILING.md](TAX-FILING.md#partial-exemption)). Not modelled: the 6-month payment
   condition of Art. 55; change the booked expense when it applies.
@@ -156,11 +183,11 @@ New account **2210 Employee reimbursements payable** (liability).
   tax invoice in another currency is booked at the rate the invoice states, so its VAT matches the
   invoice and the return. The difference is an exchange difference owed to the claimant too: Dr
   **7300 Exchange differences**, Cr 2210, or the other way round when the card's rate was lower.
-  - It is posted on the approval date on the accrual basis, and on the reimbursement date on the cash
-    basis.
+  - On the accrual basis, the difference posts on the UAE approval date (UTC+4), which must be open.
+    Earlier approvals keep their original posting date. On the cash basis, it posts on the reimbursement date.
   - It is fixed at approval (`fx_aed`), together with the claim's total; rounding goes there as well.
 - **Cash basis** (Ministerial Decision No. 114 of 2023): a cost counts when the company pays. That is
-  when the employee is reimbursed, not when they paid the merchant. Reimbursing sets the expenses'
+  when the employee is reimbursed, not when they paid the merchant. Reimbursement and undo keep any corrections already saved on each receipt expense. Reimbursing sets the expenses'
   `paid_at` to the payment date.
 - **Corporate Tax tags** (deductibility, private use) work as for any expense. Entertainment defaults
   to client entertainment, which is 50% non-deductible; set staff entertainment on the expense where it
@@ -178,7 +205,7 @@ Pay the claim's total, then match the bank line to the claim in **Bank → Recon
   - the line, converted to AED at the account's rate, to equal the total of the claims it pays
     (`422 links: allocations_must_equal_amount`);
   - only claims, never claims mixed with invoices or expenses (`422 links: claims_only`).
-- The claim must be approved, not reimbursed yet, and not in a payroll run
+- The claim must be approved, not reimbursed yet, and outside any draft payroll run
   (`422 links: claim_not_payable`).
 - One transfer can pay several claims.
 - Undoing the match makes the claims owed again (approved).
@@ -192,9 +219,11 @@ An approver picks a **draft** payroll run and the employee on it, in the claim's
 - **Outside the WPS file.** Under the Wage Protection System the salary information file (SIF) carries
   wages. A reimbursement is not wages, so the SIF and the run's net pay leave it out
   ([PAYROLL.md](PAYROLL.md)).
-  - The run page lists the claims under "Expense claims paid with this run", with their total.
+  - The run page lists the claims under "Expense claims linked to this run", with their total.
   - Transfer them separately, with the salary batch.
-- **Marking the run paid** marks its claims reimbursed in the same transaction. The payment date is
+- **Matching the salary debit** leaves claims outstanding. After run approval, match the separate claim
+  transfers in Bank. Undoing a salary match leaves these transfers in place.
+- **Marking the run paid** manually marks its outstanding claims reimbursed in the same transaction. The payment date is
   the run's, and the account is the payroll payment account (default 1010 Bank).
 - **Taking a claim out of a run** works while the run is a draft. Deleting a draft run, or replacing it
   with an import, gives its claims back as approved.
@@ -216,14 +245,16 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |
 | POST | `/claims/extract` | viewer | `{ file }` → the expense reader's `{ suggestion, confidence, notes }` (AI on) |
 | POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
-| POST | `/claims/:id/approve` | admin | `{ comment? }`; books the expenses |
-| POST | `/claims/:id/reject` | admin | `{ comment }` (required) |
+| POST | `/claims/:id/approve` | admin | `{ updated_at, comment? }` books the expenses |
+| POST | `/claims/:id/reject` | admin | `{ updated_at, comment }` (both required) |
 | PUT | `/claims/:id/payroll` | admin | `{ run_id, employee_id }`, or `{ run_id: null }` to take it out |
 
 ```ts
 type ReceiptInput = {
   date: string; supplier_name: string; supplier_trn?: string; supplier_country: string; // default "AE"
   document_number?: string; category: ExpenseCategory; currency: string; exchange_rate?: string; tax_exchange_rate?: string;
+  treatment?: "reverse_charge" | "import_goods" | null; // self-assessed, otherwise omit
+  // Self-assessment requires vat_amount = "0" and vat_document = "full" (evidence retained) or "none".
   amount: string;        // total paid, VAT included, > 0
   vat_amount: string;    // 0..amount
   vat_document: "full" | "simplified" | "none";

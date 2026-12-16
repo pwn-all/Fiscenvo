@@ -14,6 +14,458 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
+/// A named household customer, one AED 100 item plus VAT, and a register on one device.
+async fn shop() -> Option<(Co, String, Value)> {
+    let mut co = Co::start("Fatima", profile("Sunrise Retail LLC", "الشروق للتجزئة", "100123456700003")).await?;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let item = u
+        .post(
+            &format!("{base}/items"),
+            json!({"name":"Coffee","item_type":"S","unit_code":"C62",
+        "price":"100","currency":"AED","tax_category":"S"}),
+        )
+        .await;
+    let customer = u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"individual","name":"Maryam",
+        "address":{"street":"Al Wasl","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await;
+    let session = u.post(&format!("{base}/pos/sessions"), json!({"float":"0","device":"front"})).await;
+    let sale = json!({"lines":[{"item_id":item["id"],"quantity":"1"}],"device":"front",
+        "customer_id":customer["id"],"client_id":uuid::Uuid::now_v7(),"payments":[{"method":"cash","amount":"105"}]});
+    Some((co, id(&session), sale))
+}
+
+#[tokio::test]
+async fn till_quote_binds_the_price_before_the_card_charge() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let list = u
+        .post(
+            &format!("{base}/price-lists"),
+            json!({"name":"Wholesale","percent":"0",
+        "items":[{"item_id":sale["lines"][0]["item_id"],"min_quantity":"10","price":"80"}]}),
+        )
+        .await;
+    u.put(
+        &format!("{base}/pos/settings"),
+        json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":false,"price_list_id":list["id"]}),
+    )
+    .await;
+    sale["lines"][0]["quantity"] = json!("10");
+    sale["payments"] = json!([]);
+    sale["preview"] = json!(true);
+    let quote = u.post(&sales, sale.clone()).await;
+    assert_eq!(d(&quote["total"]), dec("840"));
+    assert_eq!(d(&quote["lines"][0]["unit_price"]), dec("80"));
+    assert_eq!(u.get(&format!("{base}/pos")).await["session"]["next_receipt"], 1);
+    // A changed price list cannot change what was already charged on this quote.
+    u.put(&format!("{base}/price-lists/{}", id(&list)), json!({"name":"Wholesale","percent":"0"})).await;
+    sale["preview"] = json!(false);
+    sale["payments"] = json!([{"method":"card","amount":"840"}]);
+    sale["quote"] = quote["quote"].clone();
+    let mut altered = sale.clone();
+    altered["lines"][0]["quantity"] = json!("11");
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(altered)).await;
+    assert_eq!(err["error"], "quote_changed");
+    let paid = u.post(&sales, sale).await;
+    assert_eq!(d(&paid["document"]["totals"]["tax_inclusive"]), dec("840"));
+    assert_eq!(d(&paid["document"]["totals"]["tax_total"]), dec("40"));
+    check_books(u, &base, &today().to_string(), "Quantity priced sale", Expect::default()).await;
+}
+
+#[tokio::test]
+async fn offline_receipt_keeps_the_tax_charged_at_the_till() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
+    sale["customer_id"] = Value::Null;
+    sale["offline"] = json!({"seq":1,"sold_at":fiscenvo::rfc3339(time::OffsetDateTime::now_utc())});
+    sale["lines"][0]["unit_price"] = json!("100");
+    sale["lines"][0]["tax_category"] = json!("S");
+    let mut changed = u.get(&item).await;
+    changed["tax_category"] = json!("Z");
+    u.put(&item, changed).await;
+    let paid = u.post(&sales, sale.clone()).await;
+    assert_eq!(d(&paid["document"]["totals"]["tax_total"]), dec("5"));
+    assert_eq!(d(&paid["change"]), Decimal::ZERO);
+    assert!(!paid["conflicts"].as_array().unwrap().is_empty());
+    let mut forged = sale;
+    forged["client_id"] = json!(uuid::Uuid::now_v7());
+    forged["offline"]["seq"] = json!(2);
+    forged["lines"][0]["tax_category"] = json!("E");
+    forged["lines"][0]["exemption_code"] = json!("DL8.46.2");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &sales, Some(forged)).await;
+    assert_eq!(err["fields"]["lines.0.tax_category"], "invalid");
+    check_books(u, &base, &today().to_string(), "Offline tax snapshot", Expect::default()).await;
+}
+
+#[tokio::test]
+async fn refund_retries_require_the_same_original_and_payload() {
+    let Some((mut co, _, mut order)) = shop().await else { return };
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    let a = u.post(&sales, order.clone()).await;
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    let b = u.post(&sales, order).await;
+    let refund = |s: &Value| format!("{sales}/{}/refund", id(&s["document"]));
+    let body = json!({"lines":[{"line":0,"quantity":"1"}],"method":"cash","client_id":uuid::Uuid::now_v7()});
+    let recorded = u.post(&refund(&a), body.clone()).await;
+    let replayed = u.post(&refund(&a), body.clone()).await;
+    assert_eq!(recorded["document"]["id"], replayed["document"]["id"]);
+    let mut changed = body.clone();
+    changed["method"] = json!("card");
+    for (sale, request) in [(&b, body.clone()), (&a, changed)] {
+        let err = u.fails(StatusCode::CONFLICT, "POST", &refund(sale), Some(request)).await;
+        assert_eq!(err["error"], "sale_conflict");
+    }
+    let mut new = body;
+    new["client_id"] = json!(uuid::Uuid::now_v7());
+    let other = u.post(&refund(&b), new).await;
+    assert_ne!(other["document"]["id"], recorded["document"]["id"]);
+}
+
+#[tokio::test]
+async fn a_sale_retry_cannot_move_to_the_reopened_register() {
+    let Some((mut co, first, mut order)) = shop().await else { return };
+    let pos = co.p("pos");
+    let sales = format!("{pos}/sales");
+    let u = &mut co.owner;
+    order["session_id"] = json!(first);
+    let a = u.post(&sales, order.clone()).await;
+    u.post(&format!("{pos}/sessions/{first}/close"), json!({"counted":"105"})).await;
+    u.post(&format!("{pos}/sessions"), json!({"float":"0","device":"front"})).await;
+    let replayed = u.post(&sales, order.clone()).await;
+    assert_eq!(a["document"]["id"], replayed["document"]["id"]);
+    assert_eq!(u.get(&pos).await["session"]["next_receipt"], 1);
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    u.fails(StatusCode::CONFLICT, "POST", &sales, Some(order)).await;
+    assert_eq!(u.get(&pos).await["session"]["next_receipt"], 1);
+}
+
+#[tokio::test]
+async fn online_sale_honours_the_receipt_number_reserved_by_the_device() {
+    let Some((mut co, session, mut sale)) = shop().await else { return };
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    sale["session_id"] = json!(session);
+    sale["receipt_seq"] = json!(2);
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(sale.clone())).await;
+    assert_eq!(err["error"], "out_of_order");
+    sale["receipt_seq"] = json!(1);
+    let first = u.post(&sales, sale.clone()).await;
+    assert!(!first["offline"].as_bool().unwrap());
+    assert_eq!(first["document"]["id"], u.post(&sales, sale.clone()).await["document"]["id"]);
+    sale["client_id"] = json!(uuid::Uuid::now_v7());
+    let err = u.fails(StatusCode::CONFLICT, "POST", &sales, Some(sale)).await;
+    assert_eq!(err["error"], "number_taken");
+}
+
+#[tokio::test]
+async fn split_refunds_return_every_fils_on_large_quantities() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
+    let mut tiny = u.get(&item).await;
+    tiny["price"] = json!("0.10");
+    u.put(&item, tiny).await;
+    sale["lines"][0]["quantity"] = json!("302");
+    sale["payments"][0]["amount"] = json!("31.71");
+    let sold = u.post(&format!("{base}/pos/sales"), sale.clone()).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
+    for (qty, total, tax) in [("1", "0.09", "0"), ("301", "31.62", "1.51")] {
+        let mut r = json!({"preview":true,"method":"cash","lines":[{"line":0,"quantity":qty}]});
+        let preview = u.post(&url, r.clone()).await;
+        assert_eq!(d(&preview["total"]), dec(total));
+        r["preview"] = json!(false);
+        let back = u.post(&url, r).await;
+        assert_eq!(d(&back["tenders"][0]["amount"]), dec(total));
+        assert_eq!(d(&back["document"]["totals"]["tax_total"]), dec(tax));
+    }
+    // Two positive portions of ten fils would both post zero VAT. Refuse the
+    // impossible split before any money is paid, but accept one credit for both.
+    let mut tiny = u.get(&item).await;
+    tiny["price"] = json!("0.05");
+    u.put(&item, tiny).await;
+    sale["lines"][0]["quantity"] = json!("2");
+    sale["client_id"] = json!(uuid::Uuid::now_v7());
+    sale["payments"][0]["amount"] = json!("0.11");
+    let sold = u.post(&format!("{base}/pos/sales"), sale).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
+    for preview in [true, false] {
+        let partial = json!({"preview":preview,"method":"cash","lines":[{"line":0,"quantity":"1"}]});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &url, Some(partial)).await;
+        assert_eq!(err["fields"]["lines"], "refund_together");
+    }
+    let full = u.post(&url, json!({"method":"cash","lines":[{"line":0,"quantity":"2"}]})).await;
+    assert_eq!(d(&full["tenders"][0]["amount"]), dec("0.11"));
+    assert_eq!(d(&full["document"]["totals"]["tax_total"]), dec("0.01"));
+    let t = check_books(u, &base, &today().to_string(), "All units returned", Expect::default()).await;
+    assert_eq!(t.get("4000"), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn foreign_returns_cannot_be_paid_in_dirham_points() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(&format!("{base}/pos/settings"),json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":true,
+        "currencies":[{"code":"USD","rate":"3.6725","date":today().to_string()}],"loyalty":{"earn":"1","value":"0.05"}})).await;
+    sale["currency"] = json!("USD");
+    let paid = u.post(&format!("{base}/pos/sales"), sale).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&paid["document"]));
+    for preview in [true, false] {
+        let r = json!({"preview":preview,"method":"loyalty","lines":[{"line":0,"quantity":"1"}]});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &url, Some(r)).await;
+        assert_eq!(err["fields"]["method"], "invalid");
+    }
+    let back = u.post(&url, json!({"method":"cash","lines":[{"line":0,"quantity":"1"}]})).await;
+    assert_eq!(back["document"]["currency"], "USD");
+    assert_eq!(d(&back["tenders"][0]["amount"]), d(&paid["document"]["totals"]["tax_inclusive"]));
+}
+
+async fn points_shop(earn: &str) -> Option<(Co, Value, String, Value)> {
+    let (mut co, _, sale) = shop().await?;
+    let settings = json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":true,
+        "loyalty":{"earn":earn,"value":"0.05","expiry_months":12}});
+    let url = co.p("pos/settings");
+    co.owner.put(&url, settings.clone()).await;
+    let points = co.p(&format!("pos/loyalty?customer={}", sale["customer_id"].as_str().unwrap()));
+    Some((co, sale, points, settings))
+}
+
+#[tokio::test]
+async fn points_spent_at_a_new_rate_release_the_carrying_amount() {
+    let Some((mut co, mut order, points, mut settings)) = points_shop("1").await else { return };
+    let base = co.base.clone();
+    let sales = co.p("pos/sales");
+    let u = &mut co.owner;
+    u.post(&sales, order.clone()).await;
+    let day = today().to_string();
+    let before =
+        check_books(u, &base, &day, "Earned at five fils", Expect { deposits: false, ..Default::default() }).await;
+    assert_eq!(before.get("2400"), dec("-5.25"));
+    settings["loyalty"]["value"] = json!("0.10");
+    u.put(&format!("{base}/pos/settings"), settings).await;
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    order["payments"] = json!([{"method":"loyalty","amount":"10.50"},{"method":"cash","amount":"94.50"}]);
+    u.post(&sales, order).await;
+    assert_eq!(d(&u.get(&points).await["points"]), dec("94"));
+    let after =
+        check_books(u, &base, &day, "Spent at ten fils", Expect { deposits: false, ..Default::default() }).await;
+    assert_eq!(after.get("2400"), dec("-9.40"), "only the 94 newly issued points remain");
+}
+
+#[tokio::test]
+async fn partial_returns_take_back_the_cumulative_points_earned() {
+    let Some((mut co, mut order, points, _)) = points_shop("0.01").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    order["lines"][0]["quantity"] = json!("4");
+    order["lines"][0]["discount_percent"] = json!("75");
+    let sale = u.post(&format!("{base}/pos/sales"), order).await;
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ONE);
+    let path = format!("{base}/pos/sales/{}/refund", id(&sale["document"]));
+    for _ in 0..4 {
+        u.post(&path, json!({"method":"cash","lines":[{"line":0,"quantity":"1"}]})).await;
+    }
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ZERO);
+    let t = check_books(u, &base, &today().to_string(), "All points returned", Expect::default()).await;
+    assert_eq!(t.get("2400"), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn pending_cash_returns_reserve_the_points_they_withdraw() {
+    let Some((mut co, mut order, points, _)) = points_shop("1").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let sales = format!("{base}/pos/sales");
+    let sale = u.post(&sales, order.clone()).await;
+    let path = format!("{sales}/{}/refund", id(&sale["document"]));
+    let body = json!({"method":"cash","lines":[{"line":0,"quantity":"1"}],"client_id":uuid::Uuid::now_v7()});
+    let credit = u.post(&path, body.clone()).await;
+    // The register saved the credit note but has not finished issuing it yet.
+    sqlx::query("UPDATE invoices SET status='draft', number=NULL WHERE id=$1::uuid")
+        .bind(id(&credit["document"]))
+        .execute(&co.db)
+        .await
+        .unwrap();
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ZERO);
+    order["client_id"] = json!(uuid::Uuid::now_v7());
+    order["payments"] = json!([{"method":"loyalty","amount":"5.25"},{"method":"cash","amount":"99.75"}]);
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &sales, Some(order)).await;
+    assert_eq!(err["fields"]["payments"], "loyalty_balance");
+    u.post(&path, body).await;
+    let t = check_books(u, &base, &today().to_string(), "Resumed points withdrawal", Expect::default()).await;
+    assert_eq!(t.get("2400"), Decimal::ZERO);
+}
+
+async fn marketplace_sale(u: &mut User, base: &str, buyer: &Value, notes: &str) -> String {
+    let path = format!("{base}/invoices");
+    let draft = u.post(&path,json!({"customer_id":buyer, "issue_date":"2026-03-01", "notes":notes,
+        "lines":[{"description":"Delivery","quantity":"1","item_type":"S","unit_code":"C62","unit_price":"100","tax_category":"S"}]})).await;
+    let url = format!("{path}/{}", id(&draft));
+    u.post(&format!("{url}/issue"), json!({})).await;
+    url
+}
+
+#[tokio::test]
+async fn order_money_follows_only_a_unique_marketplace_order() {
+    let Some((mut co, _, cart)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let buyer = &cart["customer_id"];
+    let right = marketplace_sale(u, &base, buyer, "Amazon.ae order ABC-123 (id ABC-123).").await;
+    let unrelated = marketplace_sale(u, &base, buyer, "Reference ABC-123").await;
+    let other = marketplace_sale(u, &base, buyer, "noon order ABC-123").await;
+    let one = marketplace_sale(u, &base, buyer, "Amazon.ae order XY-789").await;
+    let two = marketplace_sale(u, &base, buyer, "Amazon.ae order XY-789").await;
+    let import = u
+        .post(
+            &format!("{base}/marketplaces/import"),
+            json!({
+                "marketplace":"amazon","orders_invoiced":true,"reference":"AA1",
+                "rows":[{"date":"2026-03-03","kind":"sale","order":"ABC-123","amount":"105"},
+                        {"date":"2026-03-03","kind":"sale","order":"XY-789","amount":"105"}],
+                "payouts":[{"date":"2026-03-04","amount":"210"}]
+            }),
+        )
+        .await;
+    assert_eq!(u.get(&right).await["payment_status"], "paid");
+    for path in [unrelated, other, one, two] {
+        assert!(u.get(&path).await["payments"].as_array().unwrap().is_empty());
+    }
+    let s = &import["settlement"];
+    assert_eq!(s["payments"], 1);
+    assert_eq!(d(&s["unbooked"]), dec("105"));
+    let tb = check_books(u, &base, "2026-03-31", "Matched marketplace orders", Expect::default()).await;
+    assert_eq!(tb.get("1160"), dec("105"));
+}
+
+#[tokio::test]
+async fn fee_credit_uses_the_linked_expense_and_its_recovery() {
+    let Some((mut co, _, _)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let fees = |date: &str, amount: &str, vat: &str| {
+        json!({
+            "marketplace":"noon","reference":date,"supplier_trn":"100234567800003",
+            "rows":[{"date":date,"kind":"fee","amount":amount},{"date":date,"kind":"fee_vat","amount":vat}]
+        })
+    };
+    let uri = format!("{base}/marketplaces/import");
+    let mut january = fees("2026-01-05", "-100", "-5");
+    january["fee_invoice"] = json!("NF-1");
+    let booked = u.post(&uri, january).await;
+    let expense = &booked["settlement"]["documents"][0]["id"];
+    u.post(&uri, fees("2026-02-05", "-100", "-5")).await;
+    let mut credit = fees("2026-03-05", "100", "5");
+    let mut ambiguous = credit.clone();
+    ambiguous["reference"] = json!("unallocated");
+    credit["fee_expense_id"] = expense.clone();
+    let preview = format!("{base}/marketplaces/preview");
+    let plan = u.post(&preview, credit.clone()).await;
+    assert_eq!(plan["recoverable"], true);
+    assert_eq!(&plan["documents"][0]["original"], expense);
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &uri, Some(ambiguous)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "required");
+    // A previous import's fee belongs to the legal supplier on that invoice.
+    let mut different_supplier = credit.clone();
+    different_supplier["supplier_trn"] = json!("100234567801003");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &preview, Some(different_supplier)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "invalid");
+    let saved = u.post(&uri, credit.clone()).await;
+    let note = &saved["settlement"]["documents"][0];
+    let actual = u.get(&format!("{base}/expenses/{}", id(note))).await;
+    assert_eq!(actual["original_document"], "NF-1");
+    assert_eq!(d(&actual["totals"]["recoverable_vat_aed"]), dec("-5"));
+    assert_eq!(u.post(&uri, credit.clone()).await["duplicate"], true);
+    credit["reference"] = json!("over-credit");
+    u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &uri, Some(credit)).await;
+    let t = check_books(u, &base, "2026-03-31", "Marketplace supplier credit", Expect::default()).await;
+    assert_eq!(t.get("1300"), Decimal::ZERO);
+
+    // VAT of 1,000.02 recovered at 50% is 500.01. Both partial credits
+    // have an odd number of fils, so rounding their VAT independently takes back 500.02.
+    let mut charge = fees("2026-03-10", "-20000.40", "-1000.02");
+    charge["fee_invoice"] = json!("NF-3");
+    let booked = u.post(&uri, charge).await;
+    let fee_id = id(&booked["settlement"]["documents"][0]);
+    let fee_path = format!("{base}/expenses/{fee_id}");
+    let mut partial = u.get(&fee_path).await;
+    partial["recoverable_percent"] = json!("50");
+    let partial = u.put(&fee_path, partial).await;
+    assert_eq!(d(&partial["totals"]["recoverable_vat_aed"]), dec("500.01"));
+    for (date, net, vat, reversed) in
+        [("2026-03-11", "0.20", "0.01", "-0.01"), ("2026-03-12", "20000.20", "1000.01", "-500.00")]
+    {
+        let mut note = fees(date, net, vat);
+        note["fee_expense_id"] = json!(fee_id);
+        let saved = u.post(&uri, note).await;
+        let key = id(&saved["settlement"]["documents"][0]);
+        let credit = u.get(&format!("{base}/expenses/{key}")).await;
+        assert_eq!(d(&credit["totals"]["recoverable_vat_aed"]), dec(reversed));
+    }
+    let trial = check_books(u, &base, "2026-03-31", "Split fee credits", Expect::default()).await;
+    assert_eq!(trial.get("1300"), Decimal::ZERO);
+
+    // Independent platforms without a TRN can both use the generic importer.
+    let mut small = fees("2026-04-04", "-200", "-10");
+    small["marketplace"] = json!("other");
+    small["supplier_name"] = json!("First Marketplace");
+    small["supplier_trn"] = Value::Null;
+    u.post(&uri, small).await;
+    let mut independent = fees("2026-04-06", "200", "10");
+    independent["marketplace"] = json!("other");
+    independent["supplier_name"] = json!("Second Marketplace");
+    independent["supplier_trn"] = Value::Null;
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &preview, Some(independent)).await;
+    assert_eq!(err["fields"]["fee_expense_id"], "required");
+}
+
+#[tokio::test]
+async fn resumed_settlement_counts_only_the_money_actually_collected() {
+    let Some((mut co, _, cart)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let invoice = marketplace_sale(u, &base, &cart["customer_id"], "Amazon.ae order ABC-123").await;
+    let report = json!({"marketplace":"amazon","reference":"PAYOUT-34","orders_invoiced":true,
+       "rows":[{"date":"2026-03-03","kind":"sale","order":"ABC-123","amount":"105"}],
+       "payouts":[{"date":"2026-03-04","amount":"105"}]});
+    let uri = format!("{base}/marketplaces/import");
+    // A competing invoice edit commits after the plan is saved but before the payment can post.
+    let mut gate = co.db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "UPDATE invoices SET updated_at=updated_at+interval '1 second' WHERE id=$1::uuid RETURNING pg_backend_pid()",
+    )
+    .bind(invoice.rsplit('/').next().unwrap())
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let (interrupted, ()) = tokio::join!(u.call("POST", &uri, Some(report.clone())), async {
+        crate::common::wait_behind(&co.db, holder, 1).await;
+        gate.commit().await.unwrap();
+    });
+    assert_eq!(interrupted.0, StatusCode::CONFLICT);
+    u.post(&format!("{invoice}/payments"), json!({"date":"2026-03-02","amount":"105","method":"30"})).await;
+    let done = u.post(&uri, report.clone()).await;
+    let s = &done["settlement"];
+    assert_eq!(s["payments"], 0);
+    assert_eq!(d(&s["unbooked"]), dec("105"));
+    assert_eq!(d(&s["left"]), dec("-105"));
+    assert_eq!(u.post(&uri, report).await["settlement"]["payments"], 0);
+    let b = check_books(u, &base, "2026-03-31", "Independent settlement", Expect::default()).await;
+    assert_eq!(b.get("1160"), Decimal::ZERO);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

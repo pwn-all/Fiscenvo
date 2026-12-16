@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::{Deduction, Employee, Run, RunData, gratuity, loans, month_bounds, new_line, unpaid_days};
 use crate::AppState;
 use crate::calc::round2;
-use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::company::{CompanyCtx, Role, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::pdf::bi;
 use crate::validate::{self as v, Errors, Input};
@@ -43,6 +43,11 @@ pub struct Settlement {
     pub gratuity: Decimal,
     pub leave_days: Decimal,
     pub leave_pay: Decimal,
+    /// Attendance at drafting, including when a contractual balance was entered instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave_balance: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already_encashed: Option<Decimal>,
     pub notice_days: u32,
     /// The worker left without serving the notice: its pay is deducted (`notice_pay` is then 0).
     pub notice_by_worker: bool,
@@ -56,6 +61,15 @@ pub struct Settlement {
 impl Settlement {
     pub fn last_day(&self) -> Date {
         v::parse_date(&self.last_day).expect("validated settlement")
+    }
+
+    pub(super) fn pension(&self, employee: &Employee) -> Option<super::pension::Contribution> {
+        if self.salary_days == 0 {
+            return None;
+        }
+        let last = self.last_day();
+        let start = last - Duration::days(i64::from(self.salary_days) - 1);
+        employee.data.pension.as_ref()?.for_salary(&employee.data, start, last, last)
     }
 
     /// Art. 53: within 14 days of the contract's end.
@@ -144,30 +158,26 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     crate::filings::ensure_unlocked(&st.db, ctx.id, last).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // One settlement per employee: a second request waits here, then sees the first one's.
-    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
+    super::lock_employee(&mut tx, ctx, id).await?;
     let runs = super::load_runs(st, ctx).await?;
     if runs.iter().any(|r| r.data.settlement.as_ref().is_some_and(|s| s.employee_id == id)) {
         return Err(AppError::conflict("settlement_exists", "This employee already has a final settlement"));
     }
-    let leave_days = match req.leave_days {
-        Some(d) => d,
-        None => match crate::attendance::annual_balance(st, ctx, &e, last).await? {
-            Some(d) => d.max(Decimal::ZERO),
-            None => return Err(AppError::field("leave_days", "required")),
-        },
-    };
+    let balance = crate::attendance::annual_balance(st, ctx, &e, last).await?;
+    let leave_days = req
+        .leave_days
+        .or_else(|| balance.map(|d| d.max(Decimal::ZERO)))
+        .ok_or_else(|| AppError::field("leave_days", "required"))?;
     let terms = super::provisions::Terms::load(st, ctx).await?;
-    let s = compute(&e, &runs, &req, last, joining, leave_days, &terms);
+    let mut s = compute(&e, &runs, &req, last, joining, leave_days, &terms);
+    s.leave_balance = balance;
     let first = month_bounds(last).0;
     let mut line = new_line(&e, joining.max(first), last, &terms);
-    (line.pension, line.scheme) = (None, None);
+    line.pension = s.pension(&e);
+    line.scheme = None;
     line.paid_fixed = Some(s.salary);
     line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket;
-    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id);
+    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id, last);
     if s.notice_by_worker && s.notice_days > 0 {
         let note = Some(format!("Notice not served: {} days (Art. 43)", s.notice_days));
         line.deduction_items.push(Deduction {
@@ -183,7 +193,7 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         return Err(AppError::field("deductions", "exceeds_pay"));
     }
     let data = RunData { lines: vec![line], settlement: Some(s), ..Default::default() };
-    if runs.iter().any(|r| r.month == first && r.status != "draft" && super::overlaps_salary(r, &data)) {
+    if runs.iter().any(|r| r.status != "draft" && super::overlaps_salary(r, &data)) {
         return Err(AppError::field("salary_days", "paid_by_run"));
     }
     let run_id = Uuid::now_v7();
@@ -232,6 +242,8 @@ fn compute(
         gratuity,
         leave_days: round2(leave_days),
         leave_pay: days_of(e.data.basic, leave_days),
+        leave_balance: None,
+        already_encashed: Some(encashed(runs, e.id)),
         notice_days: req.notice_days,
         notice_by_worker: req.notice_by_worker,
         notice_pay: if req.notice_by_worker { round2(Decimal::ZERO) } else { notice },
@@ -241,14 +253,39 @@ fn compute(
     }
 }
 
+fn encashed(runs: &[Run], id: Uuid) -> Decimal {
+    runs.iter()
+        .filter(|r| r.status != "draft")
+        .flat_map(|r| &r.data.lines)
+        .filter(|l| l.employee_id == id)
+        .filter_map(|l| l.leave_encashment.as_ref().map(|x| x.days))
+        .sum()
+}
+
+/// Recheck under the employee lock. Never silently change reviewed pay (Art. 29(9)).
+pub(super) async fn check_leave(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settlement,
+    employee: &Employee,
+    runs: &[Run],
+) -> AppResult<()> {
+    let current = crate::attendance::annual_balance(st, ctx, employee, s.last_day()).await?;
+    let changed = match s.already_encashed {
+        Some(paid) => paid != encashed(runs, employee.id) || s.leave_balance != current,
+        // A draft made before the balance was recorded cannot prove a manual override.
+        None => current.is_some_and(|days| s.leave_days > days.max(Decimal::ZERO)),
+    };
+    if changed {
+        return Err(AppError::conflict("leave_balance_changed", "Check unused leave and recreate the settlement"));
+    }
+    Ok(())
+}
+
 /// Approval ends the employment on the settlement's last day (People and Payroll show the leaver).
 pub(super) async fn end_employment(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Settlement) -> AppResult<()> {
-    let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(s.employee_id)
-        .bind(ctx.id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let mut data: super::EmployeeData = open_doc(&ctx.dek, "employees", s.employee_id, &enc)?;
+    let mut data = super::lock_employee(conn, ctx, s.employee_id).await?;
+    data.preserve_service();
     match data.end_date.as_deref() {
         Some(end) if end == s.last_day => return Ok(()),
         Some(_) => {
@@ -387,6 +424,9 @@ async fn statement(
         (String::new(), String::new()),
     ];
     rows.extend(entitlements(s));
+    if let Some(p) = &l.pension {
+        rows.push((bi("Pension contribution", "مساهمات التقاعد"), format!("- {}", aed(p.employee))));
+    }
     for d in &l.deduction_items {
         let what = match d.kind.as_str() {
             "loan" => bi("Loan recovered", "القرض المسترد"),

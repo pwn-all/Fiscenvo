@@ -139,6 +139,12 @@ async fn payroll_register_import() {
     // --- Re-importing the month replaces the draft (with employer costs this time) -------------------
     go["rows"][1]["employer_costs"] = json!("300");
     go["rows"][1]["person_id"] = json!("98765432109876");
+    assert_eq!(ceo.call("POST", &import, Some(go.clone())).await.0, StatusCode::CONFLICT);
+    go["dry_run"] = json!(true);
+    go["expected_run"] = ceo.ok("POST", &import, Some(go.clone())).await["expected_run"].clone();
+    assert_eq!(go["expected_run"]["id"], r["id"]);
+    assert_eq!(go["expected_run"]["updated_at"], r["updated_at"]);
+    go["dry_run"] = json!(false);
     let again = ceo.ok("POST", &import, Some(go.clone())).await;
     assert_eq!(
         (again["replaced"].as_bool(), again["new_employees"].as_i64()),
@@ -149,7 +155,7 @@ async fn payroll_register_import() {
     assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs"), None).await.as_array().unwrap().len(), 1);
 
     // --- Approved: the usual WPS file and ledger postings; a further import is refused ---------------
-    ceo.ok("POST", &format!("{base}/payroll/runs/{run_id}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{run_id}")).await;
     let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{run_id}/sif"), None).await;
     let content = sif["content"].as_str().unwrap();
     assert!(

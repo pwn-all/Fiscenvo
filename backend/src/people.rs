@@ -413,7 +413,7 @@ pub fn creates_cycle(managers: &HashMap<Uuid, Option<Uuid>>, id: Uuid, manager: 
 }
 
 /// The org chart: each person (`(id, manager, card)`) under their manager; people whose manager is unknown
-/// are at the top. Anyone left over (a loop written by two saves at once) is put at the top too.
+/// are at the top. Anyone left over from an older loop is put at the top too.
 pub fn org_tree(people: &[(Uuid, Option<Uuid>, Value)]) -> Vec<Value> {
     let ids: HashSet<Uuid> = people.iter().map(|p| p.0).collect();
     let mut seen = HashSet::new();
@@ -513,23 +513,13 @@ pub async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Setting
     })
 }
 
-/// Validates a profile for employee `id` (`None`: a new one) against everyone else: a manager that exists
-/// and closes no loop, a login that is a member here and linked to nobody else.
+/// Check personal details and the login link. The manager is checked when writing the profile.
 pub(crate) async fn check_profile(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, p: &ProfileIn) -> AppResult<()> {
     let mut d = EmployeeData::default();
     p.apply(&mut d);
     let mut e = Errors::default();
     d.check_person(&mut e);
     p.hr.check(v::parse_date(&d.joining_date), &mut e);
-    if let Some(m) = p.hr.manager_id {
-        let managers: HashMap<Uuid, Option<Uuid>> =
-            load_all(st, ctx).await?.into_iter().map(|x| (x.id, x.hr.manager_id)).collect();
-        if !managers.contains_key(&m) {
-            e.add("manager_id", "not_found");
-        } else if id.is_some_and(|me| creates_cycle(&managers, me, m)) {
-            e.add("manager_id", "cycle");
-        }
-    }
     // The login link decides whose record self-service and the clock show: for an API token a settings change,
     // as `PUT attendance/people/:id` is (integrations.rs).
     let linked: Option<Uuid> = match id {
@@ -581,6 +571,30 @@ pub(crate) async fn store_profile(
     id: Option<Uuid>,
     p: &ProfileIn,
 ) -> AppResult<Person> {
+    if let Some(manager) = p.hr.manager_id {
+        // Manager links are sealed. Read the chart under ordered locks before locking a single
+        // profile, in the same order as payroll. A concurrent change is visible after waiting.
+        let rows = sqlx::query("SELECT id,hr_enc FROM employees WHERE company_id=$1 ORDER BY id FOR UPDATE")
+            .bind(ctx.id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let mut managers = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let key: Uuid = row.get("id");
+            let hr: Option<Vec<u8>> = row.get("hr_enc");
+            let parent = hr
+                .map(|h| open_doc::<HrData>(&ctx.dek, "employees-hr", key, &h))
+                .transpose()?
+                .and_then(|h| h.manager_id);
+            managers.insert(key, parent);
+        }
+        if !managers.contains_key(&manager) {
+            return Err(AppError::field("manager_id", "not_found"));
+        }
+        if id.is_some_and(|me| creates_cycle(&managers, me, manager)) {
+            return Err(AppError::field("manager_id", "cycle"));
+        }
+    }
     let existing = id.is_some();
     let (id, mut data) = match id {
         Some(id) => {
@@ -595,6 +609,7 @@ pub(crate) async fn store_profile(
         }
         None => (Uuid::now_v7(), EmployeeData::default()),
     };
+    data.preserve_service();
     p.apply(&mut data);
     if existing {
         // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).

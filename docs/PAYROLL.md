@@ -38,8 +38,8 @@ offboarding links to the [final settlement](#final-settlement) for the last work
 4. **Mark as paid** with the payment date, or match the WPS transfer on the bank statement to the run
    ([BANK.md](BANK.md#payroll-runs-and-returned-salaries)).
 
-Only draft runs can be edited or deleted. Employees who appear in a run, or who have attendance or leave
-records, cannot be deleted; set their last working day instead.
+Only draft runs can be edited or deleted. Employees with any run, loan, advance, attendance or leave
+record cannot be deleted. Set their last working day instead.
 
 **Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
 pay (variable pay), unpaid leave and absence (unpaid leave days, in the WPS file) and half-pay sick days
@@ -110,7 +110,9 @@ without interest.
   instalment withheld is salary cost on the payment date.
 - The balance is the amount less the instalments of approved and paid runs; `GET /payroll/loans?employee_id=`
   is the employee's statement (each loan, its instalments and the balance). The final settlement deducts what
-  is left in full.
+  is left in full for loans already paid out by the last working day (Art. 51(7)). Approval rechecks
+  the payout date and, for regular runs, the first recovery month (`422 …loan_id: not_due`). Neither a
+  manual salary payment nor a bank match can recover an advance before disbursement.
 - A loan an approved run recovered from keeps its terms (`409 loan_recovered`); its consent and note stay
   editable. A loan any run takes instalments of cannot be deleted (`409 loan_in_run`), nor an employee with
   loans (`409 employee_has_loans`). Dates in closed periods are refused (`409 period_locked`).
@@ -135,8 +137,12 @@ share is deducted from pay, the employer's share is a cost, the government's sha
 
 - **Contribution salary**: the salary registered with the fund (set from the January salary each year,
   Decree-Law 57/2023 Art. 10(2)), or the fixed pay components chosen (all by default), raised to the floor and
-  capped. Joiners and leavers pay for their days in the month, and nothing is due before the day first
-  insured; unpaid leave does not reduce it.
+  capped. For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
+  counts a partial month in full. [Law 7/1999, Art. 10(b)](https://gpssa.gov.ae/pages/en/laws-and-regulations/chapter-two-rules-calculation-subscriptions-article-10)
+  counts the joining month in full and excludes a partial final month. Other funds use insured days in the month.
+  Unpaid leave does not reduce the salary base. If the settlement pays the last salary days, it carries their
+  share of the contribution. Earlier days on the regular run carry the remainder. A settlement without salary
+  days makes no second deduction. Where pension details changed, recreate the draft before approval.
 - **Rates** can be overridden per employee (the Cabinet may change them).
 - Example: an Emirati first insured in 2024 with a contribution salary of AED 10,000: AED 1,100 deducted,
   AED 1,250 booked as the employer's cost, AED 250 paid by the government (shown, not booked).
@@ -195,7 +201,9 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   covered them first, recreate the overlapping regular draft (`409 salary_paid_by_settlement`).
   The new run excludes the final days already covered. For a leaver earning AED 6,000 through 15 April,
   a settlement covering 15 days pays AED 3,000 and leaves the employee off April payroll. A settlement
-  covering only five days leaves the earlier ten on payroll.
+  covering only five days leaves the earlier ten on payroll. Approval also checks service dates across
+  months. Recreate a draft if an employee left earlier or their joining date moved past the start of the line.
+  A settlement cannot precede a later month of approved salary.
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans
@@ -270,7 +278,10 @@ share (pro rata for part months) into 2340 Air ticket provision against 6340 Air
 paid with a run (`lines[].air_ticket`) comes out of 2340. A ticket of 2,400 every 12 months accrues 200 a month; paying
 it in the twelfth month clears 2340. The Labour Law itself owes only the ticket home at the end (Art. 13(12)).
 
-**Final settlement.** The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
+**Final settlement.** Approval rechecks unused leave and days already encashed, including when a contractual
+balance was entered manually. If either changed, check the balance and recreate the draft
+(`409 leave_balance_changed`). Once settled, the paid leave is included in Attendance's encashed days
+and a regular run cannot encash leave again. The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
 the difference is the settlement's cost (or release) in 6330 and 6340. Employees whose provisions no approval measured
 (runs approved before these provisions, or no Attendance) settle as before: leave in 6300, the ticket in 6400.
 
@@ -327,12 +338,16 @@ wage due counts as unpaid.
   loan instalments are left out; `under_85_lawful`: below it only when they count. Readings of how lawful
   deductions count differ, so both are shown, and the approval answer lists them as `warnings`.
 - **Bell**: owners and admins who reach payroll see wages due within 3 days, or late, while the month's regular run
-  is not paid (once the company runs payroll here, for months with someone employed), and final settlements due
+  is not paid (once the company runs payroll here, for months with outstanding regular pay), and final settlements due
   within 3 days or late.
+  The calendar and bell exclude days covered by an approved or paid final settlement from regular
+  pay. The calendar counts workers still needing regular pay, or the workers on the approved run.
+  A partial settlement leaves the earlier days due. Unpaid settlements keep their own deadlines.
 - **Email**: the hourly housekeeping emails owners and admins three days before payday and on payday while the
   month's run is not paid (companies that ran payroll in the last three months), and once for each settlement 3
   days before its due date. It holds no company key: the email is built from the runs' plaintext month, kind,
-  status and due date and names no one and no amount; each stage is sent once (`payroll_reminders`).
+  status and due date and names no one and no amount. Without a run it can only ask to check any
+  remaining wages. Each stage is sent once (`payroll_reminders`).
 - **WPS calendar** (`GET /payroll/wps-compliance?year=`): per month the due date, the run's status, payment date,
   days late or overdue and the workers below 85%; the year's settlements likewise. Months before the first
   regular run are not counted as overdue. When the bank was asked for the ministry's WPS status ([Through the
@@ -452,12 +467,27 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    it, create the WPS file and mark it as paid exactly as for any other run. The ledger postings are
    the same.
 
-Re-importing a month replaces its draft run. If the run is already approved or paid, the import is
+Checking the register returns `expected_run` with the month, draft ID and revision. With no draft, the ID
+and revision are null. Repeat that object on import. A new, deleted or edited draft requires a fresh
+preview (`409 run_changed`). Clients omitting it can only import into an empty month.
+If the run is already approved or paid, the import is
 refused (`409 run_locked`). Approving, editing or marking a run paid checks that it is still in the
 state it was read in: if an import replaced the draft meanwhile, the action fails with
 `409 run_changed` instead of approving the new draft unseen. Nothing is written when a row has a problem. Importing and saving presets
 need the Owner or Admin role and are recorded in the audit log (`payroll.imported`,
 `payroll.import_presets_saved`).
+
+Each imported row covers that employee's attendance for the register month. Reconcile timesheets in
+the external payroll system before importing. Other employees and months remain eligible for arrears.
+
+The register's deductions and employer costs are aggregate amounts, including any external pension
+contributions. Saving edits to an imported draft keeps those amounts without calculating local pension or
+savings-scheme contributions on top. The aggregate alone cannot identify individual fund contributions.
+At approval the service history still records when a pension replaced gratuity or a savings scheme
+started. For the [alternative scheme](https://uaelegislation.gov.ae/en/legislations/2309) the provision
+keeps only the gratuity earned before enrolment, valued at that date's basic wage (Cabinet Resolution
+96/2023 Art. 5(3)). For example, an employee who joined on 1 January 2025 and enrolled on 1 January 2026
+at AED 9,000 basic keeps AED 6,300 of gratuity even if imported pay rises to AED 10,000.
 
 A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-service provision from
 the contractual basic pay (see below), and booking the provider's figure as well would double it. If
@@ -508,7 +538,10 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
   files → Payroll, linked to the run ([FILES.md](FILES.md#tax-archive)).
 - **Expense claims** paid with a run ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#with-a-payroll-run)) are not
   wages and stay out of the SIF and the run's net pay. The run lists them separately
-  (`reimbursements`, `totals.reimbursements`); marking the run paid marks them reimbursed and posts
+  (`reimbursements`, `totals.reimbursements`). Adding, moving or removing a reimbursement changes each
+  affected draft's revision. Review the revised totals before approving or replacing the draft.
+  A WPS bank match covers wages only. Match separate transfers
+  to their claims. Manually marking the run paid reimburses the outstanding claims and posts
   Dr 2210 Employee reimbursements payable, Cr the payment account on the payment date.
 
 **Sources:**
@@ -552,9 +585,17 @@ The **accounting provision** uses the same formula without the one-year minimum.
 first day, as IAS 19 expects. Each approved pay run re-measures it at the month end. Gratuity counts on
 the last basic wage, so after a pay cut the provision falls: the excess is released (Dr 2300, Cr 6310).
 
-**Not verified:** the official law text could not be retrieved (uaelegislation.gov.ae returned 403).
-The rules above match several secondary sources that quote the article. Other points:
-- The sources disagree on which sub-clause carries the two-year cap.
+Approval freezes the joining, leaving and pension coverage dates used by that run. Older approvals
+retain the service dates in force before the first subsequent edit. A correction in People or Payroll
+affects the live entitlement estimate immediately. The next open run posts the resulting difference.
+The as-of report shows the provision actually held in 2300 from approved runs through that date.
+
+A final settlement releases gratuity, leave and ticket provisions held on its posting date. A later
+month-end payroll cannot accrue them again for that leaver. On the same day regular payroll posts
+first. Previously approved pairs keep their original posting order.
+
+- [Decree-Law 33/2021, Article 51(2)–(6)](https://uaelegislation.gov.ae/en/legislations/1541/download#page=34)
+  sets the service rules, last basic wage and two-year cap.
 - Part-time work and the savings schemes: see [Part-time and temporary work](#part-time-and-temporary-work) and
   [End-of-service savings schemes](#end-of-service-savings-schemes).
 
@@ -602,19 +643,18 @@ All routes require Owner or Admin.
 | ------ | ---- | ------------- |
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
-| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
+| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown?, expected_run? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, expected_run: { month, id, updated_at }, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |
-| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
-| POST | `/api/companies/:cid/payroll/runs/:id/approve` | draft → approved |
+| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
-| POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested }]` |
+| POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested }]` |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
 | PUT | `/api/companies/:cid/payroll/runs/:id` | also `lines[].deduction_items: [{ kind, amount, loan_id?, note? }]` (every typed deduction; without it `deductions` is one `other` deduction) |
-| POST | `/api/companies/:cid/payroll/runs/:id/approve` | optional `{ minimum_wage_override: "reason" }`; answers the run with `warnings: [{ code: under_85 \| under_85_lawful, employee_id }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice) |
+| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| under_85_lawful, employee_id }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice) |
 | GET | `/api/companies/:cid/payroll/runs/:id/pension` | CSV of the run's pension contributions by scheme |
 | GET, POST | `/api/companies/:cid/payroll/loans?employee_id=` | Loan: `{ employee_id, kind: loan \| advance, date, amount, instalment, start_month: "YYYY-MM", paid_from?, consent_file?, note? }` → with `balance`, `recovered`, `recoveries` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
@@ -648,7 +688,7 @@ Assistant and MCP tools (Owner or Admin only):
 - `list_employees`;
 - `get_payroll_summary`;
 - `create_payroll_run`;
-- `approve_payroll_run` (critical, needs confirmation);
+- `approve_payroll_run` (critical, needs confirmation and the reviewed draft’s `updated_at` from `get_payroll_summary` or `create_payroll_run`);
 - `get_gratuity_estimate`;
 - `get_final_settlement`;
 - `create_final_settlement` (critical, needs confirmation).

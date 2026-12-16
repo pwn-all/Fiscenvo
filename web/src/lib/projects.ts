@@ -54,6 +54,7 @@ export type ProjectFx = { rate: string; short: string; rate_date: string };
 export type Project = ProjectData & { id: string; customer_name: string | null; figures: Figures; fx?: ProjectFx | null; created_at: string; updated_at: string };
 export type Member = { id: string; name: string };
 export type TimeEntry = {
+	updated_at: string;
 	id: string;
 	project_id: string;
 	project_name: string | null;
@@ -105,6 +106,12 @@ export function parseDuration(text: string): number | null {
 	if ((m = s.match(/^(\d{1,4})\s*m(in)?$/))) return Number(m[1]);
 	if ((m = s.match(/^(\d{1,2}(?:\.\d{1,2})?)\s*h?$/))) return Math.round(Number(m[1]) * 60);
 	return null;
+}
+
+/** A single purchase line can carry one effective project ("" for none). */
+export function purchaseProject(lines: { project_id?: string | null }[], header: string): string | null {
+	const project = lines[0]?.project_id || header;
+	return lines.every((l) => (l.project_id || header) === project) ? project : null;
 }
 
 /** Minutes as h:mm (0:45, 2:30). */

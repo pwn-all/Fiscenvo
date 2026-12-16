@@ -80,6 +80,9 @@ pub struct Receipt {
     pub vat_amount: Decimal,
     /// One of `VAT_DOCUMENTS`.
     pub vat_document: String,
+    /// Explicit standard-rate self-assessment. Ordinary receipts keep their original treatment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<String>,
     pub project_id: Option<Uuid>,
     /// What it was for.
     pub notes: Option<String>,
@@ -110,6 +113,7 @@ impl Default for Receipt {
             amount: Decimal::ZERO,
             vat_amount: Decimal::ZERO,
             vat_document: "none".into(),
+            treatment: None,
             project_id: None,
             notes: None,
             employee_benefit: None,
@@ -174,8 +178,29 @@ impl Receipt {
         if !VAT_DOCUMENTS.contains(&self.vat_document.as_str()) {
             e.add("vat_document", "invalid");
         }
+        if let Some(treatment) = &self.treatment {
+            if !matches!(treatment.as_str(), "reverse_charge" | "import_goods") {
+                e.add("treatment", "invalid");
+            }
+            if self.currency != "AED" && self.tax_exchange_rate.is_none() {
+                e.add("tax_exchange_rate", "required");
+            }
+            if !self.vat_amount.is_zero() {
+                e.add("vat_amount", "out_of_range");
+            }
+            if self.vat_document == "simplified" {
+                e.add("vat_document", "invalid");
+            }
+        }
         e.opt_text("notes", &self.notes, 500);
         e.finish()
+    }
+
+    fn check_registration(&self, registered: bool) -> AppResult<()> {
+        if self.treatment.is_some() && !registered {
+            return Err(AppError::field("treatment", "vat_registration_required"));
+        }
+        Ok(())
     }
 
     fn fx(&self) -> Decimal {
@@ -198,19 +223,26 @@ impl Receipt {
             let (b, on) = (self.employee_benefit.clone().unwrap_or_default(), v::parse_date(&self.date));
             on.is_some_and(|on| b.assess(on, None).is_ok())
         };
+        // VAT Decree-Law Art. 55(1)(a)(2)–(3): the retained import documents or service invoice
+        // support recovery, even when the foreign supplier has no UAE TRN.
+        let evidence = if self.treatment.is_some() {
+            self.vat_document == "full" && (self.currency == "AED" || self.tax_exchange_rate.is_some())
+        } else {
+            self.vat_amount > Decimal::ZERO
+                && self.supplier_country == "AE"
+                && self.supplier_trn.is_some()
+                && match self.vat_document.as_str() {
+                    "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
+                    "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
+                    _ => false,
+                }
+        };
         registered
-            && self.vat_amount > Decimal::ZERO
-            && self.supplier_country == "AE"
-            && self.supplier_trn.is_some()
+            && evidence
             && match self.category.as_str() {
                 "entertainment" | "vehicles" => false,
                 "employee_benefits" => benefit_ok(),
                 _ => true,
-            }
-            && match self.vat_document.as_str() {
-                "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
-                "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
-                _ => false,
             }
     }
 
@@ -218,9 +250,14 @@ impl Receipt {
     /// to them (2210) until reimbursed. VAT that cannot be recovered is part of the cost; a foreign
     /// seller's VAT is never UAE VAT, so it stays in the amount.
     pub fn expense(&self, number: &str, claimant: &str, registered: bool) -> ExpenseData {
-        let uae_vat = self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO;
-        let (net, vat) =
-            if uae_vat { (self.amount - self.vat_amount, self.vat_amount) } else { (self.amount, Decimal::ZERO) };
+        let (net, vat, treatment) = if let Some(kind) = &self.treatment {
+            // Decree-Law Arts. 3, 30 and 48: the registrant accounts for this tax separately.
+            (self.amount, expenses::self_assessed_vat(self.amount, &self.currency), kind.as_str())
+        } else if self.supplier_country == "AE" && self.vat_amount > Decimal::ZERO {
+            (self.amount - self.vat_amount, self.vat_amount, "standard")
+        } else {
+            (self.amount, Decimal::ZERO, "out_of_scope")
+        };
         let purpose = self.notes.as_deref().unwrap_or(&self.supplier_name);
         ExpenseData {
             date: self.date.clone(),
@@ -235,7 +272,7 @@ impl Receipt {
             exchange_rate: self.tax_exchange_rate.or(self.exchange_rate),
             net_amount: net,
             vat_amount: vat,
-            treatment: if uae_vat { "standard" } else { "out_of_scope" }.into(),
+            treatment: treatment.into(),
             recoverable_percent: if self.recoverable(registered) { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
             notes: Some(format!("Expense claim {number} by {claimant}")),
             payment_method: Some("employee".into()),
@@ -261,6 +298,13 @@ pub struct Decision {
     pub by_name: String,
     pub at: String,
     pub comment: Option<String>,
+}
+
+impl Decision {
+    /// New decisions carry the Gulf offset. Keep the date already posted for older UTC decisions.
+    fn day(&self) -> Option<Date> {
+        self.at.get(..10).and_then(v::parse_date)
+    }
 }
 
 /// How the claim was paid back.
@@ -305,6 +349,7 @@ struct Claim {
     claimant_name: Option<String>,
     status: String,
     payroll_run_id: Option<Uuid>,
+    in_draft: bool,
     doc: ClaimDoc,
     receipts: Vec<StoredReceipt>,
     created_at: OffsetDateTime,
@@ -378,8 +423,10 @@ struct Filter<'a> {
 // shortcut: lists stop at the newest 500 claims; page them when a company keeps more.
 async fn load(st: &AppState, ctx: &CompanyCtx, f: Filter<'_>, all: bool) -> AppResult<Vec<Claim>> {
     let rows = sqlx::query(
-        "SELECT c.id, c.number, c.claimant, u.name AS claimant_name, c.status, c.payroll_run_id, c.data, c.created_at, c.updated_at \
+        "SELECT c.id, c.number, c.claimant, u.name AS claimant_name, c.status, c.payroll_run_id, c.data, c.created_at, c.updated_at, \
+                COALESCE(r.status = 'draft', false) AS in_draft \
          FROM expense_claims c LEFT JOIN users u ON u.id = c.claimant \
+         LEFT JOIN payroll_runs r ON r.id = c.payroll_run_id AND r.company_id = c.company_id \
          WHERE c.company_id = $1 AND ($2::uuid IS NULL OR c.id = $2) AND ($3 OR c.claimant = $4) \
          AND ($5::uuid IS NULL OR c.payroll_run_id = $5) AND ($6::text IS NULL OR c.status = $6) \
          ORDER BY c.created_at DESC LIMIT 500",
@@ -421,6 +468,7 @@ async fn load(st: &AppState, ctx: &CompanyCtx, f: Filter<'_>, all: bool) -> AppR
                 claimant_name: r.get("claimant_name"),
                 status: r.get("status"),
                 payroll_run_id: r.get("payroll_run_id"),
+                in_draft: r.get("in_draft"),
                 doc: open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?,
                 receipts: receipts.remove(&id).unwrap_or_default(),
                 created_at: r.get("created_at"),
@@ -442,8 +490,8 @@ async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Claim>
 /// edit gets a conflict instead of being overwritten).
 async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: &str) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE expense_claims SET status = $3, data = $4, payroll_run_id = $5, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = $6",
+        "UPDATE expense_claims SET status = $3, data = $4, payroll_run_id = $5, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = $6 AND updated_at = $7",
     )
     .bind(c.id)
     .bind(ctx.id)
@@ -451,6 +499,7 @@ async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: 
     .bind(seal_doc(&ctx.dek, "expense_claims", c.id, &c.doc))
     .bind(c.payroll_run_id)
     .bind(from)
+    .bind(c.updated_at)
     .execute(conn)
     .await?;
     if done.rows_affected() == 0 {
@@ -561,7 +610,7 @@ async fn remove(
 /// claim that was submitted meanwhile.
 async fn lock_editable(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE expense_claims SET updated_at = now() WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'rejected')",
+        "UPDATE expense_claims SET updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'rejected')",
     )
     .bind(id)
     .bind(ctx.id)
@@ -584,6 +633,9 @@ struct ReceiptIn {
 async fn checked_receipt(st: &AppState, ctx: &CompanyCtx, mut r: Receipt) -> AppResult<Receipt> {
     r.normalize();
     r.validate()?;
+    if r.treatment.is_some() {
+        r.check_registration(registered(st, ctx).await?)?;
+    }
     // Active values only; none is required of the claimant (the purchase booked on approval checks them again).
     let mut e = Errors::default();
     crate::dimensions::check(&crate::dimensions::load(st, ctx).await?, &r.dims, "dims", None, &mut e);
@@ -726,7 +778,11 @@ async fn submit(
     let from = std::mem::replace(&mut c.status, "submitted".into());
     c.doc.submitted_at = Some(now());
     let mut tx = ctx.begin(&st.db).await?;
-    lock_editable(&mut tx, &ctx, id).await?;
+    sqlx::query("SELECT id FROM expense_claims WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
     // Counted under the claim's lock: a receipt deleted meanwhile is not counted.
     let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM expense_claim_receipts WHERE claim_id = $1")
         .bind(id)
@@ -749,6 +805,7 @@ async fn submit(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DecisionIn {
+    updated_at: Option<String>,
     comment: Option<String>,
 }
 
@@ -758,6 +815,7 @@ async fn decidable(
     ctx: &CompanyCtx,
     id: Uuid,
     approve: bool,
+    updated_at: Option<&str>,
     comment: &Option<String>,
 ) -> AppResult<Claim> {
     ctx.require(Role::Admin)?;
@@ -767,6 +825,10 @@ async fn decidable(
     }
     if !can_decide(ctx, &c) {
         return Err(AppError::conflict("own_claim", "Another admin or the owner must decide on your own claim"));
+    }
+    let seen = updated_at.ok_or_else(|| AppError::field("updated_at", "required"))?;
+    if seen != rfc3339(c.updated_at) {
+        return Err(AppError::conflict("claim_changed", "Reload the claim and review the current submission"));
     }
     let mut e = Errors::default();
     if approve {
@@ -778,18 +840,22 @@ async fn decidable(
     Ok(c)
 }
 
+fn decision_time(at: OffsetDateTime) -> String {
+    rfc3339(at.to_offset(time::macros::offset!(+4)))
+}
+
 fn decision(ctx: &CompanyCtx, approve: bool, comment: Option<String>) -> Decision {
     Decision {
         status: if approve { "approved" } else { "rejected" }.into(),
         by: ctx.auth.user_id,
         by_name: ctx.auth.name.clone(),
-        at: now(),
+        at: decision_time(OffsetDateTime::now_utc()),
         comment,
     }
 }
 
-fn comment_of(req: DecisionIn) -> Option<String> {
-    req.comment.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+fn comment_of(req: &DecisionIn) -> Option<String> {
+    req.comment.as_ref().map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
 }
 
 /// Books every receipt as an approved expense paid by the employee, moving its photo onto the
@@ -800,12 +866,13 @@ async fn approve(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    let comment = comment_of(req);
-    let mut c = decidable(&st, &ctx, id, true, &comment).await?;
+    let comment = comment_of(&req);
+    let mut c = decidable(&st, &ctx, id, true, req.updated_at.as_deref(), &comment).await?;
     let registered = registered(&st, &ctx).await?;
     let claimant = c.claimant_name.clone().unwrap_or_default();
     let mut booked = Vec::new();
     for r in &c.receipts {
+        r.data.check_registration(registered)?;
         let mut data = r.data.expense(&c.number, &claimant, registered);
         data.normalize();
         let date = data.validate()?;
@@ -817,7 +884,12 @@ async fn approve(
     let total: Decimal = c.receipts.iter().map(|r| r.data.total_aed()).sum();
     c.doc.fx_aed = total - booked.iter().map(|(_, d, _)| d.totals().total_aed).sum::<Decimal>();
     c.doc.total_aed = Some(total);
-    c.doc.decision = Some(decision(&ctx, true, comment.clone()));
+    let approval = decision(&ctx, true, comment.clone());
+    if !c.doc.fx_aed.is_zero() {
+        let day = approval.day().ok_or_else(|| AppError::field("date", "invalid"))?;
+        filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    }
+    c.doc.decision = Some(approval);
     c.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &c, "submitted").await?;
@@ -858,8 +930,8 @@ async fn reject(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    let comment = comment_of(req);
-    let mut c = decidable(&st, &ctx, id, false, &comment).await?;
+    let comment = comment_of(&req);
+    let mut c = decidable(&st, &ctx, id, false, req.updated_at.as_deref(), &comment).await?;
     c.doc.decision = Some(decision(&ctx, false, comment.clone()));
     c.status = "rejected".into();
     let mut tx = ctx.begin(&st.db).await?;
@@ -954,17 +1026,12 @@ async fn put_payroll(
         return Err(AppError::conflict("not_payable", "Only an approved claim that is not reimbursed yet can be paid"));
     }
     let mut tx = ctx.begin(&st.db).await?;
-    if let Some(old) = c.payroll_run_id {
-        crate::payroll::ensure_draft_run(&mut tx, &ctx, old, None).await?;
-    }
-    match req.run_id {
-        Some(run) => {
-            let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
-            crate::payroll::ensure_draft_run(&mut tx, &ctx, run, Some(employee)).await?;
-            (c.payroll_run_id, c.doc.employee_id) = (Some(run), Some(employee));
-        }
-        None => (c.payroll_run_id, c.doc.employee_id) = (None, None),
-    }
+    let target = match req.run_id {
+        Some(run) => Some((run, req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?)),
+        None => None,
+    };
+    crate::payroll::change_reimbursement(&mut tx, &ctx, c.payroll_run_id, target).await?;
+    (c.payroll_run_id, c.doc.employee_id) = target.unzip();
     save(&mut tx, &ctx, &c, "approved").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await;
@@ -977,7 +1044,7 @@ pub(crate) async fn payable(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppRes
         .await?
         .pop()
         .ok_or_else(AppError::not_found)?;
-    if c.status != "approved" || c.payroll_run_id.is_some() {
+    if c.status != "approved" || c.in_draft {
         return Err(AppError::field("links", "claim_not_payable"));
     }
     Ok((label(&c), c.total()))
@@ -995,9 +1062,9 @@ pub(crate) async fn open_for_bank(
     Ok(load(st, ctx, Filter { status: Some("approved"), ..Default::default() }, true)
         .await?
         .into_iter()
-        .filter(|c| c.payroll_run_id.is_none())
+        .filter(|c| !c.in_draft)
         .map(|c| {
-            let day = c.doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date).unwrap_or(Date::MIN);
+            let day = c.doc.decision.as_ref().and_then(Decision::day).unwrap_or(Date::MIN);
             (c.id, c.claimant_name.clone().unwrap_or_default(), c.number.clone(), c.total(), day)
         })
         .collect())
@@ -1013,16 +1080,17 @@ async fn settle(
     source: Uuid,
 ) -> AppResult<()> {
     let (from, to) = if paid.is_some() { ("approved", "reimbursed") } else { ("reimbursed", "approved") };
-    // A claim in a payroll run is paid by that run only; one a bank line paid has none.
+    // A draft reserves its claims. After approval a separate transfer can pay them.
     let rows = sqlx::query(
         "SELECT id, data FROM expense_claims WHERE company_id = $1 AND id = ANY($2) AND status = $3 \
-         AND (payroll_run_id IS NULL OR payroll_run_id = $4) FOR UPDATE",
+         AND (payroll_run_id IS NULL OR payroll_run_id = $4 OR EXISTS ( \
+             SELECT 1 FROM payroll_runs r WHERE r.company_id = $1 AND r.id = expense_claims.payroll_run_id \
+             AND r.status IN ('approved', 'paid'))) ORDER BY id FOR UPDATE",
     )
     .bind(ctx.id)
     .bind(ids)
     .bind(from)
-    // An undo by a bank line finds no claim of a run (no run has a line's id); one by a run (`unsettle_run`) its own.
-    .bind(paid.map_or(source, |p| p.source_id))
+    .bind(source)
     .fetch_all(&mut *conn)
     .await?;
     if paid.is_some() && rows.len() != ids.len() {
@@ -1036,7 +1104,7 @@ async fn settle(
         }
         doc.reimbursement = paid.cloned();
         sqlx::query(
-            "UPDATE expense_claims SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+            "UPDATE expense_claims SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2",
         )
         .bind(id)
         .bind(ctx.id)
@@ -1045,22 +1113,18 @@ async fn settle(
         .execute(&mut *conn)
         .await?;
         // Expenses in the trash too, so restoring one brings back the right payment date.
-        let booked = sqlx::query(
-            "SELECT e.id, e.data FROM expense_claim_receipts r JOIN expenses e ON e.id = r.expense_id WHERE r.claim_id = $1",
+        let booked: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT expense_id FROM expense_claim_receipts \
+             WHERE company_id = $1 AND claim_id = $2 AND expense_id IS NOT NULL ORDER BY expense_id",
         )
+        .bind(ctx.id)
         .bind(id)
         .fetch_all(&mut *conn)
         .await?;
-        for e in booked {
-            let eid: Uuid = e.get("id");
-            let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", eid, e.get::<Vec<u8>, _>("data").as_slice())?;
-            data.paid_at = paid.map(|p| p.date.clone());
-            let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", eid, &data).await?;
-            sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
-                .bind(eid)
-                .bind(sealed)
-                .execute(&mut *conn)
-                .await?;
+        for eid in booked {
+            let payment =
+                expenses::Paid { at: paid.map(|p| p.date.clone()), method: Some("employee".into()), account: None };
+            expenses::set_paid_tx(conn, ctx, eid, payment, true).await?;
         }
     }
     Ok(())
@@ -1109,8 +1173,7 @@ pub(crate) async fn settle_run(
     Ok(ids.len())
 }
 
-/// A payroll run's payment was moved or undone (a bank match, `payroll::settle_bank`): the claims it reimbursed are
-/// approved again, to be settled with its payment as it is now.
+/// Undo the claim payments made by a legacy salary match. Keep independent bank payments intact.
 pub(crate) async fn unsettle_run(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: Uuid) -> AppResult<usize> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM expense_claims WHERE company_id = $1 AND payroll_run_id = $2 AND status = 'reimbursed'",
@@ -1201,7 +1264,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
                 (acct::EMPLOYEE_CLAIMS, acct::FX_DIFFERENCES)
             };
             let lines = || vec![PostLine::debit(debit, fx), PostLine::credit(credit, fx)];
-            let approved = doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date);
+            let approved = doc.decision.as_ref().and_then(Decision::day);
             for (basis, date) in [(Basis::Accrual, approved), (Basis::Cash, paid.map(|p| p.0))] {
                 if let Some(date) = date {
                     out.push((Some(basis), posting(date, "Expense claim: card exchange difference", lines())));
@@ -1353,6 +1416,15 @@ mod tests {
         assert!(!usd("simplified").recoverable(true), "a foreign-currency simplified invoice");
         assert!(!usd("full").recoverable(true), "no AED tax stated");
         assert!(Receipt { tax_exchange_rate: Some(d("3.6725")), ..usd("full") }.recoverable(true));
+    }
+
+    #[test]
+    fn approval_uses_the_uae_calendar_day() {
+        use time::macros::datetime;
+        let before = decision_time(datetime!(2026-12-31 19:59:59 UTC));
+        let after = decision_time(datetime!(2026-12-31 20:00 UTC));
+        assert_eq!(before, "2026-12-31T23:59:59+04:00");
+        assert_eq!(after, "2027-01-01T00:00:00+04:00");
     }
 
     #[test]

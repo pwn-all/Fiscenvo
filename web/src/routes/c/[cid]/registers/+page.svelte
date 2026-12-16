@@ -8,9 +8,14 @@
 	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
-	type Person = { name: string; id_number?: string; kind: string; percent: string; control?: boolean; senior?: boolean; owners?: Person[] };
+	type Person = {
+		name: string; kind: string; percent: string; control?: boolean; senior?: boolean;
+		owners?: Person[]; represented?: Person;
+		nationality?: string; birth?: string; birth_place?: string; address?: string;
+		id_number?: string; id_country?: string; id_issued?: string; id_expiry?: string;
+	};
 	type Held = { id: string; effective_on: string; ended_on: string | null; person: Person };
-	type Owner = { name: string; percent: string; basis: string };
+	type Owner = { name: string; percent: string; basis: string; complete: boolean };
 	type Saved = { effective_on: string; due_on: string; beneficial: Owner[]; warn: boolean; filing: boolean };
 
 	const cid = $derived(page.params.cid!);
@@ -42,7 +47,7 @@
 			warn = bos.warn;
 			jurisdiction = cfg.jurisdiction || 'mainland';
 			// A change starts from the register in force: edit what moved rather than typing everyone again.
-			if (!asOf && list.people.length) rows = list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) }));
+			if (!asOf) rows = list.people.length ? list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) })) : [blank()];
 			error = '';
 		} catch (e) {
 			error = errorText(e);
@@ -84,8 +89,6 @@
 		try {
 			const next = await put<Saved>(`${base}/shareholders`, { effective_on: effective, people: rows.filter((r) => r.name.trim()).map(clean) });
 			saved = next;
-			owners = next.beneficial;
-			warn = next.warn;
 			toast(t('reg.save'));
 			await load();
 		} catch (err) {
@@ -106,9 +109,26 @@
 	}
 </script>
 
+{#snippet particulars(person: Person, prefix: string, withId = false)}
+	<details class="stack tight">
+		<summary>{t('reg.details')}</summary>
+		<div class="grid c2">
+			<Field id="{prefix}-nationality" label={t('reg.nationality')} bind:value={person.nationality} maxlength={100} />
+			<Field id="{prefix}-birth" label={t('reg.birth')} bind:value={person.birth} type="date" />
+			<Field id="{prefix}-birth_place" label={t('reg.birth_place')} bind:value={person.birth_place} maxlength={200} />
+			<Field id="{prefix}-address" label={t('reg.address')} bind:value={person.address} maxlength={500} />
+			<!-- Shareholders and owners have the ID beside their name; only the represented person enters it here. -->
+			{#if withId}<Field id="{prefix}-id_number" label={t('reg.id_number')} bind:value={person.id_number} maxlength={50} dir="ltr" />{/if}
+			<Field id="{prefix}-id_country" label={t('reg.id_country')} bind:value={person.id_country} maxlength={100} />
+			<Field id="{prefix}-id_issued" label={t('reg.id_issued')} bind:value={person.id_issued} type="date" />
+			<Field id="{prefix}-id_expiry" label={t('reg.id_expiry')} bind:value={person.id_expiry} type="date" />
+		</div>
+	</details>
+{/snippet}
+
 <svelte:head><title>{t('reg.title')} · {t('app.name')}</title></svelte:head>
 
-<div class="page">
+<div class="page stack">
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('reg.title')}</h1>
@@ -142,6 +162,8 @@
 
 	<section class="card stack">
 		<h2>{t('reg.owners')}</h2>
+		{#if owners?.some((owner) => !owner.complete)}<p class="alert warn" dir="auto">{t('reg.incomplete')}</p>{/if}
+		<p class="muted small" dir="auto">{t('reg.summary')}</p>
 		{#if !owners}
 			<div class="skeleton" style="height: 48px"></div>
 		{:else if !owners.length}
@@ -180,7 +202,7 @@
 			<fieldset class="stack tight person">
 				<div class="grid c2">
 					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} />
-					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} dir="ltr" />
+					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} maxlength={50} dir="ltr" />
 					<Field id="reg-kind-{i}" label={t('reg.kind')} bind:value={row.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 					<Field id="reg-pct-{i}" label={t('reg.percent')} bind:value={row.percent} dir="ltr" inputmode="decimal" />
 				</div>
@@ -189,19 +211,24 @@
 						<label class="check"><input type="checkbox" bind:checked={row.control} />{t('reg.control')}</label>
 						<label class="check"><input type="checkbox" bind:checked={row.senior} />{t('reg.senior')}</label>
 					</div>
+					{@render particulars(row, `reg-${i}`)}
 				{:else}
 					<div class="stack tight owners">
 						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
 						{#each row.owners ?? [] as o, j (j)}
 							<div class="grid c2">
 								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} />
-								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} dir="ltr" />
+								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} maxlength={50} dir="ltr" />
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
 							</div>
+							{#if o.kind === 'natural'}{@render particulars(o, `reg-o-${i}-${j}`)}{/if}
 						{/each}
 						<div><button class="btn sm" type="button" onclick={() => (row.owners = [...(row.owners ?? []), blank()])}>{t('reg.add_owner')}</button></div>
 					</div>
+				{/if}
+				{#if row.represented?.kind === 'natural'}
+					<div class="stack tight"><strong>{row.represented.name}</strong>{@render particulars(row.represented, `reg-rep-${i}`, true)}</div>
 				{/if}
 				{#if rows.length > 1}
 					<div class="row end"><button class="btn sm" type="button" onclick={() => (rows = rows.filter((_, k) => k !== i))}>{t('reg.remove')}</button></div>
@@ -216,6 +243,14 @@
 </div>
 
 <style>
+	.page-head {
+		margin-block-end: 0;
+	}
+	@media (max-width: 639px) {
+		.page {
+			padding-block-end: calc(var(--s5) + var(--s2));
+		}
+	}
 	.person {
 		border: 0;
 		padding: 0;

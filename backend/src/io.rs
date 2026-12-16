@@ -1137,6 +1137,9 @@ async fn import_backup(
     too_many(raw_customers.len().max(raw_invoices.len()).max(raw_expenses.len()))?;
     let mut report = Report::default();
 
+    // A concurrent restore must see the first import before planning any linked records.
+    let write = if req.dry_run { None } else { Some(ctx.begin_exclusive(&st.db).await?) };
+
     // Customers: map the backup's ids to new (or already existing) customers.
     let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
     let mut id_map: HashMap<Uuid, Uuid> = HashMap::new();
@@ -1168,11 +1171,28 @@ async fn import_backup(
     // Invoices: drafts become drafts; issued documents keep their number, UUID and snapshots.
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
     let excise = crate::excise::FiledGoods::load(&st, &ctx, None).await?;
-    let mut numbers: HashMap<String, Uuid> =
-        invoices::load_all(&st, &ctx).await?.into_iter().filter_map(|s| Some((s.number?, s.id))).collect();
+    // Draft IDs are stable across backups of the source company. Compare both the original row
+    // and earlier imports into this company, even after issuance or a move to the trash.
+    let mut numbers = HashMap::new();
+    let mut sources = HashMap::new();
+    for (id, number, source) in sqlx::query_as::<_, (Uuid, Option<String>, Option<Uuid>)>(
+        "SELECT id, number, legacy_draft_id FROM invoices WHERE company_id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?
+    {
+        sources.insert(id, id);
+        if let Some(old) = source {
+            sources.insert(old, id);
+        }
+        if let Some(n) = number {
+            numbers.insert(n, id);
+        }
+    }
     // Backup id → id here (new, or the existing document a duplicate was matched to).
     let mut doc_ids: HashMap<Uuid, Uuid> = HashMap::new();
-    let mut new_invoices: Vec<(Uuid, String, String, Option<String>, InvoiceDoc)> = Vec::new();
+    let mut new_invoices = Vec::new();
     for (i, row) in raw_invoices.into_iter().enumerate() {
         // Brought over at a cut-over: only meaningful with their opening journal, which this partial
         // restore does not bring back; restoring them as ordinary documents would book them twice.
@@ -1261,6 +1281,12 @@ async fn import_backup(
                     return Ok((existing, None)); // already present: skip
                 }
                 numbers.insert(n, id);
+            } else {
+                let source = old_id.ok_or_else(|| AppError::field("id", "invalid"))?;
+                if let Some(&existing) = sources.get(&source) {
+                    return Ok((existing, None));
+                }
+                sources.insert(source, id);
             }
             Ok((id, Some(doc)))
         })();
@@ -1273,7 +1299,9 @@ async fn import_backup(
                 match doc {
                     None => report.skipped += 1,
                     Some(doc) => {
-                        new_invoices.push((id, kind, status.clone(), number.filter(|_| status == "issued"), doc))
+                        let source = old_id.filter(|_| status == "draft");
+                        let number = number.filter(|_| status == "issued");
+                        new_invoices.push((id, kind, status, number, doc, source))
                     }
                 }
             }
@@ -1284,7 +1312,7 @@ async fn import_backup(
     // other half of the pair would be missing, so the credit stays open to apply again.
     let remap = |id: Uuid| doc_ids.get(&id).copied().unwrap_or(id);
     let restored: std::collections::HashSet<Uuid> = new_invoices.iter().map(|(id, ..)| *id).collect();
-    for (_, _, _, _, doc) in &mut new_invoices {
+    for (_, _, _, _, doc, _) in &mut new_invoices {
         doc.payments.retain(|p| p.applied_with.is_none_or(|w| restored.contains(&remap(w))));
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
@@ -1338,14 +1366,13 @@ async fn import_backup(
         }
     }
 
-    if !req.dry_run {
+    if let Some(mut tx) = write {
         let profile = ctx.profile(&st.db).await?;
-        let mut tx = ctx.begin(&st.db).await?;
         insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
-        for (id, kind, status, number, doc) in &new_invoices {
+        for (id, kind, status, number, doc, source) in &new_invoices {
             crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
             sqlx::query(
-                "INSERT INTO invoices (id, company_id, kind, status, number, data) VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO invoices (id, company_id, kind, status, number, data, legacy_draft_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(id)
             .bind(ctx.id)
@@ -1353,12 +1380,13 @@ async fn import_backup(
             .bind(status)
             .bind(number)
             .bind(seal_doc(&ctx.dek, "invoices", *id, doc))
+            .bind(source)
             .execute(&mut *tx)
             .await?;
         }
         // The submitter is not in the backup: any admin may decide on restored pending expenses.
         insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
-        advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, _)| n.as_deref()))
+        advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, ..)| n.as_deref()))
             .await?;
         tx.commit().await?;
         // Tax calendar: only when this company has none yet.

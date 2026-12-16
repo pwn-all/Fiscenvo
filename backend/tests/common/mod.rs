@@ -161,6 +161,17 @@ impl Browser {
         res
     }
 
+    pub async fn try_approve_payroll(&mut self, path: &str) -> (StatusCode, Value) {
+        let run = self.ok("GET", path, None).await;
+        self.call("POST", &format!("{path}/approve"), Some(json!({ "updated_at": run["updated_at"] }))).await
+    }
+
+    pub async fn approve_payroll(&mut self, path: &str) -> Value {
+        let (status, res) = self.try_approve_payroll(path).await;
+        assert!(status.is_success(), "Approving {path} → {status}: {res}");
+        res
+    }
+
     /// Registers and enrols TOTP, as every user must before reaching company data.
     pub async fn register(&mut self, name: &str, email: &str, password: &str) {
         self.register_raw(name, email, password).await;

@@ -1,6 +1,7 @@
 // On-device receipt understanding: turns OCR text into the same raw shape the cloud AI returns
 // (see backend `expenses::extract_schema`). Pure functions, no browser APIs, unit-tested.
 import { isTrn } from '../validators.ts';
+import { suggestVat, sumAmounts } from '../calc.ts';
 import { uaeToday } from '../dates.ts';
 
 export type Treatment = 'standard' | 'zero' | 'exempt' | 'out_of_scope' | 'reverse_charge' | 'import_goods';
@@ -242,6 +243,20 @@ export function parseReceiptText(text: string, today = uaeToday()): RawReceipt {
 		if (all.length) total = all.reduce((a, b) => (b > a ? b : a));
 	}
 
+	// Currency and treatment. A foreign reverse-charge notice is not evidence of tax included in the price.
+	const all = lines.join(' ');
+	const count = (re: RegExp) => (all.match(re) ?? []).length;
+	const currencies: [string, number][] = [
+		['AED', count(/\bAED\b|\bDhs?\b|\bDHS\b|درهم/gi)],
+		['USD', count(/\bUSD\b|US\$|\$/g)],
+		['EUR', count(/\bEUR\b|€/g)],
+		['GBP', count(/\bGBP\b|£/g)],
+		['SAR', count(/\bSAR\b/g)]
+	];
+	const currency = currencies[0][1] > 0 ? 'AED' : (currencies.slice(1).sort((a, b) => b[1] - a[1]).find(([, c]) => c > 0)?.[0] ?? 'AED');
+
+	const reverse = currency !== 'AED' && !trn;
+
 	// Reconcile: two of {net, vat, total} determine the third.
 	let t = total as bigint | null;
 	let n = net as bigint | null;
@@ -250,7 +265,7 @@ export function parseReceiptText(text: string, today = uaeToday()): RawReceipt {
 	else if (n !== null && v !== null && t === null) t = n + v;
 	else if (t !== null && n !== null && v === null && t >= n) v = t - n;
 	else if (t !== null && n === null && v === null) {
-		if (vatMentioned || trn) {
+		if (!reverse && (vatMentioned || trn)) {
 			n = (t * 100n + 52n) / 105n; // VAT-inclusive at 5%, rounded
 			v = t - n;
 			issues.push('vat_derived');
@@ -270,22 +285,9 @@ export function parseReceiptText(text: string, today = uaeToday()): RawReceipt {
 	if (t === null) issues.push('total_missing');
 	if (!date) issues.push('date_missing');
 
-	// Currency and treatment.
-	const all = lines.join(' ');
-	const count = (re: RegExp) => (all.match(re) ?? []).length;
-	const currencies: [string, number][] = [
-		['AED', count(/\bAED\b|\bDhs?\b|\bDHS\b|درهم/gi)],
-		['USD', count(/\bUSD\b|US\$|\$/g)],
-		['EUR', count(/\bEUR\b|€/g)],
-		['GBP', count(/\bGBP\b|£/g)],
-		['SAR', count(/\bSAR\b/g)]
-	];
-	const currency = currencies[0][1] > 0 ? 'AED' : (currencies.slice(1).sort((a, b) => b[1] - a[1]).find(([, c]) => c > 0)?.[0] ?? 'AED');
-
 	let treatment: Treatment;
-	if (currency !== 'AED' && !trn) {
-		treatment = 'reverse_charge'; // imported service: VAT is self-assessed at 5%
-		if (n !== null) v = (n * 5n + 50n) / 100n;
+	if (reverse) {
+		treatment = 'reverse_charge';
 		issues.push('reverse_charge_guess');
 	} else if (v !== null && v > 0n) {
 		treatment = 'standard';
@@ -308,7 +310,7 @@ export function parseReceiptText(text: string, today = uaeToday()): RawReceipt {
 		description: merchant?.[2] ?? null,
 		currency,
 		net_amount: n !== null ? fmt(n) : null,
-		vat_amount: v !== null ? fmt(v) : null,
+		vat_amount: reverse && n !== null ? suggestVat(fmt(n), treatment, undefined, currency) : v !== null ? fmt(v) : null,
 		total_amount: t !== null ? fmt(t) : null,
 		treatment,
 		category: merchant?.[1] ?? 'other',
@@ -332,7 +334,7 @@ export function toSuggestion(raw: Partial<RawReceipt>): ReceiptSuggestion {
 	const str = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 	const dec = (v: unknown) => {
 		const t = typeof v === 'string' ? v.replace(/,/g, '').trim() : '';
-		return /^\d+(\.\d{1,2})?$/.test(t) ? (+t).toFixed(2) : null;
+		return /^\d+(\.\d{1,2})?$/.test(t) ? sumAmounts([t]) : null;
 	};
 	const put = (k: string, v: string | null) => v !== null && (s[k] = v);
 	put('supplier_name', str(raw.supplier_name, 200));
@@ -346,9 +348,16 @@ export function toSuggestion(raw: Partial<RawReceipt>): ReceiptSuggestion {
 	const cur = str(raw.currency, 3)?.toUpperCase() ?? null;
 	put('currency', cur && /^[A-Z]{3}$/.test(cur) ? cur : null);
 	const [net, vat, total] = [dec(raw.net_amount), dec(raw.vat_amount), dec(raw.total_amount)];
-	put('net_amount', net ?? (total && vat ? (+total - +vat).toFixed(2) : null));
-	put('vat_amount', vat);
 	put('treatment', raw.treatment && TREATMENTS.includes(raw.treatment) ? raw.treatment : null);
+	// A receipt shows the supplier's charge. The buyer calculates reverse charge separately.
+	if (s.treatment === 'reverse_charge' || s.treatment === 'import_goods') {
+		const paid = net ?? total;
+		put('net_amount', paid);
+		if (paid) put('vat_amount', suggestVat(paid, s.treatment, undefined, s.currency));
+	} else {
+		put('net_amount', net ?? (total && vat ? sumAmounts([total, '-' + vat]) : null));
+		put('vat_amount', vat);
+	}
 	const category = raw.category && CATEGORIES.includes(raw.category) ? raw.category : null;
 	put('category', category);
 	if (category === 'entertainment' || category === 'vehicles' || category === 'employee_benefits') s.recoverable_percent = '0'; // blocked input tax

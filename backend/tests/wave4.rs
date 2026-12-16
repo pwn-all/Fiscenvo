@@ -83,6 +83,57 @@ async fn raw(b: &Browser, path: &str) -> (StatusCode, String, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn beneficial_register_keeps_particulars_and_continuous_dates() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut admin = user(&app, "Nora", &format!("register-{run}@books.test")).await;
+    let cid = company(&mut admin, "Harbour LLC").await;
+    let base = format!("/api/companies/{cid}/registers");
+    let holders = format!("{base}/shareholders");
+    let owner = json!({"name":"Aisha Saleh", "kind":"natural", "percent":"100", "nationality":"Emirati",
+        "birth":"1982-02-13","birth_place":"Sharjah","address":"Oasis Road","id_number":"SAMPLE-123",
+        "id_country":"United Arab Emirates","id_issued":"2024-02-15","id_expiry":"2029-02-14"});
+    let direct = json!({"effective_on":"2025-01-01","people":[owner]});
+    admin.ok("PUT", &holders, Some(direct.clone())).await;
+    let indirect = json!({"effective_on":"2025-02-01","people":[
+        {"name":"Holdings LLC","kind":"legal","percent":"100","owners":[owner]}
+    ]});
+    admin.ok("PUT", &holders, Some(indirect)).await;
+    admin
+        .ok("PUT", &holders, Some(json!({"effective_on":"2025-03-01","people":[person("Other","natural","100")]})))
+        .await;
+    let stored = admin.ok("GET", &format!("{holders}?as_of=2025-01-15"), None).await;
+    assert_eq!(stored["people"][0]["person"]["birth_place"], "Sharjah");
+    for day in ["2025-01-15", "2025-02-15"] {
+        let path = format!("{base}/export?format=xlsx&as_of={day}");
+        let (status, _, book) = raw(&admin, &path).await;
+        assert_eq!(status, StatusCode::OK);
+        for value in [
+            "Emirati",
+            "1982-02-13",
+            "Sharjah",
+            "Oasis Road",
+            "SAMPLE-123",
+            "United Arab Emirates",
+            "2024-02-15",
+            "2029-02-14",
+            "2025-01-01",
+            "2025-03-01",
+        ] {
+            assert!(book.windows(value.len()).any(|w| w == value.as_bytes()), "missing {value} on {day}");
+        }
+    }
+    let (_, _, incomplete) = raw(&admin, &format!("{base}/export?format=xlsx&as_of=2025-03-01")).await;
+    assert!(incomplete.windows(10).any(|w| w == b"Incomplete"));
+    assert!(!incomplete.windows(10).any(|w| w == b"SAMPLE-123"));
+    let mut invalid = direct;
+    invalid["people"][0]["id_expiry"] = json!("2024-02-14");
+    let (status, err) = admin.call("PUT", &holders, Some(invalid)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err["fields"]["people.0.id_expiry"].is_string());
+}
+
+#[tokio::test]
 async fn registers_chain_history_boundaries_and_roles() {
     let Some((_db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -220,6 +271,19 @@ async fn registers_chain_history_boundaries_and_roles() {
     assert_eq!(names, ["K"]);
     let before = admin.ok("GET", &format!("{holders}?as_of=2026-05-19"), None).await;
     assert_eq!(before["people"].as_array().unwrap().len(), 3, "A, D and B Ltd until 20 May");
+    let tomorrow = fiscenvo::invoices::today().next_day().unwrap().to_string();
+    admin
+        .ok("PUT", &holders, Some(json!({"effective_on":tomorrow,"people":[person("New Owner","natural","100")]})))
+        .await;
+    let owners = format!("{base}/registers/beneficial");
+    assert_eq!(admin.ok("GET", &holders, None).await["people"][0]["person"]["name"], "محمد");
+    assert_eq!(admin.ok("GET", &owners, None).await["beneficial"][0]["name"], "محمد");
+    assert_eq!(
+        admin.ok("GET", &format!("{owners}?as_of={tomorrow}"), None).await["beneficial"][0]["name"],
+        "New Owner"
+    );
+    let (_, _, xlsx) = raw(&admin, &format!("{base}/registers/export?format=xlsx")).await;
+    assert!(!xlsx.windows(9).any(|w| w == b"New Owner"));
     // The records are kept at least five years (Art. 11(8)): a shorter retention is refused.
     let (status, _) = admin
         .call(

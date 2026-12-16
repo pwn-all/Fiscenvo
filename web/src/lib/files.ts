@@ -159,6 +159,16 @@ export type Attachment = { source: 'expense' | 'inbox' | 'contract' | 'employee_
 
 export const FILE_MAX = 5 * 1024 * 1024;
 const EXT = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'docx', 'xlsx', 'pptx', 'csv', 'txt'];
+/** Only the latest request for the document still on screen may replace the preview or report an error.
+ * Reopening the same document also supersedes its earlier request. */
+export function previewRequests() {
+	let generation = 0;
+	return (id: string) => {
+		const request = ++generation;
+		return (shown?: string) => request === generation && shown === id;
+	};
+}
+
 /** For the file picker; the server checks the bytes. */
 export const ACCEPT = EXT.map((e) => `.${e}`).join(',');
 

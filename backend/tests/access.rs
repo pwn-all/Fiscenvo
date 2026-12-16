@@ -556,8 +556,13 @@ async fn history_of_money_records() {
 
     // Approval thresholds of purchases and of supplier payments.
     let approvals = format!("{base}/expense-approvals/settings");
-    ceo.ok("PUT", &approvals, Some(json!({ "enabled": true, "threshold_aed": "5000" }))).await;
-    ceo.ok("PUT", &approvals, Some(json!({ "enabled": true, "threshold_aed": "50000" }))).await;
+    let saved = ceo.ok("PUT", &approvals, Some(json!({ "enabled": true, "threshold_aed": "5000" }))).await;
+    ceo.ok(
+        "PUT",
+        &approvals,
+        Some(json!({ "enabled": true, "threshold_aed": "50000", "updated_at": saved["updated_at"] })),
+    )
+    .await;
     let h = ceo.ok("GET", &format!("{base}/history/purchasing_settings/{cid}"), None).await;
     assert!(has(&h, 0, "threshold_aed", json!("5000"), json!("50000")), "{h}");
     let payments = format!("{base}/payment-batches/settings");

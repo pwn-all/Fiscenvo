@@ -98,6 +98,41 @@ fn sid(v: &Value) -> String {
 }
 
 #[tokio::test]
+async fn only_proven_unfulfilled_requests_reopen_on_upgrade() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    // In order: all refused, incomplete log, accepted file, queued upload, revoked link, different company.
+    sqlx::raw_sql(
+        r#"
+        CREATE TEMP TABLE file_links (
+            id int, company_id int, kind text DEFAULT 'request', status text DEFAULT 'received',
+            uses int, done_at timestamptz DEFAULT now(), revoked_at timestamptz, expires_at timestamptz
+        ) ON COMMIT DROP;
+        CREATE TEMP TABLE file_link_items(link_id int, incoming bool) ON COMMIT DROP;
+        CREATE TEMP TABLE audit_log (company_id int, action text, details jsonb) ON COMMIT DROP;
+        INSERT INTO file_links (id,company_id,uses) VALUES (1,1,1),(2,1,2),(3,1,1),(4,1,1),(5,1,1),(6,2,1);
+        UPDATE file_links SET revoked_at=now() WHERE id=5;
+        INSERT INTO audit_log
+            SELECT 1, 'file.request_upload_refused', jsonb_build_object('link_id', id) FROM file_links;
+        INSERT INTO audit_log VALUES (1, 'file.received', '{"link_id":"3"}');
+        INSERT INTO file_link_items VALUES (4,true);
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0584_reopen_rejected_requests.sql")).execute(&mut *tx).await.unwrap();
+    let opened: Vec<i32> =
+        sqlx::query_scalar("SELECT id FROM file_links WHERE status='open' AND done_at IS NULL AND uses=0 ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(opened, [1]);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn files_workspace() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
@@ -462,7 +497,7 @@ async fn files_workspace() {
         .ok(
             "POST",
             &at(&format!("files/{offer_id}/signature")),
-            Some(json!({ "name": "Khalid Nasser", "email": "khalid@oasis.ae", "message": "Please accept our offer", "send": true })),
+            Some(json!({ "name": "Khalid Nasser", "email": "khalid@oasis.ae", "message": "Please accept our offer", "send": true, "version_id":offer["version_id"] })),
         )
         .await;
     assert_eq!(sign["emailed"], true);
@@ -585,6 +620,21 @@ async fn files_workspace() {
         (Some("Trade licence 2027"), Some("Oasis Retail"))
     );
     let aad = format!("files-link-upload:{}", rl.id);
+    // Receiving an envelope does not mean the requested file passed acceptance.
+    let rejected = br#"{"name":"licence.pdf"}
+%PDF-1.7
+<< /Names << /EmbeddedFiles 3 0 R >> >>
+%%EOF"#;
+    let (status, _) =
+        public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, rejected)))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let links = ceo.ok("GET", &at("files/links"), None).await;
+    let pending = links.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
+    assert_eq!(pending["status"], "open");
+    assert!(pending["done_at"].is_null());
+    sqlx::query("UPDATE file_links SET reminded_at=NULL WHERE id=$1::uuid").bind(&rl.id).execute(&db).await.unwrap();
+    assert_eq!(ceo.ok("POST", &at("automation/run"), None).await["files"]["reminded"], 1);
     let mut good = b"{\"name\":\"licence.png\"}\n".to_vec();
     good.extend_from_slice(PNG);
     let (status, up) =
@@ -619,7 +669,7 @@ async fn files_workspace() {
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(refused, 2, "the executable and the active PDF");
+    assert_eq!(refused, 3, "the attachment, executable and active PDF");
     let mine = ceo.ok("GET", &at("files/links"), None).await;
     let req = mine.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
     assert_eq!(
@@ -986,7 +1036,14 @@ async fn links_follow_access_and_the_trash() {
             omar.call("POST", &at(&format!("files/{id}/signature")), Some(json!({ "name": "Khalid" }))).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
     }
-    let sign = omar.ok("POST", &at(&format!("files/{png}/signature")), Some(json!({ "name": "Khalid" }))).await;
+    let current = omar.ok("GET", &at(&format!("files/{png}")), None).await;
+    let sign = omar
+        .ok(
+            "POST",
+            &at(&format!("files/{png}/signature")),
+            Some(json!({ "name": "Khalid","version_id":current["version_id"] })),
+        )
+        .await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let spath = format!("/api/file-links/{}", sl.id);
     let hash = crypto::hex(&crypto::sha256(PNG));
@@ -1014,7 +1071,17 @@ async fn links_follow_access_and_the_trash() {
     );
     public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await;
     omar.ok("GET", &at("files/links"), None).await;
-    assert_eq!(omar.ok("GET", &at(&format!("files/{png}")), None).await["versions"], 2);
+    let current = omar.ok("GET", &at(&format!("files/{png}")), None).await;
+    assert_eq!(current["versions"], 2);
+    // A replacement appeared after the requester read the first version.
+    let path = at(&format!("files/{png}/signature"));
+    for method in ["simple", "uaepass"] {
+        let request = json!({"name":"Khalid","version_id":current["history"][1]["id"],"method":method});
+        let (status, err) = omar.call("POST", &path, Some(request)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("version_changed")));
+    }
+    let (status, err) = omar.call("POST", &path, Some(json!({"name":"Khalid"}))).await;
+    assert_eq!((status, err["fields"]["version_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
 }
 
 /// B081: supporting documents on a journal, a bank line, a fixed asset, a purchase order, a pay run, a payment batch and
@@ -1236,7 +1303,8 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let photo = sid(&ceo
         .ok("POST", &at("files"), Some(json!({ "filename": "photo.png", "file": data_url("image/png", PNG) })))
         .await);
-    let ask = json!({ "name": "Khalid Nasser", "method": "uaepass" });
+    let mut ask = json!({ "name": "Khalid Nasser", "method": "uaepass" });
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")));
     let (status, err) =
@@ -1252,9 +1320,11 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
         Some(json!({ "base_url": fake_url, "client_id": "client", "client_secret": "secret-value" })),
     )
     .await;
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{photo}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{photo}/signature")), Some(ask.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
 
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     assert_eq!(sign["method"], "uaepass");
     assert_eq!(state.lock().unwrap().document, pdf, "UAE PASS got the document itself");
@@ -1318,6 +1388,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     // UAE PASS hands back another document (or the one sent, unsigned, after an early `finished`): not kept, the link
     // opens for signing again, and its process stays for the signer to finish.
     state.lock().unwrap().tamper = true;
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let uae = format!("/api/file-links/{}/uaepass", sl.id);
@@ -1339,6 +1410,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
 
     // Two members' visits at once: one stores it; the other, finding the process gone after that, leaves the link
     // signed and records nothing invalid.
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let uae = format!("/api/file-links/{}/uaepass", sl.id);
@@ -1404,6 +1476,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     ceo.app = fiscenvo::app(AppState::new(db.clone(), test_config(url)));
     let (status, err) = ceo.call("PUT", &settings, Some(json!({ "base_url": fake_url, "client_id": "client" }))).await;
     assert_eq!((status, err["fields"]["base_url"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    ask["version_id"] = ceo.ok("GET", &at(&format!("files/{deed}")), None).await["version_id"].clone();
     let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")), "{err}");
 }

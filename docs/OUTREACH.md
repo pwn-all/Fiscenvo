@@ -104,7 +104,9 @@ Also, for every channel:
 
 Contact flags are per customer (`PUT /outreach/contacts/:customer`): `do_not_contact`, `dncr`,
 `call_consent`, `email_opt_out`, `call_rejected`. Only the flags sent change, so an edit cannot undo an
-opt-out that arrived meanwhile. Checking numbers against the DNCR itself is not
+opt-out that arrived meanwhile. An email opt-out or call refusal is saved together with its message,
+the contact flags and the stopped campaign target. If processing is interrupted, the same message or
+call can still be processed. Checking numbers against the DNCR itself is not
 automated: set the flag from the registry.
 
 Sources (secondary summaries of the resolutions; the official texts are published by the UAE Ministry

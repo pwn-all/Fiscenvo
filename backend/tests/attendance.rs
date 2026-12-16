@@ -241,7 +241,23 @@ async fn time_and_attendance_end_to_end() {
     let req = json!({ "shift_id": open["id"], "punches": day("2026-12-01", "08:00", "18:30", Some(("12:00", "13:00"))), "reason": "Left at 18:30" });
     let (status, _) = noor.call("POST", &format!("{att}/me/requests"), Some(req.clone())).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "not her shift");
-    eva.ok("POST", &format!("{att}/me/requests"), Some(req)).await;
+    let shifts = format!("{att}/shifts/{}", id(&open));
+    let requests = format!("{att}/me/requests");
+    let requested = eva.ok("POST", &requests, Some(req.clone())).await;
+    let decision = |me: &Value| {
+        let s = me["shifts"].as_array().unwrap().iter().find(|s| s["id"] == open["id"]).unwrap();
+        json!({"request_at":s["request"]["at"]})
+    };
+    let stale = decision(&requested);
+    let corrected = json!({"punches":day("2026-12-01","08:00","17:30",Some(("12:00","13:00"))),"reason":"Shift log"});
+    let row = ceo.ok("PUT", &shifts, Some(corrected)).await;
+    let (status, err) = sara.call("POST", &format!("{shifts}/approve"), Some(stale.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_request")));
+    assert!(row["request"].is_null());
+    assert_eq!(row["history"].as_array().unwrap().last().unwrap()["request"]["reason"], "Left at 18:30");
+    assert!(ceo.ok("GET", &format!("{att}/team"), None).await["requests"].as_array().unwrap().is_empty());
+    let latest = eva.ok("POST", &requests, Some(req)).await;
+    assert_eq!(sara.call("POST", &format!("{shifts}/approve"), Some(stale)).await.0, StatusCode::CONFLICT);
     let bell = ceo.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
     assert!(
         bell["notices"].as_array().unwrap().iter().any(|n| n["code"] == "attendance_pending" && n["n"] == 1),
@@ -256,7 +272,7 @@ async fn time_and_attendance_end_to_end() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "a reason"
     );
-    sara.ok("POST", &format!("{att}/shifts/{}/approve", id(&open)), Some(json!({}))).await;
+    sara.ok("POST", &format!("{att}/shifts/{}/approve", id(&open)), Some(decision(&latest))).await;
     let dec = eva.ok("GET", &format!("{att}/me?month=2026-12"), None).await;
     let line = dec["sheet"]["days"].as_array().unwrap().iter().find(|d| d["date"] == "2026-12-01").unwrap();
     assert_eq!(
@@ -269,7 +285,12 @@ async fn time_and_attendance_end_to_end() {
     let missed = mine["shifts"].as_array().unwrap().iter().find(|s| s["day"] == "2026-12-02").unwrap().clone();
     let (status, err) = sara.call("POST", &format!("{att}/shifts/{}/approve", id(&missed)), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")));
-    ceo.ok("POST", &format!("{att}/shifts/{}/reject", id(&missed)), Some(json!({ "comment": "National Day" }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{att}/shifts/{}/reject", id(&missed)),
+        Some(json!({ "comment": "National Day","request_at":missed["request"]["at"] })),
+    )
+    .await;
 
     // --- Leave and balances -------------------------------------------------------------------------
     let leave = |kind: &str, from: &str, to: &str| json!({ "kind": kind, "from": from, "to": to });
@@ -467,7 +488,7 @@ async fn time_and_attendance_end_to_end() {
     let (status, err) =
         ceo.call("POST", &format!("{att}/timesheets/{e_karim}/reopen"), Some(json!({ "month": "2026-11" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("in_payroll")));
-    ceo.ok("POST", &format!("{runp}/approve"), Some(json!({}))).await;
+    ceo.approve_payroll(&runp).await;
     let sif = ceo.ok("GET", &format!("{runp}/sif"), None).await["content"].as_str().unwrap().to_string();
     assert!(
         sif.contains(
@@ -506,6 +527,21 @@ async fn time_and_attendance_end_to_end() {
     let (status, err) = sara.call("GET", &format!("{att}/team"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
     assert_eq!(sara.ok("GET", &format!("{att}/me"), None).await["linked"], true, "her own clock stays");
+
+    // The 16th sick day is half pay. The new allowance starts on the joining anniversary.
+    let sick = ceo.ok("POST", &format!("{base}/employees"), Some(employee("Maya", "2010", "2025-01-01", None))).await;
+    let maya = id(&sick);
+    ceo.ok(
+        "POST",
+        &format!("{att}/leave"),
+        Some(json!({"employee_id":maya,"kind":"sick","from":"2025-12-16","to":"2026-01-01"})),
+    )
+    .await;
+    let december = ceo.ok("GET", &format!("{att}/timesheets/{maya}?month=2025-12"), None).await;
+    assert_eq!(december["sheet"]["totals"]["half_pay_days"], 1);
+    assert_eq!(december["balances"]["sick"]["full"], 15);
+    let january = ceo.ok("GET", &format!("{att}/timesheets/{maya}?month=2026-01"), None).await;
+    assert_eq!(january["balances"]["sick"]["full"], 1);
 
     // --- Each employee sees only their own time ---------------------------------------------------
     for (method, path) in [
@@ -737,6 +773,23 @@ async fn attendance_integrity() {
     assert_eq!((dina["name"].as_str(), dina["month"].as_str()), (Some("Dina"), Some("2026-10")));
     assert_eq!(omar.call("GET", &format!("{att}/timesheets/approved"), None).await.0, StatusCode::FORBIDDEN);
 
+    // A correction removed from the time calculation keeps the original and corrected punches.
+    let date = "2026-07-05";
+    let recorded = ceo.ok("POST", &format!("{att}/shifts"), Some(shift(date, day(date, "08:00", "16:00", None)))).await;
+    let path = format!("{att}/shifts/{}", id(&recorded));
+    let revised =
+        ceo.ok("PUT", &path, Some(json!({"punches":day(date,"08:00","17:00",None),"reason":"Badge correction"}))).await;
+    let deletion = json!({"punches":[],"reason":"Duplicate timesheet"});
+    ceo.ok("PUT", &path, Some(deletion.clone())).await;
+    let sheet = ceo.ok("GET", &format!("{att}/timesheets/{e_karim}?month=2026-07"), None).await;
+    assert!(sheet["shifts"].as_array().unwrap().iter().all(|s| s["id"] != recorded["id"]));
+    let history = &sheet["deleted_shifts"][0]["history"];
+    assert_eq!(history[1]["before"], recorded["punches"]);
+    assert_eq!(history[1]["reason"], "Badge correction");
+    assert_eq!(history[2]["before"], revised["punches"]);
+    assert_eq!(history[2]["reason"], "Duplicate timesheet");
+    assert_eq!(ceo.call("PUT", &path, Some(deletion)).await.0, StatusCode::NOT_FOUND);
+
     // --- One timesheet, two draft runs, applied at once: one run takes it --------------------------------
     ceo.ok(
         "PUT",
@@ -774,4 +827,23 @@ async fn attendance_integrity() {
     let (status, err) =
         ceo.call("POST", &format!("{base}/payroll/runs/{}/attendance", id(&imported)), Some(apply)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported_run")));
+
+    // The register covers September even when its sheet is approved later. August is genuine arrears.
+    let row = json!({ "person_id": "2002", "basic": "6000", "housing": "2700", "leave_days": 1 });
+    ceo.ok("POST", &format!("{base}/payroll/import"), Some(json!({ "month": "2026-09", "rows": [row] }))).await;
+    for month in ["2026-08", "2026-09"] {
+        ceo.ok("POST", &approve_path, Some(json!({ "month": month }))).await;
+    }
+    // Use a fresh run whichever concurrent request won October.
+    let run = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({"month":"2027-01"}))).await;
+    let karim = run["attendance"].as_array().unwrap().iter().find(|s| s["employee_id"] == *e_karim).unwrap();
+    let months = karim["suggested"]["months"].as_array().unwrap();
+    assert!(months.contains(&json!("2026-08")) && !months.contains(&json!("2026-09")), "{months:?}");
+    let path = format!("{base}/payroll/runs/{}/attendance", id(&run));
+    let applied = ceo.ok("POST", &path, Some(json!({ "employee_ids": [e_karim] }))).await;
+    let karim = applied["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == *e_karim).unwrap();
+    assert_eq!(karim["attendance"]["months"].as_array(), Some(months));
+    let august = json!({ "month": "2026-08", "rows": [{ "person_id": "2002", "basic": "6000" }] });
+    let (status, err) = ceo.call("POST", &format!("{base}/payroll/import"), Some(august)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attendance_in_run")));
 }

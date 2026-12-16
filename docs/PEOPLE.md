@@ -71,7 +71,7 @@ issued. Payroll still requires it for the WPS file.
 | Field | Rule |
 | ----- | ---- |
 | Department, job title | Free text. |
-| Manager | Another employee. A loop, where someone ends up managing themselves, is refused (`manager_id: cycle`). |
+| Manager | Another employee. A loop, even across simultaneous changes, is refused (`manager_id: cycle`). |
 | Work email and phone | Set by HR. |
 | Personal email, phone, address, emergency contact | Set by HR or by the employee (self-service). |
 | Contract type | The work patterns of the Labour Law: full-time, part-time, temporary and flexible (Federal Decree-Law No. 33 of 2021, Art. 7(1)), plus remote work and job sharing (Cabinet Resolution No. 1 of 2022, Art. 5). |

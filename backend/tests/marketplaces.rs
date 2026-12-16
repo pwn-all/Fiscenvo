@@ -465,9 +465,13 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
         Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
     )
     .await;
-    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
-    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({"enabled":true,"invoices":{"enabled":true}})))
-        .await;
+    let saved = ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/approvals/settings"),
+        Some(json!({"enabled":true,"invoices":{"enabled":true},"updated_at":saved["updated_at"]})),
+    )
+    .await;
     let acc_email = format!("acc-{run}@fees.ae");
     let invite =
         ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
@@ -542,8 +546,9 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
     let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-5", "2027-05-05", "-60", "-3", Some("NF-5")))).await;
     let fee5: uuid::Uuid = docs(&s["settlement"], "expense")[0]["id"].as_str().unwrap().parse().unwrap();
     sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1").bind(fee5).execute(&db).await.unwrap();
-    let s = acc.ok("POST", &format!("{mk}/import"), Some(fees("ST-6", "2027-05-20", "60", "3", None))).await;
-    let credit = docs(&s["settlement"], "expense_credit")[0]["id"].as_str().unwrap().to_string();
-    let c = acc.ok("GET", &format!("{base}/expenses/{credit}"), None).await;
-    assert_eq!(num(&c["recoverable_percent"]), d("40"), "the latest booked fees: {c}");
+    let mut pending = fees("ST-6", "2027-05-20", "60", "3", None);
+    pending["fee_expense_id"] = json!(fee5);
+    let (status, err) = acc.call("POST", &format!("{mk}/import"), Some(pending)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"]["fee_expense_id"], "invalid");
 }

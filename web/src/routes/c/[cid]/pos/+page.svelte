@@ -15,9 +15,9 @@
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
-	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
+	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued, type Reservation } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
-	import type { CompanyProfile } from '#lib/types.ts';
+	import type { CompanyProfile, Line } from '#lib/types.ts';
 	import type { LotLine } from '#lib/items.ts';
 	import type { LookupMatch } from '#lib/inventory.ts';
 	import Modal from '#lib/components/Modal.svelte';
@@ -44,12 +44,12 @@
 	let syncing = $state(false);
 	let logOpen = $state(false);
 	let log = $state<LogEntry[]>([]);
-	let syncFailed = $state(false);
+	let syncFailed = $state<Reservation | null>(null);
 	const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
 	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
 	// after the sale was issued, so its retry ids are kept and the retry replays it.
 	const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !e.error.startsWith('http_');
-	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; lots?: LotLine[] }[]; [k: string]: unknown };
+	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; tax_category?: string; exemption_code?: string; lots?: LotLine[] }[]; [k: string]: unknown };
 	const lastSession = (id: string) => `pos-session:${id}`;
 
 	/** Keeps the session's records on the device: what an offline till sells from. */
@@ -105,7 +105,7 @@
 
 	/** Sends waiting offline sales in order; online sales wait until they are through. */
 	async function sync() {
-		if (!till || syncing || !queued) return;
+		if (!till || syncing || !queued || recording) return;
 		syncing = true;
 		try {
 			const r = await till.sync<SaleBody, Receipt>(
@@ -134,9 +134,16 @@
 		logOpen = true;
 	}
 	async function dropFirst() {
-		const first = (await till?.pending<SaleBody, Receipt>())?.[0];
+		const target = till;
+		const failed = syncFailed;
 		const sid = session?.id ?? localStorage.getItem(lastSession(cid));
-		if (!first || !till || !sid) return;
+		if (!failed || !target || !sid) return;
+		const first = (await target.pending<SaleBody, Receipt>())[0];
+		if (!first || first.seq !== failed.seq || first.ticket !== failed.ticket) {
+			syncFailed = null;
+			queued = (await target.pending()).length;
+			return showLog();
+		}
 		// The server gives the number up first, so the sales numbered after it can still be recorded; a number
 		// already used there, or a closed session, has nothing left to give up.
 		try {
@@ -144,15 +151,16 @@
 		} catch (e) {
 			if (!(e instanceof ApiError && ['number_taken', 'session_closed'].includes(e.error))) return void toastError(e);
 		}
-		await till.drop(first.seq, first.receipt.document.number ?? '', t('pos.sync_dropped'));
-		queued = (await till.pending()).length;
-		syncFailed = false;
+		await target.drop(first, first.receipt.document.number ?? '', t('pos.sync_dropped'));
+		queued = (await target.pending()).length;
+		syncFailed = null;
 		showLog();
 	}
 
 	/** The first field error of a 422 in words, else the error itself. */
 	function describe(e: unknown): string {
 		const [field, code] = Object.entries(fieldErrors(e))[0] ?? [];
+		if (code === 'refund_together') return tc('v', code);
 		return field ? `${field}: ${tc('v', code)}` : errorText(e);
 	}
 
@@ -383,18 +391,25 @@
 	let fxAmount = $state('');
 	const fxRate = $derived(currencies.find((c) => c.code === fxCode)?.rate ?? '');
 	const foreign = $derived(cur === 'AED' && fxCode && fxRate ? { currency: fxCode, amount: fxAmount, rate: fxRate } : undefined);
-	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign, customer ? usePoints : ''));
+	type Quote = { quote: string; total: string; lines: Line[]; exchange_rate?: string };
+	let quote = $state<Quote | null>(null);
+	const dueNow = $derived(quote?.total ?? totals.tax_inclusive);
+	const cartLines = () => cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined, lots: c.lots?.length ? $state.snapshot(c.lots) : undefined }));
+	const pay = $derived(tenderState(dueNow, card, cash, foreign, customer ? usePoints : ''));
 	// What card and cash settle: the total less what loyalty points pay.
 	const owed = $derived(
-		customer && Number(usePoints) > 0 && Number(usePoints) <= Number(totals.tax_inclusive) ? sumAmounts([totals.tax_inclusive, `-${usePoints.trim()}`]) : totals.tax_inclusive
+		customer && Number(usePoints) > 0 && Number(usePoints) <= Number(dueNow) ? sumAmounts([dueNow, `-${usePoints.trim()}`]) : dueNow
 	);
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
 	let saleId = $state<string | null>(null);
+	let saleSession = $state<string | undefined>();
 	// Another cart is another sale: the id kept to retry a sale whose answer was lost never records a different one.
 	$effect(() => {
 		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, saleCur.code];
 		saleId = null;
+		saleSession = undefined;
+		quote = null;
 	});
 
 	// Card payments a terminal approved that no sale recorded (the till reloaded, the sale failed): shown on load
@@ -410,7 +425,6 @@
 		approved.push({ method: 'card', amount: opAmount(o), terminal: { operation: o.id } });
 		unusedOpen = false;
 		startPay();
-		card = sumAmounts(approved.map((a) => a.amount));
 	}
 	async function payBack(o: TerminalOp) {
 		busy = true;
@@ -430,8 +444,29 @@
 	let receiptOpen = $state(false);
 	let receiptEl = $state<HTMLElement>();
 
-	function startPay() {
-		card = '';
+	async function startPay() {
+		if (busy) return;
+		const client_id = (saleId ??= crypto.randomUUID());
+		saleSession ??= session?.id;
+		if (!quote) {
+			busy = true;
+			try {
+				const priced = await post<Quote>(`${base}/sales`, {
+					preview: true, client_id, session_id: saleSession, device, customer_id: customer?.id, currency: cur, lines: cartLines()
+				});
+				if (saleId !== client_id) return; // the cashier edited the cart meanwhile
+				quote = priced;
+			} catch (e) {
+				if (saleId !== client_id) return;
+				if (!isNetwork(e)) return void toast(describe(e), 'err');
+				if (!store.durable) return void toast(t('pos.storage_needed'), 'err');
+				if (customer || approved.length) return void toast(t('pos.needs_network'), 'err');
+				offline = true;
+			} finally {
+				busy = false;
+			}
+		}
+		card = approved.length ? sumAmounts(approved.map((a) => a.amount)) : '';
 		cash = '';
 		usePoints = '';
 		fxAmount = '';
@@ -440,14 +475,32 @@
 		payOpen = true;
 	}
 	// Without the network the till sells to walk-in customers for cash or a manually recorded card.
-	const queueable = $derived(!customer && !chosen && !approved.length);
+	const queueable = $derived(store.durable && !customer && !chosen && !approved.length);
+
+	type Recording = {
+		till: Till;
+		entry: Queued<SaleBody, Receipt>;
+		given: Tender[];
+		printable: boolean;
+	};
+	let recording = $state.raw<Recording | null>(null);
 
 	async function complete() {
+		if (recording) return sendReserved(recording);
 		busy = true;
 		payError = '';
 		terminalTx = null;
 		saleId ??= crypto.randomUUID();
-		if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
+		try {
+			if (await till?.closing()) {
+				busy = false;
+				return void (payError = t('pos.retry_close'));
+			}
+			if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
+		} catch {
+			busy = false;
+			return void (payError = t('pos.storage_needed'));
+		}
 		let given = tenders(card, cash, foreign);
 		if (customer && Number(usePoints) > 0) given = [{ method: 'loyalty', amount: usePoints.trim() }, ...given];
 		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves. What a
@@ -457,7 +510,7 @@
 			try {
 				// The sale needs the network once the card is paid: waiting offline sales go first.
 				if (queued) await sync();
-				if (queued) throw new ApiError(0, 'network', t('pos.needs_network'));
+				if (!quote || queued) throw new ApiError(0, 'network', t('pos.needs_network'));
 				const due = cardDue(card, approved);
 				// Without a terminal chosen, the rest of the card amount is recorded by hand.
 				const byHand: Tender[] = Number(due) > 0 && !term ? [{ method: 'card', amount: due }] : [];
@@ -485,52 +538,94 @@
 		}
 		const body: SaleBody = {
 			customer_id: customer?.id,
-			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined, lots: c.lots?.length ? $state.snapshot(c.lots) : undefined })),
+			lines: cartLines().map((line, i) => {
+				const price = quote?.lines[i];
+				return { ...line, unit_price: price?.unit_price, tax_category: price?.tax_category, exemption_code: price?.exemption_code };
+			}),
 			payments: given,
 			currency: cur,
 			device,
 			client_id: saleId,
+			session_id: saleSession,
+			quote: quote?.quote,
 			tax_free_tag: taxFree.trim() || undefined
 		};
 		try {
-			// Waiting offline sales go first: the register's numbers stay in order.
+			// A tab that comes online waits for earlier numbers. Offline printing can continue behind them.
 			if (queued) await sync();
-			if (queued) {
-				if (!queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
-				return void (await queueSale(body, given));
-			}
-			done(await post<Receipt>(`${base}/sales`, body), given);
-			offline = false;
+			const online = !!quote && !queued;
+			if (!online && !queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
+			if (!till || !session || session.id !== saleSession) throw new ApiError(0, 'network', t('pos.needs_network'));
+			const entry = await reserve(till, session, body, given, online);
+			if (online) return await sendReserved({ till, entry, given, printable: queueable });
+			queued++;
+			done(entry.receipt, given);
 		} catch (e) {
-			if (isNetwork(e) && queueable && !queued) {
-				offline = true;
-				await queueSale(body, given).catch((x) => (payError = describe(x)));
-			} else {
-				payError = describe(e);
-				if (refused(e)) saleId = null; // nothing was recorded under it
-			}
+			payError = describe(e);
 		} finally {
 			busy = false;
 		}
 	}
 
-	/** An offline sale: the register's next number, the receipt now, the books when it is sent. */
-	async function queueSale(body: SaleBody, given: ReturnType<typeof tenders>) {
-		if (!till || !session) throw new ApiError(0, 'network', t('pos.needs_network'));
+	/** One counter for both paths. A reload before the reply can resend this exact numbered sale. */
+	async function reserve(till: Till, session: Session, body: SaleBody, given: Tender[], online: boolean) {
 		const soldAt = new Date().toISOString();
-		const lines = cart.map((c) => toLine(c, orderDiscount, saleCur));
-		body.lines = body.lines.map((l, i) => ({ ...l, unit_price: lines[i]!.unit_price }));
+		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
+		body.lines = body.lines.map((l, i) => ({
+			...l, unit_price: lines[i]!.unit_price, tax_category: lines[i]!.tax_category, exemption_code: lines[i]!.exemption_code
+		}));
 		// The seller as kept in the encrypted copy (the app shell offline knows only the name).
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
 		const { series, next_receipt } = session;
-		// The number and the queued sale are stored together; the receipt is shown only once they are.
-		const { receipt: r } = await till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
-			const sale: SaleBody = { ...body, offline: { seq, sold_at: soldAt } };
-			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: saleCur, given, rates: currencies });
-			return { entry: { seq, body: sale, receipt: r } satisfies Queued<SaleBody, Receipt>, number: r.document.number ?? '' };
-		});
-		queued++;
-		done(r, given);
+		return till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
+			const sale: SaleBody = { ...body, receipt_seq: seq };
+			if (queueable) sale.offline = { seq, sold_at: soldAt };
+			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: { code: cur, rate: quote?.exchange_rate ?? saleCur.rate }, given, rates: currencies });
+			return { entry: { seq, body: sale, receipt: r }, number: r.document.number ?? '' };
+		}, online);
+	}
+
+	/** A retry uses the original session, client id, quote, tenders and number, even after closing the dialog. */
+	async function sendReserved(pending: Recording) {
+		const { till, entry, given, printable } = pending;
+		recording = pending;
+		busy = true;
+		payError = '';
+		try {
+			const body = { ...entry.body, offline: undefined };
+			const issued = await post<Receipt>(`${base}/sales`, body);
+			await till.settle(entry, 'issued');
+			recording = null;
+			offline = false;
+			done(issued, given);
+		} catch (e) {
+			if (isNetwork(e) && printable) {
+				// The receipt and its number were committed before the request went out.
+				await till.settle(entry, 'waiting').catch(() => {});
+				recording = null;
+				queued++;
+				offline = true;
+				done(entry.receipt, given);
+			} else {
+				payError = describe(e);
+				if (refused(e)) {
+					const released = await till.settle(entry, 'refused');
+					recording = null;
+					if (!released) {
+						queued = (await till.pending()).length;
+						syncFailed = queued ? { seq: entry.seq, ticket: entry.ticket } : null;
+						await till.log({ at: new Date().toISOString(), number: entry.receipt.document.number ?? '', status: 'failed', message: payError });
+					}
+					if (e instanceof ApiError && ['quote_changed', 'number_taken', 'session_closed'].includes(e.error)) {
+						[saleId, quote, payOpen] = [null, null, false];
+						toast(payError, 'err');
+						await refresh();
+					}
+				}
+			}
+		} finally {
+			busy = false;
+		}
 	}
 
 	function done(r: Receipt, given: ReturnType<typeof tenders>) {
@@ -538,7 +633,6 @@
 		const s = pos?.session;
 		const n = s && !r.offline && r.document.number?.startsWith(s.series) ? Number(r.document.number.slice(s.series.length)) : NaN;
 		if (s && n >= s.next_receipt) s.next_receipt = n + 1;
-		if (Number.isInteger(n)) till?.seen(n);
 		// What is on the shelf now, online or not (the catalogue is not fetched again after each sale).
 		for (const c of cart) {
 			const item = items.find((i) => i.id === c.item.id);
@@ -575,13 +669,14 @@
 	let refundMethod = $state<'cash' | 'card' | 'loyalty'>('cash');
 	// A sale to a named customer can be paid back as points when the shop runs them.
 	const refundMethods = $derived<('cash' | 'card' | 'loyalty')[]>(
-		pos?.settings.loyalty && sale?.document.customer_id && sale.document.customer_id !== pos.settings.walk_in_customer_id ? ['cash', 'card', 'loyalty'] : ['cash', 'card']
+		pos?.settings.loyalty && sale?.document.currency === 'AED' && sale.document.customer_id && sale.document.customer_id !== pos.settings.walk_in_customer_id ? ['cash', 'card', 'loyalty'] : ['cash', 'card']
 	);
 	let refundReason = $state('');
 	let refundError = $state('');
+	let refundSession = $state<string | undefined>();
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
 	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
-	let cardOps: Record<string, { id: string; amount: string }> = {};
+	let cardOps = $state<Record<string, { id: string; amount: string }>>({});
 	// Amounts of the server carry at most two decimals.
 	const cents = (v: string) => {
 		const d = parseDec(v) ?? { v: 0n, s: 2 };
@@ -589,6 +684,9 @@
 	};
 	// The last refund recording sent and not answered for sure: sent again as it was (kept across the dialog).
 	let sent = $state<{ sale: string; body: Record<string, unknown> } | null>(null);
+	// Keep every field and the lookup fixed until we know the outcome, including after closing the dialog.
+	const refundPending = $derived(!!sent || Object.keys(cardOps).length > 0);
+	const refundLocked = $derived(busy || refundPending);
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
@@ -598,22 +696,35 @@
 	);
 	// The server allocates the rounding over a sale's refunds so they add up to it (docs/POS.md): its figure is
 	// what is paid back; the estimate shows only while it is being asked.
-	let preview = $state<{ key: string; total: string } | null>(null);
-	const refundKey = $derived(sale ? `${sale.document.id}:${JSON.stringify(refundLines)}` : '');
-	const refundTotal = $derived(preview?.key === refundKey ? preview.total : estimate);
-	const askTotal = (key: string) =>
-		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, method: refundMethod, preview: true }).then(
-			(r) => (preview = { key, total: r.total })
-		);
+	let preview = $state<{ key: string; total?: string; error?: string } | null>(null);
+	const refundKey = $derived(sale ? `${sale.document.id}:${refundMethod}:${JSON.stringify(refundLines)}` : '');
+	const refundTotal = $derived(preview?.key === refundKey && preview.total ? preview.total : estimate);
+	const previewError = $derived(!refundPending && preview?.key === refundKey ? preview.error : '');
+	const askTotal = () =>
+		post<{ total: string }>(`${base}/sales/${sale!.document.id}/refund`, { lines: refundLines, session_id: refundSession, method: refundMethod, preview: true });
 	$effect(() => {
 		const key = refundKey;
-		if (!key || !refundLines.length) return;
-		const timer = setTimeout(() => untrack(() => askTotal(key).catch(() => {})), 250);
-		return () => clearTimeout(timer);
+		if (!key || !refundLines.length || refundLocked) return;
+		let active = true;
+		const timer = setTimeout(async () => {
+			try {
+				const { total } = await askTotal();
+				if (active) preview = { key, total };
+			} catch (e) {
+				// A refused split must not leave the estimated amount available for payment.
+				if (active && e instanceof ApiError && e.status === 422) preview = { key, error: describe(e) };
+			}
+		}, 250);
+		return () => {
+			active = false;
+			clearTimeout(timer);
+		};
 	});
 
 	function startRefund() {
+		if (refundPending || busy) return void (refundOpen = true);
 		refundId = null;
+		refundSession = session?.id;
 		refundNo = '';
 		sale = null;
 		refundReason = '';
@@ -621,12 +732,18 @@
 		refundOpen = true;
 	}
 	async function findSale(id?: string) {
+		if (refundLocked) return;
+		busy = true;
 		refundError = '';
 		try {
 			sale = await get<Receipt>(id ? `${base}/sales/${id}` : `${base}/sales?number=${encodeURIComponent(refundNo.trim())}`);
+			preview = null;
+			refundMethod = 'cash';
 			back = sale.document.lines.map(() => '');
 		} catch (e) {
 			refundError = e instanceof ApiError && e.status === 404 ? t('pos.no_receipt') : errorText(e);
+		} finally {
+			busy = false;
 		}
 	}
 	const left = (i: number) => round4(Number(sale!.document.lines[i]!.quantity) - Number(sale!.returned[i] ?? 0));
@@ -637,14 +754,15 @@
 			const saleId = sale!.document.id;
 			// A recording whose answer was lost is sent again exactly as it was (its id, its terminal approval): the
 			// server replays it. A new preview would count against the quantities it may already have taken.
-			let body = sent?.sale === saleId ? sent.body : null;
+			if (sent && sent.sale !== saleId) return;
+			let body = sent?.body ?? null;
 			if (!body) {
 				// Back to the cards on the terminals that took them, each its own share (a sale paid on two cards), when their
 				// plugin refunds; what no terminal pays back goes back by hand.
 				const back: { operation: string }[] = [];
 				if (refundMethod === 'card') {
 					// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
-					const { total } = await askTotal(refundKey); // the server's amount, never the estimate
+					const { total } = await askTotal(); // the server's amount, never the estimate
 					let rest = cents(total);
 					for (const c of sale!.cards ?? []) {
 						const term = terminals.find((x) => x.install === c.install && x.id === c.terminal && x.refunds);
@@ -655,12 +773,15 @@
 						const prev = cardOps[key];
 						const op = prev && prev.amount === amount ? prev.id : (cardOps[key] = { id: crypto.randomUUID(), amount }).id;
 						const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, card: c.transaction_id, amount }));
-						if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+						if (tx.status !== 'approved') {
+							delete cardOps[key];
+							return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+						}
 						back.push({ operation: tx.operation });
 						rest -= share;
 					}
 				}
-				body = { lines: refundLines, method: refundMethod, terminals: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
+				body = { lines: refundLines, session_id: refundSession, method: refundMethod, terminals: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
 				sent = { sale: saleId, body };
 			}
 			const r = await post<Receipt>(`${base}/sales/${saleId}/refund`, body);
@@ -675,7 +796,7 @@
 			refresh();
 		} catch (e) {
 			refundError = describe(e);
-			if (refused(e)) [refundId, sent] = [null, null]; // nothing was recorded under it
+			if (refused(e) && sent) [refundId, sent] = [null, null];
 		} finally {
 			busy = false;
 		}
@@ -722,9 +843,10 @@
 		busy = true;
 		closeErrors = {};
 		// Sales another tab queued count too: the device's queue decides, and no tab queues one while closing.
-		if (till && !(await till.beginClose().catch(() => false))) {
-			queued = (await till.pending()).length;
-			toast(t('pos.close_queued', { n: queued }), 'err');
+		const closingTill = till;
+		if (closingTill && !(await closingTill.beginClose().catch(() => false))) {
+			queued = await closingTill.pending().then((q) => q.length, () => queued);
+			toast(queued ? t('pos.close_queued', { n: queued }) : t('pos.retry_close'), 'err');
 			busy = false;
 			return;
 		}
@@ -735,8 +857,8 @@
 			overrideReason = '';
 			pos = { ...pos!, session: null };
 			countedForeign = {};
-			await till?.markClosed(); // a tab still open on this session queues nothing more
-			await till?.shred(); // nothing waits any more: the session's records and key go
+			await closingTill?.markClosed(); // a tab still open on this session queues nothing more
+			await closingTill?.shred(); // nothing waits any more: the session's records and key go
 			till = null;
 			localStorage.removeItem(lastSession(cid));
 			localStorage.removeItem(`pos-shell:${cid}`); // nothing left to sell offline
@@ -744,9 +866,16 @@
 			counted = closeNote = '';
 			toast(t('pos.closed'));
 		} catch (err) {
-			await till?.endClose();
+			if (err instanceof ApiError && err.error === 'session_closed') {
+				await closingTill?.markClosed();
+				closeOpen = false;
+				await refresh();
+			} else {
+				await closingTill?.endClose(refused(err));
+			}
 			closeErrors = fieldErrors(err);
-			if (!Object.keys(closeErrors).length) toastError(err);
+			if (!refused(err)) toast(t('pos.retry_close'), 'err');
+			else if (!Object.keys(closeErrors).length) toastError(err);
 		} finally {
 			busy = false;
 		}
@@ -794,6 +923,13 @@
 		<div class="center" aria-busy="true"><div class="skeleton" style="height: 240px; width: min(420px, 90vw)"></div></div>
 	{:else if !canSell}
 		<div class="center"><div class="card narrow"><p>{t('pos.no_role')}</p></div></div>
+	{:else if recording}
+		<div class="center">
+			<div class="card narrow stack">
+				<p role="status" dir="auto">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+				<button class="btn primary" disabled={busy} onclick={() => (payOpen = true)}>{t('pos.pay_title')}</button>
+			</div>
+		</div>
 	{:else if !session}
 		<div class="center">
 			<form class="card narrow stack loose" onsubmit={openSession}>
@@ -919,7 +1055,7 @@
 					<div class="row between total"><span>{t('pos.total')}</span><span class="num">{money(totals.tax_inclusive, cur)}</span></div>
 					<div class="row">
 						{#if cart.length}<button class="btn" onclick={clearCart}>{t('pos.clear')}</button>{/if}
-						<button class="btn primary big grow" disabled={!cart.length || overLimit || badInput} onclick={startPay}>
+						<button class="btn primary big grow" disabled={busy || !cart.length || overLimit || badInput} onclick={startPay}>
 							{t('pos.pay', { amount: money(totals.tax_inclusive, cur) })}
 						</button>
 					</div>
@@ -995,11 +1131,17 @@
 
 <Modal bind:open={payOpen} title={t('pos.pay_title')}>
 	<div class="stack loose">
-		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(totals.tax_inclusive, cur)}</span></div>
+		<div class="due"><span class="muted">{t('pos.due')}</span><span class="amount">{money(dueNow, cur)}</span></div>
+		{#if quote && !sameAmount(dueNow, totals.tax_inclusive)}
+			<p class="hint" role="status" dir="auto">{t('pos.repriced', { amount: money(totals.tax_inclusive, cur) })}</p>
+		{/if}
+		{#if recording}
+			<p role="status" dir="auto">{t('pos.sale_retry', { number: recording.entry.receipt.document.number ?? '' })}</p>
+		{:else}
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />
-			{#if customer && points && Number(points.points) > 0}
+			{#if cur === 'AED' && customer && points && Number(points.points) > 0}
 				<Field id="pay-points" label={t('loy.pay_with', { points: points.points, worth: money(points.worth, cur) })} bind:value={usePoints} inputmode="decimal" dir="ltr" placeholder="0.00" hint={t('loy.pay_hint')} />
 			{/if}
 		</div>
@@ -1041,6 +1183,7 @@
 			<summary class="small">{t('tf.pos_toggle')}</summary>
 			<Field id="pay-tft" label={t('tf.tag')} bind:value={taxFree} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} />
 		</details>
+		{/if}
 		{#if payError}<div class="alert danger" role="alert">{payError}</div>{/if}
 		<button class="btn primary block big" disabled={busy || !!pay.error || Number(pay.left) > 0} onclick={complete}>{t('pos.complete')}</button>
 	</div>
@@ -1061,14 +1204,14 @@
 <Modal bind:open={refundOpen} title={t('pos.refund_title')}>
 	<div class="stack loose">
 		<form class="row" onsubmit={(e) => (e.preventDefault(), findSale())}>
-			<input class="grow" bind:value={refundNo} placeholder={t('pos.receipt_number')} aria-label={t('pos.receipt_number')} dir="ltr" autocomplete="off" />
-			<button class="btn" type="submit" disabled={!refundNo.trim()}><Icon name="search" size={16} />{t('pos.find')}</button>
+			<input class="grow" disabled={refundLocked} bind:value={refundNo} placeholder={t('pos.receipt_number')} aria-label={t('pos.receipt_number')} dir="ltr" autocomplete="off" />
+			<button class="btn" type="submit" disabled={refundLocked || !refundNo.trim()}><Icon name="search" size={16} />{t('pos.find')}</button>
 		</form>
 		{#if !sale && recent.length}
 			<div class="stack tight">
 				<span class="label">{t('pos.recent')}</span>
 				<div class="row">
-					{#each recent as d (d.id)}<button class="btn sm" onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total)}</button>{/each}
+					{#each recent as d (d.id)}<button class="btn sm" disabled={refundLocked} onclick={() => findSale(d.id)}><span class="mono">{d.number}</span> · {money(d.total, d.currency)}</button>{/each}
 				</div>
 			</div>
 		{/if}
@@ -1081,20 +1224,21 @@
 							<span>{l.name || l.description}</span>
 							<span class="small muted">{t('pos.sold_qty', { n: num(l.quantity) })}{Number(sale.returned[i]) > 0 ? ` · ${t('pos.returned_qty', { n: num(sale.returned[i]!) })}` : ''}</span>
 						</span>
-						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" disabled={Number(left(i)) <= 0} />
-						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={Number(left(i)) <= 0}>{t('pos.all')}</button>
+						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" disabled={refundLocked || Number(left(i)) <= 0} />
+						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={refundLocked || Number(left(i)) <= 0}>{t('pos.all')}</button>
 					</div>
 				{/each}
 			</div>
 			<div class="tabs seg" role="tablist" aria-label={t('pos.refund_method')}>
 				{#each refundMethods as m (m)}
-					<button role="tab" aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
+					<button role="tab" disabled={refundLocked} aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
 				{/each}
 			</div>
-			<Field id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
-			<button class="btn primary block big" disabled={busy || !refundLines.length} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal) })}</button>
+			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
+			{#if refundPending && !busy}<p class="hint" role="status" dir="auto">{t('pos.refund_retry')}</p>{/if}
+			<button class="btn primary block big" disabled={busy || !refundLines.length || !!previewError} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
 		{/if}
-		{#if refundError}<div class="alert danger" role="alert">{refundError}</div>{/if}
+		{#if previewError || refundError}<div class="alert danger" role="alert" dir="auto">{previewError || refundError}</div>{/if}
 	</div>
 </Modal>
 

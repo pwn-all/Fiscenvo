@@ -210,11 +210,21 @@ pub struct BillRow {
 }
 
 impl BillRow {
+    /// Historical supplier amount, including settled bills. Keep `amount` for batch selection.
+    pub fn original_amount(&self) -> Decimal {
+        round2(self.e.payable_amount())
+    }
+
+    pub fn outstanding(&self) -> Decimal {
+        if self.e.is_bill() { self.amount } else { round2(Decimal::ZERO) }
+    }
+
     pub fn to_json(&self) -> Value {
         let d = &self.e.data;
         json!({
             "id": self.e.id, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
             "number": d.document_number, "date": d.date, "due_date": self.due, "currency": d.currency,
+            "original_amount": self.original_amount(), "outstanding": self.outstanding(),
             "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| self.e.settled_on().map(|p| p.to_string())).flatten(),
             "overdue": matches!(self.state, "unpaid" | "on_hold") && self.due.as_deref().and_then(v::parse_date).is_some_and(|d| d < invoices::today()),
             "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status, "bank": b.bank })),
@@ -226,9 +236,9 @@ impl BillRow {
 /// newest first.
 pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
     let items = live_items(st, ctx).await?;
-    let held = crate::approvals::held(&st.db, ctx.id).await?;
-    Ok(expenses::load_range(st, ctx, None, None)
-        .await?
+    let purchases = expenses::load_range(st, ctx, None, None).await?;
+    let decisions = crate::approvals::latest(st, ctx, &["bill"]).await?;
+    Ok(purchases
         .into_iter()
         .filter(|e| !e.data.credit_note && e.data.category != "supplier_advance")
         .map(|e| {
@@ -248,7 +258,7 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                 Some("paid") => "paid",
                 Some("sent") => "in_progress",
                 Some(_) => "scheduled",
-                None if due.is_some() && held.contains(&e.id) => "on_hold",
+                None if due.is_some() && crate::approvals::held(decisions.get(&e.id), &e) => "on_hold",
                 None if due.is_some() => "unpaid",
                 None => "paid",
             };
@@ -1438,7 +1448,11 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     expenses::lock_unbatched(&mut tx, ctx, &ids).await?;
     for item in &data.items {
         let current = expenses::load_locked(&mut tx, ctx, item.expense_id, false).await?;
-        if open(&current).is_none() || !item.pays(&current, &data.currency) {
+        let approval = crate::approvals::latest_of(&mut *tx, ctx, "bill", current.id).await?;
+        if crate::approvals::held(approval.as_ref(), &current)
+            || open(&current).is_none()
+            || !item.pays(&current, &data.currency)
+        {
             return Err(batch_changed());
         }
     }
@@ -1582,12 +1596,14 @@ async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> 
     let rows: HashMap<Uuid, StoredExpense> =
         expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
+    let decisions = crate::approvals::latest(st, ctx, &["bill"]).await?;
     // A utility bill is paid to its biller: only the bill itself must be unchanged.
     let by_biller = b.data.method == "biller";
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
             let d = &r.data;
-            !i.pays(r, &b.data.currency)
+            crate::approvals::held(decisions.get(&r.id), r)
+                || !i.pays(r, &b.data.currency)
                 || (!by_biller
                     && d.supplier_id.is_none()
                     && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)

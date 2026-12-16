@@ -1464,7 +1464,9 @@ whose VAT return is not filed moves that period's 1300/1310 entries: file the VA
 When a VAT or Excise return is marked filed, and when the books are closed, Fiscenvo keeps in Files → **Tax archive** (a
 folder of the Tax area for owners and admins only, as the audit trail in it is; retained for 5 years, versions only) the period's FTA Audit File with its `.seal`, the
 return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
-Document 3.1.3). A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
+Document 3.1.3). When a closing spans more than five years, the folder covers the whole interval and holds a
+separate audit file and seal for each consecutive period of up to five years. A large audit trail continues in numbered CSV files, oldest entries first. Keep the first file and
+all its parts together. Each has a separate seal that **Check a return file** can verify. A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
 made. A VAT group's period a member joined or left within (a day the FTA set) has an audit file for each part of
 the same membership (`<TRN>_FAF_<from>_<to>`), the member's own return one of its own days; a part that cannot be made
 leaves the return's files and the audit trail archived all the same (the error is logged). Archiving again adds

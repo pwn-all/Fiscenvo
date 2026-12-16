@@ -132,10 +132,15 @@ warns instead of refusing in these cases:
   - **By the employee.** They propose the times of a past shift, or of a day they forgot to clock, with
     a reason. Nothing changes until a manager approves (`pending` until then). A rejected request for a
     missing day leaves nothing behind.
+  - Both correction forms show each break in order. **Add break** adds another pair of times.
+    Changing clock-out keeps all the breaks, including breaks after midnight.
   - **By a manager.** A manager adds, changes or deletes a shift with a reason. A shift without a
-    clock-out stays open, so a manager can clock someone in.
+    clock-out stays open, so a manager can clock someone in. A correction or removal retires any
+    waiting proposal and keeps it with the change. Decisions refer to the specific proposal shown.
   - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
-    shift. The audit log records the shift and employee ids only (`attendance.corrected`,
+    shift. A deleted shift no longer counts toward hours, open shifts or pending requests. Managers
+    can expand **Removed shifts** below the monthly timesheet to see its corrections and the reason
+    for deletion. The audit log records the shift and employee ids only (`attendance.corrected`,
     `attendance.request_approved`, …).
 - **No overlapping shifts.** A shift added, corrected, asked for or approved that covers time another
   shift of the employee already covers (that day, or a night shift of the day before or after) is
@@ -168,7 +173,8 @@ warns instead of refusing in these cases:
   - 2 days for each month of service from six months to a year;
   - after a year, 30 days a year, the last part-year pro rata (30 × days of service / 365).
 - **What reduces it.**
-  - Unpaid leave is not service (Art. 33(2)).
+  - Unpaid leave is excluded from service (Art. 33(2)). Unpaid days and approved absences count
+    only from joining through the balance date or last service day, whichever is earlier.
   - Unpaid absence (absent days of approved timesheets) is treated the same way. The law has no express
     rule for leave; Art. 51(4) excludes it for the gratuity.
 - **Part-time workers** (Payroll: contracted hours a week against the full-time week) earn their hours' share of the
@@ -177,7 +183,8 @@ warns instead of refusing in these cases:
 - **Balance** = earned + adjustment − approved annual leave − days encashed by approved payroll runs (`encashed`:
   leave paid in cash by agreement, Executive Regulation Art. 19(1); [PAYROLL.md](PAYROLL.md#leave-salary-and-air-tickets)).
   Approved leave counts as soon as it is approved; `ahead` gives its days after the date, still unused on it (the
-  leave salary provision counts them).
+  leave salary provision counts them). Future approved cash payouts also reserve days immediately.
+  They reduce the provision on their posting date.
   - The per-person **adjustment** carries in leave from before the app, or corrects the balance.
   - Leave carried forward needs the employer's approval and is limited to half the year's leave
     (Art. 29(5), Executive Regulation Art. 19(1)). The app does not expire carried leave.
@@ -188,7 +195,8 @@ warns instead of refusing in these cases:
   - Until the company chooses, calendar days are counted, and the leave tab says so.
   - Other leave counts calendar days.
 - **Sick leave.**
-  - Sick leave counts per service year, from the joining anniversary. The law says "per year" and does
+  - Sick leave counts per service year. The new allowance starts on the joining anniversary itself
+    (1 March in a non-leap year for a 29 February start). The law says "per year" and does
     not define it.
   - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)) and do not
     use up the paid days: the 15 full and 30 half days count from the end of probation (Art. 31(3)).
@@ -277,7 +285,9 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   that pay overtime a month late. Applying locks every run of the company while the timesheets are
   claimed, so two runs applied at once never take one timesheet, and reopening it waits.
 - **Imported runs** keep the pay of the payroll system they came from (already net of its unpaid leave):
-  they get no suggestions, and applying is refused (`409 imported_run`). Add attendance in that system.
+  they get no suggestions, and applying is refused (`409 imported_run`). Each imported employee's month
+  is covered even if the local timesheet is approved later. Other months remain eligible for arrears.
+  If a later run already includes that attendance, the import fails with `409 attendance_in_run`.
 - **WPS stays correct.**
   - Overtime is variable income.
   - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.
@@ -353,13 +363,13 @@ months `YYYY-MM`.
 | GET | `team` | Today: `people` (state, since, line, plan), `requests` (edit requests), `leave` (pending) |
 | POST | `shifts` | `{ employee_id, date, punches, reason }` → `201`. `422 punches: overlap` |
 | PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes. `422 punches: overlap` |
-| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ comment? }` (required to reject) → as `team`. Approving: `422 punches: overlap` |
+| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ request_at, comment? }` (copy `request.at` from `team`, comment required to reject) → as `team`. `409 no_request` or `changed` for old proposals. Approving: `422 punches: overlap` |
 | GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave |
 | POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` |
 | DELETE | `leave/:id` | Cancels pending or approved leave |
 | GET | `timesheets?month=` | `{ month, closed, employees: [{ employee_id, name, department, totals, status }] }` |
 | GET | `timesheets/approved` | `{ timesheets: [{ id, employee_id, name, month }] }`: the latest 200 approved, newest first (the rule tester's list) |
-| GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, leave, balances }` |
+| GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, deleted_shifts, leave, balances }` |
 | POST | `timesheets/:employee_id/approve`, `…/reopen` | `{ month }`. `409 period_open`, `unresolved`, `already_approved`, `in_payroll` |
 | GET | `report?from=&to=&format=json\|csv\|xlsx` | See above |
 
