@@ -767,7 +767,18 @@ mod small {
     fn fuzz_dates_and_identifiers() {
         fuzz(
             "dates and identifiers",
-            seeds(&["2026-12-01", "12:30", "AE070331234567890123456", "100111222333003", "0088:5790000435951"]),
+            seeds(&[
+                "2026-12-01",
+                "12:30",
+                "AE070331234567890123456",
+                "100111222333003",
+                "0088:5790000435951",
+                "1,000.01",
+                "1,00",
+                "1.0,1",
+                "AED 100",
+                "999.999",
+            ]),
             DICT,
             nasty_texts(),
             5000,
@@ -787,6 +798,9 @@ mod small {
                 let _ = crate::bank::statement::date(&s, "dmy");
                 let _ = crate::bank::statement::amount(&s, true);
                 let _ = crate::bank::statement::amount(&s, false);
+                if let Some(amount) = crate::agent::payment_amount(&s) {
+                    assert!(amount.normalize().scale() <= 2);
+                }
                 let _ = crate::suppliers::is_bic(&s);
             },
         );

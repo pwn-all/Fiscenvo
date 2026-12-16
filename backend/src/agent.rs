@@ -645,6 +645,34 @@ fn s(input: &Value, key: &str) -> Option<String> {
     input[key].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)
 }
 
+/// A tool may supply a grouped amount. Commas only separate whole thousands.
+pub(crate) fn payment_amount(raw: &str) -> Option<Decimal> {
+    let text = raw.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|c| c.is_ascii_digit() || c == b',')
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+        || text.ends_with('.')
+    {
+        return None;
+    }
+    if whole.contains(',') {
+        let mut groups = whole.split(',');
+        if !(1..=3).contains(&groups.next()?.len()) || groups.any(|g| g.len() != 3) {
+            return None;
+        }
+    }
+    Decimal::from_str_exact(&text.replace(',', "")).ok().filter(|n| n.normalize().scale() <= 2)
+}
+
+/// Only omission requests the default. A present null, empty string or invalid number is an error.
+fn tool_amount(input: &Value) -> AppResult<Option<Decimal>> {
+    input
+        .get("amount")
+        .map(|v| v.as_str().and_then(payment_amount).ok_or_else(|| AppError::field("amount", "invalid_decimal")))
+        .transpose()
+}
+
 pub fn failure(e: AppError) -> Value {
     match e {
         AppError::Validation(fields) => {
@@ -874,7 +902,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
                 let req = PaymentIn {
                     date: s(&input, "date").unwrap_or_else(|| today.clone()),
-                    amount: s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok()).unwrap_or_default(),
+                    amount: tool_amount(&input)?.ok_or_else(|| AppError::field("amount", "required"))?,
                     method: s(&input, "method").unwrap_or_else(|| "30".into()),
                     reference: s(&input, "reference"),
                     ..Default::default()
@@ -907,7 +935,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Some(key) => Some(find_invoice(st, ctx, &key).await?.id),
                     None => None,
                 };
-                let amount = s(&input, "amount").and_then(|a| a.replace(',', "").parse().ok());
+                let amount = tool_amount(&input)?;
                 let req = invoices::ApplyIn { invoice_id, amount, date: s(&input, "date") };
                 let saved = Box::pin(invoices::apply_credit(st, ctx, cn.id, req)).await?;
                 let number = saved.number.clone().unwrap_or_default();

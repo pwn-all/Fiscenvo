@@ -116,6 +116,10 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   audited as `mcp.tool`.
 - The in-app assistant and MCP tools act in one company per call; no tool reads across companies
   (group consolidation is not offered to AI).
+- For `apply_credit_note`, omit `amount` to apply the available credit up to the open balance.
+  Supply a decimal such as `"100.00"` for a partial application. Both this and `record_payment`
+  reject null, blank or malformed amounts, currency labels and fractions smaller than one fil.
+  A comma can group thousands, as in `"1,000.50"`.
 - A JSON-RPC batch holds at most 20 messages (more: `-32600`), and every `tools/call`, `list_companies`
   included, counts against the connection's 120 calls a minute.
 
