@@ -100,6 +100,19 @@ test('Statement totals compare exact amounts regardless of scale', () => {
 	assert.ok(!equalDecimals(null, undefined));
 });
 
+import { journalDraft } from './journal.ts';
+
+test('Re-entered journals keep their lines but start without evidence', () => {
+	const entry = journalDraft('2026-03-05');
+	entry.lines[0] = { account: '1010', debit: '100', credit: '', dims: { office: 'Dubai' } };
+	entry.attach.push(new File(['proof'], 'a.pdf'));
+	const corrected = journalDraft('2026-03-06', entry);
+	assert.equal(corrected.date, '2026-03-06');
+	assert.deepEqual(corrected.lines[0], entry.lines[0]);
+	assert.deepEqual(corrected.attach, []);
+	assert.equal(entry.attach.length, 1);
+});
+
 test('Split relief excludes manual adjustments', () => {
 	assert.equal(automaticAdjustment('-50.00', undefined), '-50.00');
 	assert.equal(automaticAdjustment('-52.50', '-2.50'), '-50.00');

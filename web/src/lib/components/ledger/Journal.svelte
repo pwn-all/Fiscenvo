@@ -8,7 +8,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { paginate } from '#lib/paging.ts';
-	import { accountName, type Account, type Journal, type JournalLine, type Posting } from '#lib/ledger.ts';
+	import { journalDraft } from '#lib/journal.ts';
+	import { accountName, type Account, type Journal, type Posting } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Pager from '#lib/components/Pager.svelte';
@@ -63,14 +64,13 @@
 
 	// New entry ------------------------------------------------------------------------------
 	let open = $state(false);
-	let form = $state({ date: today(), memo: '', reference: '', lines: [] as JournalLine[] });
+	let form = $state(journalDraft(today()));
 	// Tracking dimensions in use (B115): each line may name values (an accrual in a branch).
 	let withDims = $state(false);
 	$effect(() => {
 		dimensionsOf(cid).then((d) => (withDims = d.some((x) => !x.archived)));
 	});
 	// Supporting documents uploaded with a new entry and linked to it (docs/FILES.md "Links to records").
-	let attach = $state<File[]>([]);
 	let docsOf = $state<string | null>(null);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -78,9 +78,8 @@
 	const diff = $derived(sum('debit') - sum('credit'));
 	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
 
-	function newEntry() {
-		attach = [];
-		form = { date: today(), memo: '', reference: '', lines: [{ account: '', debit: '', credit: '' }, { account: '', debit: '', credit: '' }] };
+	function newEntry(j?: Journal) {
+		form = journalDraft(today(), j);
 		errors = {};
 		open = true;
 	}
@@ -89,6 +88,7 @@
 		e.preventDefault();
 		busy = true;
 		errors = {};
+		const { attach } = form;
 		try {
 			const saved = await post<{ id: string; approval?: string | null }>(`${base}/journals`, {
 				date: form.date,
@@ -97,6 +97,7 @@
 				lines: form.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0', dims: l.dims }))
 			});
 			open = false;
+			form.attach = [];
 			toast(saved.approval === 'pending' ? t('wf.journal_submitted') : t('lg.journal_saved'));
 			for (const f of attach) {
 				const problem = uploadProblem(f.name, f.size);
@@ -125,11 +126,7 @@
 		} catch (e) {
 			return toastError(e);
 		}
-		if (!reenter) return;
-		const side = (v: string) => (Number(v) ? v : '');
-		form = { date: today(), memo: j.memo, reference: j.reference ?? '', lines: j.lines.map((l) => ({ account: l.account, debit: side(l.debit), credit: side(l.credit), dims: { ...l.dims } })) };
-		errors = {};
-		open = true;
+		if (reenter) newEntry(j);
 	}
 	const total = (j: Journal) => j.lines.reduce((s, l) => s + Number(l.debit || 0), 0).toFixed(2);
 </script>
@@ -142,7 +139,7 @@
 		</div>
 		<div class="row">
 			<a class="btn ghost" href="/c/{cid}/recurring?kind=journal"><Icon name="repeat" size={18} />{t('wf.rec.title_journals')}</a>
-			{#if canWrite()}<button class="btn primary" onclick={newEntry}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
+			{#if canWrite()}<button class="btn primary" onclick={() => newEntry()}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
 		</div>
 	</div>
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
@@ -252,7 +249,7 @@
 		</div>
 		{#if errors.lines}<p class="err" role="alert">{t(`err.${errors.lines}` as never)}</p>{/if}
 		{#if seesLink('journal', level, isAdmin()) && canWrite('files')}
-			<label class="btn sm attach"><Icon name="upload" size={16} />{attach.length ? t('tr.attached_n', { n: attach.length }) : t('fl.attach')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={(e) => (attach = [...((e.currentTarget as HTMLInputElement).files ?? [])])} /></label>
+			<label class="btn sm attach"><Icon name="upload" size={16} />{form.attach.length ? t('tr.attached_n', { n: form.attach.length }) : t('fl.attach')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={(e) => (form.attach = [...((e.currentTarget as HTMLInputElement).files ?? [])])} /></label>
 		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
