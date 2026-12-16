@@ -1377,7 +1377,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     }
     if sqlx::query("UPDATE companies SET einvoice_inbound_cursor = $2 WHERE id = $1 AND asp_enc=$3")
         .bind(ctx.id)
-        .bind(next.or(cursor))
+        .bind(next) // A completed A-Cube scan starts at page one next time.
         .bind(&enc)
         .execute(&mut *tx)
         .await?

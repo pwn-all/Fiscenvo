@@ -32,7 +32,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
-- At most 100 new documents and 64 MB of XML a fetch (10 pages of a list or feed); the rest come with the next one.
+- Each fetch takes up to 100 new documents, 64 MB of XML and ten pages. For A-Cube the next fetch
+  resumes the invoice or credit-note list where it stopped, including partway through a page. After
+  scanning both lists it starts again at the front. Known references are skipped throughout.
 - A document larger than 10 MB (as an upload may be: room for the 5 MB of files an e-invoice may embed, base64 in
   its XML) or not UTF-8 text is not brought in: it is listed as invalid,
   "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up

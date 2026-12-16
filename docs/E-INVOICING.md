@@ -809,8 +809,9 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   leaves reporting pending, and a `401` there signs in again, as on any other call.
 - **Received documents** (Settings → E-invoicing, *Bring in the e-invoices the provider receives for you*):
   `GET /invoices?direction=incoming&tin=…` and `/credit-notes?…`, then `GET /{invoices|credit-notes}/{uuid}/source`
-  for each new one's XML. A-Cube has no cursor or date filter: pages are read newest first until a page holds
-  only documents already here (when its dates show it is newest first), at most 10 a fetch
+  for each new one's XML. The inbox remembers the list and page when it reaches the fetch limit.
+  A page of known documents does not end the scan. After both lists it restarts at page one to catch new
+  arrivals and changes in page order. Each fetch reads up to ten pages
   ([INBOUND.md](INBOUND.md#from-the-provider)). The same document under a second A-Cube reference is matched by its
   UUID and sender, kept once and its new reference remembered, so it is not downloaded again.
 - **Registration at A-Cube** (Settings → E-invoicing, owners and admins; `GET …/einvoicing/registration`): the

@@ -266,6 +266,7 @@ async fn inbound_e_invoices() {
 #[derive(Default)]
 struct Received {
     acube: Vec<(String, String)>,
+    acube_pages: Vec<usize>,
     downloads: usize,
     flick: Vec<(String, String)>,
     bridge: Vec<(String, String)>,
@@ -294,8 +295,9 @@ fn providers(fake: Shared) -> axum::Router {
                     assert!(h.get("authorization").is_some_and(|v| v == "Bearer jwt-1"));
                     assert_eq!((q["direction"].as_str(), q["tin"].as_str()), ("incoming", "1007654321"), "{q:?}");
                     let page: usize = q["page"].parse().unwrap();
-                    let docs: Vec<Value> = fake.lock().unwrap().acube.iter().skip((page - 1) * 100).take(100).map(|(id, _)| {
-                        json!({ "uuid": id, "direction": "incoming", "status": "received", "invoiceDate": "2027-01-20T00:00:00+00:00" })
+                    fake.lock().unwrap().acube_pages.push(page);
+                    let docs: Vec<Value> = fake.lock().unwrap().acube.iter().enumerate().skip((page - 1) * 100).take(100).map(|(i,(id, _))| {
+                        json!({ "uuid": id, "direction": "incoming", "status": "received", "invoiceDate": if i<50 {"2027-01-20"} else {"2027-01-19"} })
                     }).collect();
                     Json(Value::Array(docs))
                 }
@@ -919,4 +921,20 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
     let expense = booked["structuredContent"]["expense_id"].as_str().unwrap().to_string();
     assert_eq!(ceo.ok("GET", &format!("{buyer}/expenses/{expense}"), None).await["category"], "office");
     assert_eq!(tool("import_inbound_invoice", json!({ "invoice": number })).await["isError"], true, "booked once");
+
+    // A full first page sorted by date is not the whole inbox. Resume on the second page even when
+    // every reference on the first is known, then look for new deliveries from the start.
+    let acube = json!({ "provider":"acube","endpoint_url":fake_url,"account":"ops@oasis.ae","api_key":"pw","fetch_inbound":true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(acube)).await;
+    let source = seller_invoice(&mut ceo, &seller, "dated").await;
+    let uuid = source.split("<cbc:UUID>").nth(1).unwrap().split('<').next().unwrap();
+    fake.lock().unwrap().acube =
+        (0..101).map(|i| (format!("p-{i}"), source.replace(uuid, &uuid::Uuid::new_v4().to_string()))).collect();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 100);
+    fake.lock().unwrap().acube_pages.clear();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(fake.lock().unwrap().acube_pages.first(), Some(&2));
+    fake.lock().unwrap().acube.insert(0, ("later".into(), source));
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
 }
