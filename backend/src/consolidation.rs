@@ -37,6 +37,16 @@ pub struct GroupData {
     pub tax_group: Option<TaxGroup>,
 }
 
+impl GroupData {
+    /// Called under the same row lock as election changes and filing.
+    pub(crate) fn check_tax_group(&self, current: &Self) -> AppResult<()> {
+        if current.companies != self.companies || current.tax_group != self.tax_group {
+            return Err(AppError::conflict("changed", "The Tax Group changed. Refresh the group and try again."));
+        }
+        Ok(())
+    }
+}
+
 fn group_key(auth: &Auth) -> Secret32 {
     crypto::hkdf32(auth.secret.as_ref(), b"einvoicing", format!("consolidation-groups:{}", auth.user_id).as_bytes())
 }
@@ -224,12 +234,15 @@ async fn update(
     let old = load_group(&st, &auth, id).await?;
     let read = version(&old);
     unchanged(&auth, &req.revision, &read, None)?;
-    let g = validate(&st, &auth, req, old.tax_group).await?;
+    let g = validate(&st, &auth, req, old.tax_group.clone()).await?;
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
+    // Written only over the group as read: the validated definition must not overwrite an election or filing saved
+    // meanwhile.
     let (g, ()) = update_locked(&st, &auth, id, &read, |cur| {
+        old.check_tax_group(cur)?;
         let filed = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tg.filed
@@ -732,27 +745,46 @@ async fn mirror(
 
 // A billed receipt credits the buyer's cost again. Restore the seller's cost removed by
 // matrix(), then defer the remaining margin against inventory as units leave the average cost pool.
-#[derive(Default)]
-struct StockElimination {
-    events: Vec<(Date, Decimal, Decimal)>,
+pub(crate) struct StockMember<'a> {
+    pub id: Uuid,
+    pub books: &'a Books,
+    pub postings: &'a [Posting],
 }
+
+pub(crate) struct StockAdjustment {
+    pub member: usize,
+    pub date: Date,
+    pub cost: Decimal,
+    pub margin: Decimal,
+}
+
+#[derive(Default)]
+pub(crate) struct StockElimination {
+    events: Vec<StockAdjustment>,
+}
+
 impl StockElimination {
+    pub(crate) fn entries(&self, from: Option<Date>, to: Date) -> impl Iterator<Item = &StockAdjustment> {
+        self.events.iter().filter(move |x| x.date <= to && from.is_none_or(|f| x.date >= f))
+    }
+
     fn apply(&self, m: &mut Matrix, n: usize, from: Option<Date>, to: Date) {
         let mut add = |code: &str, x: Decimal| {
             m.rows.entry(code.into()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO)).1 += x;
         };
-        for &(_, cost, margin) in self.events.iter().filter(|(d, _, _)| *d <= to && from.is_none_or(|f| *d >= f)) {
-            add(acct::COST_OF_SALES, cost + margin);
-            add(acct::INVENTORY, -margin);
-            add(DIFFERENCES, -cost);
+        for x in self.entries(from, to) {
+            add(acct::COST_OF_SALES, x.cost + x.margin);
+            add(acct::INVENTORY, -x.margin);
+            add(DIFFERENCES, -x.cost);
         }
     }
 }
-async fn stock_eliminations(
+pub(crate) async fn stock_eliminations(
     st: &AppState,
     auth: &Auth,
-    members: &[Member],
+    members: &[StockMember<'_>],
     ic: &[HashMap<Uuid, (usize, bool)>],
+    member_since: Option<Date>,
     to: Date,
 ) -> AppResult<StockElimination> {
     use crate::items::{self, EventKind};
@@ -795,10 +827,12 @@ async fn stock_eliminations(
             {
                 continue;
             }
+            // The seller already recognised the profit if it sold the stock
+            // before the Tax Group formed. No margin was deferred in that case.
             let cost: Decimal = seller
                 .postings
                 .iter()
-                .filter(|p| p.source_id == Some(s.id) && p.date <= to)
+                .filter(|p| p.source_id == Some(s.id) && p.date <= to && member_since.is_none_or(|d| p.date >= d))
                 .flat_map(|p| &p.lines)
                 .filter(|l| l.account == acct::COST_OF_SALES)
                 .map(|l| l.debit - l.credit)
@@ -821,7 +855,7 @@ async fn stock_eliminations(
                         unallocated -= part;
                         let margin = price - part;
                         held += margin;
-                        out.events.push((a.date, part, margin));
+                        out.events.push(StockAdjustment { member: i, date: a.date, cost: part, margin });
                     } else if matches!(a.kind, EventKind::Sale | EventKind::Delivery)
                         && !ic[i].contains_key(&a.source_id)
                         && !held.is_zero()
@@ -832,7 +866,13 @@ async fn stock_eliminations(
                             crate::calc::round2(held * (-a.quantity) / (a.on_hand - a.quantity))
                         };
                         held -= release;
-                        out.events.push((a.date, Decimal::ZERO, -release));
+                        // Attribute the realised margin to the original seller (CTGTGR1 example 29).
+                        out.events.push(StockAdjustment {
+                            member: j,
+                            date: a.date,
+                            cost: Decimal::ZERO,
+                            margin: -release,
+                        });
                     }
                 }
             }
@@ -871,7 +911,9 @@ async fn report(
         members.iter().zip(&ic).map(|(m, ic)| Side { postings: &m.postings, intercompany: ic }).collect();
     let account_kind = |code: &str| kind_in(&members, code);
     let adjustments = if basis == Basis::Accrual {
-        stock_eliminations(&st, &auth, &members, &ic, to).await?
+        let stock: Vec<_> =
+            members.iter().map(|m| StockMember { id: m.id, books: &m.books, postings: &m.postings }).collect();
+        stock_eliminations(&st, &auth, &stock, &ic, None, to).await?
     } else {
         StockElimination::default()
     };

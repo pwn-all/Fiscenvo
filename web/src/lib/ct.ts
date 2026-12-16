@@ -2,6 +2,28 @@
 // (docs/CORPORATE-TAX.md; backend transfer_pricing.rs, qfzp.rs, tax_group.rs).
 import { sumAmounts } from './calc.ts';
 
+/** Hide the old period before starting a read. Only the last request may
+ * display data or an error, even if the user switches back to the same year. */
+export function periodLoader<T>(display: (value: T | null) => void, failed: (error: unknown) => void) {
+	let generation = 0;
+	return async (read: (() => Promise<T>) | null) => {
+		const current = ++generation;
+		display(null);
+		if (!read) return;
+		try {
+			const data = await read();
+			if (generation === current) display(data);
+		} catch (error) {
+			if (generation === current) failed(error);
+		}
+	};
+}
+
+/** An empty allocation uses the revenue share. Only a typed zero overrides it. */
+export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
+	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && (!k.startsWith('qfzp_') || v?.trim()));
+}
+
 export const TP_TYPES = ['goods', 'services', 'intellectual_property', 'interest', 'assets', 'liabilities', 'other', 'dividends'] as const;
 export type TpType = (typeof TP_TYPES)[number];
 export const TP_BASES = ['family', 'ownership', 'control', 'permanent_establishment', 'partnership', 'trust', 'owner', 'director', 'related_to_owner_or_director'] as const;
@@ -40,7 +62,7 @@ export type TpSchedule = {
 	by_type: Record<string, string>;
 	related_total: string;
 	related_required: boolean;
-	connected: { party: string; value: string; disclose: boolean; related?: string; recorded?: TpValue | null; upward?: string }[];
+	connected: { party: string; type?: string; value: string; disclose: boolean; related?: string; own_payment?: string; recorded?: TpValue | null; upward?: string }[];
 	connected_required: boolean;
 	total_threshold: string;
 	type_threshold: string;
@@ -120,6 +142,7 @@ export type QfzpResult = {
 	de_minimis_limit: string;
 	de_minimis_met: boolean;
 	taxable_income: string;
+	qualifying_income?: string;
 	non_qualifying_share: string;
 	taxable_non_qualifying: string;
 	allocation: 'revenue_share' | 'manual';
@@ -134,22 +157,38 @@ export type QfzpResult = {
 };
 /** Documents behind the QFZP split and the transfer pricing schedule of one CT return. */
 export type Classification = {
+	updated_at?: string | null;
 	period_start: string;
 	period_end: string;
 	status: string;
 	qualifying_free_zone: boolean;
 	revenue: QfzpLine[];
 	related: TpTxn[];
+	tp_ambiguous?: string[];
 	tp_manual: TpManual[];
 	tp_values: Record<string, TpValue>;
 };
 
-/** A holding in another juridical person (CT Law Art. 23; MD 116/2023) and income from it in one return. */
+type CtVersion = Pick<Classification, 'period_start' | 'updated_at' | 'status'>;
+
+/** Two parallel reads can straddle another member's save. */
+export function sameCtVersion(a: CtVersion, b: CtVersion) {
+	return a.period_start === b.period_start && a.status === b.status && (a.updated_at ?? null) === (b.updated_at ?? null);
+}
+
+/** A manual transaction list replaces the whole list for this version of one return. */
+export function classificationVersion(docs: CtVersion | null, start: string) {
+	if (!docs || docs.period_start !== start || !['open', 'in_review'].includes(docs.status)) return null;
+	return { period_start: docs.period_start, updated_at: docs.updated_at ?? null };
+}
+
+/** A holding in another juridical person (CT Law Art. 23, MD 116/2023 and MD 302/2024) and income from it in one return. */
 export type Participation = {
 	id?: string;
 	name: string;
 	country: string;
 	percent: string;
+	issuer_ref?: string;
 	acquisition_cost?: string | null;
 	acquired_on: string;
 	intends_12_months: boolean;
@@ -157,6 +196,7 @@ export type Participation = {
 	qfzp_or_exempt: boolean;
 	rights_5: boolean;
 	asset_test: boolean;
+	related_party?: boolean | null;
 	disposed_on?: string | null;
 };
 export const PARTICIPATION_KINDS = ['dividend', 'disposal', 'fx', 'impairment'] as const;
@@ -187,6 +227,7 @@ export type TaxGroupDef = {
 	effective_to?: string | null;
 	ownership: Record<string, string>;
 	pre_grouping_losses: Record<string, string>;
+	realisation?: { option: string; from: string; accounts: string[]; approved_ref?: string } | null;
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string }[];
 };
@@ -202,9 +243,13 @@ export type TaxGroupMember = {
 	exempt_income: string;
 	other_deductions: string;
 	standalone_income: string;
+	attributable_income?: string;
+	interest_excluded?: boolean;
+	net_interest?: string;
 	eliminated_income: string;
 	eliminated_costs: string;
 	contribution: string;
+	pre_grouping_continuity?: boolean;
 	pre_grouping_available: string;
 	pre_grouping_used: string;
 };
@@ -296,7 +341,7 @@ export type GroupDisclosureView = {
 export const RD_CATEGORIES = ['staff_costs', 'consumables', 'subcontracting', 'cost_contribution'] as const;
 export type RdCategory = (typeof RD_CATEGORIES)[number];
 /** One project's qualifying spend in the return's claim (AED, staff costs before the 30% uplift). */
-export type RdSpend = { project_id: string } & Partial<Record<RdCategory, string>>;
+export type RdSpend = { project_id: string; arrangement_ref?: string; arrangement_staff?: string } & Partial<Record<RdCategory, string>>;
 /** The claim: average R&D Staff, the projects, and a Qualifying Free Zone Person's 9% (or Top-up Tax) confirmation. */
 export type RdClaim = { staff: string; projects: RdSpend[]; qfzp_taxed?: boolean; accepted_late?: boolean };
 /** The schedule, with the pre-approved projects and what the books hold for each in the period. */
@@ -330,7 +375,7 @@ export function rdInputs(saved: RdClaim | null | undefined, rd: RdFigures | unde
 		qfzp_taxed: !!saved?.qfzp_taxed,
 		accepted_late: !!saved?.accepted_late,
 		// A category the claim left at 0 shows blank.
-		projects: rd.projects.map((p) => ({ project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
+		projects: rd.projects.map((p) => ({ ...line(p.id), project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
 	};
 }
 
@@ -342,7 +387,13 @@ export function rdBody(c: RdClaim | null | undefined, dec: (v: string) => string
 		staff: amount(c.staff),
 		qfzp_taxed: !!c.qfzp_taxed,
 		accepted_late: !!c.accepted_late,
-		projects: c.projects.map((p) => ({ project_id: p.project_id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])) }))
+		projects: c.projects.map((p) => ({
+			project_id: p.project_id,
+			...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])),
+			...(Number(amount(p.cost_contribution)) && (p.arrangement_ref?.trim() || p.arrangement_staff?.trim())
+				? { arrangement_ref: p.arrangement_ref?.trim(), arrangement_staff: p.arrangement_staff?.trim() ? amount(p.arrangement_staff) : undefined }
+				: {})
+		}))
 	};
 }
 
@@ -351,6 +402,6 @@ export function rdErrors(c: RdClaim | null | undefined, ok: (v: string) => boole
 	const out: Record<string, string> = {};
 	if (!c) return out;
 	if (c.staff?.trim() && !ok(c.staff)) out['ct.rd.staff'] = 'invalid_decimal';
-	c.projects.forEach((p, i) => RD_CATEGORIES.forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
+	c.projects.forEach((p, i) => [...RD_CATEGORIES, 'arrangement_staff' as const].forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
 	return out;
 }

@@ -37,7 +37,7 @@
 		CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'interest_specific', 'exempt_income_costs', 'other'].includes(k) && Number(ct.add_backs[k] ?? 0) !== 0)
 	);
 	// The single foreign tax amount of returns before sources: shown only while a return still holds one.
-	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (k !== 'qfzp_non_qualifying_income' || ct.qfzp) && (k !== 'foreign_tax_credit' || Number(adj[k] ?? 0) !== 0)));
+	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (!k.startsWith('qfzp_') || ct.qfzp?.tax != null) && (k !== 'foreign_tax_credit' || (!editable && Number(adj[k] ?? 0) !== 0))));
 
 	// The profile's participations, for the income lines of this return.
 	let held = $state<Participation[]>([]);
@@ -87,6 +87,12 @@
 			{#if (inputs.basis ?? 'accrual') === 'cash' && overLimit}
 				<label class="check"><input type="checkbox" bind:checked={inputs.cash_basis_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.cash_approved')}</span></label>
 			{/if}
+			{#if ct.basis_change}
+				<p class="small">{t('ct.basis_change_hint', { basis: tc('ct.basis', ct.basis_change.from) })}</p>
+				{#if ct.basis_change.approval_required}
+					<label class="check"><input type="checkbox" bind:checked={inputs.basis_change_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.basis_change_approved')}</span></label>
+				{/if}
+			{/if}
 			{#if ct.basis !== (inputs.basis ?? 'accrual')}<div class="alert warn">{t('ct.basis_forced')}</div>{/if}
 		</div>
 
@@ -112,11 +118,14 @@
 		{#if Number(ct.connected_persons_paid) > 0}
 			<p class="small muted">{t('ct.connected_paid', { amount: money(ct.connected_persons_paid) })}</p>
 		{/if}
+		{#if ct.qfzp?.tax != null && editable}
+			<p class="small muted">{t('ct.qfzp_allocation_hint')}</p>
+		{/if}
 		<div class="grid c2">
 			{#each adjustments as k (k)}
 				{#if editable}
 					<Field id="ct-{k}" label={adjLabel(k)} bind:value={adj[k]} inputmode="decimal" dir="ltr" error={adjErrors[k]} optional />
-				{:else if Number(adj[k] ?? 0) !== 0}
+				{:else if Number(adj[k] ?? 0) !== 0 || (k.startsWith('qfzp_') && adj[k] != null)}
 					<div class="stack tight"><span class="label">{adjLabel(k)}</span><span class="num">{money(adj[k])}</span></div>
 				{/if}
 			{/each}
@@ -142,6 +151,7 @@
 		{/if}
 
 		<dl class="ct">
+			{#if ct.basis_change}<dt>{t('ct.basis_change')}</dt><dd class="num">{money(ct.basis_change.adjustment)}</dd>{/if}
 			<dt>{t('ct.total_add_backs')}</dt><dd class="num">+ {money(ct.add_backs.total)}</dd>
 			{#if Number(ct.exempt_income)}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">− {money(ct.exempt_income)}</dd>{/if}
 			{#if Number(ct.participations?.exempt ?? 0)}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">− {money(ct.participations!.exempt)}</dd>{/if}
@@ -149,6 +159,9 @@
 			{#if Number(ct.transfer_pricing?.downward ?? 0)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(ct.transfer_pricing!.downward!)}</dd>{/if}
 			{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}
 			{#if ct.interest_cap && Number(ct.interest_cap.adjustment)}<dt>{t('ctx.interest_line')}</dt><dd class="num">{Number(ct.interest_cap.adjustment) > 0 ? '+' : '−'} {money(String(Math.abs(Number(ct.interest_cap.adjustment))))}</dd>{/if}
+			{#if ct.qfzp?.qualifying_income}
+				<dt>{t('ct.qualifying_result')}</dt><dd class="num">{money(ct.qfzp.qualifying_income)}</dd>
+			{/if}
 			<dt class="strong">{t('ct.income_before_losses')}</dt><dd class="num strong">{money(ct.income_before_losses)}</dd>
 		</dl>
 
@@ -225,6 +238,9 @@
 		{/if}
 
 		<h3>{t('ctx.ftc_title')}</h3>
+		{#if editable && Number(adj.foreign_tax_credit ?? 0) > 0}
+			<p class="alert warn">{t('ctx.ftc_previous', { amount: money(adj.foreign_tax_credit) })}</p>
+		{/if}
 		<p class="small muted">{t('ctx.ftc_hint')}</p>
 		{#each sources as x, i (i)}
 			<div class="row line">

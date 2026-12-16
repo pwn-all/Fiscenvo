@@ -121,6 +121,11 @@
 	// Tax calendar and filing integrator ---------------------------------------------------
 	let tax = $state<TaxSettings | null>(null);
 	let taxErrs = $state<Record<string, string>>({});
+	let yearEnd = $state(12);
+	let transitionStart = $state('');
+	let transitionEnd = $state('');
+	const changingYear = $derived(tax?.configured && Number(tax.ct_year_end_month) !== yearEnd);
+
 	let fprov = $state<FilingProvider | null>(null);
 	let fprovEndpoint = $state('');
 	let fprovKey = $state('');
@@ -140,6 +145,8 @@
 				get<TaxSettings>(`/api/companies/${cid}/tax-settings`),
 				get<FilingProvider>(`/api/companies/${cid}/filing-provider`)
 			]);
+			yearEnd = Number(tax.ct_year_end_month);
+			transitionStart = transitionEnd = '';
 			if (!tax.vat_first_period_start) tax.vat_first_period_start = `${today().slice(0, 4)}-01-01`;
 			fprovEndpoint = fprov.endpoint_url ?? '';
 			get<{ install: string; name: string }[]>(`/api/companies/${cid}/plugins/providers?kind=filing`).then((p) => (filingPlugins = p), () => {});
@@ -161,12 +168,16 @@
 				vat_final_period_end: tax.vat_final_period_end || '',
 				ct_year_end_month: Number(tax.ct_year_end_month),
 				reminders: tax.reminders,
-				ct_first_period_start: tax.ct_first_period_start || null,
-				ct_first_period_end: tax.ct_first_period_end || null,
+				ct_first_period_start: tax.ct_first_period_start || '',
+				ct_first_period_end: tax.ct_first_period_end || '',
+				ct_transition_period_start: changingYear ? transitionStart || null : null,
+				ct_transition_period_end: changingYear ? transitionEnd || null : null,
 				tourist_refund_scheme: !!tax.tourist_refund_scheme,
 				rc_declarations: tax.rc_declarations ?? 'refuse',
 				defer_unverified_vat: !!tax.defer_unverified_vat
 			});
+			yearEnd = Number(tax.ct_year_end_month);
+			transitionStart = transitionEnd = '';
 			toast(t('ts.saved'));
 		} catch (err) {
 			taxErrs = fieldErrors(err);
@@ -368,6 +379,16 @@
 								<Field id="ts-ct-first-start" label={t('ts.ct_first_start')} type="date" bind:value={tax.ct_first_period_start as string} optional error={taxErrs.ct_first_period_start} />
 								<Field id="ts-ct-first-end" label={t('ts.ct_first_end')} type="date" bind:value={tax.ct_first_period_end as string} optional hint={t('ts.ct_first_hint')} error={taxErrs.ct_first_period_end} />
 							</div>
+							{#each tax.ct_transitions ?? [] as period (period.start)}
+								<p class="small muted">{t('ts.ct_transition_saved')} <bdi>{period.start} – {period.end}</bdi></p>
+							{/each}
+							{#if changingYear}
+								<p class="small muted">{t('ts.ct_transition_hint')}</p>
+								<div class="grid c2">
+									<Field id="ts-ct-transition-start" label={t('ts.ct_transition_start')} type="date" bind:value={transitionStart} error={taxErrs.ct_transition_period_start} />
+									<Field id="ts-ct-transition-end" label={t('ts.ct_transition_end')} type="date" bind:value={transitionEnd} error={taxErrs.ct_transition_period_end} />
+								</div>
+							{/if}
 							<label class="check"><input type="checkbox" bind:checked={tax.reminders} /><span>{t('ts.reminders')}</span></label>
 							<label class="check">
 								<input type="checkbox" bind:checked={tax.tourist_refund_scheme} aria-describedby="ts-tourist-hint" />

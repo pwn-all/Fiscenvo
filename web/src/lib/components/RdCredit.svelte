@@ -81,6 +81,13 @@
 					<Field id="rd-{i}-{k}" label={tc('rd.cat', k)} bind:value={p[k]} inputmode="decimal" dir="ltr" readonly={!editable} optional error={errors[`ct.rd.projects.${i}.${k}`]} />
 				{/each}
 			</div>
+			{#if p.cost_contribution?.trim() && Number(p.cost_contribution.replaceAll(',', ''))}
+				<p class="small muted">{t('rd.arrangement_hint')}</p>
+				<div class="grid c2">
+					<Field id="rd-{i}-ref" label={t('rd.arrangement_ref')} bind:value={p.arrangement_ref} maxlength={100} readonly={!editable} optional error={errors[`ct.rd.projects.${i}.arrangement_ref`]} />
+					<Field id="rd-{i}-shared" label={t('rd.arrangement_staff')} bind:value={p.arrangement_staff} inputmode="decimal" dir="ltr" readonly={!editable} optional error={errors[`ct.rd.projects.${i}.arrangement_staff`]} />
+				</div>
+			{/if}
 			{#if l && Number(l.uplift)}<p class="small muted">{t('rd.uplift', { spend: money(l.spend_total), uplift: money(l.uplift) })}</p>{/if}
 		</div>
 	{:else}

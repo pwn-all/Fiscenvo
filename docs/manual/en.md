@@ -1810,6 +1810,15 @@ the return is shown as it is now, with a message, so you check it and try again.
 If data changes after approval, the return shows "Figures changed after approval. Reopen and approve
 again before filing." An owner or admin chooses **Reopen**, and the return goes back to **Open**.
 
+**Excise goods.** Enter the physical delivery address on each sale, including a UAE collection by an
+overseas customer. Set **Stock release date** to the day goods left the warehouse. If you leave it blank,
+the invoice uses the delivery date, then the supply date, then the issue date for stock and Excise.
+For goods sent abroad, mark the export and record its evidence on the invoice.
+A sale from a designated zone counts as a release until the export is evidenced. Use stock transfers
+between warehouses and record the actual batch on any goods return. The deduction follows the units
+from their original receipt and is available only once. Select the supplier declaration when recording
+duty paid on a purchase. Files keeps that version even when you upload a replacement.
+
 ### 6.6 Filing
 
 There is no public FTA filing interface, so the default is manual filing:
@@ -2031,7 +2040,10 @@ misreports zero-rated or exempt supplies) goes to the FTA as a voluntary disclos
 finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
-   Tax: taxable income), say why the return was wrong and when you found the error.
+   Tax: income before the interest limit and loss relief), say why the return was wrong and when you found the error.
+   For a missed sale include **both** the change to income and a separate **Revenue** row. Check the revised
+   interest carry and Small Business Relief. For a cost adjustment alone leave revenue unchanged. Correct an
+   active Qualifying Free Zone Person’s return in EmaraTax after reviewing its income allocation and status.
 2. Choose the account the extra tax is booked against (an expense account, or 1310 Input VAT suspended when
    it recovers deferred input tax), or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
@@ -2164,6 +2176,11 @@ sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
 
 To prepare it:
 
+Set the first Corporate Tax period in **Settings → Tax & filing** if it differs from a regular year.
+Natural persons use January to December from 2024. If you change the year end after saving a return,
+keep the first period and enter the FTA-approved transition dates. For a change from December to June
+after filing 2025, an approved short period would run from 1 January to 30 June 2026.
+
 1. Set the Corporate Tax profile in **Settings → Tax & filing** (residency, Qualifying Free Zone
    Person, Exempt Person and similar). For an **Exempt Person**, enter the exemption's category, the day you
    applied, the FTA's approval reference and the date it takes effect: from that date there is no tax to compute,
@@ -2206,7 +2223,11 @@ What the computation includes:
   revenue is taxed at 0%), the confirmations you answer for the year (adequate assets, employees and operating
   expenditure in a Free Zone, audited financial statements, no election, arm's length prices and transfer pricing
   documentation), and the loss of the status for the failing year and the next four: those years are taxed at the
-  normal rates even if they meet the conditions. Also:
+  normal rates even if they meet the conditions. You can elect Small Business Relief in those years if eligible.
+  - **Taxable operations**. Check the allocation before interest limits and losses. If costs differ from the
+    revenue split, enter the taxable operation’s profit or loss (negative for a loss), interest expense after
+    specific disallowances, interest income and depreciation. Leave fields blank to use the revenue split.
+    Only the taxable operation can use or carry tax losses, and its taxable income limits each foreign credit.
   - **Qualifying IP**: list each patent or copyrighted software with its income and research spending; only the
     nexus fraction of its income is Qualifying Income (Ministerial Decision 229/2025 Art. 4);
   - the **Free Zone schedule** of the return: revenue from Free Zone Persons (tick *A Free Zone Person* and *the
@@ -2221,8 +2242,8 @@ What the computation includes:
   interest on related-party loans (Art. 31), and, when net interest with what was carried forward is above AED 12
   million (in proportion for a shorter or longer year), the limitation: deductible up to the higher of AED 12
   million and 30% of adjusted EBITDA, the rest carried forward ten years, the oldest used first (Schedule 19);
-- **foreign tax credit**: each source of foreign income with the tax paid on it; each source's credit is at most
-  the UAE tax on its income;
+- **foreign tax credit**. For each source, enter the net foreign income and tax paid. The credit is capped
+  at the UAE tax on that income. If an old draft shows a single amount, enter the details before saving.
 - **R&D tax credit** (Tax Periods from 1 January 2026; Cabinet Decision 215/2025, Ministerial Decision 24/2026): mark
   each project the Emirates Research and Development Council pre-approved (**Projects → Edit → Pre-approved by the
   Emirates Research and Development Council**, with the Council's reference and the approval date). The return then
@@ -2242,22 +2263,36 @@ What the computation includes:
   return less credit than it used names that return: its own disclosure then uses the credit it has now and shows the
   tax to pay. Credits lost to a change of ownership or a repayment stay lost, even when a disclosure of an earlier
   year gives some back;
+- **change of accounting basis**. Check the opening adjustment against prepayments, deferred income,
+  unpaid invoices and unpaid bills. When moving voluntarily from cash to accrual, confirm that the FTA
+  approved the switch. The adjustment enters the first return on the new basis once.
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
-  conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
-  exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;
+  Enter the same issuer registration reference and country in each member's register for interests in the
+  same entity. This lets the Tax Group combine ownership and cost without matching names.
+  conditions of Art. 23. For periods starting from 2025, the AED 4 million cost test also covers profit
+  and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain
+  within both the holding and the return. Enter the costs as **Costs of earning exempt income**.
 - **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
-  when realised, with the accounts that hold them; once a return under it is approved it cannot change;
+  when realised. Choose in your first period on the accrual basis. Banks and insurers can elect only
+  for capital items. Even a decision to make no election needs exceptional FTA approval to change.
+  Enter the approval reference and the first day of the open period it covers.
 - **Tax → Related parties**: transactions with related parties and payments to connected persons (a connected
   person counted together with the related parties you link to it), and whether the transfer pricing disclosure is
-  required. Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
+  required. After a period change, wait for the documents to load before editing. If loading fails, use
+  **Try again**. If someone changed the return, check the refreshed list before saving.
+  Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
   increase is added to taxable income, a decrease only once you tick that the FTA approved it. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
-  AED 3.15 billion); CSV, Excel or PDF;
+  AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
+  value is added back once. Use each recipient's own market value, even when linked payments count together
+  for the disclosure threshold. Check this amount in open returns with linked recipients.
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
   every member. **Mark as filed** keeps a filed group return as it was, and later years start from what it carried
-  forward. On a filed year, **Prepare a voluntary disclosure**: say what each member's taxable income before losses
+  forward. When switching years, wait for the filing reference and figures to load. After an error use **Try again**.
+  Check the group name and dates in the confirmation before choosing **Take back**.
+  On a filed year, **Prepare a voluntary disclosure**: say what each member's taxable income before losses
   changes by, why and when you found the error, and **Work it out**: the group's losses and each member's
   pre-grouping losses are worked out again, with the figures before and after, the tax difference, the deadline and
   the penalty. File it on EmaraTax, then **Record as submitted** with its reference: later years start from it. It
@@ -2280,6 +2315,9 @@ The Corporate Tax return is due nine months after the financial year ends. Marki
 return as filed does not lock any period.
 
 ### 7.1 Registers of shareholders and beneficial owners
+
+Record an ID or registration number for each holder and use it across dates and ownership chains.
+The register follows the same ID through a name change. Without IDs, namesakes of the same type count as one.
 
 Owners and admins keep the register of partners or shareholders under **Compliance → Registers**
 (Cabinet Decision No. 109 of 2023). Enter each holder with their percentage; for a company that holds
@@ -2315,6 +2353,11 @@ Every amount is shown exactly and in **whole dirhams**, as you type it into Emar
 the same, sealed like the other return files. If the return needs audited financial statements (revenue above AED 50
 million, a Qualifying Free Zone Person, or a Tax Group) and you have not answered that they were audited, the return
 says so. A Tax Group's page shows the group's aggregated schedule, with the trade between its members taken out.
+Set the group's realisation election in the last step of Tax Group setup. It applies to all members. Check
+that each account code has the same purpose in every member. The member rows show the income available for
+pre-grouping losses after the interest limit. Confirm loss continuity in each member's own return. Where several members make R&D cost contributions,
+give each arrangement the same reference and full staff count on each participating claim. Include the
+shared staff in each member's total. The group counts them once.
 
 ---
 

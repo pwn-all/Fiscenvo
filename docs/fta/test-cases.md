@@ -195,7 +195,9 @@ are Fiscenvo's ([FAF.md → Excise open points](../FAF.md#excise-open-points)).
 
 **Evidence.** `faf/100234567800003_ExciseFAF_2026-10-01_2026-12-31.csv` (an energy drink import with its
 customs permit, linked to the supplier's invoice; a duty-paid sale; the stock file), `faf/excise-faf-summary.json`.
-**Screens.** 15. **Tests.** `backend/tests/excise.rs`. **Doc.** [EXCISE.md](../EXCISE.md).
+The excise supply and stock listings use the physical release date and delivery destination where recorded.
+**Screens.** 15. **Tests.** `backend/tests/excise.rs`, including `excise_stock_and_audit_file_follow_the_release_day`.
+**Doc.** [EXCISE.md](../EXCISE.md).
 
 ## Case 8: Automatic VAT FAF by a user
 

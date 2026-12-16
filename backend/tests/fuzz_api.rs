@@ -337,11 +337,16 @@ async fn fuzz_api_imports() {
         .as_str()
         .unwrap()
         .to_string();
+    let project = json!({"name":"Battery materials","billing":"non_billable",
+        "rd":{"council_ref":"ERDC-2026-42","approved_on":"2026-01-01"}});
+    let project = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].clone();
     let puts: Vec<(&str, String, Value)> = vec![
         (
             "ct return inputs",
             format!("{base}/filings/ct/2026-01-01"),
             json!({ "adjustments": { "exempt_income_costs": "1000" }, "ct": {
+                "rd": { "staff": "3", "projects": [{"project_id":project, "cost_contribution":"1000000",
+                    "arrangement_ref":"CCA-9", "arrangement_staff":"3"}] },
                 "foreign_tax": [{ "country": "GB", "income": "100000", "tax_paid": "20000", "evidence": "Certificate" }],
                 "ip_assets": [{ "name": "Patent", "overall_income": "1000", "qualifying_expenditure": "70", "overall_expenditure": "100", "records_kept": true }],
                 "audited": true, "audit_opinion": "unmodified", "auditor": "Gulf Audit", "qfzp_opex": "10", "qfzp_capex": "5",

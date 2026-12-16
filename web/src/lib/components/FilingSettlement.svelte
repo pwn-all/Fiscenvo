@@ -136,9 +136,11 @@
 	<div class="row between wrap">
 		<div class="stack tight grow">
 			<h2>{t('vd.title')}</h2>
-			<p class="small muted">{t('vd.hint')}</p>
+			<p class="small muted">{f.ct?.qfzp?.tax != null ? t('vd.qfzp') : t('vd.hint')}</p>
 		</div>
-		{#if canWrite()}<a class="btn" href="/c/{cid}/tax/disclosures/new?kind={kind}&start={start}">{t('vd.prepare')}</a>{/if}
+		{#if canWrite() && f.ct?.qfzp?.tax == null}
+			<a class="btn" href="/c/{cid}/tax/disclosures/new?kind={kind}&start={start}">{t('vd.prepare')}</a>
+		{/if}
 	</div>
 	{#if vds.length}
 		<ul class="list">

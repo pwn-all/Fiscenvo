@@ -307,10 +307,12 @@ Five tables, in this order:
    in another currency shows that currency (FCYCode) and its value and excise at the purchase's rate
    (PurchaseFCY, ExciseTaxFCY); other receipts `XXX` and `0.00`.
 3. **Supply listing** (`SuppDataStart` … `SuppDataEnd,SupplyTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
-   every invoice and credit note line of excise goods issued in the period. SupplyValueAED is the line's net
+   invoice and credit note lines of excise goods by the stock movement date, matching EX200 and the stock
+   file. Documents issued before release dates were recorded keep their issue date. SupplyValueAED is the line's net
    AED value (credit notes negative). ExciseTaxValueAED is the excise due on a release from a designated
    zone, or the deduction on an export (negative) as box 7 takes it: the tax paid on what left (Executive Regulation
-   Art. 16; [EXCISE.md](EXCISE.md#taxable-events-and-deductions)), never more. Country is filled for exports. A
+   Art. 16; [EXCISE.md](EXCISE.md#taxable-events-and-deductions)), never more. Country follows the delivery destination for exports. A foreign billing
+   address alone does not establish export. A direct export from a designated zone needs evidence of suspension. A
    document in another currency shows its value (SupplyFCY) and the excise at its rate (ExciseTaxFCY).
 4. **General ledger**: the same table as in the VAT file, excise postings included (SourceType `Excise`).
 5. **Stock file** (`SFStart` … `SFEnd`): for each excise good and each location that held it, an

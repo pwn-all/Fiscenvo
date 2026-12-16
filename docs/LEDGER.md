@@ -79,8 +79,10 @@ A bill whose input VAT changes after its tax point (`StoredExpense::input_vat_ch
 books each change on its day, accrual basis, source `input_vat`: VAT taken back while the bill is unpaid six months
 after its due date, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
 code of it), and back as the bill is paid; VAT the cash limit takes from a supply after its tax point, or gives back to
-it, moves between 1300 and the purchase's cost (its first line's account; for a capital purchase its expense account,
-since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The ledger derives these entries
+it, moves between 1300 and each eligible purchase line's cost account. Each line keeps its dimensions and its
+Corporate Tax deductibility tag, even on a shared account (CT Law Arts. 32–33). Residual recovery is allocated by
+input VAT within each box, with rounding on cumulative amounts. For a capital purchase the entry uses its expense
+account because the asset register and 1500 keep the cost at the tax point. The ledger derives these entries
 from the bill's payments and notices. A change that affects a closed date returns `409 period_locked`. Entries count
 separately on each basis, including two identical transfers on the same day. For residual VAT, the adjustment uses
 the amount recovered in the original VAT period. On the cash basis, input VAT reaches 1300 only on payment, so

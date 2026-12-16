@@ -607,7 +607,26 @@ async fn intercompany_margin_follows_the_billed_receipt_until_resale() {
     let u = &mut co.owner;
     let buyer = id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","",b)})).await["company"]);
     let group = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,buyer]})).await);
+    for cid in [&co.cid, &buyer] {
+        u.put(
+            &format!("/api/companies/{cid}/tax-settings"),
+            json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+        )
+        .await;
+    }
+    u.put(
+        &format!("/api/groups/{group}/tax-group"),
+        json!({"parent":co.cid,"effective_from":"2026-01-01","ownership":{buyer.clone():"100"}}),
+    )
+    .await;
+    let tax = format!("/api/groups/{group}/corporate-tax?start=2026-01-01");
+    let ct_profit = |r: &Value| {
+        d(
+            &r["schedule"]["profit_or_loss"].as_array().unwrap().iter().find(|l| l["key"] == "net_profit").unwrap()["amount"],
+        )
+    };
     let seller = co.base;
+    let buyer_id = buyer.clone();
     let buyer = format!("/api/companies/{buyer}");
     let contact = |name: &str, trn: &str| {
         json!({"kind":"business","name":name,"legal_name":name,"trn":trn,
@@ -643,12 +662,38 @@ async fn intercompany_margin_follows_the_billed_receipt_until_resale() {
     let before = u.get(&pl("2026-03-01", "2026-03-31")).await;
     assert_eq!(before["mismatches"], json!([]));
     assert_eq!(profit(&before), dec("0"));
+    let held = u.get(&tax).await;
+    assert_eq!(d(&held["result"]["accounting_income"]), dec("0"));
+    assert_eq!(ct_profit(&held), dec("0"));
     check_books(u, &buyer, "2026-03-31", "held", Expect::default()).await;
     let resale = id(&u.post(&format!("{buyer}/invoices"), sale(&outside, &b_item, "2026-04-01")).await);
     u.post(&format!("{buyer}/invoices/{resale}/issue"), json!({})).await;
     assert_eq!(profit(&u.get(&pl("2026-04-01", "2026-04-30")).await), dec("20"));
     assert_eq!(profit(&u.get(&pl("2026-03-01", "2026-04-30")).await), dec("20"));
+    let sold = u.get(&tax).await;
+    assert_eq!(d(&sold["result"]["accounting_income"]), dec("20"));
+    assert_eq!(ct_profit(&sold), dec("20"));
     check_books(u, &buyer, "2026-04-30", "sold", Expect::default()).await;
+    // With March year ends, the release belongs to the following period. If the
+    // group formed only in April the March profit was never eliminated for CT.
+    for member in [&seller, &buyer] {
+        u.put(
+            &format!("{member}/tax-settings"),
+            json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":3}),
+        )
+        .await;
+    }
+    let next = format!("/api/groups/{group}/corporate-tax?start=2026-04-01");
+    for (from, expected) in [("2025-04-01", "20"), ("2026-04-01", "0")] {
+        u.put(
+            &format!("/api/groups/{group}/tax-group"),
+            json!({"parent":co.cid,"effective_from":from,"ownership":{buyer_id.clone():"100"}}),
+        )
+        .await;
+        let r = u.get(&next).await;
+        assert_eq!(d(&r["result"]["accounting_income"]), dec(expected));
+        assert_eq!(ct_profit(&r), dec(expected));
+    }
 }
 
 /// A purchase from another member received in part: each receipt traces its share of the seller's cost and margin, the

@@ -12,7 +12,6 @@ use axum::{Json, Router, routing::get, routing::put};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
 use time::macros::date;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -265,19 +264,24 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
         ct_year_end_month: end_month,
         reminders: false,
         ct_first: first,
+        ct_transitions: vec![],
         tourist_refunds: false,
         rc_declarations: String::new(),
         holidays: Holidays::default(),
     };
-    if first.is_some_and(|(_, end)| end > DECIDED_ON) {
+    decisive_calendar(&s)
+}
+
+fn decisive_calendar(s: &filings::Settings) -> (Date, Date, &'static str) {
+    if s.ct_first.is_some_and(|(_, end)| end > DECIDED_ON) {
         return (DECIDED_ON - Duration::days(364), DECIDED_ON, "books_12_months");
     }
-    let current = filings::ct_period(&s, DECIDED_ON);
+    let current = filings::ct_period(s, DECIDED_ON);
     // A (first) period ending that very day had ended by then: it is the most recent one.
     if current.end <= DECIDED_ON {
         return (current.start, current.end, "books");
     }
-    let last = filings::ct_period(&s, current.start - Duration::days(1));
+    let last = filings::ct_period(s, current.start - Duration::days(1));
     (last.start, last.end, "books")
 }
 
@@ -287,15 +291,11 @@ async fn revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Reve
     if let (Some(amount), Some(to)) = (p.revenue_aed, day(&p.revenue_year_end)) {
         return Ok(Revenue { amount_aed: amount, from: None, to, source: "entered" });
     }
-    let r = sqlx::query(
-        "SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end FROM companies WHERE id = $1",
-    )
-    .bind(ctx.id)
-    .fetch_one(&st.db)
-    .await?;
-    let first: (Option<Date>, Option<Date>) = (r.get("ct_first_period_start"), r.get("ct_first_period_end"));
-    let end_month = r.get::<Option<i32>, _>("ct_year_end_month").filter(|m| (1..=12).contains(m)).unwrap_or(12);
-    let (from, to, source) = decisive_period(end_month, first.0.zip(first.1));
+    let (from, to, source) = filings::settings(&st.db, ctx.id)
+        .await?
+        .as_ref()
+        .map(decisive_calendar)
+        .unwrap_or_else(|| decisive_period(12, None));
     let pl = crate::ledger::Books::load(st, ctx).await?.profit_and_loss(from, to, crate::ledger::Basis::Accrual);
     Ok(Revenue { amount_aed: pl.revenue + pl.other_income, from: Some(from), to, source })
 }

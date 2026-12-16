@@ -362,6 +362,7 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
 /// Due work that needs the company key: recurring invoices, reminders, bank rules, plugin jobs,
 /// customer portals, automation rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
         // E-invoices queued while the provider did not answer, and those it has not finished with (after "sales",

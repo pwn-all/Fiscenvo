@@ -19,7 +19,7 @@
 	let accounts = $state<Account[]>([]);
 	let pick = $state('');
 	// The realisation basis election as edited: none, or an option with its first period and accounts.
-	let election = $state({ option: '', from: '', accounts: [] as string[] });
+	let election = $state<NonNullable<CtProfile['realisation']>>({ option: '', from: '', accounts: [] });
 	let realPick = $state('');
 
 	onMount(async () => {
@@ -164,12 +164,14 @@
 					id="ctp-real"
 					label={t('ctx.realisation_option')}
 					bind:value={election.option}
-					options={[{ value: '', label: t('ctx.realisation.none') }, ...['fair_value', 'capital_account'].map((o) => ({ value: o, label: tc('ctx.realisation', o) }))]}
+					options={[{ value: '', label: t('ctx.realisation.none') }, ...[...(!p.bank_or_insurer ? ['fair_value'] : []), 'capital_account', ...(p.realisation ? ['withdrawn'] : [])].map((o) => ({ value: o, label: tc('ctx.realisation', o) }))]}
 					error={errs['realisation.option']}
 				/>
 				{#if election.option}
 					<div class="sub stack">
 						<Field id="ctp-real-from" label={t('ctx.realisation_from')} type="date" bind:value={election.from} hint={t('ctx.realisation_from_hint')} error={errs['realisation.from']} />
+						<Field id="ctp-real-ref" label={t('ctx.realisation_ref')} bind:value={election.approved_ref} hint={t('ctx.realisation_ref_hint')} optional={election.option !== 'withdrawn'} error={errs['realisation.approved_ref']} />
+						{#if election.option !== 'withdrawn'}
 						{#if election.accounts.length}
 							<ul class="tags row" aria-label={t('ctx.realisation_accounts')}>
 								{#each election.accounts as code (code)}
@@ -187,6 +189,7 @@
 							</div>
 						{/if}
 						<p class="small muted">{election.option === 'fair_value' ? t('ctx.realisation_fair_value_hint') : t('ctx.realisation_capital_hint')}</p>
+						{/if}
 					</div>
 				{/if}
 

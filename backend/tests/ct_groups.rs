@@ -295,14 +295,14 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     );
     // Below the AED 375,000 band the normal tax is nil: the credit is limited by the QFZP's own tax
     // (CTL Art. 47(2)), not by the tax it replaces.
-    let adj =
-        json!({ "qfzp_non_qualifying_income": "100000", "other_deductions": "800000", "foreign_tax_credit": "5000" });
-    let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": adj }))).await;
+    let adj = json!({ "qfzp_non_qualifying_income": "100000", "other_deductions": "800000" });
+    let foreign = json!({"foreign_tax":[{"country":"GB","income":"100000","tax_paid":"5000"}]});
+    let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": adj, "ct":foreign }))).await;
     assert_eq!(
         (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str(), f["ct"]["payable"].as_str()),
         (Some("9000.00"), Some("5000.00"), Some("4000.00"))
     );
-    ceo.ok("PUT", &fct, Some(json!({ "adjustments": {} }))).await;
+    ceo.ok("PUT", &fct, Some(json!({ "adjustments": {}, "ct":{} }))).await;
     // Another 20,000 to the mainland breaches de minimis (110,000 > 105,500).
     sell(&mut ceo, &fz, &mainland, "2026-06-01", &[("S", "20000")]).await;
     let f = ceo.ok("GET", &fct, None).await;
@@ -416,9 +416,13 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     let tagged = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
     assert_eq!(tagged["result"]["income_before_losses"], res["income_before_losses"], "{}", tagged["members"]);
     assert_eq!(tagged["members"][1]["add_backs"], "0.00");
-    // Continuity fails in 2025: B's pre-grouping losses are forfeited for good with the group's
-    // (CTL Art. 39(1), 42(5)); 2026 uses only the group's 2025 loss.
-    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({ "ct": { "loss_continuity": false } }))).await;
+    // The parent's loss of continuity alone cannot forfeit B's pre-grouping losses (Art. 42(5)).
+    let changed = json!({ "ct": { "loss_continuity": false } });
+    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(changed.clone())).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["losses_forfeited"], "0.00");
+    // B also fails in 2025, so 2026 uses only the group's 2025 loss.
+    ceo.ok("PUT", &format!("/api/companies/{b}/filings/ct/2025-01-01"), Some(changed)).await;
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["losses_forfeited"], "50000.00", "{}", r["result"]);
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
@@ -2501,6 +2505,21 @@ async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
     assert!(groups.as_array().unwrap().iter().any(|x| x["id"] == gid.as_str()), "{groups}");
 }
 
+// These late-claim tests simulate the clock passing a deadline by moving the
+// period end in SQL. The saved return now has its own protected boundaries.
+async fn shorten_approved_rd_period(db: &sqlx::PgPool, company: &str) {
+    let count = sqlx::query(
+        "UPDATE filings SET period_end='2026-01-31', due_date='2026-11-02'
+         WHERE company_id=$1::uuid AND kind='ct' AND period_start='2026-01-01' AND status='approved'",
+    )
+    .bind(company)
+    .execute(db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(count, 1);
+}
+
 /// A Corporate Tax return approved with an R&D claim before its due date and sent to the integrator after it is refused
 /// before the integrator has it, as marking it filed is (Cabinet Decision 215/2025 Art. 9(3)). The short first Tax
 /// Period is set in the database (the API keeps a first period to 6-18 months): January to June 2026, due 31 March 2027,
@@ -2543,6 +2562,7 @@ async fn an_integrator_is_not_sent_a_late_rd_claim() {
     )
     .await;
     first("2026-01-31").execute(&db).await.unwrap();
+    shorten_approved_rd_period(&db, &p).await;
     let (status, err) = ceo.call("POST", &format!("{ct}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("rd_claim_late")), "{err}");
     assert_eq!(ceo.ok("GET", &ct, None).await["status"], "approved");
@@ -2579,6 +2599,10 @@ async fn an_approved_claim_not_submitted_by_its_due_date_carries_nothing() {
     ceo.ok("POST", &format!("{ct}/approve"), None).await;
     first("2026-01-31").execute(&db).await.unwrap();
     let next = format!("{base}/filings/ct/2026-02-01");
+    // A changed company setting alone never reopens days in an approved return.
+    assert_eq!(ceo.ok("GET", &ct, None).await["period_end"], "2026-06-30");
+    assert_eq!(ceo.call("GET", &next, None).await.0, StatusCode::NOT_FOUND);
+    shorten_approved_rd_period(&db, &p).await;
     let brought = |f: &Value| f["ct"]["rd"]["brought_forward"].as_str().map(String::from);
     assert_eq!(brought(&ceo.ok("GET", &next, None).await).as_deref(), Some("0"));
     sqlx::query(
@@ -2643,17 +2667,18 @@ async fn an_earlier_open_return_of_a_listed_company_adds_no_connected_excess_bac
     assert_eq!(f["ct"]["losses"]["available"], "50000.00", "{}", f["ct"]["losses"]);
 }
 
-/// An error of a filed return whose foreign tax credit was entered as one amount (before sources), capped by its tax:
+/// An error of a filed return whose foreign source exceeds total taxable income, with credit capped by its tax:
 /// the 50,000 paid still covers the 9,000 more tax of 100,000 more income, so correcting it costs nothing (Executive
 /// Regulation of the Tax Procedures Law, Art. 10(1)), not 9,000.
 #[tokio::test]
-async fn an_error_of_a_return_with_one_foreign_tax_amount_keeps_the_tax_paid() {
+async fn an_error_of_a_return_with_a_capped_foreign_credit_keeps_the_tax_paid() {
     let Some((mut ceo, _)) = owner("ctg-ftc").await else { return };
     let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
     let base = format!("/api/companies/{a}");
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-06-30", "1010", "4000", "475000"))).await;
     let ct25 = format!("{base}/filings/ct/2025-01-01");
-    let f = ceo.ok("PUT", &ct25, Some(json!({ "adjustments": { "foreign_tax_credit": "50000" }, "ct": {} }))).await;
+    let source = json!({"country":"GB","income":"575000","tax_paid":"50000"});
+    let f = ceo.ok("PUT", &ct25, Some(json!({ "ct": { "foreign_tax": [source] } }))).await;
     assert_eq!(
         (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str()),
         (Some("9000.00"), Some("9000.00")),
@@ -2717,6 +2742,25 @@ async fn a_tax_groups_dates_keep_its_filed_returns() {
     }
     let g = ceo.ok("PUT", &tg, Some(def("2024-01-01", Some("2025-12-31")))).await;
     assert_eq!(g["tax_group"]["filed"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn a_group_keeps_filed_boundaries_after_a_gap_in_the_old_calendar() {
+    let Some((mut ceo, db)) = owner("ctg-calendar").await else { return };
+    let (parent, _, _, report) = filed_group(&mut ceo, &[]).await;
+    ceo.ok("DELETE", &format!("{report}/filed?start=2024-01-01"), None).await;
+    let path = format!("{report}?start=2025-01-01");
+    let filed = ceo.ok("GET", &path, None).await;
+    // A previous installation changed the parent's calendar with no transition.
+    sqlx::query("UPDATE companies SET ct_year_end_month=6 WHERE id=$1")
+        .bind(parent.parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let after = ceo.ok("GET", &path, None).await;
+    assert_eq!(after["period"]["end"], "2025-12-31");
+    assert_eq!(after["result"], filed["result"]);
+    assert_eq!(ceo.call("GET", &format!("{report}?start=2025-07-01"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// An error of a group return found once the group has ended and its last return is filed has no later group return to
@@ -3336,8 +3380,8 @@ async fn a_receivers_correction_reduces_the_transfer_it_names() {
     let (status, err) = ceo.call("PUT", &path, Some(body(vec![row(&r, "-1")]))).await;
     assert_eq!((status, err["fields"]["rows.0.company"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 
-    // Under Small Business Relief the receiver uses none of the 50,000 it received (Art. 21(2)): it takes off at most
-    // that, and what it received unused is never below nothing.
+    // A second receiver takes off at most the 50,000 it received from B, and what it received unused is never below
+    // nothing. It cannot elect Small Business Relief with a transfer received (Art. 21(2)).
     let s = company(&mut ceo, "Falcon Kitchens LLC", "100567567500003").await;
     let books = |cid: &str| format!("/api/companies/{cid}/ledger/journals");
     ceo.ok("POST", &books(&b), Some(journal("2024-07-31", "6300", "1010", "50000"))).await;
@@ -3352,8 +3396,8 @@ async fn a_receivers_correction_reduces_the_transfer_it_names() {
                            "confirmed": true });
     ceo.ok("PUT", &format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap()), Some(transfer)).await;
     let sct = format!("/api/companies/{s}/filings/ct/2025-01-01");
-    let f = ceo.ok("PUT", &sct, Some(json!({ "sbr_elected": true, "adjustments": {}, "ct": {} }))).await;
-    assert_eq!(f["ct"]["loss_transfers"]["received_unused"], "50000.00", "{}", f["ct"]["loss_transfers"]);
+    let (status, err) = ceo.call("PUT", &sct, Some(json!({ "sbr_elected": true, "adjustments": {}, "ct": {} }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("loss_transfer_under_sbr")), "{err}");
     for item in fiscenvo::filings::CT_CHECKLIST {
         ceo.ok("POST", &format!("{sct}/confirm"), Some(json!({ "item": item }))).await;
     }
@@ -3518,4 +3562,541 @@ async fn a_member_registered_again_after_a_restore_keeps_its_groups_returns() {
     let third = company(&mut b, "Falcon East Third LLC", "100765432100003").await;
     common::backup_into(&mut b, &format!("/api/companies/{again}"), &format!("/api/companies/{third}"), PW).await;
     assert_eq!(trial_balance(&mut b, &third, "2026-12-31").await, trial_balance(&mut b, &c, "2026-12-31").await);
+}
+
+#[tokio::test]
+async fn small_business_relief_and_loss_transfers_are_mutually_exclusive() {
+    let Some((mut b, _)) = owner("ct-sbr-transfers").await else { return };
+    let donor = company(&mut b, "Falcon Ventures LLC", "100234234200003").await;
+    let receiver = company(&mut b, "Falcon Services LLC", "100345345300003").await;
+    spend(&mut b, &donor, "2025-03-01", "600000", "Supplier", None).await;
+    let c = customer(&mut b, &receiver, "Oasis LLC", "100999888700003").await;
+    sell(&mut b, &receiver, &c, "2026-03-01", &[("S", "1000000")]).await;
+    let group = b.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[donor,receiver]}))).await;
+    let url = format!("/api/groups/{}/loss-transfers", group["id"].as_str().unwrap());
+    let transfer = |amount: &str| json!({"from":donor,"to":receiver,"period_start":"2026-01-01","amount":amount,"ownership":"100","confirmed":true});
+    let ct = |id: &str| format!("/api/companies/{id}/filings/ct/2026-01-01");
+    let relief = |elect| json!({"sbr_elected":elect});
+    b.ok("PUT", &url, Some(transfer("600000"))).await;
+    for id in [&donor, &receiver] {
+        let (status, error) = b.call("PUT", &ct(id), Some(relief(true))).await;
+        assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_under_sbr")));
+    }
+    assert_eq!(b.ok("GET", &ct(&donor), None).await["ct"]["losses"]["carried_forward"], "0.00");
+    assert_eq!(b.ok("GET", &ct(&receiver), None).await["ct"]["tax_due"], "2250.00");
+    b.ok("PUT", &url, Some(transfer("0"))).await;
+    for id in [&donor, &receiver] {
+        b.ok("PUT", &ct(id), Some(relief(true))).await;
+        let (status, error) = b.call("PUT", &url, Some(transfer("600000"))).await;
+        assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_under_sbr")));
+        b.ok("PUT", &ct(id), Some(relief(false))).await;
+    }
+    b.ok("PUT", &url, Some(transfer("600000"))).await;
+    let profile = format!("/api/companies/{donor}/ct-profile");
+    b.ok("PUT", &profile, Some(json!({"resident":false}))).await;
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{}/confirm", ct(&receiver)), Some(json!({"item":item}))).await;
+    }
+    let approve = format!("{}/approve", ct(&receiver));
+    let (status, error) = b.call("POST", &approve, None).await;
+    assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("loss_transfer_changed")));
+    b.ok("PUT", &profile, Some(json!({"resident":true}))).await;
+    b.ok("POST", &approve, None).await;
+}
+
+async fn tax_group_pair(b: &mut Browser, start: &str, pre: &str) -> (String, String, String) {
+    let p = company(b, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(b, "Falcon Services LLC", "100345345300003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": start, "ownership": { s.clone(): "100" },
+        "pre_grouping_losses": { s.clone(): pre } });
+    b.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    (p, s, format!("/api/groups/{gid}/corporate-tax"))
+}
+
+async fn book_member(b: &mut Browser, id: &str, day: &str, debit: &str, credit: &str, amount: &str) {
+    b.ok("POST", &format!("/api/companies/{id}/ledger/journals"), Some(journal(day, debit, credit, amount))).await;
+}
+
+async fn corrected_member(b: &mut Browser, report: &str, company: &str, amount: &str) -> Value {
+    let body = json!({"start":"2025-01-01","rows":[{"company":company,"amount":amount}],
+        "reason":"Income correction","aware_on":"2026-11-20"});
+    b.ok("POST", &format!("{report}/disclosures?preview=true"), Some(body)).await
+}
+
+/// CTGTGR1 example 31. The subsidiary's share of the disallowance increases
+/// the income against which it can use its own pre-grouping loss.
+#[tokio::test]
+async fn group_interest_is_allocated_before_member_losses() {
+    let Some((mut b, _)) = owner("group-nie").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "30000000").await;
+    for (id, sales, dep) in [(&parent, "280000000", "150000000"), (&sub, "220000000", "100000000")] {
+        book_member(&mut b, id, "2025-01-01", "1010", "4000", sales).await;
+        book_member(&mut b, id, "2025-02-01", "7150", "1010", "100000000").await;
+        book_member(&mut b, id, "2025-03-01", "7200", "1590", dep).await;
+    }
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["interest"]["disallowed"], "50000000.00");
+    assert_eq!(r["result"]["pre_grouping_used"], "30000000.00");
+    assert_eq!(line(&r, &sub, "attributable_income").as_deref(), Some("45000000.00"));
+    assert_eq!(r["result"]["tax"], "6266250.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    // The parent's correction expands the limit, reducing T's share of the disallowance to 10m.
+    let v = corrected_member(&mut b, &report, &parent, "100000000").await;
+    assert_eq!(v["lines"][1]["attributable_income"], "30000000.00");
+    assert_eq!(v["after"]["ct_result"]["pre_grouping_used"], "30000000.00");
+    assert_eq!(v["after"]["tax_due"], "12566250.00");
+    assert_eq!(b.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"]["tax"], "6266250.00");
+}
+
+#[tokio::test]
+async fn bank_profit_is_outside_group_interest_ebitda() {
+    let Some((mut b, _)) = owner("group-bank").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    b.ok("PUT", &format!("/api/companies/{parent}/ct-profile"), Some(json!({"bank_or_insurer":true}))).await;
+    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "50000000").await;
+    book_member(&mut b, &sub, "2025-01-01", "1010", "4000", "30000000").await;
+    book_member(&mut b, &sub, "2025-02-01", "7150", "1010", "20000000").await;
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["interest"]["ebitda"], "30000000.00");
+    assert_eq!(r["result"]["interest"]["deductible"], "12000000.00");
+    assert_eq!(r["result"]["tax"], "6086250.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let v = corrected_member(&mut b, &report, &parent, "20000000").await;
+    assert_eq!(v["after"]["ct_result"]["interest"]["ebitda"], "30000000.00");
+    assert_eq!(v["after"]["tax_due"], "7886250.00");
+    let v = corrected_member(&mut b, &report, &sub, "20000000").await;
+    assert_eq!(v["after"]["ct_result"]["interest"]["ebitda"], "50000000.00");
+    assert_eq!(v["after"]["tax_due"], "7616250.00");
+}
+
+#[tokio::test]
+async fn each_member_keeps_only_its_own_continuous_pre_grouping_losses() {
+    let Some((mut b, _)) = owner("group-continuity").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "600000").await;
+    for day in ["2025-06-30", "2026-06-30"] {
+        book_member(&mut b, &sub, day, "1010", "4000", "1000000").await;
+    }
+    let member = |id: &str| format!("/api/companies/{id}/filings/ct/2025-01-01");
+    let r25 = format!("{report}?start=2025-01-01");
+    let answer = |kept: bool| Some(json!({"ct":{"loss_continuity":kept}}));
+    b.ok("PUT", &member(&sub), answer(false)).await;
+    let r = b.ok("GET", &r25, None).await;
+    assert_eq!(r["result"]["tax"], "56250.00");
+    assert_eq!(r["result"]["losses_forfeited"], "600000.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("0.00"));
+
+    b.ok("PUT", &member(&sub), answer(true)).await;
+    b.ok("PUT", &member(&parent), answer(false)).await;
+    let r = b.ok("GET", &r25, None).await;
+    assert_eq!(r["result"]["tax"], "2250.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("600000.00"));
+
+    b.ok("PUT", &member(&parent), answer(true)).await;
+    b.ok("PUT", &member(&sub), answer(false)).await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let v = corrected_member(&mut b, &report, &sub, "100000").await;
+    assert_eq!(v["after"]["tax_due"], "65250.00");
+    assert_eq!(v["after"]["ct_result"]["losses_forfeited"], "600000.00");
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r["result"]["pre_grouping_used"], "0.00");
+    assert_eq!(r["result"]["tax"], "56250.00");
+}
+
+#[tokio::test]
+async fn tax_group_uses_one_realisation_election_for_all_members() {
+    let Some((mut b, _)) = owner("group-realisation").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let standalone = json!({"realisation":{"option":"fair_value","from":"2024-01-01","accounts":["7410"]}});
+    b.ok("PUT", &format!("/api/companies/{sub}/ct-profile"), Some(standalone)).await;
+    for id in [&parent, &sub] {
+        b.ok(
+            "POST",
+            &format!("/api/companies/{id}/ledger/accounts"),
+            Some(json!({"code":"7410","name":"Unrealised gains","type":"expense"})),
+        )
+        .await;
+        book_member(&mut b, id, "2025-06-01", "1010", "7410", "100000").await;
+    }
+    book_member(&mut b, &parent, "2025-05-01", "1010", "4000", "800000").await;
+    let year = format!("{report}?start=2025-01-01");
+    let r = b.ok("GET", &year, None).await;
+    assert_eq!(r["result"]["tax"], "56250.00");
+    let tg = report.replace("/corporate-tax", "/tax-group");
+    let election = |option: &str, day: &str| {
+        json!({"parent":parent,"effective_from":"2025-01-01",
+        "ownership":{sub.clone():"100"},"realisation":{"option":option,"from":day,"accounts":["7410"]}})
+    };
+    b.ok("PUT", &tg, Some(election("fair_value", "2025-01-01"))).await;
+    let r = b.ok("GET", &year, None).await;
+    assert_eq!(r["result"]["tax"], "38250.00");
+    assert_eq!(r["result"]["unrealised_excluded"], "200000.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let mut next = election("capital_account", "2026-01-01");
+    assert_eq!(b.call("PUT", &tg, Some(next.clone())).await.0.as_u16(), 409);
+    next["realisation"]["approved_ref"] = json!("FTA-EX-1");
+    b.ok("PUT", &tg, Some(next)).await;
+    b.ok("PUT", &format!("/api/companies/{parent}/ct-profile"), Some(json!({"bank_or_insurer":true}))).await;
+    assert_eq!(b.call("PUT", &tg, Some(election("fair_value", "2026-01-01"))).await.0.as_u16(), 422);
+    assert_eq!(b.ok("GET", &year, None).await["result"]["tax"], "38250.00");
+}
+
+#[tokio::test]
+async fn renaming_the_group_cannot_undo_a_concurrent_tax_election() {
+    let Some((mut ceo, db)) = owner("ctg-decision").await else { return };
+    let (parent, sub, id, _) = filed_group(&mut ceo, &[]).await;
+    let group = format!("/api/groups/{id}");
+    let tg = format!("{group}/tax-group");
+    let choice = json!({"option":"capital_account","from":"2026-01-01","accounts":["7410"],"approved_ref":"FTA-EX-1"});
+    let definition = json!({"parent":parent,"effective_from":"2024-01-01","ownership":{sub.clone():"99"},
+        "pre_grouping_losses":{sub.clone():"300000"},"realisation":choice});
+    let rename = json!({"name":"New group name","companies":[parent,sub]});
+    let mut held = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM consolidation_groups WHERE id=$1 FOR UPDATE")
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut editor = ceo.clone();
+    let update = tokio::spawn(async move { editor.ok("PUT", &tg, Some(definition)).await });
+    common::wait_behind(&db, holder, 1).await;
+    let mut tab = ceo.clone();
+    let stale = tokio::spawn(async move { tab.call("PUT", &group, Some(rename)).await });
+    common::wait_behind(&db, holder, 2).await;
+    held.commit().await.unwrap();
+    update.await.unwrap();
+    let (status, error) = stale.await.unwrap();
+    assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("group_changed")));
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let saved = groups.as_array().unwrap().iter().find(|g| g["id"] == id).unwrap();
+    assert_eq!(saved["tax_group"]["realisation"]["approved_ref"], "FTA-EX-1");
+    assert_eq!(saved["tax_group"]["filed"].as_array().unwrap().len(), 2);
+}
+
+/// CTGTGR1 §§9.2.1–2. The invoiced amount and a proposed arm's-length
+/// adjustment both disappear with a service eliminated on aggregation.
+#[tokio::test]
+async fn eliminated_service_does_not_absorb_a_members_loss() {
+    let Some((mut b, _)) = owner("group-service").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "500000").await;
+    let client = customer(&mut b, &sub, "Falcon Holding LLC", "100123456700003").await;
+    sell(&mut b, &sub, &client, "2025-09-10", &[("S", "100000")]).await;
+    spend(&mut b, &parent, "2025-09-10", "100000", "Falcon Services LLC", Some("100345345300003")).await;
+    book_member(&mut b, &parent, "2025-06-01", "1010", "4000", "1000000").await;
+    let base = format!("/api/companies/{sub}");
+    let tagged = b
+        .ok(
+            "PUT",
+            &format!("{base}/ct-profile/related-parties"),
+            Some(json!({"parties":[{
+                "name":"Falcon Holding LLC","customer_id":client,"country":"AE","related_party":true,"basis":"ownership"
+            }]})),
+        )
+        .await;
+    let party = tagged["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    b.ok(
+        "PUT",
+        &format!("{ct}/classification"),
+        Some(json!({"tp_values":{
+            format!("{party}:services"):{"method":"cup","market_income":"500000"}
+        }})),
+    )
+    .await;
+    assert_eq!(b.ok("GET", &ct, None).await["ct"]["income_before_losses"], "500000.00");
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["accounting_income"], "1000000.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("0.00"));
+    assert_eq!(r["result"]["tax"], "56250.00");
+}
+
+#[tokio::test]
+async fn participation_thresholds_use_the_group_holdings_on_the_income_date() {
+    let Some((mut b, _)) = owner("group-holdings").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    for id in [&parent, &sub] {
+        let register = format!("/api/companies/{id}/ct-profile/participations");
+        let holding = |name: &str, issuer: &str, date: &str| {
+            json!({"name":name,"country":"GB","issuer_ref":issuer,
+            "percent":"3","acquisition_cost":"2500000","acquired_on":date,"tax_rate":"20",
+            "rights_5":false,"asset_test":true})
+        };
+        let p = b
+            .ok(
+                "PUT",
+                &register,
+                Some(json!({"participations":[
+                    holding(if id == &parent {"North Ltd"} else {"North Limited"},"GB-100","2022-01-01"),
+                    holding("Same name Ltd",if id == &parent {"GB-101"} else {"GB-201"},"2022-01-01"),
+                    holding("Later Ltd","GB-102",if id == &parent {"2022-01-01"} else {"2025-12-01"})
+                ]})),
+            )
+            .await;
+        book_member(&mut b, id, "2025-06-01", "1010", "4100", "500000").await;
+        let dividends: Vec<_> = p["participations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(if id == &parent { 3 } else { 2 })
+            .map(|x| json!({"participation":x["id"],"kind":"dividend","date":"2025-06-01","amount":"50000"}))
+            .collect();
+        let ct = format!("/api/companies/{id}/filings/ct/2025-01-01");
+        let alone = b.ok("PUT", &ct, Some(json!({"ct":{"participation_income":dividends}}))).await;
+        assert_eq!(alone["ct"]["tax_due"], "11250.00");
+    }
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["participation_exempt"], "100000.00");
+    assert_eq!(r["result"]["tax"], "47250.00");
+}
+
+#[tokio::test]
+async fn shared_arrangement_workers_count_once_for_group_credit() {
+    let Some((mut b, _)) = owner("group-research").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2026-01-01", "0").await;
+    let group = format!("{report}?start=2026-01-01");
+    let mut claims = Vec::new();
+    for (id, reference) in [(&parent, "ERDC-2026-114"), (&sub, "ERDC-2026-117")] {
+        let base = format!("/api/companies/{id}");
+        let me = b.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+        let project = json!({"name":"Battery materials","billing":"non_billable","members":[{"user_id":me,"cost_rate":"500"}],
+            "rd":{"council_ref":reference,"approved_on":"2026-01-01"}});
+        let pid = b.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].clone();
+        let ct = format!("{base}/filings/ct/2026-01-01");
+        let claim = json!({"ct":{"rd":{"staff":"3","projects":[{"project_id":pid,
+            "cost_contribution":"1000000","arrangement_ref":"CCA-9","arrangement_staff":"3"}]}}});
+        b.ok("PUT", &ct, Some(claim.clone())).await;
+        claims.push((ct, claim));
+    }
+    let r = b.ok("GET", &group, None).await;
+    assert_eq!(r["result"]["rd"]["credit"], "300000.00");
+    let (ct, mut claim) = claims.pop().unwrap();
+    // Other workers are still added. Inconsistent shared counts need a correction.
+    claim["ct"]["rd"]["staff"] = json!("6");
+    b.ok("PUT", &ct, Some(claim.clone())).await;
+    assert_eq!(b.ok("GET", &group, None).await["result"]["rd"]["credit"], "500000.00");
+    claim["ct"]["rd"]["projects"][0]["arrangement_staff"] = json!("4");
+    b.ok("PUT", &ct, Some(claim.clone())).await;
+    assert_eq!(b.call("GET", &group, None).await.1["error"], "rd_arrangement_staff");
+    claim["ct"]["rd"]["projects"][0]["arrangement_staff"] = json!("7");
+    assert_eq!(b.call("PUT", &ct, Some(claim)).await.0.as_u16(), 422);
+}
+
+#[tokio::test]
+async fn transfer_pricing_shares_document_discounts_and_charges() {
+    let Some((mut b, _)) = owner("tp-net").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let buyer = customer(&mut b, &cid, "Falcon Holding", "100555666700003").await;
+    let parties = json!({"parties":[{"name":"Holding","customer_id":buyer,"related_party":true,"basis":"ownership","country":"AE"}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let party = tags["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let mut doc = json!({"kind":"invoice","customer_id":buyer,"issue_date":"2025-03-10","currency":"AED",
+        "payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Fee","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000000","tax_category":"S"}],
+        "adjustments":[{"amount":"200000","reason":"Discount","tax_category":"S"}]});
+    let issue = |id: &Value| format!("{base}/invoices/{}/issue", id["id"].as_str().unwrap());
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(doc.clone())).await;
+    b.ok("POST", &issue(&sale), None).await;
+    let values = json!({"tp_values":{format!("{party}:services"):{"method":"cup","market_income":"1000000"}}});
+    let c = b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    assert_eq!(c["related"][0]["amount"], "800000.00");
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "200000.00");
+    assert_eq!(f["ct"]["tax_due"], "56250.00");
+
+    doc["lines"][0]["unit_price"] = json!("100");
+    doc["lines"].as_array_mut().unwrap().push(json!({"description":"Goods","item_type":"G","hs_code":"847130",
+        "quantity":"1","unit_code":"C62","unit_price":"200","tax_category":"S"}));
+    doc["adjustments"] = json!([{"amount":"1","reason":"Delivery","charge":true,"tax_category":"S"}]);
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+    b.ok("POST", &issue(&sale), None).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["by_type"]["goods"], "200.67");
+    assert_eq!(tp["by_type"]["services"], "800100.33");
+    assert_eq!(tp["related_total"], "800301.00");
+
+    // A full credit reverses both the supplies and the shared charge.
+    let path = format!("{base}/invoices/{}/credit-note", sale["id"].as_str().unwrap());
+    let mut credit = b.ok("POST", &path, None).await;
+    credit["issue_date"] = json!("2025-03-15");
+    credit["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    let path = format!("{base}/invoices/{}", credit["id"].as_str().unwrap());
+    b.ok("PUT", &path, Some(credit)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["by_type"]["goods"], "0.00");
+    assert_eq!(tp["related_total"], "800000.00");
+    assert_eq!(tp["upward"], "200000.00");
+}
+
+#[tokio::test]
+async fn the_same_payment_is_disallowed_once_across_both_schedules() {
+    let Some((mut b, _)) = owner("tp-owner").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    book_member(&mut b, &cid, "2025-02-01", "1010", "4000", "1600000").await;
+    spend(&mut b, &cid, "2025-04-01", "600000", "Owner", None).await;
+    let tags = json!({"parties":[{"name":"Owner","country":"AE","basis":"owner","related_party":true,"connected_person":true}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
+    let party = tags["related_parties"][0]["id"].as_str().unwrap();
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let values = json!({"tp_values":{
+        format!("{party}:services"):{"method":"cup","market_expenditure":"450000"},
+        format!("{party}:connected"):{"market_expenditure":"450000"}
+    }});
+    b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["upward"], "150000.00");
+    assert_eq!(tp["rows"][0]["upward"], "150000.00");
+    assert_eq!(tp["connected"][0]["disclose"], true);
+    assert_eq!(f["ct"]["tax_due"], "69750.00");
+    // Its income shortfall is independent of the excess expenditure.
+    let values = json!({"tp_manual":[{"party":party,"type":"services","income":true,"amount":"50000"}],"tp_values":{
+        format!("{party}:services"):{"method":"cup","market_income":"100000","market_expenditure":"500000"}
+    }});
+    b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "200000.00");
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({"listed":true}))).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "150000.00");
+}
+
+#[tokio::test]
+async fn connected_payments_are_matched_by_recipient_and_type() {
+    let Some((mut b, _)) = owner("tp-typed").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let people = format!("{base}/ct-profile/related-parties");
+    let tags = json!({"parties":[
+        {"name":"Owner","country":"AE","basis":"owner","related_party":true,"connected_person":true},
+        {"name":"Agent","country":"AE","basis":"related_to_owner_or_director","connected_person":true}
+    ]});
+    let tags = b.ok("PUT", &people, Some(tags)).await;
+    let mut parties = tags["related_parties"].clone();
+    let owner = tags["related_parties"][0]["id"].as_str().unwrap();
+    let agent = tags["related_parties"][1]["id"].as_str().unwrap();
+    parties[0]["related_parties"] = json!([agent]);
+    b.ok("PUT", &people, Some(json!({"parties":parties}))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let classify = format!("{ct}/classification");
+    let payment = |party: &str, kind: &str, amount: &str| {
+        json!({
+            "party":party, "type":kind, "income":false, "amount":amount
+        })
+    };
+    let manual = json!([
+        payment(owner, "services", "300000"),
+        payment(owner, "goods", "100000"),
+        payment(agent, "services", "200000")
+    ]);
+    b.ok(
+        "PUT",
+        &classify,
+        Some(json!({"tp_manual":manual,"tp_values":{
+            format!("{owner}:services"):{"method":"cup","market_expenditure":"250000"},
+            format!("{agent}:connected"):{"market_expenditure":"190000"},
+        }})),
+    )
+    .await;
+    let f = b.ok("GET", &ct, None).await;
+    let rows = f["ct"]["transfer_pricing"]["connected"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows.iter().filter(|r| r["party"] == owner) {
+        assert_eq!(row["value"], "600000.00");
+        assert_eq!(row["disclose"], true);
+        assert_eq!(row["own_payment"], if row["type"] == "goods" { "100000.00" } else { "300000.00" });
+    }
+    let prices = json!({"tp_values":{
+        format!("{owner}:services:connected"):{"market_expenditure":"250000"},
+        format!("{owner}:goods:connected"):{"market_expenditure":"70000"}
+    }});
+    b.ok("PUT", &classify, Some(prices)).await;
+    // The 50k on services appears twice, the independent 30k and 10k once each.
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["upward"], "90000.00");
+}
+
+/// VAT registration alone never consolidates the members' Corporate Tax returns.
+#[tokio::test]
+async fn separate_ct_returns_include_sales_within_a_vat_group() {
+    let Some((mut b, _)) = owner("tp-vat").await else { return };
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let base = format!("/api/companies/{a}");
+    let buyer = customer(&mut b, &a, "Falcon East LLC", "100765432100003").await;
+    vat_group(&mut b, &a, &c, "2026-04-01").await;
+    let id = sell(&mut b, &a, &buyer, "2026-04-10", &[("S", "41000000")]).await;
+    let invoice = b.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+    assert_eq!(invoice["intra_group"], true);
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat["vat"]["documents"]["invoices"], 0);
+    let parties =
+        json!({"parties":[{"name":"East","customer_id":buyer,"related_party":true,"basis":"control","country":"AE"}]});
+    b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["related_total"], "41000000.00");
+    assert_eq!(tp["related_required"], true);
+    let classified = b.ok("GET", &format!("{ct}/classification"), None).await;
+    assert_eq!(classified["related"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn a_customer_link_beats_a_shared_trn_without_guessing() {
+    let Some((mut b, _)) = owner("tp-link").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let trn = "100444444400003";
+    let buyer = customer(&mut b, &cid, "East", trn).await;
+    sell(&mut b, &cid, &buyer, "2025-03-10", &[("S", "41000000")]).await;
+    spend(&mut b, &cid, "2025-04-01", "25", "East", Some(trn)).await;
+    let tags = json!({"parties":[
+        {"name":"North","trn":trn,"country":"AE","basis":"director","connected_person":true},
+        {"name":"East","trn":trn,"country":"AE","basis":"control","related_party":true,"customer_id":buyer}
+    ]});
+    let path = format!("{base}/ct-profile/related-parties");
+    let tags = b.ok("PUT", &path, Some(tags)).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!(tp["related_total"], "41000025.00");
+    assert_eq!(tp["related_required"], true);
+    assert!(!has_check(&f, "ct_tp_ambiguous_party"));
+    let mut parties = tags["related_parties"].clone();
+    parties[1]["customer_id"] = Value::Null;
+    parties.as_array_mut().unwrap().reverse();
+    b.ok("PUT", &path, Some(json!({"parties":parties}))).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!(f["ct"]["transfer_pricing"]["related_total"], "25.00");
+    assert!(has_check(&f, "ct_tp_ambiguous_party"));
+}
+
+#[tokio::test]
+async fn stale_classifications_cannot_replace_manual_transactions() {
+    let Some((mut b, _)) = owner("tp-save").await else { return };
+    let cid = company(&mut b, "Falcon", "100123456700003").await;
+    let base = format!("/api/companies/{cid}");
+    let tags = json!({"parties":[{"name":"East","country":"AE","related_party":true,"basis":"control"}]});
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
+    let party = &tags["related_parties"][0]["id"];
+    let path = format!("{base}/filings/ct/2025-01-01/classification");
+    let empty = b.ok("GET", &path, None).await;
+    let save = json!({"tp_manual":[{"party":party,"type":"services","amount":"2000000"}]});
+    let saved = b.ok("PUT", &path, Some(save)).await;
+    let remove =
+        |start: &str, v: &Value| json!({"expected":{"period_start":start,"updated_at":v["updated_at"]},"tp_manual":[]});
+    for stale in [remove("2024-01-01", &saved), remove("2025-01-01", &empty)] {
+        let (status, error) = b.call("PUT", &path, Some(stale)).await;
+        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")));
+        assert_eq!(b.ok("GET", &path, None).await["tp_manual"][0]["amount"], "2000000.00");
+    }
+    let fresh = b.ok("PUT", &path, Some(remove("2025-01-01", &saved))).await;
+    assert_eq!(fresh["tp_manual"], json!([]));
 }

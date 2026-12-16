@@ -11,7 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
-import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -29,6 +29,47 @@ import type { Line } from './types.ts';
 
 const line = (p: Partial<Line>): Line => ({
 	description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: '0', tax_category: 'S', ...p
+});
+
+test('a classification edit uses the version of the displayed CT period', () => {
+	const a = { period_start: '2024-01-01', updated_at: '2025-07-01T00:00:00Z', status: 'open' };
+	const b = '2025-01-01';
+	assert.equal(sameCtVersion(a, { ...a }), true);
+	assert.equal(sameCtVersion(a, { ...a, updated_at: null }), false);
+	assert.equal(sameCtVersion(a, { ...a, status: 'approved' }), false);
+	assert.equal(sameCtVersion(a, { ...a, period_start: b }), false);
+	assert.equal(classificationVersion(null, b), null);
+	assert.equal(classificationVersion(a, b), null);
+	assert.equal(classificationVersion({ ...a, status: 'approved' }, a.period_start), null);
+	assert.deepEqual(classificationVersion(a, a.period_start), { period_start: a.period_start, updated_at: a.updated_at });
+	assert.deepEqual(classificationVersion({ period_start: b, status: 'in_review' }, b), { period_start: b, updated_at: null });
+});
+
+test('a failed period switch hides the old filing and discards late results', async () => {
+	let displayed: string | null = null;
+	const errors: unknown[] = [];
+	const load = periodLoader<string>((r) => { displayed = r; }, (e) => errors.push(e));
+	await load(async () => 'filed 2024');
+	assert.equal(displayed, 'filed 2024');
+	let finish!: (value: string) => void;
+	const pending = load(() => new Promise((resolve) => { finish = resolve; }));
+	assert.equal(displayed, null);
+	await load(async () => { throw new Error('Try again'); });
+	assert.equal(displayed, null);
+	assert.equal(errors.length, 1);
+	await load(async () => 'filed 2025');
+	finish('filed 2024');
+	await pending;
+	assert.equal(displayed, 'filed 2025');
+});
+
+test('a blank Free Zone allocation restores the computed share and an explicit zero overrides it', () => {
+	const values = { qfzp_non_qualifying_income: '-2,000,000', qfzp_interest_income: '0', qfzp_depreciation: '  ', qfzp_interest_expense: undefined };
+	assert.deepEqual(ctAdjustmentEntries(values), [['qfzp_non_qualifying_income', '-2,000,000'], ['qfzp_interest_income', '0']]);
+});
+
+test('new Corporate Tax returns send foreign credits only by source', () => {
+	assert.deepEqual(ctAdjustmentEntries({ foreign_tax_credit: '20000', other_addbacks: '7' }), [['other_addbacks', '7']]);
 });
 
 test('Split relief excludes manual adjustments', () => {
@@ -1978,6 +2019,13 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	// The FTA's acceptance of a late claim (Cabinet Decision 215/2025 Art. 9(3)) is kept and sent.
 	assert.equal(rdBody({ ...c, accepted_late: true }, decimalInput)!.accepted_late, true);
 	assert.equal(rdInputs({ staff: '2', projects: [], accepted_late: true }, rd)!.accepted_late, true);
+	const share = { project_id: 'a', cost_contribution: '1000000', arrangement_ref: 'CCA-9', arrangement_staff: '3.50' };
+	const shared = rdInputs({ staff: '4', projects: [share] }, rd)!;
+	const saved = rdBody(shared, decimalInput)!.projects[0];
+	assert.equal(saved.arrangement_ref, 'CCA-9');
+	assert.equal(saved.arrangement_staff, '3.50');
+	shared.projects[0].arrangement_staff = '3.555';
+	assert.deepEqual(rdErrors(shared, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.arrangement_staff': 'invalid_decimal' });
 	c.projects[0].subcontracting = '12.345';
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
 });

@@ -88,6 +88,7 @@ async fn expenses_filings_email_and_ai() {
         ct_year_end_month: 12,
         reminders: true,
         ct_first: None,
+        ct_transitions: vec![],
         tourist_refunds: false,
         rc_declarations: "refuse".into(),
         holidays: Default::default(),

@@ -75,6 +75,54 @@ pub enum Basis {
     Cash,
 }
 
+/// CT Law Art. 20(6), CTGACS1 §4.2.5. Reconcile what was already recognised
+/// when changing accounting method without altering either set of books.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BasisChange {
+    pub from: Basis,
+    pub adjustment: Decimal,
+    pub approval_required: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct BasisHistory {
+    previous: Option<Basis>,
+    accrual_less_cash: Decimal,
+}
+
+impl BasisHistory {
+    pub fn bring_forward(&mut self, r: &Result, books: &ledger::Books, start: Date, end: Date) {
+        // Old snapshots have no parallel-basis comparison. Derive only their
+        // timing difference and leave their filed income and loss relief alone.
+        let difference = r.timing_difference.unwrap_or_else(|| {
+            let profit = |basis| {
+                let pl = books.profit_and_loss(start, end, basis);
+                pl.profit_before_tax + add_backs(&pl.tax, &BTreeMap::new()).total()
+            };
+            profit(ledger::Basis::Accrual) - profit(ledger::Basis::Cash)
+        });
+        self.accrual_less_cash += difference;
+        self.previous = Some(r.basis);
+    }
+
+    pub fn apply(&self, input: &mut Input) {
+        let basis = compute_basis(input);
+        input.basis_change = self.previous.filter(|b| *b != basis).map(|from| {
+            let amount = if basis == Basis::Accrual { self.accrual_less_cash } else { -self.accrual_less_cash };
+            BasisChange {
+                from,
+                adjustment: round2(if amount.is_zero() { Decimal::ZERO } else { amount }),
+                // Moving above the cash ceiling requires accrual in the absence of an exception.
+                approval_required: from == Basis::Cash
+                    && input
+                        .cash
+                        .as_ref()
+                        .is_some_and(|c| c.revenue <= Decimal::from(CASH_BASIS_LIMIT) || input.cash_basis_approved),
+            }
+        });
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Entity {
@@ -186,7 +234,7 @@ pub struct PriorPeriod {
 
 /// Dates as `YYYY-MM-DD`, as the app sends them. Earlier versions stored `[year, day of year]` (the time
 /// crate's default), which is still read.
-mod iso_date {
+pub(crate) mod iso_date {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     use time::{Date, macros::format_description};
 
@@ -246,6 +294,24 @@ pub struct InterestBlock {
     pub origin_end: Date,
     pub amount: Decimal,
     pub periods_left: u8,
+}
+
+/// Keep the inputs to Schedule 19 with the approved figures. The EBITDA floor and the
+/// oldest-first deduction discard information needed to correct income later.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct InterestInputs {
+    expense: Decimal,
+    income: Decimal,
+    current: Decimal,
+    /// Bank and insurer contributions remain taxable but are outside group EBITDA.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub(crate) excluded_income: Decimal,
+    depreciation: Decimal,
+    de_minimis: Decimal,
+    brought_in: Vec<InterestBlock>,
+    /// Older schedules recorded the total used without its origin dates. Never invent dates for it.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    undated_used: Decimal,
 }
 
 /// The General Interest Deduction Limitation Rule for one Tax Period, as Schedule 19 of the return shows it (CTGTXR1
@@ -338,6 +404,11 @@ pub struct RdSpend {
     pub subcontracting: Decimal,
     /// The arm's length share contributed under a Cost Contribution Arrangement (MD Art. 11).
     pub cost_contribution: Decimal,
+    /// The common Cost Contribution Arrangement and the FTEs already included in the claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrangement_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrangement_staff: Option<Decimal>,
 }
 
 impl RdSpend {
@@ -365,6 +436,43 @@ pub struct RdClaim {
     /// The FTA accepted a claim made after the return's due date, in exceptional circumstances (CD Art. 9(3)).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accepted_late: bool,
+}
+
+impl RdClaim {
+    /// MD 24/2026 Art. 2(3), (6). A contribution can span multiple projects.
+    /// Each arrangement's staff is included once in this member's total.
+    pub(crate) fn shared_staff(
+        &self,
+        required: bool,
+    ) -> std::result::Result<BTreeMap<String, Decimal>, (usize, &'static str)> {
+        let mut shared = BTreeMap::new();
+        let mut total = Decimal::ZERO;
+        for (i, p) in self.projects.iter().enumerate() {
+            if p.arrangement_ref.is_none()
+                && p.arrangement_staff.is_none()
+                && (!required || p.cost_contribution.is_zero())
+            {
+                continue;
+            }
+            let Some(reference) = p.arrangement_ref.as_deref().map(crate::validate::fold).filter(|r| !r.is_empty())
+            else {
+                return Err((i, "arrangement_ref"));
+            };
+            let Some(count) = p.arrangement_staff else { return Err((i, "arrangement_staff")) };
+            if p.cost_contribution <= Decimal::ZERO {
+                return Err((i, "cost_contribution"));
+            }
+            match shared.insert(reference, count) {
+                Some(other) if other != count => return Err((i, "arrangement_staff")),
+                Some(_) => {}
+                None => total = total.checked_add(count).ok_or((i, "arrangement_staff"))?,
+            }
+            if total > self.staff || count < Decimal::ZERO {
+                return Err((i, "arrangement_staff"));
+            }
+        }
+        Ok(shared)
+    }
 }
 
 /// An unused R&D Tax Credit by the Tax Period it arose in.
@@ -496,7 +604,7 @@ pub struct Input {
     pub start: Date,
     pub end: Date,
     pub entity: Entity,
-    /// This is the person's first Tax Period (may be 6 to 18 months).
+    /// The person's first Tax Period or a transition period (may be 6 to 18 months).
     pub first_period: bool,
     pub resident: bool,
     pub qualifying_free_zone: bool,
@@ -508,6 +616,8 @@ pub struct Input {
     pub basis: Basis,
     /// The FTA approved the cash basis despite revenue above AED 3m.
     pub cash_basis_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<BasisChange>,
     pub accrual: BasisFigures,
     /// Figures on the cash basis, when the books can produce them.
     pub cash: Option<BasisFigures>,
@@ -556,11 +666,19 @@ pub struct Result {
     /// False when no Corporate Tax applies (period before 1 June 2023, natural person under AED 1m).
     pub taxable_person: bool,
     pub basis: Basis,
+    /// This period only, before any opening adjustment. Freeze both methods' timing difference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_difference: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<BasisChange>,
     pub revenue: Decimal,
     pub accounting_income: Decimal,
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
     pub other_deductions: Decimal,
+    /// Signed result at 0% under Art. 3(2), removed before applying interest and loss relief.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub qualifying_income: Decimal,
     pub income_before_losses: Decimal,
     pub sbr_eligible: bool,
     pub sbr_applied: bool,
@@ -573,6 +691,9 @@ pub struct Result {
     pub pre_grouping_used: Decimal,
     pub loss_created: Decimal,
     pub losses_forfeited: Decimal,
+    /// The part lost by individual members, independent of the group pool.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub pre_grouping_forfeited: Decimal,
     /// Pool to carry into the next period.
     pub losses_after: Vec<LossBlock>,
     /// The pool brought in, by the period each loss arose in: a disclosure gives back what the period used with its
@@ -600,6 +721,8 @@ pub struct Result {
     /// The interest limitation, when it applies or interest was brought forward or expired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interest: Option<InterestCap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interest_inputs: Option<InterestInputs>,
     /// Disallowed Net Interest Expenditure to carry into the next period.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interest_after: Vec<InterestBlock>,
@@ -639,9 +762,10 @@ impl Result {
     }
 
     /// Nothing carried in passes this period: its continuity failed. Results kept before `continuity_failed` said so by
-    /// the losses they forfeited, which since `continuity_cut` may be only the older ones.
+    /// the losses they forfeited, which since `continuity_cut` may be only the older ones; a Tax Group member's own
+    /// pre-grouping losses lost (`pre_grouping_forfeited`) leave the group's pool alone.
     pub(crate) fn lost_all(&self) -> bool {
-        self.continuity_failed || (!self.losses_forfeited.is_zero() && self.continuity_cut.is_none())
+        self.continuity_failed || (self.losses_forfeited > self.pre_grouping_forfeited && self.continuity_cut.is_none())
     }
 }
 
@@ -654,16 +778,50 @@ pub fn sbr_window() -> (Date, Date) {
     (date(2023, Month::June, 1), date(2029, Month::December, 31))
 }
 
-/// Length of a period in whole months (inclusive).
-fn months(start: Date, end: Date) -> i32 {
-    (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32) + 1
+/// Compare the first day after the inclusive interval with the calendar anniversaries.
+/// Counting touched months overstates the length when the first one is partial (CTP003).
+pub(crate) fn period_length(start: Date, end: Date, min: u32, max: u32) -> bool {
+    let Some(next) = end.next_day() else { return false };
+    crate::sales::add_months(start, min).is_some_and(|d| next >= d)
+        && crate::sales::add_months(start, max).is_some_and(|d| next <= d)
+}
+
+/// A natural person's Tax Period is the Gregorian calendar year from 2024 (CTGRNP1 §3.3.2).
+pub(crate) fn natural_period(start: Date, end: Date) -> bool {
+    start.year() >= 2024 && start.ordinal() == 1 && period_length(start, end, 12, 12)
 }
 
 pub fn compute(inp: &Input) -> Result {
+    compute_period(inp, None)
+}
+
+/// CTGFZP1 §§5.4-5.5. Apply the limitation and losses to taxable operations alone.
+/// Interest expense here is net of any specific disallowance (Art. 30(5)).
+pub(crate) fn compute_period(
+    inp: &Input,
+    free_zone: Option<(&mut qfzp::Result, &BTreeMap<String, Decimal>)>,
+) -> Result {
+    compute_with_attribution(inp, free_zone, Decimal::ZERO, |_| inp.pre_grouping)
+}
+
+/// Only a Tax Group needs to attribute the deductible interest before working
+/// out how much pre-grouping loss is available (CTGTGR1 §9.2.3).
+pub(crate) fn compute_with_attribution(
+    inp: &Input,
+    mut free_zone: Option<(&mut qfzp::Result, &BTreeMap<String, Decimal>)>,
+    excluded_income: Decimal,
+    pre_grouping: impl FnOnce(Option<&InterestCap>) -> Decimal,
+) -> Result {
     let zero = round2(Decimal::ZERO);
     let mut out = Result {
         zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
-        losses_after: inp.losses.clone(),
+        // Art. 37(1). A Tax Loss can only relieve a subsequent Tax Period.
+        losses_after: inp
+            .losses
+            .iter()
+            .filter(|l| l.origin_end < inp.start && l.amount > Decimal::ZERO)
+            .cloned()
+            .collect(),
         interest_after: inp.interest_carried.clone(),
         rd_after: inp.rd_carried.clone(),
         foreign_tax_credit: zero,
@@ -694,13 +852,18 @@ pub fn compute(inp: &Input) -> Result {
         _ if inp.exemption_pending => w.push("exemption_pending".into()),
         _ => {}
     }
-    let len = months(inp.start, inp.end);
-    if inp.first_period && !(6..=18).contains(&len) {
+    let full_year = period_length(inp.start, inp.end, 12, 12);
+    if inp.first_period && !period_length(inp.start, inp.end, 6, 18) {
         w.push("first_period_length".into());
-    } else if !inp.first_period && len != 12 {
+    } else if !inp.first_period && !full_year {
         w.push("period_not_12_months".into());
     }
     if inp.entity == Entity::NaturalPerson {
+        if !natural_period(inp.start, inp.end) {
+            w.push("natural_person_calendar".into());
+            (out.taxable_income, out.tax, out.payable) = (zero, zero, zero);
+            return out;
+        }
         if inp.turnover.is_some_and(|t| t <= Decimal::from(NATURAL_PERSON_THRESHOLD)) {
             w.push("natural_person_below_threshold".into());
             return out;
@@ -723,6 +886,16 @@ pub fn compute(inp: &Input) -> Result {
         _ => (Basis::Accrual, &inp.accrual),
     };
     out.basis = basis;
+    out.basis_change = inp.basis_change;
+    // Manual add-backs are common to both methods. Expense tags follow each
+    // cost, so a private or non-deductible share is never reconciled twice.
+    out.timing_difference = inp.cash.as_ref().map(|cash| {
+        round2(
+            inp.accrual.accounting_income + inp.accrual.add_backs.total()
+                - cash.accounting_income
+                - cash.add_backs.total(),
+        )
+    });
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
@@ -739,21 +912,49 @@ pub fn compute(inp: &Input) -> Result {
     let downward = round2(f.tp_downward.max(Decimal::ZERO));
     out.tp_adjustment = round2(f.add_backs.transfer_pricing) - downward;
     let before_interest = round2(
-        out.accounting_income + out.add_backs
+        out.accounting_income + out.add_backs + out.basis_change.map_or(Decimal::ZERO, |c| c.adjustment)
             - out.exempt_income
             - out.other_deductions
             - out.participation_exempt
             - out.unrealised_excluded
             - downward,
     );
+    let mut taxable;
+    let (f, before_interest) = if let Some((q, adj)) = &mut free_zone {
+        let income = q.allocate(before_interest, adj.get("qfzp_non_qualifying_income").copied());
+        out.zero_rate_band = zero;
+        out.qualifying_income = q.qualifying_income;
+        let part =
+            |key: &str, amount: Decimal| adj.get(key).copied().unwrap_or_else(|| round2(amount * q.taxable_share()));
+        taxable = f.clone();
+        taxable.interest_expense = part("qfzp_interest_expense", f.interest_expense - f.add_backs.interest_specific);
+        taxable.interest_income = part("qfzp_interest_income", f.interest_income);
+        taxable.add_backs.interest_specific = Decimal::ZERO;
+        taxable.net_interest = taxable.interest_expense - taxable.interest_income;
+        taxable.depreciation = part("qfzp_depreciation", f.depreciation);
+        (&taxable, income)
+    } else {
+        (f, before_interest)
+    };
     // AED 12m, in proportion to the length of a Tax Period of more or less than 12 months (MD 126/2023 Art. 8(1), (3)):
     // a 12-month period of a leap year keeps the 12m.
     let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
     let de_minimis =
-        Decimal::from(INTEREST_DE_MINIMIS) * if len == 12 { Decimal::ONE } else { days / Decimal::from(365) };
+        Decimal::from(INTEREST_DE_MINIMIS) * if full_year { Decimal::ONE } else { days / Decimal::from(365) };
     // Natural persons, banks and insurers are outside the rule (Art. 30(6)).
     let (cap, carried) = if inp.entity == Entity::Juridical && !inp.interest_excluded {
-        let (cap, carried) = interest_cap(inp, f, before_interest, de_minimis);
+        let basis = InterestInputs {
+            expense: round2(f.interest_expense - f.add_backs.interest_specific),
+            income: round2(f.interest_income),
+            current: round2(f.net_interest),
+            excluded_income,
+            depreciation: f.depreciation,
+            de_minimis,
+            brought_in: inp.interest_carried.clone(),
+            undated_used: Decimal::ZERO,
+        };
+        let (cap, carried) = interest_cap(&basis, before_interest, inp.end);
+        out.interest_inputs = Some(basis);
         (Some(cap), carried)
     } else {
         (None, inp.interest_carried.clone())
@@ -793,9 +994,8 @@ pub fn compute(inp: &Input) -> Result {
         w.push("sbr_elected_but_not_eligible".into());
     }
 
-    let pool: Decimal = inp.losses.iter().map(|l| l.amount).sum();
-    out.losses_available = round2(pool);
-    out.losses_brought_in = inp.losses.iter().filter(|l| l.amount > Decimal::ZERO).cloned().collect();
+    out.losses_available = round2(out.losses_after.iter().map(|l| l.amount).sum());
+    out.losses_brought_in = out.losses_after.clone();
     let band = out.zero_rate_band;
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
@@ -805,12 +1005,12 @@ pub fn compute(inp: &Input) -> Result {
     // Each loss is tested from the start of the period it arose in (Art. 39(1)(a)): the older ones may be lost alone.
     let cut = out.continuity_cut;
     let (losses, cut): (Vec<LossBlock>, Vec<LossBlock>) =
-        inp.losses.iter().cloned().partition(|l| cut.is_none_or(|c| l.origin_end > c));
+        out.losses_brought_in.iter().cloned().partition(|l| cut.is_none_or(|c| l.origin_end > c));
     let gone = round2(cut.iter().map(|l| l.amount).sum());
     let a = apply_losses(
         losses.clone(),
         continuity,
-        inp.pre_grouping,
+        pre_grouping(cap.as_ref()),
         inp.losses_received,
         inp.losses_transferred,
         inp.end,
@@ -868,13 +1068,17 @@ pub fn compute(inp: &Input) -> Result {
     if !out.sbr_applied && out.sbr_eligible && out.tax > Decimal::ZERO {
         w.push("sbr_available".into());
     }
+    if let Some((q, _)) = free_zone {
+        q.taxable_non_qualifying = out.taxable_income;
+        q.tax = Some(out.tax);
+    }
     settle(inp, &mut out);
     out
 }
 
 /// The period's tax settled in the order of Art. 44 (as replaced by Federal Decree-Law 28/2025): the foreign tax credit
 /// (Art. 47; Withholding Tax is levied at 0%, so it has no credit), then the R&D Tax Credit (Art. 44(3)); the rest is
-/// payable. Run again when the tax changes (a Qualifying Free Zone Person's).
+/// payable. The taxable component of Free Zone income is already allocated at this point.
 pub fn settle(inp: &Input, out: &mut Result) {
     rd_credit(inp, out);
     settle_available(out, &inp.foreign_tax);
@@ -1080,6 +1284,101 @@ pub(crate) fn rd_rebase(r: &mut Result, carried: &RdCarry, end: Date) {
     r.rd_after = before;
 }
 
+/// Art. 30(4). A filed year keeps the deduction it took, from the oldest surviving
+/// blocks. A shortfall needs a correction of that year and never creates a negative pool.
+pub(crate) fn interest_through(r: &Result, carried: &[InterestBlock], end: Date) -> (Vec<InterestBlock>, bool) {
+    let mut used = r.interest.as_ref().map_or(Decimal::ZERO, |c| c.brought_forward_used);
+    let mut pool = Vec::new();
+    for b in carried.iter().filter(|b| b.periods_left > 0) {
+        let take = used.min(b.amount);
+        used -= take;
+        if take < b.amount {
+            pool.push(InterestBlock { amount: b.amount - take, periods_left: b.periods_left - 1, ..b.clone() });
+        }
+    }
+    pool.extend(r.interest_after.iter().filter(|b| b.origin_end == end).cloned());
+    (pool, used.is_zero())
+}
+
+/// For approvals from before the inputs were saved, recover the components from Schedule 19.
+/// A consumed block's original date cannot be inferred. Its date is immaterial while the
+/// same amount stays consumed, as it does until the correction lowers the limit.
+fn filed_interest(r: &Result, end: Date) -> Option<InterestInputs> {
+    let c = r.interest.as_ref()?;
+    let brought_in = r
+        .interest_after
+        .iter()
+        .filter(|b| b.origin_end != end)
+        .map(|b| InterestBlock { periods_left: b.periods_left.saturating_add(1), ..b.clone() })
+        .collect();
+    let current = c.expense - c.income;
+    let depreciation = (c.ebitda - (r.income_before_losses - c.adjustment) - current).max(Decimal::ZERO);
+    let de_minimis =
+        if c.limit > round2(c.ebitda * Decimal::new(30, 2)) { c.limit } else { Decimal::from(INTEREST_DE_MINIMIS) };
+    Some(InterestInputs {
+        expense: c.expense,
+        income: c.income,
+        current,
+        excluded_income: Decimal::ZERO,
+        depreciation,
+        de_minimis,
+        brought_in,
+        undated_used: c.brought_forward_used,
+    })
+}
+
+/// A correction cannot restore consumed blocks of a legacy approval with no record of
+/// when those blocks expire. A clipped EBITDA also needs the underlying depreciation.
+pub(crate) fn missing_interest_inputs(r: &Result, change: Decimal) -> bool {
+    let Some(c) = &r.interest else { return false };
+    let undated = r.interest_inputs.as_ref().map_or(c.brought_forward_used, |f| f.undated_used);
+    (change < Decimal::ZERO
+        && undated > Decimal::ZERO
+        && c.applies
+        && c.limit == round2(c.ebitda * Decimal::new(30, 2)))
+        || (r.interest_inputs.is_none() && c.ebitda.is_zero() && change > Decimal::ZERO && c.applies)
+}
+
+/// A disclosure changes income before the general interest limitation. Rebuild Schedule 19
+/// before loss relief (MD 126/2023 Arts. 8–10), retaining the original filed basis for the
+/// next correction of this return. The returned delta includes the change in the limitation.
+pub(crate) fn interest_again(
+    r: &mut Result,
+    change: Decimal,
+    carried: Option<Vec<InterestBlock>>,
+    end: Date,
+) -> Decimal {
+    let Some(mut basis) = r.interest_inputs.clone().or_else(|| filed_interest(r, end)) else {
+        return change;
+    };
+    if let Some(blocks) = carried {
+        basis.brought_in = blocks;
+        basis.undated_used = Decimal::ZERO;
+    }
+    let old = r.interest.as_ref().map_or(Decimal::ZERO, |c| c.adjustment);
+    let (cap, after) = interest_cap(&basis, r.income_before_losses - old + change, end);
+    r.warnings.retain(|w| w != "interest_limitation_applies");
+    if cap.applies {
+        r.warnings.push("interest_limitation_applies".into());
+    }
+    if r.sbr_applied {
+        r.interest = None;
+        r.interest_after = basis
+            .brought_in
+            .iter()
+            .filter(|b| b.periods_left > 0)
+            .map(|b| InterestBlock { periods_left: b.periods_left - 1, ..b.clone() })
+            .collect();
+        r.interest_inputs = Some(basis);
+        return change - old;
+    }
+    r.interest_inputs = Some(basis);
+    let adjusted = change + cap.adjustment - old;
+    r.interest_after = after;
+    r.interest = (cap.applies || !cap.brought_forward.is_zero() || !cap.expired.is_zero()).then_some(cap);
+    adjusted
+}
+
 /// The pool a filed Tax Period ending `end` brought in, by the period each loss arose in: as recorded, or for a result
 /// that did not keep it, what it still carries out (its own loss aside) and the rest dated from the start of Corporate
 /// Tax, the strictest continuity test.
@@ -1093,6 +1392,38 @@ pub(crate) fn brought_in(r: &Result, end: Date) -> Vec<LossBlock> {
         pool.push(LossBlock { origin_end: sbr_window().0, amount: gone });
     }
     pool
+}
+
+/// MD 73/2023 Art. 2. A change to sales is independent of the change to profit.
+/// Preserve the original election when a second disclosure corrects the first.
+pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: bool) {
+    if !r.taxable_person || (amount.is_zero() && !prior_high) {
+        return;
+    }
+    let elected = r.sbr_applied || r.warnings.iter().any(|w| w == "sbr_elected_but_not_eligible");
+    r.revenue = round2(r.revenue + amount);
+    r.sbr_blockers.retain(|b| b != "revenue_above_limit");
+    if r.revenue > Decimal::from(SMALL_BUSINESS_LIMIT) {
+        r.sbr_blockers.push("revenue_above_limit".into());
+    }
+    if prior_high && !r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit") {
+        r.sbr_blockers.push("earlier_period_above_limit".into());
+    }
+    r.sbr_eligible = r.sbr_blockers.is_empty();
+    let applied = elected && r.sbr_eligible;
+    r.warnings.retain(|w| !w.starts_with("sbr_"));
+    if elected && !applied {
+        r.warnings.push("sbr_elected_but_not_eligible".into());
+    }
+    if applied != r.sbr_applied {
+        // Give relieve_again the same pre-loss income under the new regime.
+        let zero = round2(Decimal::ZERO);
+        r.taxable_income = if applied { zero } else { r.income_before_losses };
+        r.losses_used = zero;
+        r.loss_created = zero;
+        r.tax_without_sbr = None;
+        r.sbr_applied = applied;
+    }
 }
 
 /// A filed Tax Period's loss relief worked out again with its taxable income before losses changed by `change` (a
@@ -1209,8 +1540,7 @@ fn settle_available(out: &mut Result, sources: &[ForeignSource]) {
 /// as the period's tax at its average rate (`tax` x income / taxable income, the income at most the taxable income); a
 /// source without an income given is limited by the whole tax (the single amount of returns before sources). The
 /// total never exceeds the tax, and what a source cannot use is lost, never carried forward or back (Art. 47(3)).
-/// Judgement: the law says "Corporate Tax due on the relevant income"; the average rate is the method this app uses
-/// for it, for the adviser to confirm (docs/CORPORATE-TAX.md "Foreign tax credit").
+/// CTGDTI1 §4.9.2 applies the weighted average rate to the net income from each foreign source.
 pub fn foreign_tax_credit(
     sources: &[ForeignSource],
     tax: Decimal,
@@ -1246,19 +1576,15 @@ pub fn foreign_tax_credit(
 /// of EBITDA once the period's net interest, with what was brought forward, exceeds the de minimis; what is left stays
 /// on the newest amounts, as the oldest are deducted first (Art. 30(4); CTGIDL1 example 21). Returns the schedule and
 /// the blocks to carry forward.
-fn interest_cap(
-    inp: &Input,
-    f: &BasisFigures,
-    before: Decimal,
-    de_minimis: Decimal,
-) -> (InterestCap, Vec<InterestBlock>) {
+fn interest_cap(f: &InterestInputs, before: Decimal, end: Date) -> (InterestCap, Vec<InterestBlock>) {
+    let de_minimis = f.de_minimis;
     let zero = round2(Decimal::ZERO);
     let (live, gone): (Vec<InterestBlock>, Vec<InterestBlock>) =
-        inp.interest_carried.iter().cloned().partition(|b| b.periods_left > 0);
-    let brought: Decimal = live.iter().map(|b| b.amount).sum();
-    let current = round2(f.net_interest);
+        f.brought_in.iter().cloned().partition(|b| b.periods_left > 0);
+    let brought = live.iter().map(|b| b.amount).sum::<Decimal>() + f.undated_used;
+    let current = f.current;
     let net = (current + brought).max(Decimal::ZERO);
-    let ebitda = round2((before + current + f.depreciation).max(Decimal::ZERO));
+    let ebitda = round2((before - f.excluded_income + current + f.depreciation).max(Decimal::ZERO));
     let limit = round2(de_minimis).max(round2(ebitda * Decimal::new(30, 2)));
     let applies = net > de_minimis;
     let deductible = if applies { net.min(limit) } else { net };
@@ -1280,11 +1606,11 @@ fn interest_cap(
     after.reverse();
     let kept: Decimal = after.iter().map(|b| b.amount).sum();
     if own > Decimal::ZERO {
-        after.push(InterestBlock { origin_end: inp.end, amount: own, periods_left: INTEREST_CARRY_PERIODS });
+        after.push(InterestBlock { origin_end: end, amount: own, periods_left: INTEREST_CARRY_PERIODS });
     }
     let cap = InterestCap {
-        expense: round2(f.interest_expense - f.add_backs.interest_specific),
-        income: round2(f.interest_income),
+        expense: f.expense,
+        income: f.income,
         brought_forward: round2(brought),
         net: round2(net),
         ebitda,
@@ -1353,7 +1679,9 @@ fn apply_losses(
         }
     } else {
         let mut room = round2(before * Decimal::new(75, 2));
-        let pre = if continuity { round2(pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
+        // The member's own continuity test already limited pre-grouping
+        // relief. Only the group pool is subject to the group test.
+        let pre = round2(pre_grouping.max(Decimal::ZERO).min(room));
         room -= pre;
         let mut used = pre;
         for block in pool.iter_mut() {
@@ -1428,6 +1756,9 @@ pub struct Profile {
     /// The election to take gains and losses into account on a realisation basis (Art. 20(3); MD 134/2023 Art. 8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub realisation: Option<Realisation>,
+    /// Earlier elections superseded prospectively with FTA approval. Maintained by the server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub realisation_history: Vec<Realisation>,
     /// Holdings in other juridical persons (`participations`; own endpoint).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub participations: Vec<participations::Participation>,
@@ -1448,9 +1779,23 @@ pub struct Realisation {
     /// Accounts holding unrealised gains and losses in its scope, reversed when realised (docs/CORPORATE-TAX.md), besides
     /// the unrealised exchange differences of the revaluation runs (7310), which "fair_value" covers.
     pub accounts: Vec<String>,
+    /// Reference of the FTA's exceptional approval under MD 134/2023 Art. 8(3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_ref: Option<String>,
 }
 
-pub const REALISATION_OPTIONS: [&str; 2] = ["fair_value", "capital_account"];
+pub const REALISATION_OPTIONS: [&str; 3] = ["fair_value", "capital_account", "withdrawn"];
+
+impl Profile {
+    pub(crate) fn realisation_on(&self, start: Date) -> Option<&Realisation> {
+        self.realisation_history
+            .iter()
+            .chain(self.realisation.as_ref())
+            .rev()
+            .find(|e| crate::validate::parse_date(&e.from).is_some_and(|d| d <= start))
+            .filter(|e| e.option == "capital_account" || (!self.bank_or_insurer && e.option == "fair_value"))
+    }
+}
 
 impl Profile {
     /// Art. 36(6)(a)-(b): Clause 1, which limits what is paid to a Connected Person to its Market Value, does not apply to
@@ -1482,6 +1827,7 @@ impl Default for Profile {
             qfzp_activities: vec![],
             mne_group_revenue: None,
             realisation: None,
+            realisation_history: Vec::new(),
             participations: vec![],
         }
     }
@@ -1510,6 +1856,9 @@ pub struct Exemption {
 pub struct PeriodInputs {
     pub basis: Option<Basis>,
     pub cash_basis_approved: bool,
+    /// The FTA approved the voluntary change to accrual (Art. 20(6)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub basis_change_approved: bool,
     /// Art. 39 continuity; assumed true unless the user says otherwise.
     pub loss_continuity: Option<bool>,
     /// Natural persons: business turnover of the calendar year.
@@ -1518,8 +1867,8 @@ pub struct PeriodInputs {
     /// taken as met and reported (`ct_qfzp_conditions_unanswered`), as before the question existed.
     pub qfzp_conditions: BTreeMap<String, bool>,
     // Fields below are left out while empty: returns approved before they existed keep comparing equal.
-    /// Foreign income and the foreign tax paid on it, per source (Art. 47); replaces the single `foreign_tax_credit`
-    /// adjustment, which still counts as one source when there are none.
+    /// Foreign net income and tax paid per source (Art. 47). Only historical snapshots can have
+    /// a single credit without source income.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub foreign_tax: Vec<ForeignSource>,
     /// Income from the participations of the profile in this period (Art. 22-23).
@@ -1553,19 +1902,20 @@ pub struct PeriodInputs {
 
 pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "disclaimer"];
 
-/// Manual adjustments a CT return accepts (all positive AED). `qfzp_non_qualifying_income` is a
-/// Qualifying Free Zone Person's own figure for the taxable income taxed at 9% (its excluded revenue's);
+/// Manual adjustments a CT return accepts (AED). `qfzp_non_qualifying_income` is the signed
+/// result of the taxable operations before the general interest limitation and losses;
 /// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6);
-/// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)). `foreign_tax_credit` is the single amount
-/// of returns before foreign income was entered per source (`PeriodInputs::foreign_tax`).
-pub const ADJUSTMENTS: [&str; 9] = [
+/// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)).
+pub const ADJUSTMENTS: [&str; 11] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
     "connected_excess",
     "pension_excess",
-    "foreign_tax_credit",
     "qfzp_non_qualifying_income",
+    "qfzp_interest_expense",
+    "qfzp_interest_income",
+    "qfzp_depreciation",
     "interest_specific",
     "exempt_income_costs",
 ];
@@ -1578,9 +1928,16 @@ pub const ROTATED: &[Rotated] = &[Rotated {
 }];
 
 pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    profile_on(&st.db, ctx).await
+}
+
+pub(crate) async fn profile_on<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    ctx: &CompanyCtx,
+) -> AppResult<Profile> {
     let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?;
     data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
 }
@@ -1629,28 +1986,7 @@ async fn put_profile(
     if let Some(r) = p.mne_group_revenue {
         e.decimal("mne_group_revenue", r, Decimal::ZERO, Decimal::from(10_000_000_000_000i64), 2);
     }
-    if let Some(r) = &mut p.realisation {
-        if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
-            e.add("realisation.option", "invalid");
-        }
-        match (crate::validate::parse_date(&r.from), crate::filings::settings(&st.db, ctx.id).await?) {
-            (None, _) => e.add("realisation.from", "invalid_date"),
-            (Some(d), Some(cal)) if crate::filings::ct_period(&cal, d).start != d => {
-                e.add("realisation.from", "not_period_start")
-            }
-            _ => {}
-        }
-        r.accounts.sort();
-        r.accounts.dedup();
-        if r.accounts.len() > 50 {
-            e.add("realisation.accounts", "too_many");
-        }
-        for (i, c) in r.accounts.iter().enumerate() {
-            if !pl_code(c) {
-                e.add(format!("realisation.accounts.{i}"), "invalid");
-            }
-        }
-    }
+    validate_election(&mut p.realisation, p.bank_or_insurer, &mut e);
     if p.history.len() > 20 {
         e.add("history", "too_many");
     }
@@ -1677,29 +2013,14 @@ async fn put_profile(
     // The election is made once (MD 134/2023 Art. 8(3)): no change reaches a Tax Period whose return is approved or filed.
     // Its accounts may change: they map the assets and liabilities it covers, which a later acquisition adds to, and
     // an approved return keeps its snapshot.
-    let before = load_profile(&st, &ctx).await?.realisation;
-    let election = |r: &Option<Realisation>| r.as_ref().map(|r| (r.option.clone(), r.from.clone()));
-    if election(&before) != election(&p.realisation) {
-        let froms = [&before, &p.realisation].map(|r| r.as_ref().and_then(|r| crate::validate::parse_date(&r.from)));
-        if let Some(from) = froms.into_iter().flatten().min() {
-            let closed: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_end >= $2 \
-                 AND status IN ('approved', 'submitted', 'filed'))",
-            )
-            .bind(ctx.id)
-            .bind(from)
-            .fetch_one(&st.db)
-            .await?;
-            if closed {
-                return Err(AppError::conflict(
-                    "election_irrevocable",
-                    "A Corporate Tax return from that period is approved or filed: the realisation basis election cannot change",
-                ));
-            }
-        }
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    if p.entity == Entity::NaturalPerson {
+        crate::filings::check_natural_calendar(&mut tx, &ctx).await?;
     }
+    let old = profile_on(&mut *tx, &ctx).await?;
+    check_election(&mut tx, &ctx, &old, &mut p).await?;
     // The tags, classification rules and participations have their own endpoints (and role).
-    let p = update_profile(&st, &ctx, |old| {
+    let p = update_profile(tx, &ctx, |old| {
         (p.related_parties, p.qfzp_rules, p.participations) = (
             std::mem::take(&mut old.related_parties),
             std::mem::take(&mut old.qfzp_rules),
@@ -1712,6 +2033,121 @@ async fn put_profile(
     Ok(Json(p))
 }
 
+/// MD 134/2023 Art. 8. Not electing in the first Tax Period is itself a decision.
+/// An exceptional approval can only take effect in an open period, never in a snapshot.
+async fn check_election(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    old: &Profile,
+    next: &mut Profile,
+) -> AppResult<()> {
+    let (earliest, closed): (Option<Date>, Option<Date>) = sqlx::query_as(
+        "SELECT min(period_start), max(period_end) FILTER (WHERE status IN ('approved','submitted','filed'))
+         FROM filings WHERE company_id=$1 AND kind='ct'",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut prior = false;
+    if let Some(election) = next.realisation.as_ref() {
+        let from = crate::validate::parse_date(&election.from).expect("validated");
+        if next.basis == Basis::Cash && election.option != "withdrawn" {
+            return Err(AppError::field("realisation.option", "accrual_required"));
+        }
+        let first = crate::filings::election_period(tx, ctx.id, from).await?;
+        prior = first.is_some_and(|d| d < from)
+            || earliest.is_some_and(|d| d < from)
+            || old.history.iter().chain(&next.history).any(|p| p.start < from)
+            || old.opening_losses.iter().chain(&next.opening_losses).any(|b| b.origin_end < from);
+    }
+    record_election(
+        old.realisation.as_ref(),
+        &old.realisation_history,
+        &mut next.realisation,
+        &mut next.realisation_history,
+        prior,
+        closed,
+    )
+}
+
+pub(crate) fn validate_election(election: &mut Option<Realisation>, bank: bool, e: &mut Errors) {
+    if let Some(r) = election {
+        if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
+            e.add("realisation.option", "invalid");
+        }
+        if bank && r.option == "fair_value" {
+            e.add("realisation.option", "bank_capital_only");
+        }
+        if crate::validate::parse_date(&r.from).is_none() {
+            e.add("realisation.from", "invalid_date");
+        }
+        r.approved_ref = r.approved_ref.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        e.opt_text("realisation.approved_ref", &r.approved_ref, 100);
+        if r.option == "withdrawn" {
+            r.accounts.clear();
+            if r.approved_ref.is_none() {
+                e.add("realisation.approved_ref", "required");
+            }
+        }
+        r.accounts.sort();
+        r.accounts.dedup();
+        if r.accounts.len() > 50 {
+            e.add("realisation.accounts", "too_many");
+        }
+        for (i, c) in r.accounts.iter().enumerate() {
+            if !pl_code(c) {
+                e.add(format!("realisation.accounts.{i}"), "invalid");
+            }
+        }
+    }
+}
+
+/// MD 134/2023 Art. 8. Companies and Tax Groups each have their own first
+/// election and approved, prospective changes. Never accept history from a request.
+pub(crate) fn record_election(
+    previous: Option<&Realisation>,
+    history: &[Realisation],
+    next: &mut Option<Realisation>,
+    saved: &mut Vec<Realisation>,
+    prior: bool,
+    closed: Option<Date>,
+) -> AppResult<()> {
+    let choice = |r: &Realisation| (r.option.clone(), r.from.clone(), r.approved_ref.clone());
+    *saved = history.to_vec();
+    if previous.map(choice) == next.as_ref().map(choice) {
+        return Ok(());
+    }
+    let fail = || {
+        AppError::conflict(
+            "election_irrevocable",
+            "Elect in the first Tax Period. Later changes require an FTA approval reference and an open effective period.",
+        )
+    };
+    let previous_start = previous.and_then(|r| crate::validate::parse_date(&r.from));
+    let committed = previous_start.is_some_and(|d| closed.is_some_and(|last| d <= last));
+    let Some(election) = next.as_ref() else {
+        if committed {
+            return Err(fail());
+        }
+        *next = saved.pop();
+        return Ok(());
+    };
+    let from = crate::validate::parse_date(&election.from).expect("validated");
+    if closed.is_some_and(|d| from <= d)
+        || ((prior || committed || !saved.is_empty()) && election.approved_ref.is_none())
+        || (election.option == "withdrawn" && previous.is_none())
+        || saved.last().is_some_and(|r| r.from >= election.from)
+    {
+        return Err(fail());
+    }
+    if let Some(before) =
+        previous.filter(|_| committed || (election.approved_ref.is_some() && previous_start.is_some_and(|d| d < from)))
+    {
+        saved.push(before.clone());
+    }
+    Ok(())
+}
+
 /// An income (4xxx) or cost (5xxx-9xxx) account code.
 fn pl_code(c: &str) -> bool {
     c.len() == 4 && c.bytes().all(|b| b.is_ascii_digit()) && (c.starts_with('4') || c >= "5000")
@@ -1720,14 +2156,13 @@ fn pl_code(c: &str) -> bool {
 /// Changes the profile under the company row's lock (also when there is no profile yet): the profile, the
 /// related parties and the QFZP rules are saved on separate routes, and none may overwrite a change another
 /// made meanwhile.
-async fn update_profile(st: &AppState, ctx: &CompanyCtx, change: impl FnOnce(&mut Profile)) -> AppResult<Profile> {
-    let mut tx = ctx.begin(&st.db).await?;
+async fn update_profile(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ctx: &CompanyCtx,
+    change: impl FnOnce(&mut Profile),
+) -> AppResult<Profile> {
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ct_profiles WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let mut p: Profile = data.map(|d| open_doc(&ctx.dek, "ct-profiles", ctx.id, &d)).transpose()?.unwrap_or_default();
+    let mut p = profile_on(&mut *tx, ctx).await?;
     change(&mut p);
     let enc = seal_doc(&ctx.dek, "ct-profiles", ctx.id, &p);
     crate::revisions::track(&mut tx, ctx, "ct_profiles", ctx.id, &p).await?;
@@ -1758,7 +2193,7 @@ async fn put_related_parties(
     let mut e = Errors::default();
     transfer_pricing::validate(&mut req.parties, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.related_parties = req.parties).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.related_parties = req.parties).await?;
     ctx.audit(&st.db, "tax.related_parties_updated", json!({ "count": p.related_parties.len() })).await;
     Ok(Json(p))
 }
@@ -1785,7 +2220,7 @@ async fn put_participations(
     let mut e = Errors::default();
     participations::validate(&mut req.participations, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.participations = req.participations).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.participations = req.participations).await?;
     ctx.audit(&st.db, "tax.participations_updated", json!({ "count": p.participations.len() })).await;
     Ok(Json(p))
 }
@@ -1799,7 +2234,7 @@ async fn put_qfzp_rules(
     let mut e = Errors::default();
     qfzp::validate(&req.rules, &mut e);
     e.finish()?;
-    let p = update_profile(&st, &ctx, |p| p.qfzp_rules = req.rules).await?;
+    let p = update_profile(ctx.begin(&st.db).await?, &ctx, |p| p.qfzp_rules = req.rules).await?;
     ctx.audit(&st.db, "tax.qfzp_rules_updated", json!({ "count": p.qfzp_rules.len() })).await;
     Ok(Json(p))
 }
@@ -1880,17 +2315,28 @@ pub fn basis_figures(
     adj: &BTreeMap<String, Decimal>,
     interest: (Decimal, Decimal),
     depreciation: Decimal,
+    participation: &[participations::Line],
 ) -> BasisFigures {
     let revenue = match pl.basis {
         ledger::Basis::Cash => pl.income_cash_basis,
         ledger::Basis::Accrual => pl.income_accrual_basis,
     } + pl.disposal_proceeds;
     let add_backs = add_backs(&pl.tax, adj);
+    // Art. 22. Dividends may be included in revenue or other income. A loss
+    // on a different account does not reduce a dividend included in the P&L.
+    let income: Decimal = pl
+        .lines
+        .iter()
+        .filter(|l| matches!(l.group, "revenue" | "other_income") && l.amount > Decimal::ZERO)
+        .map(|l| l.amount)
+        .sum();
+    let claimed: Decimal =
+        participation.iter().filter(|l| l.exempt && l.amount > Decimal::ZERO).map(|l| l.amount).sum();
     BasisFigures {
         revenue,
         accounting_income: pl.profit_before_tax,
-        // Exempt income only counts when it is part of accounting income.
-        exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min(pl.other_income.max(Decimal::ZERO)),
+        participation: participations::exempt(participation),
+        exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min((income - claimed).max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
         interest_expense: interest.0,
         interest_income: interest.1,
@@ -1909,6 +2355,7 @@ pub fn basis_figures(
 pub fn period_input(
     books: &ledger::Books,
     profile: &Profile,
+    other_holdings: &[&participations::Participation],
     start: Date,
     end: Date,
     first_period: bool,
@@ -1927,24 +2374,23 @@ pub fn period_input(
     let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
     let codes = books.depreciation_codes();
     let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
-    let participation =
-        participations::exempt(&participations::lines(&profile.participations, &period.participation_income));
-    let figures = |pl: &ProfitAndLoss| BasisFigures {
-        participation,
-        ..basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl))
+    let participation = participations::lines_with_holdings(
+        &profile.participations,
+        &period.participation_income,
+        start,
+        end,
+        other_holdings,
+    );
+    let figures = |pl: &ProfitAndLoss| {
+        basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl), &participation)
     };
     // The election is for financial statements on the accrual basis only (Art. 20(3)).
     let accrual_figures = BasisFigures {
-        unrealised: unrealised(books, &accrual, profile.realisation.as_ref(), start),
+        unrealised: unrealised(books, &accrual, profile.realisation_on(start), start),
         ..figures(&accrual)
     };
-    // Sources per income; before them, one amount limited by the whole tax.
-    let legacy = adj.get("foreign_tax_credit").copied().filter(|a| *a > Decimal::ZERO);
-    let foreign_tax = match (&period.foreign_tax, legacy) {
-        (sources, _) if !sources.is_empty() => sources.clone(),
-        (_, Some(amount)) => vec![ForeignSource { tax_paid: amount, ..Default::default() }],
-        _ => vec![],
-    };
+    // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.
+    let foreign_tax = period.foreign_tax.clone();
     let transfers = |direction: &str| -> Decimal {
         period.loss_transfers.iter().filter(|t| t.direction == direction).map(|t| t.amount).sum()
     };
@@ -1959,6 +2405,7 @@ pub fn period_input(
         turnover: period.turnover,
         basis,
         cash_basis_approved: period.cash_basis_approved,
+        basis_change: None,
         accrual: accrual_figures,
         cash: Some(figures(&cash)),
         sbr_elected,
@@ -2019,6 +2466,7 @@ mod tests {
             turnover: None,
             basis: Basis::Accrual,
             cash_basis_approved: false,
+            basis_change: None,
             accrual: BasisFigures { revenue: d(revenue), accounting_income: d(accrual_profit), ..Default::default() },
             cash: None,
             sbr_elected: false,

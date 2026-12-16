@@ -278,6 +278,12 @@ keep the register. Each save is the register from a date: the rows in force on t
 before a later one becomes history that ends where the later change starts (the company row is held while saving, so a
 double submit cannot add the register twice). Rows are sealed with the company key; the dates are plaintext.
 
+Use the same ID or registration number (`person.id_number`) in every entry for a person, including indirect
+holdings and nominees' principals. The register uses this number and the type of person to add holdings and
+check continuity, including after a name change. Entries without an ID still match by type and name alone.
+Supply IDs for namesakes and check earlier entries when adding or renewing a document. The number remains in
+the sealed register and is omitted from related-party suggestions.
+
 A beneficial owner is a natural person who owns 25% or more through any chain of legal persons, or who controls the
 company by other means, or, when nobody is identified, the senior manager (Article 5(1), (5), (6)). Exactly 25% counts;
 24.99% does not. A legal person is not listed: its stake is walked through the people who own it; a nominee's stake
@@ -305,8 +311,8 @@ business continues" (Article 39(1)(b), a judgement only the user can make) wins 
 the losses continue against a register that shows a change of more than 50%, the data check
 `ct_register_ownership_changed` points at it), and a filed or approved return keeps its snapshot. Earlier periods that are not approved are worked out the same way, so a loss
 forfeited in one year is not carried into the next. A listed company (Article 39(3)) should not keep the register here
-for this purpose. A Tax Group member with no ownership figure is prefilled from the register (the direct holding of
-the parent's legal name); it is not forced to 95%. `GET /registers/related-parties` suggests holders of 50% or more as
+for this purpose. A Tax Group member with no ownership figure is prefilled from the register (the direct holding under
+the parent's legal ID, or its legal name for unnumbered entries without a conflicting ID); it is not forced to 95%. `GET /registers/related-parties` suggests holders of 50% or more as
 related parties and connected persons; nothing is saved onto the transfer pricing profile.
 
 ### Review
