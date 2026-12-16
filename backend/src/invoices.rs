@@ -673,6 +673,9 @@ pub struct Payment {
     /// Its receipt voucher number (a refund's payment voucher number), given once when first printed (B087).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher: Option<String>,
+    /// What remained when the receipt was numbered. A later refund must not change its evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voucher_balance: Option<Decimal>,
 }
 
 /// Where money in hand was deposited: the bank line, its account's ledger code and its date.
@@ -3824,6 +3827,7 @@ async fn record_payment_to(
         payout: None,
         reverse_settlement: false,
         voucher: None,
+        voucher_balance: None,
     });
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
@@ -3954,6 +3958,7 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         payout: None,
         reverse_settlement: false,
         voucher: None,
+        voucher_balance: None,
     };
     let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
     inv.doc.payments.push(for_inv);

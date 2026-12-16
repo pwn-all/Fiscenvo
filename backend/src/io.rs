@@ -1173,7 +1173,7 @@ async fn import_backup(
             doc.payments = std::mem::take(&mut doc.payments)
                 .into_iter()
                 .filter_map(|p| match (p.cheque, p.deposit.clone()) {
-                    (None, _) => Some(invoices::Payment { voucher: None, ..p }),
+                    (None, _) => Some(invoices::Payment { voucher: None, voucher_balance: None, ..p }),
                     (Some(_), Some(d)) if p.amount > rust_decimal::Decimal::ZERO => Some(invoices::Payment {
                         date: d.date,
                         account: Some(d.account),
@@ -1181,6 +1181,7 @@ async fn import_backup(
                         cheque: None,
                         reverse_settlement: false,
                         voucher: None,
+                        voucher_balance: None,
                         ..p
                     }),
                     _ => None,

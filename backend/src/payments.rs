@@ -859,6 +859,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             cheque: None,
             reverse_settlement: false,
             voucher: None,
+            voucher_balance: None,
         });
         added.push(id);
     }
@@ -1441,6 +1442,7 @@ async fn store_refund(
                 payout: None,
                 reverse_settlement: false,
                 voucher: None,
+                voucher_balance: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {

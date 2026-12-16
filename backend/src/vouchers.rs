@@ -112,12 +112,33 @@ fn group<'a>(all: &'a [Stored], s: &'a Stored, pid: Uuid) -> Option<Vec<(&'a Sto
     Some(out)
 }
 
-/// What a document still asks for after payment `pid` (its payments recorded up to it, in their order).
-fn balance_after(s: &Stored, pid: Uuid) -> Decimal {
-    let t = s.doc.totals();
-    let upto = s.doc.payments.iter().position(|p| p.id == pid).map_or(s.doc.payments.len(), |i| i + 1);
-    let paid: Decimal = s.doc.payments[..upto].iter().map(|p| p.amount).sum();
-    (t.tax_inclusive - paid).max(Decimal::ZERO)
+/// The balance after a payment, in recording order. An excess refund can affect a later
+/// receipt after a cheque bounces. It cannot consume more than the excess reached by then.
+fn balance_after(s: &Stored, p: &Payment) -> Decimal {
+    if let Some(balance) = p.voucher_balance {
+        return balance;
+    }
+    let total = s.doc.totals().tax_inclusive;
+    let mut paid = Decimal::ZERO;
+    let mut peak = Decimal::ZERO;
+    let upto = s.doc.payments.iter().position(|q| q.id == p.id).map_or(s.doc.payments.len(), |i| i + 1);
+    let prior = &s.doc.payments[..upto];
+    for q in prior {
+        paid += q.amount;
+        peak = peak.max(paid);
+    }
+    // A voucher numbered before balances were frozen keeps the original printed calculation.
+    if p.voucher.is_none() && peak > total {
+        let returned: Decimal = s
+            .doc
+            .overpayment_refunds()
+            .filter(|r| r.date.as_ref().is_none_or(|day| day <= &p.date))
+            .filter(|r| prior.iter().any(|q| q.id == r.payment_id))
+            .map(|r| r.amount)
+            .sum();
+        paid -= returned.min(peak - total);
+    }
+    (total - paid).max(Decimal::ZERO)
 }
 
 /// The voucher of payment `pid` on `s` (with the rest of its group), `None` before it has a number.
@@ -144,7 +165,7 @@ pub(crate) async fn invoice_print(
             date: d.doc.input.issue_date.clone(),
             total: d.doc.totals().tax_inclusive,
             paid: q.amount,
-            balance: balance_after(d, q.id),
+            balance: balance_after(d, q),
         })
         .collect();
     Ok(Some(Voucher {
@@ -189,11 +210,14 @@ async fn invoice_voucher(
             let mut saved = Vec::new();
             for (d, q) in &docs {
                 let mut doc = invoices::load_in(&mut tx, &ctx, d.id).await?;
-                let x = doc.doc.payments.iter_mut().find(|x| x.id == q.id).ok_or_else(AppError::not_found)?;
+                let at = doc.doc.payments.iter().position(|x| x.id == q.id).ok_or_else(AppError::not_found)?;
+                let balance = balance_after(&doc, &doc.doc.payments[at]);
+                let x = &mut doc.doc.payments[at];
                 if x.voucher.is_some() {
                     return Err(AppError::conflict("invoice_changed", "The voucher was just numbered; reload"));
                 }
                 x.voucher = Some(number.clone());
+                x.voucher_balance = Some(balance);
                 invoices::save_in(&mut tx, &ctx, &mut [&mut doc]).await?;
                 saved.push(doc);
             }

@@ -832,17 +832,35 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     assert_eq!(reopened["totals"]["due"], "1050.00");
     assert_eq!(reopened["totals"]["paid"], "0.00");
     assert_eq!(reopened["payment_status"], "unpaid");
+    let partial = ceo
+        .ok(
+            "POST",
+            &format!("{path}/payments"),
+            Some(json!({
+                "date": fiscenvo::invoices::today().to_string(), "method":"30", "amount":"450"
+            })),
+        )
+        .await;
+    assert_eq!(partial["totals"]["due"], "600.00");
+    let pid = partial["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap();
+    let print = format!("{path}/payments/{pid}/voucher?format=json");
+    let proof = ceo.ok("GET", &print, None).await;
+    assert_eq!(proof["documents"][0]["balance"], "600.00");
     let paid = ceo
         .ok(
             "POST",
             &format!("{path}/payments"),
             Some(json!({
-                "date": fiscenvo::invoices::today().to_string(), "method":"30", "amount":"1050"
+                "date": fiscenvo::invoices::today().to_string(), "method":"30", "amount":"600"
             })),
         )
         .await;
     assert_eq!(paid["payment_status"], "paid");
     assert_eq!(paid["overpaid"], "0.00");
+
+    let copy = ceo.ok("GET", &print, None).await;
+    assert_eq!(copy["number"], proof["number"]);
+    assert_eq!(copy["documents"], proof["documents"]);
 
     // --- Switching Stripe off deletes the pay page's grant: its links answer 404 ---------------------------
     ceo.ok("PUT", &format!("{base}/payment-settings"), Some(json!({ "provider": "none" }))).await;
