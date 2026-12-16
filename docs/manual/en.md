@@ -2670,11 +2670,13 @@ changed or damaged, or the company already has records. Each refusal is recorded
 
 **Backup files from an earlier version** (a single `.json` file) are restored under **Backup file from an
 earlier version**: customers, invoices and expenses are added, and records the company already has
-(an invoice with the same number, a customer with the same TRN or name, an expense with the same
+(an invoice with the same number, a draft with the same source ID, a customer with the same TRN or name,
+an expense with the same
 supplier, document number and date, or without a document number the same amounts and description) are
 skipped. Every expense of the file comes back as it was, two purchases with the same supplier and
 document number on different dates included; restoring the same file twice adds nothing. An issued invoice whose customer was deleted keeps the buyer printed on it.
-Nothing can be imported into a filed VAT period, payments included.
+Look in the trash for missing drafts. Check drafts from earlier imports by hand if they were restored before
+Fiscenvo kept the source ID. Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)
 
