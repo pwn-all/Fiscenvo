@@ -3945,3 +3945,28 @@ async fn disclosures_and_return_corrections_net_each_emirate_separately() {
         assert_eq!(error, expected == "required");
     }
 }
+
+#[tokio::test]
+async fn purchase_csv_keeps_customs_value_and_the_original_supply_date() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let goods = json!({"date":"2026-04-02","supply_date":"2026-03-31","supplier_name":"Parts Ltd","supplier_country":"CN",
+        "document_number":"IMP-1","description":"Cans","category":"cost_of_sales","currency":"AED",
+        "net_amount":"400","import_value":"900","vat_amount":"45","treatment":"import_goods",
+        "customs":"reverse_charge","permit_no":"101-26-1234567"});
+    b.ok("POST", &format!("{base}/expenses"), Some(goods)).await;
+    let csv = String::from_utf8(download(&b, &format!("{base}/export/expenses.csv")).await).unwrap();
+    let mut rows = csv.lines();
+    let header = rows.next().unwrap();
+    let cells = rows.next().unwrap();
+    let field = |key: &str| {
+        header
+            .split(',')
+            .zip(cells.split(','))
+            .find_map(|(h, v)| (h.trim_matches('"') == key).then(|| v.trim_matches('"')))
+    };
+    assert_eq!(field("net_amount"), Some("400"));
+    assert_eq!(field("import_value"), Some("900"));
+    assert_eq!(field("customs"), Some("reverse_charge"));
+    assert_eq!(field("permit_no"), Some("101-26-1234567"));
+    assert_eq!(field("supply_date"), Some("2026-03-31"));
+}

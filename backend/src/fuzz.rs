@@ -1814,6 +1814,7 @@ mod purchases {
     #[test]
     fn fuzz_purchase_lines() {
         let s = seeds(&[
+            r#"[{"date":"2026-04-02","supply_date":"2026-03-31","supplier_name":"Parts","document_number":"IMP-1","net_amount":"400","import_value":"900","vat_amount":"45","treatment":"import_goods"},{"date":"2026-04-02","supplier_name":"Parts","document_number":"IMP-1","net_amount":"300","import_value":"400","vat_amount":"20","treatment":"import_goods"}]"#,
             r#"[{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Rent","net_amount":"1000","vat_amount":"50","treatment":"standard"},{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Insurance","net_amount":"500","vat_amount":"0","treatment":"exempt","account":"6450"}]"#,
             r#"[{"date":"2026-11-20","supplier_name":"Gulf","description":"Bill","lines":[{"description":"a","net_amount":"-5","vat_amount":"-0.25"},{"description":"b","net_amount":"10","vat_amount":"0.5"}]}]"#,
             r#"{"lines":[{"description":"Paper","net_amount":"1,000.00","vat_amount":"50","treatment":"standard","category":"office"},{"description":"x","net_amount":"1","vat_amount":null,"treatment":"zero","category":"employee_benefits"}]}"#,
@@ -1821,6 +1822,8 @@ mod purchases {
         const D: &[&[u8]] = &[
             b"\"lines\":",
             b"\"document_number\":",
+            b"\"import_value\":",
+            b"\"supply_date\":",
             b"\"net_amount\":",
             b"\"-79228162514264337593543950335\"",
             b"\"received_on\":",

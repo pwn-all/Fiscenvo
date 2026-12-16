@@ -237,6 +237,10 @@ single line sent is stored as the header: one-line purchases post and report exa
   purchase with a line per row (`POST /import/expenses`, as other apps export bills; a row repeated as it was is
   the document twice, which the duplicate rule flags), its accounts checked against the chart as in the form (a
   restored backup too); the AI reader proposes lines when a document mixes treatments.
+  On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
+  each line. Map `supplier_country`, `treatment` (`import_goods`), `customs`, `permit_no` and
+  `supply_date` for the declaration. Give reverse-charge VAT in its own `vat_amount` column even
+  if zero. A supplier total does not include that tax.
 - **Limits:** capitalisation is per document (one fixed asset per purchase: a bill with an asset and running costs
   is entered as two purchases); a customs release is one line; employee-benefit exceptions are set on a one-line
   purchase in the form (the API takes them per line); landed costs and stock clearing take the first line's account.

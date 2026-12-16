@@ -313,6 +313,10 @@ async fn export_csv(
                         "net_aed",
                         "recoverable_vat_aed",
                         "total_aed",
+                        "supply_date",
+                        "customs",
+                        "permit_no",
+                        "import_value",
                     ],
                     &extra,
                 ),
@@ -337,6 +341,10 @@ async fn export_csv(
                             json!(t.net_aed),
                             json!(t.recoverable_vat_aed),
                             json!(t.total_aed),
+                            json!(d.supply_date),
+                            json!((d.treatment == "import_goods").then_some(&d.customs)),
+                            json!(d.permit_no),
+                            json!(d.import_value),
                         ],
                         more,
                     ]
@@ -699,11 +707,12 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
 }
 
 /// What a row of a purchase file says about its line (`expenses::PurchaseLine`).
-const LINE_KEYS: [&str; 11] = [
+const LINE_KEYS: [&str; 12] = [
     "description",
     "category",
     "account",
     "net_amount",
+    "import_value",
     "vat_amount",
     "treatment",
     "customs",
@@ -1545,6 +1554,22 @@ mod tests {
         let mut d: ExpenseData = serde_json::from_value(grouped[0].1.clone()).unwrap();
         d.normalize();
         assert_eq!((d.net_amount.to_string(), d.lines.len()), ("1500".to_string(), 2));
+    }
+
+    #[test]
+    fn grouped_imports_keep_each_customs_value_separate_from_cost() {
+        let line = |name, cost, base| {
+            json!({
+                "date":"2026-03-31", "supplier_name":"Gulf Supplies", "document_number":"B-1",
+                "description":name, "net_amount":cost, "import_value":base, "vat_amount":"0",
+                "treatment":"import_goods", "customs":"reverse_charge"
+            })
+        };
+        let rows = group_lines(vec![line("Cans", "400", "900"), line("Bottles", "300", "400")]);
+        let mut d: ExpenseData = serde_json::from_value(rows[0].1.clone()).unwrap();
+        d.normalize();
+        assert_eq!(d.vat_base_aed(), rust_decimal::Decimal::from(1300));
+        assert_eq!(d.gross(), rust_decimal::Decimal::from(700));
     }
 
     #[test]

@@ -85,7 +85,14 @@ export const SYNONYMS = {
 		net: ['subtotal', 'net', 'netamount', 'amountexclvat', 'amountbeforetax', 'amount', 'expenseamount'],
 		vat: ['vat', 'vatamount', 'tax', 'taxamount'],
 		total: ['total', 'totalamount', 'gross', 'grosstotal', 'amountinclvat'],
-		currency: ['currency', 'currencycode']
+		currency: ['currency', 'currencycode'],
+		supplier_country: ['suppliercountry', 'vendorcountry'],
+		treatment: ['treatment', 'vattreatment'],
+		customs: ['customs', 'customstreatment'],
+		import_value: ['importvalue', 'customsvalue', 'importvatbase'],
+		permit_no: ['permitno', 'customsdeclarationnumber'],
+		supply_date: ['supplydate', 'dateofsupply', 'customsclearancedate'],
+		recoverable_percent: ['recoverablepercent']
 	},
 	// A payroll register from another payroll system (one line per employee for the month). The labour
 	// card number is deliberately not matched to a generic "employee id": that is the other system's code.
@@ -387,23 +394,37 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Expe
 	let net = normDecimal(get('net'));
 	let vat = normDecimal(get('vat'));
 	const total = normDecimal(get('total'));
-	if (vat === null && net !== null && total !== null) vat = minus(total, net);
-	if (net === null && total !== null) net = vat !== null ? minus(total, vat) : total;
-	vat ??= '0.00';
 	const supplier = get('supplier_name');
+	const base = get('import_value');
+	const customs = get('customs').toLowerCase();
+	let treatment = get('treatment').toLowerCase();
+	if (!treatment && (base || customs)) treatment = 'import_goods';
+	// Self-assessed VAT is outside the supplier payable. Require its own
+	// column even at zero, so a missing amount cannot silently omit tax.
+	const selfAssessed = treatment === 'reverse_charge' || (treatment === 'import_goods' && (!customs || customs === 'reverse_charge'));
+	if (!selfAssessed && vat === null && net !== null && total !== null) vat = minus(total, net);
+	if (net === null && total !== null) net = !selfAssessed && vat !== null ? minus(total, vat) : total;
+	vat ??= selfAssessed ? '' : '0.00';
+	treatment ||= Number(vat) > 0 ? 'standard' : 'out_of_scope';
+	const supply = get('supply_date');
 	return {
 		date: normDate(get('date'), fmt) ?? get('date'),
 		supplier_name: supplier,
 		supplier_trn: opt(get('supplier_trn').replace(/\D/g, '')),
-		supplier_country: 'AE',
+		supplier_country: get('supplier_country').toUpperCase() || 'AE',
 		document_number: opt(get('document_number')),
 		description: get('description') || supplier,
 		category: 'other',
 		currency: (get('currency') || 'AED').toUpperCase(),
 		net_amount: net ?? '',
 		vat_amount: vat,
-		treatment: Number(vat) > 0 ? 'standard' : 'out_of_scope',
-		recoverable_percent: '100'
+		// Keep an unrecognised value for the server to flag in the row preview.
+		treatment: treatment as ExpenseInput['treatment'],
+		customs: opt(customs) as ExpenseInput['customs'],
+		import_value: normDecimal(base) ?? opt(base),
+		permit_no: opt(get('permit_no')),
+		supply_date: normDate(supply, fmt) ?? opt(supply),
+		recoverable_percent: normDecimal(get('recoverable_percent')) ?? (get('recoverable_percent') || '100')
 	};
 }
 

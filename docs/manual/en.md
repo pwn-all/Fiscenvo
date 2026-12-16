@@ -1333,7 +1333,10 @@ are missing.
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
 restarted its numbering in a new year. The same check applies to receipts saved from **Documents**, to
-received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**): **Check**
+received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**).
+For imported goods, map the supplier's net and the import VAT base separately. Include the
+customs treatment, permit, supply date and VAT. Enter zero explicitly if no reverse-charge tax is due.
+**Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported.
 

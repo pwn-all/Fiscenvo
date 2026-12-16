@@ -159,7 +159,11 @@ fn purchase_rows() -> Value {
     json!([
         row("GS-1", "1000", "50", "standard"),
         row("GS-1", "500", "0", "exempt"),
-        row("GS-2", "10", "0.5", "standard")
+        row("GS-2", "10", "0.5", "standard"),
+        { "date": "2026-11-20", "supply_date": "2026-10-31", "supplier_name": "Muscat Juices", "supplier_country": "OM",
+          "document_number": "IMP-31", "description": "Lime juice", "currency": "AED", "category": "cost_of_sales",
+          "net_amount": "400", "import_value": "900", "vat_amount": "45", "treatment": "import_goods",
+          "customs": "reverse_charge", "permit_no": "DXB1031" }
     ])
 }
 

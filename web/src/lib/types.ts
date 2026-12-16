@@ -866,8 +866,9 @@ export type ExpenseInput = {
 	employee_benefit?: EmployeeBenefit | null;
 	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
 	received_on?: string | null;
-	/** A later day whose VAT return claims the input tax (the period after; later is flagged). */
+	/** Day of supply or customs clearance, when earlier than receipt. */
 	supply_date?: string | null;
+	/** A later day whose VAT return claims the input tax (the period after; later is flagged). */
 	vat_date?: string | null;
 	/** A bill to pay later: owed until payments settle it. */
 	due_date?: string | null;

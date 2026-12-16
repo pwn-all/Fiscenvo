@@ -189,6 +189,17 @@ test('header auto-mapping and value normalisation', () => {
 	assert.deepEqual(countryOptions('en').slice(0, 6).map((o) => o.code), ['AE', 'SA', 'QA', 'KW', 'BH', 'OM']);
 });
 
+test('purchase CSV maps the customs base independently of supplier cost', () => {
+	const map = autoMap(['date','supplier_name','supplier_country','net_amount','vat_amount','treatment','customs','import_value','permit_no','supply_date'], 'expenses');
+	const row = mapExpense(['2026-04-02','Parts Ltd','CN','400','45','import_goods','reverse_charge','900','101-26-1234567','31/03/2026'], map, 'DMY');
+	assert.deepEqual([row.net_amount, row.import_value, row.vat_amount], ['400.00', '900.00', '45.00']);
+	assert.deepEqual([row.supplier_country, row.treatment, row.customs, row.permit_no, row.supply_date], ['CN', 'import_goods', 'reverse_charge', '101-26-1234567', '2026-03-31']);
+	const payable = mapExpense(['400','45','900','import_goods','reverse_charge'], { total: 0, vat: 1, import_value: 2, treatment: 3, customs: 4 }, 'DMY');
+	assert.equal(payable.net_amount, '400.00');
+	const missing = mapExpense(['400','400','reverse_charge'], { total: 0, net: 1, treatment: 2 }, 'DMY');
+	assert.equal(missing.vat_amount, '');
+});
+
 test('row mapping: customers and expenses', () => {
 	const c = mapCustomer(['Oasis', 'Oasis LLC', 'AP@OASIS.AE', 'Dubai', 'U.A.E', '100-765-432-100-003'], {
 		name: 0, legal_name: 1, email: 2, city: 3, country: 4, trn: 5, phone: -1, street: -1, region: -1, postal_code: -1
