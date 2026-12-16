@@ -2335,3 +2335,30 @@ async fn a_cash_refund_reverses_the_input_vat_of_a_bank_purchase() {
     assert_eq!(balance(&mut b, &base, "1300", "2027-03-31").await, Decimal::ZERO);
     assert_eq!(ret["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn cash_books_recognize_input_vat_when_a_transfer_releases_it() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"basis":"cash"}))).await;
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-05",
+            "120000",
+            "6000",
+            "taxable",
+            json!({
+        "document_number":"B-1","due_date":"2027-03-31","intended_payment_method":"cash"}),
+        ),
+    )
+    .await;
+    let path = format!("{base}/expenses/{id}/payments");
+    b.ok("POST", &path, Some(json!({"date":"2027-02-05","method":"bank_transfer","amount":"21000"}))).await;
+    b.ok("POST", &path, Some(json!({"date":"2027-04-04","method":"bank_transfer","amount":"105000"}))).await;
+    assert_eq!(balance(&mut b, &base, "1300", "2027-01-31").await, Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "1300", "2027-02-05").await, dec("1000"));
+    assert_eq!(balance(&mut b, &base, "1300", "2027-04-04").await, dec("6000"));
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "9").2, "6000");
+}

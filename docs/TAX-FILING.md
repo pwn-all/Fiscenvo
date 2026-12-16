@@ -339,6 +339,7 @@ arrives still determines when the business can first recover input tax.
 | A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash*, including bills whose due date comes from supplier terms |
 | Supplier advance | Applying an advance paid in cash counts as cash on the bill. The ledger clears the advance once. |
 | Supplier credit note | A refund received in cash reverses the input tax on the credit. Set the recoverable share to match the original purchase. |
+| Cash-basis books | Each payment applies the cash limit as of that day. When eligibility changes, that payment adjusts the cost and input VAT on the amount paid to date. |
 | Retention | Withholding and releasing retention leave cash intent unchanged. The actual payment counts when made. |
 | An employee's purchase (an expense claim) | *Paid in cash* on the receipt (`paid_in_cash`), carried into the booked purchase |
 

@@ -1539,8 +1539,12 @@ impl Cost {
 /// Keep each account's (and dimension's, B115) total for the ledger schedules and each tag's share for Corporate Tax,
 /// in line order.
 fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<Cost> {
+    costs_of(d, &d.parts())
+}
+
+fn costs_of(d: &crate::expenses::ExpenseData, parts: &[crate::expenses::ExpenseData]) -> Vec<Cost> {
     let mut out: Vec<Cost> = Vec::new();
-    for p in d.parts() {
+    for p in parts {
         let t = p.totals();
         let goods = if p.customs_release { Decimal::ZERO } else { t.net_aed };
         let cost = goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed;
@@ -1751,7 +1755,7 @@ fn purchase_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let mut lines = vec![PostLine::debit(acct::VAT_INPUT, input), PostLine::credit(acct::VAT_OUTPUT, self_assessed)];
     if basis == Basis::Cash {
         if bill {
-            return cash_bill(e, costs, input, self_assessed, to_pay, &reference, &memo);
+            return cash_bill(e, self_assessed, to_pay, &reference, &memo);
         }
         // Everything, capital purchases included, is a cost of the day it is paid.
         lines.extend(costs.iter().flat_map(Cost::full));
@@ -1810,40 +1814,52 @@ fn purchase_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
 /// A bill on the cash basis: each payment recognises the same share of every line's cost, of the input VAT and of
 /// the self-assessed VAT, taken on what has been paid so far so the shares add up to the whole; the cent a share's
 /// rounding leaves goes to the largest cost, and the payment that settles the bill takes what is left of each.
-fn cash_bill(
-    e: &StoredExpense,
-    costs: Vec<Cost>,
-    input: Decimal,
-    self_assessed: Decimal,
-    to_pay: Decimal,
-    reference: &str,
-    memo: &str,
-) -> Vec<Posting> {
-    let largest = (0..costs.len()).max_by_key(|&i| costs[i].total.abs()).unwrap_or(0);
-    let mut parts = costs;
-    parts.push(Cost::new(acct::VAT_INPUT.into(), Dims::new(), input));
-    parts.push(Cost::new(acct::VAT_OUTPUT.into(), Dims::new(), -self_assessed));
-    let mut booked = vec![Decimal::ZERO; parts.len()];
+fn cash_bill(e: &StoredExpense, self_assessed: Decimal, to_pay: Decimal, reference: &str, memo: &str) -> Vec<Posting> {
+    let d = &e.data;
+    let mut booked = std::collections::BTreeMap::new();
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
     for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, to_pay) {
         paid += aed;
-        let mut shares: Vec<Decimal> = parts
+        // A payment may take the supply through the cash limit in either direction.
+        // Compare cumulative targets by cost group and tax tag so a change catches
+        // up the share paid earlier without changing any earlier payment's posting.
+        let lines_at = d.parts_at(Some(day));
+        let input = lines_at
             .iter()
-            .zip(&booked)
-            .map(|(c, done)| (if paid >= to_pay { c.total } else { round2(c.total * paid / to_pay) }) - done)
-            .collect();
-        let rest = aed - shares.iter().sum::<Decimal>();
+            .map(|p| {
+                let t = p.totals();
+                t.recoverable_vat_aed + t.residual_vat_aed
+            })
+            .sum();
+        let mut parts = costs_of(d, &lines_at);
+        if d.lease_id.is_some() {
+            for c in &mut parts {
+                c.account = expense_account("rent").into();
+            }
+        }
+        let largest = (0..parts.len()).max_by_key(|&i| parts[i].total.abs()).unwrap_or(0);
+        parts.push(Cost::new(acct::VAT_INPUT.into(), Dims::new(), input));
+        parts.push(Cost::new(acct::VAT_OUTPUT.into(), Dims::new(), -self_assessed));
+        let mut shares: Vec<Decimal> =
+            parts.iter().map(|c| if paid >= to_pay { c.total } else { round2(c.total * paid / to_pay) }).collect();
+        let rest = paid - shares.iter().sum::<Decimal>();
         shares[largest] += rest;
-        let mut lines: Vec<PostLine> =
-            parts.iter().zip(&shares).flat_map(|(c, x)| c.lines(*x, paid - aed, paid, to_pay)).collect();
+        let mut lines = Vec::new();
+        for (i, (c, share)) in parts.iter().zip(shares).enumerate() {
+            for mut line in c.lines(share, Decimal::ZERO, paid, to_pay) {
+                let target = line.debit - line.credit;
+                let before = booked.insert((i, line.deductibility.clone()), target).unwrap_or_default();
+                let delta = target - before;
+                line.debit = delta.max(Decimal::ZERO);
+                line.credit = (-delta).max(Decimal::ZERO);
+                lines.push(line);
+            }
+        }
         let mut payment = PostLine::credit(&account, money);
         payment.bank_line = cleared.map(|(_, _, line)| line);
         lines.push(payment);
         lines.push(signed(acct::FX_DIFFERENCES, money - aed));
-        for (b, x) in booked.iter_mut().zip(&shares) {
-            *b += x;
-        }
         out.push(entry(day, "expense", e.id, reference, memo, lines));
     }
     out

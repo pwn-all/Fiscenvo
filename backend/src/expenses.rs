@@ -643,8 +643,13 @@ impl ExpenseData {
     /// tags. VAT boxes, the ledger, Corporate Tax and the FAF read these. Without lines, the purchase itself. A document
     /// the cash limit takes (`cash_blocked`) recovers nothing on any line.
     pub fn parts(&self) -> Vec<ExpenseData> {
+        self.parts_at(self.tax_point())
+    }
+
+    /// The same lines as at a payment or report date, before apportioning residual VAT.
+    pub(crate) fn parts_at(&self, day: Option<Date>) -> Vec<ExpenseData> {
         let mut parts = self.split();
-        if self.cash_blocked() {
+        if self.blocked_at(day) {
             for p in &mut parts {
                 p.recoverable_percent = Decimal::ZERO;
             }
@@ -776,7 +781,11 @@ impl ExpenseData {
     /// value paid, or to be paid, in cash as at its tax point is above `CASH_LIMIT`. Later payments change it in the
     /// return of their day (`StoredExpense::input_vat_changes`), never the tax point's.
     pub fn cash_blocked(&self) -> bool {
-        !self.part && self.tax_point().is_some_and(|tp| self.cash_value_aed(Some(tp)) > CASH_LIMIT)
+        self.blocked_at(self.tax_point())
+    }
+
+    pub(crate) fn blocked_at(&self, day: Option<Date>) -> bool {
+        !self.part && day.is_some_and(|tp| self.cash_value_aed(Some(tp)) > CASH_LIMIT)
     }
 
     /// Some line claims input tax, the cash limit aside.
