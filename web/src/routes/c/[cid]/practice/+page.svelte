@@ -1,6 +1,7 @@
 <script lang="ts">
 	// The practice view: every company of the signed-in person, with what needs attention.
 	import { onMount } from 'svelte';
+	import { filingDeadlines } from '#lib/types.ts';
 	import { get, post } from '#lib/api.ts';
 	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -74,10 +75,10 @@
 	const jobOf = (j: Job) => (j.source ?? '').split(':');
 	const shownJobs = $derived((board ?? []).filter((j) => boardKind === 'all' || jobOf(j)[1] === boardKind));
 
-	const next = (r: Row): Due => [r.vat, r.ct].filter((d): d is NonNullable<Due> => !!d).sort((a, b) => a.due_date.localeCompare(b.due_date))[0] ?? null;
-	const late = (r: Row) => [r.vat, r.ct].some((d) => d && d.days_left < 0);
+	const next = (r: Row): Due => filingDeadlines(r)[0] ?? null;
+	const late = (r: Row) => filingDeadlines(r).some((d) => d.days_left < 0);
 	const owing = (r: Row) => Number(r.overdue ?? 0) > 0;
-	const review = (r: Row) => (r.approvals ?? 0) > 0 || [r.vat, r.ct].some((d) => d?.status === 'in_review');
+	const review = (r: Row) => (r.approvals ?? 0) > 0 || filingDeadlines(r).some((d) => d.status === 'in_review');
 	const matches = (r: Row) =>
 		filter === 'all' ||
 		(filter === 'soon' && !!next(r) && next(r)!.days_left >= 0 && next(r)!.days_left <= 14) ||

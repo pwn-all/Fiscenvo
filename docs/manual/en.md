@@ -1846,6 +1846,8 @@ again before filing." An owner or admin chooses **Reopen**, and the return goes 
 
 ### 6.6 Filing
 
+The dashboard links to the earliest outstanding VAT, Corporate Tax or Excise deadline. In **Practice**, the deadline sort, overdue and review filters also include Excise.
+
 There is no public FTA filing interface, so the default is manual filing:
 
 1. Choose **Export JSON**, **Export CSV**, **XLSX** or **XML**. The figures are in EmaraTax box order;

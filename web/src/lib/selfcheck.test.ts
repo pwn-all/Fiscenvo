@@ -113,6 +113,18 @@ test('Re-entered journals keep their lines but start without evidence', () => {
 	assert.equal(entry.attach.length, 1);
 });
 
+import { filingDeadlines } from './types.ts';
+
+test('Excise deadlines compete with VAT and Corporate Tax on dashboard and practice cards', () => {
+	const vat = { state: 'current', due_date: '2026-04-28' };
+	const ct = { state: 'current', due_date: '2026-09-30' };
+	const excise = { state: 'overdue', due_date: '2026-02-16' };
+	const paid = { state: 'done', due_date: '2026-01-15' };
+	assert.deepEqual(filingDeadlines({ vat: [vat], ct: [ct], excise: [paid, excise] }), [excise, vat, ct]);
+	assert.deepEqual(filingDeadlines({ vat: null, ct, excise }), [excise, ct]);
+	assert.deepEqual(filingDeadlines({ vat: [paid] }), []);
+});
+
 test('Split relief excludes manual adjustments', () => {
 	assert.equal(automaticAdjustment('-50.00', undefined), '-50.00');
 	assert.equal(automaticAdjustment('-52.50', '-2.50'), '-50.00');

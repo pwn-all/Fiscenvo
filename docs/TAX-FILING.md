@@ -172,7 +172,9 @@ last day of registration inside a closed period.
 Due dates:
 - **VAT:** 28 days after the period ends.
 - **Corporate Tax:** the last day of the 9th month after the year end.
-- **Excise:** the 15th day after the month ([EXCISE.md](EXCISE.md#return)).
+- **Excise:** the 15th day after the month (Excise Executive Regulation Art. 18, [EXCISE.md](EXCISE.md#return)).
+
+The dashboard opens the earliest outstanding return across the three taxes. Practice includes Excise in its deadline order and filters.
 
 A deadline that falls on a day that is not a Business Day moves to the next one: "where the due date ... falls on a
 weekend or a national holiday, the deadline ... is extended to the first business day thereafter" (FTA VAT Returns

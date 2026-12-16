@@ -1039,6 +1039,12 @@ export type FilingsOverview = {
 	registration?: Registration | null;
 };
 
+/** Calendar rows on the dashboard or the next return of each tax in Practice. Filed but unpaid returns can still be due. */
+export function filingDeadlines<T extends { due_date: string; state: string }>(f: Partial<Record<FilingKind, T | T[] | null>>): T[] {
+	const rows = (items?: T | T[] | null) => Array.isArray(items) ? items : items ? [items] : [];
+	return [...rows(f.vat), ...rows(f.ct), ...rows(f.excise)].filter((d) => d.state !== 'done').sort((a, b) => a.due_date.localeCompare(b.due_date));
+}
+
 /** The FTA account (docs/TAX-FILING.md "FTA account"). */
 export type TaxKind = 'vat' | 'excise' | 'ct';
 export type Obligation = {

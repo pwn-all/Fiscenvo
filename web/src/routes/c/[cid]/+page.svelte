@@ -5,7 +5,7 @@
 	import { app, errorText, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
-	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
+	import { filingDeadlines, type Dashboard, type Filing, type FilingsOverview } from '#lib/types.ts';
 	import CashflowChart from '#lib/components/CashflowChart.svelte';
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
 	import Amount from '#lib/components/Amount.svelte';
@@ -34,7 +34,7 @@
 			// Deadlines and the VAT estimate are bonus cards: a failure there must not hide the dashboard.
 			get<FilingsOverview>(`/api/companies/${id}/filings`).then(async (f) => {
 				filings = f;
-				const p = next(f.vat);
+				const p = filingDeadlines({ vat: f.vat })[0];
 				if (p) vat = await get<Filing>(`/api/companies/${id}/filings/vat/${p.period_start}`).catch(() => null);
 			}, () => {});
 			forecast = null;
@@ -61,9 +61,7 @@
 		}
 	}
 
-	// Earliest open period of a kind.
-	const next = (list: FilingSummary[]) => list.filter((f) => f.state !== 'done').sort((a, b) => a.due_date.localeCompare(b.due_date))[0];
-	const deadline = $derived(filings ? [next(filings.vat), next(filings.ct)].filter((f): f is FilingSummary => !!f).sort((a, b) => a.due_date.localeCompare(b.due_date))[0] : undefined);
+	const deadline = $derived(filings ? filingDeadlines(filings)[0] : undefined);
 	// Share of the time from period start to the due date that has passed: the card fills like a progress bar.
 	const elapsed = $derived.by(() => {
 		if (!deadline) return 0;
@@ -208,7 +206,7 @@
 					{#if deadline}
 						<a class="card stat goal rise" href="/c/{cid}/tax/{deadline.kind}/{deadline.period_start}" style="--i: 3; --fill: {elapsed * 100}%">
 							<div class="card-top">
-								<h2>{deadline.kind === 'vat' ? t('tx.vat_return') : t('tx.ct_return')}</h2>
+								<h2>{t(`tx.${deadline.kind}_return`)}</h2>
 								<span class="go"><Icon name="arrow" size={18} /></span>
 							</div>
 							<div class="stat-value">
