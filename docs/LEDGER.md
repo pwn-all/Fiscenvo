@@ -761,7 +761,8 @@ change in cash to the fils (`ledger::statements::flows`):
   payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
 - **investing**: money for non-current assets, the bill of a capitalised purchase paid (however it is paid: a payment
   recorded on it, a matched bank line or a payment batch all post its payment under the bill; test
-  `bank_payment_of_a_capitalised_bill_is_investing`), and the receipts of an invoice selling only fixed assets;
+  `bank_payment_of_a_capitalised_bill_is_investing`), and the gross receipts of an invoice selling only fixed assets
+  on both the cash and accrual bases (IAS 7.16(b));
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease payments).
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends

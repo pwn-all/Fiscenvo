@@ -565,7 +565,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 f.tax_paid += v;
             } else if pnl(a) {
                 f.before_tax += v;
-                if disposal {
+                // Cash books credit the sale directly to other income when collected. The
+                // source invoice still identifies an investing receipt (IAS 7.16(b)).
+                if disposal || (sold_asset && l.account == acct::OTHER_INCOME) {
                     (f.disposal_gains, f.disposals) = (f.disposal_gains - v, f.disposals + v);
                 } else if interest_paid(a) {
                     (f.moved, f.paid_interest) = (f.moved - v, f.paid_interest + v);
@@ -587,7 +589,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 *f.financing.entry(a.code.clone()).or_default() += v;
             } else if paid_asset && a.kind == AccountType::Liability {
                 f.purchases += v;
-            } else if sold_asset && a.kind == AccountType::Asset {
+            } else if sold_asset && (a.kind == AccountType::Asset || l.account == acct::VAT_OUTPUT) {
                 f.disposals += v;
             } else {
                 *f.working.entry(a.code.clone()).or_default() += v;

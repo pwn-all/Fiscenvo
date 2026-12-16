@@ -483,6 +483,29 @@ async fn asset_sale_across_vat_periods() {
         let f = check_vat(u, &base, from, to, to).await;
         assert_eq!(vat_box(&f, "12").1, dec(vat));
     }
+    u.post(
+        &p(&format!("invoices/{}/payments", id(&issued))),
+        json!({"date":"2026-07-10","amount":"68250","method":"30"}),
+    )
+    .await;
+    for basis in ["accrual", "cash"] {
+        let cf = u
+            .get(&p(&format!("ledger/reports/statement?kind=cash_flow&basis={basis}&from=2026-07-01&to=2026-07-31")))
+            .await;
+        let row = |key: &str| {
+            cf["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key && r["kind"] != "heading")
+                .map_or(Decimal::ZERO, |r| d(&r["amounts"][0]))
+        };
+        assert_eq!(
+            (row("disposals"), row("operating_activities"), row("net_change")),
+            (dec("68250"), Decimal::ZERO, dec("68250")),
+            "{basis}"
+        );
+    }
 }
 
 #[tokio::test]
