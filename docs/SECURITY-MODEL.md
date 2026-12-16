@@ -798,9 +798,18 @@ None of these gives the server a way to read company data on its own:
   - A group is sealed with a key derived from its user's own secret; each report opens every member
     company with that user's membership key and needs the Accountant role there.
   - A Corporate Tax Group ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)) is kept by its companies, each
-    record under that company's key: the Parent's holds the whole group (it files the group's returns), every
-    other member's only its own part, so no member's admin or backup reaches another member's figures. Working
-    with it needs the Owner role in every member; tokens never reach it.
+    record under that company's key, and what an admin of one company sees in its backups follows from that:
+    - **The Parent's admins see every member's filed figures, by design.** The Parent files the group's returns
+      (CT Law Art. 40(5)) and keeps them as tax records (Art. 56): its record holds every member's lines (revenue,
+      accounting income, interest, eliminations, pre-grouping losses and balances), the accounting schedule, and
+      every disclosure with its rows, reason and dates. An admin of the Parent only, who is no member of a
+      Subsidiary, reads all of that in the Parent's backup.
+    - **A Subsidiary's admins see only its own part**: the group's dates, its own ownership, joining day and
+      pre-grouping losses, and of each return filed with it its own line, balance and disclosure rows (a
+      disclosure correcting only others keeps none of its reason, audit flag, dates or reference). Nothing of the
+      Parent's, the group's or another member's figures.
+    - Working with the group (computing, marking filed, disclosures) needs the Owner role in every member; tokens
+      never reach it.
   - Budgets ([BUDGETS.md](BUDGETS.md)) are company data under the company key, like journals.
 - **API tokens and OAuth** ([INTEGRATIONS.md](INTEGRATIONS.md)).
   - A token is a "headless session" with an X25519 key pair of its own; its private key is encrypted

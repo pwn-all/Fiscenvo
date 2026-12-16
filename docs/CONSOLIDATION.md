@@ -42,7 +42,8 @@ lives with its companies instead of the user's copy:
 
 The Parent files the group's returns (CT Law Art. 40(5)), so it keeps them whole; every other company keeps only what
 its own returns read, so a Subsidiary's admin, who reads its backups, never sees the Parent's or another member's
-figures (test `a_subsidiary_keeps_only_its_own_part_of_the_tax_group`). Each record is sealed with its company's key
+figures (test `a_subsidiary_keeps_only_its_own_part_of_the_tax_group`), while the Parent's admins see every member's
+filed figures in the Parent's ([SECURITY-MODEL.md](SECURITY-MODEL.md)). Each record is sealed with its company's key
 (AAD `tax_group_records:<id>`), rotated with the company key and in the company's backups (restored with the company as
 its own closed copy under a new group id, the new company taken out of it: its returns keep its years in the group,
 from its first day to the last return filed with it, as the group's). Any user who owns every member sees and works with the group, read from the Parent's
