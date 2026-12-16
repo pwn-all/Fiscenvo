@@ -96,6 +96,9 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
             x1["TotalTax"] = json!(0);
             x2["Payments"] = json!([{ "DateString": "2026-05-20T00:00:00", "Amount": 1050 },
                                     { "Date": "/Date(1783641600000+0000)/", "Amount": 525 }]);
+            let mut bill = inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf");
+            let due = fiscenvo::invoices::today() + time::Duration::days(21);
+            bill["DueDateString"] = json!(format!("{due}T00:00:00"));
             json!({ "Invoices": [
                 x1,
                 x2,
@@ -103,7 +106,7 @@ async fn fake(uri: Uri) -> axum::Json<Value> {
                 inv("x4", "INV-0004", "2026-07-05", 2100, 2100, "AUTHORISED", "ACCREC", "c-oasis"),
                 inv("x5", "INV-0005", "2026-06-02", 1000, 1000, "SUBMITTED", "ACCREC", "c-oasis"),
                 inv("x6", "INV-0006", "2026-06-02", 1000, 1000, "UNKNOWN", "ACCPAY", "c-gulf"),
-                inv("b1", "B-77", "2026-06-01", 1050, 1050, "AUTHORISED", "ACCPAY", "c-gulf")
+                bill
             ]})
         }
         "/xero-api/Contacts" | "/xero-api/Invoices" => json!({ "Contacts": [], "Invoices": [] }),
@@ -533,6 +536,11 @@ async fn moving_from_other_apps() {
     let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
     assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
     let bill_id = bill["id"].as_str().unwrap().to_string();
+    let due = (fiscenvo::invoices::today() + time::Duration::days(21)).to_string();
+    assert_eq!(bill["due_date"], due);
+    let forecast = ceo.ok("GET", &format!("{base}/ledger/reports/cash-forecast?months=3"), None).await;
+    let payable = forecast["flows"].as_array().unwrap().iter().find(|f| f["id"] == bill_id).unwrap();
+    assert_eq!((payable["source"].as_str(), payable["date"].as_str()), (Some("payable"), Some(due.as_str())));
     // Its payments are recorded after the cut-over only (the opening balance holds what was paid before).
     let early = json!({ "date": "2026-06-30", "amount": "1050" });
     let (status, err) = ceo.call("POST", &format!("{base}/expenses/{bill_id}/payments"), Some(early)).await;

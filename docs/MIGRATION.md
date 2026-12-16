@@ -16,7 +16,7 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 | Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
 | Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source **as of the cut-over** to the fils (Xero and QuickBooks report today's balance; what was paid or credited after the cut-over is added back). |
-| Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. |
+| Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. Bills keep the source due date for ageing and the cash forecast. |
 | Documents **settled** by the cut-over | A read-only, encrypted **archive** (Settings → Import / Export, search by number or name). Not in the books, not in VAT. |
 | Documents dated **after** the cut-over | Nothing; they are counted in the report. Keep using the old app until the cut-over, then switch. |
 

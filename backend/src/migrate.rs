@@ -1422,7 +1422,7 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 kind: kind.into(),
                 number: opt_text(&x[number_key]).unwrap_or_else(|| opt_text(&x["Reference"]).unwrap_or_default()),
                 date: text(&x["DateString"]).chars().take(10).collect(),
-                due_date: opt_text(&x["DueDateString"]).map(|s| s.chars().take(10).collect()),
+                due_date: xero_date(&x["DueDateString"]).or_else(|| xero_date(&x["DueDate"])).map(|d| d.to_string()),
                 contact: text(&x["Contact"]["ContactID"]),
                 contact_name: text(&x["Contact"]["Name"]),
                 currency: opt_text(&x["CurrencyCode"]).unwrap_or_else(|| "AED".into()),
@@ -2332,6 +2332,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let supplier = b.contacts.iter().find(|c| c.id == d.contact);
             let mut e = ExpenseData {
                 date: date.to_string(),
+                due_date: d.due_date.clone().filter(|x| d.kind == "bill" && v::parse_date(x).is_some()),
                 supplier_name: Some(d.contact_name.clone())
                     .filter(|s| !s.is_empty())
                     .or_else(|| supplier.map(|s| s.name.clone()))
