@@ -231,7 +231,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'rcv.no_lines': 'لا يوجد شيء في هذه الفترة.',
 	'rcv.due': 'مستحق',
 	'rcv.due_on': 'مستحق في {date}',
-	'rcv.supplied_on': 'supplied on {date}',
+	'rcv.supplied_on': 'تم التوريد في {date}',
 	'rcv.days_late': 'أيام التأخير',
 	'rcv.open': 'المبلغ المفتوح',
 	'rcv.total_open': 'الإجمالي المفتوح',
