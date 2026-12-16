@@ -839,6 +839,9 @@ async fn actions_widgets_and_a_payment_provider() {
         *w.fake.date.lock().unwrap() = date.to_string();
         let seen = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
         assert_eq!((paid(&seen), seen["payment_status"].as_str()), (0, Some("unpaid")), "{date}");
+        if date == "2026-11-30" {
+            assert!(seen["online_payment"]["last_error"].as_str().is_some_and(|s| s.contains("advance")));
+        }
     }
     let skipped: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'payments.misdated_skipped'",

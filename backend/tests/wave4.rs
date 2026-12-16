@@ -1211,7 +1211,7 @@ async fn aml_receipts_recorded_out_of_date_order_are_linked() {
     let sale = issue_invoice(
         &mut owner,
         &base,
-        json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": day.to_string(), "currency": "AED",
+        json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": (day - Duration::days(10)).to_string(), "currency": "AED",
                 "payment_means": "10", "transaction_flags": "00000000",
                 "lines": [{ "description": "Gold bar", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100000", "tax_category": "Z", "hs_code": "710812" }] }),
     )

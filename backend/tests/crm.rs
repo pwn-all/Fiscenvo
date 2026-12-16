@@ -146,7 +146,7 @@ async fn pipeline_notes_tasks_and_roles() {
     ceo.ok(
         "POST",
         &format!("{base}/invoices/{}/payments", issued["id"].as_str().unwrap()),
-        Some(json!({ "date": "2026-12-05", "amount": "1000", "method": "30" })),
+        Some(json!({ "date": draft["issue_date"], "amount": "1000", "method": "30" })),
     )
     .await;
     let timeline = ceo.ok("GET", &format!("{base}/customers/{customer}/timeline"), None).await;

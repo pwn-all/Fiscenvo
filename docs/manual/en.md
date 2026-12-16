@@ -895,7 +895,9 @@ The increase goes in that period's VAT return.
 
 Record payments received before supply as [advances](../SALES-ORDERS.md#deposits-tax-invoices-for-advances)
 on the day of receipt. Only the amount received is taxed then. Deduct the advance on the final invoice.
-If that invoice has already been issued, correct it before matching an earlier receipt.
+If that invoice has already been issued, correct it before matching an earlier receipt. When a payment
+provider reports an earlier charge, the invoice shows the reason it could not be matched. Check the
+charge date with the provider before recording the advance.
 
 1. Open an issued invoice and choose **Record payment**.
 2. Enter the date, amount, method and reference. The amount cannot be more than what is due.

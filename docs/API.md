@@ -2372,7 +2372,10 @@ longer checked: it is written to the audit log as `payments.link_unreadable` for
 Each Stripe payment is recorded once, by its payment intent id, dated (UAE time) when its charge was made
 (the session's creation when Stripe gives no charge). An active link Stripe cannot read fails the
 sync (and a new link), after what the other links reported was recorded; why a check failed is kept as
-`online_payment.last_error` and shown to staff until a check succeeds. Stripe counts BHD, JOD, KWD, OMR and TND in
+`online_payment.last_error` and shown to staff until a check succeeds. A receipt before the tax point
+also leaves an explanation here. Sync checks the original charge date before applying a closed-period
+posting date, keeps the link for reconciliation and still records valid payments from other links.
+Stripe counts BHD, JOD, KWD, OMR and TND in
 thousandths and those amounts are converted accordingly (stored at the invoice's two decimals); zero-decimal
 currencies (JPY, KRW…) are refused (`409 currency_unsupported`). A Stripe payment above what is still due
 (a link paid after a manual payment) is recorded — the money is in the bank — and the excess shows as
@@ -2382,7 +2385,7 @@ payment plugin's link is synced through its `payment_status` and each payment it
 provider and its reference (two providers may use the same reference; a payment without a provider, such
 as a manual one, is the same receipt only with the same reference and amount), never more than is due (a larger one is written to the
 audit log as `payments.overpayment_skipped`; a date before the invoice's issue date, after today or on or
-before an import cut-over, as for a manual payment, as `payments.misdated_skipped`). A `paid` answer that
+before an import cut-over is logged as `payments.misdated_skipped`). A `paid` answer that
 cannot be recorded as it is (no or another currency, a bad amount, date or reference) leaves the link
 unchecked, so a new link fails with `424 payment_error` until it is fixed. Each link, active or replaced, is checked
 with the provider that made it; a payment plugin or Stripe switched off does not block a new link (its links
