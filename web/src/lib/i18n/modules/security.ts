@@ -62,5 +62,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'sev.oauth.refresh_reused': 'أُعيد استخدام رمز تطبيق متصل: أُلغي الوصول',
 	'sev.user.email_code_sent': 'تم إرسال رمز الدخول بالبريد الإلكتروني',
 	'sev.user.email_code_failed': 'رمز دخول خاطئ من البريد الإلكتروني',
-	'sev.user.totp_failed': 'Right password, wrong authenticator code'
+	'sev.user.totp_failed': 'كلمة المرور صحيحة، رمز المصادقة خاطئ'
 };
