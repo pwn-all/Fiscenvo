@@ -284,3 +284,36 @@ async fn closing_checks_coverage_of_a_completed_run() {
     foreign_bill(&mut co, "EUR", "4", "10000").await;
     assert_eq!(missing(&mut co).await, 1);
 }
+
+#[tokio::test]
+async fn payments_report_counts_only_cash_at_its_received_rate() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner
+        .post(
+            &co.p("ledger/journals"),
+            json!({"date":"2026-01-01","memo":"Opening balances","lines":[
+        {"account":"1100","debit":"400"},{"account":"3000","credit":"400"}]}),
+        )
+        .await;
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
+        {"number":"OLD-1","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf","currency":"EUR","rate":"4","total":"200","open":"100"}]})).await;
+    let inv = id(&co.owner.get(&co.p("invoices")).await[0]);
+    co.owner
+        .post(
+            &co.p(&format!("invoices/{inv}/payments")),
+            json!({"amount":"100","date":"2026-01-04","method":"30","rate":"4.1"}),
+        )
+        .await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!(t.get("1010"), dec("410"));
+    let out = co
+        .owner
+        .post(
+            &co.p("custom-reports/preview"),
+            json!({"name":"Receipts","source":"payments","columns":["date","amount_aed"],"filters":{"period":"all"}}),
+        )
+        .await;
+    assert_eq!(out["rows"], json!([["2026-01-04", "410.00"]]));
+}

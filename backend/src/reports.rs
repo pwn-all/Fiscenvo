@@ -917,10 +917,17 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
         }
         "payments" => {
             let customers = invoices::customer_map(st, ctx).await?;
+            let rules_from = ledger::rules_from(st, ctx).await?;
             let mut out = Vec::new();
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued() && s.kind == "invoice") {
-                // Applied credit notes move no money: they are not payments received.
-                for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
+                // Use the money leg including settlement FX and rounding (IAS 21.28). Applications
+                // of credit and the synthetic payment in an opening balance moved no money here.
+                for (p, (_, money)) in s.doc.payments.iter().zip(ledger::invoice_values(s, rules_from)) {
+                    if p.applied_with.is_some()
+                        || s.imported.is_some_and(|cut| v::parse_date(&p.date).is_none_or(|d| d <= cut))
+                    {
+                        continue;
+                    }
                     out.push(rec([
                         ("date", day(&p.date)),
                         ("number", opt(&s.number)),
@@ -930,7 +937,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("reference", opt(&p.reference)),
                         ("currency", t(&s.doc.input.currency)),
                         ("amount", n(p.amount)),
-                        ("amount_aed", n(round2(p.amount * s.doc.fx()))),
+                        ("amount_aed", n(money)),
                     ]));
                 }
             }

@@ -943,7 +943,7 @@ fn dated_settlements<'a>(
     out
 }
 
-fn invoice_values(s: &Stored, rules_from: Option<Date>) -> Vec<AmountsAed> {
+pub(crate) fn invoice_values(s: &Stored, rules_from: Option<Date>) -> Vec<AmountsAed> {
     let t = s.doc.totals();
     dated_settlements(
         s.doc
@@ -2765,6 +2765,10 @@ pub(crate) async fn insert_journal_in(
 // All postings
 // ---------------------------------------------------------------------------
 
+pub(crate) async fn rules_from(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id=$1").bind(ctx.id).fetch_one(&st.db).await?)
+}
+
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
     /// Earlier postings keep the rules in force when their books or returns were closed.
@@ -2827,10 +2831,7 @@ pub(crate) async fn sources_in_group(
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
-        rules_from: sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id=$1")
-            .bind(ctx.id)
-            .fetch_one(&st.db)
-            .await?,
+        rules_from: rules_from(st, ctx).await?,
         residual: Default::default(),
         group: false,
         closed_capital_vat,
