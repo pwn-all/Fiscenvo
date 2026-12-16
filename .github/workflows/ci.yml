@@ -84,8 +84,7 @@ jobs:
         env:
           SECURITY_ITERATIONS: "10000"
         run: cargo test --locked --lib fuzz_
-      # Every API payload is a full request with database writes: 10,000 per endpoint take over five hours on a hosted
-      # runner. Releases run it at 10,000 on a workstation (docs/RELEASES.md).
+      # Every API payload is a full request with database writes: 1,500 per endpoint keep the job within the hour.
       - name: API fuzz tests
         env:
           SECURITY_ITERATIONS: "1500"
