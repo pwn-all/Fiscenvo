@@ -562,7 +562,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         };
         let cells = [
             format!("{} {}", qty(line.quantity), unit(&line.unit_code)),
-            grouped(line.unit_price),
+            crate::sales::unit_price(line.unit_price),
             line.discount_percent.filter(|p| !p.is_zero()).map(|p| format!("{}%", p.normalize())).unwrap_or("—".into()),
             rate.to_string(),
             t.lines.get(n).map(|lt| grouped(lt.net)).unwrap_or_default(),

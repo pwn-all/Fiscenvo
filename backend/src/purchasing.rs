@@ -60,19 +60,7 @@ fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
-/// `1234567.8` → `1,234,567.80`, as in customer emails.
-pub(crate) fn grouped(d: Decimal) -> String {
-    let s = format!("{:.2}", round2(d).abs());
-    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
-    let mut out = String::new();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    format!("{}{out}.{frac}", if d < Decimal::ZERO { "-" } else { "" })
-}
+pub(crate) use crate::sales::grouped;
 
 // ---------------------------------------------------------------------------
 // Purchase orders: model
@@ -861,7 +849,7 @@ fn compose(company: &str, po: &Po, message: Option<&str>) -> (String, String) {
                 l.description,
                 l.quantity.normalize(),
                 l.unit_code,
-                grouped(l.unit_price),
+                crate::sales::unit_price(l.unit_price),
                 grouped(l.net(l.quantity))
             )
         })
@@ -2318,5 +2306,8 @@ mod tests {
         assert!(subject.contains("PO-00001") && subject.contains("أمر شراء"));
         assert!(body.starts_with("Urgent"));
         assert!(body.contains("AED 1,234,500.00") && body.contains("Total: AED 1,296,225.00"), "{body}");
+        let po = order(vec![line("10000", "0.0040", "S")]);
+        let (_, body) = compose("Falcon Trading", &po, None);
+        assert!(body.contains("× AED 0.004 = AED 40.00"), "{body}");
     }
 }

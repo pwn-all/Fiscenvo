@@ -1953,7 +1953,17 @@ test('ageing buckets and open items from a spreadsheet', () => {
 });
 
 import { DIRHAM, withDirham } from './dirham.ts';
-import { catalogueCost, retentionParts } from './calc.ts';
+import { catalogueCost, printedPrice, retentionParts } from './calc.ts';
+
+test('printed unit prices keep up to four decimals and amounts keep two', () => {
+	assert.equal(printedPrice('0.0040'), '0.004');
+	assert.equal(printedPrice('0.0001'), '0.0001');
+	assert.equal(printedPrice('1000'), '1,000.00');
+	assert.equal(printedPrice('1234.5678'), '1,234.5678');
+	assert.ok(withDirham(0.004, 'en-AE', 4).includes('0.004'));
+	assert.ok(withDirham(40, 'en-AE', 4).includes('40.00'));
+	assert.ok(withDirham(0.004, 'en-AE').includes('0.00'));
+});
 
 test('purchase and deemed supply costs are converted from AED at the document rate', () => {
 	assert.equal(catalogueCost('367.25', 'AED', '3.6725'), '367.25');

@@ -65,6 +65,10 @@ export function catalogueCost(cost: string | null | undefined, currency: string,
 	return currency.trim().toUpperCase() === 'AED' ? cost : divRound4(cost, rate ?? '');
 }
 
+// A unit price can be less than a fils. Amounts and VAT on the same document still use two decimals.
+const priceFormat = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+export const printedPrice = (price: string): string => priceFormat.format(Number(price));
+
 /** Remove the saved manual part from a calculated VAT adjustment. */
 export function automaticAdjustment(total: string, manual?: string): string {
 	return fmtCents(round2(parseDec(total) ?? ZERO) - round2(parseDec(manual) ?? ZERO));

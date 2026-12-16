@@ -668,7 +668,7 @@ type Line = {
   quantity: string;                // > 0, max 4 decimals
   unit_code: string;               // UN/ECE Rec 20 or Rec 21 (PINT AE list, ibr-cl-23; 422 lines.N.unit_code: invalid):
                                    // H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service, XBX box, …
-  unit_price: string;              // >= 0, max 4 decimals
+  unit_price: string;              // >= 0, max 4 decimals, retained on printed documents. Totals use 2.
   discount_percent?: string;       // 0..100
   tax_category: TaxCategory;       // rate is implied: S and AE → 5, Z → 0, E and O → none
   exemption_code?: "DL8.46.1" | "DL8.46.2" | "DL8.46.3" | "DL8.46.4"; // required for E

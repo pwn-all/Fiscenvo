@@ -40,7 +40,7 @@
 
 <script lang="ts">
 	import { bi, type Key } from '#lib/i18n/index.svelte.ts';
-	import { sumAmounts } from '#lib/calc.ts';
+	import { printedPrice, sumAmounts } from '#lib/calc.ts';
 	import { lineGross, type Receipt } from '#lib/pos.ts';
 
 	let { receipt, el = $bindable() }: { receipt: Receipt; el?: HTMLElement } = $props();
@@ -97,7 +97,7 @@
 	{#each d.lines as l, i (i)}
 		<p class="rc-item">{l.name || l.description}</p>
 		<div class="rc-row rc-muted">
-			<span>{nq.format(Number(l.quantity))} × {amt(l.unit_price)}{l.discount_percent ? ` −${l.discount_percent}%` : ''} · {rate(l.tax_category)}</span>
+			<span>{nq.format(Number(l.quantity))} × {printedPrice(l.unit_price)}{l.discount_percent ? ` −${l.discount_percent}%` : ''} · {rate(l.tax_category)}</span>
 			<span>{amt(lineGross(d.totals, i))}</span>
 		</div>
 	{/each}

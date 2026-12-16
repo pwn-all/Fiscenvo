@@ -1280,7 +1280,17 @@ struct Facts<'a> {
 
 /// `1234567.8` → `1,234,567.80`.
 pub(crate) fn grouped(d: Decimal) -> String {
-    let s = format!("{:.2}", calc::round2(d).abs());
+    grouped_at(calc::round2(d), 2)
+}
+
+/// Unit prices (Executive Regulation Art. 59(1)(h)) can be smaller than a fils.
+/// Show all supported significant decimal places while amounts remain at two.
+pub(crate) fn unit_price(d: Decimal) -> String {
+    grouped_at(d, d.normalize().scale().clamp(2, 4) as usize)
+}
+
+fn grouped_at(d: Decimal, places: usize) -> String {
+    let s = format!("{:.*}", places, d.abs());
     let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
     let mut out = String::new();
     for (i, c) in int.chars().enumerate() {
