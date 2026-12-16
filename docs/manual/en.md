@@ -717,8 +717,8 @@ in EmaraTax within 20 business days and tell your provider within 5 business day
 provider (not before the FTA confirmed it). Until then the bell reminds you. If you sell only to consumers you
 have no provider to tell: the FTA reminder stays.
 
-The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
-**Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
+Open **E-invoice record** to download the exact XML of each live submission, even a version the provider
+refused immediately. **Download XML** at the top gives you the current version. Invoices to consumers are not e-invoices: they have no XML and
 are never sent to the ASP, but they are numbered in the same series and counted in the VAT return.
 Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 

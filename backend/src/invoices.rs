@@ -4214,7 +4214,17 @@ pub(crate) async fn remove_payment_locked(
     Ok(s)
 }
 
-async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+#[derive(Deserialize)]
+struct XmlQuery {
+    record: Option<Uuid>,
+}
+
+async fn xml(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<XmlQuery>,
+) -> AppResult<Response> {
     let s = load_any(&st, &ctx, id, false).await?;
     if !s.issued() {
         return Err(AppError::conflict("conflict", "Only issued documents have an e-invoice"));
@@ -4222,8 +4232,15 @@ async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(U
     if s.doc.b2c {
         return Err(not_einvoice());
     }
-    let xml = crate::einvoices::xml(&st, &ctx, &s).await?;
-    let filename = crate::io::attachment(&format!("{}.xml", s.number.unwrap_or_default()));
+    let xml = match q.record {
+        Some(record) => crate::einvoices::archived_xml(&st, &ctx, s.id, record).await?,
+        None => crate::einvoices::xml(&st, &ctx, &s).await?,
+    };
+    let number = s.number.unwrap_or_default();
+    let filename = crate::io::attachment(&match q.record {
+        Some(record) => format!("{number}-{record}.xml"),
+        None => format!("{number}.xml"),
+    });
     Ok(([(header::CONTENT_TYPE, "application/xml".to_string()), (header::CONTENT_DISPOSITION, filename)], xml)
         .into_response())
 }

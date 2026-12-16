@@ -1102,11 +1102,12 @@ as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is s
 version stays in the amendment history and its XML in the record. A self-bill updates its linked purchase,
 supplier details and XML in the same transaction before sending. The prior XML remains in the purchase's
 file history. A supplier change requires fresh supply checks. Payments and coding stay in place. A closed
-period blocks the correction, and an open payment batch blocks changing its supplier. A provider that holds the number already
-(Flick keeps it until both tracks have ended without success; A-Cube's retry finds a document by its number)
-answers with that document, the version sent before: nothing new was filed, so the corrected document is marked
-*rejected* with that reason and its XML is not kept as sent: then credit and
-re-issue. Fiscenvo tells it by the reference for A-Cube and Flick (theirs are per document), and for the bridge by the
+period blocks the correction, and an open payment batch blocks changing its supplier.
+
+If a provider still holds the number and answers with the version sent before, the corrected document
+is marked *rejected*. Its XML stays in the archive as an attempt. Check the original transmission before
+issuing a credit and replacement. Fiscenvo identifies the earlier version by the reference for A-Cube
+and Flick (theirs are per document), and for the bridge by the
 `uuid` it answers ([Bridge protocol](#bridge-protocol-http-provider)): a bridge may give every version of a number one
 reference, so its reference alone says nothing. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
 it may already have been printed or emailed as a tax invoice.
@@ -1238,17 +1239,18 @@ below).
 **The e-invoice record.** E-invoices, e-credit notes and their associated data are retained for the Tax Procedures
 Law period and must be producible to the FTA, complete and readable, with their integrity preserved; leaving the
 storage to the ASP does not move the obligation (MD 243/2025 Art. 11 as replaced by MD 197/2026 Art. 2; MoF
-E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). The first time a live provider takes a document, Fiscenvo
-keeps the exact XML it sent, with its SHA-256, the specification (CustomizationID) and the app version that wrote
-it; every answer that changes the document's status, delivery or reporting; and the Tax Data Document where the
-provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
+E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). Before sending each version to a live provider, Fiscenvo
+seals the exact XML, its SHA-256, the specification (CustomizationID) and the app version that wrote it.
+The copy survives immediate rejection or an unanswered request. Retries use the same bytes. A correction has
+a new UUID and a separate copy. Fiscenvo also keeps each live submission answer, changes to delivery and
+reporting, and the Tax Data Document where the provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
 (`einvoice_archive`); they are part of key rotation and of the full backup and restore. Each row is written
 under the company key's lock: a key rotated while the provider was being asked refuses the row (`409
 key_rotated`, sent again safely) rather than keep one sealed with the retired key. Download, email and any
 later hand-over use the kept XML, so a later change of the generator (a new PINT AE version) never changes what
 was sent. Documents sent before this was kept have no copy and are generated as before; documents validated in a
-sandbox or test service are not kept (nothing was transmitted). The invoice page lists the record (**E-invoice
-record**; `GET …/einvoice`). Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
+sandbox or test service are not kept (nothing was transmitted). **E-invoice record** (`GET …/einvoice`)
+lists each version. Download even a refused version with `GET …/xml?record=<id>`. Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
 least 5 years after the tax period), and records related to real estate are kept 15 years after the end
 of the tax period they relate to (Art. 71(2), checked against the Ministry of Finance's consolidated
 text of October 2026).

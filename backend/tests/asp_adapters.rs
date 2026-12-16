@@ -677,6 +677,8 @@ async fn acube_and_flick_adapters() {
     let refused_id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
     let issued = ceo.ok("POST", &format!("{base}/invoices/{refused_id}/issue"), None).await;
     let pages = fake.lock().unwrap().acube_pages;
+    let invoice = format!("{base}/invoices/{refused_id}");
+    let attempted = ceo.ok("GET", &format!("{invoice}/xml"), None).await;
     let refused = ceo.ok("POST", &format!("{base}/invoices/{refused_id}/submit"), None).await;
     assert_eq!(refused["einvoice"]["status"], "rejected", "{refused}");
     assert!(refused["einvoice"]["message"].as_str().unwrap().contains("not a Peppol participant"), "{refused}");
@@ -707,6 +709,20 @@ async fn acube_and_flick_adapters() {
     let body = fake.lock().unwrap().acube_body.clone();
     assert!(body.contains(">1009998888<") && body.contains("Laptop 14 inch") && body.contains(">PO-77<"), "{body}");
     assert!(body.contains(corrected["uuid"].as_str().unwrap()) && !body.contains(issued["uuid"].as_str().unwrap()));
+    let records = ceo.ok("GET", &format!("{invoice}/einvoice"), None).await;
+    let rejected = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "attempt" && r["uuid"] == issued["uuid"])
+        .expect("original refused XML");
+    let record = rejected["id"].as_str().unwrap();
+    assert_eq!(ceo.ok("GET", &format!("{invoice}/xml?record={record}"), None).await, attempted);
+    assert_eq!(
+        ceo.call("GET", &format!("{base}/invoices/{delivered}/xml?record={record}"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(ceo.ok("GET", &format!("{invoice}/xml"), None).await, body);
     let history = ceo.ok("GET", &format!("{base}/history/invoices/{refused_id}"), None).await;
     assert!(history.to_string().contains("1009998887"), "the refused version stays in the history: {history}");
 
@@ -1073,7 +1089,9 @@ async fn a_key_rotated_while_the_provider_answers() {
     let (status, err) = sent.await.unwrap();
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{err}");
     // Nothing sealed with the retired key: the record opens, the XML is served, and the key rotates once more.
-    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{id}/einvoice"), None).await, json!([]));
+    let kept = ceo.ok("GET", &format!("{base}/invoices/{id}/einvoice"), None).await;
+    assert_eq!(kept.as_array().unwrap().len(), 1);
+    assert_eq!(kept[0]["kind"], "attempt");
     assert!(ceo.ok("GET", &format!("{base}/invoices/{id}/xml"), None).await.as_str().unwrap().contains("<Invoice"));
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     // Sent again, under the same Idempotency-Key: the bridge files nothing new, and the answer is kept this time.

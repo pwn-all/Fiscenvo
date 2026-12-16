@@ -72,7 +72,7 @@ const PER_RUN: i64 = 20;
 // The archive: what was handed over, byte for byte, and what the provider answered
 // ---------------------------------------------------------------------------
 
-/// A row of `einvoice_archive`, sealed: the XML handed over (`sent`), an answer of the provider (`status`) or
+/// A sealed archive row: the XML submitted (`attempt`, previously `sent`), a provider answer (`status`) or
 /// the Tax Data Document it reported (`tdd`), for the document with this UUID (BTAE-07; a corrected document
 /// gets a new one).
 #[derive(Serialize, Deserialize, Default)]
@@ -123,20 +123,22 @@ async fn archive(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, kind: &str, ent
     Ok(())
 }
 
-/// A document's archive rows, oldest first (`kind`: only those).
+/// A document's archive rows, oldest first. An empty list of kinds selects all of them.
 async fn entries(
     st: &AppState,
     ctx: &CompanyCtx,
     invoice: Uuid,
-    kind: Option<&str>,
+    kinds: &[&str],
+    record: Option<Uuid>,
 ) -> AppResult<Vec<(Uuid, String, OffsetDateTime, Entry)>> {
     let rows = sqlx::query(
         "SELECT id, kind, created_at, data FROM einvoice_archive WHERE company_id = $1 AND invoice_id = $2 \
-         AND ($3::text IS NULL OR kind = $3) ORDER BY created_at, id",
+         AND (cardinality($3::text[]) = 0 OR kind = ANY($3)) AND ($4::uuid IS NULL OR id = $4) ORDER BY created_at, id",
     )
     .bind(ctx.id)
     .bind(invoice)
-    .bind(kind)
+    .bind(kinds)
+    .bind(record)
     .fetch_all(&st.db)
     .await?;
     rows.iter()
@@ -151,8 +153,21 @@ async fn entries(
 /// The XML handed to the provider in the live environment for the document's current UUID, if it was.
 async fn stored_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Option<String>> {
     let Some(uuid) = s.doc.uuid else { return Ok(None) };
-    let sent = entries(st, ctx, s.id, Some("sent")).await?;
+    let sent = entries(st, ctx, s.id, &["sent", "attempt"], None).await?;
     Ok(sent.into_iter().rev().find(|(.., e)| e.uuid == Some(uuid)).and_then(|(.., e)| e.xml))
+}
+
+/// One exact version, including a refused predecessor of the invoice now on screen.
+pub async fn archived_xml(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, record: Uuid) -> AppResult<String> {
+    entries(st, ctx, invoice, &["sent", "attempt"], Some(record))
+        .await?
+        .pop()
+        .and_then(|(.., entry)| entry.xml)
+        .ok_or_else(AppError::not_found)
+}
+
+async fn render_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<String> {
+    pint_ae::to_xml_with(s.number.as_deref().unwrap_or_default(), &s.doc, &attachments(st, ctx, s).await?)
 }
 
 /// The e-invoice XML of an issued document, for download, email and every hand-over: the exact copy handed to the
@@ -166,7 +181,7 @@ pub async fn xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Strin
     }
     match stored_xml(st, ctx, s).await? {
         Some(x) => Ok(x),
-        None => pint_ae::to_xml_with(s.number.as_deref().unwrap_or_default(), &s.doc, &attachments(st, ctx, s).await?),
+        None => render_xml(st, ctx, s).await,
     }
 }
 
@@ -201,10 +216,17 @@ async fn record_list(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let s = invoices::load_any(&st, &ctx, id, false).await?;
-    let rows = entries(&st, &ctx, s.id, None).await?;
+    let rows = entries(&st, &ctx, s.id, &[], None).await?;
+    // Keep the XML row immutable. Show it as sent only once a live answer for that UUID confirms hand-over.
+    let taken: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|(.., e)| e.state.as_ref().is_some_and(|s| s.sent_at.is_some() || s.handed_over()))
+        .filter_map(|(.., e)| e.uuid)
+        .collect();
     Ok(Json(json!(
         rows.iter()
             .map(|(id, kind, at, e)| {
+                let kind = if kind == "attempt" && e.uuid.is_some_and(|uuid| taken.contains(&uuid)) { "sent" } else { kind.as_str() };
                 let mut row = json!({ "id": id, "kind": kind, "created_at": rfc3339(*at), "uuid": e.uuid,
                     "sha256": e.sha256, "spec": e.spec, "generator": e.generator, "bytes": e.xml.as_ref().map(String::len) });
                 if let Some(s) = &e.state {
@@ -342,20 +364,19 @@ fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInv
     q
 }
 
-/// Records the provider's answer about `s`: its new state and, in the live environment, the archive rows (the XML
-/// at its first hand-over the provider took, the answer when it changed something, a Tax Data Document). A refusal
-/// alerts the owners and admins.
+/// Records the provider's answer about `s`. Archive live submissions and changed answers, plus any
+/// Tax Data Document. A refusal alerts the owners and admins.
 async fn record(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &mut Stored,
     answer: EInvoiceState,
     settings: &AspSettings,
-    xml: Option<&str>,
+    submitted: bool,
     tdd: Option<String>,
 ) -> AppResult<()> {
     let before = s.doc.einvoice.clone();
-    let state = merge(&before, answer, settings, xml.is_some(), reporting_only(s));
+    let state = merge(&before, answer, settings, submitted, reporting_only(s));
     // What the provider says about the document, without the times.
     let said = |e: &EInvoiceState| {
         let track = |t: &Option<Track>| t.as_ref().map(|t| (t.status.clone(), t.reference.clone()));
@@ -364,7 +385,7 @@ async fn record(
     };
     // A check that tells nothing new (most of the automation run's) writes no new version and no amendment: only
     // its next check moves. Another answer recorded meanwhile wins, as `store_einvoice` decides.
-    if xml.is_none() && tdd.is_none() && said(&before) == said(&state) {
+    if !submitted && tdd.is_none() && said(&before) == said(&state) {
         let current = invoices::load_any(st, ctx, s.id, false).await?;
         if current.doc.einvoice != before {
             return Err(AppError::conflict("invoice_changed", "The e-invoice status changed meanwhile; reload it"));
@@ -387,12 +408,7 @@ async fn record(
         return Ok(());
     }
     if state.env() == "live" {
-        if let Some(xml) = xml.filter(|_| state.status != "rejected") {
-            if stored_xml(st, ctx, s).await?.is_none() {
-                archive(st, ctx, s.id, "sent", &Entry::document(s.doc.uuid, xml)).await?;
-            }
-        }
-        if said(&before) != said(&state) || before.env() != "live" {
+        if submitted || said(&before) != said(&state) || before.env() != "live" {
             let answer = EInvoiceState { attempts: Vec::new(), ..state.clone() };
             archive(st, ctx, s.id, "status", &Entry { uuid: s.doc.uuid, state: Some(answer), ..Default::default() })
                 .await?;
@@ -455,14 +471,25 @@ async fn send_held(
     }
     // An earlier hand-over went unanswered: the provider may hold it already (A-Cube looks further for it).
     let retry = e.attempts.iter().any(|a| a.outcome == "error");
-    let xml = match corrected {
-        Some(attachment) => attachment,
-        None => xml(st, ctx, &s).await?,
+    // An immediate refusal, a timeout or a key rotation during the request must not lose the exact
+    // payload. Retries reuse it byte for byte. A correction has a fresh UUID and its own copy.
+    let xml = match stored_xml(st, ctx, &s).await? {
+        Some(frozen) => frozen,
+        None => {
+            let payload = match corrected {
+                Some(attachment) => attachment,
+                None => render_xml(st, ctx, &s).await?,
+            };
+            if asp::environment(settings) == "live" {
+                archive(st, ctx, s.id, "attempt", &Entry::document(s.doc.uuid, &payload)).await?;
+            }
+            payload
+        }
     };
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
             let answer = match earlier_version(st, ctx, &s, &answer, settings).await? {
-                // Not filed: recorded as refused, and its XML not kept as sent.
+                // The new version was refused. Its XML remains an attempt.
                 Some(r) => EInvoiceState {
                     status: "rejected".into(),
                     message: Some(format!("{} (reference {r})", asp::EARLIER)),
@@ -470,7 +497,7 @@ async fn send_held(
                 },
                 None => answer,
             };
-            record(st, ctx, &mut s, answer, settings, Some(&xml), None).await?;
+            record(st, ctx, &mut s, answer, settings, true, None).await?;
             ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
             Ok(s)
         }
@@ -500,7 +527,7 @@ async fn earlier_version(
         return Ok(None);
     }
     let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
-    let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
+    let earlier = entries(st, ctx, s.id, &["status"], None).await?.into_iter().any(|(.., e)| {
         e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)
     });
     Ok(earlier.then(|| r.to_string()))
@@ -532,7 +559,7 @@ async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspS
     }
     let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
     let (answer, tdd) = asp::status(st, settings, &asp_ref, !reported).await?;
-    record(st, ctx, &mut s, answer, settings, None, tdd).await?;
+    record(st, ctx, &mut s, answer, settings, false, tdd).await?;
     Ok(s)
 }
 

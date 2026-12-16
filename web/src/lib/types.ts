@@ -433,7 +433,7 @@ export type EinvoiceState = {
 /** A row of the e-invoice record (GET …/einvoice): the XML handed over, an answer, a Tax Data Document. */
 export type EinvoiceRecord = {
 	id: string;
-	kind: 'sent' | 'status' | 'tdd';
+	kind: 'attempt' | 'sent' | 'status' | 'tdd';
 	created_at: string;
 	uuid?: string;
 	sha256?: string;
