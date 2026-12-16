@@ -208,6 +208,8 @@ The till keeps selling when the network drops: to walk-in customers, for cash (A
 recorded manually. A card terminal, a business buyer, refunds and closing need the network. It opens
 offline only in a browser still signed in: signing out drops the device key and the till's start-up copy,
 so nobody sells offline on a signed-out device (sales still queued stay sealed for the next sign-in).
+Offline checkout requires a successful write to IndexedDB. Without persistent browser storage the till
+must receive a server receipt before showing a completed sale.
 
 - **Numbers.** The register's series makes this possible: the till knows its next number (`next_receipt`
   in the session) and keeps numbering in order. A register session belongs to the device that opened it

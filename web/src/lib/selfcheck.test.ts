@@ -856,7 +856,7 @@ test('point of sale: other currencies at the Central Bank rate, foreign cash, of
 });
 
 test('offline queue: sealed at rest, sent in order, stops on the network or a refusal', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const key = await sessionKey(store, 's1');
 	const sealed = await seal(key, 'a', { x: 1 });
 	assert.deepEqual(await unseal(key, 'a', sealed), { x: 1 });
@@ -917,7 +917,7 @@ test('online reservations precede offline printing and only the latest refusal c
 });
 
 test('offline numbers: taken with their sale in one write, by one tab, never replaced, reused or lost', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const [tabA, tabB] = [await Till.open(store, 's2'), await Till.open(store, 's2')];
 	const sale = (tab: string) => (seq: number) =>
 		new Promise<{ entry: Queued; number: string }>((ok) => setTimeout(() => ok({ entry: { seq, body: { tab }, receipt: {} }, number: `N${seq}` }), 1));
@@ -944,7 +944,7 @@ test('offline numbers: taken with their sale in one write, by one tab, never rep
 });
 
 test('offline: a register closed in one tab takes no sale from a stale tab, then or later', async () => {
-	const store = memoryStore();
+	const store = { ...memoryStore(), durable: true };
 	const [tabA, tabB] = [await Till.open(store, 's4'), await Till.open(store, 's4')];
 	const sale = (seq: number) => Promise.resolve({ entry: { seq, body: {}, receipt: {} }, number: `N${seq}` });
 	assert.equal(await tabA.beginClose(), true);
@@ -958,8 +958,15 @@ test('offline: a register closed in one tab takes no sale from a stale tab, then
 	assert.deepEqual(await tabB.pending(), []);
 });
 
-test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
+test('offline receipts require a durable store', async () => {
 	const store = memoryStore();
+	const till = await Till.open(store, 'volatile');
+	await assert.rejects(till.enqueue(1, async (seq) => ({ entry: { seq, body: {}, receipt: {} }, number: '1' })), /storage/i);
+	assert.deepEqual(await till.pending(), []);
+});
+
+test('offline keys: two tabs opening a session at once share one key and one device id', async () => {
+	const store = { ...memoryStore(), durable: true };
 	const keys = await Promise.all([sessionKey(store, 's3'), sessionKey(store, 's3')]);
 	assert.equal(keys[0], keys[1]);
 	const tabs = await Promise.all([Till.open(store, 's3'), Till.open(store, 's3')]);

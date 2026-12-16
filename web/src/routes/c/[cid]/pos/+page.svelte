@@ -451,6 +451,7 @@
 			} catch (e) {
 				if (saleId !== client_id) return;
 				if (!isNetwork(e)) return void toast(describe(e), 'err');
+				if (!store.durable) return void toast(t('pos.storage_needed'), 'err');
 				if (customer || approved.length) return void toast(t('pos.needs_network'), 'err');
 				offline = true;
 			} finally {
@@ -466,7 +467,7 @@
 		payOpen = true;
 	}
 	// Without the network the till sells to walk-in customers for cash or a manually recorded card.
-	const queueable = $derived(!customer && !chosen && !approved.length);
+	const queueable = $derived(store.durable && !customer && !chosen && !approved.length);
 
 	type Recording = {
 		till: Till;
@@ -482,7 +483,12 @@
 		payError = '';
 		terminalTx = null;
 		saleId ??= crypto.randomUUID();
-		if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
+		try {
+			if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
+		} catch {
+			busy = false;
+			return void (payError = t('pos.storage_needed'));
+		}
 		let given = tenders(card, cash, foreign);
 		if (customer && Number(usePoints) > 0) given = [{ method: 'loyalty', amount: usePoints.trim() }, ...given];
 		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves. What a

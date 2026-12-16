@@ -18,6 +18,7 @@ type Settlement = {
 };
 
 export type Store = {
+	readonly durable: boolean;
 	get<T>(store: string, key: string): Promise<T | undefined>;
 	put(store: string, key: string, value: unknown): Promise<void>;
 	/** Reads, changes and writes one record in one transaction (tabs of one browser never interleave). */
@@ -71,6 +72,7 @@ export function idbStore(): Store {
 			return () => req.result as T;
 		});
 	return {
+		durable: true,
 		get: (store, key) => one(store, 'readonly', (s) => s.get(key)),
 		put: (store, key, value) => one<unknown>(store, 'readwrite', (s) => s.put(value, key)).then(() => {}),
 		update: <T>(store: string, key: string, change: (old: T | undefined) => T) =>
@@ -156,6 +158,7 @@ export function memoryStore(): Store & { abortNext(): void } {
 		}
 	};
 	return {
+		durable: false,
 		abortNext: () => void (abort = true),
 		get: async <T>(s: string, key: string) => data.get(k(s, key)) as T | undefined,
 		put: (s, key, value) => write(() => void data.set(k(s, key), value)),
@@ -290,6 +293,7 @@ export class Till {
 	 * server's next number, which the counter never falls behind. Refused while the register is closing.
 	 */
 	async enqueue<B, R>(next: number, build: (seq: number) => Promise<{ entry: Queued<B, R>; number: string }>, online = false) {
+		if (!this.store.durable && !online) throw new DOMException('Offline receipts require durable storage', 'InvalidStateError');
 		const counter = `seq:${this.session}`;
 		for (;;) {
 			const seq = Math.max(((await this.store.get<number>('meta', counter)) ?? 0) + 1, next);
