@@ -211,6 +211,16 @@ async fn payroll_wps_and_gratuity() {
     assert_eq!(ravi_g["entitlement"], "16800.00");
     let lena_g = g["employees"].as_array().unwrap().iter().find(|e| e["name"] == "Lena Haddad").unwrap().clone();
     assert_eq!(lena_g["entitlement"], "0.00", "no gratuity before one year");
+    // Someone not on payroll (a partner) earns none, whatever pay was typed for them, and is not listed without
+    // provisions from before.
+    let partner = json!({ "name": "Khalid Partner", "nationality": "LB", "joining_date": "2020-01-01",
+                          "off_payroll": true, "basic": "20000" });
+    let partner = ceo.ok("POST", &format!("{base}/employees"), Some(partner)).await;
+    let with = ceo.ok("GET", &format!("{base}/payroll/gratuity?as_of=2026-12-31"), None).await;
+    assert_eq!(with["total_entitlement"], g["total_entitlement"], "{with}");
+    assert!(with["employees"].as_array().unwrap().iter().all(|e| e["name"] != "Khalid Partner"), "{with}");
+    let gone = ceo.call("DELETE", &format!("{base}/employees/{}", partner["id"].as_str().unwrap()), None).await.0;
+    assert!(gone.is_success(), "{gone}");
 
     // December pay, paid in January: a cost of December on the accrual basis, of January on the cash
     // basis; the gratuity provision is accrual only.
@@ -1789,6 +1799,41 @@ async fn a_leavers_last_month_is_paid_once() {
     // Rami's April salary was paid once: by his settlement.
     let runs = ceo.ok("GET", &p("payroll/runs"), None).await;
     assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
+}
+
+/// A leaver whose month's run paid 25 of April's 30 days (5 unpaid days on 1–5 April, typed on the run) and who left on
+/// 20 April earned 20 − 5 = 15 days: 10 of the 25 paid are overpaid, 5,000 × 10 / 25 = 2,000 comes off the settlement
+/// (Art. 25(1)(b)), the note saying the unpaid days were counted before the last day.
+#[tokio::test]
+async fn unpaid_leave_before_the_last_day_is_not_paid_twice() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("leave-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let maya =
+        ceo.ok("POST", &p("employees"), Some(person("Maya", "305", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let rid = april["id"].as_str().unwrap();
+    let lines = json!({ "lines": [{ "employee_id": maya["id"], "leave_days": 5 }] });
+    let april = ceo.ok("PUT", &p(&format!("payroll/runs/{rid}")), Some(lines)).await;
+    assert_eq!(dec(&line_of(&april, &maya).1["fixed_paid"]), Decimal::from(5000), "{april}");
+    ceo.approve_payroll(&p(&format!("payroll/runs/{rid}"))).await;
+    let settle =
+        json!({ "employee_id": maya["id"], "last_day": "2026-04-20", "reason": "resignation", "leave_days": "0" });
+    let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
+    let item = &ss["lines"][0]["deduction_items"][0];
+    assert_eq!((item["kind"].as_str(), dec(&item["amount"])), (Some("overpayment"), Decimal::from(2000)), "{ss}");
+    assert_eq!(ss["settlement"]["overpaid_days"], 10);
+    assert!(item["note"].as_str().unwrap().contains("5 unpaid days"), "{item}");
 }
 
 /// A temporary contract ending six months in that the worker was kept on past is judged by the service actually given

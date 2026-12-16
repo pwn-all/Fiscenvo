@@ -14,9 +14,9 @@ type Pending = Ask & { resolve: (v: string | boolean) => void };
 
 export const dialog = $state<{ current: Pending | null }>({ current: null });
 
-/** The open <Modal>s, the latest last, and how many forms were refused with field errors while one was open: the
- * latest lists them at its top (Modal.svelte), so no toast. */
-export const modals = $state<{ open: HTMLDialogElement[]; refused: number }>({ open: [], refused: 0 });
+/** The open <Modal>s, the latest last, how many forms were refused with field errors while one was open, and the
+ * fields of the last refusal: the latest lists them at its top (Modal.svelte), so no toast. */
+export const modals = $state<{ open: HTMLDialogElement[]; refused: number; fields: Record<string, string> }>({ open: [], refused: 0, fields: {} });
 
 /** Resolves `false` on cancel, the password or the reason when asked for, otherwise `true`. */
 export function ask(opts: Ask): Promise<string | boolean> {

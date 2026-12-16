@@ -64,7 +64,10 @@ export function errorText(e: unknown): string {
 
 export function toastError(e: unknown) {
 	// A form refused with field errors in an open modal: the modal lists them itself, at its top.
-	if (namesFields(e) && modals.open.length) return void modals.refused++;
+	if (namesFields(e) && modals.open.length) {
+		modals.fields = (e as ApiError).fields;
+		return void modals.refused++;
+	}
 	toast(errorText(e), 'err');
 }
 

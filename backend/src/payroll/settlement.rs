@@ -56,7 +56,8 @@ pub struct Settlement {
     /// Days of the last month worked and not paid by a regular run, and their pay.
     pub salary_days: u32,
     pub salary: Decimal,
-    /// Days after the last day the month's approved run paid: their pay is recovered as an `overpayment` deduction.
+    /// Days the month's approved run paid beyond those earned to the last day: their pay is recovered as an
+    /// `overpayment` deduction.
     pub overpaid_days: u32,
 }
 
@@ -190,23 +191,51 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         });
     }
     line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
-    // Wages the month's approved run paid past the last day are overpaid (Art. 25(1)(b)) and come off the final
-    // settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise.
+    // Wages the month's approved run paid beyond the days earned to the last day are overpaid (Art. 25(1)(b)) and come
+    // off the final settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise. The days
+    // earned are those to the last day less the run's unpaid days before it: approved timesheets date theirs, the
+    // rest are taken as before it (said in the note, so the deduction can be corrected).
     let paid = runs
         .iter()
         .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == first)
         .flat_map(|r| &r.data.lines)
         .find(|l| l.employee_id == id && !l.fixed_paid().is_zero());
     if let Some(l) = paid.filter(|_| req.salary_days == 0) {
+        let after = match &l.attendance {
+            Some(a) if l.leave_days > 0 => {
+                let (sheets, _) = crate::attendance::approved_until(st, ctx, first).await?;
+                let unpaid = |d: &crate::attendance::calc::DayLine| {
+                    d.absent || d.leave_pay == Some(crate::attendance::calc::Pay::Unpaid)
+                };
+                let after = sheets
+                    .iter()
+                    .filter(|x| a.timesheets.contains(&x.id))
+                    .flat_map(|x| &x.data.days)
+                    .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d > last))
+                    .count();
+                u32::try_from(after).unwrap_or(u32::MAX).min(l.leave_days)
+            }
+            _ => 0,
+        };
+        let before = l.leave_days - after;
         let days = l.days().saturating_sub(l.leave_days);
-        if days > line.days() {
-            s.overpaid_days = days - line.days();
+        let earned = line.days().saturating_sub(before);
+        if days > earned {
+            s.overpaid_days = days - earned;
             line.recompute();
             let owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
             let amount = owed.min(line.net()).max(Decimal::ZERO);
             if !amount.is_zero() {
-                let note = Some(format!("Salary paid for {} days after the last working day", s.overpaid_days));
-                line.deduction_items.push(Deduction { kind: "overpayment".into(), amount, loan_id: None, note });
+                let mut note = format!("Salary paid for {} days beyond those worked to the last day", s.overpaid_days);
+                if before > 0 {
+                    note.push_str(&format!(" ({before} unpaid days of the month counted before it)"));
+                }
+                line.deduction_items.push(Deduction {
+                    kind: "overpayment".into(),
+                    amount,
+                    loan_id: None,
+                    note: Some(note),
+                });
             }
         }
     }

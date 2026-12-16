@@ -3242,6 +3242,7 @@ impl Candidate {
             employee_id: self.employee_id,
             payment_id: self.payment_id,
             part: self.part.map(str::to_string),
+            interest: None,
         };
         let set = self.links.iter().filter_map(|l| {
             Some(LinkIn {
@@ -3312,6 +3313,9 @@ struct LinkIn {
     /// A `facility` link's movement (`facilities::PARTS`).
     #[serde(default)]
     part: Option<String>,
+    /// A loan `instalment`'s interest, as the bank's statement shows it (a variable rate, a prepayment).
+    #[serde(default)]
+    interest: Option<Decimal>,
 }
 
 #[derive(Deserialize)]
@@ -3639,6 +3643,7 @@ async fn match_locked(
                 employee_id: None,
                 payment_id: None,
                 part: None,
+                interest: None,
             }));
         }
     }
@@ -5123,9 +5128,16 @@ async fn match_facility(
     // what it no longer is.
     let lease = crate::facilities::hold(st, l.id).await?;
     let done = async {
-        let plan =
-            crate::facilities::plan(st, ctx, l.id, &part, (t.date, t.data.amount), (&a.currency, &a.ledger_code))
-                .await?;
+        let plan = crate::facilities::plan(
+            st,
+            ctx,
+            l.id,
+            &part,
+            (t.date, t.data.amount),
+            (&a.currency, &a.ledger_code),
+            l.interest,
+        )
+        .await?;
         t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
         match plan {
             crate::facilities::Plan::Post(splits) => {
@@ -5196,8 +5208,15 @@ async fn invoice_from_line(
             return Err(e);
         }
     };
-    let link =
-        LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
+    let link = LinkIn {
+        kind: "invoice".into(),
+        id: issued.id,
+        amount: None,
+        employee_id: None,
+        payment_id: None,
+        part: None,
+        interest: None,
+    };
     let plan = MatchIn { links: vec![link], difference: None };
     match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
     Ok(Json(json!({ "invoice_id": issued.id, "number": issued.number, "transaction": tx_json(&t) })))
@@ -6001,7 +6020,8 @@ pub const TOOLS: &[Tool] = &[
                         "id": { "type": "string" },
                         "payment_id": { "type": "string", "description": "kind payment: the recorded payment on invoice id" },
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
-                        "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" }
+                        "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
+                        "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it (a variable-rate loan, a prepayment)" }
                     }, "required": ["kind", "id"] } }
                 }),
                 &["transaction_id", "links"],
@@ -6110,6 +6130,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             employee_id: None,
                             payment_id: str_arg(l, "payment_id").and_then(|p| p.parse().ok()),
                             part: str_arg(l, "part"),
+                            interest: match &l["interest"] {
+                                Value::Null => None,
+                                v => {
+                                    Some(decimal_arg(v).ok_or_else(|| AppError::field("interest", "invalid_decimal"))?)
+                                }
+                            },
                         })
                     })
                     .collect::<AppResult<_>>()?;

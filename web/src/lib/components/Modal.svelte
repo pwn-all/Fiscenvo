@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { tick, untrack, type Snippet } from 'svelte';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { ask, modals } from '#lib/dialog.svelte.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
-	import { problemsIn, type Problem } from '#lib/refusal.ts';
+	import { hiddenProblems, problemsIn, type Problem } from '#lib/refusal.ts';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -27,6 +27,8 @@
 	let edited = false;
 	/** Field errors of a refused form here, listed at the top (null: none shown). */
 	let problems = $state<Problem[] | null>(null);
+	/** Of them, the refused fields no control here shows: named, after the others. */
+	let hidden: Problem[] = [];
 
 	$effect(() => {
 		if (open && !el.open) {
@@ -48,8 +50,12 @@
 		if (untrack(() => open && modals.open.at(-1) === el)) void tick().then(refused);
 	});
 	function refused() {
-		problems = problemsIn(el);
-		if (problems[0]) go(problems[0].id);
+		// A collapsed section holding a refused field opens.
+		for (const d of el.querySelectorAll<HTMLDetailsElement>('details:not([open])')) if (d.querySelector('[aria-invalid="true"]')) d.open = true;
+		const shown = problemsIn(el);
+		hidden = hiddenProblems(modals.fields, shown, (code) => tc('v', code));
+		problems = [...shown, ...hidden];
+		if (shown[0]) go(shown[0].id);
 	}
 	function go(id: string) {
 		const field = el.querySelector<HTMLElement>(`[id="${id}"]`);
@@ -60,8 +66,8 @@
 		if (!problems) return;
 		const watch = new MutationObserver(() => {
 			const now = problemsIn(el);
-			if (problems?.length && !now.length) problems = null;
-			else if (problems?.length) problems = now;
+			if (problems?.length && !now.length && !hidden.length) problems = null;
+			else if (problems?.length) problems = [...now, ...hidden];
 		});
 		watch.observe(el, { subtree: true, attributes: true, attributeFilter: ['aria-invalid'] });
 		return () => watch.disconnect();
@@ -97,7 +103,7 @@
 			dismiss();
 		}
 	}}
-	onsubmit={() => (problems = null)}
+	onsubmit={() => ((problems = null), (hidden = []))}
 	onclose={() => {
 		open = false;
 		modals.open = modals.open.filter((d) => d !== el);
@@ -117,8 +123,10 @@
 					<strong>{t('err.validation_failed')}</strong>
 					{#if problems.length}
 						<ul>
-							{#each problems as p (p.id)}
-								<li><a href="#{p.id}" onclick={(e) => (e.preventDefault(), go(p.id))}>{p.label || p.message}</a>{#if p.label && p.message}: {p.message}{/if}</li>
+							{#each problems as p (p.id || p.label)}
+								<li>
+									{#if p.id}<a href="#{p.id}" onclick={(e) => (e.preventDefault(), go(p.id))}>{p.label || p.message}</a>{:else}<strong>{p.label}</strong>{/if}{#if p.label && p.message}: {p.message}{/if}
+								</li>
 							{/each}
 						</ul>
 					{/if}

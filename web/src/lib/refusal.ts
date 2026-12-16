@@ -27,3 +27,17 @@ export function problemsIn(root: Root): Problem[] {
 	}
 	return out;
 }
+
+/** The refused fields no control here shows (a hidden section, a field not rendered): by their name, after the shown
+ * ones. A field counts as shown while a shown problem carries its message. */
+export function hiddenProblems(fields: Record<string, string>, shown: Problem[], message: (code: string) => string): Problem[] {
+	const left = shown.map((p) => p.message);
+	const out: Problem[] = [];
+	for (const [name, code] of Object.entries(fields)) {
+		const m = words(message(code));
+		const i = left.indexOf(m);
+		if (i >= 0) left.splice(i, 1);
+		else out.push({ id: '', label: name.split('.').map((s) => s.replace(/_/g, ' ')).join(' › '), message: m });
+	}
+	return out;
+}

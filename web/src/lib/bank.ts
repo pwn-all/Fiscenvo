@@ -201,7 +201,7 @@ export type Facility = {
 	start: string;
 	expiry?: string | null;
 	notes?: string | null;
-	loan?: { rate: string; method: 'annuity' | 'equal' | 'bullet' | 'custom'; every: number; day_count: string; schedule: { date: string; principal: string; interest: string }[] } | null;
+	loan?: { rate: string; method: 'annuity' | 'equal' | 'bullet' | 'custom'; every: number; day_count: string; variable?: boolean; schedule: { date: string; principal: string; interest: string }[] } | null;
 	supplier?: string | null;
 	purchase_order_id?: string | null;
 	direction?: 'issued' | 'received' | null;

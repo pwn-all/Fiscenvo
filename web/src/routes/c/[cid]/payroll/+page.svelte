@@ -323,6 +323,8 @@
 		if (e) untrack(() => ((linked = null), editEmployee(e)));
 	});
 	let empErrors = $state<Record<string, string>>({});
+	// Pay given for someone not on payroll is still checked: a refusal shows the section again, so it can be fixed.
+	const payRefused = $derived(Object.keys(empErrors).some((k) => /^(basic|housing|transport|other_allowances|routing_code|iban|pension|hours_per_week|eos|air_ticket)\b/.test(k)));
 	// A contractual air ticket, kept as two plain fields while editing.
 	let ticket = $state({ amount: '', every: '12' });
 
@@ -954,7 +956,7 @@
 		</div>
 		<span class="section-title">{t('prl.section_pay')}</span>
 		<label class="check"><input type="checkbox" bind:checked={emp.off_payroll} /><span>{t('hx.off_payroll_check')}</span></label>
-		{#if !emp.off_payroll}
+		{#if !emp.off_payroll || payRefused}
 		<div class="grid c2">
 			<Field id="emp-basic" label={t('prl.f_basic')} bind:value={emp.basic} inputmode="decimal" dir="ltr" error={empErrors.basic} />
 			<Field id="emp-housing" label={t('prl.f_housing')} bind:value={emp.housing} inputmode="decimal" dir="ltr" error={empErrors.housing} />

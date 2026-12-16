@@ -324,17 +324,10 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         return Err(AppError::unauthorized("session_binding_mismatch"));
     }
     // A session Chrome bound to the device's key (DBSC, B163): its short-lived cookie too, which only that key renews.
-    // A browser that registered but never renewed it before it lapsed does not run DBSC refreshes here: the binding is
-    // dropped (once the device signature below proves the key) instead of signing the person out. A session that has
-    // renewed at least once, or whose cookie is still current, must keep presenting it.
-    let mut unbind = false;
-    if row.get::<bool, _>("dbsc") && !crate::dbsc::bound(&parts.headers, &row, now) {
-        let never_renewed = row.get::<Option<Vec<u8>>, _>("dbsc_cookie_prev").is_none();
-        let lapsed = row.get::<Option<OffsetDateTime>, _>("dbsc_until").is_none_or(|until| until <= now);
-        if !(never_renewed && lapsed) {
-            return Err(AppError::unauthorized("dbsc_refresh_required"));
-        }
-        unbind = true;
+    // Never dropped on the device signature alone: a copied browser profile carries that key. With `DBSC` off the
+    // cookie is not asked for.
+    if st.cfg.dbsc && row.get::<bool, _>("dbsc") && !crate::dbsc::bound(&parts.headers, &row, now) {
+        return Err(AppError::unauthorized("dbsc_refresh_required"));
     }
 
     // Proof of possession of the device key.
@@ -359,9 +352,6 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
     }
     if !st.guard.fresh_signature(&sig.to_bytes(), ts).await? {
         return Err(AppError::unauthorized("bad_signature"));
-    }
-    if unbind {
-        crate::dbsc::unbind(st, &id_hash, user_id, &ip).await?;
     }
     let mfa: bool = row.get("mfa");
     // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then, not
@@ -583,6 +573,26 @@ async fn remember_password(tx: &mut sqlx::PgConnection, user: Uuid) -> AppResult
 pub struct ReqMeta {
     pub ip: String,
     pub user_agent: String,
+    /// Local mode, a request made on this computer itself: from a loopback address, to a local host name, through no
+    /// proxy. A tunnel the owner runs (cloudflared, ngrok) connects from loopback too, but sends the public host name
+    /// or adds forwarding headers.
+    pub here: bool,
+}
+
+/// Headers a proxy or tunnel adds on the way.
+const FORWARDING: [&str; 6] =
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
+
+fn from_here(parts: &Parts, ip: &str, cfg: &Config) -> bool {
+    let host = match parts.headers.get(header::HOST) {
+        Some(h) => h.to_str().ok().and_then(|h| h.parse::<axum::http::uri::Authority>().ok()),
+        None => parts.uri.authority().cloned(),
+    };
+    cfg.local.is_some()
+        && !cfg.trust_proxy
+        && ip.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+        && host.is_some_and(|h| crate::config::is_local(h.host()))
+        && !FORWARDING.iter().any(|h| parts.headers.contains_key(*h))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for ReqMeta
@@ -593,7 +603,9 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let st = <AppState as axum::extract::FromRef<S>>::from_ref(state);
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(Self { ip: client_ip(&parts.headers, peer, &st.cfg), user_agent: user_agent(&parts.headers) })
+        let ip = client_ip(&parts.headers, peer, &st.cfg);
+        let here = from_here(parts, &ip, &st.cfg);
+        Ok(Self { ip, user_agent: user_agent(&parts.headers), here })
     }
 }
 
@@ -674,14 +686,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     e.finish()?;
     // A local install keeps one business's books, and may be open to the network or the internet: after its first
     // account, only someone invited to one of its companies signs up (docs/OPERATIONS.md "Local mode").
+    let invitation_required = || {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "invitation_required",
+            "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
+        )
+    };
+    let mut first = false;
     if st.cfg.local.is_some() {
-        let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
+        first = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
         if !first && !crate::team::invited(&st, req.invitation.as_deref(), &email).await {
-            return Err(AppError::new(
-                StatusCode::FORBIDDEN,
-                "invitation_required",
-                "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
-            ));
+            return Err(invitation_required());
         }
     }
 
@@ -689,6 +705,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     let keys = derive_keys(&st, &req.password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let id = Uuid::now_v7();
+    let mut tx = st.db.begin().await?;
+    if first {
+        // Two first sign-ups at once (the check above is before the key derivation): one at a time from here, and
+        // only one of them is the install's first account.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('local:first_account', 0))")
+            .execute(&mut *tx)
+            .await?;
+        let still: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&mut *tx).await?;
+        if !still {
+            return Err(invitation_required());
+        }
+    }
     let inserted = sqlx::query(
         "INSERT INTO users (id, email, name, kdf_salt, kdf_params, auth_hash, public_key, secret_key_enc) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (email) DO NOTHING",
@@ -701,11 +729,12 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     .bind(keys.auth_hash.as_slice())
     .bind(public.as_slice())
     .bind(crypto::encrypt(&keys.kek, &user_secret_aad(id), secret.as_ref()))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
         return Err(AppError::conflict("email_taken", "An account with this email already exists"));
     }
+    tx.commit().await?;
     // No factor yet: the session can only enrol one, before any company exists.
     let cookie = create_session(&st, id, &secret, &device_key, &req.device.fingerprint, &meta, false).await?;
     let first_device = crate::alerts::device(&req.device.fingerprint, &meta.ip);
@@ -785,22 +814,21 @@ fn build_totp(secret: &[u8]) -> AppResult<totp_rs::Totp> {
         .map_err(|e| AppError::internal(format!("totp: {e:?}")))
 }
 
-/// Checks a TOTP code and burns its time step so a code works only once.
+/// Checks a TOTP code and burns its time step so a code works only once: `invalid_totp` for a code that does not
+/// verify, `totp_reused` for a right one whose step was used already (a retry after a lost answer).
 async fn check_totp(st: &AppState, user: Uuid, secret: &[u8], code: &str, last_step: i64) -> AppResult<()> {
-    let step = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64);
-    let fresh = match step {
-        Some(step) if step > last_step => {
-            sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
-                .bind(user)
-                .bind(step)
-                .execute(&st.db)
-                .await?
-                .rows_affected()
-                == 1
-        }
-        _ => false,
+    let Some(step) = build_totp(secret)?.check_current(code.trim()).map(|s| s as i64) else {
+        return Err(AppError::unauthorized("invalid_totp"));
     };
-    if fresh { Ok(()) } else { Err(AppError::unauthorized("invalid_totp")) }
+    let fresh = step > last_step
+        && sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
+            .bind(user)
+            .bind(step)
+            .execute(&st.db)
+            .await?
+            .rows_affected()
+            == 1;
+    if fresh { Ok(()) } else { Err(AppError::unauthorized("totp_reused")) }
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
@@ -824,8 +852,9 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         };
         let totp_secret = crypto::decrypt(&keys.kek, &totp_aad(user.id), totp_enc)?;
         if let Err(e) = check_totp(&st, user.id, &totp_secret, code, user.totp_last_step).await {
-            // The password was right, so whoever this is knows it: the user is told (alerts.rs).
-            if matches!(e, AppError::Api { .. }) {
+            // The password was right, so whoever this is knows it: the user is told (alerts.rs). A right code used
+            // twice is not that.
+            if matches!(e, AppError::Api { code: "invalid_totp", .. }) {
                 audit(&st.db, None, Some(user.id), "user.totp_failed", json!({}), &meta.ip).await;
             }
             return Err(e);
@@ -838,7 +867,7 @@ async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Logi
         // No factor yet: a restricted session that can only enrol one. An account that already holds
         // company keys (created before MFA was mandatory) must first prove its email address too.
         if holds_keys(&st, user.id).await? {
-            email_code(&st, user.id, &user.email, "enrol", req.email_code.as_deref(), &meta.ip).await?;
+            email_code(&st, user.id, &user.email, "enrol", req.email_code.as_deref(), &meta).await?;
         }
         false
     };
@@ -908,7 +937,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     // Before the emailed code is spent, so a refused password does not cost a new one.
     ensure_new_password(&st, &user, "new_password", &req.new_password).await?;
     // The recovery key is one factor; a code sent to the account's email is the second.
-    email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta.ip).await?;
+    email_code(&st, user.id, &user.email, "recover", req.email_code.as_deref(), &meta).await?;
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
@@ -1385,15 +1414,14 @@ async fn email_code(
     email: &str,
     purpose: &str,
     code: Option<&str>,
-    ip: &str,
+    meta: &ReqMeta,
 ) -> AppResult<()> {
+    let ip = meta.ip.as_str();
     if st.mailer.is_none() {
         // A local install without email, used on its own computer: being at that computer is the second proof, as
-        // it is for the data folder. Behind the owner's proxy every request comes from this computer, so never then.
-        let here = st.cfg.local.is_some()
-            && !st.cfg.trust_proxy
-            && ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
-        if here {
+        // it is for the data folder. Behind the owner's proxy or tunnel every request comes from this computer too,
+        // so never then (`ReqMeta::here`).
+        if meta.here {
             return Ok(());
         }
         return Err(AppError::new(

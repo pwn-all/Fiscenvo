@@ -202,16 +202,80 @@ async fn local_mode_access_setting() {
     body["email"] = json!(email);
     body["recovery_key"] = created["recovery_key"].clone();
     body["new_password"] = json!("a brand new passphrase");
-    let from = |ip: [u8; 4]| {
+    // As a browser on this computer sends it: from loopback, to localhost, through no proxy.
+    let from = |ip: [u8; 4], host: &str, header: Option<(&'static str, &str)>| {
         let mut req = lost.request("POST", "/api/auth/recover", &body.to_string(), false);
         req.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 50_000))));
+        req.headers_mut().remove("x-forwarded-for");
+        req.headers_mut().insert("host", host.parse().unwrap());
+        if let Some((k, v)) = header {
+            req.headers_mut().insert(k, v.parse().unwrap());
+        }
         req
     };
-    let (another, here) = (from([192, 168, 1, 20]), from([127, 0, 0, 1]));
-    let (status, err) = lost.send(another).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
+    // Another computer; or a tunnel the owner runs on this one, which connects from loopback but forwards the public
+    // name or adds its headers.
+    let here = from([127, 0, 0, 1], "localhost:23456", None);
+    for req in [
+        from([192, 168, 1, 20], "localhost:23456", None),
+        from([127, 0, 0, 1], "books.example.ae", None),
+        from([127, 0, 0, 1], "localhost:23456", Some(("cf-connecting-ip", "203.0.113.9"))),
+        from([127, 0, 0, 1], "localhost:23456", Some(("x-forwarded-for", "203.0.113.9"))),
+        from([127, 0, 0, 1], "localhost:23456", Some(("forwarded", "for=203.0.113.9"))),
+    ] {
+        let (status, err) = lost.send(req).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("email_code_unavailable")), "{err}");
+    }
     let (status, res) = lost.send(here).await;
     assert_eq!((status, res["user"]["email"].as_str()), (StatusCode::OK, Some(email.as_str())), "{res}");
+
+    db.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{name}\" WITH (FORCE)"))).execute(&shared).await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two first sign-ups at once on a fresh local install: one is its first account, the other needs an invitation like
+/// everyone after it (the check is made again under a lock once the keys are derived).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_first_sign_ups_at_once_make_one_account() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let shared = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut fresh = url::Url::parse(&url).unwrap();
+    let name = format!("{}_first_{run}", fresh.path().trim_start_matches('/'));
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\""))).execute(&shared).await.unwrap();
+    fresh.set_path(&name);
+    let db = sqlx::PgPool::connect(fresh.as_str()).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("einv-local-first-{run}"));
+    fiscenvo::local::create_private_dir(&dir).unwrap();
+    let local = LocalConfig::generate(23_457, 24_568);
+    local.save(&dir).unwrap();
+    let mut cfg = test_config(fresh.to_string());
+    cfg.cookie_secure = true;
+    // A key derivation that takes a while, as a real one does, between the first check and the account.
+    cfg.kdf = fiscenvo::crypto::KdfParams { m_kib: 19_456, t: 2, p: 1 };
+    local.apply(&mut cfg, &dir, None);
+    let app = app(AppState::new(db.clone(), cfg));
+
+    let attempts = (0..4).map(|i| {
+        let mut b = Browser::new(&app);
+        let email = format!("first-{i}-{run}@falcon.ae");
+        tokio::spawn(async move { sign_up(&mut b, &email, None).await })
+    });
+    let mut codes = Vec::new();
+    for a in attempts.collect::<Vec<_>>() {
+        let (status, body) = a.await.unwrap();
+        codes.push((status, body["error"].as_str().map(str::to_string)));
+    }
+    codes.sort_by_key(|c| c.0);
+    let refused = (StatusCode::FORBIDDEN, Some("invitation_required".to_string()));
+    assert_eq!(codes, [(StatusCode::CREATED, None), refused.clone(), refused.clone(), refused], "{codes:?}");
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&db).await.unwrap();
+    assert_eq!(users, 1);
 
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{name}\" WITH (FORCE)"))).execute(&shared).await.unwrap();

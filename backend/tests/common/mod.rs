@@ -77,6 +77,7 @@ pub fn test_config(url: String) -> Config {
         fta_vendor_name: None,
         clamd: None,
         clamd_fail_open: false,
+        dbsc: false,
     }
 }
 

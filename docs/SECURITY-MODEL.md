@@ -272,7 +272,9 @@ A session must pass **all** of these checks on every request:
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
    (`SESSION_IDLE_MINUTES`, default 60).
-6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first): the
+6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first). **Off by
+   default** (`DBSC=on` turns them on) until they are verified with a real Chrome's refreshes: off, the server offers no
+   registration and asks no session for the bound cookie, so sessions bound while it was on go on without it. On, the
    response that makes a session full (a sign-in with a second factor, a passkey sign-in, a first factor
    enrolled) carries `Secure-Session-Registration: (ES256);path="/api/auth/dbsc/register";challenge=…;
    authorization=…`. A browser that supports it registers a key kept in the device's TPM with a `dbsc+jwt` proof
@@ -286,7 +288,10 @@ A session must pass **all** of these checks on every request:
    rate-limited per session, a proof from another key revokes the session like a bad signature
    (`session.revoked_suspicious`, reason `dbsc`), and a session that signed out answers `{continue: false}`. The
    bound cookie is an extra credential beside `__Host-einv_sid`, which alone carries the session key the server
-   never stores. Malware that copies the browser profile takes both cookies but not the TPM key. Browsers without
+   never stores. Malware that copies the browser profile takes both cookies but not the TPM key. A bound session
+   whose cookie lapsed is never let go on the WebCrypto device signature alone (a profile copy carries that key's
+   records too): it keeps answering `401 dbsc_refresh_required` until the browser renews the cookie or the person
+   signs in again. Browsers without
    DBSC, and local http mode, work as before. Tested with simulated requests only (`tests/dbsc.rs`): the Chromium
    that tests the UI (Chrome for Testing 160 on Linux) registers no session, with or without
    `--enable-features=DeviceBoundSessions` (15 December 2026, a local server asking with both header names); a check
@@ -328,15 +333,17 @@ data or keys.
 - **Email codes** are random 6-digit numbers, stored as a SHA-256 hash bound to the user and purpose,
   valid for 10 minutes and 5 attempts; at most 5 are sent per account per hour. Without SMTP, the
   steps that need one return `email_code_unavailable`: an administrator must configure email; there is
-  no single-factor fallback. The one exception is local mode on its own computer (a loopback request with no
-  proxy in front, [OPERATIONS.md](OPERATIONS.md#who-can-open-it)), where being at the computer is the second
+  no single-factor fallback. The one exception is local mode on its own computer (a loopback request to a local
+  host name with no proxy in front and no forwarding headers, so not through a tunnel,
+  [OPERATIONS.md](OPERATIONS.md#who-can-open-it)), where being at the computer is the second
   proof, as it is for the data folder.
 - **Removing factors.** The last factor cannot be removed (`422 last_factor`): disabling TOTP needs a
   passkey, removing the last passkey needs TOTP. Both lock the user row, so two parallel removals cannot
   both pass the check.
 - **Audit.** `user.login` (with `method` and `mfa`), `user.totp_enabled`, `user.totp_disabled`,
   `user.totp_failed` (a right password with a wrong authenticator code: the password is known, so the user is
-  emailed and sees it in Settings → Security), `user.passkey_added`, `user.passkey_removed`,
+  emailed and sees it in Settings → Security; a right code whose 30 seconds were used already is answered
+  `totp_reused` and raises nothing), `user.passkey_added`, `user.passkey_removed`,
   `user.email_code_sent`, `user.email_code_failed`, `user.recovered`, `user.recover_failed`.
 
 ## Passwords
@@ -1022,6 +1029,7 @@ own decompression).
 
 - Metadata listed under [Non-goals](#non-goals-read-this-before-deploying) is plaintext in the
   database; protect it with disk encryption of the database volume and backups.
-- Device Bound Session Credentials (DBSC) are used where the browser supports them (Chrome on Windows first);
-  the custom request signatures stay for every browser.
+- Device Bound Session Credentials (DBSC) are off by default (`DBSC=on`) until verified with a real Chrome's
+  refreshes; on, they are used where the browser supports them (Chrome on Windows first). The custom request
+  signatures stay for every browser.
 - A self-hosted operator can modify the server. Choose an operator you trust, or host it yourself.

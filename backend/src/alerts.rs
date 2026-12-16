@@ -499,12 +499,22 @@ async fn events(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Va
 mod tests {
     use super::*;
 
+    /// Alerts whose Arabic is still their English text, waiting for the translation pass (DeepL).
+    const AWAITING_ARABIC: &[&str] = &["user.totp_failed"];
+
     #[test]
     fn alert_table_is_consistent() {
         let mut seen = std::collections::HashSet::new();
         for a in ALERTS {
             assert!(seen.insert(a.action), "duplicate alert {}", a.action);
             assert!(!a.en.is_empty() && !a.ar.is_empty(), "{} needs both languages", a.action);
+            let untranslated = a.en == a.ar;
+            assert_eq!(
+                untranslated,
+                AWAITING_ARABIC.contains(&a.action),
+                "{}: Arabic, or listed as awaiting it",
+                a.action
+            );
         }
         assert_eq!(outcome("user.login_failed"), "failure");
         assert_eq!(outcome("user.totp_failed"), "failure");

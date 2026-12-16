@@ -88,6 +88,9 @@ pub struct Config {
     /// `CLAMD_FAIL_OPEN=true`: a file is taken unscanned when the scanner does not answer (logged); by default it is
     /// refused (`503 scanner_unavailable`).
     pub clamd_fail_open: bool,
+    /// `DBSC=on`: Chrome's device-bound sessions (`dbsc.rs`). Off by default until checked with a real browser's
+    /// refreshes: then no session is offered the binding and a bound one goes on without its cookie.
+    pub dbsc: bool,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -180,6 +183,11 @@ impl Config {
                 .filter(|r| !r.is_empty()),
             clamd: std::env::var("CLAMD_URL").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
             clamd_fail_open: flag("CLAMD_FAIL_OPEN", false),
+            dbsc: match var("DBSC", "off").as_str() {
+                "off" => false,
+                "on" => true,
+                other => panic!("DBSC must be on or off (got {other})"),
+            },
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -345,6 +353,7 @@ pub(crate) mod tests {
             fta_vendor_name: None,
             clamd: None,
             clamd_fail_open: false,
+            dbsc: false,
         }
     }
 

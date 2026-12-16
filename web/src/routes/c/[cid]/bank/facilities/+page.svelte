@@ -54,6 +54,7 @@
 		method: string;
 		every: string;
 		day_count: string;
+		variable: boolean;
 		schedule: string;
 		supplier: string;
 		purchase_order_id: string;
@@ -82,6 +83,7 @@
 		method: 'annuity',
 		every: '1',
 		day_count: '30/360',
+		variable: false,
 		schedule: '',
 		supplier: '',
 		purchase_order_id: '',
@@ -139,6 +141,7 @@
 					method: f.loan?.method ?? 'annuity',
 					every: String(f.loan?.every || 1),
 					day_count: f.loan?.day_count ?? '30/360',
+					variable: f.loan?.variable ?? false,
 					schedule: (f.loan?.schedule ?? []).map((r) => `${r.date},${r.principal},${r.interest}`).join('\n'),
 					supplier: f.supplier ?? '',
 					purchase_order_id: f.purchase_order_id ?? '',
@@ -182,7 +185,7 @@
 			notes: f.notes || undefined,
 			loan:
 				f.kind === 'loan'
-					? { rate: decimalInput(f.loan_rate) || '0', method: f.method, every: Number(f.every), day_count: f.day_count, schedule: f.method === 'custom' ? parseSchedule(f.schedule) : [] }
+					? { rate: decimalInput(f.loan_rate) || '0', method: f.method, every: Number(f.every), day_count: f.day_count, variable: f.variable, schedule: f.method === 'custom' ? parseSchedule(f.schedule) : [] }
 					: undefined,
 			supplier: f.kind === 'lc' ? f.supplier || undefined : undefined,
 			purchase_order_id: f.kind === 'lc' ? f.purchase_order_id || undefined : undefined,
@@ -400,6 +403,7 @@
 				{/if}
 				<Field id="fa-days" label={t('tr.f_day_count')} bind:value={form.day_count} options={['30/360', 'act/360', 'act/365'].map((d) => ({ value: d, label: d }))} />
 			</div>
+			<label class="check"><input type="checkbox" bind:checked={form.variable} /><span class="stack tight"><span>{t('tr.f_variable')}</span><span class="small muted">{t('tr.f_variable_hint')}</span></span></label>
 			{#if form.method === 'custom'}
 				<Field id="fa-schedule" label={t('tr.f_schedule')} type="textarea" rows={5} bind:value={form.schedule} hint={t('tr.f_schedule_hint')} error={errors['loan.schedule']} />
 			{/if}

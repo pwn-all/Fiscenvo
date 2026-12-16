@@ -494,7 +494,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **reconciliation statements** tying the bank to the ledger (outstanding entries, unmatched lines), signed off and
     locked, as PDF or Excel;
   - **bank facilities** ([details](docs/FACILITIES.md)): loans with amortisation schedules, monthly interest accrual,
-    repayments split in date order, current principal and direct payments in the bill currency.
+    repayments split in date order (variable-rate loans book the bank's interest, or the statement's split as typed),
+    current principal and direct payments in the bill currency.
     Letters of credit with margins, trust receipts paying the
     supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
     reminders and a commitments report.
@@ -890,7 +891,7 @@ The full design is in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). In short
   - sessions are bound to the fingerprint, `User-Agent` and network;
   - signatures cannot be replayed;
   - a mismatch burns the session immediately.
-- **Device-bound sessions (DBSC)** where the browser supports them (Chrome on Windows first): the session is also bound to a key in the computer's TPM, so copied browser files do not carry it elsewhere.
+- **Device-bound sessions (DBSC)**, off until verified with a real Chrome (`DBSC=on`), where the browser supports them (Chrome on Windows first): the session is also bound to a key in the computer's TPM, so copied browser files do not carry it elsewhere.
 - **Breached passwords refused**: the 100,000 passwords most found in breach data are checked offline, whole and as the word inside a longer password.
 - **Optional malware scan** (ClamAV, set by the operator) of every file from outside: CVs, supplier portal invoices, request links, employees' documents and bills by email.
 - **More:** TOTP codes usable once; rate limiting and timing-safe login; a strict CSP with

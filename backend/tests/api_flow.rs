@@ -366,10 +366,11 @@ async fn full_business_and_security_flow() {
     let (status, err) = device.login(&owner_email, "a brand new passphrase", None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("totp_required")));
     let (status, err) = device.login(&owner_email, "a brand new passphrase", Some(&code)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("totp_reused")), "a right code, used");
+    // A right password with a wrong code: whoever it is knows the password, so it is audited and the user alerted. A
+    // right code used twice (a retry after a lost answer) is not that.
+    let (status, err) = device.login(&owner_email, "a brand new passphrase", Some("000000")).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_totp")));
-    // A right password with a wrong code: whoever it is knows the password, so it is audited and the user alerted.
-    let (status, _) = device.login(&owner_email, "a brand new passphrase", Some("000000")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let failed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log a JOIN users u ON u.id = a.user_id \
          WHERE u.email = $1 AND a.action = 'user.totp_failed'",
@@ -378,7 +379,7 @@ async fn full_business_and_security_flow() {
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(failed, 2, "both wrong codes");
+    assert_eq!(failed, 1, "the wrong code only");
     assert_eq!(fiscenvo::alerts::find("user.totp_failed").map(|a| a.to), Some(fiscenvo::alerts::To::User));
     let events = recovered.ok("GET", "/api/auth/security-events", None).await;
     assert!(events.as_array().unwrap().iter().any(|e| e["action"] == "user.totp_failed"), "{events}");

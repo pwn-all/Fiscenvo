@@ -835,6 +835,114 @@ async fn an_interest_only_instalment_repays_no_principal() {
     }
 }
 
+/// A variable-rate loan (EIBOR-linked): the bank charged 180, 120 and 60 against the schedule's 150, 100 and 50, so each
+/// repayment repays the scheduled 10,000 and the rest is interest: what accrued out of 2620, the excess as the interest
+/// expense. 2610 follows the bank's balance and the last debit closes the loan. On a fixed rate the bank's statement
+/// split (`interest`) is taken as it is, and an instalment the schedule asks is never the payoff, even when it covers
+/// the principal outstanding.
+#[tokio::test]
+async fn a_variable_rate_repayment_books_the_banks_interest() {
+    let Some((_, _, mut ceo, base, acc)) = setup("eibor").await else { return };
+    let schedule = json!([{ "date": "2026-02-01", "principal": "10000", "interest": "150" },
+                          { "date": "2026-03-01", "principal": "10000", "interest": "100" },
+                          { "date": "2026-04-01", "principal": "10000", "interest": "50" }]);
+    let loan = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "EIBOR term loan", "bank": "ADCB", "reference": "VL-9", "account_id": acc, "amount": "30000",
+                         "start": "2026-01-01", "expiry": "2026-04-01",
+                         "loan": { "rate": "6", "method": "custom", "schedule": schedule, "variable": true } })),
+        )
+        .await;
+    assert_eq!(loan["loan"]["variable"], true, "{loan}");
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "01/01/2026;LOAN VL-9;D;;30,000.00
+01/02/2026;LOAN INSTALMENT VL-9;I1;10,180.00;
+         01/03/2026;LOAN INSTALMENT VL-9;I2;10,120.00;
+01/04/2026;LOAN INSTALMENT VL-9;I3;10,060.00;
+",
+    )
+    .await;
+    take(&mut ceo, &base, &lines["D"], &loan, "drawdown").await;
+    let link = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
+    let pay = async |b: &mut Browser, line: &str| {
+        b.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(link.clone())).await;
+    };
+    pay(&mut ceo, &lines["I1"]).await;
+    let tb = async |b: &mut Browser, on: &str| {
+        let mut out = Vec::new();
+        for code in ["2610", "2620", "7150"] {
+            out.push(balance(b, &base, on, code).await);
+        }
+        out
+    };
+    assert_eq!(tb(&mut ceo, "2026-02-01").await, [dec("-20000"), dec("0"), dec("180")], "the bank's 20,000 left");
+    pay(&mut ceo, &lines["I2"]).await;
+    assert_eq!(tb(&mut ceo, "2026-03-01").await, [dec("-10000"), dec("0"), dec("300")]);
+    pay(&mut ceo, &lines["I3"]).await;
+    assert_eq!(tb(&mut ceo, "2026-12-31").await, [dec("0"), dec("0"), dec("360")], "all the bank charged");
+    let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", loan["id"].as_str().unwrap()), None).await;
+    assert_eq!(dec(f["outstanding"].as_str().unwrap()), dec("0"), "{f}");
+
+    // A fixed rate with a small last instalment: the 10,200 the schedule asks first covers the 10,100 outstanding, and
+    // is still that instalment.
+    let schedule = json!([{ "date": "2026-02-01", "principal": "10000", "interest": "200" },
+                          { "date": "2026-03-01", "principal": "100", "interest": "1" }]);
+    let fixed = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "Fixed loan", "bank": "ADCB", "reference": "FL-3", "account_id": acc, "amount": "10100",
+                         "start": "2026-01-01", "expiry": "2026-03-01", "loan": { "rate": "6", "method": "custom", "schedule": schedule } })),
+        )
+        .await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "01/01/2026;LOAN FL-3;FD;;10,100.00
+01/02/2026;LOAN INSTALMENT FL-3;F1;10,200.00;
+         01/03/2026;LOAN INSTALMENT FL-3;F2;101.00;
+",
+    )
+    .await;
+    take(&mut ceo, &base, &lines["FD"], &fixed, "drawdown").await;
+    take(&mut ceo, &base, &lines["F1"], &fixed, "instalment").await;
+    let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", fixed["id"].as_str().unwrap()), None).await;
+    assert_eq!((dec(f["outstanding"].as_str().unwrap()), f["status"].as_str()), (dec("100"), Some("open")), "{f}");
+    // The statement's split: more interest than the principal left allows is refused, then 1 of interest closes it.
+    let with = |interest: &str| json!({ "links": [{ "kind": "facility", "id": fixed["id"], "part": "instalment", "interest": interest }] });
+    let path = format!("{base}/bank/transactions/{}/match", lines["F2"]);
+    for (interest, code) in [("0", "exceeds_balance"), ("101.01", "out_of_range"), ("-1", "out_of_range")] {
+        let (status, err) = ceo.call("POST", &path, Some(with(interest))).await;
+        assert_eq!(
+            (status, err["fields"]["links"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{interest}"
+        );
+    }
+    let t = ceo.ok("POST", &path, Some(with("1"))).await;
+    assert_eq!(t["splits"][0]["amount"], "100.00", "{t}");
+    let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", fixed["id"].as_str().unwrap()), None).await;
+    assert_eq!(dec(f["outstanding"].as_str().unwrap()), dec("0"), "{f}");
+    // Only an instalment has interest of its own.
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "02/03/2026;LOAN VL-9;X;;5.00
+",
+    )
+    .await;
+    let drawn = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "drawdown", "interest": "1" }] });
+    let (status, err) = ceo.call("POST", &format!("{base}/bank/transactions/{}/match", lines["X"]), Some(drawn)).await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("facility_part")));
+}
+
 /// A loan that pays a supplier's bill draws on it like a bank line: AED 8,000 drawn of 10,000 leaves room for a 2,000
 /// bill, not a 5,000 one.
 #[tokio::test]
