@@ -87,8 +87,9 @@ besides the delivery country.
    delivery URL that address, a **Secret** of your own (copy it into the plugin's *Webhook secret*), API
    version *WP REST API Integration v3*. WooCommerce signs each delivery with `X-WC-Webhook-Signature`
    (base64 of HMAC-SHA256 over the raw body with the secret); the plugin checks it in constant time and a
-   valid one starts a sync at once. The body itself is not used, so nothing in it is trusted. WooCommerce's
-   unsigned ping when the webhook is saved is answered and ignored.
+   valid one starts a sync at once. The body itself is not used, so nothing in it is trusted. A sync that
+   fails (the store does not answer) fails the webhook's job, which Fiscenvo tries three times.
+   WooCommerce's unsigned ping when the webhook is saved is answered and ignored.
 6. Press **Sync WooCommerce orders** on the dashboard. The message, and the dashboard widget, show what
    the run did and why it stopped, if it did.
 

@@ -687,8 +687,9 @@ impl Book {
         self.floor = self.floor.clone().max(cut);
     }
 
-    /// Ends a run: records how it went (shown by the widget and the Sync button) and saves.
-    pub fn finish(&mut self, host: &mut impl Host, t: &Tally, outcome: Result<(), String>) -> String {
+    /// Ends a run: records how it went (shown by the widget and the Sync button) and saves. The status is an
+    /// error when the run stopped or was not saved, so a background job fails and is run again.
+    pub fn finish(&mut self, host: &mut impl Host, t: &Tally, outcome: Result<(), String>) -> Result<String, String> {
         let mut s = format!(
             "Last run: {} booked, {} issued, {} credit notes, {} tasks.",
             t.booked, t.issued, t.credits, t.tasks
@@ -701,23 +702,19 @@ impl Book {
         }
         self.status = s.chars().take(1000).collect();
         self.prune();
-        match self.save(host) {
-            Ok(()) => self.status.clone(),
-            Err(e) => format!("{} Not saved: {e}.", self.status),
+        match (self.save(host), outcome) {
+            (Ok(()), Ok(())) => Ok(self.status.clone()),
+            (Ok(()), Err(_)) => Err(self.status.clone()),
+            (Err(e), _) => Err(format!("{} Not saved: {e}.", self.status)),
         }
     }
 }
 
 /// One run of a channel with the real host: loads the book, calls `run` (which fetches orders and
-/// [`Book::post`]s them), records how it went and saves. Returns the status for the Sync button.
-pub fn sync(run: impl FnOnce(&mut Book, &mut Tally) -> Result<(), String>) -> String {
-    let mut book = match Book::load(&mut Live) {
-        Ok(b) => b,
-        Err(e) => {
-            fiscenvo::log("error", &e);
-            return e;
-        }
-    };
+/// [`Book::post`]s them), records how it went and saves. Returns the status for the Sync button, as an
+/// error when the run did not finish (see [`Book::finish`]).
+pub fn sync(run: impl FnOnce(&mut Book, &mut Tally) -> Result<(), String>) -> Result<String, String> {
+    let mut book = Book::load(&mut Live).inspect_err(|e| fiscenvo::log("error", e))?;
     let mut t = Tally::default();
     let outcome = run(&mut book, &mut t);
     if let Err(e) = &outcome {
@@ -1139,7 +1136,7 @@ mod tests {
             host.fail = Some(("create_task", "unavailable"));
             let result = book.post(&mut host, &cfg(), "c-1", &o, &mut t);
             assert!(result.is_err());
-            book.finish(&mut host, &t, result);
+            assert!(book.finish(&mut host, &t, result).is_err());
             host.fail = None;
             for _ in 0..2 {
                 let mut next = Book::load(&mut host).unwrap();
@@ -1156,6 +1153,17 @@ mod tests {
             assert!(task["external_id"].is_string());
             assert!(task["notes"].as_str().unwrap().contains(if mismatch { "99.00" } else { "USD" }));
         }
+    }
+
+    #[test]
+    fn an_unfinished_run_fails_its_job() {
+        let (mut host, t) = (Fake::default(), Tally::default());
+        assert_eq!(Book::default().finish(&mut host, &t, Ok(())), Ok(host.saved.clone().unwrap().status));
+        let stopped = Book::default().finish(&mut host, &t, Err("Shopify: HTTP 503".into())).unwrap_err();
+        assert!(stopped.ends_with("Stopped: Shopify: HTTP 503."), "{stopped}");
+        assert_eq!(host.saved.as_ref().unwrap().status, stopped, "the widget shows it too");
+        host.fail = Some(("storage_set", "unavailable"));
+        assert!(Book::default().finish(&mut host, &t, Ok(())).unwrap_err().contains("Not saved"));
     }
 
     #[test]
@@ -1195,7 +1203,7 @@ mod tests {
         background.post(&mut host, &cfg(), "c-1", &order("2", vec![sale(10500, 1)]), &mut t).unwrap();
         assert_eq!(ops(&host), ["create_invoice_draft", "create_invoice_draft"]);
         // Whichever saves last keeps the other's orders.
-        button.finish(&mut host, &Tally::default(), Ok(()));
+        button.finish(&mut host, &Tally::default(), Ok(())).unwrap();
         let stored = host.saved.clone().unwrap();
         assert_eq!(stored.orders.keys().collect::<Vec<_>>(), ["1", "2"]);
         assert_eq!((stored.orders["1"].d.as_str(), stored.orders["2"].d.as_str()), ("d-1", "d-2"));
@@ -1235,7 +1243,7 @@ mod tests {
             Fake { saved: Some(Book { orders: back.orders.clone(), ..Default::default() }), ..Default::default() };
         let mut grown = Book::load(&mut host).unwrap();
         grown.orders.insert("new".into(), Entry { c: "2026-12-02T00:00:00Z".into(), ok: true, ..Default::default() });
-        grown.finish(&mut host, &Tally::default(), Ok(()));
+        grown.finish(&mut host, &Tally::default(), Ok(())).unwrap();
         let stored = host.saved.unwrap();
         assert_eq!((stored.orders.len(), stored.floor.as_str()), (MAX_ORDERS, "2026-12-01T00:11:00Z"));
     }

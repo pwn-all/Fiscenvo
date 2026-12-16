@@ -347,18 +347,18 @@ fn pull(
     Ok(())
 }
 
-fn sync() -> String {
+fn sync() -> Result<String, String> {
     fiscenvo_sales::sync(run)
 }
 
 #[plugin_fn]
 pub fn action(Json(_input): Json<Value>) -> FnResult<Json<Value>> {
-    Ok(Json(json!({ "message": sync() })))
+    Ok(Json(json!({ "message": sync().unwrap_or_else(|status| status) })))
 }
 
 #[plugin_fn]
 pub fn on_schedule(Json(_input): Json<Value>) -> FnResult<()> {
-    sync();
+    sync().map_err(extism_pdk::Error::msg)?;
     Ok(())
 }
 
@@ -370,7 +370,8 @@ pub fn on_webhook(Json(input): Json<Value>) -> FnResult<()> {
         fiscenvo::log("warn", "rejected a webhook call with a missing or wrong Shopify signature");
         return Ok(());
     }
-    sync();
+    // A failed sync (the store unavailable) fails the job, so Fiscenvo runs it again later.
+    sync().map_err(extism_pdk::Error::msg)?;
     Ok(())
 }
 

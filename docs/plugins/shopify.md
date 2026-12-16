@@ -108,7 +108,8 @@ second is read to the end.
    `[[webhooks.subscriptions]]`, `topics = ["orders/paid"]`, `uri = "<address>"`, then
    `shopify app deploy`). Each call is checked against `X-Shopify-Hmac-Sha256` (HMAC-SHA256 of the raw
    body with the client secret, compared in constant time); a valid one starts a sync at once. The body
-   itself is not used, so nothing in it is trusted.
+   itself is not used, so nothing in it is trusted. A sync that fails (Shopify does not answer) fails the
+   webhook's job, which Fiscenvo tries three times.
 6. Press **Sync Shopify orders** on the dashboard. The message, and the dashboard widget, show what the
    run did and why it stopped, if it did.
 
