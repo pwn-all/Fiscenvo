@@ -3243,6 +3243,7 @@ impl Candidate {
             payment_id: self.payment_id,
             part: self.part.map(str::to_string),
             interest: None,
+            payoff: false,
         };
         let set = self.links.iter().filter_map(|l| {
             Some(LinkIn {
@@ -3313,9 +3314,13 @@ struct LinkIn {
     /// A `facility` link's movement (`facilities::PARTS`).
     #[serde(default)]
     part: Option<String>,
-    /// A loan `instalment`'s interest, as the bank's statement shows it (a variable rate, a prepayment).
+    /// A loan `instalment`'s interest, as the bank's statement shows it: needed unless the line is exactly the
+    /// instalment the schedule asks next.
     #[serde(default)]
     interest: Option<Decimal>,
+    /// A loan `instalment` that is the bank's final settlement: it repays the loan whatever the app's principal.
+    #[serde(default)]
+    payoff: bool,
 }
 
 #[derive(Deserialize)]
@@ -3644,6 +3649,7 @@ async fn match_locked(
                 payment_id: None,
                 part: None,
                 interest: None,
+                payoff: false,
             }));
         }
     }
@@ -5135,7 +5141,7 @@ async fn match_facility(
             &part,
             (t.date, t.data.amount),
             (&a.currency, &a.ledger_code),
-            l.interest,
+            (l.interest, l.payoff),
         )
         .await?;
         t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
@@ -5216,6 +5222,7 @@ async fn invoice_from_line(
         payment_id: None,
         part: None,
         interest: None,
+        payoff: false,
     };
     let plan = MatchIn { links: vec![link], difference: None };
     match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
@@ -6021,7 +6028,8 @@ pub const TOOLS: &[Tool] = &[
                         "payment_id": { "type": "string", "description": "kind payment: the recorded payment on invoice id" },
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
                         "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
-                        "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it (a variable-rate loan, a prepayment)" }
+                        "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; required unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due, a variable rate's new interest)" },
+                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it whatever principal the app still shows" }
                     }, "required": ["kind", "id"] } }
                 }),
                 &["transaction_id", "links"],
@@ -6136,6 +6144,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                                     Some(decimal_arg(v).ok_or_else(|| AppError::field("interest", "invalid_decimal"))?)
                                 }
                             },
+                            payoff: l["payoff"].as_bool().unwrap_or(false),
                         })
                     })
                     .collect::<AppResult<_>>()?;

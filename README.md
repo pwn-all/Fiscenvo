@@ -494,7 +494,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **reconciliation statements** tying the bank to the ledger (outstanding entries, unmatched lines), signed off and
     locked, as PDF or Excel;
   - **bank facilities** ([details](docs/FACILITIES.md)): loans with amortisation schedules, monthly interest accrual,
-    repayments split in date order (variable-rate loans book the bank's interest, or the statement's split as typed),
+    repayments split in date order (the schedule's split for its instalment, the bank statement's interest for anything else),
     current principal and direct payments in the bill currency.
     Letters of credit with margins, trust receipts paying the
     supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
