@@ -894,6 +894,8 @@ export type ExpenseInput = {
  * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */
 export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash' | 'deferred' | 'released'; box9: string; box10: string };
 export type Expense = ExpenseInput & {
+	/** A purchase paid when bought: its payment voucher number, given when first printed (docs/SALES.md "Vouchers"). */
+	voucher?: string | null;
 	/** The cash limit took its input VAT at its tax point (Executive Regulation Art. 54(3)). */
 	cash_blocked?: boolean;
 	input_vat_changes?: InputVatChange[];

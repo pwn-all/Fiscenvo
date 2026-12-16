@@ -13,7 +13,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::company::{CompanyCtx, CompanyProfile};
+use crate::access::Area;
+use crate::company::{CompanyCtx, CompanyProfile, Role};
 use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Payment, Stored};
@@ -23,6 +24,19 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/invoices/{id}/payments/{pid}/voucher", get(invoice_voucher))
         .route("/api/companies/{cid}/expenses/{id}/voucher", get(expense_voucher))
+}
+
+/// Numbering stores the number on the payment, a write: only a member who may record payments there does it. A viewer,
+/// an auditor (a view of every area) or a read-only token reprints a numbered voucher only.
+fn may_number(ctx: &CompanyCtx, area: Area) -> AppResult<()> {
+    let read_token = ctx.auth.token.as_ref().is_some_and(|t| t.scope == crate::integrations::Scope::Read);
+    if ctx.role < Role::Accountant || !ctx.reaches(area, true) || read_token {
+        return Err(AppError::conflict(
+            "voucher_not_numbered",
+            "This voucher has no number yet: a member who records payments prints it first",
+        ));
+    }
+    Ok(())
 }
 
 /// The next number of a series, inside the transaction that stores it: rolled back with it, so no number is lost.
@@ -205,6 +219,8 @@ async fn invoice_voucher(
     let v = match invoice_print(&st, &ctx, &all, s, pid, &seller).await? {
         Some(v) => v,
         None => {
+            may_number(&ctx, Area::Sales)?;
+            invoices::need_purchases(&ctx, &s.kind, true)?;
             // Numbered once for the whole group, in one transaction with the payments that carry it.
             let mut tx = ctx.begin(&st.db).await?;
             let number = next_number(&mut tx, &ctx, s.kind != "credit_note").await?;
@@ -375,6 +391,7 @@ async fn expense_voucher(
         Some(n) if !n.starts_with(if receipt { "RV-" } else { "PV-" }) => return Err(voucher_locked()),
         Some(n) => n,
         None => {
+            may_number(&ctx, Area::Purchases)?;
             let mut tx = ctx.begin(&st.db).await?;
             let number = next_number(&mut tx, &ctx, receipt).await?;
             let (pid, n) = (p.as_ref().map(|p| p.id), number.clone());

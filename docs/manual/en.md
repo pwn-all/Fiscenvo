@@ -954,7 +954,8 @@ already refunded stays unmatched in the Stripe balance account for you to review
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
 number (RV-00001, RV-00002…) the first time it is printed and keeps it; a credit note's refund gives a payment voucher
 (PV). A bill's payment or a purchase paid when bought gives a payment voucher from the purchase. One bank line or one
-cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. To correct
+cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. Only a member who
+records payments prints a voucher the first time; viewers and auditors download vouchers already numbered. To correct
 a numbered purchase voucher, reverse and replace the purchase or remove and record the payment again.
 The corrected voucher receives its own number.
 

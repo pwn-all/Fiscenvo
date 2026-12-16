@@ -1515,6 +1515,36 @@ async fn receipt_and_payment_vouchers() {
     // Viewers download; another company does not find the payment.
     let mut viewer = co.member("Vera Viewer", "viewer", None).await;
     assert_eq!(viewer.get(&voucher(&invoices[0], &first)).await["number"], "RV-00001");
+    // Numbering writes the payment: a viewer, or an accountant who only sees the area (as an auditor), never numbers
+    // one, and the series does not move; the bill's payment likewise.
+    let mut reader =
+        co.member("Rami Reader", "accountant", Some(json!({ "sales": "view", "purchases": "view" }))).await;
+    let rest = co
+        .owner
+        .post(
+            &p(&format!("invoices/{}/payments", invoices[0])),
+            json!({ "date": "2026-11-25", "amount": "50", "method": "10" }),
+        )
+        .await;
+    let rest = rest["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let bill = json!({ "date": "2026-11-03", "supplier_name": "Gulf Paper LLC", "description": "Paper", "category": "office",
+                       "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "due_date": "2026-12-03" });
+    let bill = id(&co.owner.post(&p("expenses"), bill).await);
+    co.owner
+        .post(
+            &p(&format!("expenses/{bill}/payments")),
+            json!({ "date": "2026-11-16", "amount": "105", "method": "cash" }),
+        )
+        .await;
+    for u in [&mut viewer, &mut reader] {
+        for path in [voucher(&invoices[0], &rest), p(&format!("expenses/{bill}/voucher?format=json"))] {
+            let err = u.fails(StatusCode::CONFLICT, "GET", &path, None).await;
+            assert_eq!(err["error"], "voucher_not_numbered", "{path}");
+        }
+    }
+    assert_eq!(co.owner.get(&voucher(&invoices[0], &rest)).await["number"], "RV-00004");
+    assert_eq!(co.owner.get(&p(&format!("expenses/{bill}/voucher?format=json"))).await["number"], "PV-00003");
+    assert_eq!(reader.get(&voucher(&invoices[0], &rest)).await["number"], "RV-00004", "a numbered one is a read");
     let Some(mut other) = Co::start("Other Owner", profile("Elsewhere LLC", "شركة أخرى", "100123456700003")).await
     else {
         return;
