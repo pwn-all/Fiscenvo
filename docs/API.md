@@ -2443,7 +2443,7 @@ Errors as above, with the fields named `target_url` and `event`; `403 insufficie
 | GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
 | POST | `/api/practice/jobs` | `{companies: uuid[], kinds: ("vat"\|"ct"\|"excise"\|"wps"\|"gpssa"\|"reconciliation"\|"close"\|"pack")[]}` | `{tasks: [{id, company_id, kind, due_date, source}]}`: one task per company and kind for the next unfiled period (accountant in each company). A second call returns the same tasks |
 | GET | `/api/practice/board` | – | `{companies: [{id, name, available, tasks?}]}`: the practice tasks, each company read with that membership's key (`available: false` without a key) |
-| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}`: copies onto the target and re-seals with its key (admin of both; audited in both). Existing account codes and custom fields are skipped; copied rules arrive switched off |
+| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). Existing account codes and custom fields are preserved. [Field edits](CUSTOMIZATION.md#custom-fields) require the current `updated_at` after a merge. Copied rules arrive switched off |
 | POST | `/api/practice/requests` | `{companies: uuid[], title, message?, name?, email?}` | `{requests: [{company_id, id}]}`: the same document request in each company (admin of each), as `POST /files/requests` |
 
 ```ts

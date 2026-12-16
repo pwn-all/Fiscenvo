@@ -161,10 +161,10 @@ async fn custom_fields_on_every_record() {
     assert_eq!(field_err(&r, "fields.2.print").as_deref(), Some("not_supported"));
     assert_eq!(field_err(&r, "fields.3.link").as_deref(), Some("invalid"));
     assert_eq!(field_err(&r, "fields.4.record").as_deref(), Some("invalid"));
-    ceo.ok("PUT", &url("custom-fields"), Some(defs.clone())).await;
+    let saved = ceo.ok("PUT", &url("custom-fields"), Some(defs.clone())).await;
     // Every member's forms read them; a saved field keeps its type.
     assert_eq!(acct.ok("GET", &url("custom-fields"), None).await["fields"].as_array().unwrap().len(), 12);
-    let mut retyped = defs.clone();
+    let mut retyped = saved;
     retyped["fields"][0]["type"] = json!("text");
     let r = ceo.call("PUT", &url("custom-fields"), Some(retyped)).await;
     assert_eq!(field_err(&r, "fields.0.type").as_deref(), Some("locked"));
@@ -620,7 +620,7 @@ async fn automation_rule_integrity() {
     let (_, acct_id) = member(&app, &mut ceo, &base, &inbox, "accountant").await;
     let url = |p: &str| format!("{base}/{p}");
     let fields = json!([{ "key": "tags", "record": "customer", "label": "Tags", "type": "multi_choice", "options": ["VIP", "Export"] }]);
-    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    let saved = ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
     let budget = format!("automation-runs:{cid}");
     let reset = || async {
         sqlx::query("DELETE FROM rate_limits WHERE key = $1").bind(&budget).execute(&db).await.unwrap();
@@ -739,7 +739,7 @@ async fn automation_rule_integrity() {
         { "key": "po_ref", "record": "sales", "label": "PO reference", "type": "text", "required": true, "print": true },
         { "key": "note", "record": "sales", "label": "Note", "type": "text" }
     ]);
-    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields, "updated_at":saved["updated_at"] }))).await;
     let set = ceo
         .ok(
             "PUT",

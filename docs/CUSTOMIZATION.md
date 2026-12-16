@@ -15,6 +15,13 @@ Owners and admins set both up under **Settings → Customize**. Code: `backend/s
 
 ## Custom fields
 
+**Settings → Customize** saves the whole list. Keep the `updated_at` returned by the last
+read or save and send it back with the next edit. Before the first save it is null. A concurrent
+edit returns `409 fields_changed`. Reload and apply your changes to the current list.
+
+A practice template adds missing record and key pairs to the destination while its list is locked.
+It preserves locally defined fields, including fields added while the template was being copied.
+
 ### Record types
 
 | Record type | Fields appear on | Area |
@@ -249,8 +256,8 @@ All under `/api/companies/:cid`.
 
 | Method | Path | Who | Body → result |
 | --- | --- | --- | --- |
-| GET | `/custom-fields` | any member | `{fields: FieldDef[]}` |
-| PUT | `/custom-fields` | owner, admin (settings area; tokens: full scope) | `{fields: FieldDef[]}` (the whole list) → `{fields}`; `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
+| GET | `/custom-fields` | any member | `{fields: FieldDef[], updated_at: string \| null}` |
+| PUT | `/custom-fields` | owner, admin (settings area, full scope for tokens) | `{fields: FieldDef[], updated_at}` (the whole list) → `{fields, updated_at}`. `409 fields_changed`, `422 fields.N.<setting>: invalid \| required \| too_many \| locked \| not_supported`, `fields.<record>: too_many` |
 | PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder, `403 area_restricted` when the member only reads it; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
 | GET | `/automation-rules` | owner, admin | `{rules: Rule[], runs: Run[]}` (the company's last 50 runs) |
 | POST | `/automation-rules` | owner, admin | `RuleDef` → `201 Rule`; `409 too_many` past 50 |

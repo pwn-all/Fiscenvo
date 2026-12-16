@@ -305,14 +305,7 @@ async fn copy_accounts(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> App
 
 async fn copy_fields(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppResult<()> {
     let src = crate::custom_fields::load(st, from).await?;
-    let mut dst = crate::custom_fields::load(st, to).await?;
-    for f in src.fields {
-        if dst.field(&f.record, &f.key).is_none() {
-            dst.fields.push(f);
-        }
-    }
-    crate::custom_fields::save_defs(st, to, dst).await?;
-    Ok(())
+    crate::custom_fields::add_missing(st, to, src).await
 }
 
 // Stable per source row and destination, including parent and report references. The unique index

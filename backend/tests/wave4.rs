@@ -508,7 +508,7 @@ async fn role_handover_keeps_the_key_and_revocation_rotates_it() {
 
 #[tokio::test]
 async fn practice_jobs_are_created_once_and_a_template_copies() {
-    let Some((_db, app)) = boot().await else { return };
+    let Some((db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = user(&app, "Nora", &format!("prac-{run}@books.test")).await;
     let mut ids = Vec::new();
@@ -581,6 +581,34 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     owner.ok("POST", &format!("/api/companies/{from}/report-packs"), Some(json!({
         "name":"Weekly","standard":["vat_summary"],"period":"last_month","schedule":{"every":"week","weekday":1},"members":[me_id],"formats":["xlsx"]
     }))).await;
+    // Queue a destination edit first. A template queued behind it must merge the committed definitions.
+    let path = format!("/api/companies/{to}/custom-fields");
+    let mut edit = owner.ok("PUT", &path, Some(json!({"fields":[]}))).await;
+    edit["fields"] = json!([{"key":"area","record":"customer","label":"Area","type":"text"}]);
+    let mut lock = db.begin().await.unwrap();
+    let holder: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM custom_fields WHERE company_id=$1 FOR NO KEY UPDATE")
+            .bind(to.parse::<uuid::Uuid>().unwrap())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+    let mut tab = owner.clone();
+    let (saved, _, _) = tokio::join!(
+        tab.ok("PUT", &path, Some(edit)),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            owner.ok("POST", "/api/practice/template-copy", Some(json!({"from":from,"to":to,"parts":["fields"]}))).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            lock.commit().await.unwrap();
+        },
+    );
+    let merged = owner.ok("GET", &path, None).await;
+    assert!(merged["fields"].as_array().unwrap().iter().any(|f| f["key"] == "area"));
+    assert_eq!(owner.call("PUT", &path, Some(saved)).await.0, StatusCode::CONFLICT);
+    assert_eq!(owner.call("PUT", &path, Some(json!({"fields":[]}))).await.0, StatusCode::CONFLICT);
+    assert_eq!(owner.ok("GET", &path, None).await, merged);
     let copied = owner
         .ok(
             "POST",

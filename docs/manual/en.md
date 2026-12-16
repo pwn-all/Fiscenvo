@@ -1069,6 +1069,10 @@ balance). To credit such an invoice, release its retention first. Details:
 
 ### 4.11 Custom fields and automation rules
 
+Practice templates add missing fields and keep the destination company's own definitions.
+If someone else changes this list while you edit it, reload **Settings → Customize** and
+apply your change to the new list.
+
 Owners and admins tailor records and routine follow-ups in **Settings → Customize** (details:
 [CUSTOMIZATION.md](../CUSTOMIZATION.md)).
 
