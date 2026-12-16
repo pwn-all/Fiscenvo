@@ -162,7 +162,7 @@ New account **2210 Employee reimbursements payable** (liability).
     basis.
   - It is fixed at approval (`fx_aed`), together with the claim's total; rounding goes there as well.
 - **Cash basis** (Ministerial Decision No. 114 of 2023): a cost counts when the company pays. That is
-  when the employee is reimbursed, not when they paid the merchant. Reimbursing sets the expenses'
+  when the employee is reimbursed, not when they paid the merchant. Reimbursement and undo keep any corrections already saved on each receipt expense. Reimbursing sets the expenses'
   `paid_at` to the payment date.
 - **Corporate Tax tags** (deductibility, private use) work as for any expense. Entertainment defaults
   to client entertainment, which is 50% non-deductible; set staff entertainment on the expense where it

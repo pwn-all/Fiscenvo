@@ -1033,7 +1033,7 @@ async fn settle(
         "SELECT id, data FROM expense_claims WHERE company_id = $1 AND id = ANY($2) AND status = $3 \
          AND (payroll_run_id IS NULL OR payroll_run_id = $4 OR EXISTS ( \
              SELECT 1 FROM payroll_runs r WHERE r.company_id = $1 AND r.id = expense_claims.payroll_run_id \
-             AND r.status IN ('approved', 'paid'))) FOR UPDATE",
+             AND r.status IN ('approved', 'paid'))) ORDER BY id FOR UPDATE",
     )
     .bind(ctx.id)
     .bind(ids)
@@ -1061,22 +1061,18 @@ async fn settle(
         .execute(&mut *conn)
         .await?;
         // Expenses in the trash too, so restoring one brings back the right payment date.
-        let booked = sqlx::query(
-            "SELECT e.id, e.data FROM expense_claim_receipts r JOIN expenses e ON e.id = r.expense_id WHERE r.claim_id = $1",
+        let booked: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT expense_id FROM expense_claim_receipts \
+             WHERE company_id = $1 AND claim_id = $2 AND expense_id IS NOT NULL ORDER BY expense_id",
         )
+        .bind(ctx.id)
         .bind(id)
         .fetch_all(&mut *conn)
         .await?;
-        for e in booked {
-            let eid: Uuid = e.get("id");
-            let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", eid, e.get::<Vec<u8>, _>("data").as_slice())?;
-            data.paid_at = paid.map(|p| p.date.clone());
-            let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", eid, &data).await?;
-            sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
-                .bind(eid)
-                .bind(sealed)
-                .execute(&mut *conn)
-                .await?;
+        for eid in booked {
+            let payment =
+                expenses::Paid { at: paid.map(|p| p.date.clone()), method: Some("employee".into()), account: None };
+            expenses::set_paid_tx(conn, ctx, eid, payment, true).await?;
         }
     }
     Ok(())

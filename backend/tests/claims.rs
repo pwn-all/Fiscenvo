@@ -546,6 +546,13 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     let mut e = ceo.ok("GET", &format!("{base}/expenses"), None).await[0].clone();
     let path = format!("{base}/expenses/{}", id(&e));
+    let claim_id = id(&c);
+    let expense_id = id(&e);
+    let original: Vec<u8> = sqlx::query_scalar("SELECT data FROM expenses WHERE id = $1::uuid")
+        .bind(&expense_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
 
     for (field, value) in
         [("net_amount", json!("200")), ("vat_amount", json!("10")), ("payment_method", json!("bank_transfer"))]
@@ -609,4 +616,33 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     assert_eq!(fx, Some(Decimal::new(11287, 2)), "{pl}");
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(804300, 2), "105 + 7,938 owed");
+
+    // An accountant restores the original VAT split while the same receipt is being reimbursed.
+    let account = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Current","opening_balance":"50000"})))
+        .await;
+    let csv = "Date;Description;Reference;Debit;Credit\n05/12/2026;TRANSFER;T1;105.00;\n";
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({"content":csv,"filename":"dec"})),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={}", id(&account)), None).await;
+    let bank = format!("{base}/bank/transactions/{}/match", id(&lines["items"][0]));
+    let link = json!({"links":[{"kind":"claim","id":claim_id}]});
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE expenses SET data = $1, updated_at = now() WHERE id = $2::uuid")
+        .bind(original)
+        .bind(&expense_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let _ = tokio::join!(ceo.ok("POST", &bank, Some(link)), async {
+        common::wait_blocked(&db, 1, "expenses").await;
+        tx.commit().await.unwrap();
+    });
+    let paid = acc.ok("GET", &path, None).await;
+    assert_eq!(paid["paid_at"], "2026-12-05");
+    assert_eq!(num(&paid["totals"]["recoverable_vat_aed"]), Decimal::from(5));
 }
