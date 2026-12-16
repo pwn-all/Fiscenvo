@@ -97,6 +97,15 @@ keeps it held (a disputed bill: the supplier sends a credit note) and it can sti
 stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
 bank is a person's decision and is not held.
 
+Editing the supplier's bill recalculates the variance using its original order quantities, current
+amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
+requires a separate purchase. If the lines no longer correspond, the changed amounts are listed as
+unordered for review. A prior exception or dispute needs a fresh decision after the bill's details
+change, even when the revised prices are now within tolerance. The latest request controls availability
+for batches. Notes and part-payments leave the match intact. Both decisions must include the request's
+`updated_at` from the approvals queue. Reload on `409 changed`. For an older pending request whose
+purchase has already changed, save the current bill again to submit it for review.
+
 Orders from before multiple bills were supported read as before: their lines show what that bill
 covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
 
@@ -197,8 +206,8 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
-| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
-| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at? }`: keeps it held |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at }`: releases a bill held by matching |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at }`: keeps it held |
 | POST | `/api/companies/:cid/purchase-orders/:id/approve`, `…/reject` | admin | An order waiting for approval before it goes out |
 | POST | `/api/companies/:cid/purchase-orders/:id/cancel` | accountant | Only while nothing was received |
 

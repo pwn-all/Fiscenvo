@@ -365,7 +365,7 @@
 											</div>
 											<span class="small muted">{date(b.date)} · {b.by}</span>
 											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency)}</span>{/each}
-											{#if !b.variances.length}
+											{#if !b.variances.length && !b.hold}
 												<span><span class="badge ok">{t('wf.matched')}</span></span>
 											{:else}
 												{#each b.variances as v, i (i)}

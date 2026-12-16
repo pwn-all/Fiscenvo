@@ -679,6 +679,39 @@ async fn three_way_matching() {
     let b4 = sara.ok("POST", &format!("{po2}/bill"), Some(priced("GP-4", "10.20"))).await;
     assert_eq!(b4["purchase_order"]["bills"][1]["variances"], json!([]), "2% is within the tolerance");
 
+    // An enlarged bill is a different exception, even with expense approvals off and another bill on this order.
+    let revised = format!("{base}/expenses/{bill3}");
+    let release = format!("{po2}/bills/{bill3}/approve");
+    let before = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let stale = find(&before["requests"], "record_id", bill3).unwrap();
+    let mut bill = omar.ok("GET", &revised, None).await;
+    bill["net_amount"] = json!("1030");
+    bill["vat_amount"] = json!("51.50");
+    let mut changed = omar.ok("PUT", &revised, Some(bill)).await;
+    let (status, err) = ceo.call("POST", &release, Some(json!({"updated_at":stale["updated_at"]}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed")));
+    let waiting = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let now = find(&waiting["requests"], "record_id", bill3).unwrap();
+    assert_eq!(num(&now["amount_aed"]), Decimal::new(108150, 2));
+    assert_eq!(num(&now["variances"][0]["actual"]), Decimal::from(1030));
+    ceo.ok("POST", &release, Some(json!({"updated_at":now["updated_at"]}))).await;
+    changed["net_amount"] = json!("1100");
+    changed["vat_amount"] = json!("55");
+    omar.ok("PUT", &revised, Some(changed)).await;
+    let row = ceo.ok("GET", &due, None).await;
+    assert_eq!(find(&row["bills"], "id", bill3).unwrap()["state"], "on_hold");
+    let p = ceo.ok("GET", &po2, None).await;
+    assert_eq!(p["bills"][0]["hold"], "pending");
+    assert_eq!(num(&p["bills"][0]["variances"][0]["actual"]), Decimal::from(1100));
+    // A formerly compliant bill also acquires a hold when edited above the tolerance.
+    let bill4 = b4["expense"]["id"].as_str().unwrap();
+    let edit4 = format!("{base}/expenses/{bill4}");
+    let mut matched = omar.ok("GET", &edit4, None).await;
+    matched["net_amount"] = json!("103");
+    matched["vat_amount"] = json!("5.15");
+    omar.ok("PUT", &edit4, Some(matched)).await;
+    assert_eq!(find(&ceo.ok("GET", &due, None).await["bills"], "id", bill4).unwrap()["state"], "on_hold");
+
     // (4) Approving the exception releases it for payment; the decision stays traceable.
     let queue = ceo.ok("GET", &format!("{base}/approvals"), None).await;
     let req = find(&queue["requests"], "record_id", &held).expect("queued").clone();

@@ -42,7 +42,8 @@ pub struct Submitted {
     /// What the queue shows: the customer, the supplier, the memo.
     pub label: String,
     pub amount_aed: Decimal,
-    /// The record's `updated_at` when it was submitted: a record changed since is submitted again.
+    /// The record's `updated_at` on submission. A bill uses its matching details instead:
+    /// settling part or approving the expense changes its timestamp without changing the order match.
     pub version: String,
     /// An invoice's reason to go past its customer's credit, given by an owner or admin when submitting it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,7 +237,7 @@ pub async fn latest(st: &AppState, ctx: &CompanyCtx, kinds: &[&str]) -> AppResul
     let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON (r.record_id) {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.kind = ANY($2) \
-         ORDER BY r.record_id, r.created_at DESC"
+         ORDER BY r.record_id, r.created_at DESC, r.id DESC"
     )))
     .bind(ctx.id)
     .bind(&kinds)
@@ -250,7 +251,7 @@ pub async fn state_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid)
     let kinds: &[&str] = if kind == "invoice" { &["invoice", "credit_note"] } else { &[kind] };
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.record_id = $2 AND r.kind = ANY($3) \
-         ORDER BY r.created_at DESC LIMIT 1"
+         ORDER BY r.created_at DESC, r.id DESC LIMIT 1"
     )))
     .bind(ctx.id)
     .bind(record)
@@ -273,9 +274,43 @@ async fn undecided(db: &sqlx::PgPool, company: Uuid, kind: &str) -> AppResult<Ha
     Ok(ids.into_iter().collect())
 }
 
-/// Bills held from payment batches: their matching exception is not approved (pending, or rejected: disputed).
-pub async fn held(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> {
-    undecided(db, company, "bill").await
+/// Only changes to the supplier, bill identity, goods or amounts invalidate matching.
+pub(crate) fn bill_version(d: &crate::expenses::ExpenseData) -> String {
+    let parts: Vec<_> = d
+        .parts()
+        .into_iter()
+        .map(|l| (l.description, l.net_amount.normalize(), l.vat_amount.normalize(), l.treatment))
+        .collect();
+    let basis = (
+        &d.date,
+        &d.document_number,
+        &d.supplier_name,
+        &d.supplier_trn,
+        &d.supplier_country,
+        &d.currency,
+        d.exchange_rate.map(|r| r.normalize()),
+        d.credit_note,
+        d.debit_note,
+        d.due_date.is_some(),
+        parts,
+    );
+    let bytes = serde_json::to_vec(&basis).expect("bill details serialize");
+    format!("bill:{}", crate::crypto::hex(&crate::crypto::sha256(&bytes)))
+}
+
+pub(crate) fn matches_bill(r: &Request, e: &crate::expenses::StoredExpense) -> bool {
+    r.doc.amount_aed == e.data.totals().total_aed
+        && if r.doc.version.starts_with("bill:") {
+            r.doc.version == bill_version(&e.data)
+        } else {
+            // Earlier approvals recorded the purchase timestamp. Keep decided history through settlement,
+            // refuse an outdated pending decision until the bill has been saved and matched again.
+            r.status == "approved" || r.doc.version == rfc3339(e.updated_at)
+        }
+}
+
+pub(crate) fn held(r: Option<&Request>, e: &crate::expenses::StoredExpense) -> bool {
+    r.is_some_and(|r| r.status != "approved" || !matches_bill(r, e))
 }
 
 /// Journals that do not post: waiting for approval, or rejected.
@@ -334,7 +369,7 @@ pub async fn gate_po(st: &AppState, ctx: &CompanyCtx, po: &purchasing::Po) -> Ap
         return Ok(false);
     }
     let version = rfc3339(po.updated_at);
-    let latest = latest_of(st, ctx, "purchase_order", po.id).await?;
+    let latest = latest_of(&st.db, ctx, "purchase_order", po.id).await?;
     if latest.is_some_and(|r| r.status == "approved" && r.doc.version == version) {
         return Ok(false);
     }
@@ -348,15 +383,20 @@ pub async fn gate_po(st: &AppState, ctx: &CompanyCtx, po: &purchasing::Po) -> Ap
     Ok(true)
 }
 
-async fn latest_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid) -> AppResult<Option<Request>> {
+pub(crate) async fn latest_of(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    kind: &str,
+    record: Uuid,
+) -> AppResult<Option<Request>> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.kind = $2 AND r.record_id = $3 \
-         ORDER BY r.created_at DESC LIMIT 1"
+         ORDER BY r.created_at DESC, r.id DESC LIMIT 1"
     )))
     .bind(ctx.id)
     .bind(kind)
     .bind(record)
-    .fetch_optional(&st.db)
+    .fetch_optional(db)
     .await?;
     row.map(|r| decode(ctx, &r)).transpose()
 }
@@ -419,7 +459,7 @@ async fn decide_locked(
     let not_pending = || AppError::conflict("not_pending", "This is not waiting for approval");
     let mut r = None;
     for k in kinds {
-        r = r.or(latest_of(st, ctx, k, record).await?);
+        r = r.or(latest_of(&st.db, ctx, k, record).await?);
     }
     let mut r = r.ok_or_else(not_pending)?;
     // A held bill that was rejected stays held (disputed) and can still be approved later.
@@ -440,6 +480,9 @@ async fn decide_locked(
         e.text("comment", comment.as_deref().unwrap_or(""), 1, 500);
     }
     e.finish()?;
+    if r.kind == "bill" && req.updated_at.is_none() {
+        return Err(AppError::field("updated_at", "required"));
+    }
     let reviewed = v::version(&req.updated_at)?.unwrap_or(r.updated_at);
     if reviewed != r.updated_at {
         return Err(changed_request());
@@ -488,6 +531,13 @@ async fn decide_locked(
         let mut tx = ctx.begin(&st.db).await?;
         if matches!(r.kind.as_str(), "invoice" | "credit_note") {
             check_draft(&mut tx, ctx, record, &r.doc).await?;
+        } else if r.kind == "bill" {
+            let bill = crate::expenses::load_locked(&mut tx, ctx, record, false).await?;
+            // A rejected request can be released later, but never after a new revision superseded it.
+            let latest = latest_of(&mut *tx, ctx, "bill", record).await?;
+            if !matches_bill(&r, &bill) || latest.is_none_or(|current| current.id != r.id) {
+                return Err(changed_request());
+            }
         }
         r.finish(&mut tx, ctx, approve).await?;
         tx.commit().await?;
@@ -574,6 +624,8 @@ pub async fn queue(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
            WHEN 'purchase_order' THEN EXISTS (SELECT 1 FROM purchase_orders p WHERE p.id = r.record_id AND p.status = 'draft') \
            WHEN 'journal' THEN EXISTS (SELECT 1 FROM journals j WHERE j.id = r.record_id) \
            WHEN 'bill' THEN EXISTS (SELECT 1 FROM expenses e WHERE e.id = r.record_id AND e.deleted_at IS NULL) \
+             AND NOT EXISTS (SELECT 1 FROM approval_requests newer WHERE newer.company_id = r.company_id \
+               AND newer.kind = r.kind AND newer.record_id = r.record_id AND (newer.created_at, newer.id) > (r.created_at, r.id)) \
            WHEN 'dd_collection' THEN EXISTS (SELECT 1 FROM dd_collections c WHERE c.id = r.record_id \
              AND c.status = 'pending_approval') \
            ELSE EXISTS (SELECT 1 FROM invoices i WHERE i.id = r.record_id AND i.status = 'draft' AND i.deleted_at IS NULL) \

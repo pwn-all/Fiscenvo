@@ -78,7 +78,7 @@ async fn order_billed_in_parts_with_matching_and_approvals() {
     assert_eq!((t.get("1200"), t.get("2000")), (dec("1000"), dec("-1106.18")));
     let held = b3["expense"]["id"].as_str().unwrap().to_string();
     let decided = sara
-        .post(&format!("{po}/bills/{held}/reject"), json!({ "comment": "5 units not delivered: credit note asked" }))
+        .post(&format!("{po}/bills/{held}/reject"), json!({ "comment": "5 units not delivered: credit note asked", "updated_at": b3["purchase_order"]["bills"][2]["hold_request"]["updated_at"] }))
         .await;
     assert_eq!(decided["status"], "rejected", "rejected keeps it held (disputed)");
 

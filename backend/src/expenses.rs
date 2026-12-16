@@ -2212,7 +2212,11 @@ pub async fn update(
         let kept = data.capitalize && approval.is_none();
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
+    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data).await?;
     tx.commit().await?;
+    if let Some(doc) = matched {
+        crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
+    }
     ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
     crate::rules::emit(&st, ctx.id, "expense", id, "updated", &fields_changed, &[]).await;
     let was_pending = e.approval.as_deref() == Some("pending");

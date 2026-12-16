@@ -1312,16 +1312,140 @@ pub async fn claim_bill(
     if found.is_empty() {
         return Ok(false);
     }
+    submit_bill(db, ctx, po, expense.id, &expense.data, found).await?;
+    Ok(true)
+}
+
+async fn submit_bill(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    po: &Po,
+    expense_id: Uuid,
+    data: &ExpenseData,
+    variances: Vec<Variance>,
+) -> AppResult<crate::approvals::Submitted> {
     let doc = crate::approvals::Submitted {
         label: format!("{} · {}", po.number, po.doc.input.supplier.name),
-        amount_aed: expense.data.totals().total_aed,
-        version: rfc3339(expense.updated_at),
+        amount_aed: data.totals().total_aed,
+        version: crate::approvals::bill_version(data),
         parent: Some(po.id),
-        variances: found,
+        variances,
         ..Default::default()
     };
-    crate::approvals::submit(db, ctx, "bill", expense.id, &doc).await?;
-    Ok(true)
+    crate::approvals::submit(db, ctx, "bill", expense_id, &doc).await?;
+    Ok(doc)
+}
+
+/// Find a previously billed order. Only its last bill has a plaintext link, so check the sealed
+/// lists too. Start with the known parent or last bill. Do not truncate to the most recent orders.
+async fn order_for_bill(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    parent: Option<Uuid>,
+) -> AppResult<Option<Po>> {
+    use futures_util::TryStreamExt;
+    let mut rows = sqlx::query(
+        "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders \
+         WHERE company_id = $1 AND ($3::uuid IS NULL OR id = $3) \
+         AND (expense_id = $2 OR status IN ('partially_billed','billed')) \
+         ORDER BY (expense_id = $2) DESC NULLS LAST, created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .bind(parent)
+    .fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        let po = decode(ctx, &row)?;
+        if po.doc.bills.iter().any(|b| b.expense_id == id) {
+            return Ok(Some(po));
+        }
+    }
+    Ok(None)
+}
+
+/// Match the edited purchase while its row is locked. The original quantities still clear the same
+/// receipts. Only this bill's money and its decision change, never quantities on later bills.
+pub(crate) async fn rematch(
+    st: &AppState,
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    old: &StoredExpense,
+    data: &ExpenseData,
+) -> AppResult<Option<crate::approvals::Submitted>> {
+    let latest = crate::approvals::latest_of(&mut *db, ctx, "bill", old.id).await?;
+    let version = crate::approvals::bill_version(data);
+    if crate::approvals::bill_version(&old.data) == version
+        && latest.as_ref().is_none_or(|r| crate::approvals::matches_bill(r, old))
+    {
+        return Ok(None);
+    }
+    let parent = latest.as_ref().and_then(|r| r.doc.parent);
+    let Some(mut po) = order_for_bill(db, ctx, old.id, parent).await? else {
+        return if latest.is_some() {
+            Err(AppError::conflict("purchase_order_changed", "Reload the purchase order before editing this bill"))
+        } else {
+            Ok(None)
+        };
+    };
+    expenses::lock_unbatched(db, ctx, &[old.id]).await?;
+    if data.currency != po.doc.input.currency
+        || data.credit_note
+        || (old.data.due_date.is_some() && data.due_date.is_none())
+        || data.category == "supplier_advance"
+        || v::fold(&old.data.supplier_name) != v::fold(&data.supplier_name)
+        || data.supplier_trn != old.data.supplier_trn
+    {
+        return Err(AppError::conflict(
+            "linked_bill",
+            "Keep the original supplier, currency and bill type for this purchase order",
+        ));
+    }
+
+    let pos = po.doc.bills.iter().position(|b| b.expense_id == old.id).expect("bill on this order");
+    let mut lines = po.doc.input.lines.clone();
+    for line in &mut lines {
+        line.billed = Decimal::ZERO;
+    }
+    for prev in &po.doc.bills[..pos] {
+        for b in &prev.lines {
+            if let Some(l) = lines.get_mut(b.line) {
+                l.billed += b.quantity;
+            }
+        }
+    }
+    let bill = &mut po.doc.bills[pos];
+    let parts = data.parts();
+    let before = old.data.parts();
+    let mut unordered = Vec::new();
+    if parts.len() == bill.lines.len()
+        && before.len() == bill.lines.len()
+        && (parts.len() == 1
+            || (bill.lines.iter().zip(&before).all(|(b, l)| b.net == l.net_amount)
+                && parts.iter().zip(&before).all(|(p, old)| p.description == old.description)))
+    {
+        for (b, p) in bill.lines.iter_mut().zip(parts) {
+            if b.net != p.net_amount {
+                b.net = p.net_amount;
+                b.unit_price = b.net.checked_div(b.quantity).map_or(b.net, |x| x.round_dp(4));
+            }
+        }
+    } else {
+        // A regrouped supplier invoice does not identify which order line each new amount covers.
+        // Show those amounts for review instead of assigning them by guesswork.
+        unordered.extend(parts.into_iter().map(|p| p.net_amount));
+    }
+    let matching = settings(st, ctx).await?.matching;
+    let found = variances(&lines, &bill.lines, &matching, &unordered);
+    bill.variances.clone_from(&found);
+    bill.document_number.clone_from(&data.document_number);
+    bill.date.clone_from(&data.date);
+    save_in(db, ctx, &mut po).await?;
+    // A prior exception, including a dispute, cannot be released by the person editing the bill.
+    if found.is_empty() && latest.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(submit_bill(db, ctx, &po, old.id, data, found).await?))
 }
 
 /// Once the bill is committed: the stock receipts it clears move onto the purchase once the purchase is in the books
@@ -1355,7 +1479,7 @@ async fn link_stock(st: &AppState, ctx: &CompanyCtx, po: &Po, expense_id: Uuid) 
 /// The order with the approval state of each bill held by its matching (`hold`: pending, approved or rejected).
 pub async fn with_holds(st: &AppState, ctx: &CompanyCtx, po: &Po) -> AppResult<Value> {
     let mut out = po.to_json();
-    if po.doc.bills.iter().any(|b| !b.variances.is_empty()) {
+    if !po.doc.bills.is_empty() {
         let states = crate::approvals::latest(st, ctx, &["bill"]).await?;
         if let Some(bills) = out["bills"].as_array_mut() {
             for b in bills {
