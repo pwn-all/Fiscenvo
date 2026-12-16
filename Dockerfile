@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # 1. Build the PWA
-FROM node:22-alpine AS web
+FROM public.ecr.aws/docker/library/node:22-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -9,7 +9,7 @@ COPY web/ ./
 RUN npm run build
 
 # 2. Build the server
-FROM rust:1-slim-bookworm AS server
+FROM public.ecr.aws/docker/library/rust:1-slim-bookworm AS server
 WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src

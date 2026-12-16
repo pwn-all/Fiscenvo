@@ -30,7 +30,7 @@ fetch() {
   shift 2
   for url in "$@"; do
     if [ ! -f "$f" ]; then
-      curl -fsSL --retry 5 -o "$f.tmp" "$url" 2>/dev/null || { rm -f "$f.tmp"; continue; }
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$f.tmp" "$url" || { rm -f "$f.tmp"; continue; }
       mv "$f.tmp" "$f"
     fi
     if echo "$sum  $f" | sha256sum -c --quiet - >/dev/null 2>&1; then return; fi
@@ -41,7 +41,8 @@ fetch() {
 }
 unpack() { [ -d "$CACHE/$2" ] || { rm -rf "$CACHE/$2.tmp" && unzip -q "$CACHE/$1" -d "$CACHE/$2.tmp" && mv "$CACHE/$2.tmp" "$CACHE/$2"; }; }
 fetch saxon.jar 491d8edf4ec811d15c2b2417b007218b9b938f15e4dfbad004025beb4e70e960 \
-  "https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar"
+  "https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar" \
+  "https://maven-central.storage-download.googleapis.com/maven2/net/sf/saxon/Saxon-HE/10.9/Saxon-HE-10.9.jar"
 fetch ubl.zip 60b80d76394a8a2add90723ecb8e0e2e9d826775de9749df37a72d60703f86ed \
   "https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.zip"
 unpack ubl.zip ubl
