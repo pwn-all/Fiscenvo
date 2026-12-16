@@ -336,9 +336,10 @@ What Fiscenvo does:
 - **Which units count** (CD 42/2018 Arts. 2–3): a range tied to a receipt covers only units from that
   receipt. Enter the actual date of application. A later date does not cover an earlier release.
   Imported designated goods must already be marked before import. A release follows its batches
-  or serials and bins from dispatch through arrival. A domestic
-  sale draws on the stock at the selling location, so selling units already released needs no further
-  stamps. An unrelated receipt, a sale before arrival or stock elsewhere cannot use that release.
+  or serials and bins from dispatch through arrival. A domestic sale draws on the stock at the
+  selling location, so selling units already released needs no further stamps. The same applies
+  to a returned batch on any invoice the credit note names. An unrelated receipt, a sale before
+  arrival or stock elsewhere cannot use that release.
   When stock shares a bin without distinct lot codes, the check counts separate receipts before
   relying on earlier releases. Use batch or serial tracking to distinguish the packs.
 

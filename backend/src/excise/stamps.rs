@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 struct Leg {
     order: (Date, u8, Uuid),
-    from: Option<Place>,
+    from: Vec<Place>,
     to: Option<Place>,
     quantity: Decimal,
     market: bool,
@@ -24,25 +24,29 @@ fn parts(lines: &[LotLine], qty: Decimal) -> impl Iterator<Item = LotLine> + '_ 
 // The transfer itself holds the units in transit, and the original invoice holds units sold.
 type Units = Vec<(Option<Uuid>, Decimal)>;
 
-fn take(pool: &mut Units, mut quantity: Decimal, market: bool) -> Units {
+fn take(places: &mut HashMap<Place, Units>, from: &[Place], mut quantity: Decimal, market: bool) -> Units {
     let mut out = Vec::new();
-    // When unrelated receipts share a bin and no finer lot was recorded, only
-    // rely on an earlier release for the units that can be traced to it.
+    // In a shared bin a release starts with uncounted units. A non-market move
+    // starts with counted units, so it leaves no unsupported cover behind.
     for counted in [!market, market] {
-        for (origin, qty) in pool.iter_mut().filter(|(id, _)| id.is_none() == counted) {
-            if quantity.is_zero() {
-                break;
+        for place in from {
+            let Some(pool) = places.get_mut(place) else { continue };
+            for (origin, qty) in pool.iter_mut().filter(|(id, _)| id.is_none() == counted) {
+                if quantity.is_zero() {
+                    break;
+                }
+                let n = quantity.min(*qty);
+                out.push((*origin, n));
+                *qty -= n;
+                quantity -= n;
             }
-            let n = quantity.min(*qty);
-            out.push((*origin, n));
-            *qty -= n;
-            quantity -= n;
+            pool.retain(|(_, qty)| *qty > Decimal::ZERO);
+            if quantity.is_zero() {
+                return out;
+            }
         }
     }
-    pool.retain(|(_, qty)| *qty > Decimal::ZERO);
-    if quantity > Decimal::ZERO {
-        out.push((Some(Uuid::nil()), quantity));
-    }
+    out.push((Some(Uuid::nil()), quantity));
     out
 }
 
@@ -66,7 +70,7 @@ pub(super) fn shortage(
             let to = (d.quantity > Decimal::ZERO).then(|| (loc, if moved { d.to_bin.clone() } else { l.bin }, l.lot));
             legs.push(Leg {
                 order: (day, if from.is_none() { 0 } else { 1 }, m.id),
-                from,
+                from: from.into_iter().collect(),
                 to,
                 quantity: l.quantity,
                 market: false,
@@ -87,7 +91,7 @@ pub(super) fn shortage(
                 let transit = (id, line.to_bin.clone(), l.lot.clone());
                 legs.push(Leg {
                     order: (sent, 1, id),
-                    from: Some((from, l.bin, l.lot.clone())),
+                    from: vec![(from, l.bin, l.lot.clone())],
                     to: Some(transit.clone()),
                     quantity: l.quantity,
                     market,
@@ -95,7 +99,7 @@ pub(super) fn shortage(
                 if let Some(day) = d.received_date.as_deref().and_then(parse_date) {
                     legs.push(Leg {
                         order: (day, 1, id),
-                        from: Some(transit),
+                        from: vec![transit],
                         to: Some((to, line.to_bin.clone(), l.lot)),
                         quantity: l.quantity,
                         market: false,
@@ -113,14 +117,16 @@ pub(super) fn shortage(
         let Some(day) = parse_date(&doc.issue_date) else { continue };
         let loc = doc.location_id.unwrap_or(main);
         let returned = s.kind == "credit_note";
-        let original = doc.credit_note.as_ref().and_then(|n| n.original_invoice_id);
+        let sales = crate::invoices::credits::references(s);
         for line in doc.lines.iter().filter(|l| l.item_id == Some(item)) {
             for l in parts(&line.lots, line.quantity) {
                 let at = (loc, l.bin, l.lot.clone());
                 let (from, to) = if returned {
-                    (original.map(|id| (id, None, l.lot)), Some(at))
+                    // A combined credit can return units of a second invoice. Only draw
+                    // from the named sales and the same batch or serial, once per unit.
+                    (sales.iter().map(|id| (*id, None, l.lot.clone())).collect(), Some(at))
                 } else {
-                    (Some(at), Some((s.id, None, l.lot)))
+                    (vec![at], Some((s.id, None, l.lot)))
                 };
                 legs.push(Leg {
                     order: (day, if returned { 3 } else { 2 }, s.id),
@@ -141,9 +147,10 @@ pub(super) fn shortage(
     let mut available = HashMap::<Option<Uuid>, Decimal>::new();
     let mut short = Decimal::ZERO;
     for e in legs {
-        let units = match e.from {
-            Some(from) => take(places.entry(from).or_default(), e.quantity, e.market),
-            None => vec![(Some(e.order.2), e.quantity)],
+        let units = if e.from.is_empty() {
+            vec![(Some(e.order.2), e.quantity)]
+        } else {
+            take(&mut places, &e.from, e.quantity, e.market)
         };
         if e.market {
             // The mark must already be on the goods. A range applied later

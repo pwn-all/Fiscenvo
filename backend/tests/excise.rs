@@ -1268,15 +1268,20 @@ async fn stockpile_and_accepted_sugar_evidence() {
 /// A release and a mainland sale consume one stamp only when they move the same pack.
 #[tokio::test]
 async fn stamp_coverage_follows_the_released_batch() {
-    check_released_batch(false).await
+    check_released_batch(false, false).await
 }
 
 #[tokio::test]
 async fn stamp_coverage_starts_on_the_application_day() {
-    check_released_batch(true).await
+    check_released_batch(true, false).await
 }
 
-async fn check_released_batch(with_later_stamps: bool) {
+#[tokio::test]
+async fn a_combined_return_keeps_stamp_coverage_for_each_named_batch() {
+    check_released_batch(true, true).await
+}
+
+async fn check_released_batch(with_later_stamps: bool, with_return: bool) {
     let Some((mut ceo, base, main, zone)) = stamp_company().await else { return };
     let goods = ceo.ok("POST",&format!("{base}/items"),Some(json!({
         "name":"Falcon Gold","sku":"FG","item_type":"G","unit_code":"H87","price":"30","hs_code":"240220",
@@ -1322,7 +1327,7 @@ async fn check_released_batch(with_later_stamps: bool) {
         let range = json!({"item_id":item,"movement_id":b,"date":"2026-01-07","first":"AE101","last":"AE200"});
         ceo.ok("POST", &stamps, Some(range)).await;
     }
-    let mut sell = async |name: &str, day: &str| {
+    let sell = async |ceo: &mut Browser, name: &str, day: &str| {
         let invoice = ceo
             .ok(
                 "POST",
@@ -1336,13 +1341,29 @@ async fn check_released_batch(with_later_stamps: bool) {
             .await;
         ceo.call("POST", &format!("{base}/invoices/{}/issue", invoice["id"].as_str().unwrap()), None).await
     };
-    let (status, err) = sell("B", "2026-01-06").await;
+    let (status, err) = sell(&mut ceo, "B", "2026-01-06").await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stamps_missing")));
-    let (status, _) = sell("A", "2026-01-06").await;
+    let (status, first) = sell(&mut ceo, "A", "2026-01-06").await;
     assert!(status.is_success(), "the transfer already counted the stamps on batch A");
     if with_later_stamps {
-        let (status, _) = sell("B", "2026-01-07").await;
+        let (status, second) = sell(&mut ceo, "B", "2026-01-07").await;
         assert!(status.is_success());
+        if with_return {
+            let from = format!("{base}/invoices/{}/credit-note", first["id"].as_str().unwrap());
+            let mut note = ceo.ok("POST", &from, None).await;
+            let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+            note["issue_date"] = json!("2026-01-08");
+            note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+            note["credit_note"]["references"] = json!([{"invoice_id":second["id"]}]);
+            note["lines"][0]["quantity"] = json!("200");
+            note["lines"][0]["lots"] = json!([{"lot":"A","quantity":"100"},{"lot":"B","quantity":"100"}]);
+            ceo.ok("PUT", &path, Some(note)).await;
+            ceo.ok("POST", &format!("{path}/issue"), None).await;
+            for batch in ["A", "B"] {
+                let (status, code) = sell(&mut ceo, batch, "2026-01-09").await;
+                assert!(status.is_success(), "the original sale already counted {batch}: {}", code["error"]);
+            }
+        }
     }
 }
 

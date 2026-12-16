@@ -98,7 +98,7 @@ fn external_value(s: &mut Stored) -> AppResult<()> {
     Ok(())
 }
 
-fn references(s: &Stored) -> Vec<Uuid> {
+pub(crate) fn references(s: &Stored) -> Vec<Uuid> {
     let Some(c) = s.doc.input.credit_note.as_ref().filter(|_| s.doc.input.credit()) else { return Vec::new() };
     c.original_invoice_id.into_iter().chain(c.references.iter().filter_map(|r| r.invoice_id)).collect()
 }
