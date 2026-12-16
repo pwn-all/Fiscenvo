@@ -85,5 +85,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.totp_first': 'قم بتشغيل تطبيق المصادقة أولاً (الإعدادات → الأمان): لا تعمل مفاتيح المرور إلا على العنوان الذي تم إنشاؤها من أجله.',
 	'v.domain_required': 'استخدم اسم نطاق، وليس عنوان IP أو localhost',
 	'v.no_network_name': 'لا يمكن استخدام اسم هذا الكمبيوتر على الشبكة',
-	'err.invitation_required': 'New accounts here need an invitation. Ask the owner to invite you from Team, then open the invitation link.'
+	'err.invitation_required': 'تتطلب الحسابات الجديدة هنا دعوة. اطلب من المالك دعوتك من صفحة «الفريق»، ثم افتح رابط الدعوة.'
 };

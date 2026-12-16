@@ -12736,4 +12736,11 @@ export const es: Record<string, string> = {
   "rcv.supplied_on": "suministrado el {date}",
   "lg.acct.1160": "Compensación de mercado",
   "inberr.too_large": "No se ha importado: la copia del proveedor es demasiado grande o no contiene texto. Ábrala en el sistema del proveedor.",
+  "err.tax_group_member": "Este período impositivo corresponde a uno de los del grupo fiscal: es la sociedad matriz la que presenta la declaración del grupo, no esta empresa.",
+  "err.invitation_required": "Las nuevas cuentas aquí requieren una invitación. Pida al propietario que le invite desde «Equipo» y, a continuación, abra el enlace de invitación.",
+  "sev.user.totp_failed": "Contraseña correcta, código de autenticación incorrecto",
+  "cl.close_q": "¿Cerrar los libros hasta el {date}?",
+  "cl.close_body": "A partir de ese momento, no se podrá añadir, modificar ni eliminar en ningún módulo ningún dato con fecha igual o anterior a {date}. Solo el propietario podrá volver a abrir los libros, indicando el motivo.",
+  "chk.ct_tax_group_member": "Este período impositivo corresponde a uno de los del grupo fiscal: la sociedad matriz presenta la declaración del grupo bajo Impuestos → Grupo fiscal. Esta declaración solo contiene las respuestas que el grupo consulta; no está aprobada ni presentada (art. 40, apartado 4, de la Ley del Impuesto de Sociedades).",
+  "chk.ct_tax_group_not_filed": "La última declaración de un grupo fiscal al que pertenecía esta empresa no figura como presentada: las pérdidas que se dedujeron del grupo proceden de una declaración de grupo anterior, o tal y como se declaró. Marque la declaración de grupo como presentada.",
 };
