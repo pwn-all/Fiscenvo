@@ -52,6 +52,8 @@
 	const base = $derived(`/api/companies/${cid}/filings/${kind}/${start}`);
 
 	let f = $state<Filing | null>(null);
+	let periodEnd = $derived(f?.reporting_end ?? f?.period_end ?? '');
+	let periodOpen = $derived(periodEnd >= uaeToday());
 	let error = $state('');
 	let busy = $state<string | false>(false);
 	// EX203D rows of an excise return (box 5).
@@ -345,6 +347,7 @@
 		filedErrors = {};
 		if (!filed.reference.trim()) filedErrors.reference = 'required';
 		if (!isDate(filed.filed_at)) filedErrors.filed_at = 'invalid_date';
+		else if (filed.filed_at <= periodEnd || filed.filed_at > uaeToday()) filedErrors.filed_at = 'out_of_range';
 		if (filed.paid_at && !isDate(filed.paid_at)) filedErrors.paid_at = 'invalid_date';
 		if (Object.keys(filedErrors).length) return;
 		const done = await act(
@@ -451,7 +454,7 @@
 					<span class="small muted">{answer.status === 'filed' ? t('ig.answer_hint') : t('ig.answer_reopen')}</span>
 					{#if isAdmin() && answer.status === 'filed'}
 						<div>
-							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy}>
+							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy || periodOpen}>
 								<Icon name="check" size={16} />{t('ig.answer_confirm')}
 							</button>
 						</div>
@@ -756,12 +759,12 @@
 						</button>
 					{/if}
 					{#if isAdmin() && f.status === 'approved' && provider === 'http'}
-						<button class="btn primary" onclick={submit} disabled={!!busy || f.changed_since_approval}>
+						<button class="btn primary" onclick={submit} disabled={!!busy || f.changed_since_approval || periodOpen}>
 							<Icon name="send" size={18} />{t('fw.submit')}
 						</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy}>{t('fw.mark_filed')}</button>
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
 						<button class="btn ghost" onclick={reopen} disabled={!!busy}>{t('fw.reopen')}</button>
@@ -776,10 +779,13 @@
 						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
 					{/if}
 				</div>
+				{#if isAdmin() && periodOpen && (f.status === 'approved' || f.status === 'submitted')}
+					<p class="muted">{t('fw.period_open', { date: date(periodEnd) })}</p>
+				{/if}
 				{#if isAdmin() && (f.status === 'open' || f.status === 'in_review') && !allConfirmed}
 					<p class="hint" id="approve-hint">{t('fw.approve_hint')}</p>
 				{/if}
-				{#if f.status === 'approved' && provider === 'manual'}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
+				{#if f.status === 'approved' && provider === 'manual' && !periodOpen}<p class="small muted">{t('fw.manual_hint')}</p>{/if}
 			</section>
 		</div>
 	{/if}

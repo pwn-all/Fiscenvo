@@ -22,7 +22,9 @@ What the app does today:
    EmaraTax's offline template and upload that ([EmaraTax offline template](#emaratax-offline-template)). Export JSON,
    CSV, XLSX or XML in EmaraTax box order, each sealed and naming the
    taxpayer and TRN, the period and the software name and version ([Return files](#return-files)), then *Mark as filed* with the FTA
-   reference number. Marking it filed **locks the period**: nothing dated inside it can be added,
+   reference number. Submit or mark a return filed only after its reporting period has ended. Use the actual
+   filing date, up to today in the UAE. For an individual VAT return covering part of a group membership
+   period, use the end of the days reported. Marking it filed **locks the period**: nothing dated inside it can be added,
    edited or deleted.
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set
    *Settings → Tax & filing → Integrator* to `http`. *Submit* then sends the approved figures to

@@ -1445,7 +1445,7 @@ async fn a_restored_vat_group_member_keeps_its_books() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    let mut b = Browser::new(&app(common::later_filings(AppState::new(db.clone(), test_config(url)))));
     b.register("Aisha", &format!("vg-restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", true).await;
     let east = vat_company(&mut b, "Falcon East LLC", "100765432100003", false).await;
@@ -1510,7 +1510,7 @@ async fn a_restored_members_own_return_closes_its_days_only() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
+    let mut b = Browser::new(&app(common::later_filings(AppState::new(db.clone(), test_config(url)))));
     b.register("Aisha", &format!("vg-days-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
     let east = vat_company(&mut b, "Falcon East LLC", "100765432100003", false).await;

@@ -811,3 +811,16 @@ async fn a_purchase_during_submission_preserves_the_receipt_for_confirmation() {
     let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
     assert_eq!(account["entries"], json!([]));
 }
+
+#[tokio::test]
+async fn integrator_cannot_submit_an_unfinished_period() {
+    let Some((mut b, base, _, arrived, release)) = approved_return_with_bridge().await else { return };
+    let year = fiscenvo::filings::today().year() + 1;
+    let path = format!("{base}/filings/vat/{year}-01-01");
+    approve(&mut b, &path).await;
+    release.notify_one();
+    let (status, err) = b.call("POST", &format!("{path}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_not_ended")));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), arrived.notified()).await.is_err());
+    assert_eq!(b.ok("GET", &path, None).await["status"], "approved");
+}

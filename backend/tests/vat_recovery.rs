@@ -1447,7 +1447,7 @@ async fn approve_and_file(b: &mut Browser, base: &str, start: &str) {
         b.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
     }
     b.ok("POST", &format!("{path}/approve"), None).await;
-    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2027-10-20" }))).await;
+    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2028-01-20" }))).await;
 }
 
 fn check_refs(filing: &Value, code: &str) -> Option<(String, Vec<String>)> {

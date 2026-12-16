@@ -745,7 +745,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
     let aware = v::parse_date(&req.aware_on);
     match aware {
         None => e.add("aware_on", "invalid_date"),
-        Some(d) if d > filings::today() => e.add("aware_on", "out_of_range"),
+        Some(d) if d > (st.filing_day)() => e.add("aware_on", "out_of_range"),
         _ => {}
     }
     if req.rows.is_empty() {
@@ -783,7 +783,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
     let assessment_on = req.assessment_on.as_deref().map(str::trim).filter(|x| !x.is_empty());
     match assessment_on.map(v::parse_date) {
         Some(None) => e.add("assessment_on", "invalid_date"),
-        Some(Some(d)) if d > filings::today() || !req.audit_notified => e.add("assessment_on", "out_of_range"),
+        Some(Some(d)) if d > (st.filing_day)() || !req.audit_notified => e.add("assessment_on", "out_of_range"),
         _ => {}
     }
     e.finish()?;
@@ -970,7 +970,7 @@ async fn submit(
     match on {
         None => e.add("submitted_on", "invalid_date"),
         // Before 28 June 2021 the 2017 penalty schedule applied, which `penalty` does not model.
-        Some(x) if x > filings::today() || x < d.aware_on || x < crate::tax_account::RULE_2021 => {
+        Some(x) if x > (st.filing_day)() || x < d.aware_on || x < crate::tax_account::RULE_2021 => {
             e.add("submitted_on", "out_of_range")
         }
         _ => {}

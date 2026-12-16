@@ -791,6 +791,7 @@ export const en = {
 	'fw.export_csv': 'Export CSV',
 	'fw.submit': 'Submit to tax integrator',
 	'fw.submitted_toast': 'Sent to your tax integrator',
+	'fw.period_open': 'You can file after the reporting period ends on {date}.',
 	'fw.mark_filed': 'Mark as filed',
 	'fw.reference': 'FTA reference number',
 	'fw.filed_at': 'Filed on',

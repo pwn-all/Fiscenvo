@@ -1849,7 +1849,9 @@ your auditor the public key from **Settings → Preferences → Signing key for 
 hosted service also prove who made them; a signature of your own installation proves the file is unchanged since
 it was exported.
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
-   date filed and, if paid, the date paid. If the books changed after approval, Fiscenvo refuses unless you
+   date filed and, if paid, the date paid. You can prepare a return early. Submit it or mark it filed after the
+   reporting period ends. The filing date must follow that period and be no later than today in the UAE.
+   If the books changed after approval, Fiscenvo refuses unless you
    tick that the approved figures were filed on EmaraTax; the changes then go into a later return. While a
    return is being marked filed, nothing new can be recorded in its period.
 

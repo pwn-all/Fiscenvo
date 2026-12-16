@@ -14,13 +14,17 @@ use serde_json::{Value, json};
 const PW: &str = "correct horse battery staple";
 
 async fn setup(profile_extra: Value) -> Option<(Router, Browser, String)> {
+    setup_with(profile_extra, std::convert::identity).await
+}
+
+async fn setup_with(profile_extra: Value, clock: fn(AppState) -> AppState) -> Option<(Router, Browser, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(clock(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
     owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;
@@ -261,7 +265,7 @@ async fn bad_debt_relief_follows_article_64() {
 /// the bad debt written off: refused once the recovery's return is filed, as cancelling a release is (Art. 64).
 #[tokio::test]
 async fn a_backdated_retention_release_keeps_a_filed_bad_debt_recovery() {
-    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let Some((_, mut owner, base)) = setup_with(json!({}), common::later_filings).await else { return };
     let oasis = customer(&mut owner, &base, json!({})).await;
     // 10,000 + 500 supplied on 10 January, 1,000 of it withheld as retention.
     let mut body = invoice(&oasis, "2026-01-10", json!([line("Fit-out", "S", "10000", "S")]));
@@ -1192,4 +1196,28 @@ async fn faf_foreign_line_vat_adds_to_the_category_total() {
         .filter_map(|l| l.split(',').nth(12))
         .collect();
     assert_eq!(tax, ["0.51", "0.50"]);
+}
+
+#[tokio::test]
+async fn an_open_period_cannot_be_filed_and_past_periods_need_a_real_filing_day() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let today = fiscenvo::filings::today();
+    let start = format!("{}-01-01", today.year() + 1);
+    let current = format!("{base}/filings/vat/{start}");
+    let past = format!("{base}/filings/vat/2026-01-01");
+    for path in [&past, &current] {
+        for item in fiscenvo::filings::VAT_CHECKLIST {
+            b.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item}))).await;
+        }
+        b.ok("POST", &format!("{path}/approve"), None).await;
+    }
+    let body = |day: &str| Some(json!({"reference":"Receipt","filed_at":day}));
+    let (status, err) = b.call("POST", &format!("{current}/mark-filed"), body(&today.to_string())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_not_ended")));
+    for day in ["2026-03-31".to_string(), today.next_day().unwrap().to_string()] {
+        let res = b.call("POST", &format!("{past}/mark-filed"), body(&day)).await;
+        assert_eq!(field(&res, "filed_at").as_deref(), Some("out_of_range"));
+    }
+    let filed = b.ok("POST", &format!("{past}/mark-filed"), body("2026-04-01")).await;
+    assert_eq!(filed["status"], "filed");
 }

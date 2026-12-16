@@ -21,7 +21,7 @@ async fn setup(vat_registered: bool) -> Option<(Router, Browser, String, String)
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
     owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;

@@ -496,7 +496,7 @@ async fn representative_files_outside_supplies_and_locks_both_members() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let mut b = Browser::new(&app);
     let run = uuid::Uuid::now_v7();
     b.register("Owner", &format!("vat-{run}@falcon.ae"), PW).await;
@@ -929,7 +929,8 @@ async fn a_member_joining_on_a_day_the_fta_set_brings_only_its_days() {
         "{}",
         r["vat"]
     );
-    file(&mut b, &own, "2027-01-20").await;
+    // The quarter is still open, but East's own period ended on 14 November.
+    file(&mut b, &own, "2026-11-15").await;
     let r = b.ok("GET", &q4, None).await;
     assert_eq!(adjustment(&r), "-600.00", "East's own filed return decides only its own days: {}", r["vat"]);
     // Its own return filed closes its own days only: the group's are open until the group's return is filed.
@@ -1849,7 +1850,7 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
@@ -2955,7 +2956,7 @@ async fn a_members_group_days_from_joining_to_leaving() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;

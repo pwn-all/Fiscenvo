@@ -5847,6 +5847,25 @@ fn rd_claim_in_time(f: &Ctx, on: Date) -> AppResult<()> {
     Ok(())
 }
 
+/// Drafts and approvals can be prepared early. Only a completed reporting
+/// window can be sent or locked (VAT ER Art. 64, CT Art. 53, Excise ER Art. 18).
+async fn check_filing_day(st: &AppState, ctx: &CompanyCtx, f: &Ctx, day: Date) -> AppResult<()> {
+    let end =
+        if f.kind == "vat" && crate::vat_group::participants(st, ctx, f.period.start, f.period.end).await?.is_none() {
+            Box::pin(own_days(st, ctx, &f.period)).await?.end
+        } else {
+            f.period.end
+        };
+    let now = (st.filing_day)();
+    if end >= now {
+        return Err(AppError::conflict("period_not_ended", "Wait until the reporting period has ended before filing"));
+    }
+    if day <= end || day > now {
+        return Err(AppError::field("filed_at", "out_of_range"));
+    }
+    Ok(())
+}
+
 async fn mark_filed(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -5869,6 +5888,7 @@ async fn mark_filed(
     }
     e.finish()?;
     let filed_on = v::parse_date(&req.filed_at).expect("validated");
+    check_filing_day(&st, &ctx, &f, filed_on).await?;
     rd_claim_in_time(&f, filed_on)?;
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
     // Confirming what an integrator reported (B167): the approved figures must be those it was sent.
@@ -6007,6 +6027,7 @@ async fn submission_payload(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResu
     if !same || f.data.approved.is_none() {
         return Err(AppError::conflict("filing_changed", "Reload the approved return before submitting it"));
     }
+    check_filing_day(st, ctx, f, (st.filing_day)()).await?;
     let rendered = Box::pin(render(st, ctx, f)).await?;
     if rendered["changed_since_approval"] == true {
         return Err(AppError::conflict(
@@ -6223,7 +6244,7 @@ async fn submit(
         ));
     }
     // Sent today: refused before the integrator has it.
-    rd_claim_in_time(&f, today())?;
+    rd_claim_in_time(&f, (st.filing_day)())?;
     let body = Box::pin(submission_payload(&st, &ctx, &f)).await?;
     let sent = f.data.approved.clone();
     // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.
@@ -6250,7 +6271,7 @@ async fn submit(
     let record = |reference: Option<String>| FilingRecord {
         plugin_answer: None,
         reference,
-        filed_at: (outcome == "filed").then(|| today().to_string()),
+        filed_at: (outcome == "filed").then(|| (st.filing_day)().to_string()),
         paid_at: None,
         via: via.clone(),
         message: message.clone(),

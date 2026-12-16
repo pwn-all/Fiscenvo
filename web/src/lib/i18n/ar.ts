@@ -793,6 +793,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'fw.export_csv': 'تصدير CSV',
 	'fw.submit': 'إرسال إلى وسيط التقديم الضريبي',
 	'fw.submitted_toast': 'تم الإرسال إلى وسيط التقديم الضريبي',
+	'fw.period_open': 'You can file after the reporting period ends on {date}.',
 	'fw.mark_filed': 'تحديد كمقدَّم',
 	'fw.reference': 'الرقم المرجعي لدى الهيئة',
 	'fw.filed_at': 'تاريخ التقديم',

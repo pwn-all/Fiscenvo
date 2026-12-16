@@ -150,7 +150,7 @@ async fn amendments_keep_before_and_after() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha Owner", &format!("ceo-{run}@falcon.ae"), PW).await;
@@ -515,7 +515,12 @@ async fn amendments_keep_before_and_after() {
         ceo.ok("POST", &format!("{now}/confirm"), Some(json!({ "item": item }))).await;
     }
     ceo.ok("POST", &format!("{now}/approve"), None).await;
-    ceo.ok("POST", &format!("{now}/mark-filed"), Some(json!({ "reference": "FTA-VAT-NOW", "filed_at": day }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{now}/mark-filed"),
+        Some(json!({ "reference": "FTA-VAT-NOW", "filed_at": (today + time::Duration::days(32)).to_string() })),
+    )
+    .await;
 
     let locked = |(status, err): (StatusCode, Value)| (status, err["error"].as_str().map(str::to_string));
     let want = (StatusCode::CONFLICT, Some("period_locked".to_string()));
@@ -1162,7 +1167,7 @@ async fn reversal_dates_and_overlay_race() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha Owner", &format!("revd-{run}@falcon.ae"), PW).await;
@@ -1214,13 +1219,13 @@ async fn reversal_dates_and_overlay_race() {
     assert_eq!(reversed.0, StatusCode::CREATED, "{}", reversed.1);
     assert_eq!((saved.0, saved.1["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
 
-    // Next month's return is filed early: reversing the van would take next month's depreciation out of it.
+    // Once next month's return has been filed: reversing the van would take next month's depreciation out of it.
     let filing = format!("{base}/filings/vat/{next}");
     for item in fiscenvo::filings::VAT_CHECKLIST {
         ceo.ok("POST", &format!("{filing}/confirm"), Some(json!({ "item": item }))).await;
     }
     ceo.ok("POST", &format!("{filing}/approve"), None).await;
-    let filed = json!({ "reference": "FTA-VAT-N", "filed_at": today.to_string() });
+    let filed = json!({ "reference": "FTA-VAT-N", "filed_at": (next + time::Duration::days(32)).to_string() });
     ceo.ok("POST", &format!("{filing}/mark-filed"), Some(filed)).await;
     let (status, err) = ceo.call("POST", &format!("{l}/fixed-assets/{van_id}/reverse"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
@@ -1237,7 +1242,7 @@ async fn company_with_owner(prefix: &str) -> Option<(Router, common::Inbox, Brow
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
-    let app = app(AppState::new(db, cfg));
+    let app = app(common::later_filings(AppState::new(db, cfg)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     let email = format!("{prefix}-{run}@falcon.ae");
@@ -1528,7 +1533,7 @@ async fn purchase_files_keep_every_version() {
         ceo.ok("POST", &format!("{q4}/confirm"), Some(json!({ "item": item }))).await;
     }
     ceo.ok("POST", &format!("{q4}/approve"), None).await;
-    ceo.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2026-12-01" }))).await;
+    ceo.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2027-01-01" }))).await;
     let (status, err) = put(&mut ceo, Some(&a)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
