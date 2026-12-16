@@ -47,6 +47,30 @@ async fn claim_decision_is_for_the_submission_seen() {
     assert_eq!(d(&saved["total_aed"]), dec("1000"));
 }
 
+#[tokio::test]
+async fn claim_exchange_difference_cannot_enter_a_closed_day() {
+    let Some(mut co) = Co::start("Fatima", profile("Falcon Services LLC", "فالكون للخدمات", TRN_LOGISTICS)).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let day = today();
+    let next = day.next_day().unwrap().to_string();
+    let claim = u.post(&format!("{base}/claims"), json!({})).await;
+    let path = format!("{base}/claims/{}", id(&claim));
+    let receipt = json!({"date":next,"supplier_name":"Taxi","category":"travel","amount":"100",
+        "currency":"USD","exchange_rate":"3.75","tax_exchange_rate":"3.6725"});
+    u.post(&format!("{path}/receipts"), receipt).await;
+    let c = u.post(&format!("{path}/submit"), json!({})).await;
+    u.put(&format!("{base}/ledger/settings"), json!({"books_closed_until":day.to_string()})).await;
+    let err = u
+        .fails(StatusCode::CONFLICT, "POST", &format!("{path}/approve"), Some(json!({"updated_at":c["updated_at"]})))
+        .await;
+    assert_eq!(err["error"], "period_locked");
+    assert_eq!(u.get(&path).await["status"], "submitted");
+}
+
 fn line(desc: &str, qty: &str, price: &str, tax: &str) -> Value {
     let mut l = json!({ "description": desc, "item_type": "S", "quantity": qty, "unit_code": "C62", "unit_price": price,
                         "tax_category": tax });

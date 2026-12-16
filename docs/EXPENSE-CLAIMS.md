@@ -158,8 +158,8 @@ New account **2210 Employee reimbursements payable** (liability).
   tax invoice in another currency is booked at the rate the invoice states, so its VAT matches the
   invoice and the return. The difference is an exchange difference owed to the claimant too: Dr
   **7300 Exchange differences**, Cr 2210, or the other way round when the card's rate was lower.
-  - It is posted on the approval date on the accrual basis, and on the reimbursement date on the cash
-    basis.
+  - On the accrual basis, the difference posts on the UAE approval date (UTC+4), which must be open.
+    Earlier approvals keep their original posting date. On the cash basis, it posts on the reimbursement date.
   - It is fixed at approval (`fx_aed`), together with the claim's total; rounding goes there as well.
 - **Cash basis** (Ministerial Decision No. 114 of 2023): a cost counts when the company pays. That is
   when the employee is reimbursed, not when they paid the merchant. Reimbursement and undo keep any corrections already saved on each receipt expense. Reimbursing sets the expenses'

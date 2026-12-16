@@ -263,6 +263,13 @@ pub struct Decision {
     pub comment: Option<String>,
 }
 
+impl Decision {
+    /// New decisions carry the Gulf offset. Keep the date already posted for older UTC decisions.
+    fn day(&self) -> Option<Date> {
+        self.at.get(..10).and_then(v::parse_date)
+    }
+}
+
 /// How the claim was paid back.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Reimbursement {
@@ -793,12 +800,16 @@ async fn decidable(
     Ok(c)
 }
 
+fn decision_time(at: OffsetDateTime) -> String {
+    rfc3339(at.to_offset(time::macros::offset!(+4)))
+}
+
 fn decision(ctx: &CompanyCtx, approve: bool, comment: Option<String>) -> Decision {
     Decision {
         status: if approve { "approved" } else { "rejected" }.into(),
         by: ctx.auth.user_id,
         by_name: ctx.auth.name.clone(),
-        at: now(),
+        at: decision_time(OffsetDateTime::now_utc()),
         comment,
     }
 }
@@ -832,7 +843,12 @@ async fn approve(
     let total: Decimal = c.receipts.iter().map(|r| r.data.total_aed()).sum();
     c.doc.fx_aed = total - booked.iter().map(|(_, d, _)| d.totals().total_aed).sum::<Decimal>();
     c.doc.total_aed = Some(total);
-    c.doc.decision = Some(decision(&ctx, true, comment.clone()));
+    let approval = decision(&ctx, true, comment.clone());
+    if !c.doc.fx_aed.is_zero() {
+        let day = approval.day().ok_or_else(|| AppError::field("date", "invalid"))?;
+        filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    }
+    c.doc.decision = Some(approval);
     c.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &c, "submitted").await?;
@@ -1012,7 +1028,7 @@ pub(crate) async fn open_for_bank(
         .into_iter()
         .filter(|c| !c.in_draft)
         .map(|c| {
-            let day = c.doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date).unwrap_or(Date::MIN);
+            let day = c.doc.decision.as_ref().and_then(Decision::day).unwrap_or(Date::MIN);
             (c.id, c.claimant_name.clone().unwrap_or_default(), c.number.clone(), c.total(), day)
         })
         .collect())
@@ -1212,7 +1228,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
                 (acct::EMPLOYEE_CLAIMS, acct::FX_DIFFERENCES)
             };
             let lines = || vec![PostLine::debit(debit, fx), PostLine::credit(credit, fx)];
-            let approved = doc.decision.as_ref().and_then(|d| d.at.get(..10)).and_then(v::parse_date);
+            let approved = doc.decision.as_ref().and_then(Decision::day);
             for (basis, date) in [(Basis::Accrual, approved), (Basis::Cash, paid.map(|p| p.0))] {
                 if let Some(date) = date {
                     out.push((Some(basis), posting(date, "Expense claim: card exchange difference", lines())));
@@ -1364,6 +1380,15 @@ mod tests {
         assert!(!usd("simplified").recoverable(true), "a foreign-currency simplified invoice");
         assert!(!usd("full").recoverable(true), "no AED tax stated");
         assert!(Receipt { tax_exchange_rate: Some(d("3.6725")), ..usd("full") }.recoverable(true));
+    }
+
+    #[test]
+    fn approval_uses_the_uae_calendar_day() {
+        use time::macros::datetime;
+        let before = decision_time(datetime!(2026-12-31 19:59:59 UTC));
+        let after = decision_time(datetime!(2026-12-31 20:00 UTC));
+        assert_eq!(before, "2026-12-31T23:59:59+04:00");
+        assert_eq!(after, "2027-01-01T00:00:00+04:00");
     }
 
     #[test]
