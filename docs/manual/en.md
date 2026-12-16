@@ -1909,7 +1909,8 @@ a balance brought forward, enter the date the credit actually arose and indicate
 The account shows a separate refund date when it differs and emails you 90 and 30 days before expiry. Choose **Record** (owner or admin) for a
 payment, a penalty the FTA charged, a credit from before Fiscenvo, a credit the FTA used elsewhere, or a refund
 applied for, decided or received. For a refund application, **Largest input tax** on the return exports the
-purchases with the most input tax.
+purchases with the most input tax. Each offset or refund needs available credit on its own date. If an
+entry is wrong, correct dependent refunds and offsets before removing their source.
 
 Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
 `filing.approved`, `filing.reopened`, `filing.exported`, `filing.template_filled`, `filing.submitted` and

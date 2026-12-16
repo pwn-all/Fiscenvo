@@ -371,6 +371,13 @@ fn take(
 
 /// The account as the entries make it on `today`.
 pub fn compute(entries: &[Entry], today: Date) -> Account {
+    replay(entries, today).0
+}
+
+/// Replay every draw at its own date. Record the shortfall by entry so an edit
+/// can repair older inconsistent records without creating another shortfall.
+fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) {
+    let mut shortfalls = BTreeMap::new();
     let mut acc = Account::default();
     let mut index: HashMap<Uuid, usize> = HashMap::new();
     // Process by day; on one day credits and liabilities arise first, then the FTA offsets, then what people recorded.
@@ -378,8 +385,9 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
         "assessed" | "opening" => 0,
         "penalty" => 1,
         "payment" => 2,
-        "offset" | "refund_requested" => 3,
-        _ => 4,
+        // Preserve the entry order of same-day requests, decisions and
+        // offsets: a refusal releases credit only for subsequent draws.
+        _ => 3,
     };
     // A payment or a penalty dated before its return was marked filed here (paid first, or filed on EmaraTax before
     // it was recorded) counts from that filing, when the return is in the account; its own date still dates the
@@ -475,34 +483,41 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                     }
                 }
             }
-            "offset" => {
-                for (i, x) in take(&mut acc.lots, &e.kind, e.on_date, e.amount, false, None) {
-                    acc.lots[i].offset += x;
+            "offset" | "refund_requested" => {
+                let refund = e.entry == "refund_requested";
+                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount, refund, e.period_start);
+                let covered: Decimal = taken.iter().map(|(_, x)| x).sum();
+                if covered < e.amount {
+                    shortfalls.insert(e.id, e.amount - covered);
                 }
-            }
-            "refund_requested" => {
-                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount, true, e.period_start);
-                for (i, x) in &taken {
-                    acc.lots[*i].refunded += *x;
+                if !refund {
+                    for (i, x) in taken {
+                        acc.lots[i].offset += x;
+                    }
+                } else {
+                    for (i, x) in &taken {
+                        acc.lots[*i].refunded += *x;
+                    }
+                    index.insert(e.id, acc.refunds.len());
+                    acc.refunds.push(Refund {
+                        id: e.id,
+                        kind: e.kind.clone(),
+                        amount: e.amount,
+                        submitted_on: e.on_date,
+                        reference: e.reference.clone(),
+                        decided_on: None,
+                        approved: None,
+                        paid: Decimal::ZERO,
+                        paid_on: None,
+                        status: "submitted",
+                        taken,
+                    });
                 }
-                index.insert(e.id, acc.refunds.len());
-                acc.refunds.push(Refund {
-                    id: e.id,
-                    kind: e.kind.clone(),
-                    amount: e.amount,
-                    submitted_on: e.on_date,
-                    reference: e.reference.clone(),
-                    decided_on: None,
-                    approved: None,
-                    paid: Decimal::ZERO,
-                    paid_on: None,
-                    status: "submitted",
-                    taken,
-                });
             }
             "refund_decided" => {
                 let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
-                let refused = (acc.refunds[r].amount - e.amount).max(Decimal::ZERO);
+                let reserved: Decimal = acc.refunds[r].taken.iter().map(|(_, x)| x).sum();
+                let refused = (reserved - e.amount).max(Decimal::ZERO);
                 (acc.refunds[r].decided_on, acc.refunds[r].approved) = (Some(e.on_date), Some(e.amount));
                 // What the FTA refused stays a credit on its own clock, from the last credit taken back.
                 let mut back = refused;
@@ -562,7 +577,27 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
             (Decimal::ZERO, "available")
         };
     }
-    acc
+    (acc, shortfalls)
+}
+
+/// Even a backdated settlement or deletion can spend a later reservation. Validate
+/// the actual order stored by PostgreSQL before the transaction can commit.
+async fn check_draws(tx: &mut sqlx::PgConnection, company: Uuid, before: &[Entry], new_draw: bool) -> AppResult<()> {
+    if !new_draw && !before.iter().any(|e| matches!(e.entry.as_str(), "offset" | "refund_requested")) {
+        return Ok(());
+    }
+    let today = filings::today();
+    let gaps = replay(&load_tx(tx, company).await?, today).1;
+    if !gaps.is_empty() {
+        let old = replay(before, today).1;
+        if gaps.iter().any(|(id, gap)| *gap > old.get(id).copied().unwrap_or_default()) {
+            if new_draw {
+                return Err(AppError::field("amount", "above_available_credit"));
+            }
+            return Err(AppError::conflict("credit_in_use", "A refund or offset already needs this credit"));
+        }
+    }
+    Ok(())
 }
 
 /// The FTA's offsets on `on`: usable credits against liabilities of the same tax, the oldest due first.
@@ -621,7 +656,7 @@ pub async fn assess_return(
     if written == 0 {
         return Ok(());
     }
-    let entries = load_tx(tx, ctx.id).await?;
+    let mut entries = load_tx(tx, ctx.id).await?;
     let acc = compute(&entries, filings::today());
     // A payment date still to come is no payment yet.
     if let (Some(on), Some(o)) = (paid_on.filter(|d| *d <= filings::today()), acc.obligation(kind, p.start)) {
@@ -642,7 +677,8 @@ pub async fn assess_return(
             insert(tx, ctx, &e).await?;
         }
     }
-    Ok(())
+    entries.retain(|e| e.id != id);
+    check_draws(tx, ctx.id, &entries, false).await
 }
 
 async fn load_tx(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<Vec<Entry>> {
@@ -697,7 +733,17 @@ impl<'a> NewEntry<'a> {
     }
 }
 
-pub(crate) async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
+pub(crate) async fn assess_disclosure(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &NewEntry<'_>,
+) -> AppResult<()> {
+    let before = load_tx(tx, ctx.id).await?;
+    insert(tx, ctx, e).await?;
+    check_draws(tx, ctx.id, &before, false).await
+}
+
+async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO tax_account_entries (id, company_id, kind, period_start, disclosure_id, entry, amount, on_date, due_on, \
@@ -743,12 +789,23 @@ pub(crate) async fn link_bank_line(
     line: Uuid,
     payment: Option<(&str, Date, Decimal, Date)>,
 ) -> AppResult<()> {
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2)",
+    )
+    .bind(ctx.id)
+    .bind(line)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !linked && payment.is_none() {
+        return Ok(());
+    }
+    let before = load_tx(tx, ctx.id).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2")
         .bind(ctx.id)
         .bind(line)
         .execute(&mut *tx)
         .await?;
-    let Some((kind, start, amount, on)) = payment else { return Ok(()) };
+    let Some((kind, start, amount, on)) = payment else { return check_draws(tx, ctx.id, &before, false).await };
     let tracked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
          AND entry = 'assessed' AND disclosure_id IS NULL)",
@@ -764,7 +821,7 @@ pub(crate) async fn link_bank_line(
     let mut e = NewEntry::payment(kind, Some(start), None, amount, on);
     e.bank_tx_id = Some(line);
     insert(tx, ctx, &e).await?;
-    Ok(())
+    check_draws(tx, ctx.id, &before, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -917,12 +974,7 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
             new.authority_decision = req.authority_decision;
             (new.origin_end, new.period_start) = (Some(end), start);
         }
-        "offset" | "refund_requested" => {
-            let limit = if new.entry == "offset" { acc.available(kind, on) } else { acc.refundable(kind, on) };
-            if req.amount > limit {
-                return Err(AppError::field("amount", "above_available_credit"));
-            }
-        }
+        "offset" | "refund_requested" => {} // check_draws replays the full sequence after inserting.
         _ => {
             let Some(r) = acc.refunds.iter().find(|r| Some(r.id) == req.refund_id && r.kind == kind) else {
                 return Err(AppError::field("refund_id", "invalid"));
@@ -967,6 +1019,7 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
         new.bank_tx_id = Some(line);
     }
     let id = insert(&mut tx, &ctx, &new).await?;
+    check_draws(&mut tx, ctx.id, &entries, matches!(new.entry, "offset" | "refund_requested")).await?;
     ctx.audit_tx(
         &mut tx,
         "tax_account.entry_added",
@@ -1008,11 +1061,13 @@ async fn remove(
     if answered {
         return Err(AppError::conflict("refund_answered", "Remove the refund's decision and payments first"));
     }
+    let before = load_tx(&mut tx, ctx.id).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    check_draws(&mut tx, ctx.id, &before, false).await?;
     ctx.audit_tx(&mut tx, "tax_account.entry_removed", json!({ "entry_id": id, "entry": entry })).await?;
     tx.commit().await?;
     Ok(Json(account_json(&st, &ctx).await?))

@@ -3723,3 +3723,24 @@ async fn a_box_fifteen_application_reserves_its_returns_credit() {
     assert_eq!(account["lots"][0]["remaining"], "1000.00");
     assert_eq!(account["lots"][1]["refunded"], "1000.00");
 }
+
+#[tokio::test]
+async fn backdated_draws_must_be_funded_when_they_happen() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let entries = format!("{base}/tax-account/entries");
+    let mut opening = vat_entry("opening", "1000", "2026-04-01");
+    opening["origin_end"] = json!("2026-03-31");
+    b.ok("POST", &entries, Some(opening)).await;
+    let a = b.ok("POST", &entries, Some(vat_entry("refund_requested", "1000", "2026-05-01"))).await;
+    let mut refusal = vat_entry("refund_decided", "0", "2026-07-01");
+    refusal["refund_id"] = a["refunds"][0]["id"].clone();
+    b.ok("POST", &entries, Some(refusal)).await;
+    for day in ["2026-06-01", "2026-04-10"] {
+        let rejected = b.call("POST", &entries, Some(vat_entry("offset", "1000", day))).await;
+        assert_eq!(refused(rejected, "amount").1.as_deref(), Some("above_available_credit"));
+    }
+    let a = b.ok("POST", &entries, Some(vat_entry("offset", "1000", "2026-07-02"))).await;
+    assert_eq!(a["available"]["vat"], "0.00");
+    let credit = id(a["entries"].as_array().unwrap().iter().find(|e| e["entry"] == "opening").unwrap());
+    assert_eq!(b.call("DELETE", &format!("{entries}/{credit}"), None).await.0, StatusCode::CONFLICT);
+}

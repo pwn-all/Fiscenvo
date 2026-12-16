@@ -1261,7 +1261,9 @@ them without the company key; they carry identifiers and FTA references only.
   when bringing forward a late credit. The day you transfer the balance to Fiscenvo does not extend it.
 - **The FTA's offsets.** The FTA uses credits against payable tax and penalties of the same tax (Art. 74(2)): the account
   offsets the oldest usable credit against the oldest liability as soon as both exist. An offset the FTA made against
-  something outside the app is recorded as *credit used elsewhere*.
+  something outside the app is recorded as *credit used elsewhere*. Record entries in date order where
+  possible. A refusal frees credit on the day of the decision. Backdating or removing an entry is refused
+  if that leaves another offset or application unfunded.
 - **Refunds.** A VAT201 Box 15 request reserves the remaining excess of that return. A separate
   application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
   longer lapses; the FTA's decision gives back what it refused, on its credit's own clock; the refund received closes

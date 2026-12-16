@@ -1039,7 +1039,7 @@ async fn submit(
     (entry.entry, entry.due_on, entry.origin_end) =
         ("assessed", Some(filings::business_days_after(&h, on, 20)), Some(end));
     entry.reference = d.data.reference.clone();
-    crate::tax_account::insert(&mut tx, &ctx, &entry).await?;
+    crate::tax_account::assess_disclosure(&mut tx, &ctx, &entry).await?;
     ctx.audit_tx(
         &mut tx,
         "disclosure.submitted",

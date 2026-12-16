@@ -1897,7 +1897,9 @@ that tax, of the same amount in AED (`422 bank_tx_id: invalid | amount_mismatch`
 a money-out line to one of those accounts with `tax_period` (`POST /bank/transactions/:id/categorise {account,
 tax_period}`, the return's first day) records its payment in the same transaction (`422 tax_period: invalid |
 not_filed`); resetting or categorising the line again removes it. Audited `tax_account.entry_added` and
-`tax_account.entry_removed` (ids only).
+`tax_account.entry_removed` (ids only). Draws must be fully covered on their own dates
+(`422 amount: above_available_credit`). An edit or deletion that would leave another entry
+without enough credit is refused with `409 credit_in_use`.
 
 ```ts
 type TaxAccount = {
