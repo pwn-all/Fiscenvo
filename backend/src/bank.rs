@@ -2907,8 +2907,9 @@ fn suggest(
     if owner.is_some() {
         out.retain(|c| matches!(c.kind, "invoice" | "payment"));
     }
+    // Automation needs every referenced document, including a lower-ranked partial payment.
+    // Only truncate when displaying the suggestions.
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
-    out.truncate(5);
     out
 }
 
@@ -3060,6 +3061,9 @@ impl Candidate {
 /// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest.
 fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
     let top = cands.first().filter(|c| c.confidence == "high")?;
+    if cands.iter().filter(|c| c.reasons.contains(&"number")).nth(1).is_some() {
+        return None;
+    }
     cands.get(1).is_none_or(|second| second.score + 20 <= top.score).then_some(top)
 }
 
@@ -5768,10 +5772,10 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let a = load_account(st, ctx, t.account_id).await?;
                 let mut book = load_book(st, ctx).await?;
                 book.batches.retain(|b| b.account_id == t.account_id);
-                Ok((
-                    json!({ "transaction": tx_json(&t), "suggestions": suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book) }),
-                    None,
-                ))
+                let mut suggestions =
+                    suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
+                suggestions.truncate(5);
+                Ok((json!({ "transaction": tx_json(&t), "suggestions": suggestions }), None))
             }
             "reconcile_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;

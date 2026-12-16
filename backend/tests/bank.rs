@@ -1893,6 +1893,33 @@ async fn camt_batch_is_left_for_manual_allocation() {
 }
 
 #[tokio::test]
+async fn hidden_invoice_number_still_blocks_automatic_matching() {
+    let Some((_, mut b, base, customer, acc)) = bank_fixture("named-candidates").await else { return };
+    let first = issue(&mut b, &base, &customer).await;
+    let part = issue(&mut b, &base, &customer).await;
+    b.ok(
+        "POST",
+        &format!("{base}/invoices/{}/payments", part["id"].as_str().unwrap()),
+        Some(json!({"method":"30","amount":"500","date":"2026-12-03"})),
+    )
+    .await;
+    for _ in 0..4 {
+        issue(&mut b, &base, &customer).await;
+    }
+    let text =
+        format!("05/12/2026;{} {};T;;1050.00\n", first["number"].as_str().unwrap(), part["number"].as_str().unwrap());
+    let lines = statement(&mut b, &base, &acc, &text).await;
+    assert_eq!(lines["T"]["status"], "unmatched");
+    let bank = format!("{base}/bank");
+    let path = format!("{bank}/transactions/{}/suggestions", lines["T"]["id"].as_str().unwrap());
+    assert_eq!(b.ok("GET", &path, None).await.as_array().unwrap().len(), 5);
+    assert_eq!(
+        b.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({"account_id":acc}))).await["matched"],
+        0
+    );
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =
