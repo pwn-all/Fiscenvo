@@ -233,7 +233,8 @@ the document's rate as before.
 **Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
 of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
-retention they withhold upfront still held in 1105, and open bills and supplier credit notes (2000), at their
+retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
+retention still payable (2010), at their
 document's rate; and the balances of foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, not lines still to reconcile) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing

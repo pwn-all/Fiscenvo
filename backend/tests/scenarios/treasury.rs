@@ -219,3 +219,37 @@ async fn one_bank_payment_cannot_settle_two_provisions() {
     let cash = tb_basis(&mut co.owner, &co.base, "2026-03-02", "cash").await;
     assert_eq!((cash.get("6310"), cash.get("6305")), (dec("1000"), dec("1000")));
 }
+
+async fn foreign_bill(co: &mut Co, currency: &str, rate: &str, net: &str) -> String {
+    let b = co
+        .owner
+        .post(
+            &co.p("expenses"),
+            json!({"date":"2026-01-05","supplier_name":"Cloud Co","description":"Hosting",
+        "category":"software","currency":currency,"exchange_rate":rate,"net_amount":net,"vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-01-31"}),
+        )
+        .await;
+    co.p(&format!("expenses/{}", id(&b)))
+}
+
+#[tokio::test]
+async fn revalue_supplier_retention_until_released() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let bill = foreign_bill(&mut co, "EUR", "4", "10000").await;
+    co.owner.post(&format!("{bill}/retention"), json!({"percent":"10"})).await;
+    co.owner
+        .post(&format!("{bill}/payments"), json!({"amount":"9000","date":"2026-01-10","method":"bank_transfer"}))
+        .await;
+    let before = tb(&mut co.owner, &co.base, "2026-01-30").await;
+    assert_eq!((before.get("2010"), before.get("2000")), (dec("-4000"), dec("0")));
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"EUR":"4.2"}})).await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!((t.get("2010"), t.get("7310")), (dec("-4200"), dec("200")));
+    co.owner.post(&format!("{bill}/retention/release"), json!({"date":"2026-02-10"})).await;
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-02-28","rates":{"EUR":"4.1"}})).await;
+    let t = tb(&mut co.owner, &co.base, "2026-02-28").await;
+    assert_eq!((t.get("2010"), t.get("2000")), (dec("0"), dec("-4100")));
+}

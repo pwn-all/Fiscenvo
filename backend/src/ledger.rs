@@ -3119,7 +3119,8 @@ struct Open {
 
 /// What a revaluation run on `day` restates (B063), at their document's rate: what invoices and credit notes leave open
 /// in 1100 that day (`statements::invoice_open`: credit applied, payments, refunds and bad debts counted) and the
-/// retention they withhold upfront still held in 1105 (B151), and open bills and supplier credit notes (2000); and the
+/// retention they withhold upfront still held in 1105 (B151), open bills and supplier credit notes (2000),
+/// supplier retention still owed (2010), and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::carried`). Deemed supplies hold no receivable.
 fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
@@ -3147,6 +3148,20 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         let open = sign * (e.payable_amount() - paid);
         let (currency, carried) = (e.data.currency.clone(), round2(open * e.data.fx()));
         out.push(Open { account: acct::PAYABLES.into(), currency, fcy: open, carried });
+        if src.rules_from.is_none_or(|from| day >= from) {
+            // A hold transfers a monetary liability from AP to the stored retention account.
+            // A release transfers it back. Revalue the net still held (IAS 21.23(a)).
+            let mut retained = BTreeMap::<String, (Decimal, Decimal)>::new();
+            let values = bill_values(e, e.data.totals().total_aed, src.rules_from);
+            for m in bill_payments_aed(e, &values).into_iter().filter(|m| m.retention && m.day <= day) {
+                let part = retained.entry(m.account).or_default();
+                part.0 -= m.amount;
+                part.1 -= m.money;
+            }
+            for (account, (fcy, carried)) in retained {
+                out.push(Open { account, currency: e.data.currency.clone(), fcy, carried });
+            }
+        }
     }
     for a in &src.fx_accounts {
         let (fcy, carried) = (a.balance(day), a.carried(day));

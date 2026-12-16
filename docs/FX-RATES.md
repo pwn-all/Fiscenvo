@@ -174,7 +174,8 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 
 At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
 revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
-notes (what is written off as a bad debt is no longer open; retention withheld upfront is restated in 1105), and
+notes (what is written off as a bad debt is no longer open). Customer retention withheld upfront is restated
+in 1105 and amounts held back from suppliers in 2010 until release. The run also covers
 foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
 lines matched or posted, each carried at the rate it was posted at: a line still to reconcile is not in the books, and
 the invoice it may pay is revalued instead; an account with nothing left in its currency but dirhams still carried, as
