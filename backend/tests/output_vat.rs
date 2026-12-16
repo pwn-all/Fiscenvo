@@ -1424,3 +1424,92 @@ async fn a_tax_credit_for_an_external_invoice_needs_its_previous_value() {
     let cn = b.ok("POST", &format!("{path}/issue"), None).await;
     assert_eq!(cn["credit_note"]["values"], json!([{"before_aed":"800.00","corrected_aed":"700.00","vat_aed":"5.00"}]));
 }
+
+async fn restore_documents(b: &mut Browser, backup: Value) -> (String, Value) {
+    let mut profile = backup["company"]["profile"].clone();
+    profile["legal_name"] = json!("Restored Cars LLC");
+    profile["trn"] = json!("100333333300003");
+    let destination = b.ok("POST", "/api/companies", Some(json!({"profile":profile}))).await;
+    let other = format!("/api/companies/{}", id(&destination["company"]));
+    let report = b.ok("POST", &format!("{other}/import/backup"), Some(json!({"backup":backup}))).await;
+    (other, report)
+}
+
+/// The document merge assigns new IDs. A price correction must still carry the
+/// original VAT, printed adjustment and links to both the sales and purchases.
+#[tokio::test]
+async fn importing_issued_documents_keeps_margin_credit_and_source_links() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(margin_purchase("Used car", "42000"))).await);
+    let sold = issued(&mut b, &base, margin_sale(&buyer, "52500", json!([car]))).await;
+    let mut second = margin_sale(&buyer, "1000", json!([]));
+    second["lines"][0]["purchase_price"] = json!("1000");
+    let second = issued(&mut b, &base, second).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-03-21");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    note["credit_note"]["references"] = json!([{"invoice_id":id(&second)}]);
+    note["lines"][0]["unit_price"] = json!("2100");
+    b.ok("PUT", &path, Some(note)).await;
+    let credit = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(credit["totals"]["margin_vat"], "100.00");
+
+    let backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    let (other, report) = restore_documents(&mut b, backup.clone()).await;
+    assert_eq!(report["created"]["invoices"], 3, "{}", report["errors"]);
+    let docs = b.ok("GET", &format!("{other}/invoices"), None).await;
+    let restored = |s: &Value| id(docs.as_array().unwrap().iter().find(|r| r["number"] == s["number"]).unwrap());
+    let sale_id = restored(&sold);
+    let cn = b.ok("GET", &format!("{other}/invoices/{}", restored(&credit)), None).await;
+    assert_eq!(cn["totals"]["margin_vat"], "100.00");
+    assert_eq!(cn["credit_note"]["values"], credit["credit_note"]["values"]);
+    assert_eq!(cn["credit_note"]["original_invoice_id"], sale_id);
+    assert_eq!(cn["credit_note"]["references"][0]["invoice_id"], restored(&second));
+    assert_eq!(cn["lines"][0]["margin_credit"][0]["sale"], sale_id);
+    let costs = b.ok("GET", &format!("{other}/expenses"), None).await;
+    let sale = b.ok("GET", &format!("{other}/invoices/{sale_id}"), None).await;
+    assert_eq!(sale["lines"][0]["margin_sources"][0], costs[0]["id"]);
+    let ret = b.ok("GET", &format!("{other}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "1b").1, "400.00");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
+
+    // The portable file is editable. Do not accept an allocation to an unrelated sale.
+    let mut altered = backup;
+    let row = altered["invoices"].as_array_mut().unwrap().iter_mut().find(|r| r["kind"] == "credit_note").unwrap();
+    row["doc"]["lines"][0]["margin_credit"][0]["sale"] = json!(uuid::Uuid::nil());
+    let preview =
+        b.ok("POST", &format!("{other}/import/backup"), Some(json!({"backup":altered, "dry_run":true}))).await;
+    assert_eq!(preview["errors"][0]["fields"]["lines.0.margin_credit"], "invalid");
+}
+
+/// A partial merge keeps the original postings of issued documents from
+/// before separate VAT dates. New drafts still have to supply those dates.
+#[tokio::test]
+async fn importing_older_issued_documents_keeps_their_existing_tax_points() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-04-05", json!([line("Services", "S", "1000", "S")]));
+    body["transaction_flags"] = json!("00010000");
+    body["period_start"] = json!("2026-03-01");
+    body["period_end"] = json!("2026-03-31");
+    body["supply_date"] = json!("2026-03-31");
+    issued(&mut b, &base, body).await;
+    let bill = json!({"date":"2026-03-31","supplier_name":"Shenzhen Parts","supplier_country":"CN",
+        "category":"cost_of_sales","description":"Tools","customs":"reverse_charge","permit_no":"IMP-1",
+        "currency":"AED", "net_amount":"10000","vat_amount":"500","treatment":"import_goods","vat_date":"2026-04-01"});
+    b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let mut backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    assert!(backup["invoices"][0]["doc"].as_object_mut().unwrap().remove("supply_date").is_some());
+    assert!(backup["expenses"][0].as_object_mut().unwrap().remove("supply_date").is_some());
+    let (other, report) = restore_documents(&mut b, backup).await;
+    let vat = |r: &Value, n: &str| vat_box(r, n).1.parse::<rust_decimal::Decimal>().unwrap();
+    let q1 = b.ok("GET", &format!("{other}/filings/vat/2026-01-01"), None).await;
+    let q2 = b.ok("GET", &format!("{other}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat(&q1, "6"), rust_decimal::Decimal::from(0));
+    assert_eq!(vat(&q2, "6"), rust_decimal::Decimal::from(500));
+    assert_eq!(report["created"]["invoices"], 1, "{}", report["errors"]);
+    assert_eq!(vat(&q1, "1b"), rust_decimal::Decimal::from(0));
+    assert_eq!(vat(&q2, "1b"), rust_decimal::Decimal::from(50));
+}

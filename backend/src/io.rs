@@ -658,6 +658,10 @@ fn waiting(row: &Value) -> bool {
 }
 
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
+    read_expense(row, filed, false)
+}
+
+fn read_expense(row: Value, filed: &[(Date, Date)], restoring: bool) -> AppResult<(ExpenseData, Date)> {
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
@@ -694,7 +698,13 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
     (d.payments, d.bad_debt_notice) = (Some(kept), None);
     d.plan_as_bill(crate::invoices::today());
+    let single_date = restoring && d.supply_date.is_none();
     d.normalize();
+    // Before purchases had a separate liability date, their VAT was posted
+    // on the claim date. A document merge must not split that historical entry.
+    if single_date {
+        d.supply_date = None;
+    }
     let date = d.validate()?;
     let paid_total = d.paid().iter().try_fold(rust_decimal::Decimal::ZERO, |a, p| a.checked_add(p.amount));
     if paid_total.is_none_or(|sum| sum > d.gross()) {
@@ -829,7 +839,8 @@ async fn insert_expenses(
     rows: &[(ExpenseData, Date, Option<String>)],
     submitted_by: Option<Uuid>,
     tx: &mut sqlx::PgConnection,
-) -> AppResult<()> {
+) -> AppResult<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(rows.len());
     let profiles = crate::suppliers::profiles_in(&mut *tx, ctx).await?;
     // Linked to the profile its supplier has here, as a bill entered by hand (an id in the file is not taken).
     let mut linked = rows
@@ -860,8 +871,9 @@ async fn insert_expenses(
         .execute(&mut *tx)
         .await?;
         crate::review::consider_in(&mut *tx, ctx, "expense", id, Some("import")).await?;
+        ids.push(id);
     }
-    Ok(())
+    Ok(ids)
 }
 
 async fn import_customers(
@@ -1164,19 +1176,28 @@ async fn import_backup(
             if status == "draft" && doc.input.customer_id.is_none() {
                 return Err(AppError::field("customer_id", "invalid"));
             }
-            invoices::normalize(&mut doc.input);
+            invoices::normalize_document(&mut doc.input, status == "issued");
             // An issued document keeps its buyer frozen in `doc.customer`: its customer may have been deleted
             // since (deleted customers are not in the file), so it comes back without one.
             let detached = status == "issued" && doc.customer.is_some() && doc.input.customer_id.is_none();
             match invoices::validate(&doc.input) {
-                Err(AppError::Validation(f)) if detached => {
-                    let rest: Vec<_> =
-                        f.into_iter().filter(|(k, c)| (k.as_str(), *c) != ("customer_id", "required")).collect();
+                Err(AppError::Validation(f)) if status == "issued" => {
+                    // Older summaries without a supply date keep their posting. A draft
+                    // must supply the date before it can be issued.
+                    let rest: Vec<_> = f
+                        .into_iter()
+                        .filter(|(k, code)| {
+                            *code != "required" || !(k == "supply_date" || (detached && k == "customer_id"))
+                        })
+                        .collect();
                     if !rest.is_empty() {
                         return Err(AppError::Validation(rest));
                     }
                 }
                 r => r?,
+            }
+            if status == "issued" {
+                invoices::credits::restored_values(&doc)?;
             }
             // The cheque register is not in this file (the full backup has it): a cheque's payments come back as the money
             // it brought, a bank payment on the day it cleared; held, bounced or returned, nothing.
@@ -1256,26 +1277,35 @@ async fn import_backup(
         }
         for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);
+            for r in &mut c.references {
+                r.invoice_id = r.invoice_id.map(remap);
+            }
+        }
+        for part in doc.input.lines.iter_mut().flat_map(|l| &mut l.margin_credit) {
+            part.sale = remap(part.sale);
         }
     }
 
     // Expenses: every row of the file is restored as it was, the same supplier document on two dates (a confirmed
     // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
     // rejected ones too), each matched once, so restoring a file twice adds nothing.
-    let mut here: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut here: HashMap<(String, String, String), Vec<Uuid>> = HashMap::new();
     // A reversed purchase here is out of the books: a row of the file is not it.
     for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
-        *here.entry(expense_key(&e.data)).or_default() += 1;
+        here.entry(expense_key(&e.data)).or_default().push(e.id);
     }
+    let mut source_ids = HashMap::new();
+    let mut new_sources = Vec::new();
     let mut new_expenses = Vec::new();
     for (i, row) in raw_expenses.into_iter().enumerate() {
+        let old_id = row["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
         if row["imported_cutover"].is_string() {
             report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
             continue;
         }
         // Pending and rejected expenses stay out of the books, as in the backup.
         let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
-        let (mut d, date) = match expense_row(row, &filed) {
+        let (mut d, date) = match read_expense(row, &filed, true) {
             Err(e) => {
                 report.error("expenses", i, e);
                 continue;
@@ -1290,12 +1320,14 @@ async fn import_backup(
             report.skipped += 1;
             continue;
         }
-        match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
-            Some(n) => {
-                *n -= 1;
-                report.skipped += 1;
+        if let Some(id) = here.get_mut(&expense_key(&d)).and_then(Vec::pop) {
+            if let Some(old) = old_id {
+                source_ids.insert(old, id);
             }
-            None => new_expenses.push((d, date, approval)),
+            report.skipped += 1;
+        } else {
+            new_sources.push(old_id);
+            new_expenses.push((d, date, approval));
         }
     }
 
@@ -1303,6 +1335,21 @@ async fn import_backup(
         let profile = ctx.profile(&st.db).await?;
         let mut tx = ctx.begin(&st.db).await?;
         insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
+        // The submitter is not in the backup: any admin may decide on restored pending expenses.
+        let inserted = insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
+        for (old, id) in new_sources.into_iter().zip(inserted) {
+            if let Some(old) = old {
+                source_ids.insert(old, id);
+            }
+        }
+        // Keep a margin sale attached to its purchase, including a bill already here.
+        for line in new_invoices.iter_mut().flat_map(|(.., doc)| &mut doc.input.lines) {
+            for source in &mut line.margin_sources {
+                if let Some(new) = source_ids.get(source) {
+                    *source = *new;
+                }
+            }
+        }
         for (id, kind, status, number, doc) in &new_invoices {
             crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
             sqlx::query(
@@ -1317,8 +1364,6 @@ async fn import_backup(
             .execute(&mut *tx)
             .await?;
         }
-        // The submitter is not in the backup: any admin may decide on restored pending expenses.
-        insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
         // Continue numbering after the highest imported number so new documents never collide.
         let issued = || new_invoices.iter().filter_map(|(_, k, _, n, _)| n.as_deref().map(|n| (k.as_str(), n)));
         let inv_max = max_sequence(issued().filter(|(k, _)| *k == "invoice").map(|(_, n)| n), &profile.invoice_prefix);

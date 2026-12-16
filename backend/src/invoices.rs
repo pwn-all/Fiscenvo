@@ -1660,6 +1660,12 @@ pub fn payment_fields(input: &mut InvoiceInput) {
 }
 
 pub fn normalize(input: &mut InvoiceInput) {
+    normalize_document(input, false);
+}
+
+/// A legacy document merge also normalizes the portable fields. Only issued
+/// documents can keep the frozen amounts checked by `credits::restored_values`.
+pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
     input.currency = input.currency.to_ascii_uppercase();
     if input.kind != "invoice" {
         input.debit_note = None;
@@ -1753,7 +1759,9 @@ pub fn normalize(input: &mut InvoiceInput) {
     }
     let credit = input.credit();
     for note in [&mut input.credit_note, &mut input.debit_note].into_iter().flatten() {
-        note.values.clear();
+        if !issued {
+            note.values.clear();
+        }
         if !credit || note.original_invoice_id.is_some() {
             note.previous_aed = None;
         }
@@ -1792,8 +1800,10 @@ pub fn normalize(input: &mut InvoiceInput) {
         if l.tax_category != calc::MARGIN || input.kind != "invoice" || input.debit_note.is_some() {
             l.margin_sources.clear();
         }
-        l.margin_cost = None;
-        l.margin_credit.clear();
+        if !issued {
+            l.margin_cost = None;
+            l.margin_credit.clear();
+        }
         l.margin_sources.sort();
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);

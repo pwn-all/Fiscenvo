@@ -73,6 +73,60 @@ pub(super) async fn resolve_number(st: &AppState, ctx: &CompanyCtx, input: &mut 
     Ok(())
 }
 
+/// Bound the frozen amounts in a portable document before restoring them.
+pub(crate) fn restored_values(doc: &InvoiceDoc) -> AppResult<()> {
+    let i = &doc.input;
+    let money = |v: Decimal| v >= Decimal::ZERO && v.scale() <= 2;
+    if let Some(c) = i.credit_note.as_ref().filter(|c| !c.values.is_empty())
+        && (!i.credit()
+            || c.values.len() != 1 + c.references.len()
+            || c.values.iter().any(|v| {
+                !money(v.before_aed) || !money(v.corrected_aed) || !money(v.vat_aed) || v.corrected_aed > v.before_aed
+            }))
+    {
+        return Err(AppError::field("credit_note.values", "invalid"));
+    }
+    for (index, l) in i.lines.iter().enumerate() {
+        if let Some(cost) = l.margin_cost
+            && (!i.margin() || i.credit() || !money(cost) || cost > Decimal::from(1_000_000_000_000_000_000u64))
+        {
+            return Err(AppError::field(format!("lines.{index}.margin_cost"), "invalid"));
+        }
+        if l.margin_credit.is_empty() {
+            continue;
+        }
+        let invalid = || AppError::field(format!("lines.{index}.margin_credit"), "invalid");
+        let Some(c) = i.credit_note.as_ref().filter(|_| i.credit() && i.margin()) else { return Err(invalid()) };
+        let mut units = Decimal::ZERO;
+        let mut net = Decimal::ZERO;
+        let max = round2(l.quantity * l.unit_price);
+        for p in &l.margin_credit {
+            if (Some(p.sale) != c.original_invoice_id && !c.references.iter().any(|r| r.invoice_id == Some(p.sale)))
+                || p.index >= 500
+                || !money(p.amount)
+                || p.amount > max
+                || p.qty < Decimal::ZERO
+                || p.qty > l.quantity
+                || p.qty.scale() > 4
+                || !money(p.vat)
+                || p.vat > p.amount
+                || !money(p.vat_aed)
+                || p.vat_aed > round2(p.amount * doc.fx()) + Decimal::new(1, 2)
+            {
+                return Err(invalid());
+            }
+            units += p.qty;
+            net += p.amount;
+        }
+        let expected = if goods_move(&i.kind, i) { l.quantity } else { Decimal::ZERO };
+        if units != expected || net != max - round2(max * l.discount_percent.unwrap_or_default() / Decimal::ONE_HUNDRED)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn external_value(s: &mut Stored) -> AppResult<()> {
     let Some(c) = s.doc.input.credit_note.as_ref() else { return Ok(()) };
     if !s.doc.input.credit()
