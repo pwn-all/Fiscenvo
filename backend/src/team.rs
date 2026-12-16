@@ -285,6 +285,12 @@ async fn open_invite(st: &AppState, token: &str) -> AppResult<OpenInvite> {
     })
 }
 
+/// Whether `token` opens a pending invitation sent to `email`.
+pub(crate) async fn invited(st: &AppState, token: Option<&str>, email: &str) -> bool {
+    let Some(token) = token else { return false };
+    open_invite(st, token).await.is_ok_and(|i| i.email == email)
+}
+
 async fn preview(
     State(st): State<AppState>,
     meta: ReqMeta,

@@ -186,6 +186,10 @@ Fiscenvo shows an invitation link and, when email is configured, emails it to th
 works once and expires after 7 days. The person must sign in (or create an account) with the same email
 address, confirm the address, set up two-step sign-in, and then accept the invitation.
 
+When Fiscenvo runs on your own computer, only the first account is created freely: everyone after it creates
+their account from the invitation link (open the link, then **Create account**). Without one, sign-up says an
+invitation is needed.
+
 **Access until a date.** Fill in **Access until** to give someone access for a time only, for example temporary
 staff: their access ends after that day (UAE time). Leave it empty to keep it until you revoke it.
 

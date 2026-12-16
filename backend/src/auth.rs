@@ -643,6 +643,8 @@ struct RegisterIn {
     name: String,
     email: String,
     password: String,
+    /// An invitation token for this email: on a local install, how everyone after its first account signs up.
+    invitation: Option<String>,
     #[serde(flatten)]
     device: DeviceIn,
 }
@@ -658,6 +660,18 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     password_rules(&mut e, "password", &req.password, &email);
     let device_key = req.device.check(&mut e);
     e.finish()?;
+    // A local install keeps one business's books, and may be open to the network or the internet: after its first
+    // account, only someone invited to one of its companies signs up (docs/OPERATIONS.md "Local mode").
+    if st.cfg.local.is_some() {
+        let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&st.db).await?;
+        if !first && !crate::team::invited(&st, req.invitation.as_deref(), &email).await {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "invitation_required",
+                "New accounts here need an invitation: ask the owner to invite you from Team, then open the invitation link",
+            ));
+        }
+    }
 
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.password, &salt, st.cfg.kdf).await?;

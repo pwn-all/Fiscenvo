@@ -326,6 +326,11 @@ Fiscenvo restarts itself with the new setting.
   backups are the owner's responsibility.
 - The welcome screen (before the first account) asks the same question, but opening beyond this computer
   waits until the account exists, so nobody else can create the install's first account in between.
+- **Sign-up is by invitation.** A local install keeps one business's books, so after its first account nobody
+  creates an account there without an invitation to one of its companies: `POST /api/auth/register` takes the
+  invitation's token (`invitation`, sent by the sign-up page from the invitation link) and refuses anything else
+  with `403 invitation_required`, also when the token is another address's. The owner invites people from
+  **Team** and hands them the link when the install cannot email.
 - Passkeys belong to an address. Changing it needs the authenticator app on the owner's account; everyone
   adds their passkeys again at the new address (password and authenticator app work everywhere).
 

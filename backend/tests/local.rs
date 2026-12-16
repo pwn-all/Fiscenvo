@@ -13,6 +13,16 @@ use tower::ServiceExt;
 
 const PW: &str = "correct horse battery staple";
 
+/// Signs up with `invitation` (its token) or none; the session is the new account's.
+async fn sign_up(b: &mut Browser, email: &str, invitation: Option<&str>) -> (StatusCode, serde_json::Value) {
+    let mut body = b.device();
+    body["name"] = json!("Omar");
+    body["email"] = json!(email);
+    body["password"] = json!(PW);
+    body["invitation"] = json!(invitation);
+    b.send(b.request("POST", "/api/auth/register", &body.to_string(), false)).await
+}
+
 #[tokio::test]
 async fn local_mode_access_setting() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -90,9 +100,33 @@ async fn local_mode_access_setting() {
         assert_eq!(fiscenvo::local::lan::fingerprint(&der), fp);
     }
 
-    // A later account sees the setting but cannot change it, nor where the data lives.
+    // After the first account, only someone invited to one of its companies signs up, with the invitation sent to
+    // their own address.
+    let email2 = format!("local-2-{run}@falcon.ae");
     let mut member = Browser::new(&app);
-    member.register("Omar", &format!("local-2-{run}@falcon.ae"), PW).await;
+    let (status, err) = sign_up(&mut member, &email2, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("invitation_required")), "{err}");
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": false,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let created = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid = created["company"]["id"].as_str().unwrap();
+    let invite = json!({ "email": email2, "role": "accountant" });
+    let token = owner.ok("POST", &format!("/api/companies/{cid}/invitations"), Some(invite)).await["token"].clone();
+    let token = token.as_str().unwrap();
+    for (email, invitation) in
+        [(format!("local-3-{run}@falcon.ae"), token), (email2.clone(), "bm90IGFuIGludml0YXRpb24")]
+    {
+        let (status, err) = sign_up(&mut member, &email, Some(invitation)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("invitation_required")), "{email}");
+    }
+    let (status, err) = sign_up(&mut member, &email2, Some(token)).await;
+    assert_eq!(status, StatusCode::CREATED, "{err}");
+    member.enrol_totp(&email2, PW).await;
+    member.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+
+    // A later account sees the setting but cannot change it, nor where the data lives.
     let theirs = member.ok("GET", "/api/local/access?network=true", None).await;
     assert_eq!((theirs["can_change"].clone(), theirs["data_dir"].clone()), (json!(false), json!(null)));
     assert_eq!(theirs["network"], json!(null), "not open to the network");
