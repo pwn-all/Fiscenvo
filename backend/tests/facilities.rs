@@ -79,6 +79,41 @@ async fn take(b: &mut Browser, base: &str, tx: &str, f: &Value, part: &str) -> V
     b.ok("POST", &format!("{base}/bank/transactions/{tx}/match"), Some(json!({ "links": links }))).await
 }
 
+#[tokio::test]
+async fn loan_repayments_are_matched_in_date_order() {
+    let Some((_, _, mut b, base, acc)) = setup("loan-order").await else { return };
+    let bank = format!("{base}/bank");
+    let terms = json!({"method":"equal","every":1,"day_count":"30/360","rate":"10"});
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{bank}/facilities"),
+            Some(json!({"kind":"loan","name":"Equipment","bank":"ADCB","account_id":acc,
+        "amount":"12000","start":"2026-01-01","expiry":"2026-03-01","loan":terms})),
+        )
+        .await;
+    let lines = statement(
+        &mut b,
+        &base,
+        &acc,
+        "01/01/2026;Loan;D;;12000.00\n01/02/2026;First;I;6100.00;\n01/03/2026;Last;J;6050.00;\n",
+    )
+    .await;
+    let path = |r: &str, op: &str| format!("{bank}/transactions/{}/{op}", lines[r]);
+    let link = |part: &str| json!({"links":[{"kind":"facility","id":loan["id"],"part":part}]});
+    b.ok("POST", &path("D", "match"), Some(link("drawdown"))).await;
+    b.ok("POST", &path("J", "match"), Some(link("instalment"))).await;
+    let (s, err) = b.call("POST", &path("I", "match"), Some(link("instalment"))).await;
+    assert_eq!((s, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("repayment_order")));
+    b.ok("POST", &path("J", "reset"), None).await;
+    for r in ["I", "J"] {
+        b.ok("POST", &path(r, "match"), Some(link("instalment"))).await;
+    }
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "7150").await, dec("150"));
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "2620").await, dec("0"));
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "2610").await, dec("0"));
+}
+
 /// B082: a 120,000 annuity at 6% over 12 months; its drawdown and two instalments matched from the statement post the
 /// principal to 2610 and the interest out of what accrued (Dr 7150, Cr 2620, by month and due date); Corporate Tax
 /// reads the interest from 7150.

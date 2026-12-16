@@ -661,6 +661,11 @@ pub async fn plan(
             Plan::Post(vec![post(&roles.borrowings, x)])
         }
         "instalment" => {
+            // Prior splits already consumed principal and accrued interest. A backdated payment
+            // would reuse those later allocations in an earlier period.
+            if m.last_repaid.is_some_and(|last| date < last) {
+                return Err(invalid("repayment_order"));
+            }
             // The principal the schedule asks next, the rest interest: out of what accrued (2620), and on the last
             // repayment what was paid beyond or short of it, to the interest expense, so 2620 clears.
             let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);

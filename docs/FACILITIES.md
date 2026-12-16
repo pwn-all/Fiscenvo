@@ -40,7 +40,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   Exceeding that limit returns `422 amount: exceeds_facility`. The bill must be posted, payable and free of
   pending payment batches (`409 not_posted`, `not_a_bill`, `in_payment_batch`). Pay imported bills after
   the cutover day (`422 date: before_cutover`), since the opening journal holds the balance at cutover.
-- **Instalment** (money out, `part: "instalment"`). The next scheduled principal goes to 2610 and the rest
+- **Instalment** (money out, `part: "instalment"`). Match repayments in date order. Undo a later repayment
+  before inserting an earlier one (`422 links: repayment_order`). The next scheduled principal goes to 2610 and the rest
   pays accrued interest (Dr 2620). The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
