@@ -1653,7 +1653,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
   first line's account and dimensions. An edit must still cover every linked receipt and landed cost.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
-  components out of stock. With stock tracking it is assembled: an **assembly order** consumes the components
+  components out of stock. If you change the kit between deliveries, a return restores the components
+  actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
   for the company (Inventory → Locations → Settings). The date cannot be in a closed period.

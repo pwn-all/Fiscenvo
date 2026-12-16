@@ -794,7 +794,7 @@ fn delivered_units(
     k: OrderLine,
     skip: Decimal,
     take: Decimal,
-) -> (Vec<LotLine>, Vec<Component>, Vec<Uuid>) {
+) -> (Vec<LotLine>, Vec<invoices::KitDelivery>, Vec<Uuid>) {
     let mut lines: Vec<(Date, Uuid, usize, &DeliveryLine, Option<Uuid>)> = Vec::new();
     for n in notes.iter().filter(|n| n.status == "delivered") {
         let Some(date) = n.date() else { continue };
@@ -804,7 +804,8 @@ fn delivered_units(
     }
     lines.sort_by_key(|x| (x.0, x.1, x.2));
     let (mut at, end) = (Decimal::ZERO, skip + take);
-    let (mut lots, mut components, mut places): (Vec<LotLine>, Vec<Component>, Vec<Uuid>) = Default::default();
+    let (mut lots, mut components, mut places): (Vec<LotLine>, Vec<invoices::KitDelivery>, Vec<Uuid>) =
+        Default::default();
     for (_, _, _, l, place) in lines {
         let (from, to) = (at, at + l.quantity);
         at = to;
@@ -818,9 +819,7 @@ fn delivered_units(
                 None => lots.push(x),
             }
         }
-        if components.is_empty() {
-            components.clone_from(&l.components);
-        }
+        invoices::KitDelivery::add(&mut components, b - a, &l.components);
         if let Some(p) = place.filter(|p| !places.contains(p)) {
             places.push(p);
         }
@@ -931,7 +930,7 @@ pub async fn check_invoice(
         let (lots, components, from) = delivered_units(&book.notes, k, *skip, l.quantity);
         *skip += l.quantity;
         l.lots = lots;
-        l.components = components;
+        l.freeze_kits(components);
         for p in from {
             if !places.contains(&p) {
                 places.push(p);

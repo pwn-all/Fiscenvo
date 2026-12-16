@@ -368,7 +368,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   quotes and orders ([details](docs/SALES.md#vouchers)).
 - **Sales orders, delivery notes and deposits**: quote → order → partial deliveries → partial invoices, stock
   reserved by open orders and moved once at delivery (batches first expiry first out, serial numbers and bins
-  named on the note, kits issued as their components; returns take the same units back), signed proof of
+  named on the note, kits issued as their components, returns restoring each delivery's composition), signed proof of
   delivery (photo or drawn signature),
   the 14-day VAT invoice deadline of delivered goods in the bell and reports (Decree-Law Art. 25, 67), and
   deposits as tax invoices for advances held in customer advances and deducted on the final invoice

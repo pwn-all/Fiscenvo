@@ -73,8 +73,10 @@ else the item's, the customer's and the location's: [DIMENSIONS.md](DIMENSIONS.m
 their components. The invoice that
 bills delivered goods names the batches, serials and kit components that left (the earliest deliveries first,
 after what earlier invoices billed) and takes the note's location when it has none; it moves nothing. Its
-credit note starts with those lines, so returned goods come back as the same batches and serials. The note's
-PDF prints each line's batches or serial numbers and bins.
+credit note starts with those lines, so returned goods come back as the same batches and serials.
+If a kit changes between deliveries, the invoice keeps the quantities and components of each version.
+Goods returns use those quantities in delivery order, skipping units already returned. A price correction
+leaves those quantities available. The note's PDF prints each line's batches or serial numbers and bins.
 
 A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
 and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it

@@ -99,6 +99,9 @@ pub struct Line {
     /// A kit's components per unit, frozen when the document is issued (its sale issues them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<crate::items::Component>,
+    /// Different compositions on one billed line, in delivery order. A uniform line uses components.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kit_deliveries: Vec<KitDelivery>,
     /// The item's custom fields marked "print", frozen when the document is issued: on the PDF and as PINT AE
     /// item attributes (IBG-32). Set by the app only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -130,6 +133,36 @@ pub struct Line {
     /// Tracking dimension values (B115, docs/DIMENSIONS.md): its revenue and cost of sales are reported in them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dims: crate::dimensions::Dims,
+}
+
+/// A quantity of kits delivered with the same components per unit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KitDelivery {
+    pub quantity: Decimal,
+    pub components: Vec<crate::items::Component>,
+}
+
+impl KitDelivery {
+    pub(crate) fn add(parts: &mut Vec<Self>, quantity: Decimal, components: &[crate::items::Component]) {
+        if let Some(last) = parts.last_mut().filter(|x| x.components == components) {
+            last.quantity += quantity;
+        } else {
+            parts.push(Self { quantity, components: components.to_vec() });
+        }
+    }
+}
+
+impl Line {
+    pub(crate) fn freeze_kits(&mut self, mut parts: Vec<KitDelivery>) {
+        self.components = if parts.len() == 1 { parts.remove(0).components } else { Vec::new() };
+        self.kit_deliveries = parts;
+    }
+
+    pub(crate) fn kit_units(&self) -> impl Iterator<Item = (Decimal, &[crate::items::Component])> {
+        std::iter::once((self.quantity, self.components.as_slice()))
+            .filter(|_| self.kit_deliveries.is_empty())
+            .chain(self.kit_deliveries.iter().map(|p| (p.quantity, p.components.as_slice())))
+    }
 }
 
 /// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
@@ -1722,6 +1755,7 @@ pub fn normalize(input: &mut InvoiceInput) {
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);
         l.components.clear(); // the server's, frozen on issue
+        l.kit_deliveries.clear();
         l.retention_rate = None; // the app's, set on issue
     }
     // Retention (B151): an invoice's (or an order's), never an advance's, a debit note's, a margin-scheme, agent or

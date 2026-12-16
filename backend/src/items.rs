@@ -1378,8 +1378,10 @@ async fn valuations_with(
                 continue;
             }
             // A kit issues (or takes back) its components as they were when the document was issued.
-            for c in &l.components {
-                push(c.item_id, event(sign * l.quantity * c.quantity, Vec::new(), &l.dims));
+            for (quantity, components) in l.kit_units() {
+                for c in components {
+                    push(c.item_id, event(sign * quantity * c.quantity, Vec::new(), &l.dims));
+                }
             }
             push(item, event(sign * l.quantity, l.lots.clone(), &l.dims));
         }

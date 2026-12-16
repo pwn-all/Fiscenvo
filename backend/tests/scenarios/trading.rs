@@ -145,6 +145,36 @@ async fn returns_use_the_sold_kit_after_its_definition_is_removed() {
 }
 
 #[tokio::test]
+async fn returns_follow_each_kit_delivery_on_a_combined_invoice() {
+    let Some(mut co) = Co::start("Ali", profile("Gift Trading LLC", "تجارة", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (a, kit, order) = kit_order(u, base).await;
+    let b = kit_component(u, base, "Second part").await;
+    let orders = format!("{base}/sales-orders");
+    let path = format!("{orders}/{}", id(&u.post(&orders, order).await));
+    u.post(&format!("{path}/status"), json!({"status":"confirmed"})).await;
+    let deliver = |date: &str| json!({"date":date,"deliver":true,"lines":[{"line":0,"quantity":"1"}]});
+    u.post(&format!("{path}/deliver"), deliver("2026-03-03")).await;
+    let mut item = u.get(&kit).await;
+    item["components"] = json!([{"item_id":b,"quantity":"3"}]);
+    u.put(&kit, item).await;
+    u.post(&format!("{path}/deliver"), deliver("2026-03-04")).await;
+    let inv = id(&u.post(&format!("{path}/invoice"), json!({})).await);
+    let issued = issue_on(u, base, &inv, "2026-03-05").await;
+    assert_eq!(d(&issued["totals"]["tax_inclusive"]), dec("105"));
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("8"), dec("7")));
+    // Half a unit from the second delivery is included in each credit.
+    return_kits(u, base, &inv, "1.5").await;
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("10"), dec("8.5")));
+    return_kits(u, base, &inv, "0.5").await;
+    assert_eq!((on_hand(u, base, &a).await, on_hand(u, base, &b).await), (dec("10"), dec("10")));
+    let t = check_books(u, base, "2026-03-06", "mixed kits returned", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("5000")), (dec("200"), Decimal::ZERO));
+}
+
+#[tokio::test]
 async fn trading_company_month() {
     let paid = Arc::new(Mutex::new(Vec::new()));
     let stripe = fake_stripe(paid.clone()).await;

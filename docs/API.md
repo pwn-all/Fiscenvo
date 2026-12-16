@@ -687,6 +687,9 @@ type Line = {
                                    // goods billed so left stock on their delivery note; checked on issue (the same
                                    // item_id), when the line takes the batches, serials and kit components that left
                                    // (SALES-ORDERS.md)
+  components?: { item_id: string; quantity: string }[]; // frozen per unit on issue for a uniform kit
+  kit_deliveries?: { quantity: string; components: { item_id: string; quantity: string }[] }[];
+                                   // read-only, instead of components for mixed compositions in delivery order
   deposit_id?: string;             // deducts the advance of this issued deposit invoice: quantity −1 (the only negative
                                    // quantity), the advance as unit_price, in the deposit's tax category, no discount
   deposit_rate?: string;           // read-only: that deposit's exchange rate, set on issue (2400 leaves at it)

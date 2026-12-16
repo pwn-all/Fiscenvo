@@ -5053,6 +5053,7 @@ mod tests {
             deposit_aed: None,
             lots: Vec::new(),
             components: Vec::new(),
+            kit_deliveries: Vec::new(),
             attributes: Vec::new(),
             origin_country: None,
             margin_sources: Vec::new(),
