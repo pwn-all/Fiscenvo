@@ -1419,7 +1419,7 @@ export type CtProfile = {
 	qfzp_activities?: string[];
 	mne_group_revenue?: string | null;
 	/** The realisation basis election (Art. 20(3)): irrevocable. */
-	realisation?: { option: string; from: string; accounts: string[] } | null;
+	realisation?: { option: string; from: string; accounts: string[]; approved_ref?: string } | null;
 	participations?: Participation[];
 };
 

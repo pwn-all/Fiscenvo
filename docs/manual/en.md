@@ -2230,7 +2230,9 @@ What the computation includes:
   and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain
   within both the holding and the return. Enter the costs as **Costs of earning exempt income**.
 - **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
-  when realised, with the accounts that hold them; once a return under it is approved it cannot change;
+  when realised. Choose in your first period on the accrual basis. Banks and insurers can elect only
+  for capital items. Even a decision to make no election needs exceptional FTA approval to change.
+  Enter the approval reference and the first day of the open period it covers.
 - **Tax → Related parties**: transactions with related parties and payments to connected persons (a connected
   person counted together with the related parties you link to it), and whether the transfer pricing disclosure is
   required. Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an

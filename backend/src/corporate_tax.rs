@@ -1566,6 +1566,9 @@ pub struct Profile {
     /// The election to take gains and losses into account on a realisation basis (Art. 20(3); MD 134/2023 Art. 8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub realisation: Option<Realisation>,
+    /// Earlier elections superseded prospectively with FTA approval. Maintained by the server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub realisation_history: Vec<Realisation>,
     /// Holdings in other juridical persons (`participations`; own endpoint).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub participations: Vec<participations::Participation>,
@@ -1586,9 +1589,23 @@ pub struct Realisation {
     /// Accounts holding unrealised gains and losses in its scope, reversed when realised (docs/CORPORATE-TAX.md), besides
     /// the unrealised exchange differences of the revaluation runs (7310), which "fair_value" covers.
     pub accounts: Vec<String>,
+    /// Reference of the FTA's exceptional approval under MD 134/2023 Art. 8(3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_ref: Option<String>,
 }
 
-pub const REALISATION_OPTIONS: [&str; 2] = ["fair_value", "capital_account"];
+pub const REALISATION_OPTIONS: [&str; 3] = ["fair_value", "capital_account", "withdrawn"];
+
+impl Profile {
+    pub(crate) fn realisation_on(&self, start: Date) -> Option<&Realisation> {
+        self.realisation_history
+            .iter()
+            .chain(self.realisation.as_ref())
+            .rev()
+            .find(|e| crate::validate::parse_date(&e.from).is_some_and(|d| d <= start))
+            .filter(|e| e.option == "capital_account" || (!self.bank_or_insurer && e.option == "fair_value"))
+    }
+}
 
 impl Profile {
     /// Art. 36(6)(a)-(b): Clause 1, which limits what is paid to a Connected Person to its Market Value, does not apply to
@@ -1620,6 +1637,7 @@ impl Default for Profile {
             qfzp_activities: vec![],
             mne_group_revenue: None,
             realisation: None,
+            realisation_history: Vec::new(),
             participations: vec![],
         }
     }
@@ -1779,12 +1797,19 @@ async fn put_profile(
         if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
             e.add("realisation.option", "invalid");
         }
-        match (crate::validate::parse_date(&r.from), crate::filings::settings(&st.db, ctx.id).await?) {
-            (None, _) => e.add("realisation.from", "invalid_date"),
-            (Some(d), Some(cal)) if crate::filings::ct_period(&cal, d).start != d => {
-                e.add("realisation.from", "not_period_start")
+        if p.bank_or_insurer && r.option == "fair_value" {
+            e.add("realisation.option", "bank_capital_only");
+        }
+        if crate::validate::parse_date(&r.from).is_none() {
+            e.add("realisation.from", "invalid_date");
+        }
+        r.approved_ref = r.approved_ref.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        e.opt_text("realisation.approved_ref", &r.approved_ref, 100);
+        if r.option == "withdrawn" {
+            r.accounts.clear();
+            if r.approved_ref.is_none() {
+                e.add("realisation.approved_ref", "required");
             }
-            _ => {}
         }
         r.accounts.sort();
         r.accounts.dedup();
@@ -1827,27 +1852,8 @@ async fn put_profile(
     if p.entity == Entity::NaturalPerson {
         crate::filings::check_natural_calendar(&mut tx, &ctx).await?;
     }
-    let before = profile_on(&mut *tx, &ctx).await?.realisation;
-    let election = |r: &Option<Realisation>| r.as_ref().map(|r| (r.option.clone(), r.from.clone()));
-    if election(&before) != election(&p.realisation) {
-        let froms = [&before, &p.realisation].map(|r| r.as_ref().and_then(|r| crate::validate::parse_date(&r.from)));
-        if let Some(from) = froms.into_iter().flatten().min() {
-            let closed: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_end >= $2 \
-                 AND status IN ('approved', 'submitted', 'filed'))",
-            )
-            .bind(ctx.id)
-            .bind(from)
-            .fetch_one(&st.db)
-            .await?;
-            if closed {
-                return Err(AppError::conflict(
-                    "election_irrevocable",
-                    "A Corporate Tax return from that period is approved or filed: the realisation basis election cannot change",
-                ));
-            }
-        }
-    }
+    let old = profile_on(&mut *tx, &ctx).await?;
+    check_election(&mut tx, &ctx, &old, &mut p).await?;
     // The tags, classification rules and participations have their own endpoints (and role).
     let p = update_profile(tx, &ctx, |old| {
         (p.related_parties, p.qfzp_rules, p.participations) = (
@@ -1860,6 +1866,66 @@ async fn put_profile(
     .await?;
     ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
     Ok(Json(p))
+}
+
+/// MD 134/2023 Art. 8. Not electing in the first Tax Period is itself a decision.
+/// An exceptional approval can only take effect in an open period, never in a snapshot.
+async fn check_election(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    old: &Profile,
+    next: &mut Profile,
+) -> AppResult<()> {
+    let choice = |r: &Realisation| (r.option.clone(), r.from.clone(), r.approved_ref.clone());
+    next.realisation_history.clone_from(&old.realisation_history);
+    if old.realisation.as_ref().map(choice) == next.realisation.as_ref().map(choice) {
+        return Ok(());
+    }
+    let fail = || {
+        AppError::conflict(
+            "election_irrevocable",
+            "Elect in the first Tax Period. Later changes require an FTA approval reference and an open effective period.",
+        )
+    };
+    let (earliest, closed): (Option<Date>, Option<Date>) = sqlx::query_as(
+        "SELECT min(period_start), max(period_end) FILTER (WHERE status IN ('approved','submitted','filed'))
+         FROM filings WHERE company_id=$1 AND kind='ct'",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let previous = old.realisation.as_ref();
+    let previous_start = previous.and_then(|r| crate::validate::parse_date(&r.from));
+    let committed = previous_start.is_some_and(|d| closed.is_some_and(|last| d <= last));
+    let Some(election) = next.realisation.as_ref() else {
+        if committed {
+            return Err(fail());
+        }
+        next.realisation = next.realisation_history.pop();
+        return Ok(());
+    };
+    let from = crate::validate::parse_date(&election.from).expect("validated");
+    let first = crate::filings::election_period(tx, ctx.id, from).await?;
+    if next.basis == Basis::Cash && election.option != "withdrawn" {
+        return Err(AppError::field("realisation.option", "accrual_required"));
+    }
+    let prior = first.is_some_and(|d| d < from)
+        || earliest.is_some_and(|d| d < from)
+        || old.history.iter().chain(&next.history).any(|p| p.start < from)
+        || old.opening_losses.iter().chain(&next.opening_losses).any(|b| b.origin_end < from);
+    if closed.is_some_and(|d| from <= d)
+        || ((prior || committed || !next.realisation_history.is_empty()) && election.approved_ref.is_none())
+        || (election.option == "withdrawn" && previous.is_none())
+        || next.realisation_history.last().is_some_and(|r| r.from >= election.from)
+    {
+        return Err(fail());
+    }
+    if let Some(before) =
+        previous.filter(|_| committed || (election.approved_ref.is_some() && previous_start.is_some_and(|d| d < from)))
+    {
+        next.realisation_history.push(before.clone());
+    }
+    Ok(())
 }
 
 /// An income (4xxx) or cost (5xxx-9xxx) account code.
@@ -2093,7 +2159,7 @@ pub fn period_input(
     };
     // The election is for financial statements on the accrual basis only (Art. 20(3)).
     let accrual_figures = BasisFigures {
-        unrealised: unrealised(books, &accrual, profile.realisation.as_ref(), start),
+        unrealised: unrealised(books, &accrual, profile.realisation_on(start), start),
         ..figures(&accrual)
     };
     // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.

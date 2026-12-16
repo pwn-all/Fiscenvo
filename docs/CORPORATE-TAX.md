@@ -507,10 +507,18 @@ taxable income (`ct.realisation`, `ct_result.unrealised_excluded`): under (a) th
 the revaluation runs (7310) count too; under (b) receivables, payables and other revenue-account items stay taxed as
 booked. The revaluation runs are reversed the next day, so the settlement books the whole difference as realised (7300)
 and it is taxed then (MD134 Art. 2(3)(c), (4)(c)); keep your own accounts the same way (reverse the unrealised entry
-when the item is realised). The election is made in the first Tax Period and is irrevocable (MD134 Art. 8(3)): once a
-return of a period from it is approved or filed, changing its option or start or removing it answers `409
-election_irrevocable`; its accounts may still change (a later acquisition's account joins it). Its
-start must be a Tax Period's first day (`realisation.from`: `not_period_start`). Example (test
+when the item is realised).
+
+On the accrual basis, elect in the first Tax Period. Banks and insurance providers can choose only
+capital account items (MD134 Art. 8(1)–(2)). The decision, including no election, then binds later periods.
+Enter the first day of the period (`realisation.from`). If the first period is unset and there is no earlier
+return or migrated history, this date declares the first period. A later departure requires exceptional
+FTA approval (Art. 8(3)). Record `realisation.approved_ref` with the effective date of the new option,
+including `withdrawn` to end an election. It cannot change an approved or filed period (409
+`election_irrevocable`). Earlier decisions remain effective for earlier periods. The mapped accounts may
+still change when a later acquisition needs another one.
+
+Example (test
 `foreign_credit_participations_and_realisation`): an unrealised gain of 3,000 on a loan is taxed without the election
 and out with it.
 
@@ -918,7 +926,7 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // qfzp_capex?; loss_transfers (read only: the group writes them). Adjustments may hold `interest_specific` (Art. 31,
 // return 9.2.6) and `exempt_income_costs` (Art. 28(2)(b)).
 // Profile: qfzp_activities?: string[] (MD229 Art. 2(1)); mne_group_revenue?: string; realisation?: { option:
-// 'fair_value'|'capital_account', from, accounts: string[] }; participations (own endpoint).
+// 'fair_value'|'capital_account'|'withdrawn', from, accounts: string[], approved_ref?: string }; participations (own endpoint).
 // Customers: free_zone_person, beneficial_recipient, reseller_evidence (≤ 300); suppliers: outsourcing?: { ct_trn?,
 // fte?, supervised }; People: work_locations?: { from, emirate, free_zone }[].
 // PeriodInputs rd?: { staff /* average R&D Staff, ≤ 1,000,000, 2 dp */, qfzp_taxed?: boolean, accepted_late?: boolean

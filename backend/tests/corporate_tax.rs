@@ -2046,3 +2046,53 @@ async fn participation_income_must_be_in_the_period_and_held() {
         assert!(error["fields"]["ct.participation_income.0.date"].is_string());
     }
 }
+
+#[tokio::test]
+async fn realisation_requires_an_eligible_first_period_or_approval() {
+    let Some(mut b) = owner("ct-election").await else { return };
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let profile = format!("{base}/ct-profile");
+    let election = |bank: bool, option: &str, from: &str| {
+        json!({"resident":true,"bank_or_insurer":bank,
+        "realisation":{"option":option,"from":from,"accounts":["7410"]}})
+    };
+    let invalid = election(true, "fair_value", "2025-01-01");
+    let (status, err) = b.call("PUT", &profile, Some(invalid)).await;
+    assert_eq!(status.as_u16(), 422);
+    assert!(err["fields"]["realisation.option"].is_string());
+    b.ok("PUT", &profile, Some(election(true, "capital_account", "2025-01-01"))).await;
+    b.ok("PUT", &profile, Some(json!({"resident":true}))).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    file(&mut b, &ct, "2026-03-01").await;
+    let mut late = election(false, "fair_value", "2026-01-01");
+    let (status, err) = b.call("PUT", &profile, Some(late.clone())).await;
+    assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("election_irrevocable")));
+    late["realisation"]["approved_ref"] = json!("FTA-EX-01");
+    b.ok("PUT", &profile, Some(late)).await;
+    assert_eq!(b.ok("GET", &ct, None).await["status"], "filed");
+    b.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({"code":"7410","name":"Unrealised FX","type":"expense"})),
+    )
+    .await;
+    for year in 2026..=2027 {
+        b.ok(
+            "POST",
+            &format!("{base}/ledger/journals"),
+            Some(journal(&format!("{year}-10-15"), "1010", "7410", "100000")),
+        )
+        .await;
+    }
+    let next = format!("{base}/filings/ct/2026-01-01");
+    assert_eq!(b.ok("GET", &next, None).await["ct"]["income_before_losses"], "0.00");
+    file(&mut b, &next, "2027-03-01").await;
+    let mut withdraw = election(false, "withdrawn", "2027-01-01");
+    assert_eq!(b.call("PUT", &profile, Some(withdraw.clone())).await.0.as_u16(), 422);
+    withdraw["realisation"]["approved_ref"] = json!("FTA-EX-02");
+    b.ok("PUT", &profile, Some(withdraw)).await;
+    let current = format!("{base}/filings/ct/2027-01-01");
+    assert_eq!(b.ok("GET", &current, None).await["ct"]["income_before_losses"], "100000.00");
+    assert_eq!(b.ok("GET", &next, None).await["ct"]["income_before_losses"], "0.00");
+}

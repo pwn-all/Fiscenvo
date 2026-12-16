@@ -288,7 +288,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     due; **interest limitation** in full (Schedule 19: adjusted EBITDA, the higher of AED 12M and 30%, ten years of
     carry-forward, oldest first) and the related-party add-back.
   - **Participation exemption** register (Art. 23: each dividend or gain exempt or the failed condition shown),
-    the **foreign tax credit per source**, and the irrevocable **realisation basis** election.
+    the **foreign tax credit per source**, and the first-period **realisation basis** election.
+    Later changes require exceptional FTA approval.
   - **UAE R&D tax credit** (Cabinet Decision 215/2025, Ministerial Decision 24/2026): projects pre-approved by the
     Emirates Research and Development Council; for each project, the qualifying spend, with the hours logged and the
     purchases tagged to it as a starting point; at least AED 500,000 per project; staff costs counted at 130%; rates

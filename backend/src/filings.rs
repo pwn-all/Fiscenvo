@@ -275,6 +275,17 @@ async fn calendar_in(
     ))
 }
 
+pub(crate) async fn election_period(tx: &mut sqlx::PgConnection, id: Uuid, from: Date) -> AppResult<Option<Date>> {
+    let (month, first, changes) = calendar_in(tx, id).await?;
+    if from < corporate_tax::sbr_window().0
+        || first.is_some_and(|(start, _)| from < start)
+        || ct_bounds(month, first, &changes, from).0 != from
+    {
+        return Err(AppError::field("realisation.from", "not_period_start"));
+    }
+    Ok(first.map(|(start, _)| start))
+}
+
 pub(crate) async fn check_natural_calendar(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
     let (month, first, changes) = calendar_in(tx, ctx.id).await?;
     if !valid_ct_calendar(month, first, &changes, true) {
@@ -2954,9 +2965,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         let exempt = crate::participations::exempt(&participation_lines);
         figures["participations"] = json!({ "lines": participation_lines, "exempt": exempt });
     }
-    if let Some(e) =
-        profile.realisation.as_ref().filter(|e| v::parse_date(&e.from).is_some_and(|d| d <= f.period.start))
-    {
+    if let Some(e) = profile.realisation_on(f.period.start).filter(|_| r.basis == corporate_tax::Basis::Accrual) {
         figures["realisation"] =
             json!({ "option": e.option, "from": e.from, "unrealised": round2(input.accrual.unrealised) });
     }
@@ -5522,16 +5531,19 @@ pub async fn approve(
     // Both sides must still support the transfer. Keep the two returns and the
     // underlying books stable through approval, using the same lock order as a transfer.
     let transfers = &f.data.ct.loss_transfers;
-    let transfer_tx = if kind == "ct" && !transfers.is_empty() {
+    // The first approval also freezes whether the company elected the realisation basis.
+    let ct_tx = if kind == "ct" {
         let ids = transfers.iter().map(|t| t.company).collect::<Vec<_>>();
         let tx = ctx.begin_exclusive_with(&st.db, &ids).await?;
-        check_transfer_partners(&st, &ctx, &f).await?;
+        if !transfers.is_empty() {
+            check_transfer_partners(&st, &ctx, &f).await?;
+        }
         Some(tx)
     } else {
         None
     };
     let (live, checks, inp) = figures(&st, &ctx, &f).await?;
-    if transfer_tx.is_some() && !enough_to_give(&f, &live) {
+    if !transfers.is_empty() && !enough_to_give(&f, &live) {
         return Err(transfer_changed());
     }
     let unreviewed: Vec<&str> =
@@ -5598,7 +5610,7 @@ pub async fn approve(
             tx.commit().await?;
         }
         None => {
-            if let Some(mut tx) = transfer_tx {
+            if let Some(mut tx) = ct_tx {
                 save_in(&mut tx, &ctx, &mut f).await?;
                 ctx.audit_tx(&mut tx, "filing.approved", audit).await?;
                 tx.commit().await?;
