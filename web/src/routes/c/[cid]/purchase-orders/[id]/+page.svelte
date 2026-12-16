@@ -430,13 +430,13 @@
 			<div class="table-wrap">
 				<table class="table">
 					<thead>
-						<tr><th>{t('po.description')}</th><th class="num">{t('po.ordered')}</th><th class="num">{t('po.outstanding')}</th><th class="num">{t('po.received')}</th></tr>
+						<tr><th>{t('po.description')}</th><th class="num ref-col">{t('po.ordered')}</th><th class="num">{t('po.outstanding')}</th><th class="num">{t('po.received')}</th></tr>
 					</thead>
 					<tbody>
 						{#each po.lines as l, i (i)}
 							<tr>
 								<td>{l.description}</td>
-								<td class="num">{num(l.quantity)}</td>
+								<td class="num ref-col">{num(l.quantity)}</td>
 								<td class="num">{num(String(outstanding(i)))}</td>
 								<td class="num">
 									<input class="qty" aria-label="{t('po.received')}: {l.description}" inputmode="decimal" dir="ltr" bind:value={rcv.qty[i]} disabled={outstanding(i) === 0} aria-invalid={!!rcvErrs[`qty.${i}`]} />
@@ -583,7 +583,7 @@
 		gap: 8px;
 		flex-wrap: wrap;
 	}
-	/* On a phone the bill's inputs stay in view: what was ordered, received and billed is on the order itself. */
+	/* Keep quantity inputs visible on phones. The order itself shows all the reference columns. */
 	@media (max-width: 639px) {
 		.ref-col {
 			display: none;

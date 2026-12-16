@@ -705,7 +705,9 @@
 								{#if showLineAttribution}
 									<Field id="ex-l{i}-use" disabled={frozen} label={t('vr.attribution')} bind:value={l.attribution} options={attributions} error={errors[`lines.${i}.attribution`]} />
 								{/if}
-								<Field id="ex-l{i}-deduct" label={t('lg.exp.deductibility')} bind:value={l.deductibility} options={deductOptions(l.category)} error={errors[`lines.${i}.deductibility`]} />
+								<div class="line-tax">
+									<Field id="ex-l{i}-deduct" label={t('lg.exp.deductibility')} bind:value={l.deductibility} options={deductOptions(l.category)} error={errors[`lines.${i}.deductibility`]} />
+								</div>
 								{#if projects.length || l.project_id}
 									<Field id="ex-l{i}-project" label={t('pj.project')} bind:value={l.project_id} error={errors[`lines.${i}.project_id`]}
 										options={[{ value: '', label: t('bill.use_document_project') }, ...projects.filter((p) => p.active || p.id === l.project_id).map((p) => ({ value: p.id, label: p.name }))]} />
@@ -953,6 +955,14 @@
 	}
 	.line {
 		padding: var(--s2);
+	}
+	.line .btn {
+		white-space: normal;
+	}
+	@media (min-width: 640px) {
+		.line-tax {
+			grid-column: span 2;
+		}
 	}
 	.span-all {
 		grid-column: 1 / -1;

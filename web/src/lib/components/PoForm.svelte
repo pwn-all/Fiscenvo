@@ -162,13 +162,15 @@
 					error={errs[`lines.${i}.unit_code`]}
 				/>
 				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
-				<Field
-					id="po-vat-{i}"
-					label={t('po.vat')}
-					bind:value={line.tax_category}
-					options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', supplierCategory(c, f.supplier.country)) }))}
-					error={errs[`lines.${i}.tax_category`]}
-				/>
+				<div class="wide-sm">
+					<Field
+						id="po-vat-{i}"
+						label={t('po.vat')}
+						bind:value={line.tax_category}
+						options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', supplierCategory(c, f.supplier.country)) }))}
+						error={errs[`lines.${i}.tax_category`]}
+					/>
+				</div>
 				<button type="button" class="btn ghost icon" aria-label={t('po.remove_line')} disabled={f.lines.length === 1} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
 			</div>
 		{/each}
@@ -197,7 +199,7 @@
 <style>
 	.po-line {
 		display: grid;
-		grid-template-columns: minmax(140px, 1.2fr) minmax(160px, 2fr) 80px 110px 110px 140px auto;
+		grid-template-columns: minmax(140px, 1.2fr) minmax(160px, 2fr) 80px 110px 110px 190px auto;
 		gap: var(--s1);
 		align-items: end;
 		padding-block-end: var(--s1);
@@ -214,9 +216,13 @@
 	.sums dd {
 		margin: 0;
 	}
-	@media (max-width: 899px) {
+	@media (max-width: 1023px) {
 		.po-line {
-			grid-template-columns: 1fr 1fr;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			grid-auto-flow: row dense;
+		}
+		.po-line > .btn {
+			justify-self: end;
 		}
 		.po-line .wide-sm {
 			grid-column: 1 / -1;
