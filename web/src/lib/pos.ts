@@ -49,6 +49,24 @@ export type TerminalTx = {
 	card?: string | null;
 	message?: string | null;
 };
+/** Keep the same operation across a lost reply or an approved leg of a split refund.
+ * The server replays a final refusal forever, so only that card needs a fresh attempt. */
+export async function cardRefund(
+	ops: Record<string, { id: string; amount: string }>,
+	key: string,
+	amount: string,
+	send: (id: string) => Promise<TerminalTx>
+): Promise<TerminalTx> {
+	const prev = ops[key];
+	const id = prev?.amount === amount ? prev.id : crypto.randomUUID();
+	ops[key] = { id, amount };
+	const tx = await send(id);
+	if (ops[key]?.id !== id) return tx;
+	if (tx.status === 'declined' || tx.status === 'cancelled' || tx.status === 'failed') delete ops[key];
+	else ops[key] = { id: tx.operation, amount }; // the server may have found an open refund after a reload
+	return tx;
+}
+
 /** A card charge (`sale`) or refund the server started on a terminal, with the plugin's answer to the server. */
 export type TerminalOp = {
 	id: string;

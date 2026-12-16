@@ -10,7 +10,7 @@
 	import { money, num } from '#lib/format.ts';
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import {
-		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
+		AED, byCode, cardDue, cardRefund, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
 		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
@@ -580,7 +580,7 @@
 	let refundReason = $state('');
 	let refundError = $state('');
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
-	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
+	// Each card keeps its own id while waiting for an answer or recording an approval.
 	let cardOps: Record<string, { id: string; amount: string }> = {};
 	// Amounts of the server carry at most two decimals.
 	const cents = (v: string) => {
@@ -652,9 +652,9 @@
 						if (!term || share <= 0n) continue;
 						const amount = fmtCents(share);
 						const key = `${sale!.document.id}:${c.transaction_id}`;
-						const prev = cardOps[key];
-						const op = prev && prev.amount === amount ? prev.id : (cardOps[key] = { id: crypto.randomUUID(), amount }).id;
-						const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, card: c.transaction_id, amount }));
+						const tx = await cardRefund(cardOps, key, amount, (operation) =>
+							onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation, sale_id: saleId, card: c.transaction_id, amount }))
+						);
 						if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
 						back.push({ operation: tx.operation });
 						rest -= share;

@@ -44,7 +44,7 @@ import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
+import { byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
@@ -859,6 +859,25 @@ test('point of sale: compounded discounts, shelf prices and the cart as the invo
 	assert.equal(byCode([water, beans], '6291234567890')?.id, 'beans');
 	assert.equal(byCode([water, beans], 'bn-1')?.id, 'beans', 'SKU, any case');
 	assert.equal(byCode([water, beans], 'nope'), undefined);
+});
+
+test('card refund retries replace only definitive failures', async () => {
+	const ops = {};
+	const refund = (card: string, status: 'pending' | 'approved' | 'declined' | 'failed' | 'cancelled') =>
+		cardRefund(ops, card, '50.00', async (operation) => ({ operation, status, transaction_id: card }));
+	const paid = await refund('first', 'approved');
+	const pending = await refund('second', 'pending');
+	await assert.rejects(cardRefund(ops, 'second', '50.00', async () => { throw Error('reply lost'); }));
+	const declined = await refund('second', 'declined');
+	assert.equal(declined.operation, pending.operation);
+	const failed = await refund('second', 'failed');
+	assert.notEqual(failed.operation, declined.operation);
+	const cancelled = await refund('second', 'cancelled');
+	assert.notEqual(cancelled.operation, failed.operation);
+	assert.notEqual((await refund('second', 'approved')).operation, cancelled.operation);
+	assert.equal((await refund('first', 'approved')).operation, paid.operation);
+	await cardRefund(ops, 'reloaded', '50.00', async () => ({ operation: 'held', status: 'pending', transaction_id: 'reloaded' }));
+	assert.equal((await refund('reloaded', 'approved')).operation, 'held');
 });
 
 test('point of sale: tenders, change and banknotes', () => {

@@ -1183,7 +1183,8 @@ contact never lifts a hold.
   points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
   customer do not earn or spend points.
 - **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
-  turn for its own share, never more than that card paid less its earlier refunds.
+  turn for its own share, never more than that card paid less its earlier refunds. If one card declines,
+  retry the refund. The till keeps approvals on the other cards and retries the declined card.
 - **A card refund not recorded yet** (approved on a terminal, or still waiting for its answer, at any register) holds
   its amount: the same sale cannot be refunded again in cash or by hand until that refund is recorded. A register
   closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
