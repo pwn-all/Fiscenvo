@@ -5,6 +5,7 @@
 	import { ApiError, get, post, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import type { CloseChecklist, CloseTask } from '#lib/types.ts';
 	import ProviderBalance from '../ProviderBalance.svelte';
@@ -71,6 +72,7 @@
 	}
 
 	async function close() {
+		if (!(await ask({ title: t('cl.close_q', { date: date(end) }), body: t('cl.close_body', { date: date(end) }), confirm: t('cl.close'), danger: true }))) return;
 		busy = 'close';
 		errors = {};
 		try {

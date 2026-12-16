@@ -2846,14 +2846,14 @@ A period is closed in either of two ways:
 - an owner or admin **closes the books** up to a date in **Accounting → Settings → Close the books**:
   every date up to and including it is closed. Use it to close a month or a financial year, also inside
   a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
-  date cannot be in the future. Closing further (a later date) needs an owner or admin.
+  date cannot be in the future. Closing further (a later date) needs an owner or admin, who confirms the date first.
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
 Excise returns not filed). The count includes registered periods ending in the interval even if nobody has opened the return yet. Add your own tasks with who they are for, tick them done, then **Close the
-books**. The app checks again at sign-off, including purchases saved while the checklist was open.
+books** and confirm the date. The app checks again at sign-off, including purchases saved while the checklist was open.
 With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
