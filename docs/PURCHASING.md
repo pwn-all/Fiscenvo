@@ -289,7 +289,9 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   same record on both documents (no money moves for a credit note: its own entry already reduced 2000; an
   advance's share moves from 1450 to 2000). The rest of a larger credit stays available. Removing either record
   (`DELETE /expenses/:id/payments/:pid`) takes back both; payments a bank line or a batch recorded (`by`) are undone
-  there.
+  there. While linked, both documents keep their supplier, document numbers and exchange rates. To correct
+  a rate, remove and reapply the credit so both records and the realised exchange difference agree
+  (IAS 21.28).
 - **Self-billed credit notes** (Executive Regulation Art. 59(9)): one raised for a bill still owed is applied to it
   in the same transaction, so only the rest is paid, whenever and however the bill is paid.
 - A bill with payments or credit applied (an advance once applied) is neither reversed nor deleted

@@ -314,6 +314,49 @@ async fn immediate_purchase_keeps_the_matched_bank_settlement() {
 }
 
 #[tokio::test]
+async fn applied_supplier_credit_keeps_its_rate_and_both_references() {
+    let Some(mut co) = Co::start("Jana", profile("Purchases LLC", "المشتريات", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let path = format!("{base}/expenses");
+    let input = |credit: bool| {
+        json!({"date":"2026-03-08","supplier_name":"Depot","description":"Office supplies","category":"office",
+        "credit_note":credit,"document_number":if credit {"CN-1"} else {"B-1"},"currency":"EUR","exchange_rate":"4",
+        "net_amount":"1000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-03-15"})
+    };
+    let bill = u.post(&path, input(false)).await;
+    let credit = u.post(&path, input(true)).await;
+    let apply = format!("{path}/{}/apply-credit", id(&bill));
+    let paid = u.post(&apply, json!({"credit_note_id":credit["id"]})).await;
+    for side in [&credit, &bill] {
+        let doc = format!("{path}/{}", id(side));
+        let current = u.get(&doc).await;
+        for (k, v) in [("exchange_rate", "4.1"), ("supplier_name", "Other"), ("document_number", "Amended")] {
+            let mut edit = current.clone();
+            edit[k] = json!(v);
+            let err = u.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "PUT", &doc, Some(edit)).await;
+            assert_eq!(err["fields"][k], "has_payments");
+        }
+    }
+    let as_of = fiscenvo::invoices::today().to_string();
+    assert_eq!(check_books(u, &base, &as_of, "paired credit", Expect::default()).await.get("2000"), dec("0"));
+    u.ok("DELETE", &format!("{path}/{}/payments/{}", id(&bill), id(&paid["payments"][0])), None).await;
+    let mut edit = input(true);
+    edit["exchange_rate"] = json!("4.1");
+    u.put(&format!("{path}/{}", id(&credit)), edit).await;
+    u.post(&apply, json!({"credit_note_id":credit["id"]})).await;
+    for side in [&credit, &bill] {
+        assert_eq!(d(&u.get(&format!("{path}/{}", id(side))).await["open_balance"]), dec("0"));
+    }
+    let books = check_books(u, &base, &as_of, "corrected paired rate", Expect::default()).await;
+    assert_eq!(books.get("2000"), dec("0"));
+    assert_eq!(books.get("7300"), dec("100"));
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

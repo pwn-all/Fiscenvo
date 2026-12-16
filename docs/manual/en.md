@@ -1300,7 +1300,9 @@ is flagged in the VAT return: correct it by voluntary disclosure.
 **Bills to pay later.** Tick **Pay later (a bill)**: the purchase is owed to the supplier until you record its
 payment, and shows as **overdue** after its due date (empty: the supplier's payment terms, else its date). Open
 the purchase to see **Payments**: what is still to pay, each payment, **Record a payment** (a cheque or cash: the
-date, amount and how) and **Apply a credit note or advance** of the same supplier. Bank reconciliation and payment
+date, amount and how) and **Apply a credit note or advance** of the same supplier. To correct an exchange
+rate, supplier or document number on either side, remove the application first and apply it again after editing.
+Bank reconciliation and payment
 batches record payments themselves, also in parts. A payment recorded by a bank line or a payment batch is undone
 there.
 

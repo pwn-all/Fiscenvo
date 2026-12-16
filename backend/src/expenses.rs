@@ -866,6 +866,10 @@ impl ExpenseData {
         (!parts.is_empty()).then(|| parts.iter().map(|p| p.totals().net_aed).sum())
     }
 
+    pub(crate) fn has_application(&self) -> bool {
+        self.paid().iter().any(|p| p.applied_with.is_some())
+    }
+
     /// The payments recorded on it (a bill's).
     pub fn paid(&self) -> &[BillPayment] {
         self.payments.as_deref().unwrap_or_default()
@@ -2155,6 +2159,19 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    // Each side keeps the other's reference. Only the bill holds the rate
+    // of the other side (IAS 21.28), so a change requires reapplying both.
+    if e.data.has_application() {
+        if data.fx() != e.data.fx() {
+            return Err(AppError::field("exchange_rate", "has_payments"));
+        }
+        if !same_supplier || data.supplier_country != e.data.supplier_country {
+            return Err(AppError::field("supplier_name", "has_payments"));
+        }
+        if data.document_number != e.data.document_number {
+            return Err(AppError::field("document_number", "has_payments"));
+        }
+    }
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
     // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
     data.voucher = e.data.voucher.clone();
@@ -2209,6 +2226,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
     // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
     crate::suppliers::hold(&mut tx, &ctx, std::slice::from_mut(&mut data)).await?;
+    if e.data.has_application() && e.data.supplier_id != data.supplier_id {
+        return Err(AppError::field("supplier_id", "has_payments"));
+    }
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
@@ -2611,9 +2631,7 @@ pub(crate) async fn change_settlement(
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
 /// reversal or a deletion), the other document of an application still counting it. Remove them first.
 fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
-    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty()
-        || e.data.paid().iter().any(|p| p.applied_with.is_some())
-    {
+    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty() || e.data.has_application() {
         return Err(AppError::conflict(
             "bill_has_payments",
             "Payments or credit are recorded on this purchase: remove them (or undo their bank match) first",
