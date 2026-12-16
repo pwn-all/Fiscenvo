@@ -2480,3 +2480,43 @@ async fn asset_scheme_includes_year_one_recovery_after_non_cash_payment() {
     assert_eq!(vat_box(&ret, "9").2, "-50000");
     assert_eq!(ret["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn cash_report_shows_actual_recovery_and_payments_through_its_end() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    post(&mut b, &base, purchase("2027-04-01", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2027-04-02", "1000", "50", "exempt", json!({}))).await;
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-04-03",
+            "120000",
+            "6000",
+            "residual",
+            json!({
+        "document_number":"B-1","due_date":"2027-06-30","intended_payment_method":"cash"}),
+        ),
+    )
+    .await;
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{id}/payments"),
+        Some(json!({
+        "date":"2027-07-10","amount":"126000","method":"bank_transfer"})),
+    )
+    .await;
+    for (end, cash, blocked, recovered, status) in
+        [("2027-07-09", "120000", "6000", "0", "over_limit"), ("2027-07-10", "0", "0", "3000", "")]
+    {
+        let r = b.ok("GET", &format!("{base}/reports/cash-purchases?from=2027-04-01&to={end}"), None).await;
+        let row = r["rows"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(
+            [&row["cash_aed"], &r["totals"]["blocked_vat_aed"], &row["recovered_vat_aed"]].map(n),
+            [cash, blocked, recovered]
+        );
+        assert_eq!(row["status"], status);
+        assert_eq!(row["how"]["payments"].as_array().unwrap().len(), usize::from(blocked == "0"));
+    }
+}

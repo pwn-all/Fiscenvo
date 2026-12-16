@@ -1247,7 +1247,7 @@ payments"; at most five years, `422 to: out_of_range`, `format: invalid`):
           currency: string; value_aed: string; vat_aed: string; recovered_vat_aed: string;
           cash_aed: string;                 // the value paid, or to be paid, in cash
           paid: string;                     // the evidence as text (the files' column)
-          how: { payments: { date, method, amount, reference?, account? }[]; open: string; intended: string | null }
+          how: { payments: { date, method, amount, reference?, account?, cash_funded }[]; open: string; intended: string | null }
              | { method: string; in_cash: boolean; paid_at: string | null; account: string | null };
           status: "" | "cash" | "part_cash" | "over_limit" }[];
   totals: { value_aed: string; cash_aed: string; blocked_vat_aed: string };

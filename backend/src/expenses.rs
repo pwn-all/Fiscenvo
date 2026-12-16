@@ -795,7 +795,11 @@ impl ExpenseData {
 
     /// The input tax the cash limit took at the tax point: what it would recover without it.
     pub fn cash_blocked_vat(&self) -> Decimal {
-        if !self.cash_blocked() {
+        self.cash_blocked_vat_at(self.tax_point())
+    }
+
+    pub(crate) fn cash_blocked_vat_at(&self, day: Option<Date>) -> Decimal {
+        if !self.blocked_at(day) {
             return Decimal::ZERO;
         }
         self.split().iter().map(ExpenseData::claimable_vat_aed).sum()
@@ -815,10 +819,7 @@ impl ExpenseData {
     /// (the cash share counts), and the adviser decides (`cash_part_paid`).
     pub fn cash_part_paid(&self) -> bool {
         let cash = self.cash_value_aed(None);
-        cash > Decimal::ZERO
-            && cash <= CASH_LIMIT
-            && self.value_aed() > CASH_LIMIT
-            && !self.claimable_vat_aed().is_zero()
+        cash > Decimal::ZERO && cash <= CASH_LIMIT && self.value_aed() > CASH_LIMIT && self.claims_input_tax()
     }
 
     /// Art. 35 includes freight, insurance, customs fees and import Excise. These may be paid separately

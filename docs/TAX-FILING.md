@@ -373,7 +373,9 @@ recovered; when the value is above it but the cash share is not, the input tax i
 - **Splitting (Art. 4(2)).** The warning `cash_split_suspected` lists purchases under the limit paid in cash that, with
   the same supplier's other cash purchases dated 30 days either side, add up to more than AED 100,000.
 - **Evidence (Art. 4(3)).** *Tax → Cash payments* (`GET /reports/cash-purchases`, CSV, XLSX or PDF) lists the
-  purchases of a range by date of supply, with the value paid in cash, the input tax recovered and how each was paid:
+  purchases of a range by date of supply. Balances, cash status, payment evidence and recovered tax reflect
+  the report end date. Recovery uses the residual VAT allocated in the original return and subsequent changes
+  through that day, including releases and verification deferrals. The report lists
   the bank line or payment batch reference and the account of every payment, the method of a purchase paid when bought,
   what a bill still owes and how it is to be paid; and the cash supplies of the twelve months to its last day against
   AED 1,000,000.
