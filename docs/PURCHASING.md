@@ -297,7 +297,8 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
 - A bill with payments or credit applied (an advance once applied) is neither reversed nor deleted
   (`409 bill_has_payments`), nor turned into a purchase paid when bought, given another currency or made another
   kind of document (`422 due_date | currency | category: has_payments`), nor cut below what was paid
-  (`422 net_amount: below_paid`).
+  (`422 net_amount: below_paid`). Deletion checks the current version and payments under the bill's row
+  lock so a payment recorded during deletion remains in the books (FTA checklist 2.20).
 - A bill or credit note a payment batch not paid yet holds takes no payment or credit beside it
   (`409 in_payment_batch`): the batch pays what it froze. A self-billed credit note for such a bill stays open.
 - A bank line matched to several bills without amounts pays each what is left of it (the line must equal their

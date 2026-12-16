@@ -95,8 +95,18 @@ fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
 /// Trashes a record in the company transaction: a deletion checked against the books' close date cannot land
 /// after the books were closed over it (`CompanyCtx::begin`).
 pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+    move_in(st, ctx, kind, id, ctx.begin(&st.db).await?).await
+}
+
+/// Keep a caller's row lock through deletion and audit only after the commit.
+pub(crate) async fn move_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    id: Uuid,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
-    let mut tx = ctx.begin(&st.db).await?;
     let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());

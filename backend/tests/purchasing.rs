@@ -1488,6 +1488,46 @@ async fn received_lines_bill_the_order_line_of_their_item() {
     assert_eq!((o["lines"][0]["billed"].as_str(), o["lines"][1]["billed"].as_str()), (Some("0"), Some("12")), "{o}");
 }
 
+#[tokio::test]
+async fn deleting_a_bill_cannot_erase_a_concurrent_payment() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut owner, base, _) = company(&app, &inbox, "payment-delete").await;
+    let bill = owner
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({"date":"2026-03-01","supplier_name":"Trading","description":"Office supplies",
+        "category":"office","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-03-31"})),
+        )
+        .await;
+    let id = bill["id"].as_str().unwrap();
+    let path = format!("{base}/expenses/{id}");
+    let pay = format!("{path}/payments");
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM expenses WHERE id=$1::uuid FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = owner.clone();
+    let (paid, removed, ()) = tokio::join!(
+        owner.call("POST", &pay, Some(json!({"date":"2026-03-02","amount":"1000","method":"bank_transfer"}))),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            other.call("DELETE", &path, None).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(paid.0, StatusCode::CREATED);
+    assert_eq!((removed.0, removed.1["error"].as_str()), (StatusCode::CONFLICT, Some("bill_has_payments")));
+    let active = owner.ok("GET", &path, None).await;
+    assert_eq!(active["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(num(&active["open_balance"]), Decimal::ZERO);
+}
+
 /// What a bill's settlement may not lose: a paid bill stays a bill (turned into a credit note its payments would
 /// vanish); a payment needs a known method and one of the company's accounts; credit comes only from the same
 /// supplier's credit note, never the bill itself; retention is dated on or after the bill's tax point; a supplier

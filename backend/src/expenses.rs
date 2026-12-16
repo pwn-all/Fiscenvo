@@ -3262,7 +3262,15 @@ pub async fn remove(
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     ensure_no_payments(&e)?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
-    crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
+    // The payment and deletion must observe each other. A payment that won
+    // this lock stays in the books. An edit also invalidates the checks above.
+    let mut tx = ctx.begin(&st.db).await?;
+    let current = load_locked(&mut tx, &ctx, id, false).await?;
+    ensure_no_payments(&current)?;
+    if e.updated_at != current.updated_at {
+        return Err(changed());
+    }
+    crate::trash::move_in(&st, &ctx, "expense", id, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
