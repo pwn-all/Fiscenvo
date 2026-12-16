@@ -14,16 +14,36 @@ business records, and re-encrypted on key rotation.
 
 The same employee record carries the HR profile kept in **People** ([PEOPLE.md](PEOPLE.md)): manager,
 contract, documents (the department is a person field both edit). People never shows the pay and Payroll
-never shows the HR profile. Someone People added before their pay was known shows **Pay details missing**;
-a run for a month they are employed in is refused (`409 payroll_details_missing`) until their pay, labour card number and bank details are
-added here, and a register import refuses their row (`employee: payroll_details_missing`). People's
-offboarding links to the [final settlement](#final-settlement) for the last working day
-(`?tab=runs&settle=<employee>&last_day=`).
+never shows the HR profile. People's offboarding links to the [final settlement](#final-settlement) for the last
+working day (`?tab=runs&settle=<employee>&last_day=`).
+
+## Pay terms
+
+An employee's pay is monthly, in AED: the basic salary, the housing, transport and other allowances (each at most AED
+10 million with two decimals, the basic above zero), the bank routing code and the IBAN or salary card, and the
+labour card (MOHRE person) number for the WPS file. It applies from the joining date, and each change is kept in the
+record's amendment history (who, when, before and after); a run keeps the pay it was made with.
+
+- **Payroll → Employees → New employee** asks for all of it. HR details (manager, contract, documents) are kept in
+  People.
+- **People → New employee** and **Recruitment → Hire** ask for the pay in a second step, for members with full
+  Payroll access: set now, later, or not on payroll ([PEOPLE.md](PEOPLE.md#adding-an-employee)).
+- **Pay details missing.** Someone added without pay, or whose bank details or labour card number are still missing,
+  shows **Pay details missing** (`payroll_ready: false`) in both lists, in a bell notice to owners and admins who reach
+  Payroll (`pay_missing`, a count), and in Pay runs as the people a run for the chosen month would leave out. A run for
+  a month they are employed in is refused (`409 payroll_details_missing`, naming each of them) until their pay is set
+  here, and a register import refuses their row (`employee: payroll_details_missing`). Nobody is skipped silently or
+  paid zero.
+- **Not on payroll** (`off_payroll`): a partner, a contractor or anyone paid outside payroll, marked so on purpose.
+  They are never in a pay run, never counted for the WPS calendar and need no pay; amounts given are still checked.
+  A register row for them is refused (`employee: not_on_payroll`), and so are a final settlement and a salary
+  certificate (`off_payroll: not_on_payroll`, `409 payroll_details_missing`). Unticking it asks for the full pay.
 
 ## Pay runs
 
-1. **Create** a run for a salary month. It includes everyone employed in that month (joining date
-   on or before the month end, no end date or an end date on or after the month start).
+1. **Create** a run for a salary month. It includes everyone on payroll employed in that month (joining date
+   on or before the month end, no end date or an end date on or after the month start), and is refused while one of
+   them has no pay details ([Pay terms](#pay-terms)).
 2. **Edit the draft**: variable pay (overtime, bonus, commission), [typed deductions](#deductions) and
    unpaid leave days per employee. The month's [pension contributions](#pensions) and the [loan
    instalments](#loans-and-advances) due are on the lines already.
@@ -653,10 +673,10 @@ All routes require Owner or Admin.
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown?, expected_run? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, expected_run: { month, id, updated_at }, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
-| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |
+| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly`) |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
-| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`) |
+| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay; those `off_payroll` are left out) |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |

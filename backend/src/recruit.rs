@@ -1061,7 +1061,7 @@ fn rejection_mail(company: &str, job: &str, name: &str, message: Option<&str>) -
 }
 
 /// Hires an applicant: a new employee profile (People) from the form, which the app prefills from the
-/// application and the offer; anything left empty is filled from them here too. The pay is added in Payroll.
+/// application and the offer; anything left empty is filled from them here too. The pay terms as for `POST /people`.
 async fn hire(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1086,7 +1086,12 @@ async fn hire(
     a.data.employee_id = Some(person.id);
     save(&mut tx, &ctx, &a).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "recruitment.applicant_hired", json!({ "applicant_id": id, "employee_id": person.id })).await;
+    ctx.audit(
+        &st.db,
+        "recruitment.applicant_hired",
+        json!({ "applicant_id": id, "employee_id": person.id, "pay": p.pay_audit() }),
+    )
+    .await;
     people::emit(&st, &ctx, person.id, "created", &[]).await;
     Ok((StatusCode::CREATED, Json(json!({ "applicant": a.to_json(true), "employee": person.to_json() })))
         .into_response())

@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, today } from '#lib/format.ts';
-	import type { Deduction, DeductionKind, Employee, EmployeeInput, Gratuity, Loan, PayrollBank, PayrollSettings, Run, RunSummary, WpsCompliance } from '#lib/payroll.ts';
+	import { needsPay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type PayrollSettings, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -63,7 +63,8 @@
 		untrack(() => {
 			if (!bank) load<PayrollBank>('/payroll/bank', (v) => (bank = v));
 			if (current === 'runs' && !runs) load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
-			if ((current === 'employees' || current === 'loans') && !employees) load<Employee[]>('/employees', (v) => (employees = v));
+			// The runs tab lists who a run would refuse (their pay is missing).
+			if ((current === 'employees' || current === 'loans' || current === 'runs') && !employees) load<Employee[]>('/employees', (v) => (employees = v));
 			if (current === 'gratuity') loadGratuity();
 			if (current === 'wps') loadWps();
 			if (current === 'settings' && !settings) load<PayrollSettings>('/payroll/settings', (v) => (settings = v));
@@ -314,6 +315,13 @@
 	});
 	let emp = $state<EmployeeInput & { id?: string; iloe?: Employee['iloe'] }>(blank());
 	let empOpen = $state(false);
+	const attention = $derived(employees && newMonth ? needsPay(employees, newMonth) : []);
+	// A deep link from People or the bell: `?employee={id}` opens their pay.
+	let linked = page.url.searchParams.get('employee');
+	$effect(() => {
+		const e = linked && employees?.find((x) => x.id === linked);
+		if (e) untrack(() => ((linked = null), editEmployee(e)));
+	});
 	let empErrors = $state<Record<string, string>>({});
 	// A contractual air ticket, kept as two plain fields while editing.
 	let ticket = $state({ amount: '', every: '12' });
@@ -440,6 +448,13 @@
 					<button class="btn" type="button" onclick={() => (importOpen = true)}><Icon name="upload" size={18} />{t('pim.open')}</button>
 					<button class="btn" type="button" onclick={() => (settleOpen = true)}><Icon name="wallet" size={18} />{t('stl.new')}</button>
 				</form>
+				{#if attention.length}
+					<section class="alert warn stack tight" aria-labelledby="prl-attention">
+						<strong id="prl-attention">{t('hx.attention_title')}</strong>
+						<span>{t('hx.attention_body')}</span>
+						<span class="row wrap">{#each attention as e (e.id)}<button type="button" class="btn sm" onclick={() => editEmployee(e)}>{e.name}</button>{/each}</span>
+					</section>
+				{/if}
 				<section class="card flush" aria-live="polite">
 					{#if !runs}
 						<div class="stack pad">{#each [1, 2] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
@@ -471,7 +486,7 @@
 			</div>
 		{:else if tab === 'employees'}
 			<div class="stack">
-				<div class="row end"><button class="btn primary" onclick={() => editEmployee(null)}><Icon name="plus" size={18} />{t('prl.new_employee')}</button></div>
+				<div class="row between wrap"><p class="small muted grow">{t('hx.hr_in_people')}</p><button class="btn primary" onclick={() => editEmployee(null)}><Icon name="plus" size={18} />{t('prl.new_employee')}</button></div>
 				<section class="card flush" aria-live="polite">
 					{#if !employees}
 						<div class="stack pad">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
@@ -485,11 +500,11 @@
 										<span class="avatar" aria-hidden="true">{e.name.slice(0, 1).toUpperCase()}</span>
 										<span class="grow stack tight">
 											<span class="strong">{e.name}</span>
-											<span class="small muted">{e.designation ?? ''}{#if e.designation} · {/if}{t('prl.f_joining')}: {date(e.joining_date)}</span>
+											<span class="small muted">{e.designation ?? ''}{#if e.designation}{' · '}{/if}{t('prl.f_joining')}: {date(e.joining_date)}</span>
 										</span>
 										<span class="stack tight end">
 											<span class="num">{money(e.fixed_monthly)}</span>
-											{#if !e.payroll_ready}<span class="badge info">{t('hr.pay_missing')}</span>{:else}<span class="badge {left(e) ? '' : 'ok'}">{left(e) ? t('prl.left') : t('prl.active')}</span>{/if}
+											{#if e.off_payroll}<span class="badge">{t('hx.pay_off')}</span>{:else if !e.payroll_ready && !left(e)}<span class="badge warn">{t('hr.pay_missing')}</span>{:else}<span class="badge {left(e) ? '' : 'ok'}">{left(e) ? t('prl.left') : t('prl.active')}</span>{/if}
 										</span>
 										<Icon name="chevron" size={18} />
 									</button>
@@ -938,6 +953,8 @@
 			<DimsPicker {cid} id="emp-dims" bind:value={emp.dims} error={empErrors.dims} />
 		</div>
 		<span class="section-title">{t('prl.section_pay')}</span>
+		<label class="check"><input type="checkbox" bind:checked={emp.off_payroll} /><span>{t('hx.off_payroll_check')}</span></label>
+		{#if !emp.off_payroll}
 		<div class="grid c2">
 			<Field id="emp-basic" label={t('prl.f_basic')} bind:value={emp.basic} inputmode="decimal" dir="ltr" error={empErrors.basic} />
 			<Field id="emp-housing" label={t('prl.f_housing')} bind:value={emp.housing} inputmode="decimal" dir="ltr" error={empErrors.housing} />
@@ -970,6 +987,7 @@
 			{#if ticket.amount.trim()}<Field id="emp-ticket-every" label={t('hx.ticket_every')} type="number" min="1" max="60" bind:value={ticket.every} error={empErrors['air_ticket.every_months']} />{/if}
 		</div>
 		{#if emp.iloe}<p class="small muted">{t('hx.iloe_category', { category: emp.iloe.category, premium: money(emp.iloe.monthly_premium) })}</p>{/if}
+		{/if}
 		<Field id="emp-notes" label={t('prl.f_notes')} type="textarea" bind:value={emp.notes} optional error={empErrors.notes} />
 		<CustomFields {cid} record="employee" bind:values={emp.custom_fields} errors={empErrors} fresh={!emp.id} idp="emp-cf" />
 		<div class="row between">

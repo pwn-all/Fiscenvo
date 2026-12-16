@@ -11,7 +11,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import { dataUrl } from '#lib/crm.ts';
-	import { byStage, CONTRACT_TYPES, stageId, type Applicant, type Careers, type Job, type PeopleSettings, type Person } from '#lib/people.ts';
+	import { blankPay, byStage, CONTRACT_TYPES, payBody, stageId, type Applicant, type Careers, type Job, type PeopleSettings, type Person } from '#lib/people.ts';
 	import type { Member } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
@@ -19,6 +19,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import PayTerms from '#lib/components/PayTerms.svelte';
 
 	type Tab = 'pipeline' | 'jobs' | 'careers';
 	const cid = $derived(page.params.cid!);
@@ -186,10 +187,16 @@
 	let hireOpen = $state(false);
 	let hire = $state<Partial<Person>>({});
 	let hireErrors = $state<Record<string, string>>({});
+	// The pay terms, for members who may change pay (docs/PEOPLE.md "Adding an employee").
+	const payWrite = $derived(canWrite('payroll'));
+	let hirePay = $state(blankPay());
+	let hirePartTime = $state(false);
 	function startHire() {
 		if (!current) return;
 		const job = jobs?.find((j) => j.id === current!.job_id);
 		hire = { name: current.name, nationality: '', joining_date: current.offer?.start_date || today(), designation: job?.title ?? '', department: job?.department ?? '', custom_fields: {} };
+		hirePay = blankPay();
+		hirePartTime = job?.contract_type === 'part_time';
 		hireErrors = {};
 		hireOpen = true;
 	}
@@ -199,10 +206,10 @@
 		busy = 'hire';
 		hireErrors = {};
 		try {
-			const r = await post<{ applicant: Applicant; employee: Person }>(`${rec}/applicants/${current.id}/hire`, hire);
+			const r = await post<{ applicant: Applicant; employee: Person }>(`${rec}/applicants/${current.id}/hire`, { ...hire, ...(payWrite ? payBody(hirePay) : {}) });
 			hireOpen = false;
 			open = false;
-			toast(t('rcr.hired'));
+			toast(payWrite ? t('rcr.hired') : t('hx.pay_by_payroll'));
 			reload();
 			goto(`/c/${cid}/people?open=${r.employee.id}`);
 		} catch (err) {
@@ -577,7 +584,7 @@
 
 <Modal bind:open={hireOpen} title={t('rcr.hire_title')}>
 	<form class="stack" onsubmit={doHire} novalidate>
-		<p class="small muted">{t('rcr.hire_hint')}</p>
+		<p class="small muted">{payWrite ? t('hx.hire_hint_pay') : t('rcr.hire_hint')}</p>
 		<div class="grid c2">
 			<Field id="hire-name" label={t('hr.f_name')} bind:value={hire.name} error={hireErrors.name} />
 			<CountrySelect id="hire-nat" label={t('hr.f_nationality')} bind:value={hire.nationality} error={hireErrors.nationality} />
@@ -586,6 +593,10 @@
 			<Field id="hire-join" label={t('hr.f_joining')} type="date" bind:value={hire.joining_date} error={hireErrors.joining_date} />
 		</div>
 		<CustomFields {cid} record="employee" bind:values={hire.custom_fields} errors={hireErrors} fresh idp="hire-cf" />
+		{#if payWrite}
+			<span class="section-title">{t('hx.pay_step')}</span>
+			<PayTerms bind:terms={hirePay} errors={hireErrors} partTime={hirePartTime} offer={current?.offer?.salary ?? null} idp="hire-pay" />
+		{/if}
 		<div class="row end"><button type="button" class="btn" onclick={() => (hireOpen = false)}>{t('common.cancel')}</button><button class="btn primary" type="submit" disabled={!!busy}>{t('rcr.hire')}</button></div>
 	</form>
 </Modal>

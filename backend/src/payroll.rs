@@ -75,6 +75,10 @@ pub struct EmployeeData {
     pub housing: Decimal,
     pub transport: Decimal,
     pub other_allowances: Decimal,
+    /// Someone the company does not pay through payroll, said so explicitly (a partner, a contractor): never in a
+    /// pay run, and no pay is asked of them (docs/PAYROLL.md "Pay terms").
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub off_payroll: bool,
     pub notes: Option<String>,
     /// Pension insurance of a UAE or GCC national (docs/PAYROLL.md "Pensions").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,38 +180,84 @@ impl EmployeeData {
         }
     }
 
-    /// Everything a pay run and the WPS file need. An employee People added without pay fails it.
+    /// Everything a pay run and the WPS file need. An employee People added without pay fails it, and so does
+    /// someone not on payroll (`check` is what Payroll stores).
     pub(crate) fn validate(&self) -> AppResult<()> {
         let mut e = Errors::default();
         self.check_person(&mut e);
         if self.person_id.is_empty() {
             e.add("person_id", "required");
         }
-        if !digits(&self.routing_code, 9, 9) {
-            e.add("routing_code", if self.routing_code.is_empty() { "required" } else { "invalid" });
+        self.check_pay(&mut e, "", true);
+        if self.off_payroll {
+            e.add("off_payroll", "not_on_payroll");
         }
-        if !wps_account(&self.iban) {
-            e.add("iban", if self.iban.is_empty() { "required" } else { "invalid_iban" });
+        self.check_terms(&mut e);
+        e.finish()
+    }
+
+    /// What Payroll stores: everything a run needs, or, for someone not on payroll, the person with any pay given
+    /// within its limits.
+    pub(crate) fn check(&self) -> AppResult<()> {
+        if !self.off_payroll {
+            return self.validate();
+        }
+        let mut e = Errors::default();
+        self.check_person(&mut e);
+        self.check_pay(&mut e, "", false);
+        self.check_terms(&mut e);
+        e.finish()
+    }
+
+    /// The pay: each amount at most AED 10 million with two decimals (checked before anything adds them up), and
+    /// the WPS account. `complete`: what a run needs, a basic salary and the account; otherwise the account may
+    /// follow and is checked when given. `p` prefixes the field names (`pay.` on People's form).
+    pub(crate) fn check_pay(&self, e: &mut Errors, p: &str, complete: bool) {
+        if self.routing_code.is_empty() {
+            if complete {
+                e.add(format!("{p}routing_code"), "required");
+            }
+        } else if !digits(&self.routing_code, 9, 9) {
+            e.add(format!("{p}routing_code"), "invalid");
+        }
+        if self.iban.is_empty() {
+            if complete {
+                e.add(format!("{p}iban"), "required");
+            }
+        } else if !wps_account(&self.iban) {
+            e.add(format!("{p}iban"), "invalid_iban");
         }
         let max = Decimal::from(10_000_000);
-        e.decimal("basic", self.basic, Decimal::new(1, 2), max, 2);
-        e.decimal("housing", self.housing, Decimal::ZERO, max, 2);
-        e.decimal("transport", self.transport, Decimal::ZERO, max, 2);
-        e.decimal("other_allowances", self.other_allowances, Decimal::ZERO, max, 2);
+        if complete && self.basic.is_zero() {
+            e.add(format!("{p}basic"), "required");
+        } else {
+            e.decimal(
+                &format!("{p}basic"),
+                self.basic,
+                if complete { Decimal::new(1, 2) } else { Decimal::ZERO },
+                max,
+                2,
+            );
+        }
+        e.decimal(&format!("{p}housing"), self.housing, Decimal::ZERO, max, 2);
+        e.decimal(&format!("{p}transport"), self.transport, Decimal::ZERO, max, 2);
+        e.decimal(&format!("{p}other_allowances"), self.other_allowances, Decimal::ZERO, max, 2);
+        if let Some(h) = self.hours_per_week {
+            e.decimal(&format!("{p}hours_per_week"), h, Decimal::ONE, Decimal::from(168), 2);
+        }
+    }
+
+    fn check_terms(&self, e: &mut Errors) {
         e.opt_text("notes", &self.notes, 2000);
         if let Some(p) = &self.pension {
-            p.check(&mut e);
-        }
-        if let Some(h) = self.hours_per_week {
-            e.decimal("hours_per_week", h, Decimal::ONE, Decimal::from(168), 2);
+            p.check(e);
         }
         if let Some(s) = &self.eos {
-            s.check(v::parse_date(&self.joining_date), &mut e);
+            s.check(v::parse_date(&self.joining_date), e);
         }
         if let Some(t) = &self.air_ticket {
-            t.check(&mut e);
+            t.check(e);
         }
-        e.finish()
     }
 
     pub(crate) fn active_in(&self, start: Date, end: Date) -> Option<(Date, Date)> {
@@ -768,6 +818,7 @@ impl Employee {
         o["id"] = json!(self.id);
         o["fixed_monthly"] = json!(self.data.fixed());
         o["payroll_ready"] = json!(self.data.validate().is_ok());
+        o["off_payroll"] = json!(self.data.off_payroll);
         let (category, premium) = iloe_category(self.data.basic);
         o["iloe"] = json!({ "category": category, "monthly_premium": premium });
         o
@@ -1169,13 +1220,24 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let (start, end) = month_bounds(first);
     // Approval books the month at its end: a run for a filed or closed month could never be approved.
     crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?;
-    let employees = load_employees(st, ctx).await?;
+    // Those not on payroll (partners, contractors) were marked so on purpose and are never in a run.
+    let employees: Vec<Employee> = load_employees(st, ctx).await?.into_iter().filter(|e| !e.data.off_payroll).collect();
     // People (HR) adds employees before their pay is set (docs/PEOPLE.md): nobody employed in the month is left
-    // out unseen, nor paid without a labour card number and bank details.
-    if let Some(e) = employees.iter().find(|e| e.data.active_in(start, end).is_some() && e.data.validate().is_err()) {
+    // out unseen, paid zero, or paid without a labour card number and bank details. All of them are named.
+    let missing: Vec<&str> = employees
+        .iter()
+        .filter(|e| e.data.active_in(start, end).is_some() && e.data.validate().is_err())
+        .map(|e| e.data.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        let more = if missing.len() > 20 { format!(" and {} more", missing.len() - 20) } else { String::new() };
         return Err(AppError::conflict(
             "payroll_details_missing",
-            format!("Add the pay and bank details of {} in Payroll → Employees first", e.data.name),
+            format!(
+                "Not paid in a run until their salary and bank details are set in Payroll → Employees, or they are \
+                 marked not on payroll: {}{more}",
+                missing[..missing.len().min(20)].join(", ")
+            ),
         ));
     }
     let (runs, loans) = (load_runs(st, ctx).await?, loans::load(st, ctx, None).await?);
@@ -2110,7 +2172,7 @@ async fn create_employee(
     ctx.require(Role::Admin)?;
     data.legacy_service = None;
     data.normalize();
-    data.validate()?;
+    data.check()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
@@ -2135,7 +2197,7 @@ async fn update_employee(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     data.normalize();
-    data.validate()?;
+    data.check()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;

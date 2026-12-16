@@ -38,7 +38,8 @@ fn months_due(today: Date) -> Vec<Date> {
 /// A final settlement carries its own deadline. Check the same remaining days as a regular run.
 fn regular_workers<'a>(employees: &'a [Employee], runs: &'a [Run], month: Date) -> impl Iterator<Item = &'a Employee> {
     let (from, to) = month_bounds(month);
-    employees.iter().filter(move |e| salary_period(e, runs, from, to).is_some())
+    // Partners and contractors marked not on payroll earn no WPS wage.
+    employees.iter().filter(move |e| !e.data.off_payroll && salary_period(e, runs, from, to).is_some())
 }
 
 fn regular_unpaid(run: Option<&Run>, due: impl FnOnce() -> bool) -> bool {
@@ -83,7 +84,24 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
     }
     let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
     let employed = |m| regular_workers(&employees, &runs, m).any(|e| e.data.validate().is_ok());
-    Ok(due_notices(ctx.id, &runs, employed, crate::invoices::today()))
+    let today = crate::invoices::today();
+    let mut out = due_notices(ctx.id, &runs, employed, today);
+    out.extend(pay_missing(ctx.id, &employees, today));
+    Ok(out)
+}
+
+/// Employees not yet paid here whose pay or bank details are missing (People added them without, docs/PEOPLE.md): one
+/// notice with their count. Dismissed, it comes back once someone else is added without pay.
+fn pay_missing(cid: Uuid, employees: &[Employee], today: Date) -> Option<Value> {
+    let missing: Vec<Uuid> = employees
+        .iter()
+        .filter(|e| !e.data.off_payroll && e.data.validate().is_err())
+        .filter(|e| e.data.end_date.as_deref().and_then(crate::validate::parse_date).is_none_or(|end| end >= today))
+        .map(|e| e.id)
+        .collect();
+    let newest = missing.iter().max()?;
+    Some(json!({ "code": "pay_missing", "n": missing.len(), "date": today.to_string(),
+                 "key": format!("pay_missing:{newest}"), "href": format!("/c/{cid}/payroll?tab=employees"), "tone": "warn" }))
 }
 
 #[derive(Deserialize)]

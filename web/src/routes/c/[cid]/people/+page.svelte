@@ -9,7 +9,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, hijri, money, today } from '#lib/format.ts';
 	import { dataUrl } from '#lib/crm.ts';
-	import { ASSET_KINDS, blankPerson, CONTRACT_TYPES, expiryTone, KINDS, reminderDays, withoutIloe, type Certificate, type Doc, type Emiratisation, type OrgNode, type PeopleSettings, type Person, type Task } from '#lib/people.ts';
+	import { ASSET_KINDS, blankPay, blankPerson, CONTRACT_TYPES, expiryTone, KINDS, payBody, reminderDays, withoutIloe, type Certificate, type Doc, type Emiratisation, type OrgNode, type PeopleSettings, type Person, type Task } from '#lib/people.ts';
 	import { EMIRATES, type Member } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
@@ -18,6 +18,8 @@
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import Picker from '#lib/components/Picker.svelte';
+	import PayTerms from '#lib/components/PayTerms.svelte';
+	import Stepper from '#lib/components/Stepper.svelte';
 
 	type Tab = 'employees' | 'chart' | 'documents' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -30,6 +32,9 @@
 		{ id: 'settings', label: t('hr.tab_settings') }
 	]);
 	const write = $derived(canWrite('people'));
+	// Pay is Payroll's: only members who may change it set a new employee's pay here; the others see who does.
+	const payWrite = $derived(canWrite('payroll'));
+	const seesPay = $derived(level('payroll') !== 'none');
 
 	let error = $state('');
 	let people = $state<Person[] | null>(null);
@@ -70,12 +75,18 @@
 	let open = $state(false);
 	let section = $state<'profile' | 'documents' | 'checklist' | 'certificates'>('profile');
 	let errors = $state<Record<string, string>>({});
+	// A new employee: the person and job, then the pay (step 2, for those who may change pay).
+	let step = $state(1);
+	let pay = $state(blankPay());
+	const adding = $derived(!person.id && payWrite);
 
 	async function edit(p: Person | null) {
 		errors = {};
 		section = 'profile';
+		step = 1;
 		if (!p) {
 			person = blankPerson(today());
+			pay = blankPay();
 			return void (open = true);
 		}
 		try {
@@ -94,20 +105,22 @@
 
 	async function save(e?: SubmitEvent) {
 		e?.preventDefault();
+		if (adding && step === 1) return void (step = 2);
 		busy = 'save';
 		errors = {};
 		try {
-			const { id, documents, payroll_ready, ...body } = person;
-			void documents, void payroll_ready;
-			const saved = id ? await put<Person>(`${base}/people/${id}`, body) : await post<Person>(`${base}/people`, body);
+			const { id, documents, payroll_ready, off_payroll, ...body } = person;
+			void documents, void payroll_ready, void off_payroll;
+			const saved = id ? await put<Person>(`${base}/people/${id}`, body) : await post<Person>(`${base}/people`, { ...body, ...(adding ? payBody(pay) : {}) });
 			person = { ...saved, documents: person.documents ?? [] };
-			toast(t('hr.saved'));
+			toast(id || payWrite ? t('hr.saved') : t('hx.pay_by_payroll'));
 			chart = null;
 			reloadPeople();
 		} catch (err) {
 			errors = fieldErrors(err);
 			if (Object.keys(errors).some((k) => k.startsWith('checklist') || k.startsWith('assets'))) section = 'checklist';
 			else if (Object.keys(errors).length) section = 'profile';
+			if (adding) step = Object.keys(errors).some((k) => !k.startsWith('pay.') && k !== 'off_payroll') ? 1 : 2;
 			toastError(err);
 		} finally {
 			busy = '';
@@ -379,7 +392,7 @@
 									<span class="row end">
 										{#if p.certificate_requests}<span class="badge info">{t('hx.cert_requests', { n: p.certificate_requests })}</span>{/if}
 										{#if p.user_id}<span class="badge" title={t('hr.login_linked')}><Icon name="user" size={14} /></span>{/if}
-										{#if !p.payroll_ready && !left(p)}<span class="badge info">{t('hr.pay_missing')}</span>{/if}
+										{#if p.off_payroll}<span class="badge">{t('hx.pay_off')}</span>{:else if !p.payroll_ready && !left(p)}<span class="badge {seesPay ? 'warn' : 'info'}">{t('hr.pay_missing')}</span>{/if}
 										<span class="badge {left(p) ? '' : 'ok'}">{left(p) ? t('hr.left') : t('hr.active')}</span>
 									</span>
 									<Icon name="chevron" size={18} />
@@ -589,6 +602,17 @@
 			{#if write}<div class="row end"><button type="button" class="btn primary" onclick={() => save()} disabled={!!busy}>{t('common.save')}</button></div>{/if}
 		{:else}
 			<form class="stack" onsubmit={save} novalidate>
+				{#if adding}<Stepper steps={[{ label: t('hx.person_step'), done: step > 1 }, { label: t('hx.pay_step') }]} current={step} onpick={(n) => (step = Math.min(n, step))} />{/if}
+				{#if person.id && !person.payroll_ready && !person.off_payroll && !left(person)}
+					{#if seesPay}
+						<div class="alert warn row between wrap" role="status"><span>{t('hx.pay_missing_alert')}</span>{#if payWrite}<a class="btn sm" href="/c/{cid}/payroll?tab=employees&employee={person.id}">{t('hx.set_pay')}</a>{/if}</div>
+					{:else}
+						<div class="alert" role="status">{t('hx.pay_by_payroll')}</div>
+					{/if}
+				{/if}
+				{#if adding && step === 2}
+				<PayTerms bind:terms={pay} {errors} partTime={person.contract_type === 'part_time'} idp="hr-pay" />
+				{:else}
 				<span class="section-title">{t('hr.sec_identity')}</span>
 				<div class="grid c2">
 					<Field id="hr-name" label={t('hr.f_name')} bind:value={person.name} error={errors.name} />
@@ -635,12 +659,13 @@
 				<CustomFields {cid} record="employee" bind:values={person.custom_fields} {errors} fresh={!person.id} idp="hr-cf" />
 				<span class="section-title">{t('hr.sec_login')}</span>
 				<Field id="hr-login" label={t('hr.f_login')} bind:value={person.user_id} options={loginOptions} hint={t('hr.f_login_hint')} error={errors.user_id} />
+				{/if}
 				{#if write}
 					<div class="row between">
-						{#if person.id}<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
+						{#if person.id}<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else if adding && step === 2}<button type="button" class="btn" onclick={() => (step = 1)}>{t('common.back')}</button>{:else}<span></span>{/if}
 						<span class="row">
 							<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
-							<button type="submit" class="btn primary" disabled={!!busy}>{t('common.save')}</button>
+							<button type="submit" class="btn primary" disabled={!!busy}>{adding && step === 1 ? t('common.next') : t('common.save')}</button>
 						</span>
 					</div>
 				{/if}

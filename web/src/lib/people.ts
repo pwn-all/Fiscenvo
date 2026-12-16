@@ -1,4 +1,5 @@
 // People (HR) and recruitment (docs/PEOPLE.md): API types and pure helpers (unit-tested in selfcheck.test.ts).
+import { decimalInput } from './calc.ts';
 
 export type Contact = {
 	email?: string | null;
@@ -53,6 +54,8 @@ export type Person = {
 	checklist: Task[];
 	assets: Asset[];
 	payroll_ready?: boolean;
+	/** Marked not on payroll (a partner, a contractor): never in a pay run. */
+	off_payroll?: boolean;
 	documents?: Doc[];
 	manager_name?: string | null;
 	/** The employee's custom fields (the same as Payroll's). */
@@ -137,6 +140,29 @@ export const CONTRACT_TYPES = ['full_time', 'part_time', 'temporary', 'flexible'
 export const ASSET_KINDS = ['laptop', 'phone', 'car', 'sim', 'access_card', 'other'] as const;
 
 export const blankPerson = (today: string): Person => ({ name: '', nationality: '', joining_date: today, personal: {}, checklist: [], assets: [], custom_fields: {} });
+
+/** A new employee's pay terms in People's add and hire flows (docs/PEOPLE.md "Adding an employee"): set now, later in
+ * Payroll, or not on payroll. Only members who may change pay see them. */
+export type PayTerms = { mode: 'now' | 'later' | 'off'; basic: string; housing: string; transport: string; other_allowances: string; routing_code: string; iban: string; hours_per_week: string };
+export const blankPay = (): PayTerms => ({ mode: 'now', basic: '', housing: '', transport: '', other_allowances: '', routing_code: '', iban: '', hours_per_week: '' });
+/** The request fields for the terms: `pay` with amounts as the server reads them (empty ones left to its defaults), `off_payroll`, or none. */
+export function payBody(p: PayTerms): { pay?: Record<string, string | null>; off_payroll?: true } {
+	if (p.mode === 'off') return { off_payroll: true };
+	if (p.mode === 'later') return {};
+	const amount = (x: string) => decimalInput(x).trim();
+	const { basic, housing, transport, other_allowances, routing_code, iban, hours_per_week } = p;
+	return {
+		pay: {
+			basic: amount(basic),
+			housing: amount(housing),
+			transport: amount(transport),
+			other_allowances: amount(other_allowances),
+			routing_code: routing_code.trim(),
+			iban: iban.trim(),
+			hours_per_week: amount(hours_per_week) || null
+		}
+	};
+}
 
 /** How urgent a document is: expired, within the first reminder stage, or fine (no expiry: no tone). */
 export function expiryTone(daysLeft: number | null, firstStage = 60): 'danger' | 'warn' | 'ok' | '' {

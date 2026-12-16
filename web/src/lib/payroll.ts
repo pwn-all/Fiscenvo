@@ -28,6 +28,8 @@ export type EmployeeInput = {
 	air_ticket?: { amount: string; every_months: number } | null;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
+	/** Not on payroll (a partner, a contractor): never in a pay run, and no pay asked. */
+	off_payroll?: boolean;
 };
 export type Eos = { scheme: 'dews' | 'savings'; from: string; basic?: string | null };
 export type PensionScheme = 'gpssa' | 'adpf' | 'gcc';
@@ -56,6 +58,9 @@ export type Employee = EmployeeInput & {
 	/** Unemployment insurance category by basic wage (A up to AED 16,000) and the employee's monthly premium. */
 	iloe?: { category: 'A' | 'B'; monthly_premium: string };
 };
+
+/** Who a pay run for `month` (YYYY-MM) refuses until their pay is set: employed in it, on payroll, details missing. */
+export const needsPay = (list: Employee[], month: string) => list.filter((e) => !e.off_payroll && !e.payroll_ready && e.joining_date <= `${month}-31` && (!e.end_date || e.end_date >= `${month}-01`));
 
 export type RunStatus = 'draft' | 'approved' | 'paid';
 export type RunLine = {

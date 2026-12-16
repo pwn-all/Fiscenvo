@@ -435,9 +435,13 @@ documents, onboarding and offboarding steps and the assets given to them. Pay st
 someone run HR without seeing pay, make them an admin and set their **Payroll** access to **None**.
 Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 
-1. Add an employee in **People** (or hire an applicant). Until an admin adds their pay and bank details in
-   **Payroll → Employees**, they show **Pay details missing** and a pay run for a month they work in is
-   refused.
+1. Add an employee in **People** (or hire an applicant): first the person and the job, then the **Pay** step,
+   if you may change pay. Choose **Set the pay now** (the basic salary, allowances and, if known, the bank details;
+   monthly, in AED, from the joining date), **Later, in Payroll**, or **Not on payroll** for a partner or a
+   contractor, who is never in a pay run. HR members without payroll access skip the step: the owners and admins
+   who set pay get a notice in the bell. Until the pay and bank details are set in **Payroll → Employees**, the
+   employee shows **Pay details missing** (open them and choose **Set the pay**) and a pay run for a month they
+   work in is refused, naming them.
 2. Open the employee → **Documents** and add the passport, residence visa, Emirates ID, work permit and
    health insurance with their expiry dates and scans. The bell and an email to owners and admins remind
    you 60, 30 and 7 days before each expiry (change the days under **People → Reminders**).
@@ -461,9 +465,11 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 **Payroll** (owners and admins) pays employees through the Wage Protection System. Details and legal sources:
 [PAYROLL.md](../PAYROLL.md).
 
-1. **Employees**: pay, bank details and, for UAE and GCC nationals, the **Pension** fund (GPSSA, Abu Dhabi
-   Pension Fund or the home GCC scheme) with the day first insured. Contributions are worked out on each run:
-   the employee's share is deducted, the employer's booked, the government's shown.
+1. **Employees**: **New employee** asks for the pay, bank details and, for UAE and GCC nationals, the **Pension**
+   fund (GPSSA, Abu Dhabi Pension Fund or the home GCC scheme) with the day first insured. Contributions are worked
+   out on each run: the employee's share is deducted, the employer's booked, the government's shown. HR details
+   stay in **People**. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
+   chosen month would leave out because their pay or bank details are missing; complete them first.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
    the instalments; remove one from a run to skip a month.
 3. In **Pay runs**, create the month's run and adjust variable pay, unpaid leave and typed deductions.
