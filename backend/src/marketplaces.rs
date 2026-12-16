@@ -90,6 +90,7 @@ struct Profile {
 pub(crate) struct Row {
     date: String,
     order: Option<String>,
+    emirate: Option<String>,
     kind: String,
     amount: Decimal,
 }
@@ -117,6 +118,8 @@ struct Step {
     /// What the document totals (customers' documents with the engine's VAT; the expense with its VAT).
     total: Decimal,
     month: Option<String>,
+    ecommerce: bool,
+    emirate: Option<String>,
     from: Option<String>,
     order: Option<String>,
     /// Credit note: the earlier summary invoice it corrects (`None`: this settlement's invoice of its month).
@@ -197,14 +200,16 @@ fn default_supplier(marketplace: &str) -> Option<&'static str> {
 // Pure planning
 // ---------------------------------------------------------------------------
 
-/// The report's sums. Customer money is netted per order and month: an order whose money in the report is
+type DestinationMonth = (String, Option<String>);
+
+/// The report's sums. Customer money is netted per order, destination and month: an order whose money in the report is
 /// negative was refunded, so a promotion inside an order lowers its sale instead of becoming a refund.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Sums {
     start: Option<Date>,
     end: Option<Date>,
     /// Per month (`YYYY-MM`): first and last day with customer money, sales and refunds (VAT included).
-    months: BTreeMap<String, (Date, Date, Decimal, Decimal)>,
+    months: BTreeMap<DestinationMonth, (Date, Date, Decimal, Decimal)>,
     /// Per order (any month), for orders mode.
     by_order: BTreeMap<String, Decimal>,
     fees: Decimal,
@@ -228,6 +233,9 @@ pub(crate) fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
             if !KINDS.contains(&r.kind.as_str()) {
                 return Err(AppError::field(format!("rows.{i}.kind"), "invalid"));
             }
+            if r.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
+                return Err(AppError::field(format!("rows.{i}.emirate"), "invalid"));
+            }
             if r.amount.abs() > max || r.amount.scale() > 4 {
                 return Err(AppError::field(format!("rows.{i}.amount"), "out_of_range"));
             }
@@ -241,7 +249,7 @@ pub(crate) fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
 
 pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
     let mut s = Sums::default();
-    let mut nets: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let mut nets: BTreeMap<(DestinationMonth, String), Decimal> = BTreeMap::new();
     for (r, d) in rows.iter().zip(dates) {
         s.start = Some(s.start.map_or(*d, |x| x.min(*d)));
         s.end = Some(s.end.map_or(*d, |x| x.max(*d)));
@@ -250,7 +258,7 @@ pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
             "fee_vat" => s.fee_vat -= r.amount,
             "other" => s.other += r.amount,
             _ => {
-                let month = format!("{:04}-{:02}", d.year(), u8::from(d.month()));
+                let month = (format!("{:04}-{:02}", d.year(), u8::from(d.month())), r.emirate.clone());
                 let order = r.order.clone().unwrap_or_default();
                 *nets.entry((month.clone(), order.clone())).or_default() += r.amount;
                 if !order.is_empty() {
@@ -483,6 +491,14 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let registered = company.vat_registered;
     let plugin = req.marketplace == "amazon" && amazon_plugin(st, ctx).await?;
     let orders_mode = req.orders_invoiced || plugin;
+    if registered && !orders_mode {
+        let split = crate::filings::ecommerce_dates(st, ctx).await?;
+        for (i, (r, d)) in rows.iter().zip(&dates).enumerate() {
+            if r.kind == "sale" && !r.amount.is_zero() && r.emirate.is_none() && split(*d) {
+                return Err(AppError::field(format!("rows.{i}.emirate"), "required"));
+            }
+        }
+    }
     let mut warnings: Vec<String> = Vec::new();
     if plugin {
         warnings.push("plugin".into());
@@ -543,9 +559,9 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         }
     } else {
         let customer = profile.customer_id;
-        // The latest month this import makes a summary for: later refunds correct it.
-        let mut planned: Option<String> = None;
-        for (month, (from, to, gross_sales, gross_refunds)) in &sums.months {
+        // VATP033: a refund corrects a supply to the same destination.
+        let mut latest = BTreeMap::new();
+        for ((month, emirate), (from, to, gross_sales, gross_refunds)) in &sums.months {
             let period = format!("{name} sales {from} – {to}");
             if *gross_sales > Decimal::ZERO {
                 let total = total_of(&summary_line(period.clone(), *gross_sales, registered));
@@ -555,20 +571,24 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                     amount: *gross_sales,
                     total,
                     month: Some(month.clone()),
+                    ecommerce: true,
+                    emirate: emirate.clone(),
                     from: Some(from.to_string()),
                     ..Default::default()
                 });
-                planned = Some(month.clone());
+                latest.insert(emirate, month.clone());
             }
             if *gross_refunds > Decimal::ZERO {
                 // A refund corrects the latest summary this import makes (of its month or before), else the
                 // latest earlier summary of these customers.
+                let planned = latest.get(emirate).cloned();
                 let original = if planned.is_some() {
                     None
                 } else {
                     customer_docs
                         .iter()
                         .filter(|s| customer.is_some() && s.doc.input.customer_id == customer)
+                        .filter(|s| crate::filings::delivery(s) == emirate.as_deref())
                         .filter(|s| s.doc.input.issue_date.as_str() <= to.to_string().as_str())
                         .max_by(|a, b| a.doc.input.issue_date.cmp(&b.doc.input.issue_date))
                         .map(|s| s.id)
@@ -581,6 +601,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                         amount: *gross_refunds,
                         total,
                         month: Some(month.clone()),
+                        ecommerce: true,
+                        emirate: emirate.clone(),
                         from: Some(from.to_string()),
                         original,
                         invoice_month: planned.clone().filter(|_| original.is_none()),
@@ -765,6 +787,11 @@ fn document_input(s: &Settlement, step: &Step, customer: Uuid, registered: bool)
     let reference = s.reference.as_deref().map(|r| format!(", settlement {r}")).unwrap_or_default();
     InvoiceInput {
         kind: step.kind.clone(),
+        transaction_flags: if step.ecommerce { "00000010" } else { "00000000" }.into(),
+        delivery: step
+            .emirate
+            .as_ref()
+            .map(|emirate| invoices::Delivery { emirate: Some(emirate.clone()), ..Default::default() }),
         customer_id: Some(customer),
         issue_date: step.date.clone(),
         due_date: (step.kind == "invoice").then(|| step.date.clone()),
@@ -801,7 +828,9 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                                 .steps
                                 .iter()
                                 .find(|x| {
-                                    x.kind == "invoice" && x.month == step.invoice_month.clone().or(step.month.clone())
+                                    x.kind == "invoice"
+                                        && x.emirate == step.emirate
+                                        && x.month == step.invoice_month.clone().or(step.month.clone())
                                 })
                                 .and_then(|x| x.id)
                                 .ok_or_else(|| AppError::internal("refund without its invoice"))?,
@@ -939,7 +968,7 @@ fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) ->
 }
 
 fn step_json(x: &Step) -> Value {
-    json!({ "kind": x.kind, "date": x.date, "month": x.month, "amount": x.amount, "vat": x.vat, "total": x.total,
+    json!({ "kind": x.kind, "date": x.date, "month": x.month, "emirate": x.emirate, "amount": x.amount, "vat": x.vat, "total": x.total,
             "id": x.id, "number": x.number, "done": x.done, "original": x.original })
 }
 
@@ -1116,7 +1145,7 @@ mod tests {
     }
 
     fn row(date: &str, order: Option<&str>, kind: &str, amount: &str) -> Row {
-        Row { date: date.into(), order: order.map(str::to_string), kind: kind.into(), amount: d(amount) }
+        Row { date: date.into(), order: order.map(str::to_string), kind: kind.into(), amount: d(amount), emirate: None }
     }
 
     fn sums_of(rows: &[Row]) -> Sums {
@@ -1144,12 +1173,15 @@ mod tests {
         let s = sums_of(&rows);
         assert_eq!(s.start.unwrap().to_string(), "2027-01-03");
         assert_eq!(s.end.unwrap().to_string(), "2027-02-01");
-        let jan = &s.months["2027-01"];
+        let jan = &s.months[&("2027-01".into(), None)];
         assert_eq!(
             (jan.0.to_string(), jan.1.to_string(), jan.2, jan.3),
             ("2027-01-03".into(), "2027-01-14".into(), d("95.00"), d("52.50"))
         );
-        assert_eq!((s.months["2027-02"].2, s.months["2027-02"].3), (d("210.00"), d("0.00")));
+        assert_eq!(
+            (s.months[&("2027-02".into(), None)].2, s.months[&("2027-02".into(), None)].3),
+            (d("210.00"), d("0.00"))
+        );
         assert_eq!((s.fees, s.fee_vat, s.other), (d("30.00"), d("1.50"), d("-40.00")));
         assert_eq!(s.by_order["A1"], d("95.00"));
         assert_eq!(s.by_order["C3"], d("0.00"));

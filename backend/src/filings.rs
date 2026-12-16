@@ -477,9 +477,25 @@ pub(crate) struct BadDebtRow {
     pub event: invoices::BadDebt,
 }
 
-fn delivery(s: &Stored) -> Option<&str> {
-    let a = s.doc.input.delivery.as_ref()?.address.as_ref()?;
-    a.emirate.as_deref().filter(|e| a.country == "AE" && EMIRATE_BOXES.iter().any(|(_, code)| code == e))
+pub(crate) fn delivery(s: &Stored) -> Option<&str> {
+    let delivery = s.doc.input.delivery.as_ref()?;
+    let code = match &delivery.address {
+        Some(a) => a.emirate.as_deref().filter(|_| a.country == "AE"),
+        None => delivery.emirate.as_deref(),
+    };
+    code.filter(|e| EMIRATE_BOXES.iter().any(|(_, code)| code == e))
+}
+
+/// Whether the VAT period containing a sale uses destination reporting (VATP033).
+pub(crate) async fn ecommerce_dates(st: &AppState, ctx: &CompanyCtx) -> AppResult<impl Fn(Date) -> bool + use<>> {
+    let cal = settings(&st.db, ctx.id).await?;
+    let rules = recovery::load(st, ctx).await?.ecommerce;
+    Ok(move |date| {
+        cal.as_ref().is_some_and(|cal| {
+            let start = vat_period(cal, date).start;
+            rules.iter().any(|e| e.applies(cal, start))
+        })
+    })
 }
 
 struct Inputs {

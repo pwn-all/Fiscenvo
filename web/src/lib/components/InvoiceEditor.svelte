@@ -13,6 +13,7 @@
 		DEBIT_REASONS,
 		CURRENCIES,
 		EINVOICE_EXCLUSIONS,
+		EMIRATES,
 		EXEMPTION_CODES,
 		INCOTERMS,
 		ITEM_TYPES,
@@ -642,10 +643,11 @@
 			party_name: opt(d.party_name),
 			party_id: opt(d.party_id),
 			address: d.address ? normalizeAddress(d.address) : undefined,
+			emirate: !d.address && flags[6] ? d.emirate : undefined,
 			// A template's invoices are delivered on their own days.
 			date: mode === 'template' ? undefined : opt(d.date)
 		};
-		return out.party_name || out.party_id || out.address || out.date ? out : undefined;
+		return out.party_name || out.party_id || out.address || out.emirate || out.date ? out : undefined;
 	}
 
 	async function save(e: SubmitEvent) {
@@ -1294,6 +1296,12 @@
 						<p class="hint">{t('dv.hint')}</p>
 						<div class="grid c2">
 							<Field id="inv-dl" label={t('dv.choose')} bind:value={deliveryChoice} options={deliveryOpts} oninput={chooseDelivery} error={needsDelivery && !inv.delivery?.address ? errors['delivery.address.street'] : undefined} />
+							{#if flags[6] && consumerBuyer && !inv.delivery?.address}
+								<Field id="inv-dl-emirate" label={t('mkt.col.emirate')} optional
+									options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))}
+									bind:value={() => inv.delivery?.emirate, (v) => (inv.delivery = { ...inv.delivery, emirate: v || undefined })}
+									error={errors['delivery.emirate']} />
+							{/if}
 							{#if inv.delivery && mode !== 'template'}
 								<Field id="inv-dl-date" label={t('dv.date')} type="date" bind:value={inv.delivery.date} optional error={errors['delivery.date']} />
 							{/if}

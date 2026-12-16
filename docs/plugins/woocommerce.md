@@ -58,7 +58,7 @@ before the next. Each request asks for orders modified since the last one it han
 filter is exclusive and a bulk action gives many orders the same second; orders already handled are
 skipped. A refund changes its order's modified date, so refunds of booked orders are seen when they happen.
 The plugin asks only for the fields it books (`_fields`): no buyer names, emails, phones or addresses
-besides the delivery country.
+besides the delivery country and state.
 
 ## Setup
 

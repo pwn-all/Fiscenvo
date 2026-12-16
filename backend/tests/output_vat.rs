@@ -942,3 +942,41 @@ async fn reverse_charge_evidence_must_predate_supply_and_match_the_registration(
     assert!(new["trn_verified_on"].is_null());
     assert!(new["rc_declarations"].as_array().is_none_or(Vec::is_empty));
 }
+
+async fn ecommerce(b: &mut Browser, base: &str) {
+    b.ok(
+        "PUT",
+        &format!("{base}/tax-settings/recovery"),
+        Some(json!({
+        "ecommerce":[{"exceeded_on":"2025-12-10","taxable":"100000000.01","qualifying":true}]})),
+    )
+    .await;
+}
+
+fn split(vat: &Value, id: &str) -> (Value, Value) {
+    let row = vat["emirate_split"].as_array().unwrap().iter().find(|r| r["box"] == id).unwrap();
+    (row["amount"].clone(), row["vat"].clone())
+}
+
+#[tokio::test]
+async fn marketplace_sales_and_refunds_are_grouped_by_destination() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let rows = json!([
+        {"date":"2026-03-01","order":"A","kind":"sale","amount":"105","emirate":"SHJ"},
+        {"date":"2026-03-01","order":"B","kind":"sale","amount":"210","emirate":"AUH"},
+        {"date":"2026-03-02","order":"C","kind":"sale","amount":"-52.50","emirate":"SHJ"}
+    ]);
+    let result = b
+        .ok(
+            "POST",
+            &format!("{base}/marketplaces/import"),
+            Some(json!({"marketplace":"noon","reference":"S1","rows":rows,"payouts":[]})),
+        )
+        .await;
+    assert_eq!(result["settlement"]["documents"].as_array().unwrap().len(), 3);
+    let vat = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(split(&vat["vat"], "1c_online"), (json!("50.00"), json!("2.50")));
+    assert_eq!(split(&vat["vat"], "1a_online"), (json!("200.00"), json!("10.00")));
+    assert_eq!(vat_box(&vat, "1b").0, "0.00");
+}

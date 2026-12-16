@@ -34,7 +34,7 @@ const QUERY: &str = r#"query Orders($q: String!, $after: String) {
       displayFinancialStatus
       totalPriceSet { shopMoney { amount } }
       totalTipReceivedSet { shopMoney { amount } }
-      shippingAddress { countryCodeV2 }
+      shippingAddress { countryCodeV2 provinceCode province }
       lineItems(first: LINES) {
         pageInfo { hasNextPage }
         nodes {
@@ -195,7 +195,10 @@ fn parse(n: &Value) -> Result<Order, String> {
         })
         .collect();
     let export = n["shippingAddress"]["countryCodeV2"].as_str().is_some_and(|c| c != "AE");
-    Ok(Order { id, label, created, date, action, export, lines, paid, follow_ups })
+    let delivery_emirate = ["provinceCode", "province"]
+        .into_iter()
+        .find_map(|field| n["shippingAddress"][field].as_str().filter(|_| !export).and_then(fiscenvo_sales::emirate));
+    Ok(Order { id, label, created, date, action, export, delivery_emirate, lines, paid, follow_ups })
 }
 
 /// `X-Shopify-Hmac-Sha256`: base64 of HMAC-SHA256 over the raw body with the app's client secret,
@@ -397,7 +400,7 @@ mod tests {
             "cancelledAt": null, "test": false, "currencyCode": "AED", "taxesIncluded": true,
             "displayFinancialStatus": "PARTIALLY_REFUNDED",
             "totalPriceSet": m("225.00"), "totalTipReceivedSet": m("5.00"),
-            "shippingAddress": { "countryCodeV2": "AE" },
+            "shippingAddress": { "countryCodeV2": "AE", "provinceCode":"SH" },
             "lineItems": { "pageInfo": { "hasNextPage": false }, "nodes": [
                 { "name": "T-shirt - M", "sku": "TS-M", "quantity": 2, "requiresShipping": true, "isGiftCard": false,
                   "originalTotalSet": m("210.00"), "discountAllocations": [{ "allocatedAmountSet": m("21.00") }],
@@ -423,6 +426,8 @@ mod tests {
         // 21:30 UTC is the next day in Dubai.
         assert_eq!(o.date, "2026-12-06");
         assert_eq!(o.action, Action::Book);
+        assert!(QUERY.contains("provinceCode"));
+        assert_eq!(o.delivery_emirate, Some("SHJ"));
         assert_eq!(o.paid, 22000);
         assert!(!o.export);
         let shirt = &o.lines[0];

@@ -8,6 +8,7 @@ export type SettlementDoc = {
 	kind: 'invoice' | 'credit_note' | 'expense' | 'expense_credit';
 	date: string;
 	month?: string | null;
+	emirate?: string | null;
 	amount: string;
 	vat: string;
 	total: string;
@@ -50,6 +51,7 @@ export type SavedMapping = {
 	preset: string;
 	date: string[];
 	order?: string;
+	emirate?: string;
 	reference?: string;
 	currency?: string;
 	payout?: string;
@@ -85,6 +87,7 @@ export function saveMapping(m: SettlementMapping, headers: string[], preset: str
 		preset,
 		date: m.date.map((i) => headers[i]!),
 		order: name(m.order),
+		emirate: name(m.emirate),
 		reference: name(m.reference),
 		currency: name(m.currency),
 		payout: name(m.payout),
@@ -100,12 +103,13 @@ export function saveMapping(m: SettlementMapping, headers: string[], preset: str
 /** A saved mapping applied to a file: only when every column it names is there; otherwise `null`. */
 export function restoreMapping(s: SavedMapping, headers: string[]): SettlementMapping | null {
 	const at = (h?: string) => (h === undefined ? -1 : headers.indexOf(h));
-	const named = [...s.date, ...s.type, ...s.amounts.map((a) => a.column), s.order, s.reference, s.currency, s.payout, s.payout_date];
+	const named = [...s.date, ...s.type, ...s.amounts.map((a) => a.column), s.order, s.emirate, s.reference, s.currency, s.payout, s.payout_date];
 	if (named.some((h) => h !== undefined && !headers.includes(h))) return null;
 	return {
 		...settlementMapping(headers, ''),
 		date: s.date.map(at),
 		order: at(s.order),
+		emirate: at(s.emirate),
 		reference: at(s.reference),
 		currency: at(s.currency),
 		payout: at(s.payout),

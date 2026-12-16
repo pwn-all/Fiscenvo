@@ -193,6 +193,8 @@ pub const TOOLS: &[Tool] = &[
                     "customer_id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["invoice", "self_billed"], "description": "default invoice" },
                     "margin_scheme": { "type": "boolean" },
+                    "ecommerce": { "type": "boolean" },
+                    "delivery_emirate": { "type": "string", "enum": crate::validate::EMIRATES },
                     "principal_id": { "type": "string" },
                     "issue_date": { "type": "string", "description": "YYYY-MM-DD, default today" },
                     "currency": { "type": "string", "description": "default AED" },
@@ -466,7 +468,7 @@ fn line_schema() -> Value {
 fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
     let self_billed = s(input, "kind").as_deref() == Some("self_billed");
     let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
-    InvoiceInput {
+    let mut draft = InvoiceInput {
         kind: if self_billed { "self_billed" } else { "invoice" }.into(),
         // A credit transfer (a self-billed invoice pays the IBAN of the supplier's profile, ibr-192-ae).
         payment_means: "30".into(),
@@ -479,7 +481,13 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
         notes: s(input, "notes"),
         lines: input["lines"].as_array().into_iter().flatten().map(|l| draft_line(l, vat)).collect(),
         ..Default::default()
+    };
+    if !self_billed && (input["ecommerce"] == true || input["ecommerce"] == "true") {
+        draft.set_flag(crate::pint_ae::FLAG_ECOMMERCE, true);
+        draft.delivery = s(input, "delivery_emirate")
+            .map(|emirate| invoices::Delivery { emirate: Some(emirate), ..Default::default() });
     }
+    draft
 }
 
 fn draft_line(l: &Value, vat: bool) -> invoices::Line {
@@ -956,6 +964,14 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let path = Path((ctx.id, inv.id));
                 match name {
                     "issue_invoice" => {
+                        // A channel without recipient data must leave a qualifying domestic order for review.
+                        if inv.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE)
+                            && inv.doc.input.lines.iter().any(|l| matches!(l.tax_category.as_str(), "S" | "N"))
+                            && crate::filings::delivery(&inv).is_none()
+                            && crate::filings::tax_date(&inv).is_some_and(crate::filings::ecommerce_dates(st,ctx).await?)
+                        {
+                            return Err(AppError::field("delivery.emirate", "required"));
+                        }
                         let (status, v) =
                             Box::pin(invoices::issue(State(st.clone()), ctx.clone(), path, Default::default())).await?;
                         if status == axum::http::StatusCode::ACCEPTED {
@@ -1809,6 +1825,16 @@ pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sales_channel_drafts_keep_the_delivery_emirate() {
+        let doc =
+            super::invoice_draft(&serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"}), true, "2026-03-15");
+        assert!(doc.flag(crate::pint_ae::FLAG_ECOMMERCE));
+        let destination = serde_json::to_value(doc.delivery).unwrap();
+        assert_eq!(destination["emirate"], "SHJ");
+        assert!(destination["address"].is_null());
+    }
+
     #[test]
     fn a_call_that_keeps_failing_stops_the_turn() {
         let mut r = super::Repeats::default();

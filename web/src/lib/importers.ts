@@ -190,6 +190,7 @@ export function normDecimal(input: string): string | null {
 }
 
 const EMIRATE_NAMES: Record<string, Emirate> = {
+	aeaz: 'AUH', aedu: 'DXB', aesh: 'SHJ', aeaj: 'AJM', aeuq: 'UAQ', aerk: 'RAK', aefu: 'FUJ',
 	abudhabi: 'AUH', auh: 'AUH', dubai: 'DXB', dxb: 'DXB', sharjah: 'SHJ', shj: 'SHJ', ajman: 'AJM', ajm: 'AJM',
 	ummalquwain: 'UAQ', ummalqaiwain: 'UAQ', uaq: 'UAQ', rasalkhaimah: 'RAK', rak: 'RAK', fujairah: 'FUJ', fuj: 'FUJ'
 };
@@ -422,6 +423,7 @@ export type SettlementMapping = {
 	/** First non-empty of these columns is the row's date. */
 	date: number[];
 	order: number;
+	emirate: number;
 	/** The settlement or statement id: first non-empty value in the file. */
 	reference: number;
 	currency: number;
@@ -436,13 +438,13 @@ export type SettlementMapping = {
 	fees_positive: boolean;
 	date_format: DateFormat;
 };
-export type SettlementRow = { date: string; order?: string; kind: SettlementKind; amount: string };
+export type SettlementRow = { date: string; order?: string; emirate?: Emirate; kind: SettlementKind; amount: string };
 export type SettlementPayout = { date: string; amount: string; reference?: string };
 export type MappedSettlement = {
 	rows: SettlementRow[];
 	payouts: SettlementPayout[];
 	reference?: string;
-	problems: { line: number; error: 'date' | 'amount' | 'currency' }[];
+	problems: { line: number; error: 'date' | 'amount' | 'currency' | 'emirate' }[];
 	/** Distinct row types with how many rows carry amounts and their total. */
 	types: { key: string; count: number; total: string }[];
 };
@@ -557,6 +559,7 @@ export function settlementMapping(headers: string[], preset: string): Settlement
 	return {
 		date: all(p?.date),
 		order: first(p?.order),
+		emirate: first(['delivery emirate', 'destination emirate', 'emirate', 'ship state', 'shipping state']),
 		reference: first(p?.reference),
 		currency: first(p?.currency),
 		payout: first(p?.payout),
@@ -626,13 +629,20 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 			else payouts.push({ date, amount: value.replace(/^-/, ''), reference: order });
 			continue;
 		}
+		const destination = cell(r.cells, m.emirate);
+		const emirate = emirateCode(destination);
+		if (destination && !emirate && moving.some((a) => a.kind === 'sale' || (a.kind === 'type' && kind === 'sale'))) {
+			problems.push({ line: r.line, error: 'emirate' });
+			continue;
+		}
 		for (const a of moving) {
 			const k: SettlementKind = a.kind !== 'type' ? a.kind : SETTLEMENT_KINDS.includes(kind as SettlementKind) ? (kind as SettlementKind) : 'other';
 			const fee = k === 'fee' || k === 'fee_vat';
 			const amount = m.fees_positive && fee ? minus('0', a.value!) : a.value!;
-			const id = `${date}|${order ?? ''}|${k}`;
+			const delivery = k === 'sale' ? emirate : undefined;
+			const id = JSON.stringify([date, order, k, delivery]);
 			const prev = merged.get(id);
-			merged.set(id, { date, order, kind: k, amount: prev ? sumAmounts([prev.amount, amount]) : amount });
+			merged.set(id, { date, order, ...(delivery && { emirate: delivery }), kind: k, amount: prev ? sumAmounts([prev.amount, amount]) : amount });
 		}
 	}
 	// Amazon: the settlement's own first row carries the total paid and its deposit date.

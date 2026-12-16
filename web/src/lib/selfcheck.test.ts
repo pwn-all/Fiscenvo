@@ -974,6 +974,16 @@ test('marketplace presets map the synthetic noon and Amazon reports', () => {
 	}
 });
 
+test('marketplace summaries keep destinations separate before netting', () => {
+	const csv = parseCsv(
+		'Transaction Date,Order Number,Transaction Type,Emirate,Net Proceeds\n' +
+			'2027-03-01,,Order,Sharjah,105.00\n' +
+			'2027-03-01,,Order,AE-DU,210.00\n'
+	);
+	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
+	assert.deepEqual(out.rows.map((r) => [r.emirate, r.amount]), [['SHJ', '105.00'], ['DXB', '210.00']]);
+});
+
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
 	assert.equal(parseCsv('a\tb\n1\t2\n').headers[1], 'b', 'tab-separated');
 	assert.equal(presetKind('Order / ItemPrice / Tax', 'amazon_v2'), 'sale');

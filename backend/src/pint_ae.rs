@@ -1509,6 +1509,7 @@ pub mod tests {
                 party_name: name.map(Into::into),
                 party_id: id.map(Into::into),
                 address,
+                emirate: None,
                 date: Some("2027-01-12".into()),
             })
         };

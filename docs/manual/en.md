@@ -1013,6 +1013,10 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
 ### 4.9 Online store orders (Shopify, WooCommerce)
 
 Sales channel plugins turn paid orders into draft invoices once each and refunds into draft credit notes.
+Online orders carry the e-commerce flag. Shopify and WooCommerce bring in the UAE delivery emirate where
+available. If destination reporting applies and the emirate is missing (including Amazon orders), review the
+draft, enter **Delivery emirate** or a full delivery address, then issue. For marketplace settlements map the
+delivery emirate column. Each month’s sales and refunds are grouped by destination.
 WooCommerce: install the package, name your store's site in the permission dialog, then enter the store URL, a
 read-only REST API key and the customer to bill in the plugin's settings
 ([woocommerce.md](../plugins/woocommerce.md)).

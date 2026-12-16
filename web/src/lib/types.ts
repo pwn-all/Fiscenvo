@@ -290,7 +290,7 @@ export type PaymentTerms = { days: number; end_of_month: boolean };
 export type EinvoicingStatus = 'on_peppol' | 'not_onboarded' | 'not_subject';
 export const EINVOICING_STATUSES: EinvoicingStatus[] = ['on_peppol', 'not_onboarded', 'not_subject'];
 /** Deliver-to (IBG-13): who and where the goods go, and when they were delivered. */
-export type Delivery = { party_name?: string; party_id?: string; address?: Address; date?: string };
+export type Delivery = { emirate?: Emirate; party_name?: string; party_id?: string; address?: Address; date?: string };
 
 export type Line = {
 	description: string;

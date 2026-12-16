@@ -218,6 +218,9 @@ pub struct Delivery {
     pub party_id: Option<String>,
     /// IBG-15: like every PINT AE address, with a street, a city and an emirate or region.
     pub address: Option<crate::company::Address>,
+    /// Delivery emirate for consumer orders or summaries without a full address (VATP033).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emirate: Option<String>,
     /// Actual delivery date (IBT-072).
     pub date: Option<String>,
 }
@@ -227,6 +230,9 @@ impl Delivery {
         self.party_id = self.party_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
         if let Some(a) = &mut self.address {
             a.normalize();
+            self.emirate = None;
+        } else {
+            self.emirate = self.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
         }
     }
 
@@ -239,6 +245,9 @@ impl Delivery {
         }
         if let Some(a) = &self.address {
             a.validate(e, &format!("{p}address."));
+        }
+        if self.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
+            e.add(format!("{p}emirate"), "invalid");
         }
         opt_date(e, &format!("{p}date"), &self.date);
     }
@@ -595,7 +604,7 @@ impl InvoiceInput {
     pub fn credit(&self) -> bool {
         self.kind == "credit_note" || (self.kind == "self_billed" && self.credit_note.is_some())
     }
-    fn set_flag(&mut self, i: usize, on: bool) {
+    pub(crate) fn set_flag(&mut self, i: usize, on: bool) {
         let f = &mut self.transaction_flags;
         // Before validation the string may be anything: only a well-formed position is touched.
         if f.len() == 8 && f.is_ascii() {

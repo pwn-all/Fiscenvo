@@ -652,6 +652,7 @@ suggestions the reason `virtual_account`.
 type Delivery = {                  // deliver-to (IBG-13)
   party_name?: string;             // IBT-070, required with party_id
   party_id?: string;               // the recipient's TRN or TIN ("Delivery to Party ID")
+  emirate?: Emirate;               // destination for online consumer orders without a full address (VATP033)
   address?: Address;               // validated like any address (422 delivery.address.<field>)
   date?: string;                   // actual delivery date (IBT-072)
 };
@@ -761,7 +762,7 @@ type Invoice = {
                                   // supplies), cash, cheque, banker's draft, credit transfer, direct debit, credit
                                   // card, debit card, online payment service; "42" and "48" of drafts saved before
                                   // become "30" and "54", other codes 422 payment_means: invalid
-  delivery?: Delivery;            // deliver-to: required on issue for e-commerce (flag 7) and for an export (flag 8)
+  delivery?: Delivery;            // deliver-to: full address required on e-invoices for e-commerce (flag 7) and for an export (flag 8)
                                   // to a buyer with a UAE address (422 delivery.address.street: required); kept by
                                   // its credit notes
   beneficiary?: { name?: string; id: string }; // free-zone beneficiary (BTAE-01) when not the buyer; dropped without
