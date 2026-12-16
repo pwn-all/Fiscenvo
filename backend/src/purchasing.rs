@@ -1504,6 +1504,9 @@ pub struct Rule {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct ApprovalSettings {
+    /// Concurrency marker returned with the rules, never part of their sealed revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     #[serde(flatten)]
     pub expenses: Rule,
     pub invoices: Rule,
@@ -1530,11 +1533,16 @@ impl ApprovalSettings {
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<ApprovalSettings> {
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM purchasing_settings WHERE company_id = $1")
+    let Some(row) = sqlx::query("SELECT data, updated_at FROM purchasing_settings WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_optional(&st.db)
-        .await?;
-    data.map_or_else(|| Ok(ApprovalSettings::default()), |d| open_doc(&ctx.dek, "purchasing_settings", ctx.id, &d))
+        .await?
+    else {
+        return Ok(ApprovalSettings::default());
+    };
+    let mut s: ApprovalSettings = open_doc(&ctx.dek, "purchasing_settings", ctx.id, &row.get::<Vec<u8>, _>("data"))?;
+    s.updated_at = Some(rfc3339(row.get("updated_at")));
+    Ok(s)
 }
 
 /// The rule itself, kept pure for tests.
@@ -1802,15 +1810,15 @@ async fn count(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Va
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(rule): Input<Rule>,
+    Input(input): Input<ApprovalSettings>,
 ) -> AppResult<Json<ApprovalSettings>> {
     ctx.require(Role::Admin)?;
-    let s = ApprovalSettings { expenses: rule, ..settings(&st, &ctx).await? };
+    let s = ApprovalSettings { expenses: input.expenses, updated_at: input.updated_at, ..settings(&st, &ctx).await? };
     Ok(Json(save_settings(&st, &ctx, s).await?))
 }
 
 /// Every rule at once (`PUT /approvals/settings`).
-pub async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: ApprovalSettings) -> AppResult<ApprovalSettings> {
+pub async fn save_settings(st: &AppState, ctx: &CompanyCtx, mut s: ApprovalSettings) -> AppResult<ApprovalSettings> {
     ctx.require(Role::Admin)?;
     let mut e = Errors::default();
     for (k, r) in [
@@ -1833,15 +1841,21 @@ pub async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: ApprovalSettings)
     e.decimal("matching.price_tolerance_pct", m.price_tolerance_pct, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
+    let expected = v::version(&s.updated_at.take())?;
     crate::revisions::track(&mut tx, ctx, "purchasing_settings", ctx.id, &s).await?;
-    sqlx::query(
+    let updated = sqlx::query_scalar(
         "INSERT INTO purchasing_settings (company_id, data) VALUES ($1, $2) \
-         ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
+         ON CONFLICT (company_id) DO UPDATE SET data = $2, \
+         updated_at = greatest(now(), purchasing_settings.updated_at + interval '1 microsecond') \
+         WHERE purchasing_settings.updated_at = $3 RETURNING updated_at",
     )
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "purchasing_settings", ctx.id, &s))
-    .execute(&mut *tx)
-    .await?;
+    .bind(expected)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("approvals_changed", "Approval rules changed. Reload them and try again."))?;
+    s.updated_at = Some(rfc3339(updated));
     tx.commit().await?;
     ctx.audit(&st.db, "purchasing.approvals_updated", json!({ "enabled": s.expenses.enabled })).await;
     Ok(s)

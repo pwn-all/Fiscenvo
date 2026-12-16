@@ -853,7 +853,12 @@ async fn document_approvals() {
     let saved = ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
     assert_eq!((saved["invoices"]["threshold_aed"].as_str(), saved["enabled"].as_bool()), (Some("50000"), Some(false)));
     // The expense route changes only the expenses' rule.
-    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expense-approvals/settings"),
+        Some(json!({ "enabled": false, "updated_at":saved["updated_at"] })),
+    )
+    .await;
     let s = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
     assert_eq!(s["journals"]["enabled"], true);
 
@@ -1088,6 +1093,29 @@ async fn an_approval_issues_only_the_version_approved() {
     assert_eq!((status, out["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{out}");
     let now = ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await;
     assert_eq!((now["status"].as_str(), now["number"].as_str()), (Some("draft"), None), "{now}");
+}
+
+#[tokio::test]
+async fn stale_approval_settings_cannot_replace_the_other_rules() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut owner, base, _) = company(&app, &inbox, "rules").await;
+    let docs = format!("{base}/approvals/settings");
+    let costs = format!("{base}/expense-approvals/settings");
+    let mut stale = owner.ok("PUT", &docs, Some(json!({"enabled":false}))).await;
+    let fresh = owner
+        .ok("PUT", &costs, Some(json!({"enabled":true, "threshold_aed":"500", "updated_at":stale["updated_at"]})))
+        .await;
+    stale["invoices"]["enabled"] = json!(true);
+    let (status, err) = owner.call("PUT", &docs, Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("approvals_changed")));
+    let mut latest = owner.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    assert_eq!(latest["threshold_aed"], "500");
+    latest["invoices"]["enabled"] = json!(true);
+    owner.ok("PUT", &docs, Some(latest)).await;
+    assert_eq!(
+        owner.call("PUT", &costs, Some(json!({"enabled":false,"updated_at":fresh["updated_at"]}))).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 /// The first day of the month `back` months before this one (UAE time), and the last day of that month.

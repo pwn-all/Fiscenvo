@@ -56,6 +56,7 @@
 	async function load() {
 		try {
 			[q, docs] = await Promise.all([get<ApprovalQueue>(`${base}/expense-approvals`), get<RequestQueue>(`${base}/approvals`)]);
+			q.settings = docs.settings;
 			rules = { enabled: q.settings.enabled, threshold_aed: q.settings.threshold_aed ?? '' };
 			fill(docs.settings);
 		} catch (e) {
@@ -76,10 +77,12 @@
 		ruleErrs = {};
 		try {
 			const s = await put<ApprovalSettings>(`${base}/expense-approvals/settings`, {
+				updated_at: q?.settings.updated_at,
 				enabled: rules.enabled,
 				threshold_aed: rules.threshold_aed.trim() || null
 			});
 			if (q) q.settings = s;
+			if (docs) docs.settings = s;
 			toast(t('apr.saved'));
 		} catch (err) {
 			ruleErrs = fieldErrors(err);
@@ -94,6 +97,7 @@
 		const r = (x: { enabled: boolean; threshold_aed: string }) => ({ enabled: x.enabled, threshold_aed: x.threshold_aed.trim() || null });
 		try {
 			const s = await put<ApprovalSettings>(`${base}/approvals/settings`, {
+				updated_at: q.settings.updated_at,
 				enabled: q.settings.enabled,
 				threshold_aed: q.settings.threshold_aed ?? null,
 				invoices: r(other.invoices),
@@ -103,6 +107,8 @@
 				direct_debits: r(other.direct_debits),
 				matching: { bill_on: other.bill_on, quantity_tolerance_pct: other.qty.trim() || '0', price_tolerance_pct: other.price.trim() || '0' }
 			});
+			q.settings = s;
+			if (docs) docs.settings = s;
 			fill(s);
 			toast(t('wf.saved'));
 		} catch (err) {

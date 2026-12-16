@@ -370,15 +370,17 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   or reject. That stays a human decision in the app.
 - **Storage:** the state (`expenses.approval`) and the submitter (`expenses.submitted_by`) are plaintext,
   so queries can filter on them. The decision (who, when, comment) is encrypted (`expenses.approval_enc`),
-  and so are the rules (`purchasing_settings`).
+  and so are the rules (`purchasing_settings`). Both settings forms share one version. On either PUT, include the
+  `settings.updated_at` returned by the latest GET or save. Omit it only for the first save. A competing edit
+  returns `409 approvals_changed`. Reload both forms before retrying.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET | `/api/companies/:cid/expense-approvals` | viewer | `{ settings, pending, rejected }` with `submitted_by_name` and `can_decide` |
 | GET | `/api/companies/:cid/expense-approvals/count` | viewer | `{ pending, rejected }`: expenses this member can decide, and their own rejected ones |
-| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` (the expenses' rule only) |
+| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed?, updated_at? }` (the expenses' rule only) |
 | GET | `/api/companies/:cid/approvals` | viewer | `{ settings, requests }`: pending requests of the kinds whose area the member sees, and those rejected in the last 30 days (`kind`, `record_id`, `parent_id`, `label`, `amount_aed`, `variances`, `submitted_by_name`, `can_decide`, `decision`) |
-| PUT | `/api/companies/:cid/approvals/settings` | admin | `{ enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
+| PUT | `/api/companies/:cid/approvals/settings` | admin | `{ updated_at?, enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
 | POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | `{ comment?, updated_at?, credit_override_reason? }`: a sales invoice or credit note waiting for approval: approving issues it (`409 credit_limit_exceeded \| credit_hold` without a reason, as issuing) |
 | POST | `/api/companies/:cid/ledger/journals/:id/approve`, `…/reject` | admin | A manual journal waiting for approval: approving posts it |
 | GET / POST | `/api/companies/:cid/recurring-bills` | viewer / accountant | Schedules; `{ name?, frequency, interval, start_date, end_date?, max_runs?, book, bill: ExpenseInput }` |

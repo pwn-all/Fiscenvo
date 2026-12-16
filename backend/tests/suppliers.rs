@@ -1014,14 +1014,19 @@ async fn supplier_payment_guards() {
     let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
     assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
     ceo.ok("PUT", &format!("{exp}/{g2}"), Some(bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10"))).await;
-    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let saved = adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
     let mut noted = bill(gulf_name, Some(gulf_trn), "GP-2", "AED", "200", "10");
     noted["notes"] = json!("Checked");
     assert_eq!(acc.ok("PUT", &format!("{exp}/{g2}"), Some(noted)).await["approval"], "pending");
     let (status, err) = acc.call("POST", &matching, Some(to_batch.clone())).await;
     assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_changed")));
     ceo.ok("POST", &format!("{exp}/{g2}/approve"), Some(json!({}))).await;
-    adm.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    adm.ok(
+        "PUT",
+        &format!("{base}/expense-approvals/settings"),
+        Some(json!({ "enabled": false, "updated_at":saved["updated_at"] })),
+    )
+    .await;
     assert_eq!(acc.ok("POST", &matching, Some(to_batch)).await["status"], "matched");
     assert_eq!(ceo.ok("GET", &format!("{batches}/{paid_id}"), None).await["status"], "paid");
 

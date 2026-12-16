@@ -465,9 +465,13 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
         Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
     )
     .await;
-    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
-    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({"enabled":true,"invoices":{"enabled":true}})))
-        .await;
+    let saved = ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/approvals/settings"),
+        Some(json!({"enabled":true,"invoices":{"enabled":true},"updated_at":saved["updated_at"]})),
+    )
+    .await;
     let acc_email = format!("acc-{run}@fees.ae");
     let invite =
         ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
