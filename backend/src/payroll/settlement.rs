@@ -59,6 +59,10 @@ pub struct Settlement {
     /// Days the month's approved run paid beyond those earned to the last day: their pay is recovered as an
     /// `overpayment` deduction.
     pub overpaid_days: u32,
+    /// The run's unpaid days typed without dates: the pay also overpaid if they fell before the last day. Not
+    /// deducted; the user adds it as an `overpayment` deduction when they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undated_overpayment: Option<Decimal>,
 }
 
 impl Settlement {
@@ -193,15 +197,16 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
     // Wages the month's approved run paid beyond the days earned to the last day are overpaid (Art. 25(1)(b)) and come
     // off the final settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise. The days
-    // earned are those to the last day less the run's unpaid days before it: approved timesheets date theirs, the
-    // rest are taken as before it (said in the note, so the deduction can be corrected).
+    // earned are those to the last day less the run's unpaid days before it. Approved timesheets date theirs; unpaid
+    // days typed on the run have no date, so only what is overpaid wherever they fell is deducted (a deduction from a
+    // leaver's pay needs its basis), and `undated_overpayment` says what more was overpaid if they fell before it.
     let paid = runs
         .iter()
         .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == first)
         .flat_map(|r| &r.data.lines)
         .find(|l| l.employee_id == id && !l.fixed_paid().is_zero());
     if let Some(l) = paid.filter(|_| req.salary_days == 0) {
-        let after = match &l.attendance {
+        let (before, undated) = match &l.attendance {
             Some(a) if l.leave_days > 0 => {
                 let (sheets, _) = crate::attendance::approved_until(st, ctx, first).await?;
                 let unpaid = |d: &crate::attendance::calc::DayLine| {
@@ -213,13 +218,16 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
                     .flat_map(|x| &x.data.days)
                     .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d > last))
                     .count();
-                u32::try_from(after).unwrap_or(u32::MAX).min(l.leave_days)
+                (l.leave_days - u32::try_from(after).unwrap_or(u32::MAX).min(l.leave_days), 0)
             }
-            _ => 0,
+            _ => (0, l.leave_days),
         };
-        let before = l.leave_days - after;
         let days = l.days().saturating_sub(l.leave_days);
         let earned = line.days().saturating_sub(before);
+        let more = days.saturating_sub(earned.saturating_sub(undated)) - days.saturating_sub(earned);
+        if more > 0 {
+            s.undated_overpayment = Some(round2(l.fixed_paid() * Decimal::from(more) / Decimal::from(days)));
+        }
         if days > earned {
             s.overpaid_days = days - earned;
             line.recompute();
@@ -302,6 +310,7 @@ fn compute(
         salary_days: req.salary_days,
         salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
         overpaid_days: 0,
+        undated_overpayment: None,
     }
 }
 

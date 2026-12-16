@@ -741,6 +741,7 @@
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>
+					{#if s.undated_overpayment}<div class="alert warn" role="note">{t('stl.undated_overpayment', { amount: money(s.undated_overpayment) })}</div>{/if}
 					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
 					<div class="row wrap">
 						<button class="btn sm" onclick={() => downloadFile(`/payroll/runs/${run!.id}/statement`, `final-settlement-${s.last_day}.pdf`)}><Icon name="download" size={16} />{t('stl.statement')}</button>
