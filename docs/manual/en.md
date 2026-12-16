@@ -1208,7 +1208,8 @@ still to book before reconciling the payout. See [Marketplace settlements](../MA
 Time keeps the rates recorded when you entered it. Choose **Use current billing and cost rates** to reprice
 an entry. Supply any missing rates before invoicing. Review the selected minutes and billable purchase lines
 for each project. If someone edits a selection, reload and check it again. A draft restored from the trash
-must still have the same work available. See [Projects and time tracking](../PROJECTS.md).
+must still have the same work available. If you corrected a purchase line while the draft was
+in the trash, create a fresh draft for that project. See [Projects and time tracking](../PROJECTS.md).
 
 ### 4.16 Moving CRM records
 

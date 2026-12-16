@@ -250,6 +250,72 @@ async fn split_costs_are_rebilled_once_per_project() {
 }
 
 #[tokio::test]
+async fn released_costs_must_still_match_when_a_project_draft_returns() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"adjusting_entries_only":false}))).await;
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "100").await;
+    let lines = |first: u32, other: u32| {
+        [&a, &b]
+            .into_iter()
+            .zip([first, other])
+            .map(|(p, net)| {
+                json!({
+                    "description": "Photos", "category": "other", "project_id": p, "net_amount": net.to_string(),
+                    "vat_amount": (net / 20).to_string(), "treatment": "standard"
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let purchase = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date": "2026-03-08", "supplier_name": "Studio", "supplier_country": "AE", "currency": "AED",
+                "description": "Photographs", "lines": lines(600, 400)
+            })),
+        )
+        .await;
+    let source = format!("{base}/expenses/{}", purchase["id"].as_str().unwrap());
+    let project = format!("{base}/projects/{a}");
+    let selected = json!({"expense_ids": [purchase["id"]]});
+    let draft = ceo.ok("POST", &format!("{project}/invoice"), Some(selected.clone())).await;
+    let id = draft["invoice_id"].as_str().unwrap();
+    let restore = format!("{base}/trash/invoice/{id}/restore");
+    let invoice = format!("{base}/invoices/{id}");
+    ceo.ok("DELETE", &invoice, None).await;
+    let mut edit = ceo.ok("GET", &source, None).await;
+    edit["lines"] = json!(lines(600, 440));
+    ceo.ok("PUT", &source, Some(edit)).await;
+    ceo.ok("POST", &restore, None).await; // Only B's share changed.
+
+    ceo.ok("DELETE", &invoice, None).await;
+    let mut edit = ceo.ok("GET", &source, None).await;
+    edit["lines"] = json!(lines(700, 440));
+    // The edit of A's share started before restoration and holds the purchase first.
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM expenses WHERE id=$1::uuid FOR UPDATE")
+        .bind(purchase["id"].as_str().unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let mut editor = ceo.clone();
+    let (saved, ((status, err), ())) = tokio::join!(editor.call("PUT", &source, Some(edit)), async {
+        common::wait_behind(&db, holder, 1).await;
+        tokio::join!(ceo.call("POST", &restore, None), async {
+            common::wait_behind(&db, holder, 2).await;
+            tx.commit().await.unwrap();
+        })
+    });
+    assert!(saved.0.is_success(), "{saved:?}");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"], "project_work_changed");
+    let new = ceo.ok("POST", &format!("{project}/invoice"), Some(selected)).await;
+    assert_eq!(new["project"]["figures"]["draft"], "700.00");
+}
+
+#[tokio::test]
 async fn time_edits_keep_prices_and_currency_until_repriced() {
     let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
     let pid = hourly(&mut ceo, &base, &customer, "A", "100").await;

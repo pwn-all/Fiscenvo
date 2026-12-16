@@ -33,7 +33,7 @@ The project currency stays fixed while the project has time entries. Billable pr
 | `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates, R&D pre-approval |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
 | `project_time_billings` | company, invoice, entry id and version | – |
-| `project_expense_billings` | expense id, company, invoice id, project id, purchase line numbers | – |
+| `project_expense_billings` | expense id, company, invoice id, project id, purchase line numbers, invalidation time | – |
 
 Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
 backup. Projects are archived, never deleted.
@@ -42,7 +42,9 @@ backup. Projects are archived, never deleted.
 it is not in the trash. Deleting a draft releases the work but preserves its original links. Restoration
 and issue recheck the entry versions and expense allocations. If released time has changed, disappeared
 or been billed elsewhere, or the costs are no longer available, the draft is refused
-(`409 project_work_changed`). Billed entries cannot be edited or deleted.
+(`409 project_work_changed`). Changing the project, position or AED net of a released purchase line
+invalidates that draft’s allocation. Make a new draft for the corrected work. Editing notes or
+another project’s share leaves the allocation intact. Billed entries cannot be edited or deleted.
 
 The purchase project is the default for its lines. Choose a different project on a line to
 override it or leave the purchase project blank and tag individual lines. To combine lines,
