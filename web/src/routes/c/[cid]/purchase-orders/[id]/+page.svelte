@@ -615,6 +615,10 @@
 		}
 		.qty {
 			width: 64px;
+			padding-inline: 6px;
+		}
+		td:last-child .qty {
+			width: 88px;
 		}
 	}
 </style>
