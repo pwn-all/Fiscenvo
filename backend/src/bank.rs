@@ -4166,7 +4166,7 @@ async fn payroll_candidates(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &Account
         }
     }
     if wps && ctx.role >= Role::Admin && ctx.reaches(Area::Payroll, true) {
-        for (run, employee, label, paid) in crate::payroll::returnable(st, ctx, aed).await? {
+        for (run, employee, label, paid) in crate::payroll::returnable(st, ctx, aed, t.date).await? {
             let mut c = candidate("payroll_return", run, label, paid, aed.abs(), 70, vec!["amount", "name"]);
             c.employee_id = Some(employee);
             out.push(c);

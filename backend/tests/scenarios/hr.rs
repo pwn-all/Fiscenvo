@@ -829,6 +829,8 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     // --- A salary returned by Anil's bank and paid again: owed in 2200 meanwhile --------------------------------
     all.push(("03/12/2026", "WPS RETURN ACCOUNT CLOSED ANIL MENON", "RET1203", dec("7000")));
     all.push(("05/12/2026", "SALARY TRANSFER ANIL MENON NEW IBAN", "SAL1205", dec("-7000")));
+    all.push(("06/12/2026", "WPS RETURN REPLACEMENT ANIL MENON", "RET1206", dec("7000")));
+    all.push(("06/12/2026", "SALARY TRANSFER ANIL MENON CORRECTED", "SAL1206", dec("-7000")));
     fatima
         .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &all), "dec.csv"))
         .await;
@@ -844,7 +846,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     fatima.post(&p(&format!("bank/transactions/{back}/match")), returned.clone()).await;
     let t = check_books(&mut fatima, &base, &now, "salary returned", Expect::default()).await;
     assert_eq!(t.get("2200"), dec("-7000"), "Anil is owed his November salary again");
-    fatima.post(&p(&format!("bank/transactions/{again}/match")), returned).await;
+    fatima.post(&p(&format!("bank/transactions/{again}/match")), returned.clone()).await;
     let t = check_books(
         &mut fatima,
         &base,
@@ -855,6 +857,29 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     .await;
     assert_eq!(t.get("2200"), Decimal::ZERO);
     fatima.fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{back}/reset")), Some(json!({}))).await;
+    // A replacement can itself come back. Undoing either earlier leg alone would be invalid.
+    let (bounced, final_pay) = (line_id(&lines, "RET1206"), line_id(&lines, "SAL1206"));
+    let suggested = fatima.get(&p(&format!("bank/transactions/{bounced}/suggestions"))).await;
+    fatima.post(&p(&format!("bank/transactions/{bounced}/match")), returned.clone()).await;
+    assert!(
+        suggested
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "payroll_return" && c["id"] == nov_id && c["employee_id"] == anil)
+    );
+    let t = check_books(&mut fatima, &base, &now, "replacement returned", Expect::default()).await;
+    assert_eq!(t.get("2200"), dec("-7000"));
+    for prior in [&back, &again] {
+        fatima
+            .fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{prior}/reset")), Some(json!({})))
+            .await;
+    }
+    fatima.post(&p(&format!("bank/transactions/{final_pay}/match")), returned).await;
+    let t =
+        check_books(&mut fatima, &base, &now, "replacement paid", Expect { payroll_clear: true, ..Default::default() })
+            .await;
+    assert_eq!(t.get("2200"), Decimal::ZERO);
     check_bank(&mut fatima, &base, &wps_acc, &now, after_nov, "December payroll account").await;
 
     // A run the WPS line paid stays paid while a salary of it is returned: that return is undone first.

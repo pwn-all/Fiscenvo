@@ -133,7 +133,10 @@ A WPS transfer leaves the bank as one debit for the run's net pay
 - **Returned salary** (`{ kind: "payroll_return", id: <run>, employee_id }`): money in that the bank returned for
   one employee of a paid run (at most their net pay) puts it back in 2200 Salaries payable, owed again; money out
   paying it again (at most what is open) clears it. On the cash basis the return reduces the salary cost until it
-  is paid again. A return its payment again relies on cannot be undone first (`409 return_paid_again`).
+  is paid again. A replacement can also be returned. Each employee's movements are checked in bank
+  date order, then match order on the same day. The amount still owed must stay between zero and net
+  pay after every movement. A return cannot predate the run payment. Undo dependent movements first
+  (`409 return_paid_again`).
 - **Suggestions** list a run whose net equals a payment within 7 days of its payment or due date, or with WPS,
   SALARY or PAYROLL in the text; owners and admins who reach payroll also get a salary coming back (or paid again)
   for one employee when the text has those words. They are never accepted automatically.

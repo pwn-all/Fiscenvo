@@ -2290,7 +2290,8 @@ async fn returned_salaries_and_the_payroll_tools() {
         .to_string();
     let csv = format!(
         "Date,Description,Amount\n2026-10-31,WPS OCT,-{net}\n2026-11-01,WPS OCT AGAIN,-{net}\n2026-11-02,RETURN SEP,{ravi_net}\n\
-         2026-11-03,RETURN TOO MUCH,{more}\n2026-11-04,RETURN OCT,{ravi_net}\n2026-11-05,PAID AGAIN TOO MUCH,-{more}\n"
+         2026-11-03,RETURN TOO MUCH,{more}\n2026-11-04,RETURN OCT,{ravi_net}\n2026-11-05,PAID AGAIN TOO MUCH,-{more}\n\
+         2026-10-29,EARLY RETURN,{ravi_net}\n2026-11-02,EARLY REPLACEMENT,-{ravi_net}\n"
     );
     w.ceo
         .ok("POST", &p(&format!("bank/accounts/{acc}/import")), Some(json!({ "content": csv, "filename": "s.csv" })))
@@ -2329,6 +2330,15 @@ async fn returned_salaries_and_the_payroll_tools() {
     w.ceo.ok("POST", &matching("RETURN OCT"), Some(back(&oct, &ravi_id))).await;
     assert_eq!(
         refused(&mut w.ceo, matching("PAID AGAIN TOO MUCH"), back(&oct, &ravi_id)).await,
+        "allocations_must_equal_amount"
+    );
+    assert_eq!(
+        refused(&mut w.ceo, matching("EARLY REPLACEMENT"), back(&oct, &ravi_id)).await,
+        "allocations_must_equal_amount"
+    );
+    w.ceo.ok("POST", &p(&format!("bank/transactions/{}/reset", line("RETURN OCT"))), Some(json!({}))).await;
+    assert_eq!(
+        refused(&mut w.ceo, matching("EARLY RETURN"), back(&oct, &ravi_id)).await,
         "allocations_must_equal_amount"
     );
 }

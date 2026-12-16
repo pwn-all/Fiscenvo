@@ -2767,6 +2767,9 @@ async fn settle_bank_held(
             }
         }
     }
+    if run.data.paid_on.as_ref().is_some_and(|on| run.data.returns.iter().any(|x| &x.date < on)) {
+        return Err(AppError::conflict("salary_returned", "The salary cannot be paid after its return"));
+    }
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
     let mut tx = ctx.begin(&st.db).await?;
     save_run_in(&mut tx, ctx, &run, &from).await?;
@@ -2780,6 +2783,24 @@ async fn settle_bank_held(
     let undone = paid.is_none();
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone })).await;
     Ok(())
+}
+
+/// Replay the employee's signed movements by bank date, in match order within a day.
+/// Each repayment makes that amount returnable again. A later credit cannot fund an earlier debit.
+fn valid_returns(data: &RunData, employee: Uuid, net: Decimal, candidate: Option<(Date, Decimal)>) -> bool {
+    let Some(paid) = data.paid_on.as_deref().and_then(v::parse_date) else { return false };
+    let mut moves = Vec::new();
+    for x in data.returns.iter().filter(|x| x.employee_id == employee) {
+        let Some(date) = v::parse_date(&x.date) else { return false };
+        moves.push((date, x.amount));
+    }
+    moves.extend(candidate);
+    moves.sort_by_key(|&(date, _)| date);
+    let mut outstanding = Decimal::ZERO;
+    moves.into_iter().all(|(date, amount)| {
+        outstanding += amount;
+        date >= paid && outstanding >= Decimal::ZERO && outstanding <= net
+    })
 }
 
 /// A bank line returned an employee's salary of a paid run (`amount` > 0, it is owed again) or paid it again
@@ -2808,17 +2829,7 @@ pub(crate) async fn record_return(
     let net = l.net();
     match entry {
         Some((date, account, amount)) => {
-            let open: Decimal = run.data.returns.iter().filter(|x| x.employee_id == employee).map(|x| x.amount).sum();
-            let returned: Decimal = run
-                .data
-                .returns
-                .iter()
-                .filter(|x| x.employee_id == employee && x.amount > Decimal::ZERO)
-                .map(|x| x.amount)
-                .sum();
-            if (amount > Decimal::ZERO && returned + amount > net)
-                || (amount < Decimal::ZERO && open + amount < Decimal::ZERO)
-            {
+            if amount.is_zero() || !valid_returns(&run.data, employee, net, Some((date, amount))) {
                 return Err(AppError::field("links", "allocations_must_equal_amount"));
             }
             crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
@@ -2832,22 +2843,13 @@ pub(crate) async fn record_return(
         }
         None => {
             let Some(at) = run.data.returns.iter().position(|x| x.line == line) else { return Ok(label) };
-            // Taking back a return its payment again relied on would leave that payment paying nothing.
-            let x = &run.data.returns[at];
-            let open: Decimal = run
-                .data
-                .returns
-                .iter()
-                .filter(|r| r.employee_id == x.employee_id && r.line != line)
-                .map(|r| r.amount)
-                .sum();
-            if x.amount > Decimal::ZERO && open < Decimal::ZERO {
-                return Err(AppError::conflict("return_paid_again", "Undo the payment of this returned salary first"));
+            let x = run.data.returns.remove(at);
+            if x.employee_id != employee || !valid_returns(&run.data, employee, net, None) {
+                return Err(AppError::conflict("return_paid_again", "Undo the later salary movements first"));
             }
             if let Some(d) = v::parse_date(&x.date) {
                 crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
             }
-            run.data.returns.remove(at);
         }
     }
     save_run(st, ctx, &run, "paid").await?;
@@ -2900,20 +2902,22 @@ pub(crate) async fn payable_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<V
         .collect())
 }
 
-/// Employees of paid runs whose whole net pay could be coming back (`aed` > 0, not returned yet), or whose
+/// Employees of paid runs whose remaining pay could be coming back (`aed` > 0), or whose
 /// returned salary could be paid again (`aed` < 0, exactly what is open): (run, employee, label, the run's payment
 /// date).
 pub(crate) async fn returnable(
     st: &AppState,
     ctx: &CompanyCtx,
     aed: Decimal,
+    date: Date,
 ) -> AppResult<Vec<(Uuid, Uuid, String, String)>> {
     let mut out = Vec::new();
     for r in load_runs(st, ctx).await?.iter().filter(|r| r.status == "paid") {
         for l in &r.data.lines {
             let mine = r.data.returns.iter().filter(|x| x.employee_id == l.employee_id);
-            let (open, any) = mine.fold((Decimal::ZERO, false), |(o, _), x| (o + x.amount, true));
-            if (aed > Decimal::ZERO && !any && l.net() == aed) || (aed < Decimal::ZERO && open == -aed) {
+            let open: Decimal = mine.map(|x| x.amount).sum();
+            let exact = (aed > Decimal::ZERO && open + aed == l.net()) || (aed < Decimal::ZERO && open == -aed);
+            if exact && valid_returns(&r.data, l.employee_id, l.net(), Some((date, aed))) {
                 let paid = r.data.paid_on.clone().unwrap_or_default();
                 out.push((r.id, l.employee_id, format!("{} · {}", month_key(r.month), l.name), paid));
             }
