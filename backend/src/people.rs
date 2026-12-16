@@ -956,7 +956,7 @@ pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let today = crate::invoices::today();
     let (expiring, pending): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE d.status = 'current' AND d.reminded IS DISTINCT FROM 0 AND d.expires_on <= $2 + m.days), \
-                count(*) FILTER (WHERE d.status = 'pending') \
+                count(*) FILTER (WHERE d.status = 'pending' AND d.reminded IS DISTINCT FROM 0) \
          FROM employee_documents d LEFT JOIN people_settings s USING (company_id) \
          CROSS JOIN LATERAL (SELECT max(x) AS days FROM unnest(COALESCE(s.reminder_days, $3)) x) m \
          WHERE d.company_id = $1",
@@ -1666,7 +1666,8 @@ async fn list_docs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
 }
 
 /// Current and pending documents with the employee's name, soonest expiry first; `within`: only those
-/// expiring within that many days (or expired). Leavers' documents are left out.
+/// expiring within that many days (or expired). Leavers' documents are left out once a last working day is set,
+/// as in the bell (`reminded = 0`).
 async fn docs_report(st: &AppState, ctx: &CompanyCtx, within: Option<i64>) -> AppResult<Vec<Value>> {
     let today = crate::invoices::today();
     let people: HashMap<Uuid, Person> = load_all(st, ctx).await?.into_iter().map(|p| (p.id, p)).collect();
@@ -1674,7 +1675,7 @@ async fn docs_report(st: &AppState, ctx: &CompanyCtx, within: Option<i64>) -> Ap
         .await?
         .into_iter()
         .filter(|d| d.status == "current" || d.status == "pending")
-        .filter(|d| people.get(&d.employee_id).is_some_and(|p| !p.left(today)))
+        .filter(|d| people.get(&d.employee_id).is_some_and(|p| p.data.end_date.is_none()))
         .filter(|d| within.is_none_or(|w| d.expires_on.is_some_and(|x| (x - today).whole_days() <= w)))
         .collect();
     docs.sort_by_key(|d| d.expires_on.unwrap_or(Date::MAX));
