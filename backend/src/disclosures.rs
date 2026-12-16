@@ -271,7 +271,7 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
             let total = ["1", "2", "3", "4", "5"]
                 .iter()
                 .fold((Decimal::ZERO, Decimal::ZERO), |t, k| (t.0 + at(&boxes, k).0, t.1 + at(&boxes, k).1));
-            let payable = total.1 - at(&boxes, "7").1;
+            let (payable, carry) = crate::excise::settlement(total.1, at(&boxes, "7").1);
             boxes.insert("6".into(), total);
             boxes.insert("8".into(), (Decimal::ZERO, payable));
             let get = |k: &str| at(&boxes, k);
@@ -287,7 +287,8 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
                 })
                 .collect();
             out["boxes"] = json!(shown);
-            out["payable"] = json!(round2(payable));
+            out["payable"] = json!(payable);
+            out["carried_forward"] = json!(carry);
         }
         _ => {
             let total = |b: &str| rows.iter().filter(|r| r.box_id == b).map(|r| r.amount).sum::<Decimal>();
@@ -311,6 +312,20 @@ pub(crate) fn check_ct_regime(figures: &Value) -> AppResult<()> {
             "qfzp_disclosure",
             "A Qualifying Free Zone Person needs a separate allocation and status review. Correct the return in EmaraTax.",
         ));
+    }
+    Ok(())
+}
+
+fn check_rows(kind: &str, figures: &Value, rows: &[Row]) -> AppResult<()> {
+    if kind == "ct" {
+        return check_ct_rows(figures, rows);
+    }
+    if kind == "excise" {
+        let change = rows.iter().filter(|r| r.box_id == "7").map(|r| r.vat).sum::<Decimal>();
+        if crate::excise::deductible_tax(figures) + change < Decimal::ZERO {
+            let at = rows.iter().position(|r| r.box_id == "7" && r.vat < Decimal::ZERO).unwrap_or_default();
+            return Err(AppError::field(format!("rows.{at}.vat"), "out_of_range"));
+        }
     }
     Ok(())
 }
@@ -577,13 +592,25 @@ pub fn penalty(
 
 /// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
 async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, Date, Date)> {
-    let (approved, period) = filings::filed_figures(st, ctx, &d.kind, d.period_start).await?;
+    prior_figures(st, ctx, &d.kind, d.period_start, Some(d)).await
+}
+
+async fn prior_figures(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    current: Option<&Stored>,
+) -> AppResult<(Value, Date, Date)> {
+    let (approved, period) = filings::filed_figures(st, ctx, kind, start).await?;
     let mut earlier = load_all(st, ctx).await?.into_iter().filter(|x| {
-        x.kind == d.kind
-            && x.period_start == d.period_start
+        x.kind == kind
+            && x.period_start == start
             && x.status == "submitted"
-            && x.id != d.id
-            && (d.status != "submitted" || (x.submitted_on, x.created_at) < (d.submitted_on, d.created_at))
+            && current.is_none_or(|d| {
+                x.id != d.id
+                    && (d.status != "submitted" || (x.submitted_on, x.created_at) < (d.submitted_on, d.created_at))
+            })
     });
     let figures = earlier.next_back().and_then(|x| x.data.figures).unwrap_or(approved);
     Ok((figures, period.due, period.end))
@@ -873,12 +900,9 @@ async fn create(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
-    let (filed, _) = filings::filed_figures(&st, &ctx, &kind, start).await?;
+    let (before, _, _) = prior_figures(&st, &ctx, &kind, start, None).await?;
     let (aware, data) = checked(&st, &ctx, &kind, req).await?;
-    if kind == "ct" {
-        let latest = filings::ct_disclosed(&st, &ctx, None).await?;
-        check_ct_rows(latest.get(&start).unwrap_or(&filed), &data.rows)?;
-    }
+    check_rows(&kind, &before, &data.rows)?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -940,9 +964,7 @@ async fn update(
         return Err(AppError::conflict("submitted", "A submitted disclosure cannot change: prepare another one"));
     }
     let (aware, data) = checked(&st, &ctx, &d.kind, req).await?;
-    if d.kind == "ct" {
-        check_ct_rows(&base(&st, &ctx, &d).await?.0, &data.rows)?;
-    }
+    check_rows(&d.kind, &base(&st, &ctx, &d).await?.0, &data.rows)?;
     let from = d.status.clone();
     (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
     let mut tx = ctx.begin(&st.db).await?;
@@ -987,9 +1009,7 @@ async fn approve(
     if d.status != "draft" {
         return Err(AppError::conflict("conflict", "Only a draft is approved"));
     }
-    if d.kind == "ct" {
-        check_ct_rows(&base(&st, &ctx, &d).await?.0, &d.data.rows)?;
-    }
+    check_rows(&d.kind, &base(&st, &ctx, &d).await?.0, &d.data.rows)?;
     (d.data.approved_by, d.data.approved_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
     d.status = "approved".into();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1064,9 +1084,7 @@ async fn submit(
         return Err(AppError::conflict("disclosure_order", message));
     }
     let (before, _, end) = base(&st, &ctx, &d).await?;
-    if d.kind == "ct" {
-        check_ct_rows(&before, &d.data.rows)?;
-    }
+    check_rows(&d.kind, &before, &d.data.rows)?;
     let after = corrected(&d.kind, &before, &d.data.rows, end, carried_in(&st, &ctx, &d).await?);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
     // Corporate Tax: a tax paid by credits, losses used, created, carried forward or moved to or from another company

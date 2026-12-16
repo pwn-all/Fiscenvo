@@ -1487,6 +1487,13 @@ fn zone_movements(b: &Books, from: Date, to: Date) -> Vec<Value> {
     out
 }
 
+/// Excise Decree-Law Arts. 15 and 20: only excess deductible tax carries to the next period.
+/// Use the same signed balance on an EX200 and on each subsequent disclosure.
+pub(crate) fn settlement(due: Decimal, deductible: Decimal) -> (Decimal, Option<Decimal>) {
+    let payable = round2(due - deductible);
+    (payable, (payable < Decimal::ZERO).then(|| -payable))
+}
+
 /// The return for a period: the EX200 boxes, the declarations behind them and the automatic checks.
 pub async fn figures(
     st: &AppState,
@@ -1528,7 +1535,7 @@ pub async fn figures(
     rows.insert("6", total);
     let deductible = rows["7"].1 + a("7");
     rows.insert("7", (rows["7"].0, deductible));
-    let payable = round2(total.1 - deductible);
+    let (payable, carry) = settlement(total.1, deductible);
     rows.insert("8", (Decimal::ZERO, payable));
     let boxes: Vec<Value> = BOXES
         .iter()
@@ -1627,8 +1634,7 @@ pub async fn figures(
     let mut figures = json!({
         "boxes": boxes,
         "payable": payable,
-        // Excess refundable tax is carried forward (Law Art. 20).
-        "carried_forward": (payable < Decimal::ZERO).then(|| -payable),
+        "carried_forward": carry,
         "excise_trn": b.profile.trn,
         "declarations": {
             "imports": pick(&|e| e.box_id == "1" || e.box_id == "4"),
@@ -1670,8 +1676,12 @@ pub async fn check_adjustments(
 /// Box 7 of computed figures is below zero (also checked at approval: the derived deductions under a
 /// negative correction can shrink after it was saved).
 pub fn deductible_negative(fig: &Value) -> bool {
+    deductible_tax(fig) < Decimal::ZERO
+}
+
+pub(crate) fn deductible_tax(fig: &Value) -> Decimal {
     let box7 = fig["boxes"].as_array().and_then(|b| b.iter().find(|x| x["box"] == "7")).map(|x| &x["tax"]);
-    box7.and_then(Value::as_str).and_then(|t| t.parse::<Decimal>().ok()).is_some_and(|t| t < Decimal::ZERO)
+    box7.and_then(Value::as_str).and_then(|t| t.parse::<Decimal>().ok()).unwrap_or_default()
 }
 
 /// The return as a table (CSV, XLSX or PDF): the EX200 boxes, then every declaration line.

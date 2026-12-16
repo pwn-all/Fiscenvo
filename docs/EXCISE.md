@@ -212,6 +212,11 @@ retail sales price) and the excise tax:
 | 7 | Deductible Excise Tax (derived, plus or minus what you enter; never below zero) |
 | 8 | Payable (6 − 7). Below zero, the excess is carried forward (Law Art. 20). |
 
+A voluntary disclosure starts from the last submitted correction, or the filed return for the
+first correction. It recomputes box 8 and its excess together. A zero or positive balance clears
+the carry-forward. Corrected box 7 cannot be negative, including when another correction was
+submitted after this draft was approved.
+
 **Stockpiling (EX203D).** When a tax rate rises, or goods become excise goods, the goods a business holds beyond its
 usual stock are taxed on the difference (Executive Regulation Art. 11, as amended by Cabinet Decision 108/2023). On
 the return of that month, **Stockpiling (EX203D)** takes each affected item (stock-tracked excise goods) with the day

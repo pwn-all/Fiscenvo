@@ -1755,3 +1755,37 @@ async fn a_stockpile_only_return_protects_the_item_and_opens_from_its_snapshot()
     assert_eq!(doc["figures"]["declarations"], filed["excise"]["declarations"]);
     assert_eq!(w.b.call("GET", &format!("{jan}/export?format=csv"), None).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn disclosure_recalculates_excess_and_never_takes_box_seven_below_zero() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let jan = format!("{}/filings/excise/2026-01-01", w.base);
+    w.b.ok("PUT", &jan, Some(json!({"adjustments":{"7":"1000"}}))).await;
+    let filed = w.file("2026-01", "2026-02-05").await;
+    assert_eq!(num(&filed["excise"]["carried_forward"]), d("1000"));
+    let path = format!("{jan}/disclosures");
+    let row =
+        |b: &str, amount: &str| json!({"aware_on":"2026-02-06","reason":"Correction","rows":[{"box":b,"vat":amount}]});
+    let up = w.b.ok("POST", &path, Some(row("3", "20000"))).await;
+    assert_eq!(num(&up["after"]["payable"]), d("19000"));
+    assert!(up["after"]["carried_forward"].is_null());
+    let submit = json!({"reference":"EX-01","submitted_on":"2026-02-10"});
+    let vd = format!("{}/disclosures/{}", w.base, up["id"].as_str().unwrap());
+    w.b.ok("POST", &format!("{vd}/approve"), None).await;
+    let saved = w.b.ok("POST", &format!("{vd}/submit"), Some(submit.clone())).await;
+    assert!(saved["after"]["carried_forward"].is_null());
+    let down = w.b.ok("POST", &path, Some(row("7", "19000.01"))).await;
+    assert_eq!(num(&down["after"]["carried_forward"]), d("0.01"));
+    assert_eq!(w.b.call("POST", &path, Some(row("7", "-1000.01"))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Two proposed corrections each fit separately. Recheck the latest submitted balance under the filing lock.
+    let mut paths = Vec::new();
+    for change in ["-600", "-1000"] {
+        let vd = w.b.ok("POST", &path, Some(row("7", change))).await;
+        let vd = format!("{}/disclosures/{}", w.base, vd["id"].as_str().unwrap());
+        w.b.ok("POST", &format!("{vd}/approve"), None).await;
+        paths.push(format!("{vd}/submit"));
+    }
+    w.b.ok("POST", &paths[0], Some(submit.clone())).await;
+    assert_eq!(w.b.call("POST", &paths[1], Some(submit)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(w.period("2026-01").await["excise"], filed["excise"]);
+}
