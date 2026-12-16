@@ -80,6 +80,13 @@ pub fn test_config(url: String) -> Config {
     }
 }
 
+/// Some test companies run through several future tax years to exercise rules
+/// with a future effective date. Advance only their tax reporting clock.
+pub fn later_filings(mut state: fiscenvo::AppState) -> fiscenvo::AppState {
+    state.filing_day = || fiscenvo::filings::today() + time::Duration::days(4 * 365);
+    state
+}
+
 /// A simulated browser: its own device key, fingerprint and cookie jar. A clone is a second tab of the
 /// same session.
 #[derive(Clone)]

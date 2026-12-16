@@ -2236,6 +2236,7 @@ async fn ensure_recovery_unlocked(
     let entries = |register: &[Asset]| -> BTreeMap<(Date, String), usize> {
         let (disposals, capital) = (disposals(register), capital(register, expenses));
         let docs = |capital| crate::recovery::Docs {
+            assigned: None,
             invoices: invoices.iter().collect(),
             expenses,
             disposals: &disposals,
@@ -2243,7 +2244,7 @@ async fn ensure_recovery_unlocked(
             income: &income,
         };
         let mut out = BTreeMap::new();
-        for p in crate::recovery::postings(&s, &cal, &docs(&capital), crate::filings::today()) {
+        for p in crate::recovery::postings(&s, &cal, &docs(&capital), (st.filing_day)()) {
             *out.entry((p.date, format!("{:?}", p.lines))).or_insert(0) += 1;
         }
         // shortcut: a year used for both is worked out at the company's own percentage, not the group's; one that stays
@@ -2688,6 +2689,7 @@ pub(crate) async fn insert_journal_in(
 
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
+    filing_day: Date,
     residual: crate::recovery::Residual,
     /// `residual` is a VAT group return's (`InGroup`).
     group: bool,
@@ -2746,6 +2748,7 @@ pub(crate) async fn sources_in_group(
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
+        filing_day: (st.filing_day)(),
         residual: Default::default(),
         group: false,
         closed_capital_vat,
@@ -2820,6 +2823,7 @@ async fn residual_of(
 ) -> AppResult<crate::recovery::Residual> {
     let sales = disposals(&assets(stored, expenses));
     let docs = crate::recovery::Docs {
+        assigned: None,
         invoices: invoices.iter().filter(|i| crate::filings::in_returns(i)).collect(),
         expenses,
         disposals: &sales,
@@ -2835,6 +2839,7 @@ fn register(src: &Sources) -> Vec<Asset> {
     let Some((cal, s, income)) = src.recovery.as_deref() else { return list };
     let sales = disposals(&list);
     let docs = crate::recovery::Docs {
+        assigned: None,
         invoices: src.invoices.iter().collect(),
         expenses: &src.expenses,
         disposals: &sales,
@@ -2916,6 +2921,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         let (disposals, capital) = (disposals(&register), capital(&register, &src.expenses));
         let invoices = src.invoices.iter().collect();
         let docs = crate::recovery::Docs {
+            assigned: Some(&src.residual),
             invoices,
             expenses: &src.expenses,
             disposals: &disposals,
@@ -2926,7 +2932,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             s,
             cal,
             &docs,
-            crate::filings::today(),
+            src.filing_day,
             &capitalised,
             &src.residual,
             src.group,
@@ -6252,6 +6258,7 @@ mod tests {
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
+            filing_day: crate::filings::today(),
             residual: Default::default(),
             group: false,
             closed_capital_vat: BTreeMap::new(),

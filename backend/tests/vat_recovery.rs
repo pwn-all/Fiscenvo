@@ -29,7 +29,7 @@ async fn setup_keyed() -> Option<(Browser, String, String)> {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
     owner.register("Aisha Owner", &format!("owner-{run}@falcon.ae"), PW).await;
@@ -2361,4 +2361,43 @@ async fn cash_books_recognize_input_vat_when_a_transfer_releases_it() {
     assert_eq!(balance(&mut b, &base, "1300", "2027-04-04").await, dec("6000"));
     let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
     assert_eq!(vat_box(&ret, "9").2, "6000");
+}
+
+#[tokio::test]
+async fn released_residual_input_enters_the_years_wash_up() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    post(&mut b, &base, purchase("2027-04-01", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2027-04-02", "1000", "50", "exempt", json!({}))).await;
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-04-03",
+            "120000",
+            "6000",
+            "residual",
+            json!({
+        "document_number":"B-1","due_date":"2027-06-30","intended_payment_method":"cash"}),
+        ),
+    )
+    .await;
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{id}/payments"),
+        Some(json!({
+        "date":"2027-07-10","amount":"126000","method":"bank_transfer"})),
+    )
+    .await;
+    post(&mut b, &base, purchase("2027-08-01", "2000", "100", "exempt", json!({}))).await;
+    let released = b.ok("GET", &format!("{base}/filings/vat/2027-07-01"), None).await;
+    assert_eq!(vat_box(&released, "9").2, "3000");
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2028-04-01"), None).await;
+    let w = &ret["vat"]["recovery"]["annual"];
+    assert_eq!(
+        [&w["percent"], &w["recovered"], &w["recoverable"], &w["adjustment"]].map(n),
+        ["25", "3000", "1500", "-1500"]
+    );
+    assert_eq!(vat_box(&ret, "9").2, "-1500");
+    assert_eq!(ret["vat_accounts"]["ok"], true);
 }

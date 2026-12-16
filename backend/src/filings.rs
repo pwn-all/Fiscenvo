@@ -1034,11 +1034,26 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
         e.deferral = windows.get(&e.id).copied();
     }
     let invoices = inp.invoices.iter().chain(&inp.others).collect();
-    let docs =
-        recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital, income: &income };
-    inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
-    let history = recovery::Docs { expenses: &inp.history, ..docs };
+    // A cash-blocked purchase may first be claimed in a later tax year.
+    expenses.extend(
+        inp.history
+            .iter()
+            .filter(|e| {
+                e.data.tax_point().is_some_and(|d| d < from) && e.data.cash_released_on().is_some_and(|d| d >= from)
+            })
+            .cloned(),
+    );
+    let history = recovery::Docs {
+        assigned: None,
+        invoices,
+        expenses: &inp.history,
+        disposals: &disposals,
+        capital: &capital,
+        income: &income,
+    };
     inp.residual = Box::pin(residual_bills(st, ctx, &s, &cal, &history)).await?;
+    let docs = recovery::Docs { assigned: Some(&inp.residual), expenses: &expenses, ..history };
+    inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     // A member that left its VAT group keeps its share of the group's later wash-up (`vat_group::Share::left`): its books
     // post it on the day the group's return reports it, which this return does not (so it is in `entered`).
     let r = &inp.residual;
@@ -3482,14 +3497,14 @@ async fn group_inputs(
     for e in &mut expenses {
         e.deferral = deferred.get(&e.id).copied();
     }
-    let docs = recovery::Docs {
+    let mut docs = recovery::Docs {
+        assigned: None,
         invoices: all.invoices.iter().chain(&all.others).collect(),
         expenses: &expenses,
         disposals: &disposals,
         capital: &capital,
         income: &income,
     };
-    all.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     // Purchases of the membership take the group's allocation (Art. 55(7) over the pooled documents).
     if let Some((frozen, filed)) = Box::pin(returned(st, ctx, &cal, &all.history)).await? {
         for (id, amounts) in recovery::residual_bills(&s, &cal, &docs, &frozen).recovered {
@@ -3499,6 +3514,8 @@ async fn group_inputs(
         let reports = |e: &StoredExpense, d: Date| owner.get(&e.id).is_some_and(|m| m.covers(d));
         flag_legacy(&cal, &all.history, &filed, &mut all.residual, reports);
     }
+    docs.assigned = Some(&all.residual);
+    all.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     // The yearly adjustments the return reports, shared over the members' purchases and assets: their books post the
     // group's figures (`recovery::postings_net_of_assets`), so the reconciliation finds nothing left to explain.
     let adjustments = recovery::group_adjustments(&s, &cal, &docs, p.start, p.end);

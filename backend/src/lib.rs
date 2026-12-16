@@ -145,6 +145,8 @@ pub struct AppState {
     /// Client for admin-configured ASP endpoints (public addresses only).
     pub asp_http: reqwest::Client,
     pub guard: Arc<auth::Guard>,
+    /// UAE calendar day for VAT adjustments and filing deadlines.
+    pub filing_day: fn() -> time::Date,
     pub mailer: Option<Arc<mail::Mailer>>,
 }
 
@@ -160,6 +162,7 @@ impl AppState {
         Self {
             guard: Arc::new(auth::Guard::new(db.clone())),
             db,
+            filing_day: filings::today,
             mailer: mail::Mailer::from_config(cfg.smtp_url.as_deref(), &cfg.mail_from, cfg.cookie_secure).map(Arc::new),
             asp_http: asp::client(cfg.allow_insecure_asp),
             cfg: Arc::new(cfg),

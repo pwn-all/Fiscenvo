@@ -297,6 +297,9 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
   in the return covering 1 October. Paying the full bill restores AED 25. For a VAT group, the original group
   percentage applies; a bill from before the company joined keeps what its own return recovered, and the group's
   return takes that back or recovers it again. The annual wash-up still covers all residual input tax for the year.
+  A bill excluded under the cash limit enters the wash-up in the year of release. The calculation
+  compares its final share with the amount allocated at the original period's percentage, including
+  allocations frozen by approval or made by a VAT group.
 - A tax invoice received after the six months already ended is recovered and taken back in the same return.
 - The due date is the bill's (`due_date`; a bill saved to pay later without one is due on the supplier's payment
   terms, else on its date). Payments are every one recorded on the bill: bank lines, payment batches, by hand, and a
