@@ -178,8 +178,10 @@ note? }] }`, B077): a loan's principal and interest, a settlement's sales and fe
 are in the line's currency, positive, and must add up to it (`422 lines: allocations_must_equal_amount`); each income
 part has its own VAT treatment (exempt, zero-rated, out of scope) and reaches the VAT return and the FTA Audit File on
 its own (`part` numbers the lines). Transfers and marketplace payouts stay whole-line (`422 lines.N.account:
-transfer`). One entry posts the line: the bank side for the whole, each account its share in AED, the last taking the
-rounding.
+transfer`). One entry posts the total to the bank and each share to its account in AED. The last share normally
+takes the rounding. If that would reverse its sign, larger shares absorb the difference without crossing zero.
+The VAT return and audit file use these same shares. Earlier entries retain their original rounding. Correct a
+split in an open period by undoing it and posting the allocation again.
 
 ## Cash floats and entries by hand
 

@@ -161,6 +161,8 @@ pub(crate) struct TxData {
     /// then `None`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     splits: Vec<Split>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_split_signs: bool,
     /// What a match posted to an account because the documents it names do not add up to the line (B077: bank charges
     /// a customer's bank took, a discount): signed as it moves this bank account, in the line's currency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,14 +225,44 @@ pub struct Income {
     pub einvoice_reason: Option<String>,
 }
 
-/// The AED of each part of a line worth `total` AED, in the line's currency at `rate`: each part rounded, the last
-/// takes what the rounding leaves so they add up to the line's posting.
+/// Round each share at the posting rate. Prefer the usual last share for the residual,
+/// unless that would turn a credit into a debit or vice versa.
 fn parts_aed(parts: &[Decimal], rate: Decimal, total: Decimal) -> Vec<Decimal> {
-    let mut out: Vec<Decimal> = parts.iter().map(|p| round2(*p * rate)).collect();
-    if let Some(last) = out.len().checked_sub(1) {
-        out[last] = total - out[..last].iter().sum::<Decimal>();
+    let mut out: Vec<_> = parts.iter().map(|p| round2(*p * rate)).collect();
+    let Some(last) = out.len().checked_sub(1) else { return out };
+    let mut residual = total - out.iter().sum::<Decimal>();
+    let same_sign = |i: usize, x: Decimal| x.is_zero() || x.is_sign_negative() == parts[i].is_sign_negative();
+    if same_sign(last, out[last] + residual) {
+        out[last] += residual;
+    } else {
+        // Several shares can each round up to one fils. Absorb as much as possible in the
+        // largest one, then the next, without crossing zero.
+        let mut order: Vec<_> = (0..parts.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(parts[i].abs()));
+        for i in order {
+            if same_sign(i, out[i] + residual) {
+                out[i] += residual;
+                break;
+            }
+            residual += out[i];
+            out[i] = Decimal::ZERO;
+        }
     }
     out
+}
+
+impl TxData {
+    /// Earlier splits retain the rounding already used in closed books, returns and audit files.
+    fn shares_aed(&self, parts: &[Decimal], rate: Decimal, total: Decimal) -> Vec<Decimal> {
+        if self.keep_split_signs {
+            return parts_aed(parts, rate, total);
+        }
+        let mut shares: Vec<_> = parts.iter().map(|p| round2(*p * rate)).collect();
+        if let Some(last) = shares.len().checked_sub(1) {
+            shares[last] = total - shares[..last].iter().sum::<Decimal>();
+        }
+        shares
+    }
 }
 
 /// Every line categorised to an income account (`Income`), for the VAT return, the FTA Audit File and the
@@ -244,7 +276,7 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
         let Some(a) = accounts.get(&t.account_id) else { continue };
         let parts = t.data.parts();
         let total = round2(t.data.amount.abs() * t.rate(a));
-        let aed = parts_aed(&parts.iter().map(|p| p.1).collect::<Vec<_>>(), t.rate(a), total);
+        let aed = t.data.shares_aed(&parts.iter().map(|p| p.1).collect::<Vec<_>>(), t.rate(a), total);
         let mut n = 0;
         for ((code, _, vat), aed) in parts.iter().zip(aed) {
             if !is_income(code, &custom) {
@@ -4488,6 +4520,7 @@ async fn categorise_tx(
         (t.data.account, t.data.vat, t.data.splits) = (None, None, splits);
         t.data.dims.clear();
     }
+    t.data.keep_split_signs = !single;
     t.data.einvoice_reason = reason;
     t.data.rate = own.filter(|a| a.currency != AED).map(AccountData::rate);
     if !single || code != acct::MARKETPLACE {
@@ -5699,7 +5732,7 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
         }
         // A line split across accounts (B077): one entry, each account its share, the last taking the rounding.
         if !t.data.splits.is_empty() {
-            let shares = parts_aed(&t.data.splits.iter().map(|x| x.amount).collect::<Vec<_>>(), t.rate(a), aed);
+            let shares = t.data.shares_aed(&t.data.splits.iter().map(|x| x.amount).collect::<Vec<_>>(), t.rate(a), aed);
             let incoming = t.data.amount > Decimal::ZERO;
             let mut lines = vec![if incoming {
                 PostLine::debit(&a.ledger_code, aed)
@@ -6459,6 +6492,23 @@ mod tests {
 
     /// B077: a split line posts one balanced entry, each account its share (the last taking the rounding); a match's
     /// difference posts against the bank on its own.
+    #[test]
+    fn foreign_splits_keep_the_sign_of_each_share() {
+        let mut parts = vec![d("1000.12"); 6];
+        parts.push(d("0.20"));
+        let shares = parts_aed(&parts, d("0.0441"), d("264.64"));
+        assert!(shares.iter().all(|x| *x >= Decimal::ZERO), "{shares:?}");
+        assert_eq!(shares[6], d("0.01"));
+        assert_eq!(shares.iter().sum::<Decimal>(), d("264.64"));
+        // Eight tiny shares can round up to eight fils when only four arrived.
+        let tiny = parts_aed(&[d("0.01"); 8], d("0.5"), d("0.04"));
+        assert!(tiny.iter().all(|x| *x >= Decimal::ZERO));
+        assert_eq!(tiny.iter().sum::<Decimal>(), d("0.04"));
+        // A genuine adjustment against the line still reduces the total.
+        let negative = parts_aed(&[d("10"), d("-0.50")], d("4.1"), d("38.95"));
+        assert_eq!(negative, [d("41"), d("-2.05")]);
+    }
+
     #[test]
     fn split_lines_and_differences_post_balanced() {
         let a = Uuid::from_u128(10);
