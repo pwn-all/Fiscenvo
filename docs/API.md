@@ -1893,7 +1893,8 @@ above_approved`: above what was approved, or requested while undecided); a refun
 what was approved (undecided: requested) is paid, `decided` or `submitted` before. `kind`: `vat`, `excise`, `ct`.
 `on_date` not after today; `amount` 0.01 to 10¹² (0 allowed for a decision); `reference` at most 60 characters. A
 `payment` (money out) or `refund_paid` (money in) may name the bank line it was, categorised to 2100, 2150 or 2600 for
-that tax, of the same amount in AED (`422 bank_tx_id: invalid | amount_mismatch`, `409 already_linked`). Categorising
+that tax, of the same amount in AED. A reset or change to the categorisation is checked under the bank line
+lock (`422 bank_tx_id: invalid | amount_mismatch`, `409 already_linked`). Categorising
 a money-out line to one of those accounts with `tax_period` (`POST /bank/transactions/:id/categorise {account,
 tax_period}`, the return's first day) records its payment in the same transaction (`422 tax_period: invalid |
 not_filed`); resetting or categorising the line again removes it. Audited `tax_account.entry_added` and

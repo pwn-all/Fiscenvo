@@ -3801,3 +3801,53 @@ async fn a_request_cannot_be_removed_while_its_payment_is_posting() {
         .unwrap_err();
     assert!(failure.as_database_error().unwrap().is_foreign_key_violation());
 }
+
+#[tokio::test]
+async fn a_bank_reset_queued_first_prevents_a_stale_fta_payment() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-01-10", None, "20000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let account = b
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               20/05/2026;FTA VAT PAYMENT;VATP;1000.00;;1000.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({ "content": csv, "filename": "s" })),
+    )
+    .await;
+    let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let line = id(&lines["items"][0]);
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(json!({ "account": "2100" }))).await;
+    let mut payment = vat_entry("payment", "1000", "2026-05-20");
+    payment["bank_tx_id"] = json!(line);
+    payment["period_start"] = json!("2026-01-01");
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut held = db.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM bank_transactions WHERE id=$1::uuid FOR UPDATE")
+            .bind(&line)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+    let mut other = b.clone();
+    let reset = async { b.ok("POST", &format!("{base}/bank/transactions/{line}/reset"), None).await };
+    let add = async {
+        account_writers_queued(&db, blocker, 1).await;
+        other.call("POST", &format!("{base}/tax-account/entries"), Some(payment)).await
+    };
+    let release = async {
+        account_writers_queued(&db, blocker, 2).await;
+        held.commit().await.unwrap()
+    };
+    let (_, posted, _) = tokio::join!(reset, add, release);
+    assert_eq!(refused(posted, "bank_tx_id").1.as_deref(), Some("invalid"));
+    let a = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    assert_eq!(a["outstanding"]["vat"], "1000.00");
+}

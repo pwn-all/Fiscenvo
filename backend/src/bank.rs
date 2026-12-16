@@ -2020,15 +2020,27 @@ pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
 
 /// A line categorised to `account` (a tax payable account: `tax_account`), its amount in AED, signed (money in
 /// positive); `422 bank_tx_id: invalid` for any other line.
-pub(crate) async fn tax_line(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: &str) -> AppResult<Decimal> {
-    let t = match load_tx(st, ctx, id).await {
-        Err(AppError::Api { code: "not_found", .. }) => return Err(AppError::field("bank_tx_id", "invalid")),
-        other => other?,
-    };
-    if t.data.account.as_deref() != Some(account) {
+pub(crate) async fn tax_line(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    account: &str,
+) -> AppResult<Decimal> {
+    let row = sqlx::query(
+        "SELECT t.id, t.account_id, t.import_id, t.date, t.data, t.provisional, t.updated_at, a.data AS account_data \
+         FROM bank_transactions t JOIN bank_accounts a ON a.id=t.account_id AND a.company_id=t.company_id \
+         WHERE t.id=$1 AND t.company_id=$2 AND t.voided_at IS NULL AND t.status='categorised' FOR UPDATE OF t",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::field("bank_tx_id", "invalid"))?;
+    let t = decode_tx(ctx, &row)?;
+    if t.data.status() != "categorised" || !t.data.splits.is_empty() || t.data.account.as_deref() != Some(account) {
         return Err(AppError::field("bank_tx_id", "invalid"));
     }
-    let a = load_account(st, ctx, t.account_id).await?;
+    let a = open_doc(&ctx.dek, "bank_accounts", t.account_id, row.get::<Vec<u8>, _>("account_data").as_slice())?;
     Ok(round2(t.data.amount * t.rate(&a)))
 }
 

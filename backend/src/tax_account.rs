@@ -929,6 +929,17 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
     e.finish()?;
     let on = on.expect("validated");
     let mut tx = ctx.begin(&st.db).await?;
+    // Same order as bank reset and categorisation: lock the line first,
+    // then the FTA account. Keep both until the payment is committed.
+    if let Some(line) = req.bank_tx_id {
+        if !matches!(req.entry.as_str(), "payment" | "refund_paid") {
+            return Err(AppError::field("bank_tx_id", "invalid"));
+        }
+        let amount = crate::bank::tax_line(&mut tx, &ctx, line, payable_account(&req.kind)).await?;
+        if (amount > Decimal::ZERO) != (req.entry == "refund_paid") || amount.abs() != round2(req.amount) {
+            return Err(AppError::field("bank_tx_id", "amount_mismatch"));
+        }
+    }
     lock_account(&mut tx, ctx.id).await?;
     let entries = load_tx(&mut tx, ctx.id).await?;
     let acc = compute(&entries, on);
@@ -1008,14 +1019,6 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
         }
     }
     if let Some(line) = req.bank_tx_id {
-        let money_in = new.entry == "refund_paid";
-        if !matches!(new.entry, "payment" | "refund_paid") {
-            return Err(AppError::field("bank_tx_id", "invalid"));
-        }
-        let amount = crate::bank::tax_line(&st, &ctx, line, payable_account(kind)).await?;
-        if (amount > Decimal::ZERO) != money_in || amount.abs() != round2(req.amount) {
-            return Err(AppError::field("bank_tx_id", "amount_mismatch"));
-        }
         let linked: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE bank_tx_id = $1)")
                 .bind(line)
