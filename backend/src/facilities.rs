@@ -63,9 +63,16 @@ pub struct Ref {
     pub part: String,
 }
 
+fn legacy_periods() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct FacilityData {
+    /// Existing facilities keep their original schedules and closed accruals.
+    #[serde(default = "legacy_periods")]
+    legacy_periods: bool,
     pub name: String,
     /// The bank (a received guarantee: the bank that issued it).
     pub bank: String,
@@ -373,12 +380,20 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         return t.schedule.clone();
     }
     let rate = t.rate / Decimal::ONE_HUNDRED;
-    let interest = |owed: Decimal, from: Date, to: Date, months: u32| {
-        round2(match t.day_count.as_str() {
-            "act/360" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(360),
-            "act/365" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(365),
-            _ => owed * rate * Decimal::from(months) / Decimal::from(12),
-        })
+    // 30/360 counts a regular month as 30 days, including one ending on the last day
+    // of February. Only a short final period needs a fraction of a month.
+    let period = |from: Date, to: Date, months: u32, regular: bool| {
+        let days = Decimal::from((to - from).whole_days());
+        match t.day_count.as_str() {
+            "act/360" => (days, Decimal::from(360)),
+            "act/365" => (days, Decimal::from(365)),
+            _ if d.legacy_periods || regular => (Decimal::from(months), Decimal::from(12)),
+            _ => {
+                let months = (to.year() - from.year()) * 12 + to.month() as i32 - from.month() as i32;
+                let days = 30 * months + i32::from(to.day().min(30)) - i32::from(from.day().min(30));
+                (Decimal::from(days), Decimal::from(360))
+            }
+        }
     };
     let principal = d.amount;
     if t.method == "bullet" {
@@ -386,7 +401,11 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         return vec![Instalment {
             date: end.to_string(),
             principal,
-            interest: interest(principal, start, end, months),
+            interest: {
+                let (units, year) =
+                    period(start, end, months, crate::expenses::add_months(start, months as i32) == end);
+                round2(principal * rate * units / year)
+            },
         }];
     }
     let every = t.every.max(1);
@@ -402,21 +421,33 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
         k += 1;
     }
     let n = dates.len();
-    // Discount one payment at a time instead of raising (1 + r) to n.
-    // The present value stays between 1/2 and n for validated rates, even
-    // when a century of annual payments at 100% would overflow the growth factor.
+    // Discount backwards. A stub at maturity has its own discount factor, and even a
+    // century of annual payments at 100% never needs an unbounded growth factor.
+    let periods: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, &to)| {
+            let from = if i == 0 { start } else { dates[i - 1] };
+            let regular = crate::expenses::add_months(start, ((i + 1) as u32 * every) as i32) == to;
+            period(from, to, every, regular)
+        })
+        .collect();
     let equal = t.method == "equal";
     let payment = if equal || rate.is_zero() {
         round2(principal / Decimal::from(n))
     } else {
-        let factor = Decimal::ONE + rate * Decimal::from(every) / Decimal::from(12);
-        let value = (0..n).try_fold(Decimal::ZERO, |pv, _| pv.checked_add(Decimal::ONE)?.checked_div(factor));
+        let value = periods.iter().rev().try_fold(Decimal::ZERO, |pv, &(units, year)| {
+            let r =
+                if d.legacy_periods { rate * Decimal::from(every) / Decimal::from(12) } else { rate * units / year };
+            pv.checked_add(Decimal::ONE)?.checked_div(Decimal::ONE + r)
+        });
         let Some(payment) = value.and_then(|pv| principal.checked_div(pv)) else { return Vec::new() };
         round2(payment)
     };
-    let (mut owed, mut from, mut out) = (principal, start, Vec::with_capacity(n));
+    let (mut owed, mut out) = (principal, Vec::with_capacity(n));
     for (i, due) in dates.into_iter().enumerate() {
-        let i_k = interest(owed, from, due, every);
+        let (units, year) = periods[i];
+        let i_k = round2(owed * rate * units / year);
         let p_k = if i + 1 == n {
             owed
         } else if equal {
@@ -425,7 +456,7 @@ pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
             (payment - i_k).clamp(Decimal::ZERO, owed)
         };
         out.push(Instalment { date: due.to_string(), principal: p_k, interest: i_k });
-        (owed, from) = (owed - p_k, due);
+        owed -= p_k;
     }
     out
 }
@@ -991,6 +1022,7 @@ async fn validate(
 fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, on: Date) -> Value {
     let d = &f.data;
     let mut j = json!(d);
+    j.as_object_mut().expect("facility object").remove("legacy_periods");
     (j["id"], j["kind"], j["status"]) = (json!(f.id), json!(f.kind), json!(if closed(f) { "closed" } else { "open" }));
     j["expiry"] = json!(expiry(d).map(|x| x.to_string()));
     j["margin_held"] = json!(margin_held(f, m));
@@ -1063,6 +1095,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<F
     ctx.require(Role::Accountant)?;
     let mut data = req.data;
     data.events = Vec::new();
+    data.legacy_periods = false;
     validate(&st, &ctx, &req.kind, &mut data, None).await?;
     // A loan's interest accrues from its start: none of it may land in a closed period.
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
@@ -1104,6 +1137,7 @@ async fn update_held(
     let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
     let terms =
         |d: &FacilityData| (d.amount, d.start.clone(), d.expiry.clone(), d.loan.clone(), d.currency.clone(), d.rate);
+    data.legacy_periods = old.data.legacy_periods && terms(&data) == terms(&old.data);
     if terms(&data) != terms(&old.data) {
         if !m.lines.is_empty() || !m.drawn.is_zero() {
             return Err(AppError::field("amount", "terms_locked"));
@@ -1622,6 +1656,27 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn short_final_period_uses_its_own_interest_and_discount() {
+        let terms = |method| loan("120000", "2026-01-01", "2026-05-01", "12", method, 3, "30/360");
+        let mut existing = terms("equal");
+        existing.legacy_periods = true;
+        let mut stored = serde_json::to_value(existing).unwrap();
+        stored.as_object_mut().unwrap().remove("legacy_periods");
+        let retained: FacilityData = serde_json::from_value(stored).unwrap();
+        assert_eq!(schedule(&retained)[1].interest, d("1800"));
+        let equal = schedule(&terms("equal"));
+        assert_eq!((equal[0].interest, equal[1].interest), (d("3600"), d("600")));
+        let annuity = schedule(&terms("annuity"));
+        assert_eq!(annuity[0].principal + annuity[0].interest, d("62107.46"));
+        assert_eq!(annuity[1].interest, d("614.93"));
+        assert_eq!(annuity[1].principal + annuity[1].interest, d("62107.47"));
+        let stub = schedule(&loan("120000", "2026-04-01", "2026-04-16", "12", "bullet", 0, "30/360"));
+        assert_eq!(stub[0].interest, d("600"));
+        let regular = schedule(&loan("120000", "2026-01-31", "2026-02-28", "12", "equal", 1, "30/360"));
+        assert_eq!(regular[0].interest, d("1200"));
     }
 
     /// B082 (1): a 120,000 annuity at 6% over 12 months repays the principal in 12 equal instalments of 10,327.97, the

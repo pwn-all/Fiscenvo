@@ -21,13 +21,16 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
 
 ## Loans
 
-- **Schedule.** `annuity` (equal instalments: the payment of the nominal rate of a period, rounded; each period's
-  interest by its own day count; the last instalment takes what is left), `equal` (equal principal, the last taking the
+- **Schedule.** `annuity` (equal instalments calculated by discounting each payment with that period’s day count, with the last instalment taking the rounding), `equal` (equal principal, the last taking the
   rounding), `bullet` (all at maturity: a trust receipt) or `custom` (the bank's schedule typed in: date, principal,
   interest; dated after the start, in order, the principal adding up to the loan; its last date is the maturity). Day
   count `30/360` (a twelfth of the yearly rate a month), `act/360` or `act/365`. Example: 120,000 at 6% over 12 months
   repays 10,327.97 a month. For long loans the annuity uses the present value of the payments, so even
   100 annual instalments at 100% fit. Equal principal divides the amount directly by the number of instalments.
+  A short final period uses only the time to maturity. For 30/360 a regular scheduled month is 30 days.
+  For a stub, month days above 30 count as 30. A loan of 120,000 at 12% with equal principal due on
+  1 April and 1 May after a 1 January draw costs 3,600 then 600 in interest. Existing contracts keep the
+  schedule used for their postings. New loans and eligible changes to loan terms use the new calculation.
 - **Interest accrued** (accrual basis, IAS 23): each instalment's interest over its period by days, a share at each
   month end in it and the rest on its due date (`ledger::spread`): Dr 7150 Interest expense, Cr 2620 Accrued interest
   (`source: "facility"`). Nothing accrues after the loan is repaid in full. Interest accrues from the start date by the
