@@ -474,7 +474,13 @@ pub fn emptiness_sql() -> String {
         .filter(|(t, _)| !is_default(t))
         .map(|(t, _)| format!("NOT EXISTS (SELECT 1 FROM {t} WHERE {})", scope(t)))
         .collect();
-    format!("SELECT {}", checks.join(" AND "))
+    // First use generates one unmodified main location. A second location or
+    // edits to that main location are company records, even with no stock yet.
+    format!(
+        "SELECT NOT EXISTS (SELECT 1 FROM stock_locations WHERE company_id = $1 \
+         AND (NOT main OR updated_at <> created_at)) AND {}",
+        checks.join(" AND ")
+    )
 }
 
 pub async fn is_empty(db: &PgPool, company: Uuid) -> AppResult<bool> {

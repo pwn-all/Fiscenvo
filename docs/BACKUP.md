@@ -173,7 +173,9 @@ cannot change a restored filing (Cabinet Decision 74 of 2023, Articles 2 and 4).
 there, and every row of the backup comes back as it was, without the duplicate checks of manual entry and
 imports: two purchases with the same supplier and document number on different dates (a duplicate the user
 confirmed, FTA checklist 2.17) are both restored. Rows a new company gets on first use (module
-settings, the main stock location, deadline reminders sent) are replaced; its own history is kept.
+settings, the untouched main stock location and deadline reminders sent) are replaced. Its own
+history is kept. Adding a warehouse or editing the main location makes a company non-empty, even
+before any stock movement.
 References to people the restoring member shares no company with are cleared (for example who decided an
 approval, when that person is on another server or never worked with them): keeping any account the file
 names would let a file probe which accounts exist and show their names in the history.

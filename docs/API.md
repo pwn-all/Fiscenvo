@@ -2179,6 +2179,9 @@ type BackupJob = {
 };
 ```
 
+The `empty` check excludes the main stock location generated on first use. Editing it or
+adding another location makes `empty` false, even without stock movements.
+
 Restore takes an exclusive company lock before the final emptiness check. A posting that used
 the previous period locks may receive `409 period_locked`. Reload the restored books and
 check the posting date before retrying.

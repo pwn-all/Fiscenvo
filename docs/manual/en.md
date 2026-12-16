@@ -2651,6 +2651,7 @@ and check the mapping again.
 ### 11.2 Restoring from a backup
 
 A backup is restored into a **new, empty company**, never over a company in use.
+Leave the main stock location unchanged and add no warehouses until the restore has finished.
 
 1. Create a new company (it gets its own recovery key: keep it safe, 2.7).
 2. In the new company open **Settings → Import / Export** and find **Restore a full backup** (owner).

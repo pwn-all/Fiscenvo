@@ -339,6 +339,32 @@ async fn restore_excludes_postings_and_invalidates_old_period_checks() {
 }
 
 #[tokio::test]
+async fn restore_keeps_configured_warehouses() {
+    let Some((_, mut ceo)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut ceo).await;
+    for (name, edit_main) in [("Gulf Warehousing", false), ("Gulf Retail", true)] {
+        let dest = new_company(&mut ceo, name).await;
+        let path = format!("{dest}/stock/locations");
+        let main = ceo.ok("GET", &path, None).await["default_location_id"].as_str().unwrap().to_string();
+        let overview = format!("{dest}/backup");
+        assert_eq!(ceo.ok("GET", &overview, None).await["empty"], true);
+        let warehouse = json!({"name":"Deira", "code":"DR"});
+        if edit_main {
+            ceo.ok("PUT", &format!("{path}/{main}"), Some(warehouse)).await;
+        } else {
+            ceo.ok("POST", &path, Some(warehouse)).await;
+        }
+        assert_eq!(ceo.ok("GET", &overview, None).await["empty"], false, "configured location");
+        let job = restore(&mut ceo, &dest, &parts, ZIP_PW, false).await;
+        let run = format!("{dest}/backup/jobs/{}/run", job["id"].as_str().unwrap());
+        let (status, err) = ceo.call("POST", &run, Some(json!({"password":ZIP_PW,"dry_run":false}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("company_not_empty")));
+        let locations = ceo.ok("GET", &path, None).await;
+        assert!(locations["locations"].as_array().unwrap().iter().any(|l| l["name"] == "Deira"));
+    }
+}
+
+#[tokio::test]
 async fn full_backup_round_trip() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
