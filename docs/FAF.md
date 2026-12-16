@@ -219,6 +219,8 @@ the document's own currency are in the purchase and supply listings (`FCYCode`, 
 `VATFCY`), where Appendix 5 has them; its general ledger table has none (amounts in AED, `GLTCurrency`), so neither
 file adds them there. A
 correction of an earlier return has no document, party or product; income booked from a bank line has no party.
+For a foreign bank account each income part carries the account currency, its signed original
+amount and the AED amount posted. Reversals reduce both columns.
 
 ### Seal
 

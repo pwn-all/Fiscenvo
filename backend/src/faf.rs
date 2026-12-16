@@ -750,6 +750,7 @@ async fn build_for(
             reported_net += i.aed;
         }
         (s_net, s_count) = (s_net + i.aed, s_count + 1);
+        let foreign = i.currency != "AED";
         let id = i.id.to_string();
         let number = text(if i.reference.is_empty() { &id } else { &i.reference }, 50);
         listed.push(Listed { listing: "SUPP", number, line: i.part as usize, source: Some(i.id), invoice_line: None });
@@ -764,8 +765,8 @@ async fn build_for(
             money(Decimal::ZERO),
             code.into(),
             String::new(),
-            "XXX".into(),
-            money(Decimal::ZERO),
+            if foreign { text(&i.currency, 3) } else { "XXX".into() },
+            money(if foreign { i.amount } else { Decimal::ZERO }),
             money(Decimal::ZERO),
         ]);
     }

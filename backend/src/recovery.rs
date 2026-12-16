@@ -1975,6 +1975,8 @@ mod tests {
             einvoice_reason: None,
             date: day("2028-05-20"),
             aed: d(amount),
+            amount: d(amount),
+            currency: "AED".into(),
             treatment: treatment.into(),
             counterparty: String::new(),
             reference: String::new(),

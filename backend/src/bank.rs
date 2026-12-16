@@ -209,6 +209,9 @@ pub struct Income {
     pub known_on: Date,
     pub part: u32,
     pub date: Date,
+    /// Signed amount of just this part in the bank account currency (FAF Appendix 5).
+    pub amount: Decimal,
+    pub currency: String,
     pub aed: Decimal,
     pub treatment: String,
     pub counterparty: String,
@@ -241,7 +244,7 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
         let total = round2(t.data.amount.abs() * t.rate(a));
         let aed = parts_aed(&parts.iter().map(|p| p.1).collect::<Vec<_>>(), t.rate(a), total);
         let mut n = 0;
-        for ((code, _, vat), aed) in parts.iter().zip(aed) {
+        for ((code, amount, vat), aed) in parts.iter().zip(aed) {
             if !is_income(code, &custom) {
                 continue;
             }
@@ -252,6 +255,8 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
                 part: n,
                 date: t.date,
                 aed: if t.data.amount < Decimal::ZERO { -aed } else { aed },
+                amount: if t.data.amount < Decimal::ZERO { -*amount } else { *amount },
+                currency: a.currency.clone(),
                 treatment: vat.unwrap_or("exempt").to_string(),
                 counterparty: t.data.counterparty.clone().unwrap_or_default(),
                 reference: t.data.reference.clone().unwrap_or_default(),

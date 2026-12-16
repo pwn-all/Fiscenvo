@@ -3970,3 +3970,29 @@ async fn purchase_csv_keeps_customs_value_and_the_original_supply_date() {
     assert_eq!(field("permit_no"), Some("101-26-1234567"));
     assert_eq!(field("supply_date"), Some("2026-03-31"));
 }
+
+#[tokio::test]
+async fn faf_preserves_signed_foreign_income_parts_from_the_bank() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let bank = format!("{base}/bank");
+    let account = b
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"USD", "currency":"USD","exchange_rate":"3.6725"})))
+        .await;
+    let csv = "Transaction Date;Description;Ref No.;Debit;Credit\n\
+               10/02/2026;DEPOSIT INTEREST;I1;;100.00\n11/02/2026;REVERSAL;I2;51.00;\n";
+    b.ok("POST", &format!("{bank}/accounts/{}/import", id(&account)), Some(json!({"content":csv,"filename":"s"})))
+        .await;
+    let lines = b.ok("GET", &format!("{bank}/transactions"), None).await;
+    for t in lines["items"].as_array().unwrap() {
+        let data = if t["reference"] == "I1" {
+            json!({"account":"4100","vat":"exempt"})
+        } else {
+            json!({"lines":[{"account":"4100","amount":"50","vat":"exempt"},{"account":"6600","amount":"1"}]})
+        };
+        b.ok("POST", &format!("{bank}/transactions/{}/categorise", id(t)), Some(data)).await;
+    }
+    let file = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    let csv = file["content"].as_str().unwrap();
+    assert!(csv.contains(",I1,1,DEPOSIT INTEREST,367.25,0.00,EX,,USD,100.00,0.00"));
+    assert!(csv.contains(",I2,1,REVERSAL,-183.63,0.00,EX,,USD,-50.00,0.00"));
+}
