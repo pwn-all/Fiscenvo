@@ -557,6 +557,29 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
         .ok(
             "POST",
             &format!("/api/companies/{from}/ledger/accounts"),
+            Some(json!({"code":"1011","name":"Template asset","type":"asset"})),
+        )
+        .await;
+    for (name, balance) in [("First bank", "0"), ("Second bank", "5000")] {
+        owner
+            .ok(
+                "POST",
+                &format!("/api/companies/{to}/bank/accounts"),
+                Some(json!({"name":name,"opening_balance":balance,"opening_date":"2026-01-01"})),
+            )
+            .await;
+    }
+    // The opening statement balance also needs its entry in the books.
+    let journal = json!({"date":"2026-01-01","memo":"Savings opening","lines":[
+        {"account":"1011","debit":"5000"},{"account":"3000","credit":"5000"}]});
+    owner.ok("POST", &format!("/api/companies/{to}/ledger/journals"), Some(journal)).await;
+    let forecast = format!("/api/companies/{to}/ledger/reports/cash-forecast");
+    let opening = owner.ok("GET", &forecast, None).await["opening"].clone();
+    assert_eq!(opening.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap(), rust_decimal::Decimal::from(5000));
+    owner
+        .ok(
+            "POST",
+            &format!("/api/companies/{from}/ledger/accounts"),
             Some(json!({ "code": "6450", "name": "Insurance", "type": "expense" })),
         )
         .await;
@@ -605,6 +628,8 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     assert_eq!(welcome["active"], false, "a copied rule arrives switched off: {welcome}");
     let chart = owner.ok("GET", &format!("/api/companies/{to}/ledger/accounts"), None).await;
     assert_eq!(chart.as_array().unwrap().iter().filter(|a| a["code"] == "6450").count(), 1);
+    assert_eq!(owner.ok("GET", &forecast, None).await["opening"], opening);
+    assert!(chart.as_array().unwrap().iter().any(|a| a["code"] == "1011" && a["name"] == "Second bank"));
     owner
         .ok("POST", "/api/practice/template-copy", Some(json!({ "from": from, "to": to, "parts": ["accounts"] })))
         .await;
