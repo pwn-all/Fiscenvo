@@ -1349,6 +1349,10 @@ emailed to the invitee when SMTP is configured; it is still returned for copying
 
 ## Expenses (purchases, input VAT)
 
+The purchase linked to an issued self-billed document keeps its invoice details and XML. Changing those,
+deleting or reversing the purchase returns `409 self_billed_purchase`. Record payments, internal notes
+and cost allocations on the purchase. Correct the document through self-billing.
+
 ```ts
 type ExpenseTreatment =
   | "standard"        // 5% VAT charged by a UAE supplier on a tax invoice → box 9

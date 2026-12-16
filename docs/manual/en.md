@@ -736,7 +736,8 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   **Customers** (or create it from the editor) and enter the **date of the written self-billing
   agreement**; the supplier must have a TRN. Then go to **Invoices → Self-billed → New self-billed
   invoice**. The issued invoice is titled *Tax Invoice raised by buyer*, numbered `SB-…`, and booked at
-  once as a purchase with its input VAT: record its payment on that expense (**Open the purchase**).
+  once as a purchase with its input VAT. Record payments and allocate costs in **Open the purchase**.
+  Its XML and invoice details stay linked. Correct the refused document or issue a self-billed credit note.
 - **Self-billed credit notes** (you, the buyer, issue your supplier's tax credit note, under the same
   written agreement). Open the issued self-billed invoice and choose **Create self-billed credit note**.
   Change the lines to the amounts you are crediting, choose the reason as for any credit note (4.5) and

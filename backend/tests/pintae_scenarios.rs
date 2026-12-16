@@ -336,6 +336,25 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
         (num(&e["net_amount"]), num(&e["vat_amount"]), e["treatment"].as_str()),
         (dec("12000"), dec("600"), Some("standard"))
     );
+    // Coding and payment are local. Fiscal corrections belong to the self-billed document.
+    let purchase = format!("{base}/expenses/{expense_id}");
+    let mut edit = e.clone();
+    edit["notes"] = json!("Assigned to the main workshop");
+    let mut edit = ceo.ok("PUT", &purchase, Some(edit)).await;
+    edit["supplier_trn"] = json!("100765432200003");
+    for (method, path, body) in [
+        ("DELETE", purchase.clone(), None),
+        ("PUT", purchase.clone(), Some(edit)),
+        ("PUT", format!("{purchase}/attachment"), Some(json!({"file":null}))),
+        ("POST", format!("{purchase}/reverse"), Some(json!({}))),
+    ] {
+        let (status, err) = ceo.call(method, &path, body).await;
+        assert_eq!(
+            (status, err["error"].as_str()),
+            (StatusCode::CONFLICT, Some("self_billed_purchase")),
+            "{method} {path}"
+        );
+    }
     let sales = ceo.ok("GET", &format!("{base}/invoices"), None).await;
     assert!(sales.as_array().unwrap().iter().all(|i| i["id"] != json!(id)), "not a sale");
     let own = ceo.ok("GET", &format!("{base}/invoices?kind=self_billed"), None).await;

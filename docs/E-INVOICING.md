@@ -391,7 +391,8 @@ e-invoicing system.
   supplier e-invoice is converted ([INBOUND.md](INBOUND.md)), with the XML attached: input VAT (box 9),
   the payable and the expense category suggested from the lines. Unpaid amounts become open bills due on the
   invoice due date. Issuing the document moves no bank funds. Pay it and change its category on that
-  expense (*Open the purchase*). Self-billed invoices never appear among sales, receivables, payment
+  expense (*Open the purchase*). Keep the purchase and its XML together. To change the supplier or amounts,
+  correct the refused document or issue a self-billed credit note. Self-billed invoices never appear among sales, receivables, payment
   links, the customer portal or the sales VAT boxes.
 - PDF and print are headed by the supplier, billed to us, titled **Tax Invoice raised by buyer** /
   فاتورة ضريبية صادرة عن المشتري.

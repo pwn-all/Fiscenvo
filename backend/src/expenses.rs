@@ -2067,8 +2067,15 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
 // Notes, cost allocations and internal tags do not change what was bought.
 fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
     a.supplier_id == b.supplier_id
-        && a.supplier_country == b.supplier_country
         && a.supplier_office == b.supplier_office
+        && a.payment_method == b.payment_method
+        && a.intended_payment_method == b.intended_payment_method
+        && a.paid_account == b.paid_account
+        && same_invoice_fields(a, b)
+}
+
+fn same_invoice_fields(a: &ExpenseData, b: &ExpenseData) -> bool {
+    a.supplier_country == b.supplier_country
         && a.date == b.date
         && a.document_number == b.document_number
         && a.description == b.description
@@ -2080,9 +2087,6 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
         && a.credit_note == b.credit_note
         && a.debit_note == b.debit_note
         && a.due_date == b.due_date
-        && a.payment_method == b.payment_method
-        && a.intended_payment_method == b.intended_payment_method
-        && a.paid_account == b.paid_account
         && a.lines.len() == b.lines.len()
         && a.lines.iter().zip(&b.lines).all(|(x, y)| {
             x.description == y.description
@@ -2090,6 +2094,18 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
                 && x.vat_amount == y.vat_amount
                 && x.treatment == y.treatment
         })
+}
+
+// An issued buyer-created invoice and its purchase are one record (Executive Regulation
+// Arts. 59(9), 60(4)). Correct the document itself, or issue its linked credit note.
+async fn ensure_independent(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    if crate::invoices::self_billed_expenses(st, ctx).await?.contains(&id) {
+        return Err(AppError::conflict(
+            "self_billed_purchase",
+            "Correct the linked self-billed document or issue a self-billed credit note",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn update(
@@ -2115,6 +2131,16 @@ pub async fn update(
         data.paid_at = e.data.paid_at.clone();
     }
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    if !same_invoice_fields(&e.data, &data)
+        || data.supplier_name != e.data.supplier_name
+        || data.supplier_trn != e.data.supplier_trn
+        || data.original_document != e.data.original_document
+        || data.received_on != e.data.received_on
+        || data.customs_release != e.data.customs_release
+        || data.category == "supplier_advance"
+    {
+        ensure_independent(&st, &ctx, id).await?;
+    }
     // A posted purchase under "adjusting entries only" keeps its dimensions as posted (B115): not filled again from
     // today's defaults, compared as sent below.
     let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
@@ -3223,6 +3249,7 @@ pub async fn remove(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    ensure_independent(&st, &ctx, id).await?;
     if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
@@ -3394,6 +3421,7 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
 
 /// `ensure_reversible`; with `rematch`, a bank line matched to it is no obstacle (the match moves to the copy).
 async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, rematch: bool) -> AppResult<()> {
+    ensure_independent(st, ctx, e.id).await?;
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
@@ -3555,6 +3583,7 @@ async fn put_attachment(
     if let Some(d) = e.data.tax_point() {
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
+    ensure_independent(&st, &ctx, id).await?;
     let file = req.file.as_deref().map(parse_file).transpose()?;
     if file.is_none() && e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(AppError::conflict(
