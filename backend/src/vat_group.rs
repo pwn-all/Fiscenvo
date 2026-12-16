@@ -648,7 +648,8 @@ pub async fn put_grant(
         .bind(ctx.id)
         .fetch_one(&st.db)
         .await?;
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     let rotated =
         crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::VatGroup, req.on)
             .await?;

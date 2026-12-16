@@ -305,8 +305,8 @@ impl CompanyCtx {
         self.begin_locked(db, "FOR KEY SHARE").await
     }
 
-    /// `begin` holding the company row `FOR UPDATE`, for closing the books and marking a VAT or Excise return
-    /// filed: two requests upgrading `begin`'s shared lock would deadlock.
+    /// `begin` holding the company row `FOR UPDATE`, for closing the books, marking a VAT or Excise return filed and
+    /// anything that may rotate the key (`team::rotate`): two requests upgrading `begin`'s shared lock would deadlock.
     pub async fn begin_exclusive(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
         self.begin_locked(db, "FOR UPDATE").await
     }
@@ -1130,7 +1130,8 @@ async fn put_asp(
     current.fetch_inbound = req.fetch_inbound && p != "none" && p != "sandbox";
     current.provider = req.provider;
     current.endpoint_url = req.endpoint_url;
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     // Another provider, URL or account has a feed of its own: read from its start (stored documents are skipped).
     sqlx::query(
         "UPDATE companies SET asp_enc = $2, einvoice_inbound_cursor = CASE WHEN $3 THEN einvoice_inbound_cursor END \

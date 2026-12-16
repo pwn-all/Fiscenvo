@@ -550,7 +550,8 @@ async fn install(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         }
     };
     let id = existing.as_ref().map_or_else(Uuid::now_v7, |i| i.id);
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     sqlx::query(
         "INSERT INTO plugin_packages (hash, plugin_id, version, manifest, wasm, signature, publisher_key) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (hash) DO NOTHING",
@@ -671,7 +672,8 @@ async fn put_permissions(
         return Err(owner_required());
     }
     let pending: Vec<String> = i.pending.iter().filter(|p| !manifest::held(p, &granted)).cloned().collect();
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     // Over the install as checked above only: an owner's revocation meanwhile is not granted back.
     let done = sqlx::query(
         "UPDATE plugin_installs SET granted = $2, pending = $3, updated_at = now() \
@@ -800,7 +802,8 @@ async fn kill(
     let i = load(&st, ctx.id, id).await?;
     let granted: Vec<String> =
         i.granted.iter().filter(|g| !manifest::BACKGROUND.contains(&g.as_str())).cloned().collect();
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     let done = sqlx::query(
         "UPDATE plugin_installs SET granted = $2, updated_at = now() \
          WHERE id = $1 AND package_hash = $3 AND granted = $4",
@@ -835,7 +838,8 @@ async fn uninstall(
 ) -> AppResult<StatusCode> {
     admin(&ctx)?;
     let i = load(&st, ctx.id, id).await?;
-    let mut tx = ctx.begin(&st.db).await?;
+    // Exclusive: this may rotate the key, and upgrading `begin`'s shared lock to `team::rotate`'s would deadlock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     let had_grant = jobs::drop_grant(&mut tx, id).await?;
     sqlx::query("DELETE FROM plugin_installs WHERE id = $1 AND company_id = $2")
         .bind(id)
