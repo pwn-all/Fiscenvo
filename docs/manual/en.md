@@ -1043,6 +1043,9 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   the Central Bank's rate with a **Use** button and a reminder that VAT needs the Central Bank's rate.
 - An issued invoice shows the rate and, when it is the Central Bank's, its publication date. The invoice and
   the expense keep this source in their history.
+- A line of a bank account in another currency that you categorise (income, a bank charge, a transfer) is converted
+  at the Central Bank's rate of the line's date, like an invoice; the account's own rate is used only when the
+  Central Bank published none in the week before.
 - Bank accounts in another currency and project figures use the provider an owner or admin chose in
   **Settings → Services → Exchange rates**: the Central Bank (the default), the European Central Bank, or a
   service that needs your own API key (Open Exchange Rates, ExchangeRate-API, Fixer, currencylayer). Tax

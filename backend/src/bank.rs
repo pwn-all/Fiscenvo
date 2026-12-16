@@ -4657,7 +4657,14 @@ async fn categorise_tx(
     }
     t.data.keep_split_signs = !single;
     t.data.einvoice_reason = reason;
-    t.data.rate = own.filter(|a| a.currency != AED).map(AccountData::rate);
+    // The Central Bank's rate of the line's date, as a document's (IAS 21.21; Decree-Law Art. 69 for the VAT of income
+    // booked here); the account's own rate only when none can be had.
+    t.data.rate = match own.filter(|a| a.currency != AED) {
+        Some(a) => {
+            Some(crate::fx::lookup(st, ctx, true, &a.currency, t.date).await.map_or_else(|_| a.rate(), |q| q.rate))
+        }
+        None => None,
+    };
     if !single || code != acct::MARKETPLACE {
         t.data.payout = None; // no longer the marketplace's payout
     }
