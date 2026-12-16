@@ -27,6 +27,7 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
+use crate::access::Area;
 use crate::ai::{self, Part};
 use crate::auth::Auth;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -2265,7 +2266,11 @@ async fn facts(
     let today = invoices::today();
     let mut open = Vec::new();
     let mut last: Option<String> = None;
-    for mut s in invoices::load_all(st, ctx).await? {
+    // The assistant works with the access of the member who switched it on: without sales, no invoices; without
+    // full sales, no new payment links (as `payments/link`).
+    let all = if ctx.reaches(Area::Sales, false) { invoices::load_all(st, ctx).await? } else { Vec::new() };
+    let links = links && ctx.reaches(Area::Sales, true);
+    for mut s in all {
         if s.kind != "invoice" || !s.issued() || s.doc.input.customer_id != Some(customer.id) {
             continue;
         }

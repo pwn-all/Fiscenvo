@@ -836,6 +836,8 @@ async fn deal_document(
     Input(req): Input<DocumentIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    // The quote or invoice is a sales document: a member without full sales access makes neither.
+    ctx.need(Area::Sales, true)?;
     let deal = load_deal(&st, &ctx, id).await?;
     let d = &deal.data;
     // The document is priced from the saved deal: a rate for an unsaved (or since changed) currency misvalues it.

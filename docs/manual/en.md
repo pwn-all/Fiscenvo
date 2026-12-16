@@ -343,6 +343,9 @@ Rules:
   restricted member receives no management packs by email, and their visits do not run the company's
   automation (recurring invoices, bank rules).
 - The dashboard needs Sales and Purchases; the FTA Audit File needs Sales, Purchases and Accounting.
+- CRM uses Sales where it touches sales records: making a quote or an invoice from a won deal, and a CRM import
+  that adds customers, need **Full** Sales; AI calls and outreach campaigns read the customer's invoices, so they
+  need at least **View only** Sales, and sending a payment link needs **Full** Sales.
 - The Accounting area shows the books of every area: journals and ledger reports include sales and bank
   postings, and payroll postings for owners, admins (even with Payroll restricted) and members given
   **Totals only**. Restrict Accounting too when an admin must not see those totals.

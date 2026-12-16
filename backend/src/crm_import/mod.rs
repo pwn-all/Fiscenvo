@@ -607,6 +607,10 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, mut req: ImportIn) -> Ap
     if req.dry_run {
         return Ok(Json(json!({ "dry_run": true, "report": p.report })));
     }
+    // New customers are records of the sales area: creating them needs full sales access.
+    if !p.customers.is_empty() {
+        ctx.need(crate::access::Area::Sales, true)?;
+    }
     let counts = p.report["counts"].clone();
     if let Some(j) = job.as_mut() {
         j.status = "done".into();

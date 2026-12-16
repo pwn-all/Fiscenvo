@@ -41,7 +41,8 @@ deals are not converted.
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
 (`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal. The line is
 standard-rated for a VAT-registered company and outside the scope of VAT (`O`) for one that is not, which may charge
-no VAT (Decree-Law Art. 65).
+no VAT (Decree-Law Art. 65). These are sales documents: a member whose sales access is below full gets
+`403 area_restricted` and the deal form offers neither.
 Save edits first: the form offers no document while the deal has unsaved changes. Send the deal's `updated_at` and
 the `currency` the form showed with the request. An explicit `exchange_rate` is AED per unit of that currency and
 only applies to foreign currencies. Invoice drafts can also use the [rate service](FX-RATES.md) (VAT Decree-Law,
@@ -231,6 +232,10 @@ and can be restored from there.
 | Edit or delete someone else's note | | | ✓ |
 | Prepare a bank response | | ✓ | ✓ |
 | Pipeline stages and private notes | | | ✓ |
+
+AI calls and outreach campaigns read the customer's open invoices, so they also need a view of sales; a member whose
+sales access is none does not see campaigns, and a deal's quote or invoice needs full sales
+([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 
 Deal owners and task assignees must be members of the company; left empty, they default to the caller.
 

@@ -134,6 +134,8 @@ transaction, and one import runs per company at a time (`409 busy`).
 | Connect an app, import what it read | | | ✓ |
 
 - Signed-in sessions only: API tokens, AI connectors and messenger links get `403`.
+- Customers are the sales area's records: an import that would create customers needs full sales access
+  (`403 area_restricted`; the dry run still shows the plan).
 - Tokens, API keys, the Bitrix24 webhook URL and the Salesforce consumer secret, access and refresh tokens
   and PKCE verifier are sealed with the company key in `crm_imports` (AAD `crm_imports:id`), covered by key
   rotation and left out of backups. They are deleted when the read finishes or fails (a read that cannot be

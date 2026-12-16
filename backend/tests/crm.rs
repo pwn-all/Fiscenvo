@@ -100,6 +100,43 @@ async fn deal_rate_requires_the_saved_currency_and_revision() {
     co.owner.fails(StatusCode::CONFLICT, "POST", &path, Some(req)).await;
 }
 
+/// A deal's quote or invoice is a sales document: a member whose sales access is none or view, even with full CRM
+/// access, makes neither.
+#[tokio::test]
+async fn deal_documents_need_full_sales_access() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Pipeline LLC", "خط", "100123456700003")).await
+    else {
+        return;
+    };
+    let cust = co.owner.post(&co.p("customers"), json!({"kind":"individual","name":"Omar","address":{"street":"SZR","city":"Dubai","country":"AE","emirate":"DXB"}})).await;
+    let d = co.owner.post(&co.p("crm/deals"), json!({"title":"Design","customer_id":cust["id"],"value":"500"})).await;
+    let path = co.p(&format!("crm/deals/{}/document", support::id(&d)));
+    let (cid, db): (uuid::Uuid, _) = (co.cid.parse().unwrap(), co.db.clone());
+    let count = |table: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} WHERE company_id = $1"
+            )))
+            .bind(cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    for (name, sales) in [("Noor", "none"), ("Vee", "view")] {
+        let mut crm_only = co.member(name, "accountant", Some(json!({ "sales": sales }))).await;
+        for kind in ["quote", "invoice"] {
+            let body = json!({"kind": kind, "currency": "AED", "updated_at": d["updated_at"]});
+            let err = crm_only.fails(StatusCode::FORBIDDEN, "POST", &path, Some(body)).await;
+            assert_eq!(err["error"], "area_restricted", "sales {sales}, {kind}");
+        }
+    }
+    assert_eq!((count("quotes").await, count("invoices").await), (0, 0), "nothing was made");
+    let made = co.owner.post(&path, json!({"kind":"quote","currency":"AED","updated_at":d["updated_at"]})).await;
+    assert_eq!(made["document"]["kind"], "quote");
+}
+
 /// A company that is not registered for VAT charges none on a deal's quote or invoice (Decree-Law Art. 65); a
 /// registered one charges the standard rate.
 #[tokio::test]
