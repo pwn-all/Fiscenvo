@@ -336,6 +336,25 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
         (num(&e["net_amount"]), num(&e["vat_amount"]), e["treatment"].as_str()),
         (dec("12000"), dec("600"), Some("standard"))
     );
+    // Coding and payment are local. Fiscal corrections belong to the self-billed document.
+    let purchase = format!("{base}/expenses/{expense_id}");
+    let mut edit = e.clone();
+    edit["notes"] = json!("Assigned to the main workshop");
+    let mut edit = ceo.ok("PUT", &purchase, Some(edit)).await;
+    edit["supplier_trn"] = json!("100765432200003");
+    for (method, path, body) in [
+        ("DELETE", purchase.clone(), None),
+        ("PUT", purchase.clone(), Some(edit)),
+        ("PUT", format!("{purchase}/attachment"), Some(json!({"file":null}))),
+        ("POST", format!("{purchase}/reverse"), Some(json!({}))),
+    ] {
+        let (status, err) = ceo.call(method, &path, body).await;
+        assert_eq!(
+            (status, err["error"].as_str()),
+            (StatusCode::CONFLICT, Some("self_billed_purchase")),
+            "{method} {path}"
+        );
+    }
     let sales = ceo.ok("GET", &format!("{base}/invoices"), None).await;
     assert!(sales.as_array().unwrap().iter().all(|i| i["id"] != json!(id)), "not a sale");
     let own = ceo.ok("GET", &format!("{base}/invoices?kind=self_billed"), None).await;
@@ -505,6 +524,15 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     assert_eq!((status, err["fields"]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
     ceo.ok("DELETE", &path, None).await;
     assert_eq!((refund["paid_at"].as_str(), refund["original_document"].as_str()), (None, Some("SB-00002")));
+    assert_eq!(refund["open_balance"], "3150.00", "the refund is still owed");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    assert_eq!((balance(&tb, "1010"), balance(&tb, "2000")), (dec("-12600"), dec("-6300")));
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses/{}/payments", refund["id"].as_str().unwrap()),
+        Some(json!({"date":day,"amount":"3150","method":"bank_transfer"})),
+    )
+    .await;
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
     // Both purchases: 24,000 less 6,000 of credit; input VAT 1,200 less 300; the second paid 12,600, 3,150 back.
     assert_eq!((balance(&tb, "7900"), balance(&tb, "1300")), (dec("18000"), dec("900")));
@@ -705,6 +733,17 @@ async fn buyers_not_on_peppol_and_abroad() {
         (missing["registered"].as_bool(), missing["einvoicing_status"].as_str()),
         (Some(false), Some("not_onboarded"))
     );
+    // Looking up a stale form must not give it the revision of a credit hold another member added.
+    let path = format!("{base}/customers/{gulf}");
+    let mut contact_edit = ceo.ok("GET", &path, None).await;
+    let seen = json!({"updated_at":contact_edit["updated_at"]});
+    contact_edit["credit_hold"] = json!(true);
+    let held = ceo.ok("PUT", &path, Some(contact_edit)).await;
+    let lookup = format!("{path}/peppol-check");
+    let (status, err) = ceo.call("POST", &lookup, Some(seen)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("customer_changed")));
+    let current = ceo.ok("POST", &lookup, Some(json!({"updated_at":held["updated_at"]}))).await;
+    assert_eq!(current["credit_hold"], true);
     // Without a TIN or a participant id there is nothing to look up.
     let mut no_tin = contact("No TIN Trading", None);
     no_tin["einvoicing_status"] = json!("not_subject");
@@ -1485,8 +1524,9 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         (Some(sale.as_str()), Some("2027-01-15"))
     );
     // One in another currency stating no rate (no calculation rate, no VAT in AED) is booked at the rate given.
+    let long_number = format!("SB-{}2", "0".repeat(100));
     let usd = xml
-        .replace("SB-00001", "SB-00002")
+        .replace("SB-00001", &long_number)
         .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
         .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
     let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd }))).await;
@@ -1501,6 +1541,23 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     let done = ceo.ok("POST", &convert, Some(json!({ "allow_duplicate": true, "exchange_rate": "3.6725" }))).await;
     let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
     assert_eq!(s["exchange_rate"], "3.6725", "{s}");
+    let usd_credit = cn_xml
+        .replace("SBCN-00001", "SBCN-00002")
+        .replace("SB-00001", &long_number)
+        .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
+        .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
+    let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd_credit }))).await;
+    let convert = format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap());
+    let mut body =
+        json!({ "confirm": "Agreed with the buyer by email", "allow_duplicate": true, "exchange_rate": "3.7" });
+    let (status, err) = ceo.call("POST", &convert, Some(body.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")));
+    body["exchange_rate"] = json!("3.6725");
+    let corrected = ceo.ok("POST", &convert, Some(body)).await;
+    let credit =
+        ceo.ok("GET", &format!("{copper}/invoices/{}", corrected["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(credit["credit_note"]["original_invoice_id"], s["id"]);
+    assert_eq!(credit["credit_note"]["original_number"], long_number);
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a
@@ -1555,8 +1612,12 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
     let reverse = raised(&mut ceo, "SB-RC-1", phones).await;
     // A sister member raising Copper's sale: taxed as the buyer wrote it, and out of scope (O) as issuing writes it.
     let mut east_customer = contact("Copper East", Some(group_trn));
+    east_customer["tin"] = json!("1007654322");
     let east_id = add_contact(&mut ceo, &copper, east_customer.clone()).await;
-    let taxed = raised(&mut ceo, "SB-GRP-1", work("2000")).await.replace("100123456700003", group_trn);
+    let taxed = raised(&mut ceo, "SB-GRP-1", work("2000"))
+        .await
+        .replace("100123456700003", group_trn)
+        .replace(">1001234567<", ">1007654322<");
     let draft = json!({ "kind": "invoice", "customer_id": east_id, "issue_date": "2027-01-15", "currency": "AED",
         "payment_means": "30", "transaction_flags": "00000000", "lines": [work("3000")] });
     let id = ceo.ok("POST", &format!("{copper}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
@@ -1771,6 +1832,134 @@ async fn sales_between_members_follow_one_rule() {
         "{s}"
     );
     assert_eq!(box1(&mut ceo, &copper).await, (dec("0"), dec("0")));
+}
+
+// A customer issues our sale under its own series. Use the same XML our sale would carry.
+async fn external_self_bill(b: &mut Browser, base: &str, customer: &str, number: &str) -> String {
+    let draft = invoice(customer, "2027-01-15", "00000000", work("100"));
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let issued = b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    xml_of(b, base, &id)
+        .await
+        .replace(issued["number"].as_str().unwrap(), number)
+        .replace(">380</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>")
+}
+
+#[tokio::test]
+async fn imported_numbers_and_normal_series_cannot_stall_self_billing() {
+    let Some((_app, mut ceo, base)) = company("sbimports").await else { return };
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/journals"),
+        Some(json!({"date":"2026-03-01","memo":"Opening balances",
+        "lines":[{"account":"1100","debit":"15"},{"account":"3000","credit":"15"}]})),
+    )
+    .await;
+    let row = |number: &str, credit: bool| {
+        json!({"number":number,"credit":credit,"date":"2026-02-01","due_date":"2026-02-28",
+        "contact":"East","trn":"100999888700003","open":if credit {"5"} else {"10"}})
+    };
+    ceo.ok(
+        "POST",
+        &format!("{base}/opening-items/import"),
+        Some(json!({"kind":"invoices","cutover":"2026-03-01",
+        "rows":[row("SB-00001",false),row("SB-00009",false),row("SBCN-00004",true)]})),
+    )
+    .await;
+    let mut supplier = contact("Copper Recyclers", Some("100765432100003"));
+    supplier["self_billing_agreed"] = json!("2026-01-01");
+    let id = add_contact(&mut ceo, &base, supplier).await;
+    supplier_profile(&mut ceo, &base, "100765432100003").await;
+    let (sb, _) = self_billed_invoice(&mut ceo, &base, &id, "2026-06-01").await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{sb}"), None).await["number"], "SB-00010");
+    let (cn, _) = self_billed_credit(&mut ceo, &base, &sb, "2026-06-02").await;
+    assert_eq!(cn["number"], "SBCN-00005");
+    // A backup made before imports advanced these counters restores a stale sequence.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query("UPDATE companies SET self_billing_seq=0, self_billing_credit_seq=4 WHERE id=$1")
+        .bind(base.rsplit('/').next().unwrap().parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let (next, _) = self_billed_invoice(&mut ceo, &base, &id, "2026-06-03").await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{next}"), None).await["number"], "SB-00011");
+    let (next_cn, _) = self_billed_credit(&mut ceo, &base, &next, "2026-06-04").await;
+    assert_eq!(next_cn["number"], "SBCN-00006");
+    for (field, prefix) in [("invoice_prefix", "SB-"), ("credit_note_prefix", "SBCN-"), ("invoice_prefix", "SB-0")] {
+        let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
+        profile[field] = json!(prefix);
+        let (status, err) = ceo.call("PUT", &base, Some(json!({"profile":profile}))).await;
+        assert_eq!(
+            (status, err["fields"][format!("profile.{field}")].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn self_billed_numbers_keep_their_distinguishing_suffix() {
+    let Some((_app, mut ceo, base)) = company("sbseries").await else { return };
+    let mut buyer = contact("East", Some("100765432100003"));
+    let customer = add_contact(&mut ceo, &base, buyer.clone()).await;
+    let mut docs = Vec::new();
+    for length in [60, 3000] {
+        for suffix in ["A", "B"] {
+            let number = format!("{}{suffix}", "N".repeat(length));
+            let xml = external_self_bill(&mut ceo, &base, &customer, &number).await;
+            docs.push((xml, number));
+        }
+    }
+    buyer["self_billed_by"] = json!({"agreed_on":"2026-01-01"});
+    ceo.ok("PUT", &format!("{base}/customers/{customer}"), Some(buyer)).await;
+    let mut stored = std::collections::HashSet::new();
+    for (xml, number) in docs {
+        let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":xml}))).await;
+        let done =
+            ceo.ok("POST", &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()), Some(json!({}))).await;
+        let sale = ceo.ok("GET", &format!("{base}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+        assert_eq!(sale["raised_by_buyer"]["number"], number);
+        assert!(stored.insert(sale["number"].as_str().unwrap().to_string()));
+    }
+}
+
+#[tokio::test]
+async fn self_billing_identifies_each_customer_in_a_vat_group() {
+    let Some((_app, mut ceo, base)) = company("sbmembers").await else { return };
+    let member = |name: &str, tin: &str| {
+        let mut c = contact(name, Some("100777777700003"));
+        c["tin"] = json!(tin);
+        c
+    };
+    let mut a = member("West", "1006000001");
+    let mut b = member("East", "1006000002");
+    let west = add_contact(&mut ceo, &base, a.clone()).await;
+    let east = add_contact(&mut ceo, &base, b.clone()).await;
+    let west_xml = external_self_bill(&mut ceo, &base, &west, "SERIES-1").await;
+    let east_xml = external_self_bill(&mut ceo, &base, &east, "SERIES-1").await;
+    let ambiguous =
+        external_self_bill(&mut ceo, &base, &west, "SERIES-2").await.replace(">1006000001<", ">9900000099<");
+    for (id, customer) in [(&west, &mut a), (&east, &mut b)] {
+        customer["self_billed_by"] = json!({"agreed_on":"2026-01-01"});
+        ceo.ok("PUT", &format!("{base}/customers/{id}"), Some(customer.clone())).await;
+    }
+    for (xml, id) in [(east_xml, east), (west_xml, west)] {
+        let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":xml}))).await;
+        assert_eq!(doc["blocking"], json!([]));
+        let done =
+            ceo.ok("POST", &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()), Some(json!({}))).await;
+        let sale = ceo.ok("GET", &format!("{base}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+        assert_eq!(sale["customer_id"], id);
+        assert_eq!(sale["raised_by_buyer"]["number"], "SERIES-1");
+    }
+    let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":ambiguous}))).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()),
+            Some(json!({"confirm":"Agreement signed"})),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("customer_missing")));
 }
 
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation

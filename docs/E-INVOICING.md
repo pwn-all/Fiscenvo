@@ -68,7 +68,10 @@ company's e-invoicing profile (`GET`/`PUT /api/companies/{cid}/einvoicing/profil
 key). It decides when the checks, deadlines and notices of this page start:
 
 - **Who you are**: a business (phased by Revenue), a Government Entity (1 October 2027), or a business that
-  sells only to consumers (not subject: no e-invoicing notices or checks).
+  sells only to consumers. The last choice applies only while sales are exclusively to consumers
+  (MD 244/2025 Art. 5(2)). Reassess the phase before a business sale from 1 January 2027, or earlier
+  voluntary adoption. Existing business sales from that date prevent the retail-only choice. If an older
+  profile contradicts them, the worklist and VAT checks use the Revenue phase.
 - **Revenue.** Unless entered, the phase follows the income in the books (sales and other income on the
   accrual basis, as financial statements show it: a fixed asset sold counts only its gain) of the financial
   year that had ended by 30 October 2026, the day first-phase persons had to appoint their ASP: a calendar
@@ -80,7 +83,8 @@ key). It decides when the checks, deadlines and notices of this page start:
   The figure from the books is shown only to members with the accounting area; the phase and dates to everyone
   who opens the page. VAT checks need Revenue only for periods overlapping January through June 2027
   (MD 244/2025 Art. 5 as amended by MD 66/2026). Entered Revenue takes precedence. Otherwise checks
-  reuse the books figure for up to ten minutes. Opening the phase profile refreshes it.
+  reuse the books figure for up to ten minutes while the posting and audit chains remain unchanged.
+  A new journal, approval or other recorded change invalidates it. Opening the phase profile refreshes it.
 - **Voluntary adoption or the Pilot Programme** from a date (1 July 2026 or later): checks and deadlines
   start then, penalties only from the mandatory date.
 - **Getting ready**: the day the ASP was appointed (the reminder to appoint one stops), the day of
@@ -382,7 +386,10 @@ e-invoicing system.
   credit transfer to a supplier whose profile has no IBAN (`payment_means: no_supplier_iban`: the payee is the
   supplier, see [payment means](#payment-means) above), for reverse-charge lines and for flags other than summary
   invoice and continuous supply.
-- **Numbering:** a series of its own, `SB-00001`, `SB-00002`, …
+- **Numbering:** a series of its own, `SB-00001`, `SB-00002`, … (Executive Regulation Art. 59(1)(d)).
+  `SB-` and `SBCN-` followed by digits are reserved for self-billing. Imports move the counters past
+  matching numbers of any document type. An occupied number from an older import or backup advances
+  the fixed series on issue without changing any issued document.
 - **XML:** PINT AE Self-Billing 1.0.5: `CustomizationID urn:peppol:pint:selfbilling-1@ae-1`, `ProfileID
   urn:peppol:bis:selfbilling`, `InvoiceTypeCode 389`, the supplier as `AccountingSupplierParty` and us as
   `AccountingCustomerParty` (BIS section 1.1: "The customer and invoice sender are the same entity"), as in
@@ -391,7 +398,8 @@ e-invoicing system.
   supplier e-invoice is converted ([INBOUND.md](INBOUND.md)), with the XML attached: input VAT (box 9),
   the payable and the expense category suggested from the lines. Unpaid amounts become open bills due on the
   invoice due date. Issuing the document moves no bank funds. Pay it and change its category on that
-  expense (*Open the purchase*). Self-billed invoices never appear among sales, receivables, payment
+  expense (*Open the purchase*). Keep the purchase and its XML together. To change the supplier or amounts,
+  correct the refused document or issue a self-billed credit note. Self-billed invoices never appear among sales, receivables, payment
   links, the customer portal or the sales VAT boxes.
 - PDF and print are headed by the supplier, billed to us, titled **Tax Invoice raised by buyer** /
   فاتورة ضريبية صادرة عن المشتري.
@@ -432,8 +440,8 @@ marked as covering tax invoices only (`self_billing_invoices_only`).
     payable (2000) falls by the credit and only the rest is paid, whenever and however the bill is paid (by hand,
     a bank line, a payment batch); no payment date is copied, so nothing is left behind when the bill's payment
     moves;
-  - **refunded**: once the purchase is paid, the supplier owes the credit back; it counts as received on the
-    credit note's date until its purchase is given the day the money arrives (*Open the purchase*).
+  - **outstanding credit** stays open until applied to another bill or refunded. Record the refund
+    from **Open the purchase** when the money arrives. Only the recorded refund increases the bank balance.
 - PDF and print: headed by the supplier, titled **Tax Credit Note created by buyer** / إشعار دائن ضريبي صادر
   عن المشتري, with the original invoice and the reason.
 
@@ -485,17 +493,18 @@ arrangements with customers".
   credit note, credit notes) it shows the blocking check `self_billing_agreement_missing`: book it only with a
   reason, as any blocking check.
 - **Book as a sale** (`POST …/inbound/{id}/convert`) makes it an issued sales document of your books: an invoice
-  or a credit note of that customer (found by TRN, else TIN; add the customer first), with the buyer's lines
+  or a credit note of that customer (matched by TIN, otherwise by an unambiguous TRN), with the buyer's lines
   (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
   dates (a due date or date of supply that is not a date is left out), currency and rate, its UUID and type code,
-  and the customer's number with its TRN as the number (`SB-00001/100123456700003`: customers' series overlap). A
-  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. Its buyer keeps the TRN the
-  document names (a customer found by TIN may have none, or its own instead of the group's). A sale to another member
-  of the group is disregarded (Decree-Law Art. 14(4)) by the rule issuing follows ([TAX-FILING.md](TAX-FILING.md#vat-groups)):
-  the buyer's TRN is the group's or a member's on its date of supply, a note as the return reads the invoice it
-  corrects (also one booked before the registration was recorded), and without a registration the group's TRN on the
-  company profile. It is booked out of scope like one you issue when every line, discount and charge is in category
-  `O`, else refused (`409 vat_group_internal`: the buyer corrects it, or record it by hand). Each item code is read from whichever
+  and the customer's number with its TRN (`SB-00001/100123456700003`: customers' series overlap) or individual TIN
+  when a TRN is shared. A VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. Its
+  buyer keeps the TRN the document names (a customer found by TIN may have none, or its own instead of the group's).
+  A sale to another member of the group is disregarded (Decree-Law Art. 14(4)) by the rule issuing follows
+  ([TAX-FILING.md](TAX-FILING.md#vat-groups)): the buyer's TRN is the group's or a member's on its date of supply, a
+  note as the return reads the invoice it corrects (also one booked before the registration was recorded), and
+  without a registration the group's TRN on the company profile. It is booked out of scope like one you issue when
+  every line, discount and charge is in category `O`, else refused (`409 vat_group_internal`: the buyer corrects it,
+  or record it by hand). Each item code is read from whichever
   `CommodityClassification` carries it (0..n). A
   domestic reverse-charge line (`AE`) keeps its goods type (`NatureCode`, BTAE-09) and GTIN (another line keeps a
   `StandardItemIdentification` only when it is a GTIN, 8 to 14 digits), and the supply needs what issuing one needs
@@ -508,7 +517,9 @@ arrangements with customers".
   (`409 unsupported`: record it by hand and apply the payment). It books receivables, revenue and output VAT (VAT 201
   box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
   to it. One commit books the sale and marks the received document converted; the number refuses the same
-  document twice (`409 duplicate`), so neither side books a transaction twice: the buyer has its purchase, you your
+  document twice (`409 duplicate`). The full buyer number stays in `raised_by_buyer.number` and the XML.
+  Above 100 characters the indexed number uses the first 40 characters and a SHA-256 digest of the complete
+  buyer number before the customer suffix, so neither side books a transaction twice: the buyer has its purchase, you your
   sale.
 - **Never sent**: submitting it returns `409 self_billed_by_buyer`, the automation queue drops it, and neither the
   e-invoice worklist nor the VAT return's `einvoice_not_sent` check counts it; its XML
@@ -807,8 +818,9 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   leaves reporting pending, and a `401` there signs in again, as on any other call.
 - **Received documents** (Settings → E-invoicing, *Bring in the e-invoices the provider receives for you*):
   `GET /invoices?direction=incoming&tin=…` and `/credit-notes?…`, then `GET /{invoices|credit-notes}/{uuid}/source`
-  for each new one's XML. A-Cube has no cursor or date filter: pages are read newest first until a page holds
-  only documents already here (when its dates show it is newest first), at most 10 a fetch
+  for each new one's XML. The inbox remembers the list and page when it reaches the fetch limit.
+  A page of known documents does not end the scan. After both lists it restarts at page one to catch new
+  arrivals and changes in page order. Each fetch reads up to ten pages
   ([INBOUND.md](INBOUND.md#from-the-provider)). The same document under a second A-Cube reference is matched by its
   UUID and sender, kept once and its new reference remembered, so it is not downloaded again.
 - **Registration at A-Cube** (Settings → E-invoicing, owners and admins; `GET …/einvoicing/registration`): the
@@ -934,7 +946,8 @@ terms allow a published client: implement them in [`backend/src/asp.rs`](../back
 
 What the mandate counts is an e-invoice issued and transmitted through an accredited provider (MD 243/2025
 Art. 6(5) and (7)): within the VAT timeline, and in any case within 14 business days of the transaction (Art.
-6(5) as replaced by MD 197/2026). This section is how Fiscenvo gets it there and keeps track of it.
+6(5) as replaced by MD 197/2026). After a terminal refusal, the deadline check uses the time the provider
+takes the new transmission. A status refresh keeps that time. The earlier attempts remain in the history.
 
 ### Live, test and sandbox
 
@@ -1094,16 +1107,24 @@ virtual account when it has an active one, [VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNT
 the payment means rules (a deemed supply is paid by no means); each line's item name, type, HS code and GTIN and the references can be changed,
 and amounts, quantities, prices, tax categories and dates stay as issued (`422
 as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is sent again at once. The previous
-version stays in the amendment history and its XML in the record. A provider that holds the number already
-(Flick keeps it until both tracks have ended without success; A-Cube's retry finds a document by its number)
-answers with that document, the version sent before: nothing new was filed, so the corrected document is marked
-*rejected* with that reason and its XML is not kept as sent: then credit and
-re-issue. Fiscenvo tells it by the reference for A-Cube and Flick (theirs are per document), and for the bridge by the
+version stays in the amendment history and its XML in the record. A self-bill updates its linked purchase,
+supplier details and XML in the same transaction before sending. The prior XML remains in the purchase's
+file history. A supplier change requires fresh supply checks. Payments and coding stay in place. A closed
+period blocks the correction, and an open payment batch blocks changing its supplier.
+
+If a provider still holds the number and answers with the version sent before, the corrected document
+is marked *rejected*. Its XML stays in the archive as an attempt. Check the original transmission before
+issuing a credit and replacement. Fiscenvo identifies the earlier version by the reference for A-Cube
+and Flick (theirs are per document), and for the bridge by the
 `uuid` it answers ([Bridge protocol](#bridge-protocol-http-provider)): a bridge may give every version of a number one
 reference, so its reference alone says nothing. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
 it may already have been printed or emailed as a tax invoice.
 
 ### Credit and re-issue
+
+When an invoice bills a delivery or disposes of a fixed asset, use a credit note for the actual change.
+The replacement cannot take over those links, so the combined action is unavailable (`409 linked_invoice`).
+It creates no draft or stock movement in that case.
 
 An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(d) for administrative or numerical
 errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit note for the whole invoice, issued at
@@ -1123,10 +1144,10 @@ An invoice can carry the reason it is excluded from e-invoicing (**More options 
 `airline_ancillary`, `airway_bill`, `financial_services` or `tax_group`. Issuing checks what the app can:
 a sovereign activity needs the company to be a Government Entity (its [profile](#your-phase-and-go-live));
 financial services only exempt (`DL8.46.1`) or zero-rated (an export of them) lines; an airway bill within 24
-months of the company's go-live; a Tax Group transaction dated up to 31 December 2028 (`422
+months of the company's go-live; a sale to a member of the same Tax Group from 1 January 2027 through 31 December 2028 (`422
 einvoice_excluded: invalid | expired`). Without a reason chosen, issuing finds two: an invoice of only exempt
 financial services (`DL8.46.1`; residential rent, `DL8.46.2`, stays in scope), and a sale to a customer marked
-**Member of the same VAT group as us** dated up to 31 December 2028. A credit or debit note follows the invoice
+**Member of the same VAT group as us** in that same window. A recorded VAT group registration on the supply date takes precedence over the checkbox. Changing customer clears the draft's Tax Group choice. A credit or debit note follows the invoice
 it corrects: excluded for the invoice's reason, not checked again (a 2029 credit note for an intra-group sale of
 2028 stays out, as the sale did), and an e-invoice when that invoice was sent voluntarily.
 
@@ -1228,17 +1249,18 @@ below).
 **The e-invoice record.** E-invoices, e-credit notes and their associated data are retained for the Tax Procedures
 Law period and must be producible to the FTA, complete and readable, with their integrity preserved; leaving the
 storage to the ASP does not move the obligation (MD 243/2025 Art. 11 as replaced by MD 197/2026 Art. 2; MoF
-E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). The first time a live provider takes a document, Fiscenvo
-keeps the exact XML it sent, with its SHA-256, the specification (CustomizationID) and the app version that wrote
-it; every answer that changes the document's status, delivery or reporting; and the Tax Data Document where the
-provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
+E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). Before sending each version to a live provider, Fiscenvo
+seals the exact XML, its SHA-256, the specification (CustomizationID) and the app version that wrote it.
+The copy survives immediate rejection or an unanswered request. Retries use the same bytes. A correction has
+a new UUID and a separate copy. Fiscenvo also keeps each live submission answer, changes to delivery and
+reporting, and the Tax Data Document where the provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
 (`einvoice_archive`); they are part of key rotation and of the full backup and restore. Each row is written
 under the company key's lock: a key rotated while the provider was being asked refuses the row (`409
 key_rotated`, sent again safely) rather than keep one sealed with the retired key. Download, email and any
 later hand-over use the kept XML, so a later change of the generator (a new PINT AE version) never changes what
 was sent. Documents sent before this was kept have no copy and are generated as before; documents validated in a
-sandbox or test service are not kept (nothing was transmitted). The invoice page lists the record (**E-invoice
-record**; `GET …/einvoice`). Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
+sandbox or test service are not kept (nothing was transmitted). **E-invoice record** (`GET …/einvoice`)
+lists each version. Download even a refused version with `GET …/xml?record=<id>`. Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
 least 5 years after the tax period), and records related to real estate are kept 15 years after the end
 of the tax period they relate to (Art. 71(2), checked against the Ministry of Finance's consolidated
 text of October 2026).

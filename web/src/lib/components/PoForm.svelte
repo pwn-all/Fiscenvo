@@ -5,7 +5,7 @@
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { computeTotals } from '#lib/calc.ts';
+	import { catalogueCost, computeTotals } from '#lib/calc.ts';
 	import type { Item } from '#lib/items.ts';
 	import { UNIT_CODES, type Line } from '#lib/types.ts';
 	import type { PoInput, PoLine, PurchaseOrder, Supplier } from '#lib/purchasing.ts';
@@ -46,12 +46,23 @@
 		f.supplier = { ...s, trn: s.trn ?? '', email: s.email ?? f.supplier.email ?? '', address: s.address ?? '' };
 	}
 
+	const defaults = new WeakMap<PoLine, Item>();
+	$effect(() => {
+		const { currency, exchange_rate } = f;
+		for (const line of f.lines) {
+			const item = defaults.get(line);
+			if (item) line.unit_price = catalogueCost(item.cost, currency, exchange_rate);
+		}
+	});
+
 	function itemPicked(line: PoLine) {
+		defaults.delete(line);
 		const item = catalogue.find((i) => i.id === line.item_id);
 		if (!item) return;
+		defaults.set(line, item);
 		line.description = item.description || item.name;
 		line.unit_code = item.unit_code;
-		line.unit_price = item.cost ?? '';
+		line.unit_price = catalogueCost(item.cost, f.currency, f.exchange_rate);
 		line.tax_category = item.tax_category === 'Z' || item.tax_category === 'E' || item.tax_category === 'O' ? item.tax_category : 'S';
 	}
 
@@ -161,7 +172,7 @@
 					options={[...new Set([...UNIT_CODES, line.unit_code])].map((u) => ({ value: u, label: tc('unit', u) }))}
 					error={errs[`lines.${i}.unit_code`]}
 				/>
-				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
+				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} oninput={() => defaults.delete(line)} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
 				<Field
 					id="po-vat-{i}"
 					label={t('po.vat')}

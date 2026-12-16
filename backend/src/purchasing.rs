@@ -60,19 +60,7 @@ fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
-/// `1234567.8` → `1,234,567.80`, as in customer emails.
-pub(crate) fn grouped(d: Decimal) -> String {
-    let s = format!("{:.2}", round2(d).abs());
-    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
-    let mut out = String::new();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    format!("{}{out}.{frac}", if d < Decimal::ZERO { "-" } else { "" })
-}
+pub(crate) use crate::sales::grouped;
 
 // ---------------------------------------------------------------------------
 // Purchase orders: model
@@ -861,7 +849,7 @@ fn compose(company: &str, po: &Po, message: Option<&str>) -> (String, String) {
                 l.description,
                 l.quantity.normalize(),
                 l.unit_code,
-                grouped(l.unit_price),
+                crate::sales::unit_price(l.unit_price),
                 grouped(l.net(l.quantity))
             )
         })
@@ -1232,7 +1220,6 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLin
         supplier_country: d.supplier.country.clone(),
         description: format!("{}: {}", po.number, descriptions.join("; ")).chars().take(500).collect(),
         currency: d.currency.clone(),
-        exchange_rate: d.exchange_rate,
         lines,
         notes: Some(format!("From purchase order {}", po.number)),
         custom_fields: d.custom_fields.clone(),
@@ -1259,6 +1246,8 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
         }
     }
     data.normalize();
+    // The supplier bill has its own date of supply (VAT Law Art. 69).
+    data.fx_source = crate::fx::vat_rate(st, ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second
@@ -2317,5 +2306,8 @@ mod tests {
         assert!(subject.contains("PO-00001") && subject.contains("أمر شراء"));
         assert!(body.starts_with("Urgent"));
         assert!(body.contains("AED 1,234,500.00") && body.contains("Total: AED 1,296,225.00"), "{body}");
+        let po = order(vec![line("10000", "0.0040", "S")]);
+        let (_, body) = compose("Falcon Trading", &po, None);
+        assert!(body.contains("× AED 0.004 = AED 40.00"), "{body}");
     }
 }

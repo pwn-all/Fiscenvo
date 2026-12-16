@@ -592,8 +592,9 @@ document. Corrections then require a credit note."
 **Numbering.** Invoices and credit notes have separate number series per company, for example
 `INV-00001` and `CN-00001`. A number is given only at issue, and the counter and the issue are saved
 together, so there are no gaps. Two documents can never share a number: if a number is already in use
-(for example after an import), Fiscenvo refuses to issue and asks you to change the prefix in
-**Settings → Company**.
+in an ordinary series, Fiscenvo asks you to change the prefix in **Settings → Company**.
+`SB-` and `SBCN-` are reserved for self-billing. Those counters automatically skip numbers already
+used by imported documents.
 
 **Printed tax invoice.** Choose **Print** or **Download PDF**. The document is bilingual (English and
 Arabic) and shows the particulars of a tax invoice (Executive Regulation of the VAT Decree-Law,
@@ -625,7 +626,8 @@ invoice and credit note as a PINT AE 1.0.5 XML file and hands it to your Accredi
 reads your revenue from your books for the financial year that ended by 30 October 2026 (2025 for a calendar
 year). If you moved to Fiscenvo later and the books here do not hold that year, enter the revenue from your
 financial statements, the year end and where it comes from. Choose **A Government Entity** or **We sell only
-to consumers** when that is you (then there are no e-invoicing reminders). If you start early, voluntarily
+to consumers** when that is you. Before selling to a business, review your phase and switch out of
+**We sell only to consumers**. If you start early, voluntarily
 or in the Ministry's pilot, enter the date: checks and deadlines start then, penalties only from your
 mandatory date. Record the day you appointed your provider and the day you onboarded through EmaraTax: the
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
@@ -691,7 +693,9 @@ that **failed** while its delivery to the buyer or its report to the FTA is stil
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
-credit note cancels it and a copy opens as a new draft to correct and issue.
+credit note cancels it and a copy opens as a new draft to correct and issue. For invoices linked to sales
+orders or fixed assets, handle the credit separately and check the delivery or asset register before
+invoicing again. Automatic reissue is unavailable for those invoices.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
@@ -701,7 +705,7 @@ each, at most AED 5,000 a month for invoices and as much for credit notes, from 
 excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
 credit notes issued more than 14 days late (AED 2,500 each).
 
-**Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
+**Excluded transactions.** Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
 and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of
@@ -715,8 +719,8 @@ in EmaraTax within 20 business days and tell your provider within 5 business day
 provider (not before the FTA confirmed it). Until then the bell reminds you. If you sell only to consumers you
 have no provider to tell: the FTA reminder stays.
 
-The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
-**Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
+Open **E-invoice record** to download the exact XML of each live submission, even a version the provider
+refused immediately. **Download XML** at the top gives you the current version. Invoices to consumers are not e-invoices: they have no XML and
 are never sent to the ASP, but they are numbered in the same series and counted in the VAT return.
 Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 
@@ -737,7 +741,8 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   **Customers** (or create it from the editor) and enter the **date of the written self-billing
   agreement**; the supplier must have a TRN. Then go to **Invoices → Self-billed → New self-billed
   invoice**. The issued invoice is titled *Tax Invoice raised by buyer*, numbered `SB-…`, and booked at
-  once as a purchase with its input VAT: record its payment on that expense (**Open the purchase**).
+  once as a purchase with its input VAT. Record payments and allocate costs in **Open the purchase**.
+  Its XML and invoice details stay linked. Correct the refused document or issue a self-billed credit note.
 - **Self-billed credit notes** (you, the buyer, issue your supplier's tax credit note, under the same
   written agreement). Open the issued self-billed invoice and choose **Create self-billed credit note**.
   Change the lines to the amounts you are crediting, choose the reason as for any credit note (4.5) and
@@ -746,7 +751,7 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   the invoice's purchase is still to be paid, the credit is set against it: pay the supplier only the rest
   (a payment batch with that purchase does this for you).
   If you already paid it, the supplier owes you the credit: when the money arrives, open the credit note's
-  purchase (**Open the purchase**) and enter the date.
+  purchase (**Open the purchase**) and record the refund for the amount received.
 
 - **Deemed supply** (goods given away, taken for private use, or held when your VAT registration is
   cancelled). Tick **Deemed supply** in the editor; price each line at what it cost (a catalogue item fills in
@@ -1003,6 +1008,8 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
   reversed the next day. **Accounting → Reports → Exchange differences** shows realised and unrealised differences per
   currency, and the general ledger shows each line's amount in its own currency.
+  The closing checklist counts currencies still missing a rate. If a backdated entry adds a
+  currency after revaluation, undo the run and run it again before closing the period.
 
 ### 4.9 Online store orders (Shopify, WooCommerce)
 
@@ -1423,10 +1430,10 @@ provider's portal; the e-invoices after it still arrive.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
 gross total, check the selection; to book them as they are, give a reason (kept in the notes and the audit trail).
-Unpaid self-billed invoices also appear as open bills. For a part-paid invoice, select the matching supplier advance
+Unpaid self-billed invoices also appear as open bills. For a partially or fully prepaid invoice, select the matching supplier advance
 when recording the bill; if none is recorded yet, **Record the supplier advance** opens a new purchase filled in for
 it, and you come back to the invoice afterwards.
-Record the remaining payment on the purchase when you pay the supplier.
+Record the remaining payment on the purchase when you pay the supplier. Apply a supplier credit note to an open bill or record the refund when it arrives.
 
 ### 5.7 Imported goods and customs
 
@@ -1886,6 +1893,8 @@ filing before the period locks. When it reports the return rejected, reopen the 
 
 ### 6.7 After filing
 
+- The dashboard's VAT estimate follows the current period. The deadline card shows the earliest
+  unpaid return and the amount still outstanding after payments and credits.
 - The VAT period is locked (section 10).
 - A filed return cannot be reopened, by anyone.
 - Corrections go into a later period: a net difference up to AED 10,000 in a later return, above that
@@ -2534,7 +2543,7 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Never edited or deleted. Choose **Reverse**: Fiscenvo posts the opposite entry; then post the correct one. **Reverse and re-enter** does both: it reverses the entry and opens a copy to correct and save. Both must be dated in an open period. |
+| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
 | Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |

@@ -163,6 +163,12 @@ struct Order {
 }
 
 impl Order {
+    /// Converting a quote dates the order today but keeps the quote's estimate. Only a
+    /// standalone order identifies the day its rate was entered for.
+    fn rate_date(&self) -> Option<&str> {
+        self.quote_id.is_none().then_some(self.doc.input.issue_date.as_str())
+    }
+
     fn fx(&self) -> Decimal {
         let i = &self.doc.input;
         if i.currency == "AED" { Decimal::ONE } else { i.exchange_rate.unwrap_or(Decimal::ONE) }
@@ -759,7 +765,7 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
         deposit: true,
         ..Default::default()
     };
-    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    let inv = invoices::insert_generated(st, ctx, &mut tx, input, o.rate_date()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
         .await;
@@ -786,15 +792,16 @@ fn slice(lots: &[LotLine], skip: Decimal, take: Decimal) -> Vec<LotLine> {
     out
 }
 
-/// What left on delivery notes for order line (or standalone note line) `k`, earliest delivery first (as
-/// invoices are matched): after the `skip` units billed already, the next `take` units' batches, serials and
-/// bins, the kit components they left with, and the locations they left from.
-fn delivered_units(
-    notes: &[Note],
-    k: OrderLine,
+struct DeliveredPart<'a> {
+    note: Uuid,
+    line: &'a DeliveryLine,
+    place: Option<Uuid>,
     skip: Decimal,
-    take: Decimal,
-) -> (Vec<LotLine>, Vec<Component>, Vec<Uuid>) {
+    quantity: Decimal,
+}
+
+/// The same earliest-delivery-first split for invoicing and tracing the cost back to the delivery note.
+fn delivered_parts(notes: &[Note], k: OrderLine, skip: Decimal, take: Decimal) -> Vec<DeliveredPart<'_>> {
     let mut lines: Vec<(Date, Uuid, usize, &DeliveryLine, Option<Uuid>)> = Vec::new();
     for n in notes.iter().filter(|n| n.status == "delivered") {
         let Some(date) = n.date() else { continue };
@@ -804,15 +811,65 @@ fn delivered_units(
     }
     lines.sort_by_key(|x| (x.0, x.1, x.2));
     let (mut at, end) = (Decimal::ZERO, skip + take);
-    let (mut lots, mut components, mut places): (Vec<LotLine>, Vec<Component>, Vec<Uuid>) = Default::default();
-    for (_, _, _, l, place) in lines {
+    let mut parts = Vec::new();
+    for (_, note, _, l, place) in lines {
         let (from, to) = (at, at + l.quantity);
         at = to;
         let (a, b) = (from.max(skip), to.min(end));
-        if a >= b {
-            continue;
+        if a < b {
+            parts.push(DeliveredPart { note, line: l, place, skip: a - from, quantity: b - a });
         }
-        for x in slice(&l.lots, a - from, b - a) {
+    }
+    parts
+}
+
+/// Which goods an invoice billed, in issue order: (invoice, delivery, product, units).
+pub(crate) async fn billed_deliveries(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    invoices: &[Stored],
+) -> AppResult<Vec<(Uuid, Uuid, Uuid, Decimal)>> {
+    let mut sales: Vec<_> = invoices
+        .iter()
+        .filter(|s| {
+            s.issued()
+                && s.kind == "invoice"
+                && s.doc.input.debit_note.is_none()
+                && s.doc.input.lines.iter().any(|l| l.order_line.is_some())
+        })
+        .collect();
+    if sales.is_empty() {
+        return Ok(Vec::new());
+    }
+    sales.sort_by_key(|s| (&s.doc.issued_at, s.created_at, s.id));
+    let notes = load_notes(st, ctx).await?;
+    let mut billed = HashMap::<OrderLine, Decimal>::new();
+    let mut out = Vec::new();
+    for s in sales {
+        for l in &s.doc.input.lines {
+            let Some(k) = l.order_line else { continue };
+            let skip = billed.entry(k).or_default();
+            for p in delivered_parts(&notes, k, *skip, l.quantity) {
+                if let Some(item) = p.line.item_id {
+                    out.push((s.id, p.note, item, p.quantity));
+                }
+            }
+            *skip += l.quantity;
+        }
+    }
+    Ok(out)
+}
+
+/// The billed units' batches, serials, bins, kit components and locations.
+fn delivered_units(
+    notes: &[Note],
+    k: OrderLine,
+    skip: Decimal,
+    take: Decimal,
+) -> (Vec<LotLine>, Vec<Component>, Vec<Uuid>) {
+    let (mut lots, mut components, mut places): (Vec<LotLine>, Vec<Component>, Vec<Uuid>) = Default::default();
+    for DeliveredPart { line: l, place, skip, quantity, .. } in delivered_parts(notes, k, skip, take) {
+        for x in slice(&l.lots, skip, quantity) {
             match lots.iter_mut().find(|m| m.lot == x.lot && m.bin == x.bin) {
                 Some(m) => m.quantity += x.quantity,
                 None => lots.push(x),
@@ -1298,7 +1355,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
         custom_fields: cf::copied(&cf::load(st, ctx).await?, "sales", &o.doc.input.custom_fields),
         ..o.doc.input.clone()
     };
-    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    let inv = invoices::insert_generated(st, ctx, &mut tx, input, o.rate_date()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
         .await;

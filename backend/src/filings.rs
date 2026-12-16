@@ -2138,19 +2138,23 @@ pub(crate) fn vat_accounts(
     let (mut held, mut timing) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
     // A bill's input VAT changes belong to the return of their own day, as the period's own entries do.
     let document = |p: &ledger::Posting| p.source_id.is_some() && p.source != ledger::INPUT_VAT;
+    // ER Art. 55 allocations belong to their VAT period. On the cash basis the same
+    // VAT moves out of 1300 only as the purchase is paid, possibly in a later period.
+    let recovery = |p: &ledger::Posting| matches!(p.source, "vat_recovery" | "capital_vat");
     // Payments to the FTA (bank lines) and voluntary disclosures (another return's tax) are not this return's.
     let settlement = |p: &ledger::Posting| p.source == "bank" || p.source == "disclosure";
     for p in books.iter().filter(|p| !settlement(p) && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
         // A document's entries here are replaced below by all its VAT; entries of no document are the period's own.
-        if document(p) {
+        if document(p) || recovery(p) {
             timing = (timing.0 - output, timing.1 - input);
         }
     }
     // A bad debt's entries belong to the return of their own date, whichever return holds the invoice.
     let ours = |p: &&ledger::Posting| match p.source {
         "bad_debt" | "bad_debt_recovered" => start <= p.date && p.date <= end,
+        _ if recovery(p) => start <= p.date && p.date <= end,
         _ => document(p) && p.source_id.is_some_and(|id| in_return.contains(&id)),
     };
     for p in accrual.iter().filter(|p| !settlement(p)).filter(ours) {
@@ -4019,11 +4023,37 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     approved != live
 }
 
+fn frozen_figures(f: &Ctx) -> Option<&Value> {
+    f.data
+        .approved
+        .as_ref()
+        .filter(|_| matches!(f.status.as_str(), "approved" | "submitted" | "filed"))
+        .map(|a| &a.figures)
+}
+
+/// VAT still to file, on the same basis as the displayed return. Assessed liabilities come
+/// separately from the FTA account. A snapshot of transactions alone omits saved adjustments.
+pub(crate) async fn forecast_vat(st: &AppState, ctx: &CompanyCtx, p: Period) -> AppResult<Decimal> {
+    let f = load(st, ctx, "vat", p).await?;
+    if f.status == "filed" {
+        return Ok(Decimal::ZERO);
+    }
+    let live;
+    let shown = match frozen_figures(&f) {
+        Some(approved) => approved,
+        None => {
+            live = Box::pin(figures(st, ctx, &f)).await?.0;
+            &live
+        }
+    };
+    Ok(shown["payable"].as_str().and_then(|x| x.parse().ok()).unwrap_or_default())
+}
+
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
-    let frozen = ["approved", "submitted", "filed"].contains(&f.status.as_str());
+    let frozen = frozen_figures(f);
     // EX203D depends on the catalogue at approval. Reading an archived EX200 must work even
     // when an older installation subsequently removed an item's excise classification.
-    let snapshot = f.data.approved.as_ref().filter(|_| frozen && f.kind == "excise");
+    let snapshot = f.data.approved.as_ref().filter(|_| frozen.is_some() && f.kind == "excise");
     let (live, checks, inp) = match snapshot {
         Some(a) if f.status == "filed" => (a.figures.clone(), Vec::new(), Inputs::empty(f.period)),
         _ => match figures(st, ctx, f).await {
@@ -4035,10 +4065,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
             Err(e) => return Err(e),
         },
     };
-    let mut shown = match (&f.data.approved, frozen) {
-        (Some(a), true) => a.figures.clone(),
-        _ => live.clone(),
-    };
+    let mut shown = frozen.unwrap_or(&live).clone();
     // The version shown: a change sent back with it is refused once the return or, for an approval, its figures changed
     // (`unchanged`).
     let revision = v::revision(ctx.dek.as_slice(), &stored(f), &shown);
@@ -4104,7 +4131,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "prefilled": f.data.prefilled, "box7": f.data.box7,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
-        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| changed_since(&f.kind, &a.figures, &live)),
+        "changed_since_approval": frozen.is_some_and(|a| changed_since(&f.kind, a, &live)),
         "unverified_input_tax": (!inp.unverified.is_empty()).then_some(unverified),
         // Deferred until verified (B177): what this return keeps out of box 9 and what it takes back in.
         "deferred_input_tax": shown["input_vat"]["deferred"].clone(),

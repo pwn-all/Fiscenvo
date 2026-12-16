@@ -596,6 +596,12 @@ async fn before_confirm(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut
     Ok(())
 }
 
+fn invoice_label(inv: &invoices::Stored) -> String {
+    inv.number.clone().unwrap_or_else(|| {
+        format!("draft {} {} {}", inv.doc.input.issue_date, inv.doc.input.currency, inv.doc.totals().tax_inclusive)
+    })
+}
+
 pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
     if name == "create_recurring_invoice" {
         return crate::sales::describe_recurring(st, ctx, input).await;
@@ -610,14 +616,7 @@ pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input:
     }
     let what = match s(input, "invoice") {
         Some(key) => match find_invoice(st, ctx, &key).await {
-            Ok(inv) => inv.number.clone().unwrap_or_else(|| {
-                format!(
-                    "draft {} {} {}",
-                    inv.doc.input.issue_date,
-                    inv.doc.input.currency,
-                    inv.doc.totals().tax_inclusive
-                )
-            }),
+            Ok(inv) => invoice_label(&inv),
             Err(_) => key,
         },
         None => ["kind", "period_start", "customer_id", "expense_id", "id"]
@@ -954,8 +953,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let path = Path((ctx.id, inv.id));
                 match name {
                     "issue_invoice" => {
-                        let (status, v) =
-                            Box::pin(invoices::issue(State(st.clone()), ctx.clone(), path, Default::default())).await?;
+                        let req = invoices::IssueIn {
+                            updated_at: s(&input, "updated_at").or_else(|| Some(rfc3339(inv.updated_at))),
+                            ..Default::default()
+                        };
+                        let (status, v) = Box::pin(invoices::issue(
+                            State(st.clone()), ctx.clone(), path, crate::validate::InputOr(req)
+                        )).await?;
                         if status == axum::http::StatusCode::ACCEPTED {
                             // The company's rules send it for approval: a person decides, never the assistant.
                             return Ok((
@@ -1127,13 +1131,19 @@ async fn execute_once(
         );
     }
     if access == Access::Critical && autonomy != "auto" {
-        let pending = PendingAction {
-            id: Uuid::now_v7(),
-            tool: name.into(),
-            summary: describe(st, ctx, name, &input).await,
-            input,
-            state: "pending".into(),
+        let summary = if name == "issue_invoice" {
+            // The amount shown and the version that can be issued must come from the same read.
+            let inv = match find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await {
+                Ok(inv) => inv,
+                Err(e) => return (failure(e), None, None),
+            };
+            input["invoice"] = json!(inv.id);
+            input["updated_at"] = json!(rfc3339(inv.updated_at));
+            format!("Issue invoice: {}", invoice_label(&inv))
+        } else {
+            describe(st, ctx, name, &input).await
         };
+        let pending = PendingAction { id: Uuid::now_v7(), tool: name.into(), summary, input, state: "pending".into() };
         let note = "The app now shows the user a Confirm button for this action. Tell them in one sentence what it \
                     will do; do not call it again.";
         return (json!({ "status": "awaiting_user_confirmation", "note": note }), None, Some(pending));
@@ -1725,6 +1735,10 @@ pub(crate) async fn decide_action(
         .ok_or_else(AppError::not_found)?;
     if p.state != "pending" {
         return Err(AppError::conflict("already_decided", "This action was already confirmed or cancelled"));
+    }
+    // Older confirmation cards did not record the revision they displayed.
+    if req.confirm && p.tool == "issue_invoice" && !p.input["updated_at"].is_string() {
+        return Err(invoices::changed());
     }
     p.state = if req.confirm { "confirmed" } else { "cancelled" }.into();
     let (name, input) = (p.tool.clone(), p.input.clone());

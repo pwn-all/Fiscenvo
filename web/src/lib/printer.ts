@@ -3,7 +3,7 @@
 // WebUSB: it prints on any ESC/POS printer, with or without Arabic code pages. Settings live on this device
 // (localStorage, per company); the server is not involved. Without a connected printer the till uses the print dialog.
 import { bi, type Key } from '#lib/i18n/index.svelte.ts';
-import { sumAmounts } from '#lib/calc.ts';
+import { printedPrice, sumAmounts } from '#lib/calc.ts';
 import { lineGross, type Receipt } from '#lib/pos.ts';
 import type { Address } from '#lib/types.ts';
 import { concat, DOTS, drawerKick, feedCut, INIT, raster, toBits } from '#lib/escpos.ts';
@@ -385,7 +385,7 @@ export function renderReceipt(receipt: Receipt, widthDots: number): HTMLCanvasEl
 		if (i) p.gap(Math.round(p.u / 3));
 		p.text(l.name || l.description);
 		const disc = l.discount_percent ? ` −${l.discount_percent}%` : '';
-		p.pair(`${nq.format(Number(l.quantity))} × ${amt(l.unit_price)}${disc} · ${rate(l.tax_category)}`, amt(lineGross(d.totals, i)), small);
+		p.pair(`${nq.format(Number(l.quantity))} × ${printedPrice(l.unit_price)}${disc} · ${rate(l.tax_category)}`, amt(lineGross(d.totals, i)), small);
 	});
 	p.rule();
 	p.pair(L('p.subtotal'), amt(d.totals.tax_exclusive));

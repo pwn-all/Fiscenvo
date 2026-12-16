@@ -1,12 +1,12 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { expiryState, lotsLeft, trimLots } from './items.ts';
+import { expiryState, lotsLeft, priceRequests, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
@@ -753,7 +753,14 @@ test('i18n modules: no key redefines a core key or another module\'s', async () 
 	assert.deepEqual(clashes, []);
 });
 
-import { statement as portalStatement, type Entry } from './portal.ts';
+import { balances, statement as portalStatement, type Entry } from './portal.ts';
+
+test('portal balances keep overpayments as credit until refunded', () => {
+	const entry = (kind: Entry['kind'], amount: string, currency = 'AED'): Entry => ({ date: '2026-03-01', kind, number: 'X', currency, amount });
+	const entries = [entry('invoice', '500'), entry('payment', '-600'), entry('invoice', '50'), entry('invoice', '25', 'USD')];
+	assert.deepEqual(balances(entries), [{ currency: 'AED', amount: '-50.00' }, { currency: 'USD', amount: '25.00' }]);
+	assert.equal(balances([...entries, entry('refund', '100')])[0].amount, '50.00');
+});
 
 test('portal statement: opening before the period, running balance, closing, per currency', () => {
 	const e = (date: string, kind: Entry['kind'], amount: string, currency = 'AED'): Entry => ({ date, kind, number: 'X', currency, amount });
@@ -1156,6 +1163,14 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 	assert.equal(decimalInput('١٬٠٠٠٫٥٠'), '1000.50', 'Arabic-Indic digits and separators');
 	assert.equal(decimalInput('100.00'), '100.00');
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
+});
+
+test('annual budget spreads formatted totals exactly and rejects invalid input', () => {
+	assert.deepEqual(spreadAnnual('12,000.00'), Array(12).fill('1000.00'));
+	assert.deepEqual(spreadAnnual('١٢٬٠٠٠٫٠١'), [...Array(11).fill('1000.00'), '1000.01']);
+	assert.deepEqual(spreadAnnual('-0.01'), [...Array(11).fill('0.00'), '-0.01']);
+	assert.deepEqual(spreadAnnual('0'), Array(12).fill('0.00'));
+	for (const bad of ['', 'twelve', '1.333', '1e3', '12,000,000,000,000.01']) assert.equal(spreadAnnual(bad), null);
 });
 
 import { AREAS, areaOf, areasOf, choices, seesAll, type Area, type Level } from './access.ts';
@@ -1986,7 +2001,46 @@ test('ageing buckets and open items from a spreadsheet', () => {
 });
 
 import { DIRHAM, withDirham } from './dirham.ts';
-import { retentionParts } from './calc.ts';
+import { catalogueCost, printedPrice, retentionParts } from './calc.ts';
+
+test('printed unit prices keep up to four decimals and amounts keep two', () => {
+	assert.equal(printedPrice('0.0040'), '0.004');
+	assert.equal(printedPrice('0.0001'), '0.0001');
+	assert.equal(printedPrice('1000'), '1,000.00');
+	assert.equal(printedPrice('1234.5678'), '1,234.5678');
+	assert.ok(withDirham(0.004, 'en-AE', 4).includes('0.004'));
+	assert.ok(withDirham(40, 'en-AE', 4).includes('40.00'));
+	assert.ok(withDirham(0.004, 'en-AE').includes('0.00'));
+});
+
+test('purchase and deemed supply costs are converted from AED at the document rate', () => {
+	assert.equal(catalogueCost('367.25', 'AED', '3.6725'), '367.25');
+	assert.equal(catalogueCost('3,672.50', 'USD', '3.6725'), '1000.0000');
+	assert.equal(catalogueCost('367.25', 'usd', '3.6725'), '100.0000');
+	assert.equal(catalogueCost('1', 'USD', '3'), '0.3333');
+	assert.equal(catalogueCost('1', 'USD', '0'), '');
+	assert.equal(catalogueCost('1', 'USD', null), '');
+	assert.equal(catalogueCost(undefined, 'AED'), '');
+});
+
+test('a later catalogue price or manual edit supersedes an earlier quantity break', async () => {
+	const requests = priceRequests();
+	const line = { unit_price: '80' };
+	const tier = { price: '80', currency: 'AED', list: { name: 'Trade' } };
+	const fallback = { price: '100', currency: 'AED', list: null };
+	let reply!: (result: typeof tier) => void;
+	requests.update(line, 'AED', new Promise<typeof tier>((resolve) => { reply = resolve; }));
+	requests.update(line, 'AED', Promise.resolve(fallback));
+	await requests.settle();
+	reply(tier);
+	await Promise.resolve();
+	assert.equal(line.unit_price, '100');
+	requests.update(line, 'AED', Promise.resolve(tier));
+	requests.cancel(line);
+	line.unit_price = '77';
+	await requests.settle();
+	assert.equal(line.unit_price, '77');
+});
 
 test('the Dirham sign replaces AED, left of the amount (B158)', () => {
 	const s = withDirham(1234.5, 'en-AE');
@@ -1996,7 +2050,7 @@ test('the Dirham sign replaces AED, left of the amount (B158)', () => {
 });
 
 test('retention is withheld per tax category as the server does (B151)', () => {
-	const line = (price: string, cat: 'S' | 'Z', extra: Partial<Line> = {}): Line => ({ description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: price, tax_category: cat, ...extra });
+	const line = (price: string, cat: Line['tax_category'], extra: Partial<Line> = {}): Line => ({ description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: price, tax_category: cat, ...extra });
 	// 10% of 300,000 certified; the advance deduction does not count.
 	const parts = retentionParts([line('300000', 'S'), line('30000', 'S', { quantity: '-1', deposit_id: 'd' })], { percent: '10' });
 	assert.deepEqual(parts.map((p) => [p.category, fmtCents(p.cents)]), [['S', '30000.00']]);
@@ -2005,6 +2059,10 @@ test('retention is withheld per tax category as the server does (B151)', () => {
 	assert.deepEqual(two.map((p) => fmtCents(p.cents)), ['10.00', '20.00']);
 	const capped = retentionParts([line('1000', 'S')], { percent: '10', cap: '50' });
 	assert.equal(fmtCents(capped[0]!.cents), '50.00');
+	const tiny = retentionParts([line('2500.05', 'S'), line('2500.05', 'Z'), line('2500.05', 'E'), line('0.01', 'O')], { percent: '10' });
+	assert.deepEqual(tiny.map((p) => fmtCents(p.cents)), ['250.01', '250.00', '250.01']);
+	const exempt = retentionParts([line('500', 'E', { exemption_code: 'DL8.46.2' }), line('500', 'E', { exemption_code: 'DL8.46.3' })], { percent: '10' });
+	assert.deepEqual(exempt.map((p) => fmtCents(p.cents)), ['50.00', '50.00']);
 });
 
 test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all blank (Cabinet Decision 215/2025)', () => {
@@ -2049,7 +2107,18 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
-import { quarterStart, uaeToday } from './dates.ts';
+import { dashboardPeriods, quarterStart, uaeToday } from './dates.ts';
+import type { FilingSummary } from './types.ts';
+
+test('the current VAT estimate and the earliest unpaid deadline can refer to different returns', () => {
+	const prior: FilingSummary = { kind: 'vat', period_start: '2026-01-01', period_end: '2026-03-31', due_date: '2026-04-28', days_left: -2, status: 'filed', state: 'overdue', outstanding: '1000.00' };
+	const current: FilingSummary = { kind: 'vat', period_start: '2026-04-01', period_end: '2026-06-30', due_date: '2026-07-28', days_left: 89, status: 'open', state: 'current' };
+	for (const vat of [[prior, current], [current, prior]]) {
+		assert.deepEqual(dashboardPeriods({ vat, ct: [] }), { estimate: current, deadline: prior });
+	}
+	assert.equal(dashboardPeriods({ vat: [prior], ct: [] }).estimate, undefined);
+	assert.equal(dashboardPeriods({ vat: [{ ...prior, state: 'done' }, current], ct: [] }).deadline, current);
+});
 import { localParts } from './notify.ts';
 
 test('UAE payment day changes at 20:00 UTC, including year end', () => {

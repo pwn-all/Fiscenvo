@@ -24,8 +24,8 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 | --- | --- | --- |
 | `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`, `written_off` (zero balance with an unrecovered write-off, also available in the status filter); credit notes count negative; AED at the document's rate; net (AED) and VAT (AED) as the ledger posts them: on a margin-scheme sale the VAT on its margins and the rest of the price, on a disclosed agent's invoice none (the principal's sale, so net + VAT is less than the total there) |
 | `expenses` | booked expense | expenses waiting for approval or rejected stay out, as in the books; supplier credit notes count negative |
-| `payments` | payment received on an issued invoice | applied credit notes are not payments |
-| `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted: nothing from an agent's invoices) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
+| `payments` | payment received on an issued invoice | AED at the settlement rate including rounding, excluding applied credit and pre-cutover settlements |
+| `customers` | customer | issued invoices, accrual sales net of VAT and credits (advances count on the final invoice, excluding deemed supplies, agent sales and asset disposals) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |
 | `postings` | debit or credit line of the ledger | on the company's accounting basis; payroll postings (monthly totals) only for members who have them in their books (owners, admins, accountants and viewers granted payroll totals: [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)), as in every ledger report |
 | `vat` | VAT category of an issued document, or an expense | documents by tax point, expenses by date, without documents brought over from another app or billed as a disclosed agent, and a margin-scheme sale at its price less the VAT on its margins and that VAT (as the VAT return counts them) |
 | `time` | time entry | hours, billable value (project currency), cost (AED), status `unbilled`, `billed`, `non_billable`, `running` |
@@ -233,7 +233,9 @@ Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `sta
 *Accounting → Cash-flow forecast* (B152, `forecast.rs`): from today's cash and bank balance (1000, the bank module's
 accounts and floats, money received and not yet deposited; accrual basis), the money expected in and out, week by
 week for 13 weeks (`weeks` 1–26) or month by month (`months` 1–12, the first from today to the month's end), each
-period's opening, in, out and closing balance. Nothing is posted.
+period's opening, in, out and closing balance. Payments and refunds already recorded for a future
+date enter on that date at their actual AED value. Only the remaining unpaid amount follows the
+due date, customer delay or promised date. Nothing is posted.
 
 | Source | Expected |
 | --- | --- |
@@ -241,7 +243,7 @@ period's opening, in, out and closing balance. Nothing is posted.
 | `payable` | open bills on their due date |
 | `recurring` | the next runs of recurring invoices and bills, with the company's payment terms |
 | `payroll` | approved runs on their pay day, and the months after the latest run at its net, on the 1st of the next month |
-| `tax` | VAT, excise and Corporate Tax returns assessed and unpaid on their due dates; the VAT of periods not filed whose return falls due in the horizon, as the return stands now (Decree-Law Art. 70: 28 days after the period) |
+| `tax` | Unpaid assessed VAT, excise and Corporate Tax, plus VAT due within the horizon at the approved amount or current filing preview, including saved adjustments. The representative pays group VAT and members pay only for their own days outside the group (VAT Executive Regulation Arts. 12 and 64). |
 | `loan` | facility instalments ([FACILITIES.md](FACILITIES.md)) |
 | `cheque` | cheques waiting to clear, on their date (AED cheques) |
 | `manual` | what-if items (`POST /ledger/forecast-items { date, amount, description, scenario? }`, sealed): positive in, negative out; with a `scenario`, only when that scenario is chosen. An item with `document_id` (no amount) moves an open invoice's or bill's expected date instead (the last move wins) |

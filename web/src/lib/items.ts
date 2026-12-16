@@ -3,6 +3,30 @@ import type { ItemType, TaxCategory } from './types.ts';
 import type { Supplier } from './purchasing.ts';
 import type { ExciseItem } from './excise.ts';
 
+/** Quantity changes may finish out of order. Only the latest request for each line can set its price. */
+export function priceRequests() {
+	type Row = { unit_price: string };
+	type Price = { price: string; currency: string };
+	const pending = new Map<Row, Promise<void>>();
+	return {
+		cancel(line: Row) {
+			pending.delete(line);
+		},
+		update(line: Row, currency: string, lookup: Promise<Price | null>) {
+			const job = lookup.then((p) => {
+				if (pending.get(line) !== job) return;
+				pending.delete(line);
+				// The catalogue fallback is a price too, even when no list covers the quantity.
+				if (p) line.unit_price = p.currency === currency ? p.price : '';
+			});
+			pending.set(line, job);
+		},
+		async settle() {
+			while (pending.size) await Promise.all(pending.values());
+		}
+	};
+}
+
 export type ItemData = {
 	lead_time_days?: number;
 	safety_days?: number;

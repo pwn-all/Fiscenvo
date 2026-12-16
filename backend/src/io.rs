@@ -1088,8 +1088,38 @@ fn restored_postings(
 }
 
 /// Highest numeric suffix among `numbers` that start with `prefix` (e.g. INV-00042 → 42).
-pub(crate) fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
-    numbers.filter_map(|n| n.strip_prefix(prefix)?.parse::<i64>().ok()).max().unwrap_or(0)
+fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
+    // Don't let an arbitrary external identifier exhaust a BIGINT counter.
+    numbers
+        .filter_map(|n| n.strip_prefix(prefix))
+        .filter(|s| s.trim_start_matches('0').len() <= 18 && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|s| s.parse().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// All document kinds share the same unique (company_id, number). An imported sale can occupy
+/// a self-billing number, just as a migrated credit may use the company's current sale prefix.
+pub(crate) async fn advance_sequences<'a>(
+    tx: &mut sqlx::PgConnection,
+    company: Uuid,
+    profile: &crate::company::CompanyProfile,
+    numbers: impl Iterator<Item = &'a str> + Clone,
+) -> AppResult<()> {
+    let high = |prefix| max_sequence(numbers.clone(), prefix);
+    sqlx::query(
+        "UPDATE companies SET invoice_seq = GREATEST(invoice_seq, $2), credit_note_seq = GREATEST(credit_note_seq, $3), \
+         self_billing_seq = GREATEST(self_billing_seq, $4), self_billing_credit_seq = GREATEST(self_billing_credit_seq, $5) \
+         WHERE id = $1",
+    )
+    .bind(company)
+    .bind(high(&profile.invoice_prefix))
+    .bind(high(&profile.credit_note_prefix))
+    .bind(high(invoices::SELF_BILLING_PREFIX))
+    .bind(high(invoices::SELF_BILLING_CREDIT_PREFIX))
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 async fn import_backup(
@@ -1328,19 +1358,8 @@ async fn import_backup(
         }
         // The submitter is not in the backup: any admin may decide on restored pending expenses.
         insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
-        // Continue numbering after the highest imported number so new documents never collide.
-        let issued = || new_invoices.iter().filter_map(|(_, k, _, n, _)| n.as_deref().map(|n| (k.as_str(), n)));
-        let inv_max = max_sequence(issued().filter(|(k, _)| *k == "invoice").map(|(_, n)| n), &profile.invoice_prefix);
-        let cn_max =
-            max_sequence(issued().filter(|(k, _)| *k == "credit_note").map(|(_, n)| n), &profile.credit_note_prefix);
-        sqlx::query(
-            "UPDATE companies SET invoice_seq = GREATEST(invoice_seq, $2), credit_note_seq = GREATEST(credit_note_seq, $3) WHERE id = $1",
-        )
-        .bind(ctx.id)
-        .bind(inv_max)
-        .bind(cn_max)
-        .execute(&mut *tx)
-        .await?;
+        advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, _)| n.as_deref()))
+            .await?;
         tx.commit().await?;
         // Tax calendar: only when this company has none yet.
         let t = &b["company"]["tax_settings"];

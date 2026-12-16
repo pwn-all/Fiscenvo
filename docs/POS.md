@@ -269,7 +269,7 @@ ESC/POS thermal printer (see Printing receipts). It contains the words **Simplif
 Invoice** (business buyer) or **Tax Credit Note** (refund). It also shows:
 
 - the supplier's name, address and TRN, the number, and the date and time of issue;
-- each item with its quantity, unit price, discount and VAT rate;
+- each item with its quantity, unit price (up to four decimals), discount and VAT rate
 - the total excluding VAT, the VAT per rate, and the total in the receipt's currency, with the VAT in AED and
   the exchange rate when it is another currency;
 - the tenders (foreign cash with its rate) and change.

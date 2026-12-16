@@ -192,7 +192,7 @@
 											<tr>
 												<td>{line.description}</td>
 												<td class="num nowrap"><span dir="ltr">{line.quantity} {line.unit_code}</span></td>
-												<td class="num nowrap">{money(line.unit_price, o.currency)}</td>
+												<td class="num nowrap">{money(line.unit_price, o.currency, 4)}</td>
 											</tr>
 										{/each}
 									</tbody>

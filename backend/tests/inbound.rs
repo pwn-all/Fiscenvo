@@ -140,6 +140,17 @@ async fn inbound_e_invoices() {
         (Some("-1200.00"), Some("-60.00"))
     );
 
+    // A credit note reduces the payable, but the supplier has not sent money.
+    assert_eq!(credit["open_balance"], "1260.00");
+    let tb = ceo.ok("GET", &format!("{buyer}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert!(!tb["rows"].as_array().unwrap().iter().any(|r| r["code"] == "1010" && r["debit"] != r["credit"]));
+    let settled = ceo
+        .ok("POST", &format!("{buyer}/expenses/{eid}/apply-credit"), Some(json!({"credit_note_id":credit["id"]})))
+        .await;
+    assert_eq!(settled["open_balance"], "0.00");
+    let left = ceo.ok("GET", &format!("{buyer}/expenses/{}", credit["id"].as_str().unwrap()), None).await;
+    assert_eq!(left["open_balance"], "0.00");
+
     // The sealed inbox: only admins manage it.
     let invite = ceo
         .ok(
@@ -255,6 +266,7 @@ async fn inbound_e_invoices() {
 #[derive(Default)]
 struct Received {
     acube: Vec<(String, String)>,
+    acube_pages: Vec<usize>,
     downloads: usize,
     flick: Vec<(String, String)>,
     bridge: Vec<(String, String)>,
@@ -283,8 +295,9 @@ fn providers(fake: Shared) -> axum::Router {
                     assert!(h.get("authorization").is_some_and(|v| v == "Bearer jwt-1"));
                     assert_eq!((q["direction"].as_str(), q["tin"].as_str()), ("incoming", "1007654321"), "{q:?}");
                     let page: usize = q["page"].parse().unwrap();
-                    let docs: Vec<Value> = fake.lock().unwrap().acube.iter().skip((page - 1) * 100).take(100).map(|(id, _)| {
-                        json!({ "uuid": id, "direction": "incoming", "status": "received", "invoiceDate": "2027-01-20T00:00:00+00:00" })
+                    fake.lock().unwrap().acube_pages.push(page);
+                    let docs: Vec<Value> = fake.lock().unwrap().acube.iter().enumerate().skip((page - 1) * 100).take(100).map(|(i,(id, _))| {
+                        json!({ "uuid": id, "direction": "incoming", "status": "received", "invoiceDate": if i<50 {"2027-01-20"} else {"2027-01-19"} })
                     }).collect();
                     Json(Value::Array(docs))
                 }
@@ -603,6 +616,40 @@ async fn received_from_the_provider_and_checked_before_booking() {
         (done["expense"]["currency"].as_str(), done["expense"]["exchange_rate"].as_str()),
         (Some("USD"), Some("3.6725"))
     );
+
+    // Rounding each line separately produces 3.68 VAT and 77.14 payable. Reconcile both AED totals.
+    let pair = [("Nickel", "10", "S"), ("Zinc", "10", "S")];
+    let usd = sale(&mut ceo, &seller, ours, "2027-01-27", "USD", &pair).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": usd }))).await;
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    let totals = &done["expense"]["totals"];
+    assert_eq!(totals["vat_aed"], "3.67");
+    assert_eq!(totals["recoverable_vat_aed"], "3.67");
+    assert_eq!(totals["net_aed"], "73.45");
+    assert_eq!(totals["total_aed"], "77.12");
+    let stored = ceo.ok("GET", &format!("{buyer}/expenses/{}", done["expense"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(stored["totals"], *totals);
+    let single = sale(&mut ceo, &seller, ours, "2027-01-27", "USD", &pair[..1]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":single}))).await;
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(done["expense"]["totals"]["total_aed"], "38.56");
+    assert_eq!(done["expense"]["totals"]["recoverable_vat_aed"], "1.84");
+    for (from, to) in [
+        (">3.67</cbc:TaxAmount>", ">3.68</cbc:TaxAmount>"),
+        (">77.12</cbc:DocumentDescription>", ">77.14</cbc:DocumentDescription>"),
+        ("aedtotal-incl-vat", "other"),
+    ] {
+        let usd = sale(&mut ceo, &seller, ours, "2027-01-28", "USD", &pair).await;
+        let xml = usd.replacen(from, to, 1);
+        assert_ne!(xml, usd);
+        let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+        let path = format!("{buyer}/inbound/{}", up["id"].as_str().unwrap());
+        assert_eq!(ceo.ok("GET", &path, None).await["totals_match"], false);
+        let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(json!({}))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_mismatch")));
+    }
 }
 
 #[tokio::test]
@@ -657,6 +704,36 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
     assert_eq!(booked["expense"]["open_balance"], "850.00");
     assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
+    // A fully prepaid invoice uses the same advance workflow, with no second bank payment.
+    let advance = ceo
+        .ok(
+            "POST",
+            &format!("{buyer}/expenses"),
+            Some(json!({
+                "date":"2026-10-04", "supplier_name":"Falcon Trading LLC", "supplier_trn":"100123456700003",
+                "description":"Full advance", "category":"supplier_advance", "currency":"AED", "net_amount":"1050",
+                "vat_amount":"0", "treatment":"out_of_scope", "payment_method":"bank_transfer"
+            })),
+        )
+        .await;
+    let full = sale(&mut ceo, &seller, ours, "2026-12-01", "AED", &[("Goods", "1000", "S")]).await.replace(
+        r#"<cbc:PayableAmount currencyID="AED">1050.00"#,
+        r#"<cbc:PrepaidAmount currencyID="AED">1050.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">0.00"#,
+    );
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":full}))).await;
+    let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
+    assert_eq!(doc["advances"][0]["id"], advance["id"]);
+    let (status, err) = ceo.call("POST", &path, Some(json!({}))).await;
+    assert_eq!((status, err["fields"]["advance_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
+    assert_eq!(booked["expense"]["open_balance"], "0.00");
+    assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
+    let used = ceo.ok("GET", &format!("{buyer}/expenses/{}", advance["id"].as_str().unwrap()), None).await;
+    assert_eq!(used["open_balance"], "0.00");
+    let tb = ceo.ok("GET", &format!("{buyer}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    let bank = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1010").unwrap();
+    assert_eq!(bank["credit"], "1250.00", "two supplier advances only");
+
     // The seller issues its domestic reverse-charge supply without the buyer's declarations on file (warned only).
     let mut settings = calendar.clone();
     settings["rc_declarations"] = json!("warn");
@@ -844,4 +921,20 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
     let expense = booked["structuredContent"]["expense_id"].as_str().unwrap().to_string();
     assert_eq!(ceo.ok("GET", &format!("{buyer}/expenses/{expense}"), None).await["category"], "office");
     assert_eq!(tool("import_inbound_invoice", json!({ "invoice": number })).await["isError"], true, "booked once");
+
+    // A full first page sorted by date is not the whole inbox. Resume on the second page even when
+    // every reference on the first is known, then look for new deliveries from the start.
+    let acube = json!({ "provider":"acube","endpoint_url":fake_url,"account":"ops@oasis.ae","api_key":"pw","fetch_inbound":true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(acube)).await;
+    let source = seller_invoice(&mut ceo, &seller, "dated").await;
+    let uuid = source.split("<cbc:UUID>").nth(1).unwrap().split('<').next().unwrap();
+    fake.lock().unwrap().acube =
+        (0..101).map(|i| (format!("p-{i}"), source.replace(uuid, &uuid::Uuid::new_v4().to_string()))).collect();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 100);
+    fake.lock().unwrap().acube_pages.clear();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(fake.lock().unwrap().acube_pages.first(), Some(&2));
+    fake.lock().unwrap().acube.insert(0, ("later".into(), source));
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
 }

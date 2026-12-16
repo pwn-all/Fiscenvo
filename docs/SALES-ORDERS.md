@@ -189,17 +189,21 @@ all its invoices together), a release `schedule` (shares by due date, such as ha
 defects-liability period ends) and the VAT treatment:
 
 - **`upfront`**: the tax invoice is billed and taxed in full; the retention is a part of the receivable not yet due.
+  The amount withheld cannot exceed net consideration after allowances and advance deductions, excluding charges
+  collected for others. If it does, reduce the percentage or set a cap (`422 retention.percent: out_of_range`).
   It waits in **1105 Retention receivable** (Dr 1100 for the rest, Dr 1105 for the retention / Cr 4000, Cr 2100),
   is not in the invoice's *due* (reminders, statements, payment links ask for the rest) and is stated in the
   e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date
   (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice).
-- **`on_release`**: the retention is left off the tax invoice as a negative line in each tax category (in
-  proportion; the last takes the rounding), so the invoice's VAT is on the rest. The work certified is earned all
+- **`on_release`**: the tax invoice deducts retention separately for each tax category and exemption
+  reason. It rounds cumulative shares to keep the total exact, so VAT is on the rest. The work certified is earned all
   the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
   **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its
   lines name the invoice (`retention_of`) and take 1105 back, at that invoice's exchange rate (a difference is an
-  exchange difference), never revenue again. Releases are checked on issue against what is still held (drafts
-  count) under a lock of the invoice.
+  exchange difference), never revenue again. Creating a release draft reserves that amount. Each release,
+  write-off and issue checks the remaining amount under a lock on the original invoice. Each release uses the
+  remaining amounts by VAT category and exemption code after earlier releases and credits. A credit can restore
+  only what that release billed in each category.
 
 VAT: FTA guide VATGRE1 says retention follows the continuous-supply rules of Decree-Law Art. 26(1); certification
 is not a tax point. Left off the tax invoice, the retention is a supply when its tax invoice is issued, when it falls

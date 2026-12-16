@@ -106,6 +106,13 @@ default account stays out of that company's chart. Moving them now would move po
 | Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
 
 The company setting is the default; every report and `profit_and_loss` can show either basis.
+On the cash basis a chargeback first reduces excess payments held as customer credit. Only the part
+that takes receipts below the amount due reduces sales and VAT. When upgrading, postings through
+the last approved return or books closure retain their previous treatment.
+
+When one journal clears several provisions, the cash books allocate the net payment once, in
+order of gratuity, pension, savings contributions and accrued interest. A balance transferred to
+another liability waits for payment. A refund unwinds the expense it originally settled.
 
 ### Date of supply
 
@@ -199,6 +206,9 @@ the years left after a sale ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme
 These entries (source `vat_recovery`, SourceType `General Journal` in the FAF) are derived from the
 purchases, invoices and VAT calendar like every other posting, on both bases, and use the same figures as
 the VAT return; without a VAT calendar they are not made and residual VAT stays in 1300.
+On the cash basis each purchase's share of the adjustment moves only as it is paid, on the later
+of the adjustment date and the payment date. A cheque counts when cleared. The VAT return keeps
+the allocation for the original VAT period (Executive Regulation Art. 55).
 
 ## Exchange differences
 
@@ -222,11 +232,17 @@ settled; a supplier credit note applied to a bill (by hand or set off in a payme
 applied credit books nothing. Payments recorded before rates were kept have none and post at
 the document's rate as before.
 
+The payment or credit application that clears the balance takes the remaining fils. A later
+overpayment leaves that allocation in place. For imported invoices the balance starts at its
+actual AED opening amount. Settlements already posted in closed or approved periods when this
+rule was introduced keep their original amounts.
+
 **Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
 of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
-retention they withhold upfront still held in 1105, and open bills and supplier credit notes (2000), at their
-document's rate; and the balances of foreign-currency bank, card and clearing accounts (their opening balance and the
+retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
+retention still payable (2010). The carrying value is the posted AED amount less the actual settlement
+entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, not lines still to reconcile) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
 rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
@@ -294,6 +310,8 @@ Under [IFRS 16](https://www.ifrs.org/issued-standards/list-of-standards/ifrs-16-
 contractual maturities and splits principal due within twelve months from later amounts. Each month's entries
 include straight-line depreciation and interest (annual interest spread over the payment year). Link the
 landlord's single rent purchase with `lease_id` to debit the current liability while preserving invoice VAT.
+Only the VAT-exclusive amount settles that liability. Blocked VAT is expensed in 7260 and the
+recoverable share follows the usual input VAT rules.
 Actual bills drive settlement, so reconcile their net amounts to the schedule. Cash books expense rent when paid.
 Remeasure on a later payment-period boundary with replacement terms for the remaining term. Earlier months
 stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered
@@ -315,6 +333,11 @@ invoice** in the asset's form opens such an invoice. When the invoice is issued,
 | Register | The asset is disposed of at the invoice's tax date with the line's net (AED) as proceeds (`sale` on the asset). The disposal entry debits 4100 with those proceeds instead of the bank, and books cost (1500), accumulated depreciation (1590) and the gain (4100) or loss (7900) as before: 4100 keeps only the gain |
 | Cash basis | The receipts credit the line's share to 4100 (no sales); the register posts no disposal of its own |
 
+For newly issued invoices, each document allowance or charge is shared by the eligible lines of its own
+VAT category in proportion to their net prices (VAT Decree-Law Art. 39, IFRS 15.81). Amounts collected
+for others are separate. The adjusted asset value determines disposal proceeds and the capital asset
+exclusion from input tax apportionment. Previously issued documents keep their original allocation.
+
 So the income, the bank and the VAT are counted once, and box 1 (or 4) and the FAF supply listing carry the sale.
 The income is booked on the date of supply, the day the disposal takes the asset out (IAS 16.67-71; CT Law Art. 20):
 a van with a net book value of 55,000 delivered on 28 December 2026 and invoiced on 5 January 2027 for 50,000 shows
@@ -329,7 +352,9 @@ proceeds before this rule are kept as they are (no VAT was charged by Fiscenvo o
 if any, was issued as an ordinary sale); editing other fields of such an asset is not refused.
 
 **Credit and debit notes.** A credit note of that invoice keeps the asset line and debits 4100 with the amount
-credited. Once the whole sale is credited the asset comes back on the credit note's date: the disposal entry
+credited. A price reduction alone leaves the asset sold. To take it back, issue a credit note for cancellation
+or return (VAT Law Art. 61(1)(a) or (d)) for the remaining consideration, including debit notes. A credit or
+debit note cannot predate the disposal (`422 issue_date: out_of_range`). The disposal entry
 stays on its day and its reversal (`Asset returned`) is posted on the credit note's, and depreciation goes on from
 there, skipping the months it was away (the rest of its life follows). A partial credit note only reduces the
 income. A debit note adds to the proceeds' income only. An asset an invoice sold cannot be reversed, deleted or
@@ -473,7 +498,9 @@ Balanced manual entries (opening balances, accruals, corrections). They are neve
 **Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
 one sent at the same moment, gets `409 already_reversed`). Neither a journal nor its
 reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
-journal list reverses the entry and opens a copy of it to correct and save as a new journal.
+journal list opens a copy to correct and save once the reversal posts. While a reversal waits for approval,
+the original stays in the books (`reversal_pending: true`, `reversed: false`). After approval, choose **Copy**
+on the original to enter the correction. Rejection makes **Reverse** available again.
 
 A manual journal (also one the assistant posts) cannot touch the VAT accounts 1300 and 2100 (`422
 lines.N.account: vat_account`): the VAT return reads documents, so VAT booked by a journal would be in the books
@@ -744,7 +771,8 @@ change in cash to the fils (`ledger::statements::flows`):
   payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
 - **investing**: money for non-current assets, the bill of a capitalised purchase paid (however it is paid: a payment
   recorded on it, a matched bank line or a payment batch all post its payment under the bill; test
-  `bank_payment_of_a_capitalised_bill_is_investing`), and the receipts of an invoice selling only fixed assets;
+  `bank_payment_of_a_capitalised_bill_is_investing`), and the gross receipts of an invoice selling only fixed assets
+  on both the cash and accrual bases (IAS 7.16(b));
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease payments).
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends

@@ -10,7 +10,7 @@ Each module documents its own endpoints and behaviour:
 
 | Module | Document |
 | ------ | -------- |
-| Ledger, reports, fixed assets and leases | [LEDGER.md](LEDGER.md) including `GET /ledger/reports/statement?kind&from&to&columns\|compare&count&format` (profit and loss, classified balance sheet, cash flows, changes in equity, trial balance; [Financial statements](LEDGER.md#financial-statements)), `PUT /ledger/accounts/:code` (`{ subtype }`, [Account sub-types](LEDGER.md#account-sub-types)), `GET /ledger/reports/general-ledger?…&format=csv\|xlsx\|pdf`, `GET/POST /ledger/asset-classes`, `GET /ledger/fixed-assets/roll-forward`, `GET/POST /ledger/leases`, `POST /ledger/leases/:id/modify`, `DELETE /ledger/leases/:id` |
+| Ledger, reports, fixed assets and leases | [LEDGER.md](LEDGER.md) including [`GET /ledger/journals`](LEDGER.md#journals) (`reversal_pending` while a reversal awaits approval, `reversed` once posted), `GET /ledger/reports/statement?kind&from&to&columns\|compare&count&format` (profit and loss, classified balance sheet, cash flows, changes in equity, trial balance; [Financial statements](LEDGER.md#financial-statements)), `PUT /ledger/accounts/:code` (`{ subtype }`, [Account sub-types](LEDGER.md#account-sub-types)), `GET /ledger/reports/general-ledger?…&format=csv\|xlsx\|pdf`, `GET/POST /ledger/asset-classes`, `GET /ledger/fixed-assets/roll-forward`, `GET/POST /ledger/leases`, `POST /ledger/leases/:id/modify`, `DELETE /ledger/leases/:id` |
 | Stock valuation and replenishment | [ITEMS.md](ITEMS.md) covers `POST /items/:id/movements` (value, supplier declaration) and `GET /stock/reorder` (demand and dates) |
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) (a budget can be for one dimension value: `value_id`) |
 | Tracking dimensions (branch, cost centre, department) and income accounts per invoice line | [DIMENSIONS.md](DIMENSIONS.md#api) (`GET/POST /dimensions`, `PUT /dimensions/:id`, `GET /ledger/reports/by-dimension`; `dims` on invoice, purchase, journal and bank lines and on items, customers, suppliers, employees, stock locations, fixed assets and leases; `account` on invoice lines, `sales_account` and `purchase_account` on items; `dimension` and `value` on the ledger reports) |
@@ -507,6 +507,7 @@ type CompanyProfile = {
   phone?: string;                  // E.164, e.g. +97143001234
   email?: string;
   website?: string;                // https URL
+  // Neither prefix may be SB- or SBCN-, including either followed only by digits.
   invoice_prefix: string;          // default "INV-"
   credit_note_prefix: string;      // default "CN-"
   payment_terms_days: number;      // 0..365, default 30
@@ -547,7 +548,8 @@ e-invoicing provider whether the customer is on Peppol (its `peppol_endpoint`, e
 the answer as its `einvoicing_status` (`on_peppol`, else `not_onboarded`; `not_subject` stays): `200 Customer &
 { registered: boolean }`. `422 tin: required` without a TIN or participant id, `422 peppol_endpoint: invalid` for a
 predefined endpoint, `409 no_lookup` when the provider has none (the sandbox, A-Cube), `424 asp_error` when it does
-not answer, `409 customer_changed` when the customer was saved meanwhile ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
+not answer. The optional body `{updated_at}` binds the lookup to the editing form’s original version.
+The lookup returns `409 customer_changed` if another edit landed before the lookup or while the provider answered ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
 
 Every record people edit (customers, items, invoices, credit notes, quotes, expenses, purchase orders,
 projects, deals, employees) carries `custom_fields`, its values of the company's custom fields
@@ -668,7 +670,7 @@ type Line = {
   quantity: string;                // > 0, max 4 decimals
   unit_code: string;               // UN/ECE Rec 20 or Rec 21 (PINT AE list, ibr-cl-23; 422 lines.N.unit_code: invalid):
                                    // H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service, XBX box, …
-  unit_price: string;              // >= 0, max 4 decimals
+  unit_price: string;              // >= 0, max 4 decimals, retained on printed documents. Totals use 2.
   discount_percent?: string;       // 0..100
   tax_category: TaxCategory;       // rate is implied: S and AE → 5, Z → 0, E and O → none
   exemption_code?: "DL8.46.1" | "DL8.46.2" | "DL8.46.3" | "DL8.46.4"; // required for E
@@ -693,7 +695,7 @@ type Line = {
   asset_id?: string;               // sells this fixed asset (the register's id): S, Z or E, once per document, not with
                                    // item_id, deposits, agent or margin invoices; on issue the asset is disposed of at the
                                    // tax date with the line's net as proceeds (other income on that date), a credit note
-                                   // of the whole sale takes it back (LEDGER.md "Selling a fixed asset"). Needs full
+                                   // for cancellation or return covering the sale including debit notes takes it back. Needs full
                                    // accounting access to save, issue or draft a note of it (403 area_restricted).
                                    // 409 asset_disposed, period_locked (a capital assets scheme entry in closed books);
                                    // 422 lines.N.asset_id
@@ -768,6 +770,8 @@ type Invoice = {
                                   // its credit notes
   beneficiary?: { name?: string; id: string }; // free-zone beneficiary (BTAE-01) when not the buyer; dropped without
                                   // flag 1; flag 1 without any identifier: 422 beneficiary.id: required
+  // For a linked credit or debit note the server takes the original number and issue date
+  // from the issued document identified by original_invoice_id, including on issue.
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string;
@@ -801,6 +805,7 @@ type Invoice = {
   einvoice: EInvoice;             // its transmission (E-INVOICING.md "Transmission"), below
   replaces?: string;              // credit and re-issue: the invoice this draft replaces,
   reissued_as?: string;           // and on that invoice its replacement
+  reissue_blocked?: boolean;      // delivery or asset disposal linked to this invoice
   b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN, Peppol endpoint or tax
                                   // number abroad, not a deemed supply): a simplified tax invoice, never an e-invoice
                                   // (E-INVOICING.md "Sales to consumers"); frozen on issue, on a draft what issuing
@@ -859,7 +864,7 @@ type EInvoice = {
   exchange?: { status: "pending" | "delivered" | "accepted" | "rejected" | "not_required"; at?: string }; // to the buyer
   reporting?: { status: "pending" | "reported" | "failed" | "not_required"; reference?: string; at?: string }; // to the FTA
                                   // (absent: the provider has not said)
-  sent_at?: string; accepted_at?: string; // first taken by the provider; first accepted on the buyer's side
+  sent_at?: string; accepted_at?: string; // provider hand-over and buyer acceptance of the current transmission
   attempts?: { at: string; outcome: string; message?: string }[]; // the latest 20 hand-overs; outcome "error": no answer
   next_at?: string | null;        // when the automation run sends it again (queued) or checks on it
 };
@@ -885,26 +890,26 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput & { updated_at? }` | `Invoice` (drafts only); `409 invoice_changed` when it changed since the `updated_at` the editor read (the app's editor and the assistant always send it; without it the last write wins) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
-| POST | `/api/companies/:cid/invoices/:id/issue` | `{credit_override_reason?}` (optional body) | `Invoice` (422 lists PINT AE problems); `202` with the draft and its `approval` when the company's rules make it wait for approval ([PURCHASING.md](PURCHASING.md#approvals)): no number is used until an admin approves it (`POST …/approve`, which issues it; an owner's or admin's `credit_override_reason` is kept with the request and used if approving needs it). Past the customer's credit limit or on hold with credit control on: `409 credit_limit_exceeded` / `409 credit_hold`, or issued with `credit_check` (warn mode, or an owner's or admin's `credit_override_reason`, 3–500 characters; others `403`): [STATEMENTS.md](STATEMENTS.md#credit-control). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied. A note correcting a sale the customer raised under self-billing while its agreement covers such notes: `409 self_billed_by_buyer` (the customer issues them) |
+| POST | `/api/companies/:cid/invoices/:id/issue` | `{updated_at?, credit_override_reason?}` (optional body) | Send the reviewed draft’s `updated_at` on confirmation. A changed draft returns `409 invoice_changed` before approval or issue. Without a revision, the request uses the current draft. Returns `Invoice` (422 lists PINT AE problems); `202` with the draft and its `approval` when the company's rules make it wait for approval ([PURCHASING.md](PURCHASING.md#approvals)): no number is used until an admin approves it (`POST …/approve`, which issues it; an owner's or admin's `credit_override_reason` is kept with the request and used if approving needs it). Past the customer's credit limit or on hold with credit control on: `409 credit_limit_exceeded` / `409 credit_hold`, or issued with `credit_check` (warn mode, or an owner's or admin's `credit_override_reason`, 3–500 characters; others `403`): [STATEMENTS.md](STATEMENTS.md#credit-control). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied. A note correcting a sale the customer raised under self-billing while its agreement covers such notes: `409 self_billed_by_buyer` (the customer issues them) |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason and only sales invoices; `…/debit-note` the same). From an issued self-billed invoice: a self-billed credit note draft (`kind: "self_billed"` with `credit_note`, below; purchases access). `409 conflict` from a draft or a credit note |
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?, account?, rate?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`). `account`: where the money went, one of `GET /invoices/deposit-accounts` (`422 account: invalid`; docs/BANK.md "Recorded receipts"). `rate`: AED per unit of a foreign-currency document's currency when paid (default: the day's rate of the company's provider, else the document's; `422 rate: invalid` on an AED document, `rate: out_of_range \| invalid_decimal` above 100,000 or with more than six decimals); the difference from the document's rate is a realised exchange difference (docs/LEDGER.md "Exchange differences") |
 | GET | `/api/companies/:cid/invoices/deposit-accounts` | – | `[{ code, name }]`: the accounts a payment can be recorded into: bank and payment-provider accounts (not cards, not archived), 1000 Cash, the undeposited funds account (1170, or the company's code of that role) |
-| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. At another exchange rate the invoice books the difference on `date` (docs/LEDGER.md "Exchange differences"). Defaults: the corrected invoice, the most both allow, today. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
+| POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer and currency, no money moves. At another exchange rate the invoice books the difference on `date` (docs/LEDGER.md "Exchange differences"). The defaults are the corrected invoice, the most both allow and today. A date before either document's issue date returns `422 date: out_of_range`. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 payment_linked` when a bank line recorded, moved or deposited the payment. [Undo the bank match](BANK.md#recorded-receipts) first. `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
-| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only): the exact XML handed to the provider when it was sent live, else generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
+| GET | `/api/companies/:cid/invoices/:id/xml` | `?record=<uuid>` optional | `application/xml` PINT AE UBL 2.1 (issued only). A record ID selects the exact `sent` or `attempt` XML on this invoice (otherwise `404`). The default is its current live submission, else XML generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
 | POST | `/api/companies/:cid/invoices/:id/submit[?voluntary=true]` | – | `Invoice` (sends the XML to the configured ASP); `409 excluded` for an excluded transaction unless `voluntary=true` (then sent, `einvoice_voluntary`, audited `einvoice.voluntary`), `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), and for a live refusal the buyer or the FTA has or the provider is still working on (as `…/einvoice/correct` refuses it), `409 einvoice_busy` while another hand-over or check of it runs, `409 self_billed_by_buyer` for a sale a customer raised for us (it transmits it). `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider or environment than the one set up now; `409 einvoice_busy` while a hand-over, correction or another check of it runs; `424 asp_error` when the answer says nothing about it (the stored state stays) |
 | POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit` (an excluded one: `excluded`); after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
 | GET | `/api/companies/:cid/einvoices/worklist` | – | `{phase, live_from, mandatory_from, counts: {to_send, late, refused, unconfirmed}, documents: [{id, kind, number, issue_date, einvoice_due, einvoice_status, state}], exposure: {total_aed, months: [{month, invoices, invoices_aed, credit_notes, credit_notes_aed}]}}`: issued e-invoices dated from the go-live (self-billed ones with purchases access), each with its deadline (set on issue, else computed now: issued while the go-live was thought later); penalties (Cabinet Decision 173/2026: AED 100 each, AED 5,000 a month for each kind) only from the mandatory date and never for an excluded transaction sent voluntarily or its notes. E-INVOICING.md "Deadlines and penalties" |
-| GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML (`…/xml` serves what was sent) |
+| GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "attempt" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML. `attempt` means no confirmed hand-over for this version. Use `…/xml?record=<id>` to download it |
 | POST | `/api/companies/:cid/invoices/:id/einvoice/correct` | `{lines?, purchase_order?, buyer_reference?, payment_means?}` | `Invoice`: a blank string or `null` clears `purchase_order` or `buyer_reference` and omission preserves it. This corrects an e-invoice the provider refused before the buyer or the FTA had it (status `rejected`, or `failed` and never accepted, delivered or reported, with neither track still `pending`) and sends it again: the seller's (a VAT group member's with the group's TRN), buyer's and principal's details and a self-billed invoice's supplier account are taken again from their records, under the same number, dates and amounts and a new UUID; a provider that answers with the version it took before (it still holds the number) leaves it `rejected`, saying so (credit and re-issue it then). `lines` are the document's lines with only `name`, `item_type`, `hs_code` and `gtin` changed (`422 lines.N.<field>: as_issued` otherwise); `409 not_correctable`; `422` with PINT AE problems as on issue. Accountant+; tokens need `full` |
 | POST | `/api/companies/:cid/invoices/:id/write-offs` | `{date, amount?, reason?, notified_on, notice_file_id?}` | `Invoice`: writes off what is still due (default all) as a bad debt and claims its VAT back in the return of `date` ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)). `422 date: too_early` (not more than six months after the date of supply), `date: before_cutover` (a document brought over, on or before its cut-over), `notified_on: required \| out_of_range` (after `date` or before the supply), `amount: out_of_range` (also more than was owed on `date`: retention withheld upfront is owed only from its release), `amount: credited` (more than is left once the invoice's own credit notes are counted: their VAT was already reduced; the default amount leaves them out), `notice_file_id: invalid`; `409 not_writable` (not an issued invoice of our sale, an advance or a deemed supply), `vat_not_reported` (its period's VAT return is not filed), `vat_unpaid` (settlement missing by the claim date), `period_locked`, `no_free_code`, `invoice_changed`. Accountant+; tokens need `full`; audited `invoice.written_off` |
 | DELETE | `/api/companies/:cid/invoices/:id/write-offs/:wid` | – | `Invoice`: takes a write-off back; `409 period_locked` when its date or a later payment's is in a closed period. Audited `invoice.write_off_cancelled` |
 | POST | `/api/companies/:cid/invoices/:id/bad-debt-notice` | `{amount?, email?, to?}` | `{file_id, notified_on, amount, emailed}`: the notice of the amount written off (English and Arabic; `amount` defaults to and is checked as for the write-off), kept in Files linked to the invoice and the customer; with `email: true` sent to `to` (up to 10) or the customer's address through the company's mail server (`422 to: required`, `409 email_disabled`, `424 email_failed`). Accountant+; tokens need `full`; audited `invoice.bad_debt_notice` |
 | PUT | `/api/companies/:cid/invoices/:id/export-evidence` | `ExportEvidence` | `Invoice`: records a goods export's evidence after issue, in any period (history kept). Evidence can change Excise on a zone release or a duty-paid export while its period is open. `409 not_export` unless it is an issued invoice of zero-rated goods with a buyer or delivery address abroad or flagged as an export; `422 kind \| exported_on \| files …`; `409 period_locked` when completing or removing it would move an excise deduction already in a filed excise period. Audited `invoice.export_evidence_updated` |
-| POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`), linked back (`reissued_as`, recorded before the credit note is issued). `409 conflict` once re-issued or for a credit note; `409 invoice_changed` when the invoice kept changing meanwhile (nothing is issued then); `409 approval_required` when this member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)). Accountant+; tokens need `full` |
+| POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`), linked back (`reissued_as`, recorded before the credit note is issued). `409 linked_invoice` for a billed delivery or asset disposal. `409 conflict` once re-issued or for a credit note. `409 invoice_changed` when the invoice kept changing meanwhile (nothing is issued then); `409 approval_required` when this member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)). Accountant+; tokens need `full` |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?, stock_release_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
@@ -978,9 +983,9 @@ or terms and payment means `1`, goes to `0235:9900000097` and books only its VAT
   `original_invoice_id` must be an issued self-billed invoice of the same supplier (`422
   credit_note.original_invoice_id: invalid`) at the same exchange rate (`409 exchange_rate_mismatch`). It is
   numbered `SBCN-00001`, `261` in a PINT AE Self-Billing `CreditNote`, and books a supplier credit note
-  expense (`credit_note: true`, `original_document` the invoice number): with the invoice's purchase still to
-  be paid, at that purchase's `paid_at` and `payment_method` (applied to it: an open credit note, which a
-  payment batch of the purchase sets against it, SUPPLIERS.md "Paying suppliers"), else as a refund on its date.
+  expense (`credit_note: true`, `original_document` the invoice number). It reduces the linked bill up to
+  the amount still owed. If a payment batch holds the bill, that batch can apply the credit.
+  Any balance remains open until applied to another bill or refunded. Only a recorded refund moves cash.
 
 ### Totals algorithm (the client mirrors it for live previews; the server is authoritative)
 
@@ -1055,7 +1060,7 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key, auto_submit, fetch_inbound, environment}` |
 | PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?, auto_submit?, fetch_inbound?}` | same as GET. `422 endpoint_url: invalid_url` unless a public `https` address without a user name, password, query or fragment |
 | GET | `/api/companies/:cid/einvoicing/profile` | – | `{profile: EinvoicingProfile, scope: {phase: "large" \| "standard" \| "government" \| "b2c_only", revenue?: {amount_aed, from?, to, source: "books" \| "books_12_months" \| "entered"}, asp_by?, mandatory_from?, live_from?}, threshold_aed}`; the books' `revenue` only for members with the accounting area |
-| PUT | `/api/companies/:cid/einvoicing/profile` | `EinvoicingProfile` (without `changes`) | same as GET. Owner/admin; API tokens need `full`; audited `einvoicing.profile_updated`. `422 phase: invalid`, `revenue_year_end: required` (with `revenue_aed`), `voluntary_from: out_of_range` (before 1 Jul 2026), `voluntary_from: required` (with `pilot`) |
+| PUT | `/api/companies/:cid/einvoicing/profile` | `EinvoicingProfile` (without `changes`) | same as GET. Owner/admin; API tokens need `full`; audited `einvoicing.profile_updated`. A retail-only choice conflicting with business sales, or issuing a business sale under it, returns `409 business_transaction`. `422 phase: invalid`, `revenue_year_end: required` (with `revenue_aed`), `voluntary_from: out_of_range` (before 1 Jul 2026), `voluntary_from: required` (with `pilot`) |
 | GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access) |
 | PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}` (`exposure_aed`: CD 173/2026 item 4 for the days late from the mandatory date, none for a `b2c_only` company). Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed (the dates given checked against those already recorded) |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
@@ -1232,7 +1237,10 @@ key rotation.
   low_stock: number }             // items at or below a reorder point (ITEMS.md "Reorder points")
 ```
 
-Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
+Revenue and purchase costs are net of VAT and follow the supply or service period. Deposits become
+sales on the final invoice. A deemed supply contributes only VAT. Supplier advances, capitalised
+purchases and lease liability settlements are excluded from purchase costs. The `aging` buckets
+add up to `receivable`.
 
 `GET /api/companies/:cid/reports/cash-purchases?from=YYYY-MM-DD&to=YYYY-MM-DD&format=json|csv|xlsx|pdf` (Tax and
 Purchases areas) → the purchases dated (date of supply) in the range and how each was paid (TAX-FILING.md "Cash
@@ -1344,6 +1352,10 @@ Invitations: `POST /api/companies/:cid/invitations` now also returns `emailed: b
 emailed to the invitee when SMTP is configured; it is still returned for copying).
 
 ## Expenses (purchases, input VAT)
+
+The purchase linked to an issued self-billed document keeps its invoice details and XML. Changing those,
+deleting or reversing the purchase returns `409 self_billed_purchase`. Record payments, internal notes
+and cost allocations on the purchase. Correct the document through self-billing.
 
 ```ts
 type ExpenseTreatment =
@@ -2470,7 +2482,7 @@ Errors as above, with the fields named `target_url` and `event`; `403 insufficie
 | GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
 | POST | `/api/practice/jobs` | `{companies: uuid[], kinds: ("vat"\|"ct"\|"excise"\|"wps"\|"gpssa"\|"reconciliation"\|"close"\|"pack")[]}` | `{tasks: [{id, company_id, kind, due_date, source}]}`: one task per company and kind for the next unfiled period (accountant in each company). A second call returns the same tasks |
 | GET | `/api/practice/board` | – | `{companies: [{id, name, available, tasks?}]}`: the practice tasks, each company read with that membership's key (`available: false` without a key) |
-| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}`: copies onto the target and re-seals with its key (admin of both; audited in both). Existing account codes and custom fields are skipped; copied rules arrive switched off |
+| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). The copy skips existing account codes including bank and card accounts, and existing custom fields. Copied rules arrive switched off |
 | POST | `/api/practice/requests` | `{companies: uuid[], title, message?, name?, email?}` | `{requests: [{company_id, id}]}`: the same document request in each company (admin of each), as `POST /files/requests` |
 
 ```ts

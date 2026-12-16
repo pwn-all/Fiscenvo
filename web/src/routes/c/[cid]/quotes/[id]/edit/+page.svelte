@@ -26,7 +26,8 @@
 	});
 
 	async function save(input: InvoiceInput) {
-		await put<Quote>(`/api/companies/${cid}/quotes/${id}`, input);
+		if (!quote || quote.id !== id) return;
+		await put<Quote>(`/api/companies/${cid}/quotes/${id}`, { ...input, updated_at: quote.updated_at });
 		toast(t('sq.saved'));
 		await goto(`/c/${cid}/quotes/${id}`);
 	}

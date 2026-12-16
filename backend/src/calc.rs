@@ -19,6 +19,24 @@ pub fn round2(d: Decimal) -> Decimal {
     r
 }
 
+/// Distribute a rounded total over positive weights. Round the cumulative amount
+/// so even very small shares cannot borrow a cent from a negative remainder.
+pub(crate) fn running_shares(total: Decimal, whole: Decimal) -> impl FnMut(Decimal) -> Decimal {
+    let (mut weight, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    move |part| {
+        weight += part;
+        let through = if weight == whole {
+            total
+        } else {
+            // Large quantities can overflow an intermediate product even though the share fits.
+            round2(total.checked_mul(weight).map_or_else(|| total * (weight / whole), |n| n / whole))
+        };
+        let share = through - given;
+        given = through;
+        share
+    }
+}
+
 /// Rate printed on the document (`None` for exempt and out-of-scope supplies).
 pub fn display_rate(category: &str) -> Option<Decimal> {
     match category {
@@ -49,7 +67,7 @@ pub struct LineTotals {
 /// A document-level allowance (a discount on the whole document, IBG-20) or charge (a surcharge, fee or freight,
 /// IBG-21) in one VAT category (MoF e-invoicing guidelines §12.2(7), (8) and (13); docs/E-INVOICING.md "Discounts
 /// and charges on the whole document"). It changes its category's taxable amount, and so its VAT: VAT is due on the
-/// consideration after the discount (Decree-Law Art. 36).
+/// consideration after the discount (Decree-Law Art. 39).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Adjustment {

@@ -144,6 +144,9 @@ pub struct Parsed {
     pub tax: Decimal,
     /// VAT in AED for foreign-currency invoices (PINT AE requires it).
     pub tax_aed: Option<Decimal>,
+    /// BTAE-20, before payment rounding and prepayments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax_inclusive_aed: Option<Decimal>,
     pub tax_inclusive: Decimal,
     pub prepaid: Decimal,
     /// What the supplier rounded the amount payable by (IBT-114, `PayableRoundingAmount`; MoF e-invoicing guidelines
@@ -314,6 +317,9 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
             tax_aed = amount(total);
         }
     }
+    let tax_inclusive_aed = els(root, CAC, "AdditionalDocumentReference")
+        .find(|n| text(at(*n, "cbc:DocumentTypeCode")).as_deref() == Some("aedtotal-incl-vat"))
+        .and_then(|n| amount(at(n, "cbc:DocumentDescription")));
     let allowance_charges: Vec<DocCharge> = els(root, CAC, "AllowanceCharge")
         .map(|a| DocCharge {
             charge: text(at(a, "cbc:ChargeIndicator")).is_some_and(|c| c.eq_ignore_ascii_case("true")),
@@ -397,6 +403,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         tax_exclusive,
         tax,
         tax_aed,
+        tax_inclusive_aed,
         tax_inclusive,
         prepaid,
         rounding,
@@ -466,14 +473,37 @@ impl Us {
         self.vat_group.as_ref().is_some_and(|(g, _)| g == t) || (self.trn_is_group && self.trn.as_deref() == Some(t))
     }
 
-    /// The customer a document names as its buyer: by TRN, else by TIN; of several records with it (branches), the
-    /// first with a self-billing agreement.
+    // A TRN can identify an entire group, but the TIN identifies the member (MoF guidelines §13.2).
     fn customer(&self, p: &Parsed) -> Option<&crate::customers::Customer> {
-        let by = |f: fn(&crate::customers::CustomerData) -> &Option<String>, id: &Option<String>| {
-            let named = self.customers.iter().filter(|c| id.is_some() && f(&c.data) == id);
-            named.min_by_key(|c| c.data.self_billed_by.is_none())
-        };
-        by(|c| &c.trn, &p.buyer.trn).or_else(|| by(|c| &c.tin, &p.buyer.tin))
+        let buyer = &p.buyer;
+        let exact = buyer.tin.is_some() && self.customers.iter().any(|c| c.data.tin == buyer.tin);
+        let mut matches = self.customers.iter().filter(|c| {
+            if exact {
+                c.data.tin == buyer.tin
+            } else {
+                buyer.trn.is_some() && c.data.trn == buyer.trn && (buyer.tin.is_none() || c.data.tin.is_none())
+            }
+        });
+        let first = matches.next()?;
+        if matches.clone().next().is_none() {
+            return Some(first);
+        }
+        let mut selected = first;
+        let mut agreements = usize::from(first.data.self_billed_by.is_some());
+        for c in matches {
+            // Only a unique agreement can distinguish branches of the same legal entity.
+            if c.data.tin != first.data.tin || c.data.trn != first.data.trn {
+                return None;
+            }
+            if c.data.self_billed_by.is_some() {
+                selected = c;
+                agreements += 1;
+            }
+            if agreements > 1 {
+                return None;
+            }
+        }
+        (agreements == 1).then_some(selected)
     }
 }
 
@@ -761,10 +791,9 @@ pub fn expense_from(
     let debit_note = p.kind == "invoice" && p.type_code.as_deref() == Some("383");
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
-        // An amount still payable is a bill, even if due on receipt. Credit notes are
-        // handled separately (a refund or credit against the original bill). A due date the purchase
-        // would refuse (unreadable, before the invoice, over five years on) falls back to the invoice date.
-        due_date: (p.kind == "invoice" && p.payable > Decimal::ZERO).then(|| {
+        // A supplier credit reduces input tax when received (Decree-Law Art. 63(2)). It stays
+        // open until applied or refunded. Use the issue date when there is no usable due date.
+        due_date: (p.kind == "credit_note" || p.payable > Decimal::ZERO || prepaid(p)).then(|| {
             let issued = v::parse_date(&p.issue_date);
             let usable = |d: &String| {
                 v::parse_date(d).zip(issued).is_some_and(|(due, i)| due >= i && (due - i).whole_days() <= 366 * 5)
@@ -787,6 +816,7 @@ pub fn expense_from(
         category,
         currency: p.currency.clone(),
         exchange_rate: if p.currency == "AED" { None } else { exchange_rate.or(p.exchange_rate) },
+        document_fx: p.currency != "AED",
         net_amount: round2(p.tax_exclusive),
         vat_amount: round2(p.tax),
         treatment,
@@ -817,7 +847,18 @@ pub fn expense_from(
 pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
     // Recipient VAT on a reverse charge is not part of the supplier's gross; the payable's rounding is a line of it.
     let rounding = round2(p.rounding);
-    if data.net_amount != round2(p.tax_exclusive) + rounding || data.gross() != round2(p.tax_inclusive) + rounding {
+    // PINT AE IBR-175-AE requires both IBT-111 and BTAE-20. Other UBL profiles can omit them.
+    let matches_aed = |stated: Option<Decimal>, amount: Decimal| {
+        stated.map_or_else(
+            || !p.profile.as_deref().is_some_and(|c| c.contains("@ae-1")),
+            |aed| amount.checked_mul(data.fx()).map(round2) == Some(aed),
+        )
+    };
+    if data.net_amount != round2(p.tax_exclusive) + rounding
+        || data.gross() != round2(p.tax_inclusive) + rounding
+        || (p.currency != "AED"
+            && (!matches_aed(p.tax_aed, p.tax) || !matches_aed(p.tax_inclusive_aed, p.tax_inclusive)))
+    {
         return Err(AppError::conflict(
             "totals_mismatch",
             "The purchase lines do not match the supplier's totals. Check the treatment or record the purchase manually.",
@@ -873,6 +914,7 @@ impl InboundDoc {
         let later = |p: &Parsed| {
             (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
                 || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
+                || (p.tax_inclusive_aed.is_none() && self.xml.contains("aedtotal-incl-vat"))
                 // Read before every item classification was: its code may sit in a later one.
                 || p.lines.iter().any(|l| {
                     (l.item_type.is_none() && self.xml.contains("CommodityCode"))
@@ -897,7 +939,8 @@ impl InboundDoc {
 
     fn identity(&self) -> (String, Option<String>) {
         if let Some(p) = &self.parsed
-            && let (Some(uuid), Some(endpoint)) = (&p.uuid, &p.supplier.endpoint)
+            && let Some(uuid) = &p.uuid
+            && let Some(endpoint) = if self_billed(p) { &p.buyer.endpoint } else { &p.supplier.endpoint }
         {
             return (uuid.clone(), Some(endpoint.clone()));
         }
@@ -955,11 +998,16 @@ fn self_billed(p: &Parsed) -> bool {
 }
 
 fn same_inbound(p: &Parsed, q: &Parsed) -> bool {
-    if p.uuid.is_some() && p.uuid == q.uuid {
-        return true;
-    }
     if self_billed(p) != self_billed(q) {
         return false;
+    }
+    if self_billed(p)
+        && let (Some(a), Some(b)) = (&p.buyer.tin, &q.buyer.tin)
+    {
+        return a == b && (v::fold(&p.number) == v::fold(&q.number) || (p.uuid.is_some() && p.uuid == q.uuid));
+    }
+    if p.uuid.is_some() && p.uuid == q.uuid {
+        return true;
     }
     // A self-billed document (389/261) is numbered in its buyer's series, not the seller's.
     let (a, b) = if self_billed(p) { (&p.buyer, &q.buyer) } else { (&p.supplier, &q.supplier) };
@@ -1331,7 +1379,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     }
     if sqlx::query("UPDATE companies SET einvoice_inbound_cursor = $2 WHERE id = $1 AND asp_enc=$3")
         .bind(ctx.id)
-        .bind(next.or(cursor))
+        .bind(next) // A completed A-Cube scan starts at page one next time.
         .bind(&enc)
         .execute(&mut *tx)
         .await?
@@ -1470,7 +1518,7 @@ async fn convert(
         None => None,
     };
     let file = Some((item.doc.xml.as_bytes(), "application/xml"));
-    let advance = if partial(p) {
+    let advance = if prepaid(p) {
         // apply_in refuses an advance a payment batch holds, under its lock.
         Some(opts.advance_id.ok_or_else(|| AppError::field("advance_id", "required"))?)
     } else {
@@ -1575,12 +1623,13 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
     Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp), &us)).collect()))
 }
 
-fn partial(p: &Parsed) -> bool {
-    p.kind == "invoice" && p.prepaid > Decimal::ZERO && p.payable > Decimal::ZERO
+// IBT-113 deducts an earlier payment even when nothing remains due (MoF guidelines §12.2).
+fn prepaid(p: &Parsed) -> bool {
+    p.kind == "invoice" && p.prepaid > Decimal::ZERO
 }
 
 fn advances(out: &mut Value, expenses: &[expenses::StoredExpense], doc: &InboundDoc) {
-    if let Some(p) = doc.parsed.as_ref().filter(|p| partial(p) && out.get("preview").is_some()) {
+    if let Some(p) = doc.parsed.as_ref().filter(|p| prepaid(p) && out.get("preview").is_some()) {
         let eligible = expenses.iter().filter(|e| {
             e.booked()
                 && e.data.category == "supplier_advance"
@@ -1775,11 +1824,16 @@ async fn convert_sale(
             format!("Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
         ));
     }
-    if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
+    // Earlier stored numbers may have been shortened or suffixed with the group's TRN.
+    // The full issuer number on a booked document still identifies that sale.
+    let booked = all.iter().any(|s| {
+        s.doc.invoice_id.is_some() && s.doc.parsed.as_ref().is_some_and(|q| p.number == q.number && same_inbound(p, q))
+    });
+    if booked || (!opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some()) {
         return Err(AppError::conflict("duplicate", "This document looks like one that is already recorded"));
     }
     let customer = us.customer(p).cloned().ok_or_else(|| {
-        AppError::conflict("customer_missing", "Add the customer with the TRN this document names, then book it")
+        AppError::conflict("customer_missing", "Identify a single customer with the buyer's TIN or TRN, then book it")
     })?;
     let mut sale = invoices::received_sale(st, ctx, id, p, customer, opts.exchange_rate).await?;
     let mut doc = item.doc.clone();

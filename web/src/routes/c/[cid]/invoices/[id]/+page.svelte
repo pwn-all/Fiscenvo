@@ -104,14 +104,17 @@
 	}
 
 	async function issue(confirm = true) {
+		if (!inv) return;
+		const { id: draft, updated_at } = inv;
+		const path = base;
 		const ok = !confirm || (await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') }));
-		if (!ok) return;
+		if (!ok || inv?.id !== draft || base !== path) return;
 		busy = 'issue';
 		problems = [];
 		try {
 			// Past the customer's credit limit or hold an owner or admin may go ahead with a reason (docs/STATEMENTS.md).
 			const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('view.issue') };
-			const issued = await overCredit((reason) => post<Invoice>(`${base}/issue`, reason ? { credit_override_reason: reason } : undefined), isAdmin(), prompt);
+			const issued = await overCredit((reason) => post<Invoice>(`${path}/issue`, { updated_at, credit_override_reason: reason }), isAdmin(), prompt);
 			if (!issued) return;
 			await setInv(issued);
 			// Still a draft: the company's rules sent it for approval; its number comes when it is approved.
@@ -182,9 +185,11 @@
 		});
 	}
 
-	async function xml() {
+	async function xml(record?: string) {
 		await act('xml', async () => {
-			downloadBlob(await getBlob(`${base}/xml`), `${inv?.number ?? 'invoice'}.xml`);
+			const path = record ? `${base}/xml?record=${record}` : `${base}/xml`;
+			const name = inv?.number ?? 'invoice';
+			downloadBlob(await getBlob(path), record ? `${name}-${record}.xml` : `${name}.xml`);
 		});
 	}
 
@@ -464,6 +469,7 @@
 			inv.kind === 'invoice' &&
 			inv.status === 'issued' &&
 			!inv.reissued_as &&
+			!inv.reissue_blocked &&
 			(inv.einvoice.env ?? 'live') === 'live' &&
 			(inv.einvoice.status === 'accepted' || !!inv.einvoice.accepted_at)
 	);
@@ -610,7 +616,7 @@
 				{:else if inv.status === 'issued'}
 					<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 					<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
-					{#if !inv.b2c}<button class="btn" onclick={xml} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
+					{#if !inv.b2c}<button class="btn" onclick={() => xml()} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
 					{#if canWrite()}
 						{#if inv.kind === 'invoice'}
 							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
@@ -792,6 +798,9 @@
 											</span>
 											{#if r.sha256}<span class="mono muted" dir="ltr" title={r.sha256}>SHA-256 {r.sha256.slice(0, 16)}…</span>{/if}
 											{#if r.spec}<span class="mono muted" dir="ltr">{r.spec}</span>{/if}
+											{#if r.kind === 'attempt' || r.kind === 'sent'}
+												<div><button class="btn sm" onclick={() => xml(r.id)} disabled={!!busy}><Icon name="download" size={16} />{t('view.xml')}</button></div>
+											{/if}
 										</li>
 									{/each}
 								</ul>

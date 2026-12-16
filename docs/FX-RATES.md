@@ -126,11 +126,20 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 
 ## Where rates are used
 
+VAT Decree-Law Art. 69 requires conversion on the date of supply. Each recurring invoice or bill, bill made
+from a purchase order, subscription charge and retention release looks up its own CBUAE rate. A quote or
+standalone sales order can carry a rate to an invoice only for the same day. An order converted from a
+quote keeps its estimate, so its deposit and final invoices always look up their own rates. If no rate is
+available, the conversion stops (`422 exchange_rate: required`) and a scheduled run pauses for retry.
+Credit notes keep the original rate. **Credit and re-issue** applies the rate for the new supply to the
+replacement draft. A retention release clears the original carrying amount in 1105 even when its own VAT
+uses a new rate.
+
 | Where | Rate | Recorded |
 | --- | --- | --- |
 | Invoice, debit note, self-billed invoice, quote, recurring template, won deal → document | CBUAE, date of supply (supply date, else issue date) | `fx_source` on the invoice |
 | Expense (purchase) | CBUAE, the expense's date | `fx_source` on the expense |
-| Purchase order | CBUAE, its date (it becomes the bill's rate) | – |
+| Purchase order | CBUAE, its date. The bill uses its own date | `fx_source` on the bill |
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
 | Bank account in another currency | the company's provider, the opening date | – |
@@ -165,13 +174,17 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
 - **Credit applied** between documents at different rates: accepted, the difference booked on the invoice or the bill
   (an advance applied to a bill leaves its account at the advance's rate).
+  The final settlement takes the last fils, even when it is an application of credit. Any
+  difference on application is recognised on that day in 7300. Earlier bank movements stay as
+  recorded. An imported invoice clears against the AED balance actually brought forward.
 - Payments recorded before this keep the document's rate.
 
 ## Revaluation
 
 At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
 revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
-notes (what is written off as a bad debt is no longer open; retention withheld upfront is restated in 1105), and
+notes (what is written off as a bad debt is no longer open). Customer retention withheld upfront is restated
+in 1105 and amounts held back from suppliers in 2010 until release. The run also covers
 foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
 lines matched or posted, each carried at the rate it was posted at: a line still to reconcile is not in the books, and
 the invoice it may pay is revalued instead; an account with nothing left in its currency but dirhams still carried, as

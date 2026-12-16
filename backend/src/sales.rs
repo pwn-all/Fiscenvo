@@ -404,14 +404,17 @@ async fn update_quote(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<InvoiceInput>,
+    Input(edit): Input<invoices::DraftEdit>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(&st, &ctx, id).await?;
+    if v::version(&edit.updated_at)?.is_some_and(|version| version != q.updated_at) {
+        return Err(changed_quote());
+    }
     if !["draft", "sent"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
     }
-    q.doc.input = checked_quote_input(&st, &ctx, input).await?;
+    q.doc.input = checked_quote_input(&st, &ctx, edit.input).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "quote", Some(id), &mut q.doc.input.custom_fields).await?;
     q.doc.customer = None; // re-frozen on the next send
     save_quote(&st, &ctx, &mut q).await?;
@@ -482,7 +485,7 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> A
     let made = if order {
         crate::orders::insert_in(st, ctx, &mut tx, input, Some(q.id)).await?
     } else {
-        invoices::insert_draft_in(ctx, &mut tx, input).await?
+        invoices::insert_generated(st, ctx, &mut tx, input, Some(&q.doc.input.issue_date)).await?
     };
     q.status = "converted".into();
     q.invoice_id = (!order).then_some(made);
@@ -1280,7 +1283,17 @@ struct Facts<'a> {
 
 /// `1234567.8` → `1,234,567.80`.
 pub(crate) fn grouped(d: Decimal) -> String {
-    let s = format!("{:.2}", calc::round2(d).abs());
+    grouped_at(calc::round2(d), 2)
+}
+
+/// Unit prices (Executive Regulation Art. 59(1)(h)) can be smaller than a fils.
+/// Show all supported significant decimal places while amounts remain at two.
+pub(crate) fn unit_price(d: Decimal) -> String {
+    grouped_at(d, d.normalize().scale().clamp(2, 4) as usize)
+}
+
+fn grouped_at(d: Decimal, places: usize) -> String {
+    let s = format!("{:.*}", places, d.abs());
     let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
     let mut out = String::new();
     for (i, c) in int.chars().enumerate() {
@@ -2633,7 +2646,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                     frequency_code(&data.frequency, data.interval).map(String::from).or(input.billing_frequency.take());
             }
             async {
-                let id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+                let id = invoices::insert_generated(st, ctx, &mut tx, input, None).await?;
                 crate::review::consider_in(&mut tx, ctx, "invoice", id, Some("rule")).await?;
                 Ok((id, None, false))
             }
@@ -2701,11 +2714,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     let mut issued = false;
     if data.auto_issue {
         // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
-        let mut attempt = match crate::approvals::gate_invoice(st, ctx, inv, None).await {
-            Ok(Some(_)) => Ok(false),
-            Ok(None) => invoices::issue_one(st, ctx, inv).await.map(|_| true),
-            Err(e) => Err(e),
-        };
+        let mut attempt =
+            Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued());
         // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
         // issued today, its own day the date of supply (the VAT period stays the schedule's), due by the terms from today.
         if let Err(AppError::Validation(f)) = &attempt
@@ -2719,7 +2729,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             }
             (i.issue_date, i.due_date) = (today.to_string(), Some(due_from(today).to_string()));
             invoices::save(st, ctx, &mut draft).await?;
-            attempt = invoices::issue_one(st, ctx, inv).await.map(|_| true);
+            let request = invoices::IssueIn { updated_at: Some(rfc3339(draft.updated_at)), ..Default::default() };
+            attempt = Box::pin(invoices::issue_or_submit(st, ctx, inv, request)).await.map(|s| s.issued());
         }
         match attempt {
             Ok(done) => issued = done,
@@ -2755,6 +2766,7 @@ async fn run_bill(
     b.date = date.to_string();
     (b.service_start, b.service_end) = (Some(date.to_string()), period_end(d, date).map(|e| e.to_string()));
     b.normalize();
+    b.exchange_rate = None; // The template's rate belongs to a different supply (VAT Law Art. 69).
     b.fx_source = crate::fx::vat_rate(st, ctx, &b.currency, &b.date, &mut b.exchange_rate).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;

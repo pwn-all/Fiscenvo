@@ -155,7 +155,9 @@ returns, refuses them).
    reference inside documents follows), every encrypted value is sealed with this company's key, files
    go back byte for byte, documents keep their numbers, snapshots and XML, the numbering sequences and the
    tax calendar continue where they were. The ledger and the VAT returns are computed from these records,
-   so their figures are identical. Instructions to a bank keep the key the bank knows them by: a salary file or a
+   so their figures are identical. For a backup made before migration 0540, the original ledger
+   calculations apply through the last closed day or end of an approved or filed period, including
+   VAT group periods. Newer backups carry their own cutoff. Instructions to a bank keep the key the bank knows them by: a salary file or a
    virtual account whose key was its row id keeps the old id as its key, so after connecting the bank again it is
    asked about, and sent again, as the same instruction. As the audit log stays behind, a supplier payment batch
    or a pay run restored without a record of its downloaded bank or WPS file counts as downloaded: it is not sent

@@ -35,6 +35,9 @@ const VOLUNTARY_FROM: Date = date!(2026 - 07 - 01);
 /// Transactions within a Tax Group are excluded for 24 months from 1 January 2027 (MD 243/2025 Art. 4(1)(f) as
 /// replaced by MD 197/2026).
 const TAX_GROUP_UNTIL: Date = date!(2028 - 12 - 31);
+pub(crate) fn tax_group_window(on: Date) -> bool {
+    (date!(2027 - 01 - 01)..=TAX_GROUP_UNTIL).contains(&on)
+}
 /// `auto`: a Person, phased by its Revenue; `government`: a Government Entity (Art. 5(1)(c)); `b2c_only`: only
 /// consumers as customers, not subject (Art. 5(2)).
 pub const PHASES: [&str; 3] = ["auto", "government", "b2c_only"];
@@ -158,10 +161,38 @@ impl Profile {
     }
 }
 
-pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+async fn saved_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT einvoicing_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
     enc.map(|d| open_doc(&ctx.dek, "companies-einvoicing", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+// Exclusively consumer sales (MD 244/2025 Art. 5(2)). A pre-rollout supply does not
+// contradict a later retail-only business. Earlier voluntary adoption counts from its own date.
+fn business_sale(p: &Profile, s: &Stored) -> bool {
+    let first = date!(2027 - 01 - 01);
+    let from = day(&p.voluntary_from).map_or(first, |d| d.min(first));
+    s.kind != "self_billed" && !s.doc.b2c && s.imported.is_none() && filings::tax_date(s).is_some_and(|on| on >= from)
+}
+
+fn reassess() -> AppError {
+    AppError::conflict(
+        "business_transaction",
+        "This company sells to businesses. Review its phase in Settings → E-invoicing before issuing.",
+    )
+}
+
+fn contradicts(p: &Profile, sales: &[Stored]) -> bool {
+    sales.iter().any(|s| s.issued() && business_sale(p, s))
+}
+
+pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
+    let mut p = saved_profile(st, ctx).await?;
+    // A profile saved before a business sale must not hide that sale from the worklist or VAT checks.
+    if p.phase == "b2c_only" && contradicts(&p, &invoices::load_all(st, ctx).await?) {
+        p.phase = "auto".into();
+    }
+    Ok(p)
 }
 
 /// Changes the profile under the company row's lock in the caller's transaction (as the payroll settings): an edit,
@@ -300,41 +331,42 @@ async fn revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Reve
     Ok(Revenue { amount_aed: pl.revenue + pl.other_income, from: Some(from), to, source })
 }
 
-type Cache = std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, Revenue)>>;
-/// The Revenue in the books, kept ten minutes for what runs often (issuing every document of a batch: recurring
-/// invoices, a till's sales; the dashboard notices and VAT returns). The profile and the worklist read it afresh,
-/// and refresh it here.
+type Cache = std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, Value, Revenue)>>;
+/// Profile and worklist always refresh. Other reads may reuse the figure only while both the postings
+/// and audit chains are unchanged, including edits and approvals from another server.
 static BOOKS_REVENUE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Default::default);
 const KEEP: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn remember(company: Uuid, r: &Revenue) {
-    if r.source != "entered" {
-        let mut all = BOOKS_REVENUE.lock().expect("revenue cache");
-        all.retain(|_, (at, _)| at.elapsed() < KEEP);
-        all.insert(company, (std::time::Instant::now(), r.clone()));
+async fn books_revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile, refresh: bool) -> AppResult<Revenue> {
+    if p.revenue_aed.is_some() {
+        return revenue(st, ctx, p).await;
     }
+    // Read before calculating. A posting during the calculation invalidates it on the next read.
+    let heads = crate::chain::heads(&st.db, ctx.id).await?;
+    if !refresh
+        && let Some((_, _, r)) = BOOKS_REVENUE
+            .lock()
+            .expect("revenue cache")
+            .get(&ctx.id)
+            .filter(|(at, key, _)| at.elapsed() < KEEP && *key == heads)
+    {
+        return Ok(r.clone());
+    }
+    let r = revenue(st, ctx, p).await?;
+    let mut all = BOOKS_REVENUE.lock().expect("revenue cache");
+    all.retain(|_, (at, _, _)| at.elapsed() < KEEP);
+    all.insert(ctx.id, (std::time::Instant::now(), heads, r.clone()));
+    Ok(r)
 }
 
 async fn recent_revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Revenue> {
-    if p.revenue_aed.is_none() {
-        let hit =
-            BOOKS_REVENUE.lock().expect("revenue cache").get(&ctx.id).filter(|(at, _)| at.elapsed() < KEEP).cloned();
-        if let Some((_, r)) = hit {
-            return Ok(r);
-        }
-    }
-    let r = revenue(st, ctx, p).await?;
-    remember(ctx.id, &r);
-    Ok(r)
+    books_revenue(st, ctx, p, false).await
 }
 
 /// The profile and the mandate as it applies to the company.
 pub async fn scope(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Profile, Scope)> {
     let p = load(st, ctx).await?;
-    let revenue = if p.phase == "auto" { Some(revenue(st, ctx, &p).await?) } else { None };
-    if let Some(r) = &revenue {
-        remember(ctx.id, r);
-    }
+    let revenue = if p.phase == "auto" { Some(books_revenue(st, ctx, &p, true).await?) } else { None };
     let s = decide(&p, revenue);
     Ok((p, s))
 }
@@ -472,10 +504,13 @@ pub async fn on_issue(
     customer: &CustomerData,
     inherited: Option<Option<String>>,
 ) -> AppResult<()> {
-    let p = load(st, ctx).await?;
+    let p = saved_profile(st, ctx).await?;
+    if p.phase == "b2c_only" && business_sale(&p, s) {
+        return Err(reassess());
+    }
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     s.doc.input.einvoice_excluded = match (s.doc.input.einvoice_excluded.clone(), inherited) {
-        (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, &reason, on).await?),
+        (Some(reason), _) => Some(check_exclusion(st, ctx, &p, s, customer, &reason, on).await?),
         // Not checked again: its window counts from the invoice it corrects (a credit note of 2029 for an intra-group
         // sale of 2028 stays out, as the sale did).
         (None, Some(Some(reason))) => Some(reason),
@@ -507,7 +542,7 @@ fn financial_services(s: &Stored) -> bool {
 fn found_exclusion(s: &Stored, customer: &CustomerData, on: Date) -> Option<&'static str> {
     if financial_services(s) {
         Some("financial_services")
-    } else if customer.same_vat_group && on <= TAX_GROUP_UNTIL {
+    } else if customer.same_vat_group && tax_group_window(on) {
         Some("tax_group")
     } else {
         None
@@ -522,6 +557,7 @@ async fn check_exclusion(
     ctx: &CompanyCtx,
     p: &Profile,
     s: &Stored,
+    customer: &CustomerData,
     reason: &str,
     on: Date,
 ) -> AppResult<String> {
@@ -536,6 +572,7 @@ async fn check_exclusion(
             return field("invalid");
         }
         "tax_group" if on > TAX_GROUP_UNTIL => return field("expired"),
+        "tax_group" if !tax_group_window(on) || !customer.same_vat_group => return field("invalid"),
         "airway_bill" => {
             let live = scope(st, ctx).await?.1.mandatory_from;
             if live.is_some_and(|l| on >= l.replace_year(l.year() + 2).expect("valid date")) {
@@ -832,7 +869,16 @@ async fn put_profile(
     ctx.require(Role::Admin)?;
     new.normalize();
     new.validate()?;
-    let mut tx = ctx.begin(&st.db).await?;
+    // Hold off issuance until a retail-only claim has been checked and saved.
+    let mut tx = if new.phase == "b2c_only" {
+        let mut tx = ctx.begin_exclusive(&st.db).await?;
+        if contradicts(&new, &invoices::load_kinds(&mut *tx, &ctx, false).await?) {
+            return Err(reassess());
+        }
+        tx
+    } else {
+        ctx.begin(&st.db).await?
+    };
     let saved = change(&mut tx, &ctx, |p| {
         *p = Profile { changes: std::mem::take(&mut p.changes), ..new };
         Ok(())

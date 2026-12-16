@@ -314,8 +314,8 @@ async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Option<String>> {
 }
 
 /// The e-invoices the provider received for the company (docs/E-INVOICING.md "Receiving"), from `cursor` on, with
-/// the cursor to read from next time: A-Cube's incoming lists (no cursor: read until a page holds only `known`
-/// references), Flick's incoming event feed, or the bridge's `GET /inbox`. `tin`: the company's (A-Cube lists by
+/// the position to read from next time: the list and page for A-Cube, or the cursor of Flick's incoming event
+/// feed or the bridge's `GET /inbox`. `tin`: the company's (A-Cube lists by
 /// legal entity). A stored cursor the provider no longer knows is `424 asp_cursor`: read again from the start.
 pub async fn incoming(
     st: &AppState,
@@ -325,7 +325,7 @@ pub async fn incoming(
     known: &HashSet<String>,
 ) -> AppResult<(Vec<Incoming>, Option<String>)> {
     match s.provider.as_str() {
-        "acube" => Ok((acube::incoming(st, s, tin, known).await?, None)),
+        "acube" => acube::incoming(st, s, tin, cursor, known).await,
         "flick" => flick::incoming(st, s, cursor, known).await,
         "http" => bridge_incoming(st, s, cursor, known).await,
         _ => Ok((Vec::new(), cursor.map(str::to_string))),
@@ -761,41 +761,54 @@ mod acube {
     }
 
     /// Received invoices and credit notes of the company's legal entity (`direction=incoming`) with their source XML.
-    // shortcut: A-Cube documents no order for its lists; read as newest first (as `submit`), a page holding only known
-    // documents ends the reading, otherwise up to `INBOX_PAGES` pages; upgrade if A-Cube adds a date filter or cursor.
+    /// A-Cube gives page numbers, without guaranteed ordering. A page of known documents can
+    /// precede an unseen one. Resume the scan, then restart from the front after both lists.
     pub async fn incoming(
         st: &AppState,
         s: &AspSettings,
         tin: Option<&str>,
+        cursor: Option<&str>,
         known: &HashSet<String>,
-    ) -> AppResult<Vec<Incoming>> {
+    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
         let tin = tin.ok_or_else(|| asp_error("The company has no TIN, by which A-Cube lists its documents"))?;
-        with_session(st, s, |token| incoming_as(st, s, tin, known, token)).await
+        with_session(st, s, |token| incoming_as(st, s, tin, cursor, known, token)).await
     }
 
     async fn incoming_as(
         st: &AppState,
         s: &AspSettings,
         tin: &str,
+        cursor: Option<&str>,
         known: &HashSet<String>,
         token: String,
-    ) -> AppResult<Vec<Incoming>> {
+    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
         let tin = url::form_urlencoded::byte_serialize(tin.as_bytes()).collect::<String>();
         let mut out: Vec<Incoming> = Vec::new();
-        for path in ["/invoices", "/credit-notes"] {
-            for page in 1..=INBOX_PAGES {
+        let paths = ["/invoices", "/credit-notes"];
+        let (start, mut page) = cursor
+            .and_then(|c| c.split_once(':'))
+            .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<u32>().ok()?)))
+            .filter(|&(i, n)| i < paths.len() && (1..=u32::MAX - INBOX_PAGES).contains(&n))
+            .unwrap_or((0, 1));
+        let mut left = INBOX_PAGES;
+        for (i, path) in paths.iter().enumerate().skip(start) {
+            loop {
+                if left == 0 || full(&out) {
+                    return Ok((out, Some(format!("{i}:{page}"))));
+                }
+                left -= 1;
                 let list = format!("{path}?direction=incoming&itemsPerPage=100&page={page}&tin={tin}");
                 let Some(found) = read(st, s, &token, &list).await? else { break };
                 let docs = items(&found);
-                let mut new = 0;
                 for id in docs.iter().filter_map(|d| reference(&d["uuid"])) {
                     if known.contains(id) || out.iter().any(|x| x.asp_ref == id) {
                         continue;
                     }
                     if full(&out) {
-                        return Ok(out);
+                        // The byte cap can fall in the middle of a page. Resume here and skip
+                        // the references committed with this batch.
+                        return Ok((out, Some(format!("{i}:{page}"))));
                     }
-                    new += 1;
                     let Ok(id_path) = segment(id) else { continue };
                     let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id_path}/source"))?;
                     let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
@@ -810,12 +823,14 @@ mod acube {
                     }
                     out.push(Incoming { asp_ref: id.into(), xml: inbox_xml(res).await?, received_at: None });
                 }
-                if docs.len() < 100 || (newest_first(docs) && new == 0) {
+                if docs.len() < 100 {
                     break;
                 }
+                page += 1;
             }
+            page = 1;
         }
-        Ok(out)
+        Ok((out, None))
     }
 
     /// The company's legal entity at A-Cube (`GET /legal-entities`, the account's, read until the one of `tin`): its

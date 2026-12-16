@@ -23,6 +23,10 @@ the order is billed (turned into a purchase).
   can acknowledge or reject it, or send its invoice against it.
 - **Lines:** optional catalogue item, description, quantity, unit, unit price excluding VAT, and the VAT
   category the supplier charges (S 5%, Z, E, O). Foreign currency needs an exchange rate to AED.
+  The editor converts an item's AED catalogue cost into the order currency at that rate. A price
+  you enter yourself stays in the order currency when you change the rate.
+  The order, supplier portal, email and PDF show up to four decimal places for a unit price.
+  A price of AED 0.004 for 10,000 labels gives a line amount of AED 40.00.
 - **Email:** the order goes to the supplier as a bilingual plain-text email with the order attached as a
   PDF (`{number}.pdf`, the same renderer as invoices, without our bank details), the company as sender name
   and its email as reply-to. Orders can also be marked as sent when they went out another way.

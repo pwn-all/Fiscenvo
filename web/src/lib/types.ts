@@ -433,7 +433,7 @@ export type EinvoiceState = {
 /** A row of the e-invoice record (GET …/einvoice): the XML handed over, an answer, a Tax Data Document. */
 export type EinvoiceRecord = {
 	id: string;
-	kind: 'sent' | 'status' | 'tdd';
+	kind: 'attempt' | 'sent' | 'status' | 'tdd';
 	created_at: string;
 	uuid?: string;
 	sha256?: string;
@@ -600,6 +600,8 @@ export type Invoice = InvoiceInput & {
 	/** Credit and re-issue: the invoice this draft replaces, and on that invoice its replacement. */
 	replaces?: string;
 	reissued_as?: string;
+	/** A replacement cannot take over a delivery or an asset disposal. */
+	reissue_blocked?: boolean;
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;

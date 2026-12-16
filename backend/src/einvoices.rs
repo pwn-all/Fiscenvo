@@ -72,7 +72,7 @@ const PER_RUN: i64 = 20;
 // The archive: what was handed over, byte for byte, and what the provider answered
 // ---------------------------------------------------------------------------
 
-/// A row of `einvoice_archive`, sealed: the XML handed over (`sent`), an answer of the provider (`status`) or
+/// A sealed archive row: the XML submitted (`attempt`, previously `sent`), a provider answer (`status`) or
 /// the Tax Data Document it reported (`tdd`), for the document with this UUID (BTAE-07; a corrected document
 /// gets a new one).
 #[derive(Serialize, Deserialize, Default)]
@@ -123,20 +123,22 @@ async fn archive(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, kind: &str, ent
     Ok(())
 }
 
-/// A document's archive rows, oldest first (`kind`: only those).
+/// A document's archive rows, oldest first. An empty list of kinds selects all of them.
 async fn entries(
     st: &AppState,
     ctx: &CompanyCtx,
     invoice: Uuid,
-    kind: Option<&str>,
+    kinds: &[&str],
+    record: Option<Uuid>,
 ) -> AppResult<Vec<(Uuid, String, OffsetDateTime, Entry)>> {
     let rows = sqlx::query(
         "SELECT id, kind, created_at, data FROM einvoice_archive WHERE company_id = $1 AND invoice_id = $2 \
-         AND ($3::text IS NULL OR kind = $3) ORDER BY created_at, id",
+         AND (cardinality($3::text[]) = 0 OR kind = ANY($3)) AND ($4::uuid IS NULL OR id = $4) ORDER BY created_at, id",
     )
     .bind(ctx.id)
     .bind(invoice)
-    .bind(kind)
+    .bind(kinds)
+    .bind(record)
     .fetch_all(&st.db)
     .await?;
     rows.iter()
@@ -151,8 +153,21 @@ async fn entries(
 /// The XML handed to the provider in the live environment for the document's current UUID, if it was.
 async fn stored_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Option<String>> {
     let Some(uuid) = s.doc.uuid else { return Ok(None) };
-    let sent = entries(st, ctx, s.id, Some("sent")).await?;
+    let sent = entries(st, ctx, s.id, &["sent", "attempt"], None).await?;
     Ok(sent.into_iter().rev().find(|(.., e)| e.uuid == Some(uuid)).and_then(|(.., e)| e.xml))
+}
+
+/// One exact version, including a refused predecessor of the invoice now on screen.
+pub async fn archived_xml(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, record: Uuid) -> AppResult<String> {
+    entries(st, ctx, invoice, &["sent", "attempt"], Some(record))
+        .await?
+        .pop()
+        .and_then(|(.., entry)| entry.xml)
+        .ok_or_else(AppError::not_found)
+}
+
+async fn render_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<String> {
+    pint_ae::to_xml_with(s.number.as_deref().unwrap_or_default(), &s.doc, &attachments(st, ctx, s).await?)
 }
 
 /// The e-invoice XML of an issued document, for download, email and every hand-over: the exact copy handed to the
@@ -166,7 +181,7 @@ pub async fn xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Strin
     }
     match stored_xml(st, ctx, s).await? {
         Some(x) => Ok(x),
-        None => pint_ae::to_xml_with(s.number.as_deref().unwrap_or_default(), &s.doc, &attachments(st, ctx, s).await?),
+        None => render_xml(st, ctx, s).await,
     }
 }
 
@@ -201,10 +216,17 @@ async fn record_list(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let s = invoices::load_any(&st, &ctx, id, false).await?;
-    let rows = entries(&st, &ctx, s.id, None).await?;
+    let rows = entries(&st, &ctx, s.id, &[], None).await?;
+    // Keep the XML row immutable. Show it as sent only once a live answer for that UUID confirms hand-over.
+    let taken: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|(.., e)| e.state.as_ref().is_some_and(|s| s.sent_at.is_some() || s.handed_over()))
+        .filter_map(|(.., e)| e.uuid)
+        .collect();
     Ok(Json(json!(
         rows.iter()
             .map(|(id, kind, at, e)| {
+                let kind = if kind == "attempt" && e.uuid.is_some_and(|uuid| taken.contains(&uuid)) { "sent" } else { kind.as_str() };
                 let mut row = json!({ "id": id, "kind": kind, "created_at": rfc3339(*at), "uuid": e.uuid,
                     "sha256": e.sha256, "spec": e.spec, "generator": e.generator, "bytes": e.xml.as_ref().map(String::len) });
                 if let Some(s) = &e.state {
@@ -274,9 +296,8 @@ fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
-/// The provider's answer as the document's new state: what earlier answers of the same provider and environment
-/// established stays (when it was first taken and accepted, a track this answer does not mention), and a
-/// hand-over (`submitted`) joins the attempts.
+/// A check updates one transmission. A new submission after a terminal refusal starts another one,
+/// even with the same provider. Only the attempt history carries across to the new transmission.
 fn merge(
     before: &EInvoiceState,
     mut a: EInvoiceState,
@@ -285,7 +306,7 @@ fn merge(
     reporting_only: bool,
 ) -> EInvoiceState {
     let now = now();
-    let same = same_service(before, settings);
+    let same = !submitted && same_service(before, settings);
     a.provider = Some(settings.provider.clone());
     a.environment = Some(asp::environment(settings).into());
     a.updated_at = Some(now.clone());
@@ -324,15 +345,12 @@ fn merge(
 
 /// A hand-over the provider did not answer (unreachable, an unusable reply): queued for the automation run.
 fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInvoiceState {
-    let same = same_service(before, settings);
     let mut q = EInvoiceState {
         status: "queued".into(),
         message: Some(message.into()),
         updated_at: Some(now()),
         provider: Some(settings.provider.clone()),
         environment: Some(asp::environment(settings).into()),
-        sent_at: before.sent_at.clone().filter(|_| same),
-        accepted_at: before.accepted_at.clone().filter(|_| same),
         attempts: before.attempts.clone(),
         ..Default::default()
     };
@@ -342,20 +360,19 @@ fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInv
     q
 }
 
-/// Records the provider's answer about `s`: its new state and, in the live environment, the archive rows (the XML
-/// at its first hand-over the provider took, the answer when it changed something, a Tax Data Document). A refusal
-/// alerts the owners and admins.
+/// Records the provider's answer about `s`. Archive live submissions and changed answers, plus any
+/// Tax Data Document. A refusal alerts the owners and admins.
 async fn record(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &mut Stored,
     answer: EInvoiceState,
     settings: &AspSettings,
-    xml: Option<&str>,
+    submitted: bool,
     tdd: Option<String>,
 ) -> AppResult<()> {
     let before = s.doc.einvoice.clone();
-    let state = merge(&before, answer, settings, xml.is_some(), reporting_only(s));
+    let state = merge(&before, answer, settings, submitted, reporting_only(s));
     // What the provider says about the document, without the times.
     let said = |e: &EInvoiceState| {
         let track = |t: &Option<Track>| t.as_ref().map(|t| (t.status.clone(), t.reference.clone()));
@@ -364,7 +381,7 @@ async fn record(
     };
     // A check that tells nothing new (most of the automation run's) writes no new version and no amendment: only
     // its next check moves. Another answer recorded meanwhile wins, as `store_einvoice` decides.
-    if xml.is_none() && tdd.is_none() && said(&before) == said(&state) {
+    if !submitted && tdd.is_none() && said(&before) == said(&state) {
         let current = invoices::load_any(st, ctx, s.id, false).await?;
         if current.doc.einvoice != before {
             return Err(AppError::conflict("invoice_changed", "The e-invoice status changed meanwhile; reload it"));
@@ -387,12 +404,7 @@ async fn record(
         return Ok(());
     }
     if state.env() == "live" {
-        if let Some(xml) = xml.filter(|_| state.status != "rejected") {
-            if stored_xml(st, ctx, s).await?.is_none() {
-                archive(st, ctx, s.id, "sent", &Entry::document(s.doc.uuid, xml)).await?;
-            }
-        }
-        if said(&before) != said(&state) || before.env() != "live" {
+        if submitted || said(&before) != said(&state) || before.env() != "live" {
             let answer = EInvoiceState { attempts: Vec::new(), ..state.clone() };
             archive(st, ctx, s.id, "status", &Entry { uuid: s.doc.uuid, state: Some(answer), ..Default::default() })
                 .await?;
@@ -418,13 +430,19 @@ pub async fn send(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSetti
     let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
         return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
     };
-    let out = send_held(st, ctx, id, settings).await;
+    let out = send_held(st, ctx, id, settings, None).await;
     lease.release().await;
     out
 }
 
 /// [`send`] under its lease.
-async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+async fn send_held(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    settings: &AspSettings,
+    corrected: Option<String>,
+) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
@@ -449,11 +467,25 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     }
     // An earlier hand-over went unanswered: the provider may hold it already (A-Cube looks further for it).
     let retry = e.attempts.iter().any(|a| a.outcome == "error");
-    let xml = xml(st, ctx, &s).await?;
+    // An immediate refusal, a timeout or a key rotation during the request must not lose the exact
+    // payload. Retries reuse it byte for byte. A correction has a fresh UUID and its own copy.
+    let xml = match stored_xml(st, ctx, &s).await? {
+        Some(frozen) => frozen,
+        None => {
+            let payload = match corrected {
+                Some(attachment) => attachment,
+                None => render_xml(st, ctx, &s).await?,
+            };
+            if asp::environment(settings) == "live" {
+                archive(st, ctx, s.id, "attempt", &Entry::document(s.doc.uuid, &payload)).await?;
+            }
+            payload
+        }
+    };
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
             let answer = match earlier_version(st, ctx, &s, &answer, settings).await? {
-                // Not filed: recorded as refused, and its XML not kept as sent.
+                // The new version was refused. Its XML remains an attempt.
                 Some(r) => EInvoiceState {
                     status: "rejected".into(),
                     message: Some(format!("{} (reference {r})", asp::EARLIER)),
@@ -461,7 +493,7 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
                 },
                 None => answer,
             };
-            record(st, ctx, &mut s, answer, settings, Some(&xml), None).await?;
+            record(st, ctx, &mut s, answer, settings, true, None).await?;
             ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
             Ok(s)
         }
@@ -491,7 +523,7 @@ async fn earlier_version(
         return Ok(None);
     }
     let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
-    let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
+    let earlier = entries(st, ctx, s.id, &["status"], None).await?.into_iter().any(|(.., e)| {
         e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)
     });
     Ok(earlier.then(|| r.to_string()))
@@ -523,7 +555,7 @@ async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspS
     }
     let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
     let (answer, tdd) = asp::status(st, settings, &asp_ref, !reported).await?;
-    record(st, ctx, &mut s, answer, settings, None, tdd).await?;
+    record(st, ctx, &mut s, answer, settings, false, tdd).await?;
     Ok(s)
 }
 
@@ -809,13 +841,27 @@ async fn correct_held(
     s.doc.uuid = Some(Uuid::new_v4());
     let attempts = std::mem::take(&mut s.doc.einvoice.attempts);
     s.doc.einvoice = EInvoiceState { attempts, updated_at: Some(now()), ..Default::default() };
-    invoices::save(st, ctx, &mut s).await?;
-    ctx.audit(&st.db, "einvoice.corrected", json!({ "invoice_id": id })).await;
+    let mut tx = ctx.begin(&st.db).await?;
+    let corrected = if s.kind == "self_billed" {
+        let expense = s
+            .doc
+            .expense_id
+            .ok_or_else(|| AppError::conflict("self_billed_purchase", "The linked purchase is missing"))?;
+        let attachment = xml(st, ctx, &s).await?;
+        crate::expenses::correct_self_billed(st, &mut tx, ctx, expense, &attachment).await?;
+        Some(attachment)
+    } else {
+        None
+    };
+    invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
+    ctx.audit_tx(&mut tx, "einvoice.corrected", json!({ "invoice_id": id })).await?;
+    tx.commit().await?;
+    invoices::touch_portals(st, ctx, &[&mut s]).await;
     let settings = load_asp(st, ctx).await?;
     if settings.provider == "none" {
         return Ok(s);
     }
-    match send_held(st, ctx, id, &settings).await {
+    match send_held(st, ctx, id, &settings, corrected).await {
         Ok(sent) => Ok(sent),
         // Queued, or refused again: the corrected document says which.
         Err(AppError::Api { code: "asp_error", .. }) => invoices::load_any(st, ctx, id, false).await,
@@ -859,6 +905,12 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
             "Only an issued invoice not re-issued yet can be credited and re-issued",
         ));
     }
+    if orig.doc.input.reissue_blocked() {
+        return Err(AppError::conflict(
+            "linked_invoice",
+            "This invoice bills a delivery or sells an asset. Issue a credit note for the actual adjustment.",
+        ));
+    }
     // Its credit note is issued at once: where this member's credit notes wait for approval, they go that way instead.
     if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
         return Err(AppError::conflict(
@@ -871,6 +923,8 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
+    let old = &orig.doc.input;
+    input.reset_rate(Some(old.supply_date.as_deref().unwrap_or(&old.issue_date)));
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
@@ -1322,6 +1376,27 @@ mod tests {
         // A predefined endpoint has no buyer to deliver to.
         let reported_only = merge(&EInvoiceState::default(), answer("submitted", Some("ac-2")), &live, true, true);
         assert_eq!(reported_only.exchange.unwrap().status, "not_required");
+    }
+
+    #[test]
+    fn retries_after_terminal_refusal_start_a_new_transmission() {
+        let live = settings("acube", Some(asp::ACUBE_PRODUCTION));
+        let mut first = merge(&EInvoiceState::default(), answer("submitted", Some("first")), &live, true, false);
+        first.sent_at = Some("2025-01-01T10:00:00Z".into());
+        let mut rejection = answer("failed", Some("first"));
+        rejection.exchange = Some(Track { status: "rejected".into(), ..Default::default() });
+        let failed = merge(&first, rejection, &live, false, false);
+        assert!(correctable(&failed));
+        assert_eq!(failed.sent_at, first.sent_at);
+        for previous in [failed.clone(), queued(&failed, &live, "offline")] {
+            let retry = merge(&previous, answer("submitted", Some("second")), &live, true, false);
+            assert_ne!(retry.sent_at, first.sent_at);
+            assert_eq!(retry.sent_at, retry.updated_at);
+            assert!(retry.exchange.is_none());
+            assert_eq!(retry.attempts.len(), previous.attempts.len() + 1);
+            let accepted = merge(&retry, answer("accepted", Some("second")), &live, false, false);
+            assert_eq!(accepted.sent_at, retry.sent_at);
+        }
     }
 
     #[test]

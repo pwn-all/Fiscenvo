@@ -145,6 +145,17 @@ export async function answer(l: Link, quote: PortalQuote, decision: 'accepted' |
 export type StatementLine = Entry & { balance: string };
 export type Statement = { currency: string; opening: string; lines: StatementLine[]; closing: string };
 
+/** Signed balances include excess receipts, completed refunds and unapplied credits in the snapshot. */
+export function balances(entries: Entry[]) {
+	const groups = new Map<string, string[]>();
+	for (const { currency, amount } of entries) {
+		const amounts = groups.get(currency) ?? [];
+		amounts.push(amount);
+		groups.set(currency, amounts);
+	}
+	return [...groups.keys()].sort().map((currency) => ({ currency, amount: sumAmounts(groups.get(currency)!) }));
+}
+
 /**
  * The statement of account for `from`…`to` (inclusive, YYYY-MM-DD), one per currency: the opening
  * balance is every line before `from`, then the period's lines with a running balance. Lines after `to`

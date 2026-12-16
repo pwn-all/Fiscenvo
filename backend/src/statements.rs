@@ -144,14 +144,11 @@ pub fn invoice_open(s: &Stored, as_of: Date) -> Decimal {
 
 /// An issued sales document open at the end of `as_of` (a deemed supply asks nobody for anything).
 fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Option<Item> {
-    let date = v::parse_date(&s.doc.input.issue_date).filter(|d| *d <= as_of && s.issued() && !s.doc.deemed)?;
-    let open = invoice_open(s, as_of);
-    if open.is_zero() {
-        return None;
-    }
+    let date = v::parse_date(&s.doc.input.issue_date).filter(|_| s.issued() && !s.doc.deemed)?;
     let credit = s.kind == "credit_note";
-    let total = s.doc.totals().tax_inclusive;
-    let doc = Doc {
+    let t = s.doc.totals();
+    let mut open = invoice_open(s, as_of);
+    let mut doc = Doc {
         id: s.id,
         party_id: s.doc.input.customer_id,
         party: s.doc.customer.as_ref().map_or("", |c| c.data.name.as_str()),
@@ -161,9 +158,19 @@ fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Opti
         due: s.doc.input.due_date.as_deref().and_then(v::parse_date).filter(|_| !credit),
         currency: &s.doc.input.currency,
         fx: s.doc.fx(),
-        total: if credit { -total } else { total },
+        total: if credit { -t.tax_inclusive } else { t.tax_inclusive },
     };
-    Some(doc.item(open, as_of, by_date, buckets))
+    if date > as_of {
+        // The statement already carries the receipts. Leave off only what will
+        // become due on issue, so any completed refund still reduces the credit.
+        let billed = t.tax_inclusive - s.doc.retention_unreleased(&t, Date::MIN);
+        open -= if credit { -billed } else { billed };
+        doc.kind = "advance";
+        doc.total = open;
+        doc.due = None;
+        doc.date = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).filter(|d| *d <= as_of).min()?;
+    }
+    (!open.is_zero()).then(|| doc.item(open, as_of, by_date, buckets))
 }
 
 /// A supplier's account from our purchases (docs/STATEMENTS.md "Supplier statements"): what we owe goes up with a bill
@@ -404,7 +411,7 @@ fn kind_label(kind: &str) -> &'static str {
         "write_off" => "Written off / تم شطبها",
         "retention" => "Retention / الاحتفاظ",
         "bill" => "Bill / فاتورة",
-        "advance" => "Advance / Advance",
+        "advance" => "Advance / دفعة مقدمة",
         _ => "",
     }
 }

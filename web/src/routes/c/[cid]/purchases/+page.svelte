@@ -100,7 +100,7 @@
 		}
 	}
 
-	// The supplier advance a part-prepaid invoice deducts, to record first: a new purchase in category Supplier advance.
+	// Record the supplier advance before booking an invoice that deducts it, including a fully prepaid one.
 	function advanceHref(p: InboundParsed) {
 		const q = new URLSearchParams({ new: '', category: 'supplier_advance', treatment: 'out_of_scope', vat_amount: '0', supplier_name: p.supplier.name, currency: p.currency, net_amount: p.prepaid, description: t('inb.advance_for', { number: p.number }) });
 		if (p.supplier.trn) q.set('supplier_trn', p.supplier.trn);
@@ -324,7 +324,7 @@
 								<tr>
 									<td>{l.description}{#if detail.line_items?.[i]}<br /><span class="muted small">{t('inb.item', { name: detail.line_items[i]?.name ?? '' })}</span>{/if}</td>
 									<td class="num">{l.quantity}{#if l.unit_code}&nbsp;<span class="muted small">{tc('unit', l.unit_code)}</span>{/if}</td>
-									<td class="num">{l.unit_price ? money(l.unit_price, p.currency) : '—'}</td>
+									<td class="num">{l.unit_price ? money(l.unit_price, p.currency, 4) : '—'}</td>
 									<td class="num">{l.tax_category ?? ''} {l.tax_percent ? `${l.tax_percent}%` : ''}</td>
 									<td class="num">{money(l.net, p.currency)}</td>
 								</tr>
@@ -337,6 +337,7 @@
 					<dt>{t('inb.vat')}</dt><dd class="num">{money(p.tax, p.currency)}</dd>
 					{#if p.tax_aed && p.currency !== 'AED'}<dt>{t('inb.vat_aed')}</dt><dd class="num">{money(p.tax_aed)}</dd>{/if}
 					<dt>{t('inb.total_incl')}</dt><dd class="num">{money(p.tax_inclusive, p.currency)}</dd>
+					{#if p.tax_inclusive_aed && p.currency !== 'AED'}<dt>{t('inb.total_incl')} (AED)</dt><dd class="num">{money(p.tax_inclusive_aed)}</dd>{/if}
 					<dt class="strong">{t('inb.payable')}</dt><dd class="num strong">{money(p.payable, p.currency)}</dd>
 				</dl>
 

@@ -265,8 +265,10 @@ simultaneous data editing)?"**
   read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses, customers and items
   are edited the same way: the form sends back the version it opened (`updated_at`), and a save after
   someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`)
-  with a message to reopen it and see their change. An API script that sends no version gets the last
-  write; both versions are then kept in the record's history. Tax returns, voluntary disclosures and Tax Groups
+  with a message to reopen it and see their change. The invoice confirmation, quote editor and Peppol
+  lookup all use the revision originally displayed. A changed draft must be checked again before issue
+  or approval. API clients should also send `updated_at`. A versionless write can overwrite an earlier
+  change, with both versions kept in the record's history. Tax returns, voluntary disclosures and Tax Groups
   carry a `revision` (the version stored and a digest of the figures shown, a return never saved included): every
   save, checklist item, approval, submission, filing, assessment and Tax Group change sends it back and is refused
   once the document, or for an approval, submission or filing the figures, changed since (`409 filing_changed`,
@@ -278,7 +280,8 @@ simultaneous data editing)?"**
   `a_return_marked_filed_while_the_dates_change_is_refused`).
 - **Where:** tests `backend/tests/fta_gaps.rs` (`stale_edits_are_refused`), `api_flow.rs`
   (`concurrent_writes_fx_credit_and_provider_errors`), `phase2.rs`
-  (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.
+  (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`, `purchasing.rs` (`document_approvals`)
+  and `pintae_scenarios.rs` (`buyers_not_on_peppol_and_abroad`).
 
 ### Output Controls
 
@@ -393,9 +396,9 @@ corrupted backup files)?"**
   each entry is also authenticated by the zip encryption (AES-256, AE-2). A restore checks all of it first
   and refuses, with a clear reason and an audit entry, a wrong password, a missing part, or any changed or
   damaged file or manifest. The format is open and documented, so the backup stays readable
-  ([BACKUP.md](../BACKUP.md)). E-invoices are kept as the exact XML handed to the provider, with its SHA-256 and
-  the provider's answers, so a later version of the app never changes what was sent; the full backup restores
-  them byte for byte (MD 243/2025 Art. 11 as replaced by MD 197/2026; [E-INVOICING.md → Records](../E-INVOICING.md#records);
+  ([BACKUP.md](../BACKUP.md)). Each e-invoice version is sealed before its first live submission, including XML
+  rejected immediately. Its XML, SHA-256 and the provider's answers survive corrections. The invoice record
+  serves each version and the full backup restores them byte for byte (MD 243/2025 Art. 11 as replaced by MD 197/2026; [E-INVOICING.md → Records](../E-INVOICING.md#records);
   tests `asp_adapters.rs`, `full_backup.rs`).
 - **Where:** manual [§11.2](../manual/en.md#112-restoring-from-a-backup), [§11.4](../manual/en.md#114-how-to-verify-a-restore) and
   [§12](../manual/en.md#12-data-retention-in-the-uae); [SECURITY-MODEL.md → Key hierarchy](../SECURITY-MODEL.md#key-hierarchy);
@@ -496,9 +499,9 @@ the numbers used elsewhere stay valid.
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
    and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
-   A self-billed credit note books a supplier credit note: applied to the invoice's purchase while that bill is
-   owed (credit applied on both, so it follows the bill however and whenever the bill is paid), otherwise a
-   refund; box 9 falls in its period. Payment batches set supplier credit notes off against the bills of the same
+   A self-billed credit note books a supplier credit note. It reduces the linked bill up to the amount
+   still owed. Any unused credit remains open until applied or refunded. Only an actual refund moves cash.
+   Box 9 falls in the credit's period (Decree-Law Art. 63(2)). Payment batches set supplier credit notes off against the bills of the same
    supplier, a larger one in part (the rest stays to come back). *Closed 14 December 2026:* both leftovers
    (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)). The agreement's "period of approval" (RD 3.1): its
    optional last day and whether it covers credit notes are recorded and checked, and documents a customer

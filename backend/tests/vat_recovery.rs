@@ -43,9 +43,6 @@ async fn setup_keyed() -> Option<(Browser, String, String)> {
     let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
-    // Outside e-invoicing, so sales of later tax years can be dated as the scenarios need (an e-invoice is dated the
-    // day it is issued from the go-live: docs/E-INVOICING.md "Issue date").
-    owner.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
     Some((owner, base, made["recovery_key"].as_str().unwrap().to_string()))
 }
 
@@ -435,7 +432,7 @@ async fn supplies_based_percentage_from_tax_years_after_october_2027() {
             "POST",
             &format!("{base}/invoices"),
             Some(
-                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "currency": "AED",
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "issue_date_reason": "Issued on paper during an outage", "currency": "AED",
                 "payment_means": "30", "transaction_flags": "00000000",
                 "lines": [line("6000", "S"), van_line, line("2000", "E")] }),
             ),
@@ -744,12 +741,21 @@ async fn asset_sale_income_on_the_date_of_supply() {
     assert_eq!(balance(&mut b, &base, "1100", "2026-12-31").await, dec("52500"));
     assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
+    // A return cannot predate the handover, even with both periods open.
+    let path = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    let (status, err) = credit(&mut b, &path, "2026-12-27", "50000").await;
+    assert_eq!(
+        (status, err["fields"]["issue_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    assert_eq!(balance(&mut b, &base, "1500", "2026-12-27").await, dec("60000"));
 }
 
-/// Issues a credit note of the invoice at `invoice` dated `date` for one line at `price`.
+/// Credit against a fixed asset sale, for a return under Art. 61(1)(d).
 async fn credit(b: &mut Browser, invoice: &str, date: &str, price: &str) -> (StatusCode, Value) {
     let mut d = b.ok("POST", &format!("{invoice}/credit-note"), Some(json!({}))).await;
     let path = format!("{}/{}", invoice.rsplit_once('/').unwrap().0, d["id"].as_str().unwrap());
+    d["credit_note"]["reason_code"] = json!("DL8.61.1.D");
     (d["issue_date"], d["lines"][0]["unit_price"]) = (json!(date), json!(price));
     b.ok("PUT", &path, Some(d)).await;
     b.call("POST", &format!("{path}/issue"), None).await
@@ -1004,8 +1010,10 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     assert!(cash["rows"].as_array().unwrap().iter().all(|r| r["code"] != "4100"), "nothing received yet: {cash}");
 
     // A credit note for the whole sale takes it back: the asset returns on the credit note's day.
-    let cn = b.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), Some(json!({}))).await;
+    let mut cn = b.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), Some(json!({}))).await;
     let cn_id = cn["id"].as_str().unwrap().to_string();
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.A");
+    b.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn)).await;
     let cn = b.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
     let back = cn["issue_date"].as_str().unwrap().to_string();
     let list = b.ok("GET", &assets, None).await;
@@ -1076,7 +1084,10 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     assert_eq!(balance(&mut b, &base, "4100", "2026-08-02").await, dec("-5000"));
     let f = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
     assert_eq!(vat_box(&f, "1b").1, "2750");
-    for (date, price, returned) in [("2026-08-03", "20000", false), ("2026-08-04", "30000", true)] {
+    // The increase is still outstanding when the original 50,000 has been credited.
+    for (date, price, returned) in
+        [("2026-08-03", "20000", false), ("2026-08-04", "30000", false), ("2026-08-05", "5000", true)]
+    {
         let (status, body) = credit(&mut b, &invoice, date, price).await;
         assert!(status.is_success(), "{body}");
         let list = b.ok("GET", &assets, None).await;
@@ -1879,6 +1890,7 @@ async fn supplies_made_abroad_that_would_be_taxable_here() {
         .await;
     let sell = async |b: &mut Browser, date: &str, lines: Value| {
         let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED",
+            "issue_date_reason": "Issued on paper during an outage",
             "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
         let id = b.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
         b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await

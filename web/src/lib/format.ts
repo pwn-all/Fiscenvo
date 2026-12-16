@@ -9,18 +9,18 @@ export function useDirhamSign(on: boolean) {
 }
 
 // Display only: amounts arrive as exact decimal strings; Number() is safe for formatting.
-export function money(amount: string | null | undefined, currency = 'AED'): string {
+export function money(amount: string | null | undefined, currency = 'AED', maxDp = 2): string {
 	const n = Number(amount ?? 0);
-	if (dirhamSign && currency === 'AED') return withDirham(n, intlLocale());
+	if (dirhamSign && currency === 'AED') return withDirham(n, intlLocale(), maxDp);
 	try {
 		return new Intl.NumberFormat(intlLocale(), {
 			style: 'currency',
 			currency,
 			minimumFractionDigits: 2,
-			maximumFractionDigits: 2
+			maximumFractionDigits: maxDp
 		}).format(n);
 	} catch {
-		return `${currency} ${n.toFixed(2)}`;
+		return `${currency} ${n.toFixed(maxDp)}`;
 	}
 }
 

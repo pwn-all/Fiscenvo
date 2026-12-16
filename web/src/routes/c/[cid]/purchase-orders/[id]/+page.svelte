@@ -335,7 +335,7 @@
 										<td class="num">{num(l.quantity)} <span class="muted small">{tc('unit', l.unit_code)}</span></td>
 										<td class="num" class:done={Number(l.received) >= Number(l.quantity)}>{num(l.received ?? '0')}</td>
 										<td class="num" class:done={Number(l.billed ?? 0) === Number(l.quantity)} class:over={Number(l.billed ?? 0) > Number(l.quantity)}>{num(l.billed ?? '0')}</td>
-										<td class="num">{money(l.unit_price, po.currency)}</td>
+										<td class="num">{money(l.unit_price, po.currency, 4)}</td>
 										<td>{tc('tax', l.tax_category)}</td>
 										<td class="num">{money(lineNet(l.quantity, l.unit_price), po.currency)}</td>
 									</tr>
@@ -364,7 +364,7 @@
 												<span class="num">{money(b.lines.reduce((s, x) => s + Number(x.net), 0).toFixed(2), po.currency)}</span>
 											</div>
 											<span class="small muted">{date(b.date)} · {b.by}</span>
-											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency)}</span>{/each}
+											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency, 4)}</span>{/each}
 											{#if !b.variances.length}
 												<span><span class="badge ok">{t('wf.matched')}</span></span>
 											{:else}

@@ -219,6 +219,30 @@ async fn july_return_does_not_prime_the_revenue_cache() {
 }
 
 #[tokio::test]
+async fn mandate_rechecks_the_phase_after_a_journal() {
+    let Some((_db, mut b)) = setup("journalphase").await else { return };
+    let base = company(&mut b, "Falcon", 6).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    issue(&mut b, &base, draft(&buyer, "2026-06-29", None, service("49000000"))).await;
+    let profile = b.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
+    assert_eq!(profile["scope"]["phase"], "standard");
+    let journal = json!({"date":"2026-06-30","memo":"June accrual","lines":[
+        {"account":"1010","debit":"1000000"},{"account":"4000","credit":"1000000"}
+    ]});
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let invoices = format!("{base}/invoices");
+    let mut body = draft(&buyer, "2027-01-02", None, service("100"));
+    let inv = b.ok("POST", &invoices, Some(body.clone())).await;
+    let (status, err) = b.call("POST", &format!("{invoices}/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (status, err["fields"]["issue_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("must_be_today"))
+    );
+    body["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    assert!(issue(&mut b, &base, body).await["einvoice_due"].is_string());
+}
+
+#[tokio::test]
 async fn vat_phase_uses_only_the_revenue_it_needs() {
     let Some((db, mut b)) = setup("vatphase").await else { return };
     let base = company(&mut b, "Falcon", 12).await;
@@ -237,6 +261,8 @@ async fn vat_phase_uses_only_the_revenue_it_needs() {
     let mut july = draft(&buyer, "2027-07-01", None, service("100"));
     july["issue_date_reason"] = json!("Paper invoice issued during an outage");
     let july = issue(&mut b, &base, july).await;
+    // The July posting invalidated the earlier lookup. Prime the cache with the current books.
+    b.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
     sqlx::query("UPDATE expenses SET data = decode('00','hex') WHERE id = $1::uuid")
         .bind(old["id"].as_str().unwrap())
         .execute(&db)
@@ -347,6 +373,42 @@ async fn deadlines_the_worklist_and_lateness() {
 }
 
 #[tokio::test]
+async fn a_business_sale_requires_reassessment_of_a_consumer_only_profile() {
+    let Some((db, mut b)) = setup("business").await else { return };
+    let base = company(&mut b, "Falcon", 12).await;
+    let profile = format!("{base}/einvoicing/profile");
+    let retail = json!({"phase":"b2c_only"});
+    b.ok("PUT", &profile, Some(retail.clone())).await;
+    let cid = base.rsplit('/').next().unwrap();
+    let old: Vec<u8> = sqlx::query_scalar("SELECT einvoicing_enc FROM companies WHERE id=$1::uuid")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let consumer = customer(&mut b, &base, "Aisha", json!({"kind":"individual","trn":null})).await;
+    assert_eq!(issue(&mut b, &base, draft(&consumer, "2028-01-02", None, service("20"))).await["b2c"], true);
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let mut body = draft(&buyer, "2028-01-03", None, service("100"));
+    body["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    let path = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+    let (status, err) = b.call("POST", &path, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("business_transaction")));
+    b.ok("PUT", &profile, Some(json!({"phase":"auto"}))).await;
+    assert!(b.ok("POST", &path, None).await["einvoice_due"].is_string());
+    assert_eq!(b.call("PUT", &profile, Some(retail)).await.0, StatusCode::CONFLICT);
+    // A profile saved before the business sale must not hide an existing transmission obligation.
+    sqlx::query("UPDATE companies SET einvoicing_enc=$2 WHERE id=$1::uuid")
+        .bind(cid)
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+    let work = b.ok("GET", &format!("{base}/einvoices/worklist"), None).await;
+    assert_eq!(work["counts"]["to_send"], 1);
+}
+
+#[tokio::test]
 async fn excluded_transactions_are_not_sent_unless_chosen() {
     let Some((_db, mut ceo)) = setup("excluded").await else { return };
     let a = company(&mut ceo, "Falcon Trading LLC", 12).await;
@@ -355,8 +417,23 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
     let group = customer(&mut ceo, &a, "Falcon Logistics", json!({ "same_vat_group": true })).await;
     let other = customer(&mut ceo, &a, "Oasis", json!({})).await;
 
-    // A sale to a member of our Tax Group: excluded until 31 December 2028, so not handed over on issue.
-    let ex = issue(&mut ceo, &a, draft(&group, "2026-12-01", None, service("1000"))).await;
+    // A draft's old choice is not evidence that the final customer is a member.
+    let mut changed = draft(&group, "2028-12-31", None, service("1000"));
+    changed["einvoice_excluded"] = json!("tax_group");
+    let draft_id =
+        ceo.ok("POST", &format!("{a}/invoices"), Some(changed.clone())).await["id"].as_str().unwrap().to_string();
+    changed["customer_id"] = json!(other);
+    let path = format!("{a}/invoices/{draft_id}");
+    ceo.ok("PUT", &path, Some(changed)).await;
+    let (status, err) = ceo.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["einvoice_excluded"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    // Only the 24 months from 1 January 2027 qualify (MD 197/2026, Art. 4(1)(f)).
+    let before = issue(&mut ceo, &a, draft(&group, "2026-12-31", None, service("1000"))).await;
+    assert_eq!(before["einvoice_excluded"], Value::Null);
+    let ex = issue(&mut ceo, &a, draft(&group, "2027-01-01", None, service("1000"))).await;
     assert_eq!((&ex["einvoice_excluded"], &ex["einvoice"]["status"]), (&json!("tax_group"), &json!("not_sent")));
     let sent = issue(&mut ceo, &a, draft(&other, "2026-12-01", None, service("1000"))).await;
     assert_eq!(sent["einvoice"]["status"], "accepted", "others go as issued");
@@ -365,14 +442,14 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excluded")));
     let bulk = ceo.ok("POST", &format!("{a}/einvoices/submit"), Some(json!({ "ids": [ex_id] }))).await;
     assert_eq!(bulk["results"][0]["error"], "excluded");
-    let q4 = ceo.ok("GET", &format!("{a}/filings/vat/2026-10-01"), None).await;
-    assert!(!refs(&q4, "einvoice_not_sent").as_array().unwrap().contains(&ex["id"]), "not an e-invoice to send");
+    let q1 = ceo.ok("GET", &format!("{a}/filings/vat/2027-01-01"), None).await;
+    assert!(!refs(&q1, "einvoice_not_sent").as_array().unwrap().contains(&ex["id"]), "not an e-invoice to send");
     // Sent voluntarily (MD 243/2025 Art. 4(3)): then an e-invoice like any other.
     let v = ceo.ok("POST", &format!("{a}/invoices/{ex_id}/submit?voluntary=true"), None).await;
     assert_eq!((&v["einvoice"]["status"], &v["einvoice_voluntary"]), (&json!("accepted"), &json!(true)));
     // A note follows its invoice: an e-invoice when the invoice was sent voluntarily, and excluded as the invoice
     // was, even after the exclusion's window (it counts from the invoice: no 422 for the credit note).
-    let vcn = credit(&mut ceo, &a, &ex, "2026-12-10").await;
+    let vcn = credit(&mut ceo, &a, &ex, "2027-01-10").await;
     assert_eq!((&vcn["einvoice_excluded"], &vcn["einvoice"]["status"]), (&Value::Null, &json!("accepted")), "{vcn}");
     // Sent voluntarily as its invoice was, so it risks no penalty either (MD 243/2025 Art. 4(3)).
     assert_eq!(vcn["einvoice_voluntary"], true, "{vcn}");

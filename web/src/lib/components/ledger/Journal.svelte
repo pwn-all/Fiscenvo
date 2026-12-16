@@ -119,13 +119,18 @@
 			: await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse') });
 		if (!yes) return;
 		try {
-			await post(`${base}/journals/${j.id}/reverse`, { date: today() });
-			toast(t('lg.reversed_done'));
+			const result = await post<{ approval?: string | null }>(`${base}/journals/${j.id}/reverse`, { date: today() });
+			const pending = result.approval === 'pending';
+			toast(pending ? t('wf.journal_submitted') : t('lg.reversed_done'));
 			await loadJournals();
+			if (reenter && !pending) copyEntry(j);
 		} catch (e) {
 			return toastError(e);
 		}
-		if (!reenter) return;
+	}
+
+	function copyEntry(j: Journal) {
+		attach = [];
 		const side = (v: string) => (Number(v) ? v : '');
 		form = { date: today(), memo: j.memo, reference: j.reference ?? '', lines: j.lines.map((l) => ({ account: l.account, debit: side(l.debit), credit: side(l.credit), dims: { ...l.dims } })) };
 		errors = {};
@@ -165,13 +170,20 @@
 							<div class="row">
 								{#if j.reverses}<span class="badge info">{t('lg.reversal')}</span>{/if}
 								{#if j.reversed}<span class="badge">{t('lg.reversed')}</span>{/if}
+								{#if j.reversal_pending && j.posted !== false}
+									<a class="badge warn" href="/c/{cid}/approvals?tab=documents">{t('lg.reversal')} · {t('wf.journal_pending')}</a>
+								{/if}
 								{#if j.posted === false}
 									<a class="badge {j.approval?.status === 'rejected' ? 'danger' : 'warn'}" href="/c/{cid}/approvals?tab=documents">{j.approval?.status === 'rejected' ? t('wf.journal_rejected') : t('wf.journal_pending')}</a>
 								{/if}
 								<span class="strong num">{money(total(j))}</span>
-								{#if canWrite() && !j.reversed && !j.reverses && j.posted !== false}
-									<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>
-									<button class="btn sm ghost" onclick={() => reverse(j, true)}>{t('lg.reenter')}</button>
+								{#if canWrite() && !j.reversal_pending && !j.reverses && j.posted !== false}
+									{#if j.reversed}
+										<button class="btn sm ghost" onclick={() => copyEntry(j)}>{t('common.copy')}</button>
+									{:else}
+										<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>
+										<button class="btn sm ghost" onclick={() => reverse(j, true)}>{t('lg.reenter')}</button>
+									{/if}
 								{/if}
 								{#if seesLink('journal', level, isAdmin())}
 									<button class="btn sm ghost icon" aria-label={t('fl.card')} aria-expanded={docsOf === j.id} onclick={() => (docsOf = docsOf === j.id ? null : j.id)}><Icon name="folder" size={16} /></button>

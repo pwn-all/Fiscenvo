@@ -24,7 +24,9 @@ Per currency (never converted), a statement shows:
   running balance, the closing balance.
 - **Open items** (`type=open`): the documents still open at the end of `to` with what each still asks: its total less
   every payment and credit applied by then and what was written off (less recovered). They add up to the closing
-  balance (credit applied counts on both of its documents here, on neither in the activity).
+  balance (credit applied counts on both of its documents here, on neither in the activity). Receipts before an
+  invoice's issue date appear as an advance until that date, net of completed refunds. Applying a credit requires
+  both documents to have been issued by the application date. Automatic settlement uses the later issue date.
 - On both: the **ageing** of what is open by due date (not yet due, 1–30, 31–60, 61–90, over 90 days). A credit note
   and an advance are never past due.
 

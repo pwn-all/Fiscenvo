@@ -1003,6 +1003,7 @@ async fn apply_rows(
     // whoever chose its password, so it may name another company or its records.
     let new_ids: HashSet<Uuid> = ids.values().copied().collect();
     let ours = |v: &Value| v.as_str().and_then(|s| s.parse::<Uuid>().ok()).is_some_and(|u| new_ids.contains(&u));
+    let mut legacy_ledger = false;
     let (mut done, total) = (0u64, m.tables.values().sum::<u64>().max(1));
     let mut last_report = OffsetDateTime::now_utc();
     for table in std::iter::once("companies").chain(order.iter().copied()) {
@@ -1117,6 +1118,7 @@ async fn apply_rows(
                 if table == "companies" {
                     old_excise_movements = !row.contains_key("excise_movements_from");
                     old_excise_rounding = !row.contains_key("excise_half_up_from");
+                    legacy_ledger = !row.contains_key("ledger_rules_from");
                     restore_company(&mut tx, ctx, row, &columns).await?;
                     continue;
                 }
@@ -1161,6 +1163,20 @@ async fn apply_rows(
         .bind(ctx.id)
         .bind(old_excise_movements)
         .bind(old_excise_rounding)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if legacy_ledger {
+        // Apply the same cutoff as migration 0540, once the returns have been restored.
+        // An explicit null in a newer backup already means the current rules apply throughout.
+        sqlx::query(
+            "UPDATE companies c SET ledger_rules_from = greatest(c.books_closed_until, (
+                 SELECT max(period_end) FROM filings WHERE company_id=c.id AND status IN ('approved','submitted','filed')
+             ), (
+                 SELECT max(period_end) FROM vat_group_periods WHERE company_id=c.id
+             )) + 1 WHERE c.id=$1",
+        )
+        .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
     }

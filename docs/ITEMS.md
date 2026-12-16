@@ -126,6 +126,11 @@ tracking cannot be turned off once the item has stock history (`409 stock_histor
 instead), and turning it on or changing the cost is refused when it would change postings in a closed
 period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
 
+Catalogue cost is always in AED. A purchase order or deemed supply in another currency divides that cost
+by the document's AED exchange rate, to four decimal places per unit (VAT Decree-Law Arts. 37 and 69).
+The suggested cost follows rate changes until you type a price. Without a cost or a usable rate, enter
+the unit price in the document currency.
+
 ## Price lists
 
 Named **price lists** (B153, *Items → Price lists*, `pricing.rs`, sealed like the catalogue) give trade, wholesale,
@@ -137,7 +142,9 @@ the quote, order, invoice and recurring editors take its price when an item is p
 (`GET /items/:id/price?customer&quantity&date`), and the point of sale prices at the customer's list, else its
 register's ([POS.md](POS.md#price-lists-at-the-till)). A list prices documents in its own currency only; the VAT is
 on the price charged; issued documents keep their prices, and an expired or archived list falls back to the
-catalogue. A list a customer or register uses cannot be deleted (`409 in_use`): archive it.
+catalogue. Reducing the quantity below a tier restores the applicable lower tier or catalogue price.
+Typing a unit price overrides suggestions for that line until you pick an item again.
+A list a customer or register uses cannot be deleted (`409 in_use`): archive it.
 
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |

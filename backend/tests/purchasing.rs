@@ -869,8 +869,16 @@ async fn document_approvals() {
         b.ok("POST", &invoices, Some(inv)).await["id"].as_str().unwrap().to_string()
     };
     // (1) An accountant issuing 60,000 (above 50,000): 202, waiting, no number used.
-    let big = draft(&mut omar, "57142.86").await;
-    let (status, out) = omar.call("POST", &format!("{invoices}/{big}/issue"), None).await;
+    let big = draft(&mut omar, "100").await;
+    let path = format!("{invoices}/{big}");
+    let mut edited = omar.ok("GET", &path, None).await;
+    let reviewed = json!({ "updated_at": edited["updated_at"] });
+    edited["lines"][0]["unit_price"] = json!("57142.86");
+    let latest = omar.ok("PUT", &path, Some(edited)).await;
+    let (status, err) = omar.call("POST", &format!("{path}/issue"), Some(reviewed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
+    let (status, out) =
+        omar.call("POST", &format!("{path}/issue"), Some(json!({"updated_at": latest["updated_at"]}))).await;
     assert_eq!(
         (status, out["number"].clone(), out["status"].as_str()),
         (StatusCode::ACCEPTED, Value::Null, Some("draft"))
@@ -993,6 +1001,27 @@ async fn document_approvals() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_posted")));
     sara.ok("POST", &format!("{base}/ledger/journals/{jid}/approve"), Some(json!({}))).await;
     assert_eq!(tb_amount(&ceo.ok("GET", &tb, None).await, "6100"), Decimal::from(5000));
+    // Re-entry is safe only when the reversal posts. A rejection leaves the original open for another attempt.
+    let journals = format!("{base}/ledger/journals");
+    for decision in ["reject", "approve"] {
+        let (status, r) =
+            omar.call("POST", &format!("{journals}/{jid}/reverse"), Some(json!({"date":"2026-12-02"}))).await;
+        assert_eq!((status, r["approval"].as_str()), (StatusCode::ACCEPTED, Some("pending")));
+        let list = ceo.ok("GET", &journals, None).await;
+        let original = find(&list, "id", &jid).unwrap();
+        assert_eq!(original["reversed"], false);
+        assert_eq!(original["reversal_pending"], true);
+        let rid = r["id"].as_str().unwrap();
+        sara.ok("POST", &format!("{journals}/{rid}/{decision}"), Some(json!({"comment":"Checked the amount"}))).await;
+        let list = ceo.ok("GET", &journals, None).await;
+        let original = find(&list, "id", &jid).unwrap();
+        assert_eq!(original["reversed"], decision == "approve");
+        assert_eq!(original["reversal_pending"], false);
+        assert_eq!(
+            tb_amount(&ceo.ok("GET", &tb, None).await, "6100"),
+            Decimal::from(if decision == "approve" { 0 } else { 5000 })
+        );
+    }
     // The owner's journal posts at once.
     let (status, _) = ceo
         .call("POST", &format!("{base}/ledger/journals"), Some(json!({ "date": "2026-12-02", "memo": "Owner fix", "lines": [

@@ -121,3 +121,125 @@ async fn contractor_bills_progress_with_retention() {
     assert_eq!((vat_box(&f, "12").1, vat_box(&f, "13").1), (dec("23500"), dec("5000")));
     let _: Value = f;
 }
+
+async fn contract() -> Option<(Co, Value)> {
+    let mut co = Co::start("Rashid", profile("Gulf Interiors LLC", "الخليج للديكور ذ.م.م", "100123456700003")).await?;
+    let buyer = co
+        .owner
+        .post(
+            &co.p("customers"),
+            json!({"kind":"business","name":"Oasis Towers","legal_name":"Oasis Towers LLC","trn":"100765432100003",
+        "legal_id_type":"TL","legal_id":"TL-127","legal_id_authority":"ADDED",
+        "address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}}),
+        )
+        .await;
+    let input = order(&id(&buyer), "500", json!({"percent":"10","vat":"on_release"}));
+    Some((co, input))
+}
+
+#[tokio::test]
+async fn release_bills_only_categories_still_held() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let inv = co.p("invoices");
+    let u = &mut co.owner;
+    let mut zero = input["lines"][0].clone();
+    zero["tax_category"] = json!("Z");
+    input["lines"].as_array_mut().unwrap().push(zero);
+    let source = format!("{inv}/{}", id(&u.post(&inv, input).await));
+    u.post(&format!("{source}/issue"), json!({})).await;
+    let mut cn = u.post(&format!("{source}/credit-note"), json!({})).await;
+    cn["lines"].as_array_mut().unwrap().retain(|l| l["tax_category"] == "S");
+    let credit = format!("{inv}/{}", id(&cn));
+    u.put(&credit, cn).await;
+    u.post(&format!("{credit}/issue"), json!({})).await;
+    let released = u.post(&format!("{source}/retention/release"), json!({})).await;
+    let path = format!("{inv}/{}", released["invoice_id"].as_str().unwrap());
+    let mut draft = u.get(&path).await;
+    assert_eq!(d(&draft["totals"]["tax_total"]), Decimal::ZERO);
+    assert_eq!(draft["lines"][0]["tax_category"], "Z");
+    assert_eq!(d(&draft["lines"][0]["unit_price"]), dec("50"));
+    draft["lines"][0]["tax_category"] = json!("S");
+    let mut wrong = u.put(&path, draft).await;
+    let refused = u.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{path}/issue"), None).await;
+    assert_eq!(refused["fields"]["lines.0.retention_of"], "out_of_range");
+    wrong["lines"][0]["tax_category"] = json!("Z");
+    u.put(&path, wrong).await;
+    u.post(&format!("{path}/issue"), json!({})).await;
+    let t = tb(u, &co.base, &today().to_string()).await;
+    assert_eq!((t.get("1105"), t.get("2100"), t.get("1100")), (dec("0"), dec("0"), dec("500")));
+}
+
+#[tokio::test]
+async fn a_retention_release_keeps_each_exemption_reason() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let line = input["lines"][0].clone();
+    input["lines"] = ["DL8.46.2", "DL8.46.3"]
+        .map(|reason| {
+            let mut l = line.clone();
+            l["tax_category"] = json!("E");
+            l["exemption_code"] = json!(reason);
+            l
+        })
+        .into_iter()
+        .collect();
+    let inv = co.p("invoices");
+    let u = &mut co.owner;
+    let source = format!("{inv}/{}", id(&u.post(&inv, input).await));
+    u.post(&format!("{source}/issue"), json!({})).await;
+    let released = u.post(&format!("{source}/retention/release"), json!({})).await;
+    let path = format!("{inv}/{}", released["invoice_id"].as_str().unwrap());
+    let draft = u.get(&path).await;
+    let lines = draft["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    for (line, reason) in lines.iter().zip(["DL8.46.2", "DL8.46.3"]) {
+        assert_eq!(line["exemption_code"], reason);
+        assert_eq!(d(&line["unit_price"]), dec("50"));
+    }
+    u.post(&format!("{path}/issue"), json!({})).await;
+    assert_eq!(tb(u, &co.base, &today().to_string()).await.get("1105"), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn retention_rounding_never_exceeds_the_contract() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let line = input["lines"][0].clone();
+    input["lines"] = ["S", "Z", "E", "O"]
+        .map(|cat| {
+            let mut l = line.clone();
+            l["unit_price"] = json!(if cat == "O" { "0.01" } else { "2500.05" });
+            l["tax_category"] = json!(cat);
+            if cat == "E" {
+                l["exemption_code"] = json!("DL8.46.2");
+            }
+            l
+        })
+        .into_iter()
+        .collect();
+    let draft = co.owner.post(&co.p("invoices"), input).await;
+    assert_eq!(d(&draft["retention_totals"]["withheld"]), dec("750.02"));
+    let path = co.p(&format!("invoices/{}", id(&draft)));
+    co.owner.post(&format!("{path}/issue"), json!({})).await;
+    let released = co.owner.post(&format!("{path}/retention/release"), json!({"amount":"0.02"})).await;
+    let draft = co.owner.get(&co.p(&format!("invoices/{}", released["invoice_id"].as_str().unwrap()))).await;
+    assert_eq!(d(&draft["totals"]["tax_exclusive"]), dec("0.02"));
+}
+
+#[tokio::test]
+async fn upfront_retention_cannot_exceed_the_discounted_invoice() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let path = co.p("invoices");
+    input["lines"][0]["unit_price"] = json!("1000");
+    input["lines"][0]["tax_category"] = json!("Z");
+    input["adjustments"] = json!([{"amount":"100","reason":"Discount","tax_category":"Z"}]);
+    for pct in ["100", "90.01"] {
+        input["retention"] = json!({"percent":pct,"vat":"upfront"});
+        let err =
+            co.owner.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(input.clone())).await;
+        assert_eq!(err["fields"]["retention.percent"], "out_of_range");
+    }
+    input["retention"]["percent"] = json!("90");
+    let draft = co.owner.post(&path, input).await;
+    co.owner.post(&format!("{path}/{}/issue", id(&draft)), json!({})).await;
+    let t = tb(&mut co.owner, &co.base, &today().to_string()).await;
+    assert_eq!((t.get("1105"), t.get("1100")), (dec("900"), Decimal::ZERO));
+}

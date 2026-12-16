@@ -186,3 +186,229 @@ async fn treasury_month_reconciles_to_the_books() {
     let t = tb(u, &base, "2026-11-30").await;
     assert_eq!(t.get("1010"), statement, "the bank's code equals its statement");
 }
+
+#[tokio::test]
+async fn one_bank_payment_cannot_settle_two_provisions() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let journals = co.p("ledger/journals");
+    co.owner
+        .post(
+            &journals,
+            json!({
+                "date": "2026-03-01", "memo": "Pay gratuity and transfer pension to accruals",
+                "lines": [{"account":"2300","debit":"1000"}, {"account":"2310","debit":"1000"},
+                          {"account":"1010","credit":"1000"}, {"account":"2500","credit":"1000"}]
+            }),
+        )
+        .await;
+    let cash = tb_basis(&mut co.owner, &co.base, "2026-03-01", "cash").await;
+    assert_eq!(cash.get("6310") + cash.get("6305"), dec("1000"));
+    co.owner
+        .post(
+            &journals,
+            json!({
+                "date":"2026-03-02", "memo":"Pay the remaining accrual",
+                "lines":[{"account":"2500","debit":"1000"},{"account":"1010","credit":"1000"}]
+            }),
+        )
+        .await;
+    let cash = tb_basis(&mut co.owner, &co.base, "2026-03-02", "cash").await;
+    assert_eq!((cash.get("6310"), cash.get("6305")), (dec("1000"), dec("1000")));
+}
+
+async fn foreign_bill(co: &mut Co, currency: &str, rate: &str, net: &str) -> String {
+    let b = co
+        .owner
+        .post(
+            &co.p("expenses"),
+            json!({"date":"2026-01-05","supplier_name":"Cloud Co","description":"Hosting",
+        "category":"software","currency":currency,"exchange_rate":rate,"net_amount":net,"vat_amount":"0",
+        "treatment":"out_of_scope","due_date":"2026-01-31"}),
+        )
+        .await;
+    co.p(&format!("expenses/{}", id(&b)))
+}
+
+#[tokio::test]
+async fn revalue_supplier_retention_until_released() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let bill = foreign_bill(&mut co, "EUR", "4", "10000").await;
+    co.owner.post(&format!("{bill}/retention"), json!({"percent":"10"})).await;
+    co.owner
+        .post(&format!("{bill}/payments"), json!({"amount":"9000","date":"2026-01-10","method":"bank_transfer"}))
+        .await;
+    let before = tb(&mut co.owner, &co.base, "2026-01-30").await;
+    assert_eq!((before.get("2010"), before.get("2000")), (dec("-4000"), dec("0")));
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"EUR":"4.2"}})).await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!((t.get("2010"), t.get("7310")), (dec("-4200"), dec("200")));
+    co.owner.post(&format!("{bill}/retention/release"), json!({"date":"2026-02-10"})).await;
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-02-28","rates":{"EUR":"4.1"}})).await;
+    let t = tb(&mut co.owner, &co.base, "2026-02-28").await;
+    assert_eq!((t.get("2010"), t.get("2000")), (dec("0"), dec("-4100")));
+}
+
+#[tokio::test]
+async fn revalue_the_posted_balance_of_a_part_paid_bill() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let bill = foreign_bill(&mut co, "USD", "3.6725", "2").await;
+    co.owner
+        .post(&format!("{bill}/payments"), json!({"amount":"1","date":"2026-01-10","method":"bank_transfer"}))
+        .await;
+    assert_eq!(tb(&mut co.owner, &co.base, "2026-01-30").await.get("2000"), dec("-3.68"));
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"USD":"3.7"}})).await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!((t.get("2000"), t.get("7310")), (dec("-3.70"), dec("0.02")));
+}
+
+#[tokio::test]
+async fn closing_checks_coverage_of_a_completed_run() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    foreign_bill(&mut co, "USD", "3.6725", "100").await;
+    co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"USD":"3.7"}})).await;
+    let missing = async |co: &mut Co| {
+        let close = co.owner.get(&co.p("close/2026-01-31")).await;
+        close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "fx_not_revalued").unwrap()["count"].clone()
+    };
+    assert_eq!(missing(&mut co).await, 0);
+    foreign_bill(&mut co, "EUR", "4", "10000").await;
+    assert_eq!(missing(&mut co).await, 1);
+}
+
+#[tokio::test]
+async fn payments_report_counts_only_cash_at_its_received_rate() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner
+        .post(
+            &co.p("ledger/journals"),
+            json!({"date":"2026-01-01","memo":"Opening balances","lines":[
+        {"account":"1100","debit":"400"},{"account":"3000","credit":"400"}]}),
+        )
+        .await;
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
+        {"number":"OLD-1","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf","currency":"EUR","rate":"4","total":"200","open":"100"}]})).await;
+    let inv = id(&co.owner.get(&co.p("invoices")).await[0]);
+    co.owner
+        .post(
+            &co.p(&format!("invoices/{inv}/payments")),
+            json!({"amount":"100","date":"2026-01-04","method":"30","rate":"4.1"}),
+        )
+        .await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!(t.get("1010"), dec("410"));
+    let out = co
+        .owner
+        .post(
+            &co.p("custom-reports/preview"),
+            json!({"name":"Receipts","source":"payments","columns":["date","amount_aed"],"filters":{"period":"all"}}),
+        )
+        .await;
+    assert_eq!(out["rows"], json!([["2026-01-04", "410.00"]]));
+}
+
+#[tokio::test]
+async fn forecast_uses_the_representatives_vat_return_with_customs_adjustments() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let (u, base) = (&mut co.owner, &co.base);
+    let member =
+        id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","","100765432100003")})).await["company"]);
+    let other = format!("/api/companies/{member}");
+    let first = today().replace_day(1).unwrap().to_string();
+    for company in [base, &other] {
+        u.put(
+            &format!("{company}/tax-settings"),
+            json!({"vat_period_months":1,"vat_first_period_start":first,"ct_year_end_month":12}),
+        )
+        .await;
+    }
+    let g = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,member]})).await);
+    u.put(
+        &format!("/api/groups/{g}/vat-group"),
+        json!({"trn":"100444444400003","representative":co.cid,"members":[
+        {"company":co.cid,"joined":first},{"company":member,"joined":first}]}),
+    )
+    .await;
+    let buyer = id(&u
+        .post(
+            &format!("{other}/customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":"100999888700003",
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await);
+    let inv=id(&u.post(&format!("{other}/invoices"),json!({"kind":"invoice","customer_id":buyer,"issue_date":today().to_string(),"currency":"AED","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"100000","tax_category":"S"}]})).await);
+    u.post(&format!("{other}/invoices/{inv}/issue"), json!({})).await;
+    let filing = u
+        .put(
+            &format!("{base}/filings/vat/{first}"),
+            json!({"box7":{"amount":"2000","vat":"100","reference":"101-1","note":"Import missing from customs data"}}),
+        )
+        .await;
+    assert_eq!(d(&filing["vat"]["payable"]), dec("5100"));
+    let mut tax = Vec::new();
+    for company in [base, &other] {
+        let f = u.get(&format!("{company}/ledger/reports/cash-forecast")).await;
+        tax.push(
+            f["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["source"] == "tax")
+                .map(|r| d(&r["amount"]))
+                .sum::<rust_decimal::Decimal>(),
+        );
+    }
+    assert_eq!(tax, [dec("-5100"), dec("0")]);
+}
+
+#[tokio::test]
+async fn forecast_includes_recorded_future_cash_once_on_its_payment_date() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let day = |n| (today() + time::Duration::days(n)).to_string();
+    let (u, base) = (&mut co.owner, &co.base);
+    let buyer = id(&u
+        .post(
+            &format!("{base}/customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":"100999888700003",
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await);
+    let inv=id(&u.post(&format!("{base}/invoices"),json!({"kind":"invoice","customer_id":buyer,"issue_date":day(0),"currency":"EUR","exchange_rate":"4","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"100","tax_category":"S"}]})).await);
+    u.post(&format!("{base}/invoices/{inv}/issue"), json!({})).await;
+    u.post(
+        &format!("{base}/invoices/{inv}/payments"),
+        json!({"date":day(1),"amount":"105","method":"30","rate":"4.1"}),
+    )
+    .await;
+    let bill=id(&u.post(&format!("{base}/expenses"),json!({"date":day(0),"supplier_name":"Cloud Co","description":"Hosting",
+        "category":"software","currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope","due_date":day(14)})).await);
+    u.post(&format!("{base}/expenses/{bill}/payments"), json!({"date":day(8),"amount":"70","method":"bank_transfer"}))
+        .await;
+    let f = u.get(&format!("{base}/ledger/reports/cash-forecast")).await;
+    assert_eq!(d(&f["opening"]), dec("0"));
+    let flows: Vec<_> = f["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["date"].as_str().unwrap().to_string(), d(&r["amount"])))
+        .collect();
+    assert_eq!(flows, [(day(1), dec("430.50")), (day(8), dec("-70")), (day(14), dec("-30"))]);
+    assert_eq!(d(&f["periods"][2]["closing"]), dec("330.50"));
+}

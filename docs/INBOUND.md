@@ -32,7 +32,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
-- At most 100 new documents and 64 MB of XML a fetch (10 pages of a list or feed); the rest come with the next one.
+- Each fetch takes up to 100 new documents, 64 MB of XML and ten pages. For A-Cube the next fetch
+  resumes the invoice or credit-note list where it stopped, including partway through a page. After
+  scanning both lists it starts again at the front. Known references are skipped throughout.
 - A document larger than 10 MB (as an upload may be: room for the 5 MB of files an e-invoice may embed, base64 in
   its XML) or not UTF-8 text is not brought in: it is listed as invalid,
   "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up
@@ -109,15 +111,23 @@ Transmission](E-INVOICING.md#transmission)).
 - **Choices.** A VAT treatment or category given for the conversion applies to every line (*As on the
   document*: line by line); entertainment and vehicles default to 0% recoverable VAT.
 - **Amounts.** The supplier, TRN, country, number, date and currency are taken from the document; the header
-  holds the lines' totals.
+  holds the lines' totals. The preview shows unit prices to four decimal places. For foreign-currency
+  PINT AE documents it also shows the supplier's AED tax and gross totals alongside the invoice currency.
+  Both are checked against the exchange rate (IBR-175-AE, VAT in IBT-111 and gross in BTAE-20).
+  Missing or inconsistent totals need a reason before
+  booking. Conversion rounds the running gross and supplier VAT so the last fils is included once across the
+  purchase, VAT return and audit file. Earlier purchases keep the amounts already booked.
 - **Category.** Suggested per line from keywords in its description (rent, utilities, software,
   professional fees, and so on). It falls back to `other`.
 - **Received date.** The day the document reached the company (its `received_at`, in UAE time) is the
   purchase's received date when later than the document's own date: input tax is recovered from then (Decree-Law
   Art. 55(1); [TAX-FILING.md](TAX-FILING.md)) and the period lock reads it, so an invoice dated 20 January and
   received 5 March is recovered in March, never in January.
+- **Supplier credit notes.** A credit reduces input VAT when received (Decree-Law Art. 63(2)). It stays
+  open until applied to a bill or settled by recording the supplier's refund. Receiving a credit note
+  alone does not move cash.
 - **Payment terms.** A positive amount due creates an open bill, payable on the stated due date or, if
-  missing, the invoice date. For a partially prepaid invoice, select an existing advance from the same
+  missing, the invoice date. For a partially or fully prepaid invoice, select an existing advance from the same
   supplier in the same currency covering the prepayment. Conversion applies it in the same transaction.
   Without one, the page offers **Record the supplier advance**: a new purchase in category *Supplier advance*
   with the supplier, currency and prepaid amount filled in; back in the inbox it can be selected.
@@ -148,12 +158,12 @@ Transmission](E-INVOICING.md#transmission)).
 
 A document raised for the company by its customer (`raised_by_buyer`, above) is booked as the company's **sale**, not
 a purchase: *Book as a sale* (the same `convert` call) makes an issued invoice or credit note of that customer with
-the buyer's lines, discounts and charges, dates, rate and number (with the customer's TRN), checked to the cent
+the buyer's lines, discounts and charges, dates, rate and number (scoped to the customer), checked to the cent
 against the buyer's totals, and marks the received document converted (`invoice_id`) in one commit. Details,
 refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). A document in another
 currency that states no rate (no `TaxExchangeRate` and no VAT in AED to derive it from) takes the `exchange_rate`
-given (*Book as a sale* then asks for it); the
-reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
+given (*Book as a sale* then asks for it). A linked credit in the same currency must use the sale's original
+rate so it reverses the same AED VAT (`409 exchange_rate_mismatch`). The reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
 notes, which are printed. The assistant's
 `import_inbound_invoice` tool refuses such a document (`409 self_billed_by_buyer`): it is booked from Incoming
 e-invoices.
@@ -187,9 +197,9 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | ------ | ---- | ----- |
 | GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier`, `asp` or `email` (a copy emailed to the mailbox for bills, with its `sender`: [PURCHASING.md](PURCHASING.md#bills-by-email)). The detail suggests the open `purchase_order` it bills and the `expected_bill` of a recurring schedule it is; `POST …/convert` takes `purchase_order_id` (its lines are matched to the order's) and `replaces` (that expected bill goes to the trash as it is booked). |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
-| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for part-prepaid invoices, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; archived items are not matched; [PURCHASING.md](PURCHASING.md)). |
+| GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for invoices with a prepayment, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; archived items are not matched; [PURCHASING.md](PURCHASING.md)). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for partial prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (no customer with its TRN or TIN), `409 totals_differ`, `409 unsupported` (a negative line, or a payable rounded or reduced by a prepaid amount), `409 vat_group_internal` (a supply to another member of the company's VAT group that is not all in category `O`), `409 duplicate` (booked already), `422` field errors of the draft rules. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for any prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (missing or ambiguous buyer by TIN or TRN), `409 totals_differ`, `409 unsupported` (a negative line, or a payable rounded or reduced by a prepaid amount), `409 vat_group_internal` (a supply to another member of the company's VAT group that is not all in category `O`), `409 duplicate` (booked already), `422` field errors of the draft rules. |
 | POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |

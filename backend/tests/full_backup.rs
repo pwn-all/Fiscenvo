@@ -1209,6 +1209,7 @@ async fn backup_before_recorded_bill_payments() {
     let parts = resign(&parts, &entry(&parts, "data/companies/"), |bytes| {
         let mut row: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(row.as_object_mut().unwrap().remove("bills_open_from"), Some(Value::Null));
+        assert_eq!(row.as_object_mut().unwrap().remove("ledger_rules_from"), Some(Value::Null));
         // A backup made before 0097 also predates both Excise cutover fields.
         row.as_object_mut().unwrap().remove("excise_half_up_from");
         row.as_object_mut().unwrap().remove("excise_movements_from");
@@ -1226,6 +1227,13 @@ async fn backup_before_recorded_bill_payments() {
     let target = company(&mut b, "Restored Bills LLC").await;
     let result = restore(&mut b, &target, &parts, ZIP_PW, true).await;
     assert_eq!(result["status"], "restored");
+    let rules_from: Option<time::Date> =
+        sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id = $1::text::uuid")
+            .bind(target.rsplit('/').next().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(rules_from, Some(time::macros::date!(2026 - 04 - 01)), "keep the old ledger through the restored close");
     let list = b.ok("GET", &format!("{target}/expenses"), None).await;
     assert_eq!(list[0]["due_date"], due);
     assert_eq!(list[0]["open_balance"], "105.00");

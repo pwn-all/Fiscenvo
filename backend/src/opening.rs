@@ -465,17 +465,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
             .execute(&mut *tx)
             .await?;
     }
-    // Our numbering continues past imported numbers that share our prefixes.
-    let numbers = |k: &str| p.invoices.iter().filter(|x| x.1 == k).map(|x| x.2.as_str()).collect::<Vec<_>>();
-    sqlx::query(
-        "UPDATE companies SET invoice_seq = GREATEST(invoice_seq, $2), credit_note_seq = GREATEST(credit_note_seq, $3) \
-         WHERE id = $1",
-    )
-    .bind(ctx.id)
-    .bind(io::max_sequence(numbers("invoice").into_iter(), &profile.invoice_prefix))
-    .bind(io::max_sequence(numbers("credit_note").into_iter(), &profile.credit_note_prefix))
-    .execute(&mut *tx)
-    .await?;
+    io::advance_sequences(&mut tx, ctx.id, &profile, p.invoices.iter().map(|x| x.2.as_str())).await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,

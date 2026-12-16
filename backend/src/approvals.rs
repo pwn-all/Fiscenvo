@@ -209,7 +209,7 @@ pub async fn state_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid)
 }
 
 /// Records of `kind` whose latest decision is not an approval: pending or rejected (`HAVING`: none approved).
-async fn undecided(db: &sqlx::PgPool, company: Uuid, kind: &str) -> AppResult<HashSet<Uuid>> {
+async fn undecided(db: impl sqlx::PgExecutor<'_>, company: Uuid, kind: &str) -> AppResult<HashSet<Uuid>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT record_id FROM approval_requests WHERE company_id = $1 AND kind = $2 \
          GROUP BY record_id HAVING NOT bool_or(status = 'approved')",
@@ -227,7 +227,7 @@ pub async fn held(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> 
 }
 
 /// Journals that do not post: waiting for approval, or rejected.
-pub async fn unposted(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> {
+pub async fn unposted(db: &mut sqlx::PgConnection, company: Uuid) -> AppResult<HashSet<Uuid>> {
     undecided(db, company, "journal").await
 }
 
@@ -235,21 +235,21 @@ pub async fn unposted(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uui
 // Gates: where a member's action becomes a request
 // ---------------------------------------------------------------------------
 
-/// Issuing a sales invoice or credit note: `Some(draft)` when it now waits for approval instead (no number is used).
+/// Submit only the draft used to test the threshold. A later edit must be reviewed again.
 pub async fn gate_invoice(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Uuid,
+    s: &invoices::Stored,
     reason: Option<&str>,
-) -> AppResult<Option<invoices::Stored>> {
-    let s = invoices::load_any(st, ctx, id, true).await?;
+) -> AppResult<bool> {
+    let id = s.id;
     if s.issued() || s.kind == "self_billed" {
-        return Ok(None); // issuing reports what is wrong with it
+        return Ok(false);
     }
     let kind = if s.doc.input.credit() { "credit_note" } else { "invoice" };
     let amount = s.doc.totals().tax_inclusive_aed;
     if !needed(st, ctx, kind, amount).await? {
-        return Ok(None);
+        return Ok(false);
     }
     let customer = match s.doc.input.customer_id {
         Some(c) => crate::customers::load(&st.db, ctx, c).await.map(|c| c.data.name).unwrap_or_default(),
@@ -267,11 +267,21 @@ pub async fn gate_invoice(
         ..Default::default()
     };
     let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "SELECT 1 FROM invoices WHERE id = $1 AND company_id = $2 AND updated_at = $3 \
+                 AND status = 'draft' AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(s.updated_at)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invoices::changed)?;
     submit(&mut tx, ctx, kind, id, &doc).await?;
     tx.commit().await?;
     notify_submitted(st, ctx, kind, &doc.label, amount).await;
     crate::rules::emit(st, ctx.id, "invoice", id, "submitted", &[], &[]).await;
-    Ok(Some(s))
+    Ok(true)
 }
 
 /// Emailing a purchase order or marking it sent: `true` when it waits for approval instead. An order approved as it

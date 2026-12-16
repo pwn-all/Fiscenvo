@@ -341,7 +341,8 @@ pub fn matrix(
                     row.1 -= amount;
                     if sale && k == AccountType::Income {
                         pairs.entry((i, other)).or_default().0 -= amount;
-                    } else if !sale && k == AccountType::Expense {
+                    } else if !sale && k == AccountType::Expense && p.source != "stock" {
+                        // Compare the documents, excluding the stock receipt that clears a billed cost.
                         pairs.entry((other, i)).or_default().1 += amount;
                     }
                 }
@@ -415,7 +416,7 @@ pub(crate) fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> 
 // ---------------------------------------------------------------------------
 
 struct Member {
-    id: Uuid,
+    ctx: CompanyCtx,
     name: String,
     trn: Option<String>,
     books: Books,
@@ -606,13 +607,7 @@ async fn load_members(
         let books = Books::load(st, &ctx).await?;
         let postings = books.postings(basis);
         ctx.audit(&st.db, "consolidation.report", json!({ "group_id": gid, "report": kind })).await;
-        out.push(Member {
-            id: *id,
-            name: profile.display_name().to_string(),
-            trn: profile.trn.clone(),
-            books,
-            postings,
-        });
+        out.push(Member { ctx, name: profile.display_name().to_string(), trn: profile.trn.clone(), books, postings });
     }
     Ok(out)
 }
@@ -743,139 +738,293 @@ async fn mirror(
     Err(AppError::not_found())
 }
 
-// A billed receipt credits the buyer's cost again. Restore the seller's cost removed by
-// matrix(), then defer the remaining margin against inventory as units leave the average cost pool.
-pub(crate) struct StockMember<'a> {
-    pub id: Uuid,
-    pub books: &'a Books,
-    pub postings: &'a [Posting],
+/// Extra postings in the eliminations column only. Use the same dates and accounts for the group
+/// statements and for the Tax Group's computation and accounting schedule (CT Law Art. 42(1)).
+pub(crate) struct Eliminations {
+    pub links: Vec<HashMap<Uuid, (usize, bool)>>,
+    pub stock: Vec<Vec<Posting>>,
 }
 
-pub(crate) struct StockAdjustment {
-    pub member: usize,
-    pub date: Date,
-    pub cost: Decimal,
-    pub margin: Decimal,
+impl Eliminations {
+    /// Change in group inventory. At receipt, defer the internal margin against the elimination
+    /// difference. On consumption, release it against the expense that used up the goods (IAS 2.34).
+    fn margin(&mut self, i: usize, date: Date, amount: Decimal, against: &'static str) {
+        use ledger::PostLine;
+        if amount.is_zero() {
+            return;
+        }
+        let (debit, credit) =
+            if amount > Decimal::ZERO { (acct::INVENTORY, against) } else { (against, acct::INVENTORY) };
+        self.stock[i].push(Posting {
+            date,
+            source: "stock",
+            source_id: None,
+            reference: String::new(),
+            memo: String::new(),
+            lines: vec![PostLine::debit(debit, amount.abs()), PostLine::credit(credit, amount.abs())],
+        });
+    }
+
+    /// Follow the buyer's weighted average once per product, across all its internal receipts
+    /// (`margins`: receipt → seller and margin).
+    fn stock_changes(
+        &mut self,
+        i: usize,
+        history: &[crate::items::Applied],
+        margins: &HashMap<Uuid, (usize, Decimal)>,
+    ) {
+        use crate::items::EventKind;
+        // The margin still held, by the member that sold the goods inside the group.
+        let (mut held, mut loss, mut seller) = (vec![Decimal::ZERO; self.stock.len()], Decimal::ZERO, i);
+        for a in history {
+            let total: Decimal = held.iter().sum();
+            if a.kind == EventKind::Receipt {
+                if let Some(&(j, margin)) = margins.get(&a.source_id) {
+                    held[j] += margin;
+                    seller = j;
+                    self.margin(i, a.date, -margin, DIFFERENCES);
+                }
+            } else if a.kind == EventKind::Value {
+                // At net realisable value, first absorb the internal profit. On a reversal
+                // restore only the loss on the group's remaining units (IAS 2.9, 33–34).
+                let release = if a.value < Decimal::ZERO { total.min(-a.value) } else { loss.min(a.value) - a.value };
+                loss -= a.value + release;
+                self.release(&mut held, seller, a.date, release, acct::STOCK_ADJUSTMENTS);
+            } else if a.quantity < Decimal::ZERO && !self.links[i].contains_key(&a.source_id) {
+                let account = match a.kind {
+                    EventKind::Sale | EventKind::Delivery => acct::COST_OF_SALES,
+                    EventKind::Adjustment => acct::STOCK_ADJUSTMENTS,
+                    _ => continue,
+                };
+                let share = |balance: Decimal| {
+                    if a.on_hand <= Decimal::ZERO {
+                        balance
+                    } else {
+                        crate::calc::round2(balance * (-a.quantity) / (a.on_hand - a.quantity))
+                    }
+                };
+                loss -= share(loss);
+                self.release(&mut held, seller, a.date, share(total), account);
+            }
+        }
+    }
+
+    /// The realised margin belongs to the member that sold the goods inside the group (CTGTGR1 example 29):
+    /// split by what each still holds, the last taking the rounding; `seller` (the latest) when none holds any.
+    fn release(&mut self, held: &mut [Decimal], seller: usize, date: Date, amount: Decimal, against: &'static str) {
+        let total: Decimal = held.iter().sum();
+        let sellers: Vec<usize> =
+            if total.is_zero() { vec![seller] } else { (0..held.len()).filter(|&j| !held[j].is_zero()).collect() };
+        let mut left = amount;
+        for (n, &j) in sellers.iter().enumerate() {
+            let part = if n + 1 == sellers.len() { left } else { crate::calc::round2(amount * held[j] / total) };
+            left -= part;
+            held[j] -= part;
+            self.margin(j, date, part, against);
+        }
+    }
+
+    fn apply(&self, m: &mut Matrix, from: Option<Date>, to: Date) {
+        for p in self.stock.iter().flatten().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
+            for l in &p.lines {
+                m.rows
+                    .entry(l.account.clone())
+                    .or_insert_with(|| (vec![Decimal::ZERO; self.stock.len()], Decimal::ZERO))
+                    .1 += l.debit - l.credit;
+            }
+        }
+    }
+
+    pub fn released(&self, i: usize, from: Date, to: Date) -> Decimal {
+        self.stock[i]
+            .iter()
+            .filter(|p| (from..=to).contains(&p.date))
+            .flat_map(|p| &p.lines)
+            .filter(|l| l.account != acct::INVENTORY && l.account != DIFFERENCES)
+            .map(|l| l.credit - l.debit)
+            .sum()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Sold {
+    units: Decimal,
+    cost: Decimal,
+}
+
+impl Sold {
+    fn add(&mut self, units: Decimal, cost: Decimal) {
+        self.units += units;
+        self.cost += cost;
+    }
+
+    /// The last receipt takes the remaining fils.
+    fn take(&mut self, units: Decimal) -> Option<Decimal> {
+        if units <= Decimal::ZERO || units > self.units {
+            return None;
+        }
+        let cost = if units == self.units { self.cost } else { crate::calc::round2(self.cost * units / self.units) };
+        self.units -= units;
+        self.cost -= cost;
+        Some(cost)
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct StockElimination {
-    events: Vec<StockAdjustment>,
+struct Stock {
+    products: HashMap<Uuid, crate::items::ItemData>,
+    values: HashMap<Uuid, crate::items::Valuation>,
+    bills: HashMap<Uuid, Uuid>,
+    // Invoice → seller's product → actual units and cost issued (including delivery notes).
+    sold: HashMap<Uuid, HashMap<Uuid, Sold>>,
 }
 
-impl StockElimination {
-    pub(crate) fn entries(&self, from: Option<Date>, to: Date) -> impl Iterator<Item = &StockAdjustment> {
-        self.events.iter().filter(move |x| x.date <= to && from.is_none_or(|f| x.date >= f))
+impl Stock {
+    async fn load(
+        st: &AppState,
+        ctx: &CompanyCtx,
+        books: &Books,
+        ic: &mut HashMap<Uuid, (usize, bool)>,
+        since: Option<Date>,
+        to: Date,
+    ) -> AppResult<Self> {
+        use crate::items::{self, EventKind};
+        if ic.is_empty() {
+            return Ok(Self::default());
+        }
+        let items = items::load_items(st, ctx).await?;
+        let values = items::valuations_at(st, ctx, &items, Some(to)).await?;
+        let products = items.into_iter().map(|x| (x.id, x.data)).collect();
+        let mut stock = Self { products, values, ..Self::default() };
+        if ic.values().any(|(_, sale)| !*sale) {
+            stock.bills = items::load_movements(st, ctx)
+                .await?
+                .into_iter()
+                .filter_map(|m| Some((m.id, m.data.expense_id?)))
+                .collect();
+        }
+        if ic.values().any(|(_, sale)| *sale) {
+            let mut delivered = HashMap::<(Uuid, Uuid), Sold>::new();
+            for (&id, val) in &stock.values {
+                // A seller that sold the stock before the Tax Group formed already
+                // recognised the profit. No margin is deferred in that case.
+                for a in val.history.iter().filter(|a| since.is_none_or(|d| a.date >= d)) {
+                    let sold = match a.kind {
+                        EventKind::Sale if ic.contains_key(&a.source_id) => {
+                            stock.sold.entry(a.source_id).or_default().entry(id).or_default()
+                        }
+                        EventKind::Delivery => delivered.entry((a.source_id, id)).or_default(),
+                        _ => continue,
+                    };
+                    sold.add(-a.quantity, a.variance - a.value);
+                }
+            }
+            if !delivered.is_empty() {
+                for (sale, note, item, units) in crate::orders::billed_deliveries(st, ctx, books.invoices()).await? {
+                    let Some(cost) = delivered.get_mut(&(note, item)).and_then(|d| d.take(units)) else { continue };
+                    if let Some(&link) = ic.get(&sale) {
+                        ic.insert(note, link);
+                        stock.sold.entry(sale).or_default().entry(item).or_default().add(units, cost);
+                    }
+                }
+            }
+        }
+        Ok(stock)
     }
 
-    fn apply(&self, m: &mut Matrix, n: usize, from: Option<Date>, to: Date) {
-        let mut add = |code: &str, x: Decimal| {
-            m.rows.entry(code.into()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO)).1 += x;
+    /// Item ids are company-local. Match a common SKU, or a unique name and unit. A single
+    /// product on the invoice needs no common catalogue. Never pool unlike goods by sale price.
+    fn product(&self, sold: &HashMap<Uuid, Sold>, buyer: &crate::items::ItemData) -> Option<Uuid> {
+        if sold.len() == 1 {
+            return sold.keys().next().copied();
+        }
+        let unique = |test: &dyn Fn(&crate::items::ItemData) -> bool| {
+            let mut ids = sold.keys().filter(|id| test(&self.products[id]));
+            let id = *ids.next()?;
+            ids.next().is_none().then_some(id)
         };
-        for x in self.entries(from, to) {
-            add(acct::COST_OF_SALES, x.cost + x.margin);
-            add(acct::INVENTORY, -x.margin);
-            add(DIFFERENCES, -x.cost);
+        if let Some(sku) = buyer.sku.as_deref().filter(|s| !s.is_empty())
+            && let Some(id) = unique(&|p| p.sku.as_deref().is_some_and(|s| v::fold(s) == v::fold(sku)))
+        {
+            return Some(id);
         }
+        unique(&|p| p.unit_code == buyer.unit_code && v::fold(&p.name) == v::fold(&buyer.name))
     }
 }
-pub(crate) async fn stock_eliminations(
+
+/// A billed receipt and the entry clearing it are one internal purchase. Eliminate their
+/// payable and cost lines on the dates actually posted, including when a bill arrives later.
+/// Defer profit in the units still held by the buyer (IFRS 10.B86(c)). `since`: a Tax Group's
+/// start (MD 301/2024 Art. 6(2)); the group statements pass `None`.
+pub(crate) async fn eliminations(
     st: &AppState,
-    auth: &Auth,
-    members: &[StockMember<'_>],
-    ic: &[HashMap<Uuid, (usize, bool)>],
-    member_since: Option<Date>,
+    members: &[(&CompanyCtx, &Books)],
+    trns: &[Option<String>],
+    basis: Basis,
+    since: Option<Date>,
     to: Date,
-) -> AppResult<StockElimination> {
-    use crate::items::{self, EventKind};
-    let mut out = StockElimination::default();
-    for (i, buyer) in members.iter().enumerate() {
-        if !ic[i].values().any(|(_, sale)| !*sale) {
+) -> AppResult<Eliminations> {
+    use crate::items::EventKind;
+    let mut out = Eliminations {
+        links: members.iter().enumerate().map(|(i, (_, b))| intercompany(b, i, trns)).collect(),
+        stock: vec![vec![]; members.len()],
+    };
+    if basis != Basis::Accrual || !out.links.iter().any(|m| m.values().any(|(_, sale)| !*sale)) {
+        return Ok(out);
+    }
+    let mut stock = Vec::with_capacity(members.len());
+    for ((ctx, books), ic) in members.iter().zip(&mut out.links) {
+        stock.push(Stock::load(st, ctx, books, ic, since, to).await?);
+    }
+    for (i, buyer) in stock.iter().enumerate() {
+        if buyer.bills.is_empty() {
             continue;
         }
-        let c = CompanyCtx::load(st, auth.clone(), buyer.id).await?;
-        let links: HashMap<_, _> =
-            items::load_movements(st, &c).await?.into_iter().filter_map(|m| Some((m.id, m.data.expense_id?))).collect();
-        if links.is_empty() {
-            continue;
-        }
-        let vals = items::valuations_at(st, &c, &items::load_items(st, &c).await?, Some(to)).await?;
-        for e in buyer.books.expenses().iter().filter(|e| !e.data.credit_note) {
-            let Some(&(j, false)) = ic[i].get(&e.id) else { continue };
+        let mut margins = HashMap::<Uuid, HashMap<Uuid, (usize, Decimal)>>::new();
+        for e in members[i].1.expenses().iter().filter(|e| !e.data.credit_note) {
+            let Some(&(j, false)) = out.links[i].get(&e.id) else { continue };
             let Some(number) = e.data.document_number.as_deref() else { continue };
-            let seller = &members[j];
-            let Some(s) = seller.books.invoices().iter().find(|s| {
+            let Some(s) = members[j].1.invoices().iter().find(|s| {
                 s.issued()
                     && s.kind == "invoice"
-                    && ic[j].get(&s.id) == Some(&(i, true))
+                    && out.links[j].get(&s.id) == Some(&(i, true))
                     && s.number.as_deref() == Some(number)
             }) else {
                 continue;
             };
+            let Some(mut sold) = stock[j].sold.get(&s.id).cloned() else { continue };
             let net = e.data.totals().net_aed;
-            let receipts: Decimal = vals
+            let receipt = |a: &crate::items::Applied| {
+                a.kind == EventKind::Receipt && buyer.bills.get(&a.source_id) == Some(&e.id)
+            };
+            let receipts: Decimal = buyer
+                .values
                 .values()
                 .flat_map(|v| &v.history)
-                .filter(|a| links.get(&a.source_id) == Some(&e.id) && a.kind == EventKind::Receipt)
+                .filter(|a| receipt(a))
                 .map(|a| a.value - a.variance)
                 .sum();
-            // A part received traces its share; the rest is on its way, out of the group's profit and stock (the
-            // elimination keeps the seller's cost of it as a difference) until its own receipt.
             if receipts > net
                 || net <= Decimal::ZERO
                 || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
             {
                 continue;
             }
-            // The seller already recognised the profit if it sold the stock
-            // before the Tax Group formed. No margin was deferred in that case.
-            let cost: Decimal = seller
-                .postings
-                .iter()
-                .filter(|p| p.source_id == Some(s.id) && p.date <= to && member_since.is_none_or(|d| p.date >= d))
-                .flat_map(|p| &p.lines)
-                .filter(|l| l.account == acct::COST_OF_SALES)
-                .map(|l| l.debit - l.credit)
-                .sum();
-            if cost <= Decimal::ZERO {
-                continue;
-            }
-            let (mut unallocated, mut remaining) = (cost, net);
-            let mut ids = vals.keys().collect::<Vec<_>>();
+            let mut ids: Vec<_> =
+                buyer.values.keys().filter(|id| buyer.values[id].history.iter().any(receipt)).collect();
             ids.sort();
             for id in ids {
-                let val = &vals[id];
-                let mut held = Decimal::ZERO;
-                for a in &val.history {
-                    if a.kind == EventKind::Receipt && links.get(&a.source_id) == Some(&e.id) {
-                        let price = a.value - a.variance;
-                        remaining -= price;
-                        let part =
-                            if remaining.is_zero() { unallocated } else { crate::calc::round2(cost * price / net) };
-                        unallocated -= part;
-                        let margin = price - part;
-                        held += margin;
-                        out.events.push(StockAdjustment { member: i, date: a.date, cost: part, margin });
-                    } else if matches!(a.kind, EventKind::Sale | EventKind::Delivery)
-                        && !ic[i].contains_key(&a.source_id)
-                        && !held.is_zero()
-                    {
-                        let release = if a.on_hand <= Decimal::ZERO {
-                            held
-                        } else {
-                            crate::calc::round2(held * (-a.quantity) / (a.on_hand - a.quantity))
-                        };
-                        held -= release;
-                        // Attribute the realised margin to the original seller (CTGTGR1 example 29).
-                        out.events.push(StockAdjustment {
-                            member: j,
-                            date: a.date,
-                            cost: Decimal::ZERO,
-                            margin: -release,
-                        });
-                    }
+                let Some(product) = stock[j].product(&sold, &buyer.products[id]) else { continue };
+                let cost = sold.get_mut(&product).expect("matched product");
+                for a in buyer.values[id].history.iter().filter(|a| receipt(a)) {
+                    let Some(part) = cost.take(a.quantity) else { continue };
+                    out.links[i].insert(a.source_id, (j, false));
+                    margins.entry(*id).or_default().insert(a.source_id, (j, a.value - a.variance - part));
                 }
             }
+        }
+        for (id, received) in margins {
+            out.stock_changes(i, &buyer.values[&id].history, &received);
         }
     }
     Ok(out)
@@ -905,21 +1054,17 @@ async fn report(
     let basis = q.basis.unwrap_or_default();
     let members = load_members(&st, &auth, gid, &g, &kind, basis).await?;
     let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
-    let ic: Vec<HashMap<Uuid, (usize, bool)>> =
-        members.iter().enumerate().map(|(i, m)| intercompany(&m.books, i, &trns)).collect();
-    let sides: Vec<Side> =
-        members.iter().zip(&ic).map(|(m, ic)| Side { postings: &m.postings, intercompany: ic }).collect();
+    let books: Vec<_> = members.iter().map(|m| (&m.ctx, &m.books)).collect();
+    let adjustments = eliminations(&st, &books, &trns, basis, None, to).await?;
+    let sides: Vec<Side> = members
+        .iter()
+        .zip(&adjustments.links)
+        .map(|(m, ic)| Side { postings: &m.postings, intercompany: ic })
+        .collect();
     let account_kind = |code: &str| kind_in(&members, code);
-    let adjustments = if basis == Basis::Accrual {
-        let stock: Vec<_> =
-            members.iter().map(|m| StockMember { id: m.id, books: &m.books, postings: &m.postings }).collect();
-        stock_eliminations(&st, &auth, &stock, &ic, None, to).await?
-    } else {
-        StockElimination::default()
-    };
     let consolidated = |from| {
         let (mut m, mm) = matrix(&sides, account_kind, from, to);
-        adjustments.apply(&mut m, members.len(), from, to);
+        adjustments.apply(&mut m, from, to);
         (m, mm)
     };
     let (statement, mismatches) = match kind.as_str() {
@@ -938,11 +1083,11 @@ async fn report(
         }
     };
     let no_trn: Vec<Uuid> =
-        members.iter().filter(|m| m.trn.as_deref().is_none_or(str::is_empty)).map(|m| m.id).collect();
+        members.iter().filter(|m| m.trn.as_deref().is_none_or(str::is_empty)).map(|m| m.ctx.id).collect();
     Ok(Json(json!({
         "group": group_json(gid, &g), "kind": kind, "basis": basis,
         "from": (kind == "pl").then(|| from.to_string()), "to": to.to_string(), "year_start": year_start.to_string(),
-        "columns": members.iter().map(|m| json!({ "id": m.id, "name": m.name })).collect::<Vec<_>>(),
+        "columns": members.iter().map(|m| json!({ "id": m.ctx.id, "name": m.name })).collect::<Vec<_>>(),
         "sections": statement.sections, "totals": statement.totals,
         "mismatches": mismatches, "no_trn": no_trn,
     })))

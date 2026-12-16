@@ -3,7 +3,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
-	import { fmtCents, parseDec } from '#lib/calc.ts';
+	import { fmtCents, parseDec, printedPrice } from '#lib/calc.ts';
 	import { display, fieldsOf, linkNames, loadFields, type FieldDef } from '#lib/custom.ts';
 	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
 	import { en } from '#lib/i18n/en.ts';
@@ -217,7 +217,7 @@
 						{#each l.attributes ?? [] as a, k (k)}<div class="muted small" dir="auto">{a.name}: {a.value}</div>{/each}
 					</td>
 					<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
-					<td class="n">{amt(l.unit_price)}</td>
+					<td class="n">{printedPrice(l.unit_price)}</td>
 					<td class="n">{l.discount_percent ? `${l.discount_percent}%` : '—'}</td>
 					<td class="n">{rateLabel(l.tax_category)}</td>
 					<td class="n">{amt(invoice.totals.lines[i]?.net)}</td>

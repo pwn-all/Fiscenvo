@@ -234,6 +234,8 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     let cash_bill = id(&u.post(&p("expenses"), in_cash).await);
     let feb = check_vat(u, &base, "2027-02-01", "2027-02-28", "February").await;
     assert_eq!(vat_box(&feb, "9").1, dec("75"));
+    let cash = tb_basis(u, &base, "2027-02-28", "cash").await;
+    assert_eq!((cash.get("7260"), cash.get("1300")), (Decimal::ZERO, dec("50")), "GS-3 is unpaid");
 
     // --- August: the six months of GS-1 ended on 31 July; Gulf writes GS-2 off on 5 August ------------------------
     let notice = json!({ "date": "2027-08-05", "amount": "2100" });
@@ -247,9 +249,12 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     assert_eq!(vat_box(&sept, "9").2, dec("-25"));
     // October. Bank transfers and a loan disbursed directly to the supplier all restore input VAT.
     // GS-4 paid by bank: February's 50% of its 6,000 is recovered on the day.
-    for (bill, amount, day) in
-        [(&a, "10500", "2027-10-12"), (&c, "1050", "2027-10-21"), (&cash_bill, "126000", "2027-10-22")]
-    {
+    for (bill, amount, day) in [
+        (&a, "10500", "2027-10-12"),
+        (&c, "525", "2027-10-20"),
+        (&c, "525", "2027-10-21"),
+        (&cash_bill, "126000", "2027-10-22"),
+    ] {
         let pay = json!({ "date": day, "amount": amount, "method": "bank_transfer", "reference": "TT" });
         u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
     }
@@ -268,6 +273,9 @@ async fn bills_left_unpaid_and_cash_above_the_limit() {
     )
     .await;
     let t = check_books(u, &base, "2027-10-31", "October", Expect::default()).await;
+    for (day, lost) in [("2027-10-19", "0"), ("2027-10-20", "12.5"), ("2027-10-21", "25")] {
+        assert_eq!(tb_basis(u, &base, day, "cash").await.get("7260"), dec(lost), "{day}");
+    }
     assert_eq!((t.get("1310"), t.get("2000"), t.get("2610")), (Decimal::ZERO, Decimal::ZERO, dec("-2100")));
     let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
     assert_eq!(vat_box(&f, "9").2, dec("3625"));

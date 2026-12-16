@@ -155,8 +155,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     let items = crate::items::load_items(st, ctx).await?;
     let vals = crate::items::valuations_at(st, ctx, &items, Some(to)).await?;
     let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
-    let revalued = crate::fx::runs(st, ctx).await?.iter().any(|r| r.date == to);
-    let foreign = !books.foreign_currencies(to).is_empty();
+    let missing_rates = books.missing_closing_rates(to);
     let unfiled: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM filings WHERE company_id = $1 AND kind IN ('vat', 'excise') AND status <> 'filed' \
          AND period_end <= $2 AND period_end >= $3",
@@ -202,7 +201,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
         item("clearing_balances", left, false, format!("{base}/accounting?tab=reports")),
         item("negative_stock", negative, false, format!("{base}/items")),
-        item("fx_not_revalued", usize::from(foreign && !revalued), false, format!("{base}/accounting?tab=settings")),
+        item("fx_not_revalued", missing_rates, false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled as usize + vat_missing, false, format!("{base}/tax")),
     ];
     let on_bank = crate::bank::clearing_on_bank_code(st, ctx).await?;

@@ -108,6 +108,9 @@ ledger books receivables ([LEDGER.md](LEDGER.md)):
 | Payment received (payment date) | − amount |
 | Refund of credit (payment date) | + amount |
 
+The balance at the top uses the entire statement per currency. An overpayment remains a credit until
+refunded. A payment link is shown only when its invoice amount due fits within the remaining balance.
+
 Credit applied between an invoice and a credit note moves no money and is not a line: both documents
 already count in full, as in the ledger. On the same day invoices come first, then credit notes, then
 money. The page adds up the lines before the chosen period (opening balance) and within it (running and

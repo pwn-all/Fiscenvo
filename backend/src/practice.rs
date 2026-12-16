@@ -293,11 +293,10 @@ async fn copy_accounts(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> App
     // Read and rewritten under the chart's lock: an account or dimension saved meanwhile is kept.
     crate::ledger::lock_chart(&mut tx, to).await?;
     let mut dst = crate::ledger::settings(st, to).await?;
-    for a in src.accounts {
-        if !dst.accounts.iter().any(|b| b.code == a.code) {
-            dst.accounts.push(a);
-        }
-    }
+    // Bank accounts, cards and role codes are part of the destination chart too.
+    let mut taken: std::collections::HashSet<_> =
+        crate::ledger::full_chart(st, to, &dst).await?.into_iter().map(|a| a.code).collect();
+    dst.accounts.extend(src.accounts.into_iter().filter(|a| taken.insert(a.code.clone())));
     crate::ledger::save_settings(&mut tx, to, &dst).await?;
     tx.commit().await?;
     Ok(())

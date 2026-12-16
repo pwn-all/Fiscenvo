@@ -46,6 +46,29 @@ export function fmtCents(c: bigint): string {
 	return `${neg ? '-' : ''}${abs / 100n}.${frac}`;
 }
 
+/** `a / b` rounded half away from zero to 4 decimals (both positive), exactly as the server converts prices. */
+export function divRound4(a: string, b: string): string {
+	const x = parseDec(a);
+	const y = parseDec(b);
+	if (!x || !y || x.v < 0n || y.v <= 0n) return '';
+	const n = x.v * 10n ** BigInt(y.s + 4);
+	const d = y.v * 10n ** BigInt(x.s);
+	let q = n / d;
+	if ((n % d) * 2n >= d) q += 1n;
+	const str = q.toString().padStart(5, '0');
+	return `${str.slice(0, -4)}.${str.slice(-4)}`;
+}
+
+/** The catalogue holds cost in AED, even when its selling price uses another currency. */
+export function catalogueCost(cost: string | null | undefined, currency: string, rate?: string | null): string {
+	if (!cost) return '';
+	return currency.trim().toUpperCase() === 'AED' ? cost : divRound4(cost, rate ?? '');
+}
+
+// A unit price can be less than a fils. Amounts and VAT on the same document still use two decimals.
+const priceFormat = new Intl.NumberFormat('en-AE', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+export const printedPrice = (price: string): string => priceFormat.format(Number(price));
+
 /** Remove the saved manual part from a calculated VAT adjustment. */
 export function automaticAdjustment(total: string, manual?: string): string {
 	return fmtCents(round2(parseDec(total) ?? ZERO) - round2(parseDec(manual) ?? ZERO));
@@ -195,6 +218,18 @@ export function sumAmounts(values: (string | null | undefined)[]): string {
 	return fmtCents(values.reduce((acc, v) => acc + round2(parseDec(v) ?? ZERO), 0n));
 }
 
+/** Twelve budget amounts in fils, with any remainder in the final month. */
+export function spreadAnnual(input: string): string[] | null {
+	const total = parseDec(input);
+	if (!total || total.s > 2) return null;
+	const fils = round2(total);
+	const each = fils / 12n;
+	const last = fils - each * 11n;
+	const limit = 100_000_000_000_000n; // Same monthly limit as budgets.rs.
+	if (last < -limit || last > limit) return null;
+	return Array.from({ length: 12 }, (_, i) => fmtCents(i === 11 ? last : each));
+}
+
 /** Suggested VAT for a purchase: 5% when charged or self-assessed (reverse charge, imports), otherwise 0. Goods
  * under a customs suspension carry no VAT until released. */
 export function suggestVat(net: string, treatment: string, customs = 'reverse_charge'): string {
@@ -222,26 +257,35 @@ export function suggestCategory(
 	return { category: 'S', reason: buyer.zone ? 'mainland_to_zone' : 'zone_to_mainland' };
 }
 
+type RetentionPart = { category: TaxCategory; exemption_code?: string; cents: bigint };
+
 /** What retention withholds of the work a document certifies (`invoices::withheld` on the server): its percent of the
  * lines' net (advance deductions, retention lines and releases not counted), rounded, at most its cap; in cents, per tax
- * category in proportion, the last category taking the rounding (`invoices::retention_lines`). */
-export function retentionParts(lines: Line[], r: { percent: string; cap?: string } | undefined | null): { category: TaxCategory; cents: bigint }[] {
+ * category and exemption reason using rounded cumulative shares (`invoices::retention_lines`). */
+export function retentionParts(lines: Line[], r: { percent: string; cap?: string } | undefined | null): RetentionPart[] {
 	const pct = parseDec(r?.percent);
 	if (!r || !pct || pct.v <= 0n) return [];
-	const base = new Map<TaxCategory, bigint>();
+	const base: RetentionPart[] = [];
 	for (const l of lines) {
 		if (l.deposit_id || l.retention || l.retention_of) continue;
-		base.set(l.tax_category, (base.get(l.tax_category) ?? 0n) + lineNet(l));
+		const category = l.tax_category;
+		const exemption_code = category === 'E' ? l.exemption_code : undefined;
+		const part = base.find((p) => p.category === category && p.exemption_code === exemption_code);
+		if (part) part.cents += lineNet(l);
+		else base.push({ category, exemption_code, cents: lineNet(l) });
 	}
-	const parts = [...base].filter(([, b]) => b > 0n);
-	const whole = parts.reduce((s, [, b]) => s + b, 0n);
+	const parts = base.filter((part) => part.cents > 0n);
+	const whole = parts.reduce((s, part) => s + part.cents, 0n);
 	let total = round2({ v: whole * pct.v, s: 2 + pct.s + 2 });
 	const cap = parseDec(r.cap);
 	if (cap && round2(cap) < total) total = round2(cap);
+	let running = 0n;
 	let given = 0n;
-	return parts.map(([category, b], k) => {
-		const cents = k + 1 === parts.length ? total - given : (2n * total * b + whole) / (2n * whole); // half up
-		given += cents;
-		return { category, cents };
+	return parts.flatMap((part) => {
+		running += part.cents;
+		const cumulative = (2n * total * running + whole) / (2n * whole); // half up
+		const cents = cumulative - given;
+		given = cumulative;
+		return cents > 0n ? [{ ...part, cents }] : [];
 	});
 }

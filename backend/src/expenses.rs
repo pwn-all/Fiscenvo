@@ -525,6 +525,13 @@ pub struct ExpenseData {
     /// printed (B087, `vouchers.rs`); set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher: Option<String>,
+    /// Purchases converted from foreign-currency invoices round supplier VAT and gross once per
+    /// document (PINT AE IBT-111 and BTAE-20). Older purchases retain their line-by-line amounts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) document_fx: bool,
+    /// Supplier gross and VAT preceding this line in document currency, set only by `split`.
+    #[serde(skip)]
+    pub(crate) fx_before: (Decimal, Decimal),
     /// A line as `parts` splits a document: the document's cash limit is in its recoverable share already.
     #[serde(skip)]
     pub(crate) part: bool,
@@ -591,6 +598,8 @@ impl Default for ExpenseData {
             bad_debt_notice: None,
             late_recovery: None,
             voucher: None,
+            document_fx: false,
+            fx_before: Default::default(),
             part: false,
         }
     }
@@ -640,12 +649,32 @@ impl ExpenseData {
         parts
     }
 
+    fn supplier_tax(&self) -> Decimal {
+        if self.self_assessed() || !self.claims_vat() { Decimal::ZERO } else { self.vat_amount }
+    }
+
+    /// The difference of rounded running totals assigns each residual fils once. Recipient VAT
+    /// never enters the supplier's totals and stays with its own line.
+    fn amounts_aed(&self) -> (Decimal, Decimal) {
+        let fx = self.fx();
+        if !self.document_fx {
+            return (round2(self.net_amount * fx), round2(self.vat_amount * fx));
+        }
+        let delta = |prior: Decimal, value: Decimal| round2((prior + value) * fx) - round2(prior * fx);
+        let supplier_tax = self.supplier_tax();
+        let gross = delta(self.fx_before.0, self.net_amount + supplier_tax);
+        let tax = delta(self.fx_before.1, supplier_tax);
+        let vat = if self.self_assessed() { round2(self.vat_amount * fx) } else { tax };
+        (gross - tax, vat)
+    }
+
     /// `parts` before the cash limit.
     fn split(&self) -> Vec<ExpenseData> {
         if self.lines.is_empty() {
             return vec![ExpenseData { part: true, ..self.clone() }];
         }
         let head = ExpenseData { lines: Vec::new(), payments: None, part: true, ..self.clone() };
+        let mut before = (Decimal::ZERO, Decimal::ZERO);
         self.lines
             .iter()
             .map(|l| ExpenseData {
@@ -664,6 +693,15 @@ impl ExpenseData {
                 dims: if l.dims.is_empty() { self.dims.clone() } else { l.dims.clone() },
                 ..head.clone()
             })
+            .map(|mut line| {
+                if self.document_fx {
+                    line.fx_before = before;
+                    let tax = line.supplier_tax();
+                    before.0 += line.net_amount + tax;
+                    before.1 += tax;
+                }
+                line
+            })
             .collect()
     }
 
@@ -676,7 +714,7 @@ impl ExpenseData {
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let percent = if self.cash_blocked() { Decimal::ZERO } else { self.recoverable_percent };
         if self.claims_vat() {
-            round2(sign * round2(self.vat_amount * self.fx()) * percent / Decimal::ONE_HUNDRED)
+            round2(sign * self.amounts_aed().1 * percent / Decimal::ONE_HUNDRED)
         } else {
             round2(Decimal::ZERO)
         }
@@ -703,6 +741,9 @@ impl ExpenseData {
 
     /// The VAT-exclusive value of the document in AED (Decree-Law Art. 34(1): the consideration less the tax).
     fn value_aed(&self) -> Decimal {
+        if self.document_fx {
+            return self.split().iter().map(|p| p.amounts_aed().0).sum();
+        }
         let fx = self.fx();
         if self.lines.is_empty() {
             round2(self.net_amount * fx)
@@ -839,8 +880,8 @@ impl ExpenseData {
             });
         }
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let net_aed = sign * round2(self.net_amount * self.fx());
-        let vat_aed = sign * round2(self.vat_amount * self.fx());
+        let (net, vat) = self.amounts_aed();
+        let (net_aed, vat_aed) = (sign * net, sign * vat);
         let claimable = self.claimable_vat_aed();
         let (recoverable_vat_aed, residual_vat_aed) = match self.attribution.as_str() {
             "exempt" => (round2(Decimal::ZERO), round2(Decimal::ZERO)),
@@ -860,7 +901,7 @@ impl ExpenseData {
         self.split()
             .iter()
             .map(|p| {
-                let vat = if p.self_assessed() || !p.claims_vat() { Decimal::ZERO } else { p.vat_amount };
+                let vat = p.supplier_tax();
                 if p.customs_release { vat } else { p.net_amount + vat }
             })
             .sum()
@@ -2029,6 +2070,7 @@ async fn paid_from_float(
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
+    data.document_fx = false;
     data.normalize();
     let float = data.paid_account.take();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
@@ -2063,8 +2105,15 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
 // Notes, cost allocations and internal tags do not change what was bought.
 fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
     a.supplier_id == b.supplier_id
-        && a.supplier_country == b.supplier_country
         && a.supplier_office == b.supplier_office
+        && a.payment_method == b.payment_method
+        && a.intended_payment_method == b.intended_payment_method
+        && a.paid_account == b.paid_account
+        && same_invoice_fields(a, b)
+}
+
+fn same_invoice_fields(a: &ExpenseData, b: &ExpenseData) -> bool {
+    a.supplier_country == b.supplier_country
         && a.date == b.date
         && a.document_number == b.document_number
         && a.description == b.description
@@ -2076,9 +2125,6 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
         && a.credit_note == b.credit_note
         && a.debit_note == b.debit_note
         && a.due_date == b.due_date
-        && a.payment_method == b.payment_method
-        && a.intended_payment_method == b.intended_payment_method
-        && a.paid_account == b.paid_account
         && a.lines.len() == b.lines.len()
         && a.lines.iter().zip(&b.lines).all(|(x, y)| {
             x.description == y.description
@@ -2086,6 +2132,18 @@ fn same_supply(a: &ExpenseData, b: &ExpenseData) -> bool {
                 && x.vat_amount == y.vat_amount
                 && x.treatment == y.treatment
         })
+}
+
+// An issued buyer-created invoice and its purchase are one record (Executive Regulation
+// Arts. 59(9), 60(4)). Correct the document itself, or issue its linked credit note.
+async fn ensure_independent(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    if crate::invoices::self_billed_expenses(st, ctx).await?.contains(&id) {
+        return Err(AppError::conflict(
+            "self_billed_purchase",
+            "Correct the linked self-billed document or issue a self-billed credit note",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn update(
@@ -2106,10 +2164,21 @@ pub async fn update(
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
     data.late_recovery = e.data.late_recovery.clone();
+    data.document_fx = e.data.document_fx;
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    if !same_invoice_fields(&e.data, &data)
+        || data.supplier_name != e.data.supplier_name
+        || data.supplier_trn != e.data.supplier_trn
+        || data.original_document != e.data.original_document
+        || data.received_on != e.data.received_on
+        || data.customs_release != e.data.customs_release
+        || data.category == "supplier_advance"
+    {
+        ensure_independent(&st, &ctx, id).await?;
+    }
     // A posted purchase under "adjusting entries only" keeps its dimensions as posted (B115): not filled again from
     // today's defaults, compared as sent below.
     let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
@@ -2582,6 +2651,13 @@ pub(crate) async fn change_settlement(
         ));
     }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
+    save_locked(tx, ctx, &mut after).await?;
+    Ok((before, after))
+}
+
+/// Persist a purchase already held for update in this transaction.
+async fn save_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, after: &mut StoredExpense) -> AppResult<()> {
+    let id = after.id;
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &after.data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &after.data).await?;
     after.updated_at = sqlx::query_scalar(
@@ -2593,7 +2669,7 @@ pub(crate) async fn change_settlement(
     .bind(sealed)
     .fetch_one(&mut *tx)
     .await?;
-    Ok((before, after))
+    Ok(())
 }
 
 /// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
@@ -3222,6 +3298,7 @@ pub async fn remove(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    ensure_independent(&st, &ctx, id).await?;
     if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
@@ -3393,6 +3470,7 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
 
 /// `ensure_reversible`; with `rematch`, a bank line matched to it is no obstacle (the match moves to the copy).
 async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, rematch: bool) -> AppResult<()> {
+    ensure_independent(st, ctx, e.id).await?;
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
@@ -3554,6 +3632,7 @@ async fn put_attachment(
     if let Some(d) = e.data.tax_point() {
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
+    ensure_independent(&st, &ctx, id).await?;
     let file = req.file.as_deref().map(parse_file).transpose()?;
     if file.is_none() && e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(AppError::conflict(
@@ -3562,6 +3641,18 @@ async fn put_attachment(
         ));
     }
     let mut tx = ctx.begin(&st.db).await?;
+    replace_attachment(&mut tx, &ctx, &e, file).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn replace_attachment(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    file: Option<(Vec<u8>, &'static str)>,
+) -> AppResult<()> {
+    let id = e.id;
     // Read under the row lock: a reversal committed since `load_one` is seen here, one after it waits.
     let row = sqlx::query(
         "SELECT data, attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 \
@@ -3586,15 +3677,15 @@ async fn put_attachment(
     let hash = |b: &[u8]| crypto::hex(&crypto::sha256(b));
     let (old_hash, new_hash) = (old.as_ref().map(|(b, _)| hash(b)), file.as_ref().map(|(b, _)| hash(b)));
     if old_hash == new_hash {
-        return Ok(StatusCode::NO_CONTENT); // the same file again: nothing to keep
+        return Ok(()); // the same file again: nothing to keep
     }
     if let Some((bytes, mime)) = &old {
-        retire_version(&mut tx, &ctx, &e, bytes, mime).await?;
+        retire_version(tx, ctx, e, bytes, mime).await?;
     }
     if let Some((bytes, mime)) = &file {
-        add_version(&mut tx, &ctx, id, bytes, mime, None).await?;
+        add_version(tx, ctx, id, bytes, mime, None).await?;
     }
-    sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+    sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(file.as_ref().map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
@@ -3604,11 +3695,61 @@ async fn put_attachment(
     let side = |h: &Option<String>, m: Option<&str>| h.as_ref().map(|h| json!({ "sha256": h, "type": m }));
     let before = json!({ "attachment": side(&old_hash, old.as_ref().map(|(_, m)| m.as_str())) });
     let after = json!({ "attachment": side(&new_hash, file.as_ref().map(|(_, m)| *m)) });
-    crate::revisions::record(&mut tx, &ctx, "expenses", id, Some(&before), &after).await?;
+    crate::revisions::record(tx, ctx, "expenses", id, Some(&before), &after).await?;
     let details = json!({ "expense_id": id, "old_sha256": old_hash, "new_sha256": new_hash });
-    ctx.audit_tx(&mut tx, "expense.attachment_updated", details).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    ctx.audit_tx(tx, "expense.attachment_updated", details).await?;
+    Ok(())
+}
+
+/// Correct a refused self-bill and its purchase together. The supplier comes from the corrected
+/// XML. Payments, tax attribution and cost allocations belong to the purchase and stay with it.
+pub(crate) async fn correct_self_billed(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    xml: &str,
+) -> AppResult<()> {
+    let parsed = crate::inbound::parse_ubl(xml).map_err(AppError::internal)?;
+    let issued = crate::inbound::expense_from(&parsed, None, None, None, None);
+    crate::inbound::reconcile(&parsed, &issued)?;
+    let mut e = load_locked(tx, ctx, id, false).await?;
+    let data = &mut e.data;
+    if data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    if data.document_number != issued.document_number
+        || data.date != issued.date
+        || data.currency != issued.currency
+        || data.exchange_rate != issued.exchange_rate
+        || data.credit_note != issued.credit_note
+        || data.net_amount != issued.net_amount
+        || data.vat_amount != issued.vat_amount
+        || data.gross() != issued.gross()
+    {
+        return Err(AppError::conflict(
+            "self_billed_purchase",
+            "The purchase no longer matches the self-billed document",
+        ));
+    }
+    ensure_open(st, ctx, data, e.imported).await?;
+    if data.supplier_name != issued.supplier_name
+        || data.supplier_trn != issued.supplier_trn
+        || data.supplier_country != issued.supplier_country
+    {
+        lock_unbatched(tx, ctx, &[id]).await?;
+        data.supplier_name = issued.supplier_name;
+        data.supplier_trn = issued.supplier_trn;
+        data.supplier_country = issued.supplier_country;
+        data.supplier_id = None;
+        data.supplier_office = None;
+        data.supply_check = None;
+        crate::suppliers::link_new(tx, ctx, data).await?;
+        ensure_open(st, ctx, data, e.imported).await?;
+        save_locked(tx, ctx, &mut e).await?;
+        ctx.audit_tx(tx, "expense.updated", json!({"expense_id":id})).await?;
+    }
+    replace_attachment(tx, ctx, &e, Some((xml.as_bytes().to_vec(), "application/xml"))).await
 }
 
 /// The next version number of purchase `id`'s files.
