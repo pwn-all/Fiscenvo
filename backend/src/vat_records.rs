@@ -539,6 +539,7 @@ pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
         return Ok(());
     }
     ctx.need(crate::access::Area::Purchases, false)?;
+    let sale_day = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     let mut costs = BTreeMap::new();
     let mut goods = Vec::new();
     let mut e = Errors::default();
@@ -559,7 +560,7 @@ pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
         } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
             goods.push(*id);
             d.totals().net_aed
-        } else if !d.claimable_vat_aed().is_zero() {
+        } else if d.claims_input_tax() && d.cash_value_aed(Some(sale_day)) <= crate::expenses::CASH_LIMIT {
             e.add(field, "input_tax_recovered");
             continue;
         } else {

@@ -687,7 +687,7 @@ goods whose input tax was not recoverable (Executive Regulation Art. 29(4)-(5), 
 149/2026). A margin-scheme line links the purchases its goods were bought with (`margin_sources`): the goods bought for
 the scheme (`margin_goods`) and the costs of buying them with no input tax recovered; issuing sets the purchase price
 from them (a car bought for 40,000 with a 1,000 fee from an agent who is not registered: 41,000; sold for 52,500, VAT
-547.62). A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
+547.62). The app checks cash payments through the date of sale. A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
 goods' purchase too (`no_purchase`), and one purchase backs one sale (`already_sold`; free again once the sale's goods
 come back with a credit note). Each linked purchase represents a whole lot. If several lines of one invoice
 name the same purchase, they share its cost in proportion to the units sold. The app rounds cumulative

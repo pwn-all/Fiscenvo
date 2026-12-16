@@ -1108,3 +1108,34 @@ async fn margin_price_credits_reverse_only_the_remaining_positive_margin() {
     assert_eq!(vat_box(&ret, "1b").1, "0.00");
     assert_eq!(ret["vat_accounts"]["ok"], true);
 }
+
+#[tokio::test]
+async fn margin_cost_excludes_a_fee_recovered_by_the_sale_date() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut goods = margin_purchase("Used car", "2100000");
+    goods["date"] = json!("2027-01-05");
+    let car = id(&b.ok("POST", &format!("{base}/expenses"), Some(goods)).await);
+    let fee = json!({"date":"2027-01-05","supplier_name":"Broker","supplier_country":"AE","supplier_trn":"100222333400003",
+        "description":"Purchase fee","category":"cost_of_sales","currency":"AED","net_amount":"120000",
+        "vat_amount":"6000","treatment":"standard","recoverable_percent":"100","document_number":"B-100",
+        "due_date":"2027-01-20","intended_payment_method":"cash"});
+    let fee = id(&b.ok("POST", &format!("{base}/expenses"), Some(fee)).await);
+    b.ok(
+        "POST",
+        &format!("{base}/expenses/{fee}/payments"),
+        Some(json!({
+        "date":"2027-01-20","method":"bank_transfer","amount":"126000"})),
+    )
+    .await;
+    let mut sale = margin_sale(&buyer, "2310000", json!([car, fee]));
+    sale["issue_date"] = json!("2027-01-20");
+    let path = format!("{base}/invoices");
+    let draft = id(&b.ok("POST", &path, Some(sale.clone())).await);
+    let res = b.call("POST", &format!("{path}/{draft}/issue"), None).await;
+    assert_eq!(field(&res, "lines.0.margin_sources").as_deref(), Some("input_tax_recovered"));
+    sale["lines"][0]["margin_sources"] = json!([car]);
+    b.ok("PUT", &format!("{path}/{draft}"), Some(sale)).await;
+    let sold = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
+    assert_eq!(sold["totals"]["margin_vat"], "10000.00");
+}
