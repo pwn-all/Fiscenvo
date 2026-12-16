@@ -160,6 +160,7 @@
 	/** The first field error of a 422 in words, else the error itself. */
 	function describe(e: unknown): string {
 		const [field, code] = Object.entries(fieldErrors(e))[0] ?? [];
+		if (code === 'refund_together') return tc('v', code);
 		return field ? `${field}: ${tc('v', code)}` : errorText(e);
 	}
 
