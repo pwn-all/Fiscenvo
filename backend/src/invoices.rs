@@ -2770,7 +2770,7 @@ pub(crate) async fn issue_loaded(
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
-    pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
+    let payee = pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
     crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion.clone()).await?;
@@ -2828,6 +2828,7 @@ pub(crate) async fn issue_loaded(
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    crate::virtual_accounts::hold_payee(&mut tx, ctx, payee).await?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -3049,15 +3050,16 @@ pub(crate) async fn pay_into_virtual_account(
     ctx: &CompanyCtx,
     s: &Stored,
     seller: &mut crate::company::CompanyProfile,
-) -> AppResult<()> {
+) -> AppResult<Option<Uuid>> {
     if s.doc.input.credit() || s.kind == "self_billed" {
-        return Ok(());
+        return Ok(None);
     }
     let (customer, own) = (s.doc.input.customer_id.unwrap_or_default(), seller.bank.as_ref());
-    if let Some(b) = crate::virtual_accounts::payee(st, ctx, customer, &s.doc.input.currency, own).await? {
-        seller.bank = Some(b);
-    }
-    Ok(())
+    let Some((id, b)) = crate::virtual_accounts::payee(st, ctx, customer, &s.doc.input.currency, own).await? else {
+        return Ok(None);
+    };
+    seller.bank = Some(b);
+    Ok(Some(id))
 }
 
 /// The other invoices a credit note also credits (`CreditNoteRef::references`), checked as its original is: issued

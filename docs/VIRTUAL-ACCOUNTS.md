@@ -30,8 +30,10 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   period (at most 366 days, up to today); **Save to Files** keeps it as a PDF in Files, linked to the customer. The
   references of its lines are remembered for the matching above. A closing changes the account's status only, so
   references a statement stores meanwhile stay.
-- **Closed** by an owner or admin: the bank stops taking payments into it and it is no longer printed; payments
-  already matched stay matched. A new one can be opened afterwards.
+- **Close** records **Being closed** before contacting the bank. New invoices and customer statements stop using the IBAN
+  immediately. A definite refusal of the initial request returns the account to **Active**. After an interruption,
+  use **Refresh** to repeat the close with the original bank reference. Issued invoices and matched payments stay
+  unchanged. A new account can be opened once the bank confirms closure.
 
 ## Rules and limits
 
@@ -51,7 +53,7 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   the company answers `not_supported`, and the feature is hidden for that connection for a day, or until its accounts are loaded again.
 - An IBAN is printed only when its check digits are valid; an open virtual account without one shows a warning.
 - Stored sealed with the company key (`virtual_accounts.data`, covered by key rotation); in the backup (bank
-  module). The audit log records `virtual_account.created`, `virtual_account.closed` and
+  module). The audit log records `virtual_account.created`, `virtual_account.closing`, `virtual_account.close_refused`, `virtual_account.closed` and
   `virtual_account.statement` with ids only.
 - A customer with a virtual account being opened, open or being closed cannot be deleted (`409 virtual_account_open`):
   close it first, so no account stays open at the bank with nothing in the app to close it. A deletion and an opening

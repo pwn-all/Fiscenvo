@@ -798,7 +798,7 @@ async fn correct_held(
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
     let mut seller = invoices::seller(st, ctx, &s).await?;
-    invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
+    let payee = invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
@@ -809,8 +809,11 @@ async fn correct_held(
     s.doc.uuid = Some(Uuid::new_v4());
     let attempts = std::mem::take(&mut s.doc.einvoice.attempts);
     s.doc.einvoice = EInvoiceState { attempts, updated_at: Some(now()), ..Default::default() };
-    invoices::save(st, ctx, &mut s).await?;
-    ctx.audit(&st.db, "einvoice.corrected", json!({ "invoice_id": id })).await;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::virtual_accounts::hold_payee(&mut tx, ctx, payee).await?;
+    invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
+    ctx.audit_tx(&mut tx, "einvoice.corrected", json!({ "invoice_id": id })).await?;
+    tx.commit().await?;
     let settings = load_asp(st, ctx).await?;
     if settings.provider == "none" {
         return Ok(s);

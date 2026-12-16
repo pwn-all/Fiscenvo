@@ -28,6 +28,8 @@ struct Fake {
     received: Vec<String>,
     /// A virtual account another request closes while the bank answers the next statement.
     close_meanwhile: Option<String>,
+    /// A filing completes between the bank accepting this close and the customer record being updated.
+    interrupt_close: Option<String>,
     /// The references of the next statements' first line, one per statement (then the usual one).
     refs: Vec<&'static str>,
 }
@@ -80,8 +82,13 @@ async fn fake_bridge(db: &sqlx::PgPool, sandbox: bool) -> (String, Shared) {
             post(move |Json(b): Json<Value>| {
                 let reply = answer(&f1, &b);
                 let closing = (b["action"] == "statement").then(|| f1.lock().unwrap().close_meanwhile.take()).flatten();
+                let interrupt = (b["action"] == "close").then(|| f1.lock().unwrap().interrupt_close.take()).flatten();
                 let db = db.clone();
                 async move {
+                    if let Some(id) = interrupt {
+                        sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = (SELECT company_id FROM virtual_accounts WHERE id = $1::uuid)")
+                          .bind(id).execute(&db).await.unwrap();
+                    }
                     if let Some(id) = closing {
                         sqlx::query("UPDATE virtual_accounts SET status = 'closed' WHERE id = $1::uuid")
                             .bind(id)
@@ -127,6 +134,7 @@ fn answer(fake: &Shared, b: &Value) -> (u16, Value) {
         }
         "status" if f.received.contains(&key) => (200, opened(&f, &key)),
         "status" => (200, json!({ "virtual_account": { "status": "not_found" } })),
+        "close" if f.mode == "refused" => (400, json!({"error":"invalid_request","message":"refused"})),
         "close" => (200, json!({ "virtual_account": { "id": b["id"], "status": "closed" } })),
         "statement" => (
             200,
@@ -207,19 +215,22 @@ async fn payee(b: &mut Browser, base: &str, inv: &Value) -> String {
     xml[at..at + 23].to_string()
 }
 
+async fn draft(b: &mut Browser, base: &str, customer: &str, price: &str) -> Value {
+    b.ok(
+        "POST",
+        &format!("{base}/invoices"),
+        Some(json!({
+            "kind": "invoice", "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(),
+            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                        "unit_price": price, "tax_category": "S" }]
+        })),
+    )
+    .await
+}
+
 async fn invoice(b: &mut Browser, base: &str, customer: &str, price: &str) -> Value {
-    let draft = b
-        .ok(
-            "POST",
-            &format!("{base}/invoices"),
-            Some(json!({
-                "kind": "invoice", "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(),
-                "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
-                "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62",
-                            "unit_price": price, "tax_category": "S" }]
-            })),
-        )
-        .await;
+    let draft = draft(b, base, customer, price).await;
     b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await
 }
 
@@ -395,7 +406,28 @@ async fn virtual_accounts_through_the_bridge() {
 
     // --- Closed: no longer printed; a new one can be opened later ----------------------------------------------------
     assert_eq!(acct.call("DELETE", &va, None).await.0, StatusCode::FORBIDDEN);
-    let closed = ceo.ok("DELETE", &va, None).await;
+    fake.lock().unwrap().mode = "refused".into();
+    assert_eq!(ceo.call("DELETE", &va, None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ceo.ok("GET", &va, None).await["virtual_account"]["status"], "active");
+    fake.lock().unwrap().mode.clear();
+    fake.lock().unwrap().interrupt_close = Some(v["id"].as_str().unwrap().to_string());
+    let (status, err) = ceo.call("DELETE", &va, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(ceo.ok("GET", &va, None).await["virtual_account"]["status"], "closing");
+    let during = invoice(&mut ceo, &base, &oasis, "20").await;
+    assert_eq!(payee(&mut ceo, &base, &during).await, "AE070331234567890123456");
+    assert_eq!(payee(&mut ceo, &base, &inv).await, IBAN);
+    let closed = ceo.ok("POST", &format!("{va}/refresh"), None).await;
+    let closes: Vec<_> = fake
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| c["action"] == "close")
+        .map(|c| c["idempotency_key"].clone())
+        .collect();
+    assert_eq!(closes.len(), 3);
+    assert_eq!(closes[1], closes[2]);
     assert_eq!(closed["status"], "closed");
     let close = fake.lock().unwrap().calls.iter().rfind(|c| c["action"] == "close").unwrap().clone();
     assert_eq!(
@@ -679,6 +711,30 @@ async fn a_corrected_e_invoice_keeps_the_virtual_account() {
     let corrected = ceo.ok("POST", &format!("{base}/invoices/{id}/einvoice/correct"), Some(json!({}))).await;
     assert_ne!(corrected["uuid"], inv["uuid"], "corrected and handed over again: {corrected}");
     assert_eq!(payee(&mut ceo, &base, &corrected).await, IBAN, "still the virtual account");
+
+    // Closing after the invoice read the payee but before it can commit cannot freeze the old IBAN.
+    let pending = draft(&mut ceo, &base, &oasis, "10").await;
+    let path = format!("{base}/invoices/{}/issue", pending["id"].as_str().unwrap());
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id = (SELECT company_id FROM virtual_accounts WHERE id = $1::uuid) FOR UPDATE")
+        .bind(va["id"].as_str().unwrap()).fetch_one(&mut *tx).await.unwrap();
+    let close_during_issue = async {
+        common::wait_behind(&db, holder, 1).await;
+        sqlx::query("UPDATE virtual_accounts SET status='closing' WHERE id = $1::uuid")
+            .bind(va["id"].as_str().unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((status, err), ()) = tokio::join!(ceo.call("POST", &path, None), close_during_issue);
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("virtual_account_changed")));
+    // A definitive refusal at the bank leaves it active.
+    sqlx::query("UPDATE virtual_accounts SET status='active' WHERE id = $1::uuid")
+        .bind(va["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
 
     // Replacing a sandbox connection with a live one leaves issued documents alone, but no
     // further payment instructions may direct funds to the old test number.

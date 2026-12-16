@@ -299,7 +299,7 @@ pub(crate) async fn payee(
     customer: Uuid,
     currency: &str,
     own: Option<&Bank>,
-) -> AppResult<Option<Bank>> {
+) -> AppResult<Option<(Uuid, Bank)>> {
     let active = latest(st, ctx, customer).await?.filter(|va| va.status == "active");
     let Some(va) = usable_accounts(st, ctx, active.into_iter().collect()).await?.pop() else { return Ok(None) };
     let Some(iban) = va.data.iban.filter(|_| va.data.currency.as_deref().is_none_or(|c| c == currency)) else {
@@ -309,7 +309,24 @@ pub(crate) async fn payee(
         Some(a) => crate::bank::bank_details(st, ctx, a).await?,
         None => (None, None),
     };
-    Ok(Some(Bank { bank_name, account_name: own.and_then(|b| b.account_name.clone()), iban: Some(iban), swift }))
+    Ok(Some((
+        va.id,
+        Bank { bank_name, account_name: own.and_then(|b| b.account_name.clone()), iban: Some(iban), swift },
+    )))
+}
+
+/// Keep a selected IBAN active until the issue or correction commits. The closing step updates the same row.
+pub(crate) async fn hold_payee(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<()> {
+    let Some(id) = id else { return Ok(()) };
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM virtual_accounts WHERE company_id=$1 AND id=$2 AND status='active' FOR SHARE",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_optional(tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("virtual_account_changed", "Reload the customer's payment instructions"))?;
+    Ok(())
 }
 
 /// The IBAN and currency a customer's statement asks to be paid to, per customer.
@@ -547,25 +564,58 @@ async fn refresh(
         // Open: nothing to ask, and nothing written back over a close made meanwhile.
         _ => return Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?))),
     }
-    save(&st, &ctx, &va, &was, was == "pending").await?;
+    if was == "pending" {
+        save(&st, &ctx, &va, &was, true).await?;
+    }
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
+}
+
+async fn close_status(st: &AppState, ctx: &CompanyCtx, va: &mut Va, status: &str) -> AppResult<()> {
+    let was = std::mem::replace(&mut va.status, status.to_string());
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, va, &was, false).await?;
+    if was != status {
+        let action = match status {
+            "closing" => "virtual_account.closing",
+            "closed" => "virtual_account.closed",
+            _ => "virtual_account.close_refused",
+        };
+        ctx.audit_tx(&mut tx, action, json!({ "virtual_account_id": va.id, "customer_id": va.customer_id })).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn send_close(st: &AppState, ctx: &CompanyCtx, va: &mut Va, feed: Uuid) -> AppResult<()> {
     let number = va.data.number.clone().ok_or_else(|| AppError::conflict("virtual_account_pending", "Not open yet"))?;
     let body = json!({ "action": "close", "account": va.data.account, "id": number,
                        "idempotency_key": format!("{}:close", va.key()) });
-    match bankfeeds::capability(st, ctx, feed, FEATURE, FEATURE, body, false)
-        .await
-        .map(|v| answer(&v).map(|a| a.status))
-    {
-        Ok(Some("closed")) => va.status = "closed".into(),
-        // Not yet, or not known: the bank may be closing it. Refreshing asks again with the same key.
-        Ok(Some("pending")) | Err(AppError::Api { code: "bank_unavailable", .. }) => va.status = "closing".into(),
-        Ok(_) => return Err(unexpected()),
-        Err(e) => return Err(e),
+    let lease = bankfeeds::lease(st, feed).await?;
+    let result = async {
+        let fresh = va.status == "active";
+        // Commit before dispatch. A lost reply or a failed local commit must leave a retryable record
+        // which cannot be selected as the payee for a new invoice.
+        close_status(st, ctx, va, "closing").await?;
+        match bankfeeds::call_locked(st, ctx, feed, FEATURE, FEATURE, body).await {
+            Ok(v) => match answer(&v).map(|a| a.status) {
+                Some("closed") => close_status(st, ctx, va, "closed").await,
+                Some("pending") => Ok(()),
+                _ => Err(unexpected()),
+            },
+            Err(bankfeeds::Fail::Bridge("provider_unavailable")) => Ok(()),
+            Err(e) => {
+                // A definite refusal of the first call means nothing was sent. A retry's refusal
+                // says nothing about an earlier call whose answer was lost.
+                if fresh {
+                    close_status(st, ctx, va, "active").await?;
+                }
+                Err(e.into())
+            }
+        }
     }
-    Ok(())
+    .await;
+    lease.release().await;
+    result
 }
 
 /// Closes the customer's virtual account at the bank: it no longer takes payments nor is printed.
@@ -581,10 +631,8 @@ async fn close(
     if va.status == "pending" {
         return Err(AppError::conflict("virtual_account_pending", "The bank has not opened it yet: refresh first"));
     }
-    let (was, offer) = (va.status.clone(), route(&st, &ctx, &va).await?);
+    let offer = route(&st, &ctx, &va).await?;
     send_close(&st, &ctx, &mut va, offer.feed).await?;
-    save(&st, &ctx, &va, &was, false).await?;
-    ctx.audit(&st.db, "virtual_account.closed", json!({ "virtual_account_id": va.id, "customer_id": customer })).await;
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
 }
 
