@@ -984,7 +984,8 @@ async fn email(
 #[serde(default)]
 pub struct ReceiveIn {
     pub date: Option<String>,
-    /// Empty: everything still outstanding.
+    /// Explicitly receive everything outstanding instead of naming individual quantities.
+    pub receive_all: bool,
     pub lines: Vec<ReceivedLine>,
     /// Where the goods go (default: the order's location, else the receiver's default location).
     pub location_id: Option<Uuid>,
@@ -1002,7 +1003,10 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     if v::parse_date(&date).is_none() {
         e.add("date", "invalid_date");
     }
-    let wanted: Vec<ReceivedLine> = if req.lines.is_empty() {
+    if req.receive_all && !req.lines.is_empty() {
+        return Err(AppError::field("lines", "invalid"));
+    }
+    let wanted: Vec<ReceivedLine> = if req.receive_all {
         po.doc
             .input
             .lines

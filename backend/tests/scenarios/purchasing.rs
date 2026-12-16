@@ -207,6 +207,31 @@ async fn a_purchase_cost_is_available_for_stock_only_once() {
 }
 
 #[tokio::test]
+async fn an_empty_delivery_never_receives_the_order() {
+    let Some(mut co) = Co::start("Maryam", profile("Supplies LLC", "التوريدات", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let u = &mut co.owner;
+    let url = format!("{order}/receive");
+    for body in [
+        json!({"lines":[]}),
+        json!({}),
+        quantity("2026-03-02", "0"),
+        json!({"receive_all":true,"lines":[{"line":0,"quantity":"1"}]}),
+    ] {
+        let err = u.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &url, Some(body)).await;
+        assert!(err["fields"]["lines"].is_string());
+    }
+    assert_eq!(u.get(&order).await["receipts"], json!([]));
+    let po = u.post(&url, json!({"date":"2026-03-02","receive_all":true})).await;
+    assert_eq!(po["status"], "received");
+    assert_eq!(d(&po["lines"][0]["received"]), dec("100"));
+    assert_eq!(stock_value(u, &co.base, "2026-03-02").await, dec("1000"));
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

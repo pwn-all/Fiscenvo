@@ -7,7 +7,7 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
-	import { PO_TONE, type PurchaseOrder } from '#lib/purchasing.ts';
+	import { PO_TONE, receiptQuantities, type PurchaseOrder } from '#lib/purchasing.ts';
 	import { countryName } from '#lib/countries.ts';
 	import { i18n } from '#lib/i18n/index.svelte.ts';
 	import PoForm from '#lib/components/PoForm.svelte';
@@ -115,11 +115,16 @@
 			get<Locations>(`/api/companies/${cid}/stock/locations`).then((x) => (locs = x), () => {});
 		}
 	}
+	const received = $derived(receiptQuantities(rcv.qty));
 	async function receive(e: SubmitEvent) {
 		e.preventDefault();
-		const lines = rcv.qty
-			.map((q, line) => ({ line, quantity: q.trim() || '0', lots: lotsFor(line) && rcv.lots[line]?.length ? rcv.lots[line] : undefined }))
-			.filter((l) => Number(l.quantity) !== 0);
+		if (!received.length) {
+			rcvErrs = { lines: 'required' };
+			return;
+		}
+		const lines = received.map(({ line, quantity }) => ({
+			line, quantity, lots: lotsFor(line) && rcv.lots[line]?.length ? rcv.lots[line] : undefined
+		}));
 		busy = 'receive';
 		try {
 			po = await post<PurchaseOrder>(`${base}/receive`, { date: rcv.date, lines });
@@ -463,7 +468,7 @@
 			{#if rcvErrs.lines}<div class="alert danger" role="alert">{tc('v', rcvErrs.lines)}</div>{/if}
 			<div class="row end">
 				<button type="button" class="btn ghost" onclick={() => (receiveOpen = false)}>{t('common.cancel')}</button>
-				<button class="btn primary" type="submit" disabled={busy === 'receive'}><Icon name="box" size={18} />{t('po.receive')}</button>
+				<button class="btn primary" type="submit" disabled={busy === 'receive' || !received.length}><Icon name="box" size={18} />{t('po.receive')}</button>
 			</div>
 		</form>
 	{/if}

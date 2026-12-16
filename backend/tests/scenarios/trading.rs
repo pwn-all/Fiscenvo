@@ -348,7 +348,7 @@ async fn trading_company_month() {
         .await;
     let eur_url = co.p(&format!("purchase-orders/{}", id(&eur)));
     omar.post(&format!("{eur_url}/mark-sent"), json!({})).await;
-    omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14" })).await;
+    omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14", "receive_all": true })).await;
     check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
     let billed =
         omar.post(&format!("{eur_url}/bill"), json!({ "date": "2026-11-15", "document_number": "DL-2026-8841" })).await;

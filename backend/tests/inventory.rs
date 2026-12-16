@@ -308,7 +308,7 @@ async fn locations_transfers_counts_reorder_and_valuation() {
     assert_eq!(billed["purchase_order"]["status"], "billed");
     let sug = ceo.ok("GET", &format!("{stock}/reorder"), None).await["suggestions"].clone();
     assert_eq!(sug[0]["on_order"], "38");
-    ceo.ok("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-20" }))).await;
+    ceo.ok("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-20", "receive_all": true }))).await;
     let item = ceo.ok("GET", &item_url, None).await;
     assert_eq!(item["stock"]["locations"][&shop], "63", "received where the order said");
     assert_eq!(ceo.ok("GET", &format!("{base}/dashboard"), None).await["low_stock"], 0);

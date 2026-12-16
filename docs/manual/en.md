@@ -1379,7 +1379,8 @@ their order's matching (5.5).
 1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
-3. When goods arrive, record what was received. Stock items go into stock.
+3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
+   **Receive** needs at least one quantity. Stock items go into stock.
 4. When the supplier's bill arrives, bill the order. Fiscenvo creates the purchase (expense). A
    foreign supplier is booked as reverse charge.
 

@@ -1,5 +1,12 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
 import type { Expense } from './types.ts';
+import { decimalInput, parseDec } from './calc.ts';
+
+export function receiptQuantities(quantities: string[]) {
+	return quantities
+		.map((q, line) => ({ line, quantity: decimalInput(q).trim() || '0' }))
+		.filter(({ quantity }) => parseDec(quantity)?.v !== 0n);
+}
 
 export type PoStatus = 'draft' | 'sent' | 'partially_received' | 'received' | 'partially_billed' | 'billed' | 'cancelled';
 export const PO_STATUSES: PoStatus[] = ['draft', 'sent', 'partially_received', 'received', 'partially_billed', 'billed', 'cancelled'];

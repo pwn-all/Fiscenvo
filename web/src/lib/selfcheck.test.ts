@@ -6,6 +6,14 @@ import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, li
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { receiptQuantities } from './purchasing.ts';
+
+test('Receipt quantities leave cleared goods out of a delivery', () => {
+	assert.deepEqual(receiptQuantities(['', '0', '٠٫٠٠٠٠']), []);
+	assert.deepEqual(receiptQuantities(['', '١٬٢٣٤٫٥', '0']), [{ line: 1, quantity: '1234.5' }]);
+	assert.deepEqual(receiptQuantities(['bad']), [{ line: 0, quantity: 'bad' }]);
+});
+
 import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';

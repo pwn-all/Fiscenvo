@@ -27,6 +27,8 @@ the order is billed (turned into a purchase).
   PDF (`{number}.pdf`, the same renderer as invoices, without our bank details), the company as sender name
   and its email as reply-to. Orders can also be marked as sent when they went out another way.
 - **Receiving goods** (full or partial; a quantity can never exceed what is outstanding):
+  - enter at least one nonzero quantity, or explicitly request all outstanding goods with `receive_all: true`.
+    A cleared form records nothing. Tracked lots and serials still need individual lines.
   - stock-tracked catalogue items get a stock receipt at the order price in AED, at the order's
     delivery location (`location_id`, "Deliver to"), unless the receipt names another; without one,
     at the receiver's default location ([ITEMS.md](ITEMS.md#locations)); each received line can name
@@ -194,7 +196,7 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
-| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
+| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity, lots? }], receive_all?, location_id? }`. Send positive lines or `receive_all: true` alone. Empty or all-zero quantities return `422 lines: required`. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
