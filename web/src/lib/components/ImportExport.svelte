@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { downloadBlob, getBlob, post } from '#lib/api.ts';
-	import { canWrite, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
@@ -55,7 +55,8 @@
 				backupFile = null;
 			}
 		} catch (e) {
-			toastError(e);
+			backupResult = null;
+			backupError = errorText(e);
 		} finally {
 			busy = false;
 		}
@@ -245,7 +246,7 @@
 					</label>
 					{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
 				</div>
-				{#if backupError}<p class="err" role="alert">{backupError}</p>{/if}
+				{#if backupError}<p class="err" role="alert"><bdi>{backupError}</bdi></p>{/if}
 				{#if backupResult}
 					{@render result(backupResult, (row) => row + 1)}
 					{#if backupResult.dry_run && backupFile && created(backupResult)}

@@ -2691,6 +2691,8 @@ a loan or a retention payment. The JSON merge reports these purchases as errors.
 An issued invoice whose customer was deleted keeps the buyer printed on it.
 If both documents have lost their customer link, they must have the same saved buyer ID and
 matching tax registration details to apply a credit.
+An online refund in progress against a credit note blocks the whole JSON merge. Resolve it at the
+source and export again, or use a full company backup so the refund still reserves the credit.
 Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)

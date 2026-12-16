@@ -209,6 +209,10 @@ recipient recorded at issue (VAT Executive Regulation Art. 60(1)(c)). Rows whose
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.
 
+A pending online refund against a credit note blocks the whole legacy merge, including its preview.
+Resolve it at the source and make a fresh backup, or restore a full backup. A partial merge could
+otherwise make the reserved credit available to spend while the refund is in progress.
+
 ## Jobs, memory and storage
 
 Export, check and restore run as background jobs started by the member's request: the task holds the

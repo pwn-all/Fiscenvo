@@ -1177,6 +1177,19 @@ async fn import_backup(
     let list = |k: &str| b[k].as_array().cloned().unwrap_or_default();
     let (raw_customers, raw_invoices, raw_expenses) = (list("customers"), list("invoices"), list("expenses"));
     too_many(raw_customers.len().max(raw_invoices.len()).max(raw_expenses.len()))?;
+    // The hold lives on the original invoice. A merge can skip either side,
+    // so reject the entire merge before the credit could become spendable.
+    if raw_invoices.iter().any(|row| {
+        row["doc"]["online_refunds"]
+            .as_array()
+            .is_some_and(|refunds| refunds.iter().any(|r| r["status"] == "pending" && !r["credit_note_id"].is_null()))
+    }) {
+        return Err(AppError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "pending_backup_refund",
+            "The backup includes a pending credit note refund. Resolve it and export again or restore a full backup.",
+        ));
+    }
     let mut report = Report::default();
 
     // Customers: map the backup's ids to new (or already existing) customers.
@@ -1329,6 +1342,9 @@ async fn import_backup(
         doc.payments.retain(|p| p.applied_with.is_none_or(|w| restored.contains(&remap(w))));
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
+        }
+        for refund in &mut doc.online_refunds {
+            refund.credit_note_id = refund.credit_note_id.map(remap);
         }
         for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);

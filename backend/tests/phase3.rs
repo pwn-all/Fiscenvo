@@ -195,6 +195,41 @@ async fn trash_documents_import_export() {
         .unwrap()
         .to_string();
     let base2 = format!("/api/companies/{cid2}");
+    // A row-by-row merge must not remove the hold on the credit by restoring just one side.
+    let mut pending = backup.clone();
+    pending["expenses"] = json!([]);
+    let notes = pending["invoices"].as_array_mut().unwrap();
+    let credit_id = notes.iter().find(|r| r["kind"] == "credit_note").unwrap()["id"].clone();
+    let payment_id = uuid::Uuid::new_v4();
+    for r in notes {
+        r["doc"]["payments"] = json!([]);
+        if r["kind"] == "invoice" {
+            r["doc"]["payments"] = json!([{"id":payment_id,"method":"48","amount":"100","date":"2026-11-03","online":true,"provider":"stripe","reference":"charge"}]);
+            r["doc"]["online_refunds"] = json!([{"id":uuid::Uuid::new_v4(),"credit_note_id":credit_id,"payment_id":payment_id,"provider":"stripe","amount":"100","status":"pending","payment_reference":"charge","created_at":"2026-11-03T08:30:00Z"}]);
+        }
+    }
+    for dry_run in [true, false] {
+        let (status, result) = ceo
+            .call("POST", &format!("{base2}/import/backup"), Some(json!({"backup":pending,"dry_run":dry_run})))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        assert_eq!(result["error"], "pending_backup_refund");
+    }
+    assert_eq!(ceo.ok("GET", &format!("{base2}/invoices"), None).await, json!([]));
+    // Closed history can travel with the documents once the old credit id is replaced.
+    let restored = ceo.ok("POST", "/api/companies", Some(json!({"profile":profile("Falcon Refunds LLC")}))).await;
+    let target = format!("/api/companies/{}", restored["company"]["id"].as_str().unwrap());
+    let rows = pending["invoices"].as_array_mut().unwrap();
+    let inv = rows.iter_mut().find(|r| r["kind"] == "invoice").unwrap();
+    inv["doc"]["online_refunds"][0]["status"] = json!("failed");
+    let saved = ceo.ok("POST", &format!("{target}/import/backup"), Some(json!({"backup":pending}))).await;
+    assert_eq!(saved["created"]["invoices"], 2, "{saved}");
+    let docs = ceo.ok("GET", &format!("{target}/invoices"), None).await;
+    let cn = docs.as_array().unwrap().iter().find(|d| d["kind"] == "credit_note").unwrap()["id"].as_str().unwrap();
+    assert_ne!(credit_id, cn);
+    let history = ceo.ok("GET", &format!("{target}/invoices/{cn}"), None).await;
+    assert_eq!(history["online_refunds"][0]["credit_note_id"], cn);
+
     let dry =
         ceo.ok("POST", &format!("{base2}/import/backup"), Some(json!({ "backup": backup, "dry_run": true }))).await;
     assert_eq!(dry["created"], json!({ "customers": 3, "invoices": 2, "expenses": 2 }), "{dry}");
