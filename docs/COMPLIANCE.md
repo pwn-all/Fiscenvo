@@ -291,7 +291,18 @@ the register again on the same date, which supersedes it and keeps it in the his
 
 Export: the current register, or the register as of a date (the rows that had started on that day and had not yet
 ended), as a spreadsheet or a PDF, in English or Arabic (`lang=ar`; the PDF uses the report font, which draws Arabic
-names).
+names). Cabinet Decision 109/2023, Article 8(2) requires the full name, nationality, birth date and place,
+residence or address for notices, travel document or identity card number, country of issue, issue and expiry dates,
+basis of ownership and dates acquired and ceased. **Owner details** collects the personal fields. Each new
+beneficial-owner snapshot retains the details from direct holdings, legal-person chains or represented owners.
+Consecutive periods with the same beneficial owner count as continuous, including when a direct owner becomes an
+indirect one. Enter the actual start of ownership when recording history.
+
+Older records can be incomplete. A missing field or conflicting particulars for the same name must be resolved
+before filing. Use distinct full names because the register combines holdings by name. Check the original records
+if two people share a name. The owner details sheet flags incomplete data. Use XLSX for the full text because the
+PDF is a summary. Keep the underlying share classes, voting rights, employer details and identity copies required
+for the separate partners or shareholders register (Article 10) with your company records.
 
 **Corporate Tax loss continuity** (Federal Decree-Law No. 47 of 2022, Article 39(1)(a)). Losses carried forward stay
 when the same person or persons continuously owned at least 50% from the start of the Tax Period in which the loss was
@@ -417,7 +428,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (`as_of` absent: the latest register) |
 | PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, filing}` (`422 people: percent_total`) |
 | DELETE | `/registers/shareholders/:id` | – | `204` (`409 register_retained` within the retention period) |
-| GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior"}], warn, as_of}` |
+| GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior", complete, …personal fields of Person}], warn, as_of}` |
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
 | GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
@@ -435,7 +446,8 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 
 ```ts
 type Person = { name: string; kind: "natural" | "legal"; percent: string; control?: boolean; senior?: boolean;
-  nationality?: string; birth?: string; address?: string; id_number?: string;
+  nationality?: string; birth?: string; birth_place?: string; address?: string; id_number?: string;
+  id_country?: string; id_issued?: string; id_expiry?: string; // dates as YYYY-MM-DD
   owners?: Person[]; represented?: Person };
 ```
 

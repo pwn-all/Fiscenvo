@@ -8,9 +8,14 @@
 	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
-	type Person = { name: string; kind: string; percent: string; control?: boolean; senior?: boolean; owners?: Person[] };
+	type Person = {
+		name: string; kind: string; percent: string; control?: boolean; senior?: boolean;
+		owners?: Person[]; represented?: Person;
+		nationality?: string; birth?: string; birth_place?: string; address?: string;
+		id_number?: string; id_country?: string; id_issued?: string; id_expiry?: string;
+	};
 	type Held = { id: string; effective_on: string; ended_on: string | null; person: Person };
-	type Owner = { name: string; percent: string; basis: string };
+	type Owner = { name: string; percent: string; basis: string; complete: boolean };
 	type Saved = { effective_on: string; due_on: string; beneficial: Owner[]; warn: boolean; filing: boolean };
 
 	const cid = $derived(page.params.cid!);
@@ -68,6 +73,7 @@
 	}
 
 	const clean = (p: Person): Person => ({
+		...p,
 		name: p.name.trim(),
 		kind: p.kind,
 		percent: p.percent,
@@ -103,6 +109,22 @@
 		}
 	}
 </script>
+
+{#snippet particulars(person: Person, prefix: string)}
+	<details class="stack tight">
+		<summary>{t('reg.details')}</summary>
+		<div class="grid c2">
+			<Field id="{prefix}-nationality" label={t('reg.nationality')} bind:value={person.nationality} maxlength={100} />
+			<Field id="{prefix}-birth" label={t('reg.birth')} bind:value={person.birth} type="date" />
+			<Field id="{prefix}-birth_place" label={t('reg.birth_place')} bind:value={person.birth_place} maxlength={200} />
+			<Field id="{prefix}-address" label={t('reg.address')} bind:value={person.address} maxlength={500} />
+			<Field id="{prefix}-id_number" label={t('reg.id_number')} bind:value={person.id_number} maxlength={50} dir="ltr" />
+			<Field id="{prefix}-id_country" label={t('reg.id_country')} bind:value={person.id_country} maxlength={100} />
+			<Field id="{prefix}-id_issued" label={t('reg.id_issued')} bind:value={person.id_issued} type="date" />
+			<Field id="{prefix}-id_expiry" label={t('reg.id_expiry')} bind:value={person.id_expiry} type="date" />
+		</div>
+	</details>
+{/snippet}
 
 <svelte:head><title>{t('reg.title')} · {t('app.name')}</title></svelte:head>
 
@@ -140,6 +162,8 @@
 
 	<section class="card stack">
 		<h2>{t('reg.owners')}</h2>
+		{#if owners?.some((owner) => !owner.complete)}<p class="alert warn">{t('reg.incomplete')}</p>{/if}
+		<p class="muted small">{t('reg.summary')}</p>
 		{#if !owners}
 			<div class="skeleton" style="height: 48px"></div>
 		{:else if !owners.length}
@@ -185,6 +209,7 @@
 						<label class="check"><input type="checkbox" bind:checked={row.control} />{t('reg.control')}</label>
 						<label class="check"><input type="checkbox" bind:checked={row.senior} />{t('reg.senior')}</label>
 					</div>
+					{@render particulars(row, `reg-${i}`)}
 				{:else}
 					<div class="stack tight owners">
 						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
@@ -194,9 +219,13 @@
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
 							</div>
+							{#if o.kind === 'natural'}{@render particulars(o, `reg-o-${i}-${j}`)}{/if}
 						{/each}
 						<div><button class="btn sm" type="button" onclick={() => (row.owners = [...(row.owners ?? []), blank()])}>{t('reg.add_owner')}</button></div>
 					</div>
+				{/if}
+				{#if row.represented?.kind === 'natural'}
+					<div class="stack tight"><strong>{row.represented.name}</strong>{@render particulars(row.represented, `reg-rep-${i}`)}</div>
 				{/if}
 				{#if rows.length > 1}
 					<div class="row end"><button class="btn sm" type="button" onclick={() => (rows = rows.filter((_, k) => k !== i))}>{t('reg.remove')}</button></div>

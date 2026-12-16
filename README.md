@@ -622,7 +622,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   filing status, receivables, approvals and drafts on one page, plus the next excise return, the WPS
   payday and a GPSSA date, and a work board of those jobs.
 - **Registers, review, AML and sanctions**: registers of beneficial owners and of partners or shareholders
-  (Cabinet Decision 109/2023), which also feed Corporate Tax loss continuity (Art. 39); a review queue for
+  (Cabinet Decision 109/2023) with owner details, dated exports and Corporate Tax loss continuity (Art. 39). A review queue for
   records made by API tokens or members below accountant; an optional AML profile for dealers in precious
   metals and stones and for real-estate brokers (AED 55,000 cash threshold, linked payments, cases); and
   local sanctions screening against a list the company loads ([details](docs/COMPLIANCE.md#registers-review-aml-sanctions-and-uae-pass)).

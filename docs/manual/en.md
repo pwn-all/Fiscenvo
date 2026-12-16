@@ -2274,6 +2274,12 @@ senior manager. Each save is a change on a date: the earlier register stays as h
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
 company wholly owned by government). Register rows cannot be deleted for five years.
 
+Open **Owner details** for each individual, including those who own shares through another company. Enter their
+nationality, birth date and place, residence or notice address, passport or ID number, country of issue and issue
+and expiry dates. Enter each change from its actual effective date. Check any missing or conflicting details and
+confirm ownership dates against the supporting records before filing. The PDF summarises the register. Use the
+spreadsheet for the full text and retain the evidence required by Cabinet Decision 109/2023, Articles 8 and 10.
+
 ### 7.2 Financial statements
 
 **Accounting → Reports** shows the financial statements a Corporate Tax return starts from (Ministerial Decision
