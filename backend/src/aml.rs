@@ -568,6 +568,12 @@ async fn remove_case(
             "This case is active, on hold or within the five-year retention period",
         ));
     }
+    // The movements were kept for the case: its retention over, they go with it.
+    sqlx::query("DELETE FROM aml_events WHERE company_id = $1 AND case_id = $2")
+        .bind(ctx.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM aml_cases WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)

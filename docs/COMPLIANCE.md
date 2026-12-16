@@ -395,7 +395,8 @@ the relationship ended or the one-off transaction was completed. Record the late
 or investigation completion date, or final judgment too. Keep the case through the fifth calendar anniversary of the
 latest applicable date ([Cabinet Resolution 134 of 2025, Article 25](https://uaelegislation.gov.ae/en/legislations/3857/download#page=28)).
 The app also checks the case creation date and latest linked transaction. Open or unresolved cases,
-cases with no end date and cases on legal hold cannot be deleted. Reopening clears the end date.
+cases with no end date and cases on legal hold cannot be deleted. Reopening clears the end date. Deleting a case
+deletes the movements recorded in it too (their retention ends with the case).
 
 The XML and the CSV are a data pack in the app's own layout, not a goAML
 schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
