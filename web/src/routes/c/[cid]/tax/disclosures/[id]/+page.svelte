@@ -165,6 +165,24 @@
 		}
 	}
 
+	// The penalty as recording the submission on the day entered would book it (its rule, months and whether it is an
+	// estimate), shown before it is recorded; the latest day asked wins over a slower earlier answer.
+	let preview = $state<{ on: string; penalty: Disclosure['penalty'] } | null>(null);
+	let previewSeq = 0;
+	$effect(() => {
+		if (!submitOpen || d?.status !== 'approved') return;
+		const on = sub.submitted_on;
+		const n = ++previewSeq;
+		untrack(async () => {
+			try {
+				const x = await get<Disclosure>(`/api/companies/${cid}/disclosures/${id}?submitted_on=${encodeURIComponent(on)}`);
+				if (n === previewSeq) [preview, errors] = [{ on, penalty: x.penalty }, {}];
+			} catch (e) {
+				if (n === previewSeq) [preview, errors] = [null, fieldErrors(e)];
+			}
+		});
+	});
+
 	// After a submission whose penalty was estimated (the 2021 rule after an audit notice): the assessment's day.
 	let assessedOn = $state('');
 	async function recordAssessment(e: SubmitEvent) {
@@ -209,6 +227,15 @@
 </script>
 
 <svelte:head><title>{t('vd.title')} · {t('app.name')}</title></svelte:head>
+
+{#snippet penaltyLine(p: Disclosure['penalty'])}
+	{#if p.rule === '2021'}
+		{p.audit ? t('vd.penalty_2021_audit', { months: p.months, amount: money(p.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(p.rate) * 100), amount: money(p.amount) })}
+		{#if p.provisional}<span class="badge warn">{t('vd.provisional')}</span>{/if}
+	{:else}
+		{t('vd.penalty_line', { months: p.months, audit: p.audit ? t('vd.penalty_audit') : '', amount: money(p.amount) })}
+	{/if}
+{/snippet}
 
 <div class="page narrow">
 	<div class="page-head">
@@ -255,15 +282,8 @@
 							<dd>{date(d.deadline)}</dd>
 						{/if}
 						<dt>{t('vd.penalty')}</dt>
-						{#if d.penalty.rule === '2021'}
-							<dd>
-								{d.penalty.audit ? t('vd.penalty_2021_audit', { months: d.penalty.months, amount: money(d.penalty.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(d.penalty.rate) * 100), amount: money(d.penalty.amount) })}
-								{#if d.penalty.provisional}<span class="badge warn">{t('vd.provisional')}</span>{/if}
-							</dd>
-							{#if d.penalty.provisional && !(d.status === 'submitted' && isAdmin())}<dd class="full small muted">{t('vd.provisional_hint')}</dd>{/if}
-						{:else}
-							<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
-						{/if}
+						<dd>{@render penaltyLine(d.penalty)}</dd>
+						{#if d.penalty.provisional && !(d.status === 'submitted' && isAdmin())}<dd class="full small muted">{t('vd.provisional_hint')}</dd>{/if}
 					</dl>
 					{#if d.status === 'submitted' && d.penalty.provisional && isAdmin()}
 						<form class="stack tight" onsubmit={recordAssessment} novalidate>
@@ -378,10 +398,17 @@
 	<div class="stack">
 		{#if errors.submit}<div class="alert danger" role="alert">{errors.submit}</div>{/if}
 		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} dir="ltr" error={errors.reference} />
-		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
+		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} max={uaeToday()} error={errors.submitted_on} />
+		{#if preview?.on === sub.submitted_on}
+			<div class="stack tight" role="status">
+				<span class="label">{t('vd.penalty_on', { date: date(preview.on) })}</span>
+				<span>{@render penaltyLine(preview.penalty)}</span>
+				{#if preview.penalty.provisional}<span class="small muted">{t('vd.provisional_hint')}</span>{/if}
+			</div>
+		{/if}
 		<div class="row end">
 			<button class="btn" onclick={() => (submitOpen = false)}>{t('common.cancel')}</button>
-			<button class="btn primary" onclick={() => act('submit')} disabled={!!busy}>{busy === 'submit' ? t('common.loading') : t('vd.submit')}</button>
+			<button class="btn primary" onclick={() => act('submit')} disabled={!!busy || preview?.on !== sub.submitted_on}>{busy === 'submit' ? t('common.loading') : t('vd.submit')}</button>
 		</div>
 	</div>
 </Modal>

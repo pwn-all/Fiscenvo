@@ -127,7 +127,7 @@
 			{#each lines as l, i (i)}
 				<div class="row line">
 					<Field id="ctp-pi-p-{i}" label={t('ctx.part_name')} bind:value={l.participation} options={[{ value: '', label: '—' }, ...held.map((p) => ({ value: p.id ?? '', label: p.name }))]} disabled={!editable} error={adjErrors[`ct.participation_income.${i}.participation`]} />
-					<Field id="ctp-pi-k-{i}" label={t('ctx.part_kind')} bind:value={l.kind} options={PARTICIPATION_KINDS.map((k) => ({ value: k, label: tc('ctx.part_kind', k) }))} disabled={!editable} />
+					<Field id="ctp-pi-k-{i}" label={t('ctx.part_kind')} bind:value={l.kind} options={[{ value: '', label: '—' }, ...PARTICIPATION_KINDS.map((k) => ({ value: k, label: tc('ctx.part_kind', k) }))]} disabled={!editable} error={adjErrors[`ct.participation_income.${i}.kind`]} />
 					<Field id="ctp-pi-d-{i}" label={t('ctx.part_date')} type="date" bind:value={l.date} readonly={!editable} error={adjErrors[`ct.participation_income.${i}.date`]} />
 					<Field id="ctp-pi-a-{i}" label={t('ctx.part_amount')} bind:value={l.amount} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.participation_income.${i}.amount`]} />
 					{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.participation_income = lines.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
@@ -137,7 +137,7 @@
 				{/if}
 			{/each}
 			{#if editable && held.length}
-				<div><button type="button" class="btn sm" onclick={() => (inputs.participation_income = [...lines, { participation: held[0].id ?? '', kind: 'dividend', date: '', amount: '' }])}><Icon name="plus" size={16} />{t('ctx.part_income_add')}</button></div>
+				<div><button type="button" class="btn sm" onclick={() => (inputs.participation_income = [...lines, { participation: '', kind: '', date: '', amount: '' }])}><Icon name="plus" size={16} />{t('ctx.part_income_add')}</button></div>
 			{/if}
 		{/if}
 
@@ -228,7 +228,7 @@
 		<p class="small muted">{t('ctx.ftc_hint')}</p>
 		{#each sources as x, i (i)}
 			<div class="row line">
-				<CountrySelect id="ftc-c-{i}" label={t('ctx.ftc_country')} bind:value={x.country} disabled={!editable} />
+				<CountrySelect id="ftc-c-{i}" label={t('ctx.ftc_country')} bind:value={x.country} disabled={!editable} error={adjErrors[`ct.foreign_tax.${i}.country`]} />
 				<Field id="ftc-i-{i}" label={t('ctx.ftc_income')} bind:value={x.income as string} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.foreign_tax.${i}.income`]} />
 				<Field id="ftc-t-{i}" label={t('ctx.ftc_paid')} bind:value={x.tax_paid} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.foreign_tax.${i}.tax_paid`]} />
 				<Field id="ftc-e-{i}" label={t('ctx.ftc_evidence')} bind:value={x.evidence as string} optional maxlength={200} readonly={!editable} />

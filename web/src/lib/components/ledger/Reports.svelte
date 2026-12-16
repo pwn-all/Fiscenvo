@@ -77,23 +77,27 @@
 		if (!columns) untrack(() => load(p, v));
 	});
 
+	let seq = 0;
 	async function load(p: string, v: View) {
+		const n = ++seq;
 		const day = /^\d{4}-\d{2}-\d{2}$/;
 		const [f, end] = v === 'gl' ? [glFrom, glTo] : [from, to];
-		if (!day.test(end) || ((ranged || v === 'gl') && !day.test(f))) return;
-		if (mode.startsWith('previous') && shaped && !/^\d{1,2}$/.test(count)) return;
+		if (!day.test(end) || ((ranged || v === 'gl') && !day.test(f)) || (mode.startsWith('previous') && shaped && !/^\d{1,2}$/.test(count))) {
+			loading = false;
+			return;
+		}
 		loading = true;
 		error = '';
 		try {
 			const value = await get<Stmt | GeneralLedger | FxReport | Aging>(`/api/companies/${cid}/ledger/reports/${p}`);
-			if (p === path) {
-				result = { view: v, value }; // a slower, older request must not win
+			if (n === seq) {
+				result = { view: v, value }; // a slower, older request must not win, even one for the same report
 				cell = null;
 			}
 		} catch (e) {
-			error = errorText(e);
+			if (n === seq) error = errorText(e);
 		} finally {
-			loading = false;
+			if (n === seq) loading = false;
 		}
 	}
 

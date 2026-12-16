@@ -94,12 +94,8 @@ impl Group {
         if s.doc.intra_group || s.doc.seller.as_ref().and_then(|p| p.trn.as_deref()) == Some(self.trn.as_str()) {
             return s.doc.intra_group;
         }
-        let reference = if s.doc.input.credit() { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
-        let corrected = reference.as_ref().and_then(|r| r.original_issue_date.as_deref()).and_then(v::parse_date);
-        s.doc.intra_group
-            || corrected
-                .or_else(|| filings::tax_date(s))
-                .is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
+        decided_on(&s.doc.input)
+            .is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
     }
     /// A purchase of member `id` from another member: a supply made in the membership, by the supplier's date (its
     /// invoice received after joining is still for a supply made before). A note follows the supply it corrects: one
@@ -122,6 +118,36 @@ impl Group {
         cuts
     }
 }
+/// The day that decides whether a sale is between members: a note's is the day of the invoice it corrects (a note follows
+/// the supply it corrects), another document's its date of supply.
+fn decided_on(input: &crate::invoices::InvoiceInput) -> Option<Date> {
+    let reference = if input.credit() { &input.credit_note } else { &input.debit_note };
+    let corrected = reference.as_ref().and_then(|r| r.original_issue_date.as_deref()).and_then(v::parse_date);
+    corrected.or_else(|| v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date)))
+}
+
+/// Whether a sale company `id` issues, or books as a customer raised it, to a buyer of TRN `trn` is between members of
+/// its VAT group (Decree-Law Art. 14(4)), the one rule both use: a note as the VAT return reads the invoice it corrects
+/// (`original`: `internal_sale`, so one dated in the membership before the registration was recorded is too), else on
+/// `decided_on`'s day. Without a registration (a profile holding the group's TRN, the other members kept outside these
+/// books: `CompanyProfile::vat_group`, or a restored member) a buyer with the profile's TRN is another member, and a
+/// note follows its invoice's mark, which is what the return reads then.
+pub(crate) fn internal_new(
+    g: Option<&Group>,
+    us: &CompanyProfile,
+    id: Uuid,
+    input: &crate::invoices::InvoiceInput,
+    original: Option<&crate::invoices::Stored>,
+    trn: Option<&str>,
+) -> bool {
+    match (g, original) {
+        (Some(g), Some(o)) => g.internal_sale(id, o),
+        (None, Some(o)) => o.doc.intra_group,
+        (Some(g), None) => decided_on(input).is_some_and(|d| g.internal(id, trn, d)),
+        (None, None) => us.vat_group && trn.is_some() && trn == us.trn.as_deref(),
+    }
+}
+
 /// A company's days in its VAT group: its membership in the registration and the group periods filed for it
 /// (`vat_group_periods`), which a restored company keeps without the registration; with `true` for the representative,
 /// whose own returns are the group's. A member's other days are its own: its own returns report them, the group is the
@@ -653,5 +679,93 @@ mod tests {
         );
         assert_eq!(faf_ranges(Some(&g), east, &q3).unwrap(), [days(date!(2026 - 08 - 16), q3.end)]);
         assert_eq!(faf_ranges(None, east, &q3).unwrap(), [days(q3.start, q3.end)]);
+    }
+
+    /// Every way a sale is found to be between members (`internal_new`, issued or booked from the buyer's document),
+    /// with or without a registration, of an invoice or a note, and as the return reads it afterwards.
+    #[test]
+    fn one_rule_finds_a_sale_between_members() {
+        use crate::invoices::{CreditNoteRef, InvoiceInput, Stored};
+        let (us, sister) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (group, own, other) = ("100444444400003", "100765432200003", "100123456700003");
+        let member = |company, joined: &str, left: Option<&str>, trn: Option<&str>| Member {
+            company,
+            joined: joined.into(),
+            left: left.map(str::to_string),
+            trn: trn.map(str::to_string),
+            fta_set: false,
+        };
+        let g = Group {
+            representative: us,
+            trn: group.into(),
+            group_id: Uuid::nil(),
+            members: vec![
+                member(us, "2026-04-01", Some("2027-03-31"), None),
+                member(sister, "2026-04-01", None, Some(own)),
+            ],
+        };
+        let invoice = |on: &str| InvoiceInput { issue_date: on.into(), ..Default::default() };
+        let note = |on: &str, of: &str| InvoiceInput {
+            kind: "credit_note".into(),
+            issue_date: on.into(),
+            credit_note: Some(CreditNoteRef { original_issue_date: Some(of.into()), ..Default::default() }),
+            ..Default::default()
+        };
+        // An invoice already in the books: its seller's TRN on it, its buyer's, its mark.
+        let stored = |input: InvoiceInput, seller: &str, buyer: Option<&str>, intra_group: bool| Stored {
+            id: Uuid::nil(),
+            kind: input.kind.clone(),
+            status: "issued".into(),
+            number: None,
+            doc: crate::invoices::InvoiceDoc {
+                input,
+                seller: Some(Box::new(CompanyProfile { trn: Some(seller.into()), ..Default::default() })),
+                customer: Some(crate::customers::Customer {
+                    id: Uuid::nil(),
+                    data: crate::customers::CustomerData { trn: buyer.map(str::to_string), ..Default::default() },
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                }),
+                intra_group,
+                ..Default::default()
+            },
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let profile = CompanyProfile { trn: Some("100765432100003".into()), ..Default::default() };
+        let standalone = CompanyProfile { trn: Some(group.into()), vat_group: true, ..Default::default() };
+        let before = stored(invoice("2027-01-15"), "100765432100003", Some(own), false); // the registration not recorded
+        let in_group = stored(invoice("2027-01-15"), group, Some(other), false);
+        let marked = stored(invoice("2027-01-15"), group, Some(group), true);
+        let early = stored(invoice("2026-03-10"), "100765432100003", Some(own), false); // before joining
+        // What the case is, the registration, the company's profile, the document, the invoice it corrects, the buyer's TRN.
+        type Case<'a> =
+            (&'a str, Option<&'a Group>, &'a CompanyProfile, InvoiceInput, Option<&'a Stored>, Option<&'a str>, bool);
+        #[rustfmt::skip]
+        let cases: [Case; 17] = [
+            ("the group's TRN", Some(&g), &profile, invoice("2027-01-15"), None, Some(group), true),
+            ("a member's own TRN", Some(&g), &profile, invoice("2027-01-15"), None, Some(own), true),
+            ("an outsider", Some(&g), &profile, invoice("2027-01-15"), None, Some(other), false),
+            ("no TRN", Some(&g), &profile, invoice("2027-01-15"), None, None, false),
+            ("before joining", Some(&g), &profile, invoice("2026-03-31"), None, Some(group), false),
+            ("after leaving", Some(&g), &profile, invoice("2027-04-01"), None, Some(group), false),
+            ("a note of a supply before joining", Some(&g), &profile, note("2026-05-01", "2026-03-10"), None, Some(own), false),
+            ("a note after leaving of a supply in it", Some(&g), &profile, note("2027-05-01", "2027-01-15"), None, Some(own), true),
+            ("a note of an invoice marked", Some(&g), &profile, note("2027-02-01", "2027-01-15"), Some(&marked), Some(group), true),
+            ("a note of an invoice to an outsider", Some(&g), &profile, note("2027-02-01", "2027-01-15"), Some(&in_group), Some(other), false),
+            ("a note of an invoice before the registration was recorded", Some(&g), &profile, note("2027-02-01", "2027-01-15"), Some(&before), Some(own), true),
+            ("a note in the group of a supply before it", Some(&g), &profile, note("2026-05-01", "2026-03-10"), Some(&early), Some(own), false),
+            ("no registration: a note of an invoice marked", None, &profile, note("2027-02-01", "2027-01-15"), Some(&marked), Some(group), true),
+            ("no registration: a note of an invoice not marked", None, &standalone, note("2027-02-01", "2027-01-15"), Some(&before), Some(group), false),
+            ("a profile holding the group's TRN: a buyer with it", None, &standalone, invoice("2027-01-15"), None, Some(group), true),
+            ("a profile holding the group's TRN: an outsider", None, &standalone, invoice("2027-01-15"), None, Some(other), false),
+            ("a profile that is no member: its own TRN", None, &profile, invoice("2027-01-15"), None, profile.trn.as_deref(), false),
+        ];
+        for (case, g, p, input, original, trn, want) in cases {
+            assert_eq!(internal_new(g, p, us, &input, original, trn), want, "{case}");
+        }
+        // As the return reads them afterwards: a sale marked so, and one booked before the registration was recorded.
+        assert!(g.internal_sale(us, &marked) && g.internal_sale(us, &before) && !g.internal_sale(us, &in_group));
     }
 }
