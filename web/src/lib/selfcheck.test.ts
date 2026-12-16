@@ -2704,7 +2704,7 @@ test('A request is signed with the path and query as fetch sends them', () => {
 	assert.equal(wirePath('/api/x?a=1&b=%2F', 'http://localhost'), '/api/x?a=1&b=%2F', 'what is encoded stays as it is');
 });
 
-import { namesFields, problemsIn } from './refusal.ts';
+import { hiddenProblems, namesFields, problemsIn } from './refusal.ts';
 
 test('a form refused in a modal: its invalid fields listed once each, in page order, by label without "(optional)"', () => {
 	assert.ok(namesFields({ fields: { name: 'required' } }));
@@ -2726,6 +2726,17 @@ test('a form refused in a modal: its invalid fields listed once each, in page or
 	// No label element: the control's own aria-label; no message element: the label alone.
 	assert.deepEqual(problemsIn(root([control('totp', { 'aria-label': 'Digit 1 of 6' })])), [{ id: 'totp', label: 'Digit 1 of 6', message: '' }]);
 	assert.deepEqual(problemsIn(root([])), [], 'nothing marked: the summary keeps only its heading');
+});
+
+test('a refused field no control shows (a hidden section) is listed by its name after the shown ones', () => {
+	const message = (code: string) => ({ required: 'Required', invalid_iban: ' Not a valid IBAN ' })[code] ?? code;
+	const shown = [{ id: 'emp-basic', label: 'Basic salary', message: 'Required' }];
+	assert.deepEqual(hiddenProblems({ basic: 'required', iban: 'invalid_iban', 'air_ticket.every_months': 'required' }, shown, message), [
+		{ id: '', label: 'iban', message: 'Not a valid IBAN' },
+		{ id: '', label: 'air ticket › every months', message: 'Required' }
+	]);
+	assert.deepEqual(hiddenProblems({ basic: 'required' }, shown, message), [], 'shown: not listed twice');
+	assert.deepEqual(hiddenProblems({ iban: 'invalid_iban' }, [], message), [{ id: '', label: 'iban', message: 'Not a valid IBAN' }], 'nothing shown: the summary names it');
 });
 
 import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';
