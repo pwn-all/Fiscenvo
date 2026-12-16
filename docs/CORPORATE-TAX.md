@@ -649,11 +649,26 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
 
 **Where it lives.**
 - A Tax Group is defined on one of your consolidation groups ([CONSOLIDATION.md](CONSOLIDATION.md)):
-  its members are the group's companies. It is sealed with the group, with your own key.
+  its members are the group's companies. The group then lives with its member companies, each copy sealed with that
+  company's key and in its backups (`tax_group_records`): its returns marked filed and their disclosures are tax
+  records kept 7 years (Art. 56) whoever defined it, and any owner of every member works with it.
 - Defining it and computing its tax need the **Owner** role in every member. Each computation writes
   `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
   it changes).
-- Each member keeps its own CT return and computation.
+- Each member keeps its own CT return and computation. **A group period is the group's** (Art. 40(4)-(5)): the
+  member's own return of it holds only the answers the group computation reads, shows the error check
+  `ct_tax_group_member` and is not approved (`409 tax_group_member`): the Parent files the group's return. The member's
+  later returns skip its group periods: its losses of those years stay with the group. After its last group period a
+  Subsidiary carries on with only its own unused pre-grouping losses (Art. 42(6), 42(7)(b)); the Parent, when the
+  group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from the group's last
+  return marked filed with the member in it, as its last disclosure left it (none filed: the pre-grouping losses as
+  declared). The group's last return not marked filed yet gives the warning `ct_tax_group_not_filed`. A Subsidiary
+  taken out of the group keeps the years up to the last return filed with it. Test
+  `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the Subsidiary
+  loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the Subsidiary earns
+  3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again, and the Parent uses
+  750,000 of the group's 1,000,000 against its own 1,000,000. Its pre-grouping losses are dated the day before it
+  joined.
 - To admit another subsidiary, edit the Tax Group. Select it under **Add subsidiaries**, enter the
   FTA-approved first day of membership, the ownership percentage and any pre-grouping losses.
   The company enters the consolidation group in the same update. In the Tax Group it participates
@@ -1050,6 +1065,7 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct.tp_documentation`; the checks `ct_tp_downward_not_approved`, `ct_tp_documentation_required`,
 `ct_participation_not_exempt`, `ct_participation_clawback`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
 `ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_filed_return_losses_changed`,
+`ct_tax_group_member` (error: a Tax Group's period, not approved), `ct_tax_group_not_filed`,
 `ct_connected_excess_exempt`,
 `ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
 `ct_qfzp_aup_due`, and

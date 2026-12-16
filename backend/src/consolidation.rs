@@ -3,7 +3,9 @@
 //!
 //! A group is the user's own view, sealed with a key derived from the user's secret. Every report
 //! opens each member company with that user's own membership key, so a group never reaches a
-//! company the user cannot already read, and the server alone can read neither.
+//! company the user cannot already read, and the server alone can read neither. A group with a Tax
+//! Group is kept by its member companies instead (`tax_group_records`, each copy sealed with that
+//! company's key and in its backups), so what it filed outlives any one user's key (CT Law Art. 56).
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -57,14 +59,77 @@ async fn load_groups(st: &AppState, auth: &Auth) -> AppResult<Vec<(Uuid, GroupDa
         .fetch_all(&st.db)
         .await?;
     // A group sealed under a key the user no longer has (access recovered with a new key) is skipped.
-    Ok(rows
+    let mut out: Vec<(Uuid, GroupData)> = rows
         .iter()
         .filter_map(|r| {
             let id: Uuid = r.get("id");
             let plain = crypto::decrypt(&key, &aad(id), r.get::<Vec<u8>, _>("sealed").as_slice()).ok()?;
             Some((id, serde_json::from_slice(&plain).ok()?))
         })
-        .collect())
+        .collect();
+    let owned = owned(st, auth).await?;
+    let kept: Vec<(Uuid, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT group_id, id, company_id, data FROM tax_group_records WHERE company_id = ANY($1) ORDER BY group_id, company_id",
+    )
+    .bind(&owned)
+    .fetch_all(&st.db)
+    .await?;
+    let mut groups: Vec<Uuid> = kept.iter().map(|k| k.0).collect();
+    groups.dedup();
+    for gid in &groups {
+        let rows: Vec<_> = kept.iter().filter(|k| k.0 == *gid).map(|k| (k.1, k.2, k.3.clone())).collect();
+        if let Some(g) = open_kept(st, auth, &rows, &owned).await? {
+            match out.iter_mut().find(|x| x.0 == *gid) {
+                Some(x) => x.1 = g,
+                None => out.push((*gid, g)),
+            }
+        }
+    }
+    // A Tax Group defined before its members kept it moves to them now (the server holds neither key). One the user can no
+    // longer write to every member stays where it is until then.
+    for (id, g) in out.iter().filter(|(id, g)| g.tax_group.is_some() && !groups.contains(id)) {
+        if let Err(e) = update_locked(st, auth, *id, &version(g), |_| Ok(())).await {
+            tracing::warn!("tax group {id} not moved to its members: {e:?}");
+        }
+    }
+    Ok(out)
+}
+
+/// The companies this user owns and holds the key of: a group its members keep is theirs to work with.
+async fn owned(st: &AppState, auth: &Auth) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT company_id FROM memberships WHERE user_id = $1 AND role = 'owner' AND wrapped_dek IS NOT NULL",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&st.db)
+    .await?)
+}
+
+const RECORDS: &str = "tax_group_records";
+
+/// The group as its members keep it, from `rows` (record id, company, sealed): the copy of a current member this user
+/// owns, the Parent's first. None unless the user owns every member. A company taken out of the group keeps the copy of
+/// the returns filed with it, which is not the group's.
+async fn open_kept(
+    st: &AppState,
+    auth: &Auth,
+    rows: &[(Uuid, Uuid, Vec<u8>)],
+    owned: &[Uuid],
+) -> AppResult<Option<GroupData>> {
+    let mut found = None;
+    for (id, company, data) in rows.iter().filter(|r| owned.contains(&r.1)) {
+        let Ok(ctx) = CompanyCtx::load(st, auth.clone(), *company).await else { continue };
+        let Ok(g) = crate::company::open_doc::<GroupData>(&ctx.dek, RECORDS, *id, data) else { continue };
+        if !g.companies.contains(company) {
+            continue;
+        }
+        let parent = g.tax_group.as_ref().is_some_and(|tg| tg.parent == *company);
+        found = Some(g);
+        if parent {
+            break;
+        }
+    }
+    Ok(found.filter(|g| g.companies.iter().all(|c| owned.contains(c))))
 }
 
 pub(crate) async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
@@ -155,17 +220,137 @@ pub(crate) async fn store(st: &AppState, auth: &Auth, id: Uuid, g: &GroupData) -
     Ok(())
 }
 
-/// The stored group, its row locked in `tx`.
-async fn lock(tx: &mut sqlx::PgConnection, auth: &Auth, id: Uuid) -> AppResult<GroupData> {
-    let sealed: Vec<u8> =
-        sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1 AND user_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(auth.user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::not_found)?;
-    let plain = crypto::decrypt(&group_key(auth), &aad(id), &sealed).map_err(|_| AppError::not_found())?;
-    serde_json::from_slice(&plain).map_err(|_| AppError::not_found())
+/// The stored group, its rows locked in `tx`, with the records its companies keep (record id, company): none while it
+/// lives in the user's own copy.
+async fn lock(
+    tx: &mut sqlx::PgConnection,
+    st: &AppState,
+    auth: &Auth,
+    id: Uuid,
+) -> AppResult<(GroupData, Vec<(Uuid, Uuid)>)> {
+    // Twice: a group moved to its members while this request waited for the user's copy is read from them.
+    for _ in 0..2 {
+        // The companies first, as a key rotation takes them before their records (`team::rotate`).
+        let companies: Vec<Uuid> =
+            sqlx::query_scalar("SELECT company_id FROM tax_group_records WHERE group_id = $1 ORDER BY company_id")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query("SELECT id FROM companies WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+            .bind(&companies)
+            .execute(&mut *tx)
+            .await?;
+        let rows: Vec<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, company_id, data FROM tax_group_records WHERE group_id = $1 ORDER BY company_id FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !rows.is_empty() {
+            let g = open_kept(st, auth, &rows, &owned(st, auth).await?).await?.ok_or_else(AppError::not_found)?;
+            return Ok((g, rows.into_iter().map(|r| (r.0, r.1)).collect()));
+        }
+        let sealed: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sealed FROM consolidation_groups WHERE id = $1 AND user_id = $2 FOR UPDATE")
+                .bind(id)
+                .bind(auth.user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(sealed) = sealed {
+            let plain = crypto::decrypt(&group_key(auth), &aad(id), &sealed).map_err(|_| AppError::not_found())?;
+            return Ok((serde_json::from_slice(&plain).map_err(|_| AppError::not_found())?, Vec::new()));
+        }
+    }
+    Err(AppError::not_found())
+}
+
+/// Writes the group where it lives (`lock`'s `kept` records). With a Tax Group: to every member, sealed with its key, and
+/// to every company taken out of it that this user still owns (the returns filed with it and their disclosures stay
+/// its records), in place of the user's own copy. Without: to the user's own copy.
+async fn save(
+    tx: &mut sqlx::PgConnection,
+    st: &AppState,
+    auth: &Auth,
+    id: Uuid,
+    g: &GroupData,
+    kept: &[(Uuid, Uuid)],
+) -> AppResult<()> {
+    if g.tax_group.is_none() {
+        sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1").bind(id).execute(&mut *tx).await?;
+        let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(g).expect("group serialises"));
+        sqlx::query(
+            "INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1, $2, $3) \
+             ON CONFLICT (id) DO UPDATE SET sealed = EXCLUDED.sealed, updated_at = now() \
+             WHERE consolidation_groups.user_id = EXCLUDED.user_id",
+        )
+        .bind(id)
+        .bind(auth.user_id)
+        .bind(sealed)
+        .execute(&mut *tx)
+        .await?;
+        return Ok(());
+    }
+    let mut companies: Vec<Uuid> = g.companies.iter().chain(kept.iter().map(|k| &k.1)).copied().collect();
+    companies.sort();
+    companies.dedup();
+    // Each copy is sealed with the company key read when the request started: one rotated meanwhile is refused.
+    let versions: Vec<(Uuid, i32)> =
+        sqlx::query_as("SELECT id, key_version FROM companies WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+            .bind(&companies)
+            .fetch_all(&mut *tx)
+            .await?;
+    let tg = g.tax_group.as_ref().expect("checked");
+    for c in companies {
+        if !g.companies.contains(&c) && !tax_group::filed_with(tg, c) {
+            sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1 AND company_id = $2")
+                .bind(id)
+                .bind(c)
+                .execute(&mut *tx)
+                .await?;
+            continue;
+        }
+        let ctx = match CompanyCtx::load(st, auth.clone(), c).await {
+            Ok(ctx) if ctx.role == Role::Owner => ctx,
+            // shortcut: a former member whose owner this user no longer is keeps its copy as last written; one of its
+            // owners opening the group brings it up to date.
+            _ if !g.companies.contains(&c) => continue,
+            _ => return Err(AppError::forbidden()),
+        };
+        if !versions.contains(&(c, ctx.key_version)) {
+            return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+        }
+        let written = match kept.iter().find(|k| k.1 == c) {
+            Some(&(row, _)) => {
+                sqlx::query("UPDATE tax_group_records SET data = $2, updated_at = now() WHERE id = $1")
+                    .bind(row)
+                    .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, g))
+                    .execute(&mut *tx)
+                    .await?
+            }
+            None => {
+                let row = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO tax_group_records (id, company_id, group_id, data) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(row)
+                .bind(c)
+                .bind(id)
+                .bind(crate::company::seal_doc(&ctx.dek, RECORDS, row, g))
+                .execute(&mut *tx)
+                .await?
+            }
+        };
+        if written.rows_affected() != 1 {
+            return Err(AppError::conflict("group_changed", GROUP_CHANGED));
+        }
+    }
+    sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(auth.user_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 /// Changes the stored group under its row lock, only while it is the version `read` that the change was worked out from
@@ -179,18 +364,12 @@ pub(crate) async fn update_locked<T>(
     change: impl FnOnce(&mut GroupData) -> AppResult<T>,
 ) -> AppResult<(GroupData, T)> {
     let mut tx = st.db.begin().await?;
-    let mut g = lock(&mut tx, auth, id).await?;
+    let (mut g, kept) = lock(&mut tx, st, auth, id).await?;
     if version(&g) != read {
         return Err(AppError::conflict("group_changed", GROUP_CHANGED));
     }
     let out = change(&mut g)?;
-    let sealed = crypto::encrypt(&group_key(auth), &aad(id), &serde_json::to_vec(&g).expect("group serialises"));
-    sqlx::query("UPDATE consolidation_groups SET sealed = $3, updated_at = now() WHERE id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(auth.user_id)
-        .bind(sealed)
-        .execute(&mut *tx)
-        .await?;
+    save(&mut tx, st, auth, id, &g, &kept).await?;
     tx.commit().await?;
     Ok((g, out))
 }
@@ -256,9 +435,10 @@ async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) ->
     // Checked and deleted under the row lock a Tax Group return is marked filed under (`update_locked`): one marked
     // filed meanwhile keeps the group.
     let mut tx = st.db.begin().await?;
-    let old = lock(&mut tx, &auth, id).await?;
+    let (old, _) = lock(&mut tx, &st, &auth, id).await?;
     protect_members(&st, &auth, id, &old.companies).await?;
     tax_group::filed_kept(&old)?;
+    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)

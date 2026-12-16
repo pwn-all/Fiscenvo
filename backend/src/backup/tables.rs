@@ -61,6 +61,9 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("fx_revaluations", "ledger"),
     ("filings", "tax"),
     ("vat_group_periods", "tax"),
+    // The Tax Groups it is or was in, with their returns marked filed: a restore keeps them as its own copies (its id in
+    // them the new company's, under a new group id), so its own returns keep its group periods.
+    ("tax_group_records", "tax"),
     ("disclosures", "tax"),
     ("tax_account_entries", "tax"),
     ("reminder_log", "tax"),
@@ -225,7 +228,10 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("oauth_clients", "OAuth clients of the server"),
     ("oauth_codes", "OAuth grants (secrets)"),
     ("oauth_refresh_tokens", "OAuth grants (secrets)"),
-    ("consolidation_groups", "a member's own groups across companies"),
+    (
+        "consolidation_groups",
+        "a member's own groups across companies (a Tax Group is kept by its companies, tax_group_records)",
+    ),
     ("messenger_updates", "messenger delivery queue"),
     ("plugin_packages", "shared by the server; an install is restored when this server has its package"),
     ("plugin_hooks", "plugins' inbound webhook secrets"),

@@ -284,6 +284,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     inbound::ROTATED,
     integrations::ROTATED,
     corporate_tax::ROTATED,
+    crate::tax_group::ROTATED,
     crate::recovery::ROTATED,
     projects::ROTATED,
     purchasing::ROTATED,

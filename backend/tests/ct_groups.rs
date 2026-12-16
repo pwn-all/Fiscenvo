@@ -2490,7 +2490,8 @@ async fn a_return_marked_filed_during_the_removal_keeps_the_group() {
     let mut hold = db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
     let id: uuid::Uuid = gid.parse().unwrap();
-    sqlx::query("SELECT 1 FROM consolidation_groups WHERE id = $1 FOR UPDATE")
+    // The group is kept by its companies (`tax_group_records`).
+    sqlx::query("SELECT 1 FROM tax_group_records WHERE group_id = $1 FOR UPDATE")
         .bind(id)
         .execute(&mut *hold)
         .await
@@ -2732,6 +2733,183 @@ async fn a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns
         "{}",
         vd["lines"]
     );
+    // Taken out, it keeps the group's years up to the last return filed with it; 2026 is its own.
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    assert!(!has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
+}
+
+/// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
+/// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
+/// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.
+/// A group defined before, still in its user's own copy, moves to its companies the next time that user opens it.
+#[tokio::test]
+async fn a_tax_group_outlives_its_creators_key() {
+    let Some((mut ceo, db)) = owner("ctg-keep").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+                     "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let r24 = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r24["disclosures"][0]["reference"], "VD-G-24");
+    let stored = |table: &'static str| {
+        let sql = format!(
+            "SELECT count(*) FROM {table} WHERE {} = $1::uuid",
+            if table == "tax_group_records" { "group_id" } else { "id" }
+        );
+        let db = db.clone();
+        let gid = gid.clone();
+        async move { sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(gid).fetch_one(&db).await.unwrap() }
+    };
+    assert_eq!((stored("tax_group_records").await, stored("consolidation_groups").await), (2, 0));
+
+    // Another owner of both companies works with the group.
+    let me = ceo.ok("GET", "/api/me", None).await["user"].clone();
+    let (uid, email) = (me["id"].as_str().unwrap().to_string(), me["email"].as_str().unwrap().to_string());
+    let mut coo = Browser::new(&ceo.app);
+    let coo_email = format!("coo-{}@falcon.ae", uuid::Uuid::now_v7());
+    coo.register("Omar", &coo_email, PW).await;
+    for c in [&p, &s] {
+        invite(&mut ceo, c, &mut coo, &coo_email, "admin").await;
+        let members = ceo.ok("GET", &format!("/api/companies/{c}/members"), None).await;
+        let omar = members["members"].as_array().unwrap().iter().find(|m| m["email"] == coo_email.as_str()).unwrap()
+            ["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ceo.ok(
+            "PUT",
+            &format!("/api/companies/{c}/members/{omar}/role"),
+            Some(json!({ "role": "owner", "password": PW })),
+        )
+        .await;
+    }
+    assert!(coo.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
+    assert_eq!(coo.ok("GET", &format!("{report}?start=2024-01-01"), None).await["disclosures"], r24["disclosures"]);
+
+    // The creator resets the password by email: a new key, the memberships given back by the other owner.
+    let token = fiscenvo::crypto::random_bytes::<32>();
+    sqlx::query("INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1, $2::uuid, now() + interval '1 hour')")
+        .bind(fiscenvo::crypto::sha256(&token).as_slice())
+        .bind(&uid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut fresh = Browser::new(&ceo.app);
+    let mut body = fresh.device();
+    body["token"] = json!(fiscenvo::crypto::b64u(&token));
+    body["new_password"] = json!("a new long passphrase");
+    let (status, res) = fresh.send(fresh.request("POST", "/api/auth/reset", &body.to_string(), false)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    fresh.enrol_totp(&email, "a new long passphrase").await;
+    for c in [&p, &s] {
+        coo.ok("POST", &format!("/api/companies/{c}/members/{uid}/regrant"), None).await;
+    }
+    let again = fresh.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!((&again["filed"], &again["result"]), (&r25["filed"], &r25["result"]));
+    assert_eq!(fresh.ok("GET", &format!("{report}?start=2024-01-01"), None).await["disclosures"], r24["disclosures"]);
+
+    // The same group as it was kept before, in the creator's own copy sealed with the creator's key: moved on opening.
+    let g = fresh
+        .ok("GET", "/api/groups", None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == gid.as_str())
+        .cloned();
+    let g = g.unwrap();
+    let legacy = json!({ "name": g["name"], "companies": g["companies"], "year_end_month": g["year_end_month"],
+                         "tax_group": g["tax_group"] });
+    let (salt, params, enc): (Vec<u8>, String, Vec<u8>) =
+        sqlx::query_as("SELECT kdf_salt, kdf_params, secret_key_enc FROM users WHERE id = $1::uuid")
+            .bind(&uid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let keys = fiscenvo::crypto::derive_password_keys(
+        "a new long passphrase",
+        &salt,
+        fiscenvo::crypto::KdfParams::decode(&params).unwrap(),
+    );
+    let user = uid.parse::<uuid::Uuid>().unwrap();
+    let secret = fiscenvo::crypto::decrypt(&keys.kek, &fiscenvo::auth::user_secret_aad(user), &enc).unwrap();
+    let key = fiscenvo::crypto::hkdf32(&secret, b"einvoicing", format!("consolidation-groups:{uid}").as_bytes());
+    let sealed = fiscenvo::crypto::encrypt(
+        &key,
+        format!("consolidation_groups:{gid}").as_bytes(),
+        legacy.to_string().as_bytes(),
+    );
+    sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1::uuid").bind(&gid).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO consolidation_groups (id, user_id, sealed) VALUES ($1::uuid, $2::uuid, $3)")
+        .bind(&gid)
+        .bind(&uid)
+        .bind(sealed)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(fresh.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
+    assert_eq!((stored("tax_group_records").await, stored("consolidation_groups").await), (2, 0));
+    assert_eq!(coo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"], r25["result"]);
+}
+
+/// A Subsidiary's loss of a Tax Group year stays with the group (CT Law Art. 42(6)): the Parent earns 1,000,000 and the
+/// Subsidiary loses 2,000,000 in 2025, the group's only year (it ends on 31 December 2025; its return, marked filed,
+/// carries a loss of 1,000,000). In 2026 the Subsidiary, on its own, earns 3,000,000 and pays 236,250, (3,000,000 -
+/// 375,000) x 9%, not 56,250 with its 2025 loss used again; the Parent, still a Taxable Person, takes the group's
+/// 1,000,000 (Art. 42(7)(a)) and uses 750,000 of it. A member's own return of a group year is not approved: the Parent
+/// files the group's (Art. 40(4)-(5)). With the group return not marked filed, the members are told.
+#[tokio::test]
+async fn a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses() {
+    let Some((mut ceo, _)) = owner("ctg-leave").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2025-03-31", "1010", "4000", "1000000", &p),
+        ("2025-03-31", "6300", "1010", "2000000", &s),
+        ("2026-03-31", "1010", "4000", "3000000", &s),
+        ("2026-03-31", "1010", "4000", "1000000", &p),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let own = |cid: &str, year: &str| format!("/api/companies/{cid}/filings/ct/{year}-01-01");
+    let figures = |f: &Value| {
+        ["/losses/available", "/losses/used", "/taxable_income", "/tax_due"]
+            .map(|x| f["ct"].pointer(x).and_then(Value::as_str).unwrap_or("-").to_string())
+    };
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["result"]["loss_created"], "1000000.00", "{}", r25["result"]);
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+
+    let s26 = ceo.ok("GET", &own(&s, "2026"), None).await;
+    assert_eq!(figures(&s26)[2..], ["3000000.00", "236250.00"], "{}", s26["ct"]);
+    assert!(["0", "0.00"].contains(&figures(&s26)[0].as_str()), "{}", s26["ct"]);
+    assert!(!has_check(&s26, "ct_tax_group_member") && !has_check(&s26, "ct_tax_group_not_filed"));
+    let p26 = ceo.ok("GET", &own(&p, "2026"), None).await;
+    assert_eq!(figures(&p26), ["1000000.00", "750000.00", "250000.00", "0.00"], "{}", p26["ct"]);
+
+    // The Subsidiary's own 2025 return is the group's year.
+    let s25 = own(&s, "2025");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{s25}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    assert!(has_check(&ceo.ok("GET", &s25, None).await, "ct_tax_group_member"));
+    let (status, err) = ceo.call("POST", &format!("{s25}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_member")), "{err}");
+
+    // The group return's filed mark taken back: the Parent has nothing of the group's to take out yet, and is told.
+    ceo.ok("DELETE", &format!("{report}/filed?start=2025-01-01"), None).await;
+    let p26 = ceo.ok("GET", &own(&p, "2026"), None).await;
+    assert!(has_check(&p26, "ct_tax_group_not_filed"), "{}", p26["checks"]);
+    assert_eq!(figures(&p26)[3], "56250.00", "{}", p26["ct"]);
 }
 
 /// A Tax Group's dates keep the returns it marked filed (they are what later periods replay from): a start after a filed
@@ -2887,7 +3065,7 @@ async fn a_return_marked_filed_while_the_dates_change_is_refused() {
                         "pre_grouping_losses": { s.clone(): "300000" } });
     let mut hold = db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
-    sqlx::query("SELECT 1 FROM consolidation_groups WHERE id = $1::uuid FOR UPDATE")
+    sqlx::query("SELECT 1 FROM tax_group_records WHERE group_id = $1::uuid FOR UPDATE")
         .bind(&gid)
         .execute(&mut *hold)
         .await
@@ -3851,11 +4029,11 @@ async fn renaming_the_group_cannot_undo_a_concurrent_tax_election() {
         "pre_grouping_losses":{sub.clone():"300000"},"realisation":choice});
     let rename = json!({"name":"New group name","companies":[parent,sub]});
     let mut held = db.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM consolidation_groups WHERE id=$1 FOR UPDATE")
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM tax_group_records WHERE group_id=$1 FOR UPDATE")
         .bind(id.parse::<uuid::Uuid>().unwrap())
-        .fetch_one(&mut *held)
+        .fetch_all(&mut *held)
         .await
-        .unwrap();
+        .unwrap()[0];
     let mut editor = ceo.clone();
     let update = tokio::spawn(async move { editor.ok("PUT", &tg, Some(definition)).await });
     common::wait_behind(&db, holder, 1).await;

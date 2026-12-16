@@ -2529,6 +2529,13 @@ What the computation includes:
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
   pre-grouping losses in the group's setup.
 
+  **Kept by the companies.** A Tax Group and its filed years are kept by every member company, in its backups, so a
+  password reset or the person who set it up leaving loses nothing: any owner of every member sees it under the
+  groups. A member's own Corporate Tax return of a group year cannot be approved (the parent files the group's
+  return). After the group ends, or a subsidiary is taken out, its later returns start from only its own unused
+  pre-grouping losses: its losses of the group years stay with the group, and the parent takes the group's remaining
+  losses when the group ends. Mark the group's last year filed first: until then the members' returns say so.
+
   **Adding a subsidiary.** In the Tax Group setup, choose a company you own, enter the qualifying ownership
   percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.
   Save these changes together. The new subsidiary enters the calculation from that period onward. Its

@@ -114,7 +114,8 @@ pub(super) fn shortage(
     };
     for s in books.invoices.iter().chain(invoice).filter(|s| moves_goods(s)) {
         let doc = &s.doc.input;
-        let Some(day) = parse_date(&doc.issue_date) else { continue };
+        // The day the goods physically left, as every excise event dates a sale (`stock_release_date`).
+        let Some(day) = parse_date(crate::invoices::stock_day(s)) else { continue };
         let loc = doc.location_id.unwrap_or(main);
         let returned = s.kind == "credit_note";
         let sales = crate::invoices::credits::references(s);
