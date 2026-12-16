@@ -1078,12 +1078,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     Some(result)
 }
 
-/// Runs one tool for the chat: the JSON for the model, an action card for a change, or — for a
-/// critical action that needs the user's confirmation — the prepared action instead of running it.
-/// Identical calls that keep failing: a model that repeats one is stopped instead of using up every step.
+/// One turn, including every provider round trip. A later turn can legitimately make
+/// another identical payment. Within a turn each write or confirmation happens once.
 #[derive(Default)]
 struct Repeats {
     failed: std::collections::HashMap<String, (u8, String)>,
+    writes: std::collections::HashMap<String, Value>,
 }
 
 impl Repeats {
@@ -1122,12 +1122,33 @@ async fn execute(
     autonomy: &str,
     repeats: &mut Repeats,
 ) -> (Value, Option<ChatAction>, Option<PendingAction>) {
-    let asked = input.clone();
-    let out = match plugins.iter().find(|p| p.name == name) {
+    let plugin = plugins.iter().find(|p| p.name == name);
+    // Plugins can perform writes without declaring which calls do so. Registered reads
+    // stay live so they can observe a change made earlier in this turn.
+    let write = plugin.is_some() || registry::find(name).is_some_and(|t| t.access >= Access::Write);
+    let mut asked = input.clone();
+    if matches!(name, "record_payment" | "apply_credit_note") {
+        stringify_numbers(&mut asked);
+        if let Ok(Some(amount)) = tool_amount(&asked) {
+            asked["amount"] = json!(amount.normalize().to_string());
+        }
+    }
+    asked.sort_all_objects();
+    let key = write.then(|| format!("{name} {asked}"));
+    if let Some(result) = key.as_ref().and_then(|k| repeats.writes.get(k)) {
+        return (result.clone(), None, None);
+    }
+    let out = match plugin {
         Some(tool) => (crate::plugins::run_ai_tool(st, ctx, tool, input).await, None, None),
         None => execute_once(st, ctx, name, input, autonomy).await,
     };
     repeats.note(name, &asked, &out.0);
+    if let Some(key) = key
+        && out.0.get("error").is_none()
+        && (plugin.is_some() || out.1.as_ref().is_some_and(|card| card.ok) || out.2.is_some())
+    {
+        repeats.writes.insert(key, out.0.clone());
+    }
     out
 }
 

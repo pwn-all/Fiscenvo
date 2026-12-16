@@ -125,6 +125,11 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
 
 ## In-app assistant: critical actions
 
+Within one chat turn, an identical successful write reuses its first result. Repetition never
+creates another action card or confirmation. Built-in reads run again. Plugin calls can change
+records, so identical successful plugin calls also reuse their first result. To record a second
+identical payment, request it in another message. Independent MCP calls remain separate requests.
+
 Settings → AI assistant → *Critical actions* (admins):
 
 - **Prepare only** — critical tools are not offered; the assistant drafts and tells you where to finish.
