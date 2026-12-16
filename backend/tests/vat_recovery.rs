@@ -2235,3 +2235,33 @@ async fn supplier_terms_do_not_clear_intended_cash() {
     assert_eq!(vat_box(&ret, "9").1, "0");
     assert_eq!(ret["vat"]["input_vat"]["cash_blocked_vat"], "6000.00");
 }
+
+#[tokio::test]
+async fn retention_keeps_the_cash_intention_until_paid() {
+    let Some((mut b, base)) = setup().await else { return };
+    let id = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-10",
+            "105000",
+            "5250",
+            "taxable",
+            json!({
+        "document_number":"S-1","due_date":"2027-03-31","intended_payment_method":"cash"}),
+        ),
+    )
+    .await;
+    let url = format!("{base}/expenses/{id}");
+    b.ok("POST", &format!("{url}/retention"), Some(json!({"amount":"10500","date":"2027-01-11"}))).await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(vat_box(&ret, "9").2, "0");
+    assert_eq!(balance(&mut b, &base, "1300", "2027-01-31").await, Decimal::ZERO);
+    b.ok(
+        "POST",
+        &format!("{url}/payments"),
+        Some(json!({"date":"2027-02-02","amount":"99750","method":"bank_transfer"})),
+    )
+    .await;
+    assert_eq!(balance(&mut b, &base, "1300", "2027-02-02").await, dec("5250"));
+}

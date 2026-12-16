@@ -731,7 +731,9 @@ impl ExpenseData {
             };
             return if cash { Decimal::ONE } else { Decimal::ZERO };
         }
-        let by = |p: &&BillPayment| day.is_none_or(|d| v::parse_date(&p.date).is_some_and(|x| x <= d));
+        // Retaining consideration or releasing it moves the liability. Neither pays the supplier.
+        let by =
+            |p: &&BillPayment| p.method != "retention" && day.is_none_or(|d| p.money_day().is_some_and(|x| x <= d));
         let intended = self.intended_payment_method.as_deref() == Some("cash");
         // Most bills have nothing in cash: `parts` asks this of every document, so skip adding up what it asks.
         if !intended && !self.paid().iter().filter(by).any(BillPayment::in_cash) {

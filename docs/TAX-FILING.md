@@ -335,6 +335,7 @@ evidence of the method of payment on request (Art. 4). It applies to supplies wi
 | ----------------------------- | ----------- |
 | A purchase paid when bought | Payment method *Cash* |
 | A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash*, including bills whose due date comes from supplier terms |
+| Retention | Withholding and releasing retention leave cash intent unchanged. The actual payment counts when made. |
 | An employee's purchase (an expense claim) | *Paid in cash* on the receipt (`paid_in_cash`), carried into the booked purchase |
 
 **The value and the limit (the app's reading, pending FTA guidance).** The decision compares the supply's *value*, and Decree-Law Art. 34(1) defines the value as "the
