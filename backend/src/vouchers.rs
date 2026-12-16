@@ -259,6 +259,59 @@ fn bill_payment(e: &StoredExpense, pid: Option<Uuid>) -> AppResult<Option<&expen
     p.map(Some).ok_or_else(|| AppError::conflict("not_paid", "Nothing was paid on this bill yet"))
 }
 
+fn voucher_locked() -> AppError {
+    AppError::conflict(
+        "voucher_locked",
+        "A numbered voucher records this payment. Reverse the purchase or remove the payment before issuing a corrected voucher",
+    )
+}
+
+/// A voucher is reprinted from the purchase. Preserve the evidence behind
+/// its number, including the bill balance after a part payment (CD 74/2023
+/// Arts. 2 and 4). Removing the numbered payment retires its number.
+pub(crate) fn keep_purchase(before: &expenses::ExpenseData, after: &expenses::ExpenseData) -> AppResult<()> {
+    let immediate = before.voucher.is_some();
+    if !immediate && !before.paid().iter().any(|p| p.voucher.is_some()) {
+        return Ok(());
+    }
+    let reference = |d: &expenses::ExpenseData| d.document_number.clone().unwrap_or_else(|| d.description.clone());
+    if before.credit_note != after.credit_note
+        || before.supplier_name != after.supplier_name
+        || before.supplier_trn != after.supplier_trn
+        || before.currency != after.currency
+        || before.date != after.date
+        || reference(before) != reference(after)
+        || before.fx() != after.fx()
+        || before.gross() != after.gross()
+        || before.due_date.is_some() != after.due_date.is_some()
+        || (immediate
+            && (before.paid_date() != after.paid_date()
+                || before.payment_method != after.payment_method
+                || crate::bank::to_supplier(before) != crate::bank::to_supplier(after)))
+    {
+        return Err(voucher_locked());
+    }
+    let balances = |d: &expenses::ExpenseData| {
+        let mut applied = Decimal::ZERO;
+        let mut issued = std::collections::BTreeMap::new();
+        for p in d.paid() {
+            applied += p.amount;
+            if let Some(number) = &p.voucher {
+                issued.insert(
+                    number.clone(),
+                    (p.id, p.date.clone(), p.method.clone(), p.reference.clone(), p.cheque, p.amount, applied),
+                );
+            }
+        }
+        issued
+    };
+    let next = balances(after);
+    if balances(before).iter().any(|(number, proof)| next.get(number).is_some_and(|p| p != proof)) {
+        return Err(voucher_locked());
+    }
+    Ok(())
+}
+
 /// `GET …/expenses/{id}/voucher[?payment_id=]`: the payment voucher of a bill's payment or of a purchase paid when
 /// bought (a receipt voucher for a supplier's refund on its credit note), numbered the first time.
 async fn expense_voucher(
@@ -272,7 +325,10 @@ async fn expense_voucher(
         return Err(AppError::conflict("not_posted", "This purchase is not in the books"));
     }
     let p = bill_payment(&e, q.payment_id)?.cloned();
-    if p.is_none() && e.data.paid_date().is_none_or(|d| d > invoices::today()) {
+    if p.is_none()
+        && (e.data.paid_date().is_none_or(|d| d > invoices::today())
+            || (e.data.payment_method.as_deref() == Some("employee") && e.data.paid_at.is_none()))
+    {
         return Err(AppError::conflict("not_paid", "This purchase is not paid yet"));
     }
     let receipt = e.data.credit_note;
@@ -281,12 +337,20 @@ async fn expense_voucher(
         None => e.data.voucher.clone(),
     };
     let number = match stored {
+        Some(n) if !n.starts_with(if receipt { "RV-" } else { "PV-" }) => return Err(voucher_locked()),
         Some(n) => n,
         None => {
             let mut tx = ctx.begin(&st.db).await?;
             let number = next_number(&mut tx, &ctx, receipt).await?;
             let (pid, n) = (p.as_ref().map(|p| p.id), number.clone());
-            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |_, d| {
+            let version = e.updated_at;
+            expenses::change_settlement(&st, &mut tx, &ctx, id, false, move |current, d| {
+                if current.updated_at != version || !current.booked() {
+                    return Err(AppError::conflict(
+                        "expense_changed",
+                        "The purchase changed before the voucher was numbered. Reload it",
+                    ));
+                }
                 match pid {
                     Some(pid) => {
                         let list = d.payments.get_or_insert_with(Vec::new);

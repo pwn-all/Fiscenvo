@@ -907,7 +907,9 @@ already refunded stays unmatched in the Stripe balance account for you to review
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
 number (RV-00001, RV-00002…) the first time it is printed and keeps it; a credit note's refund gives a payment voucher
 (PV). A bill's payment or a purchase paid when bought gives a payment voucher from the purchase. One bank line or one
-cheque that paid several invoices is one receipt. The customer portal lists the receipts issued.
+cheque that paid several invoices is one receipt. The customer portal lists the receipts issued. To correct
+a numbered purchase voucher, reverse and replace the purchase or remove and record the payment again.
+The corrected voucher receives its own number.
 
 **Total in words.** Under **Settings → Company**, tick **Print the total in words** to print each invoice's, credit
 note's, quote's and order's total in English and Arabic below its totals ("… Dirhams and … Fils Only", «فقط … لا

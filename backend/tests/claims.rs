@@ -279,13 +279,22 @@ async fn expense_claims_end_to_end() {
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::ZERO, "nothing owed any more");
     let cash = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-12-01&to=2026-12-31&basis=cash"), None).await;
     assert_eq!(num(&cash["operating_expenses"]), Decimal::new(1296250, 2), "cash basis: costs on the day reimbursed");
+    let voucher = format!("{base}/expenses/{}/voucher?format=json", id(office));
+    let proof = ceo.ok("GET", &voucher, None).await;
+    assert!(proof["number"].as_str().unwrap().starts_with("PV-"));
     // Undoing the match owes it again; matching again settles it.
     omar.ok("POST", &format!("{bank}/transactions/{}/reset", line("T1")), None).await;
     assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "approved");
+    assert_eq!(ceo.call("GET", &voucher, None).await.0, StatusCode::CONFLICT);
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-12-31"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(1296750, 2));
     omar.ok("POST", &format!("{bank}/transactions/{}/match", line("T1")), Some(claim_link)).await;
     assert_eq!(lina.ok("GET", &format!("{claims}/{c1_id}"), None).await["status"], "reimbursed");
+    assert_ne!(
+        ceo.ok("GET", &voucher, None).await["number"],
+        proof["number"],
+        "the cancelled voucher number is retired"
+    );
 
     // --- Reimbursed with a payroll run, outside the WPS file -------------------------------------------
     omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;

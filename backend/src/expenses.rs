@@ -2175,6 +2175,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
     // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
     data.voucher = e.data.voucher.clone();
+    crate::vouchers::keep_purchase(&e.data, &data)?;
     let office = |d: &ExpenseData| d.supplier_office.as_ref().map(|o| v::fold(&o.label)).unwrap_or_default();
     if !same_supplier {
         let all = crate::suppliers::load_all(&st, &ctx).await?;
@@ -2480,11 +2481,13 @@ pub(crate) async fn set_paid_tx(
     .await?
     .ok_or_else(AppError::not_found)?;
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
+    let before = data.clone();
     (data.paid_at, data.payment_method, data.paid_account) = (paid.at, paid.method, paid.account);
     // A planned date restored by an undo is a bill's due date again, never a payment by the date passing.
     if data.payments.is_some() {
         data.plan_as_bill(crate::invoices::today());
     }
+    crate::vouchers::keep_purchase(&before, &data)?;
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
@@ -2603,6 +2606,7 @@ pub(crate) async fn change_settlement(
     let before = load_locked(&mut *tx, ctx, id, undo).await?;
     let mut after = before.clone();
     f(&before, &mut after.data)?;
+    crate::vouchers::keep_purchase(&before.data, &after.data)?;
     if after.open_balance() < Decimal::ZERO {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }

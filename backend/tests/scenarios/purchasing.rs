@@ -357,6 +357,61 @@ async fn applied_supplier_credit_keeps_its_rate_and_both_references() {
 }
 
 #[tokio::test]
+async fn numbered_purchase_vouchers_keep_the_payment_they_prove() {
+    let Some(mut co) = Co::start("Maha", profile("Stationery LLC", "القرطاسية", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let input = json!({"date":"2026-03-03","description":"Office supplies","supplier_name":"Depot","category":"office",
+        "currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope","payment_method":"cash"});
+    let bought = u.post(&format!("{base}/expenses"), input.clone()).await;
+    let path = format!("{base}/expenses/{}", id(&bought));
+    let voucher = format!("{path}/voucher?format=json");
+    let proof = u.get(&voucher).await;
+    assert_eq!(proof["number"], "PV-00001");
+    for changes in [
+        json!({"credit_note":true,"net_amount":"50"}),
+        json!({"supplier_name":"Different"}),
+        json!({"paid_at":"2026-03-04"}),
+        json!({"payment_method":"bank_transfer"}),
+    ] {
+        let mut next = input.clone();
+        next.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        let err = u.fails(axum::http::StatusCode::CONFLICT, "PUT", &path, Some(next)).await;
+        assert_eq!(err["error"], "voucher_locked");
+    }
+    let mut memo = input.clone();
+    memo["notes"] = json!("Checked");
+    u.put(&path, memo).await;
+    assert_eq!(u.get(&voucher).await, proof);
+    let mut replacement = input.clone();
+    replacement["credit_note"] = json!(true);
+    replacement["net_amount"] = json!("50");
+    let reversed = u.post(&format!("{path}/reverse"), json!({"replacement":replacement})).await;
+    let fresh = u.get(&format!("{base}/expenses/{}/voucher?format=json", id(&reversed["replacement"]))).await;
+    assert_eq!((fresh["number"].as_str(), d(&fresh["amount"])), (Some("RV-00001"), dec("50")));
+    let mut delayed = input;
+    delayed["payment_method"] = json!("bank_transfer");
+    delayed["due_date"] = json!("2026-03-12");
+    let bill = u.post(&format!("{base}/expenses"), delayed).await;
+    let path = format!("{base}/expenses/{}", id(&bill));
+    for n in ["20", "30"] {
+        u.post(&format!("{path}/payments"), json!({"amount":n,"date":"2026-03-05","method":"cash"})).await;
+    }
+    let printed = u.get(&format!("{path}/voucher?format=json")).await;
+    assert_eq!(d(&printed["documents"][0]["balance"]), dec("50"));
+    let mut changed = u.get(&path).await;
+    changed["net_amount"] = json!("150");
+    u.fails(axum::http::StatusCode::CONFLICT, "PUT", &path, Some(changed.clone())).await;
+    let first = format!("{path}/payments/{}", id(&changed["payments"][0]));
+    u.fails(axum::http::StatusCode::CONFLICT, "DELETE", &first, None).await;
+    u.ok("DELETE", &format!("{path}/payments/{}", id(&changed["payments"][1])), None).await;
+    u.ok("DELETE", &first, None).await;
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

@@ -1046,7 +1046,7 @@ async fn settle(
         .await?;
         // Expenses in the trash too, so restoring one brings back the right payment date.
         let booked = sqlx::query(
-            "SELECT e.id, e.data FROM expense_claim_receipts r JOIN expenses e ON e.id = r.expense_id WHERE r.claim_id = $1",
+            "SELECT e.id, e.data FROM expense_claim_receipts r JOIN expenses e ON e.id = r.expense_id WHERE r.claim_id = $1 ORDER BY e.id FOR UPDATE OF e",
         )
         .bind(id)
         .fetch_all(&mut *conn)
@@ -1054,7 +1054,13 @@ async fn settle(
         for e in booked {
             let eid: Uuid = e.get("id");
             let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", eid, e.get::<Vec<u8>, _>("data").as_slice())?;
-            data.paid_at = paid.map(|p| p.date.clone());
+            let date = paid.map(|p| p.date.clone());
+            // Undoing a reimbursement retires its voucher just like deleting a payment.
+            let retired = data.paid_at != date && data.voucher.take().is_some();
+            data.paid_at = date;
+            if retired {
+                crate::revisions::track(&mut *conn, ctx, "expenses", eid, &data).await?;
+            }
             let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", eid, &data).await?;
             sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
                 .bind(eid)
