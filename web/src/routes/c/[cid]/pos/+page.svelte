@@ -657,7 +657,7 @@
 	let refundMethod = $state<'cash' | 'card' | 'loyalty'>('cash');
 	// A sale to a named customer can be paid back as points when the shop runs them.
 	const refundMethods = $derived<('cash' | 'card' | 'loyalty')[]>(
-		pos?.settings.loyalty && sale?.document.customer_id && sale.document.customer_id !== pos.settings.walk_in_customer_id ? ['cash', 'card', 'loyalty'] : ['cash', 'card']
+		pos?.settings.loyalty && sale?.document.currency === 'AED' && sale.document.customer_id && sale.document.customer_id !== pos.settings.walk_in_customer_id ? ['cash', 'card', 'loyalty'] : ['cash', 'card']
 	);
 	let refundReason = $state('');
 	let refundError = $state('');
@@ -714,6 +714,7 @@
 		refundError = '';
 		try {
 			sale = await get<Receipt>(id ? `${base}/sales/${id}` : `${base}/sales?number=${encodeURIComponent(refundNo.trim())}`);
+			refundMethod = 'cash';
 			back = sale.document.lines.map(() => '');
 		} catch (e) {
 			refundError = e instanceof ApiError && e.status === 404 ? t('pos.no_receipt') : errorText(e);
@@ -1109,7 +1110,7 @@
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />
-			{#if customer && points && Number(points.points) > 0}
+			{#if cur === 'AED' && customer && points && Number(points.points) > 0}
 				<Field id="pay-points" label={t('loy.pay_with', { points: points.points, worth: money(points.worth, cur) })} bind:value={usePoints} inputmode="decimal" dir="ltr" placeholder="0.00" hint={t('loy.pay_hint')} />
 			{/if}
 		</div>

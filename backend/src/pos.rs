@@ -2463,7 +2463,7 @@ async fn refund(
     if req.lines.is_empty() || req.lines.len() > 200 {
         e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
     }
-    if !TENDERS.contains(&req.method.as_str()) {
+    if !TENDERS.contains(&req.method.as_str()) || (req.method == "loyalty" && orig.doc.input.currency != "AED") {
         e.add("method", "invalid");
     }
     e.opt_text("reason", &req.reason, 500);

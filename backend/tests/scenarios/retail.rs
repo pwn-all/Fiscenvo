@@ -194,6 +194,26 @@ async fn split_refunds_return_every_fils_on_large_quantities() {
     assert_eq!(t.get("4000"), Decimal::ZERO);
 }
 
+#[tokio::test]
+async fn foreign_returns_cannot_be_paid_in_dirham_points() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(&format!("{base}/pos/settings"),json!({"prefix":"POS-","cashier_max_discount":"0","cashier_refunds":true,
+        "currencies":[{"code":"USD","rate":"3.6725","date":today().to_string()}],"loyalty":{"earn":"1","value":"0.05"}})).await;
+    sale["currency"] = json!("USD");
+    let paid = u.post(&format!("{base}/pos/sales"), sale).await;
+    let url = format!("{base}/pos/sales/{}/refund", id(&paid["document"]));
+    for preview in [true, false] {
+        let r = json!({"preview":preview,"method":"loyalty","lines":[{"line":0,"quantity":"1"}]});
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &url, Some(r)).await;
+        assert_eq!(err["fields"]["method"], "invalid");
+    }
+    let back = u.post(&url, json!({"method":"cash","lines":[{"line":0,"quantity":"1"}]})).await;
+    assert_eq!(back["document"]["currency"], "USD");
+    assert_eq!(d(&back["tenders"][0]["amount"]), d(&paid["document"]["totals"]["tax_inclusive"]));
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];

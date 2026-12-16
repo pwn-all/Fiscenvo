@@ -361,7 +361,8 @@ With one installed, the payment window offers its terminals, and **Card recorded
 ## Loyalty points
 
 Shops can run loyalty points (B155, *POS settings → Loyalty points*: `loyalty: { earn, value, expiry_months? }`).
-A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
+Points apply to AED sales and refunds only. A foreign-currency return is paid back in its own currency
+by cash or card. A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
 down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
 customer neither earns nor pays with points, nor does an offline sale (points are checked online, `422 payments:
 invalid`); spending more than the customer has is `422 payments: loyalty_balance`, checked under a lock of the
@@ -525,7 +526,7 @@ type SaleIn = {
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
   notes?: string;
 };
-type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card'; reason?: string;
+type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card' | 'loyalty'; reason?: string;
   terminal?: { operation: string };   // a card refund approved on a terminal (`/pos/terminal/refund`)
   session_id?: string;                // original refund session
   client_id?: string;                 // the till's id for this refund, the same on every retry
