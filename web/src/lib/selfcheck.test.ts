@@ -2679,3 +2679,14 @@ test('Tax Group: a member row adds up to its contribution, participations and do
 	assert.deepEqual(row('1000.10', '50.00', '20.00', '970.10'), { removed: '-30.00', adjustments: '0.00' });
 	assert.deepEqual(row('-500.00', '0.00', '120.00', '0.01'), { removed: '120.00', adjustments: '380.01' });
 });
+
+import { wirePath } from './device.ts';
+
+test('A request is signed with the path and query as fetch sends them', () => {
+	// `encodeURIComponent` leaves `'` (and `(`, `)`, `*`, `!`, `~`), which fetch encodes in a query: the server would see
+	// another message than the one signed, end the session and report it as stolen.
+	const q = `/api/companies/c1/pos/customers?q=${encodeURIComponent("D'Souza (Dubai)")}`;
+	assert.equal(wirePath(q, 'https://books.example.ae'), '/api/companies/c1/pos/customers?q=D%27Souza%20(Dubai)');
+	assert.equal(wirePath('/api/me', 'http://localhost:23456'), '/api/me');
+	assert.equal(wirePath('/api/x?a=1&b=%2F', 'http://localhost'), '/api/x?a=1&b=%2F', 'what is encoded stays as it is');
+});

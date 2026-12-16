@@ -69,6 +69,9 @@ async fn full_business_and_security_flow() {
     let unsigned = ceo.request("GET", "/api/me", "", false);
     assert_eq!(ceo.send(unsigned).await.0, StatusCode::UNAUTHORIZED);
     ceo.ok("GET", "/api/me", None).await;
+    // A query as browsers send it (`'` percent-encoded), signed as sent: the session stays.
+    ceo.ok("GET", "/api/me?q=D%27Souza%20(Dubai)", None).await;
+    ceo.ok("GET", "/api/me", None).await;
 
     // --- Company creation with validation ------------------------------------------------------
     let mut bad = company_profile();

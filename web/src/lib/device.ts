@@ -100,3 +100,10 @@ export function fingerprint(): Promise<string> {
 	);
 	return fp;
 }
+
+/** The path and query as the request line carries them, which is what the server checks the signature against:
+ * `fetch` percent-encodes characters such as `'` that `encodeURIComponent` leaves in a query (`D'Souza`). */
+export function wirePath(path: string, origin: string): string {
+	const url = new URL(path, origin);
+	return url.pathname + url.search;
+}

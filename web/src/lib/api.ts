@@ -1,6 +1,6 @@
 // Signed fetch wrapper for the Fiscenvo API (see docs/API.md, "Session security").
 import { goto } from '$app/navigation';
-import { fingerprint, sha256hex, signMessage } from './device';
+import { fingerprint, sha256hex, signMessage, wirePath } from './device';
 
 export class ApiError extends Error {
 	status: number;
@@ -44,6 +44,7 @@ function learnClock(res: Response): boolean {
 }
 
 async function request(method: string, path: string, body?: unknown, retried = false): Promise<Response> {
+	path = wirePath(path, location.origin);
 	const text = body === undefined ? '' : JSON.stringify(body);
 	const ts = Math.round(Date.now() + clockOffset).toString();
 	const headers: Record<string, string> = { 'X-Einv-Fp': await fingerprint() };
