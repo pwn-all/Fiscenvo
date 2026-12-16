@@ -303,6 +303,19 @@ async fn sample_backup(b: &mut Browser) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn register_retention_survives_a_restore() {
+    let Some((_, mut owner)) = backup_owner().await else { return };
+    let base = new_company(&mut owner, "Oasis LLC").await;
+    let policy = json!({"jurisdiction":"mainland","dissolved_on":"2025-12-31","retention_days":3000});
+    owner.ok("PUT", &format!("{base}/registers/settings"), Some(policy.clone())).await;
+    let parts: Vec<_> = export(&mut owner, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let target = new_company(&mut owner, "Restored Oasis LLC").await;
+    let done = restore(&mut owner, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored");
+    assert_eq!(owner.ok("GET", &format!("{target}/registers/settings"), None).await, policy);
+}
+
+#[tokio::test]
 async fn restore_excludes_postings_and_invalidates_old_period_checks() {
     let Some((db, mut ceo)) = backup_owner().await else { return };
     let parts = sample_backup(&mut ceo).await;

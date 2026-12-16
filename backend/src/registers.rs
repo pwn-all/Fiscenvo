@@ -2,8 +2,8 @@
 //!
 //! Art. 5: a beneficial owner is a natural person who owns 25% or more, through a chain of legal persons,
 //! or who controls the company by other means; if nobody is identified, the senior manager is the owner.
-//! Art. 8 and Art. 10: each register is updated within 15 days. Art. 11(8): keep the records at least five
-//! years. Art. 3: financial free zones (DIFC, ADGM) and companies wholly owned by the government are
+//! Arts. 8 and 10 require updates within 15 days. Art. 11(8) requires at least five years of retention after
+//! dissolution or liquidation. Art. 3: financial free zones and companies wholly owned by the government are
 //! outside the filing reminder. Corporate Tax Art. 39: tax losses continue when the same persons keep 50%.
 
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use crate::{AppState, rfc3339};
 
 const BO_MIN: i64 = 25;
 const CONTINUITY_MIN: i64 = 50;
-/// Art. 11(8): five years.
+/// A longer company policy can extend the statutory five calendar years.
 const DEFAULT_RETENTION: i32 = 1825;
 /// Arts. 8, 10 and 15: tell the registrar within 15 days of the change.
 const FILING_DAYS: i64 = 15;
@@ -233,16 +233,22 @@ fn check_people(people: &[Person], e: &mut Errors, path: &str, top: bool) {
 struct Settings {
     jurisdiction: String,
     retention_days: i32,
+    dissolved_on: Option<String>,
 }
 
-async fn settings_of(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
-    let row = sqlx::query("SELECT jurisdiction, retention_days FROM register_settings WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_optional(&st.db)
-        .await?;
+async fn settings_of(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let row =
+        sqlx::query("SELECT jurisdiction, retention_days, dissolved_on FROM register_settings WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_optional(db)
+            .await?;
     Ok(match row {
-        Some(r) => Settings { jurisdiction: r.get("jurisdiction"), retention_days: r.get("retention_days") },
-        None => Settings { jurisdiction: "mainland".into(), retention_days: DEFAULT_RETENTION },
+        Some(r) => Settings {
+            jurisdiction: r.get("jurisdiction"),
+            retention_days: r.get("retention_days"),
+            dissolved_on: r.get::<Option<Date>, _>("dissolved_on").map(|day| day.to_string()),
+        },
+        None => Settings { jurisdiction: "mainland".into(), retention_days: DEFAULT_RETENTION, dissolved_on: None },
     })
 }
 
@@ -251,16 +257,38 @@ async fn settings_of(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
 struct SettingsIn {
     jurisdiction: String,
     retention_days: Option<i32>,
+    dissolved_on: Option<String>,
 }
 
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(req): Input<SettingsIn>,
+    v::Patch(req, cleared): v::Patch<SettingsIn>,
 ) -> AppResult<Json<Settings>> {
     ctx.require(Role::Admin)?;
     let jurisdiction = req.jurisdiction.trim().to_ascii_lowercase();
-    let days = req.retention_days.unwrap_or(DEFAULT_RETENTION);
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let old = settings_of(&mut *tx, &ctx).await?;
+    let days = req.retention_days.unwrap_or(old.retention_days);
+    let end = if cleared.iter().any(|k| k == "dissolved_on") {
+        None
+    } else {
+        req.dissolved_on
+            .or(old.dissolved_on)
+            .map(|s| v::parse_date(&s).ok_or_else(|| AppError::field("dissolved_on", "invalid_date")))
+            .transpose()?
+    };
+    if let Some(end) = end {
+        let later: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM registers WHERE company_id = $1 AND effective_on > $2)")
+                .bind(ctx.id)
+                .bind(end)
+                .fetch_one(&mut *tx)
+                .await?;
+        if later || end > crate::invoices::today() {
+            return Err(AppError::field("dissolved_on", "out_of_range"));
+        }
+    }
     let mut e = Errors::default();
     if !matches!(jurisdiction.as_str(), "mainland" | "difc" | "adgm" | "financial_free_zone" | "ffz" | "government") {
         e.add("jurisdiction", "invalid");
@@ -271,21 +299,25 @@ async fn put_settings(
     }
     e.finish()?;
     sqlx::query(
-        "INSERT INTO register_settings (company_id, jurisdiction, retention_days) VALUES ($1, $2, $3) \
-         ON CONFLICT (company_id) DO UPDATE SET jurisdiction = EXCLUDED.jurisdiction, retention_days = EXCLUDED.retention_days",
+        "INSERT INTO register_settings (company_id, jurisdiction, retention_days, dissolved_on) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (company_id) DO UPDATE SET jurisdiction = EXCLUDED.jurisdiction, \
+         retention_days = EXCLUDED.retention_days, dissolved_on = EXCLUDED.dissolved_on",
     )
     .bind(ctx.id)
     .bind(&jurisdiction)
     .bind(days)
-    .execute(&st.db)
+    .bind(end)
+    .execute(&mut *tx)
     .await?;
-    ctx.audit(&st.db, "register.settings", json!({ "jurisdiction": jurisdiction })).await;
-    Ok(Json(Settings { jurisdiction, retention_days: days }))
+    ctx.audit_tx(&mut tx, "register.settings", json!({ "jurisdiction": jurisdiction, "dissolved": end.is_some() }))
+        .await?;
+    tx.commit().await?;
+    Ok(Json(Settings { jurisdiction, retention_days: days, dissolved_on: end.map(|d| d.to_string()) }))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
     ctx.require(Role::Admin)?;
-    Ok(Json(settings_of(&st, &ctx).await?))
+    Ok(Json(settings_of(&st.db, &ctx).await?))
 }
 
 struct Held {
@@ -406,9 +438,12 @@ async fn save_shareholders(
     check_people(&req.people, &mut e, "people", true);
     e.finish()?;
     let (bos, warn) = beneficial(&req.people);
-    let cfg = settings_of(&st, &ctx).await?;
     // The company row is held, so a double submit cannot add the same register twice.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let cfg = settings_of(&mut *tx, &ctx).await?;
+    if cfg.dissolved_on.as_deref().and_then(v::parse_date).is_some_and(|end| day > end) {
+        return Err(AppError::field("effective_on", "out_of_range"));
+    }
     // A change dated before a later one is history: it ends where the later change starts, and the rows in force on
     // its day end there.
     let until: Option<Date> = sqlx::query_scalar(
@@ -476,28 +511,41 @@ async fn remove(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
-    let cfg = settings_of(&st, &ctx).await?;
-    let created: Option<OffsetDateTime> = sqlx::query_scalar(
-        "SELECT created_at FROM registers WHERE id = $1 AND company_id = $2 AND kind = 'shareholder'",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .fetch_optional(&st.db)
-    .await?;
-    let created = created.ok_or_else(AppError::not_found)?;
-    let until = created + Duration::days(i64::from(cfg.retention_days.max(DEFAULT_RETENTION)));
-    if OffsetDateTime::now_utc() < until {
+    // Saving a new register or changing retention takes the same lock.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let cfg = settings_of(&mut *tx, &ctx).await?;
+    let ended: Option<Date> =
+        sqlx::query_scalar("SELECT ended_on FROM registers WHERE id = $1 AND company_id = $2 AND kind = 'shareholder'")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    // Articles 8, 10, 11(8) and 15: the current register stays. The clock
+    // for superseded entries starts at dissolution or liquidation.
+    let until = cfg
+        .dissolved_on
+        .as_deref()
+        .and_then(v::parse_date)
+        .filter(|start| ended.is_some_and(|end| end <= *start))
+        .and_then(|start| {
+            let statutory = crate::sales::add_months(start, 60)?;
+            let policy = start.checked_add(Duration::days(i64::from(cfg.retention_days)))?;
+            Some(statutory.max(policy))
+        });
+    if until.is_none_or(|last| crate::invoices::today() <= last) {
         return Err(AppError::conflict(
             "register_retained",
-            format!("This register entry is kept until {}", until.date()),
+            "The register is active or its post-dissolution retention period has not ended",
         ));
     }
     sqlx::query("DELETE FROM registers WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
-    ctx.audit(&st.db, "register.deleted", json!({ "register_id": id })).await;
+    ctx.audit_tx(&mut tx, "register.deleted", json!({ "register_id": id })).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

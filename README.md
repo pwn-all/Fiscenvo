@@ -630,6 +630,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   records made by API tokens or members below accountant; an optional AML profile for dealers in precious
   metals and stones and for real-estate brokers (AED 55,000 cash threshold, linked payments, cases); and
   local sanctions screening against a list the company loads ([details](docs/COMPLIANCE.md#registers-review-aml-sanctions-and-uae-pass)).
+- Ownership registers preserve current entries and keep history for at least five years after dissolution or liquidation.
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read

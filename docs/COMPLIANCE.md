@@ -285,9 +285,14 @@ goes to the person represented (Article 10(2)-(3)). The company's own shareholde
 legal person add up to at most 100% (the rest identifies nobody). The register warns when there is nobody to list.
 
 A change creates a task due 15 days later (Articles 8(1), 10(1) and 15(2)), except for DIFC, ADGM and other financial
-free zones and companies wholly owned by government (Article 3(2)). A register row cannot be deleted within 1,825
-days of entering it, or a longer period an admin sets (Articles 11(8) and 15(1)): a mistake is corrected by saving
-the register again on the same date, which supersedes it and keeps it in the history.
+free zones and companies wholly owned by government (Article 3(2)). Correct mistakes by saving
+the register again on the same date. The new version supersedes the earlier one and keeps the history.
+
+The current register stays. Even a superseded row cannot be deleted until an admin records
+the date of dissolution or liquidation. Keep it through the fifth calendar anniversary of that
+date, or through the company's longer retention period (Articles 11(8) and 15(1)). The date
+cannot be in the future or precede a register change. Clear a mistaken date before recording
+a later change. No existing company is assumed to have dissolved.
 
 Export: the current register, or the register as of a date (the rows that had started on that day and had not yet
 ended), as a spreadsheet or a PDF, in English or Arabic (`lang=ar`; the PDF uses the report font, which draws Arabic
@@ -413,10 +418,10 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET/PUT | `/registers/settings` | `{jurisdiction: "mainland"\|"difc"\|"adgm"\|"financial_free_zone"\|"government", retention_days?: 1825..36500}` | `{jurisdiction, retention_days}` |
+| GET/PUT | `/registers/settings` | `{jurisdiction: "mainland"\|"difc"\|"adgm"\|"financial_free_zone"\|"government", retention_days?: 1825..36500, dissolved_on?: date or null}` | `{jurisdiction, retention_days, dissolved_on}`. Omission preserves the period and date. Use null to clear a date. |
 | GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (`as_of` absent: the latest register) |
 | PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, filing}` (`422 people: percent_total`) |
-| DELETE | `/registers/shareholders/:id` | – | `204` (`409 register_retained` within the retention period) |
+| DELETE | `/registers/shareholders/:id` | – | `204` for expired history only. `409 register_retained` for current entries, active companies or unexpired retention. |
 | GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior"}], warn, as_of}` |
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |

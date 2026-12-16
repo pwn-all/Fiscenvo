@@ -83,6 +83,65 @@ async fn raw(b: &Browser, path: &str) -> (StatusCode, String, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn ownership_is_kept_until_after_dissolution() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = user(&app, "Nora", &format!("holders-{run}@books.test")).await;
+    let cid = company(&mut b, "Oasis LLC").await;
+    let base = format!("/api/companies/{cid}/registers");
+    let holders = format!("{base}/shareholders");
+    let settings = format!("{base}/settings");
+    let row = |date: &str, name: &str| json!({"effective_on":date,"people":[person(name,"natural","100")]});
+    b.ok("PUT", &holders, Some(row("2000-01-01", "A"))).await;
+    let old = b.ok("GET", &holders, None).await["people"][0]["id"].as_str().unwrap().to_string();
+    let path = format!("{holders}/{old}");
+    sqlx::query("UPDATE registers SET created_at='2000-01-01' WHERE id=$1::uuid")
+        .bind(&old)
+        .execute(&db)
+        .await
+        .unwrap();
+    let retained = async |b: &mut Browser| {
+        let (status, response) = b.call("DELETE", &path, None).await;
+        assert_eq!((status, err(&response)), (StatusCode::CONFLICT, Some("register_retained")));
+    };
+    retained(&mut b).await; // still active
+    b.ok("PUT", &holders, Some(row("2001-02-01", "B"))).await;
+    retained(&mut b).await; // history of a company still in business
+    let policy = |day: &str, days: i32| json!({"jurisdiction":"mainland","dissolved_on":day,"retention_days":days});
+    let today = fiscenvo::invoices::today();
+    // 1,825 days can end before five calendar years.
+    b.ok("PUT", &settings, Some(policy(&(today - Duration::days(1825)).to_string(), 1825))).await;
+    retained(&mut b).await;
+    for bad in ["1999-12-31".to_string(), today.next_day().unwrap().to_string()] {
+        let (status, r) = b.call("PUT", &settings, Some(policy(&bad, 1825))).await;
+        assert_eq!(
+            (status, r["fields"]["dissolved_on"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+        );
+    }
+    b.ok("PUT", &settings, Some(policy("2002-01-01", 36500))).await;
+    let (status, r) = b.call("PUT", &holders, Some(row("2003-01-01", "C"))).await;
+    assert_eq!(
+        (status, r["fields"]["effective_on"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    retained(&mut b).await;
+    let saved = b.ok("PUT", &settings, Some(json!({"jurisdiction":"mainland"}))).await;
+    assert_eq!(saved["retention_days"], 36500);
+    assert_eq!(saved["dissolved_on"], "2002-01-01");
+    let cleared = b.ok("PUT", &settings, Some(json!({"jurisdiction":"mainland","dissolved_on":null}))).await;
+    assert!(cleared["dissolved_on"].is_null());
+    retained(&mut b).await;
+    let anniversary = today
+        .replace_year(today.year() - 5)
+        .unwrap_or_else(|_| today.next_day().unwrap().replace_year(today.year() - 5).unwrap());
+    b.ok("PUT", &settings, Some(policy(&anniversary.to_string(), 1825))).await;
+    retained(&mut b).await;
+    b.ok("PUT", &settings, Some(policy(&anniversary.previous_day().unwrap().to_string(), 1825))).await;
+    assert_eq!(b.call("DELETE", &path, None).await.0, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn registers_chain_history_boundaries_and_roles() {
     let Some((_db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -278,16 +337,16 @@ async fn registers_chain_history_boundaries_and_roles() {
     names.sort();
     assert_eq!(names, ["Nominee Services LLC", "Real Owner"], "{related}");
     assert_eq!(acct.call("GET", &format!("{base}/registers/related-parties"), None).await.0, StatusCode::FORBIDDEN);
-    // Past its retention an entry may go.
+    // The date a historical entry was added cannot end retention for an active company.
     let k = then["people"][0]["id"].as_str().unwrap().to_string();
     sqlx::query("UPDATE registers SET created_at = now() - interval '6 years' WHERE id = $1::uuid")
         .bind(&k)
         .execute(&_db)
         .await
         .unwrap();
-    assert_eq!(admin.call("DELETE", &format!("{holders}/{k}"), None).await.0, StatusCode::NO_CONTENT);
-    let gone = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
-    assert!(gone["people"].as_array().unwrap().iter().all(|p| p["id"] != k.as_str()), "{gone}");
+    assert_eq!(admin.call("DELETE", &format!("{holders}/{k}"), None).await.0, StatusCode::CONFLICT);
+    let history = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
+    assert!(history["people"].as_array().unwrap().iter().any(|p| p["id"] == k.as_str()), "{history}");
 }
 
 /// CT Law Art. 39(1)(a): losses carried forward follow the register continuously, from the start of the period the

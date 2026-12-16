@@ -2283,7 +2283,9 @@ shares, add the people who own it. The app works out the **beneficial owners**: 
 senior manager. Each save is a change on a date: the earlier register stays as history, an export
 **as of** a date shows the register then (PDF or Excel, in English or Arabic), and a task reminds you to
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
-company wholly owned by government). Register rows cannot be deleted for five years.
+company wholly owned by government). Leave **Dissolution or liquidation date** blank while the
+company is active. The current register stays. Keep history for at least five calendar years after
+the company dissolves or is liquidated, and longer if the company policy requires it.
 
 ### 7.2 Financial statements
 
@@ -2743,7 +2745,7 @@ period, and compare the figures with what was filed.
 | Real estate records required for VAT | 15 years after the end of the Tax Period they relate to | Cabinet Decision No. 52 of 2017, Article 71(2) (as amended by Cabinet Decision No. 100 of 2024) |
 | Capital asset records (VAT) | At least 10 years | Federal Decree-Law No. 8 of 2017, Article 60(2) |
 | Corporate Tax records | 7 years following the end of the Tax Period they relate to | Federal Decree-Law No. 47 of 2022, Article 56(1) |
-| Register of partners or shareholders and beneficial owners | Kept up to date while the company exists, and at least 5 years from its dissolution or liquidation (the app refuses to delete a register row within 1,825 days of entering it, or a longer period an admin sets) | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
+| Register of partners or shareholders and beneficial owners | Keep the current register up to date. Keep history through the fifth anniversary of dissolution or liquidation or the longer period set by an admin. | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
 | Electronic invoices, electronic credit notes and associated data | The Tax Procedures Law period | Ministerial Decision No. 243 of 2025, Article 11 (as described in the MoF Electronic Invoicing Guidelines, section 5.4) |
 
 Longer periods apply in some cases (Cabinet Decision No. 74 of 2023, Article 3(2)):
