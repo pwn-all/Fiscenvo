@@ -591,24 +591,34 @@ pub async fn held_by_name(st: &AppState, ctx: &CompanyCtx, name: &str) -> AppRes
     Ok((sum > Decimal::ZERO).then_some(sum))
 }
 
-/// CT Law Art. 39(1)(a) from `from` (the start of the Tax Period the oldest loss carried was incurred in) to `to` (the
-/// end of the period using it): whether the same persons held at least 50% on `from` and after every change up to
-/// `to`. `None` when the register does not say who held the company on `from` (the return keeps its own answer,
-/// which defaults to losses continuing).
-pub async fn continuity_keep(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Option<bool>> {
+/// CT Law Art. 39(1)(a) (and MD 24/2026 Art. 5(1)(a)) from each of `froms` (the start of a Tax Period a loss or credit
+/// arose in) to `to` (the end of the period using it): whether the same persons held at least 50% on that day and after
+/// every change up to `to`. `None` when the register does not say who held the company on that day (the return keeps
+/// its own answer, which defaults to losses continuing).
+pub async fn continuity_keeps(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    froms: &[Date],
+    to: Date,
+) -> AppResult<Vec<Option<bool>>> {
     let all = all_rows(st, ctx, "shareholder").await?;
-    if !all.iter().any(|r| in_force(r, Some(from))) {
-        return Ok(None);
-    }
-    let mut days: Vec<Date> = all.iter().map(|r| r.effective_on).filter(|d| *d > from && *d <= to).collect();
-    days.push(from);
-    days.sort();
-    days.dedup();
-    let snapshots: Vec<_> = days
-        .iter()
-        .map(|d| holdings(&all.iter().filter(|r| in_force(r, Some(*d))).map(|r| r.person.clone()).collect::<Vec<_>>()))
-        .collect();
-    Ok(Some(keeps_losses(continuity(&snapshots))))
+    let keeps = |from: Date| {
+        if !all.iter().any(|r| in_force(r, Some(from))) {
+            return None;
+        }
+        let mut days: Vec<Date> = all.iter().map(|r| r.effective_on).filter(|d| *d > from && *d <= to).collect();
+        days.push(from);
+        days.sort();
+        days.dedup();
+        let snapshots: Vec<_> = days
+            .iter()
+            .map(|d| {
+                holdings(&all.iter().filter(|r| in_force(r, Some(*d))).map(|r| r.person.clone()).collect::<Vec<_>>())
+            })
+            .collect();
+        Some(keeps_losses(continuity(&snapshots)))
+    };
+    Ok(froms.iter().map(|f| keeps(*f)).collect())
 }
 
 /// Owners at 50% or more, for the transfer-pricing list. A suggestion only: nothing is saved onto the profile.

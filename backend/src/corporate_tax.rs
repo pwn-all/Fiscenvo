@@ -209,6 +209,24 @@ mod iso_date {
     }
 }
 
+mod iso_date_opt {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::Date;
+
+    pub fn serialize<S: Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => super::iso_date::serialize(d, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Date>, D::Error> {
+        #[derive(Deserialize)]
+        struct Day(#[serde(with = "super::iso_date")] Date);
+        Ok(Option::<Day>::deserialize(d)?.map(|x| x.0))
+    }
+}
+
 /// Unused tax losses carried forward, by the period they arose in.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct LossBlock {
@@ -496,7 +514,8 @@ pub struct Input {
     pub sbr_elected: bool,
     pub prior_periods: Vec<PriorPeriod>,
     pub losses: Vec<LossBlock>,
-    /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
+    /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39); the same answer for
+    /// the R&D credits carried in (MD 24/2026 Art. 5(1)).
     pub loss_continuity: bool,
     /// Shares listed on a Recognised Stock Exchange: neither continuity is tested (Art. 39(3); MD 24/2026 Art. 5(2)).
     #[serde(default)]
@@ -521,9 +540,12 @@ pub struct Input {
     /// The R&D Tax Credit claimed in this period's return, on pre-approved projects only (`rd_credit`).
     pub rd: Option<RdClaim>,
     pub rd_carried: RdCarry,
-    /// MD 24/2026 Art. 5(1): the same persons held at least 50% since the oldest credit carried in arose, or the same or
-    /// a similar business carried on.
-    pub rd_continuity: bool,
+    /// The end of the latest earlier Tax Period from whose start the shareholder register shows that the same persons did
+    /// not hold at least 50% to the end of this one: losses and R&D credits that arose then or before do not pass, later
+    /// ones do (each is tested from the start of the period it arose in: Art. 39(1)(a); MD 24/2026 Art. 5(1)(a)). `None`
+    /// without such a period, or when the return answers the question itself (`loss_continuity`).
+    #[serde(default)]
+    pub continuity_cut: Option<Date>,
     /// The return holding the claim is submitted after its due date (CD 215/2025 Art. 9(3)).
     #[serde(default)]
     pub rd_late: bool,
@@ -561,6 +583,10 @@ pub struct Result {
     /// Always written, so a result from before it is told apart (`filings::ct_result`).
     #[serde(default)]
     pub continuity_failed: bool,
+    /// `Input::continuity_cut` as applied: a loss or credit that arose in a Tax Period ending on or before it does not pass
+    /// this period, nor does one a disclosure of such a period restores since (`passes`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "iso_date_opt")]
+    pub continuity_cut: Option<Date>,
     pub taxable_income: Decimal,
     pub zero_rate_band: Decimal,
     pub tax: Decimal,
@@ -605,6 +631,20 @@ pub struct Result {
     pub rd_after: RdCarry,
 }
 
+impl Result {
+    /// A loss or R&D credit that arose in the Tax Period ending `origin` meets this period's ownership test, as far as the
+    /// shareholder register decided it (`continuity_cut`).
+    pub(crate) fn passes(&self, origin: Date) -> bool {
+        self.continuity_cut.is_none_or(|cut| origin > cut)
+    }
+
+    /// Nothing carried in passes this period: its continuity failed. Results kept before `continuity_failed` said so by
+    /// the losses they forfeited, which since `continuity_cut` may be only the older ones.
+    pub(crate) fn lost_all(&self) -> bool {
+        self.continuity_failed || (!self.losses_forfeited.is_zero() && self.continuity_cut.is_none())
+    }
+}
+
 fn date(y: i32, m: Month, d: u8) -> Date {
     Date::from_calendar_date(y, m, d).expect("valid date")
 }
@@ -627,6 +667,10 @@ pub fn compute(inp: &Input) -> Result {
         interest_after: inp.interest_carried.clone(),
         rd_after: inp.rd_carried.clone(),
         foreign_tax_credit: zero,
+        // Natural persons are not tested (Art. 39), nor listed companies (Art. 39(3); MD 24/2026 Art. 5(2)).
+        continuity_cut: inp
+            .continuity_cut
+            .filter(|_| inp.loss_continuity && !inp.listed && inp.entity == Entity::Juridical),
         ..Default::default()
     };
     let w = &mut out.warnings;
@@ -758,8 +802,13 @@ pub fn compute(inp: &Input) -> Result {
     // 5. Losses and tax.
     let continuity = inp.loss_continuity || inp.listed || inp.entity == Entity::NaturalPerson;
     out.continuity_failed = !continuity;
+    // Each loss is tested from the start of the period it arose in (Art. 39(1)(a)): the older ones may be lost alone.
+    let cut = out.continuity_cut;
+    let (losses, cut): (Vec<LossBlock>, Vec<LossBlock>) =
+        inp.losses.iter().cloned().partition(|l| cut.is_none_or(|c| l.origin_end > c));
+    let gone = round2(cut.iter().map(|l| l.amount).sum());
     let a = apply_losses(
-        inp.losses.clone(),
+        losses.clone(),
         continuity,
         inp.pre_grouping,
         inp.losses_received,
@@ -783,8 +832,8 @@ pub fn compute(inp: &Input) -> Result {
         out.losses_used = zero;
         out.loss_created = zero;
         // Earlier losses are kept only while continuity holds (CTL Art. 39), relief year or not.
-        out.losses_forfeited = a.forfeited;
-        out.losses_after = if a.forfeited.is_zero() { inp.losses.clone() } else { Vec::new() };
+        out.losses_forfeited = a.forfeited + gone;
+        out.losses_after = if continuity { losses } else { Vec::new() };
         out.losses_received_unused = round2(inp.losses_received.max(Decimal::ZERO));
         out.tax = zero;
         out.interest_after = inp
@@ -798,7 +847,7 @@ pub fn compute(inp: &Input) -> Result {
         out.losses_used = a.used;
         out.pre_grouping_used = a.pre;
         out.loss_created = a.created;
-        out.losses_forfeited = a.forfeited;
+        out.losses_forfeited = a.forfeited + gone;
         out.losses_after = a.after;
         out.losses_received = a.received;
         out.losses_received_unused = a.received_unused;
@@ -864,12 +913,20 @@ fn rd_credit(inp: &Input, out: &mut Result) {
                 out.warnings.push(code.into());
             }
         }
-    } else if !inp.rd_continuity && !inp.listed {
+    } else if !inp.loss_continuity && !inp.listed {
         // Recorded with nothing carried in too: a credit restored since must not pass either.
         s.carried_lost = Some("continuity".into());
         if !credits.is_empty() {
             s.forfeited = total(&credits);
             credits.clear();
+            out.warnings.push("rd_forfeited_continuity".into());
+        }
+    } else {
+        // Each credit is tested from the start of the period it arose in (MD 24/2026 Art. 5(1)(a)).
+        let (kept, lost): (Vec<RdBlock>, Vec<RdBlock>) = credits.into_iter().partition(|b| out.passes(b.origin_end));
+        credits = kept;
+        if !lost.is_empty() {
+            s.forfeited = total(&lost);
             out.warnings.push("rd_forfeited_continuity".into());
         }
     }
@@ -950,7 +1007,7 @@ pub(crate) fn rd_before_use(r: &Result, carried: &RdCarry, end: Date) -> RdCarry
     match carried_lost(r, carried, end).as_deref() {
         Some("clawback") => c = RdCarry::default(),
         Some(_) => c.credits.clear(),
-        None => {}
+        None => c.credits.retain(|b| r.passes(b.origin_end)),
     }
     // Its own claim is the last one; without one, the last claim that reaches it now (one worked out since may be newer).
     if let Some(s) = r.rd.as_ref().filter(|s| s.credit > Decimal::ZERO) {
@@ -1011,12 +1068,13 @@ pub(crate) fn rd_rebase(r: &mut Result, carried: &RdCarry, end: Date) {
         return;
     }
     let lost = carried_lost(r, carried, end);
+    let cut: Decimal = carried.credits.iter().filter(|b| !r.passes(b.origin_end)).map(|b| b.amount).sum();
     let s = r.rd.get_or_insert_with(|| RdSchedule { carried_lost: lost, ..Default::default() });
     s.brought_forward = round2(carried.credits.iter().map(|b| b.amount).sum());
     match s.carried_lost.as_deref() {
         Some("clawback") => (s.forfeited, s.clawback) = (s.brought_forward, round2(carried.used)),
         Some(_) => s.forfeited = s.brought_forward,
-        None => {}
+        None => s.forfeited = round2(cut),
     }
     (s.used, s.used_from) = (Decimal::ZERO, Vec::new());
     r.rd_after = before;
@@ -1063,20 +1121,25 @@ pub(crate) fn relieve_again(
     };
     let before = round2(before + change);
     let received = r.losses_received + r.losses_received_unused;
-    let continuity = !r.continuity_failed && r.losses_forfeited.is_zero();
-    let a = apply_losses(pool.clone(), continuity, pre_grouping, received, r.losses_transferred, end, before);
+    let continuity = !r.lost_all();
+    // Each loss meets the period's ownership test from the period it arose in (`compute`).
+    let cut_off = |p: &[LossBlock]| p.iter().filter(|b| !r.passes(b.origin_end)).map(|b| b.amount).sum::<Decimal>();
+    let kept: Vec<LossBlock> = pool.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
+    let a = apply_losses(kept.clone(), continuity, pre_grouping, received, r.losses_transferred, end, before);
     out.income_before_losses = before;
     // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
-    let lost = if continuity { Decimal::ZERO } else { r.losses_available };
-    out.losses_forfeited = r.losses_forfeited - lost + a.forfeited;
+    let lost = if continuity { cut_off(&r.losses_brought_in) } else { r.losses_available };
+    out.losses_forfeited = round2(r.losses_forfeited - lost + a.forfeited + cut_off(&pool));
     out.losses_available = round2(pool.iter().map(|b| b.amount).sum());
     out.losses_brought_in = pool;
     if r.sbr_applied {
         // Deemed nil (MD 73/2023 Art. 4): an older disclosure's taxable income is in `before` now.
         out.taxable_income = round2(Decimal::ZERO);
         out.tax_without_sbr = Some(round2((a.taxable - r.zero_rate_band).max(Decimal::ZERO) * RATE));
+        // No loss received is used either; less received than nothing is none (Art. 38).
+        out.losses_received_unused = round2(received.max(Decimal::ZERO));
         if continuity {
-            out.losses_after = out.losses_brought_in.clone();
+            out.losses_after = kept;
         }
     } else {
         (out.taxable_income, out.losses_used, out.pre_grouping_used, out.loss_created) =
@@ -1094,7 +1157,7 @@ pub(crate) fn relieve_again(
 /// adds up: it used or transferred more than is now there, or used less than the 75% it now had to (Art. 37(2), (4));
 /// that return needs its own disclosure.
 pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
-    if r.continuity_failed || !r.losses_forfeited.is_zero() {
+    if r.lost_all() {
         return (r.losses_after.clone(), true);
     }
     let take = |pool: &mut Vec<LossBlock>, mut left: Decimal| {
@@ -1105,7 +1168,7 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
         pool.retain(|b| b.amount > Decimal::ZERO);
         left
     };
-    let mut pool = carried.to_vec();
+    let mut pool: Vec<LossBlock> = carried.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
     pool.sort_by_key(|b| b.origin_end);
     let have: Decimal = pool.iter().map(|b| b.amount).sum();
     let used = r.losses_used - r.pre_grouping_used;
@@ -1914,7 +1977,7 @@ pub fn period_input(
         // The caller keeps only the company's pre-approved projects and brings the credits in.
         rd: period.rd.clone(),
         rd_carried: RdCarry::default(),
-        rd_continuity: period.loss_continuity.unwrap_or(true),
+        continuity_cut: None,
         rd_late: false,
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
@@ -1972,7 +2035,7 @@ mod tests {
             exemption_pending: false,
             rd: None,
             rd_carried: RdCarry::default(),
-            rd_continuity: true,
+            continuity_cut: None,
             listed: false,
             rd_late: false,
         }
@@ -2127,7 +2190,7 @@ mod tests {
         let mut i = input(s, e, "1000000", "5000000");
         i.losses = vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("400000") }];
         i.rd_carried.credits = vec![RdBlock { origin_end: date(2026, Month::December, 31), amount: d("10000") }];
-        (i.loss_continuity, i.rd_continuity) = (false, false);
+        i.loss_continuity = false;
         let r = compute(&i);
         assert_eq!((r.losses_forfeited, r.rd_tax_credit), (d("400000.00"), Decimal::ZERO));
         assert!(r.warnings.contains(&"rd_forfeited_continuity".to_string()));
@@ -2712,7 +2775,7 @@ mod tests {
         assert_eq!((r28.rd_tax_credit, r28.rd_after.credits[0].amount), (d("2250.00"), d("61500.00")));
         assert_eq!(r28.rd_after.last_claim, Some(RdLastClaim { end: e27, qfzp: false }), "the last claim stays 2027's");
         // Ownership changed and the business did not carry on: the credits carried in are lost (MD 24/2026 Art. 5(1)).
-        c.rd_continuity = false;
+        c.loss_continuity = false;
         let r = compute(&c);
         assert_eq!((r.rd_tax_credit, r.rd.as_ref().unwrap().forfeited), (Decimal::ZERO, d("63750.00")));
         assert!(r.rd_after.credits.is_empty() && r.warnings.contains(&"rd_forfeited_continuity".to_string()));
@@ -2786,7 +2849,7 @@ mod tests {
         let r26 = compute(&a);
         assert_eq!((r26.rd_after.credits.len(), r26.rd_after.used), (0, d("90000.00")));
         let mut b = input(s27, e27, "2000000", "5000000");
-        (b.rd_carried, b.rd_continuity) = (r26.rd_after.clone(), false);
+        (b.rd_carried, b.loss_continuity) = (r26.rd_after.clone(), false);
         let r27 = compute(&b);
         let rd = r27.rd.as_ref().unwrap();
         assert_eq!((rd.forfeited, rd.carried_lost.as_deref()), (d("0.00"), Some("continuity")));
@@ -2798,7 +2861,7 @@ mod tests {
         let mut c = input(s26, e26, "500000", "5000000");
         c.rd = a.rd.clone();
         let mut b = input(s27, e27, "2000000", "5000000");
-        (b.rd_carried, b.rd_continuity) = (compute(&c).rd_after, false);
+        (b.rd_carried, b.loss_continuity) = (compute(&c).rd_after, false);
         let r27 = compute(&b);
         assert_eq!((r27.rd.as_ref().unwrap().forfeited, r27.rd_after.used), (d("78750.00"), d("11250.00")));
         let more = RdCarry { credits: vec![block("18750")], used: d("71250"), last_claim: last.clone() };
@@ -2808,7 +2871,7 @@ mod tests {
         );
         assert_eq!(rd_shortfall(&r27, &more, e27), Decimal::ZERO);
         // Continuity held: what is carried in passes, and the return is short of what it used beyond it.
-        b.rd_continuity = true;
+        b.loss_continuity = true;
         let held = compute(&b);
         assert_eq!(held.rd.as_ref().unwrap().carried_lost, None);
         assert_eq!(rd_through(&held, &more, e27).used, d("150000.00"));
@@ -2836,6 +2899,9 @@ mod tests {
         assert_eq!((once.income_before_losses, once.taxable_income), (d("460000.00"), d("0.00")));
         let twice = relieve_again(&once, d("10000"), e, vec![], Decimal::ZERO);
         assert_eq!((twice.income_before_losses, twice.taxable_income), (d("470000.00"), d("0.00")));
+        // Less received than nothing is none (Art. 38).
+        let less = Result { losses_received_unused: d("-50000"), ..once };
+        assert_eq!(relieve_again(&less, Decimal::ZERO, e, vec![], Decimal::ZERO).losses_received_unused, d("0.00"));
     }
 
     /// A filed period whose result has no R&D schedule (nothing carried in nor claimed when it was filed) meets a credit a
@@ -2887,5 +2953,67 @@ mod tests {
         assert_eq!((r.rd_tax_credit, r.rd.unwrap().blockers), (Decimal::ZERO, vec!["claimed_after_due_date".into()]));
         i.rd.as_mut().unwrap().accepted_late = true;
         assert_eq!(compute(&i).rd_tax_credit, d("47250.00"));
+    }
+
+    /// Each loss and R&D credit carried in meets the ownership test from the start of the period it arose in (Art.
+    /// 39(1)(a); MD 24/2026 Art. 5(1)(a)): the register failing from 2025 (`continuity_cut` 2025-12-31), 2027 loses the
+    /// 2024 loss and the 2025 credit and keeps the 2026 ones. Filed so, a loss or credit of those periods a disclosure
+    /// gives back since stops there on every path through it: passed on, short of, rebased, relieved again.
+    #[test]
+    fn each_loss_and_credit_is_tested_from_its_own_period() {
+        let (s27, e27) = year(2027);
+        let (e24, e25, e26) = (year(2024).1, year(2025).1, year(2026).1);
+        let loss = |origin_end, amount: &str| LossBlock { origin_end, amount: d(amount) };
+        let credit = |origin_end, amount: &str| RdBlock { origin_end, amount: d(amount) };
+        let mut i = input(s27, e27, "1000000", "5000000");
+        i.losses = vec![loss(e24, "100000"), loss(e26, "200000")];
+        let last_claim = Some(RdLastClaim { end: e26, qfzp: false });
+        i.rd_carried = RdCarry { credits: vec![credit(e25, "10000"), credit(e26, "20000")], used: d("0"), last_claim };
+        i.continuity_cut = Some(e25);
+        let r = compute(&i);
+        // 200,000 used of the 750,000 allowed; 800,000 taxed 38,250, 20,000 of it paid by the credit.
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!(
+            (r.losses_used, r.losses_forfeited, r.taxable_income),
+            (d("200000.00"), d("100000.00"), d("800000.00"))
+        );
+        assert_eq!((rd.forfeited, rd.used, rd.carried_lost.as_deref()), (d("10000.00"), d("20000.00"), None));
+        assert_eq!((r.payable, r.continuity_failed, r.continuity_cut), (d("18250.00"), false, Some(e25)));
+        assert!(
+            ["losses_forfeited_continuity", "rd_forfeited_continuity"]
+                .iter()
+                .all(|w| r.warnings.contains(&w.to_string()))
+        );
+        let pool = vec![loss(e24, "50000"), loss(e26, "200000")];
+        assert_eq!(losses_through(&r, &pool, e27), (vec![], true));
+        let carried = RdCarry { credits: vec![credit(e25, "5000"), credit(e26, "20000")], ..i.rd_carried.clone() };
+        assert_eq!(rd_through(&r, &carried, e27).credits, vec![]);
+        let only_old = RdCarry { credits: vec![credit(e25, "30000")], ..i.rd_carried.clone() };
+        assert_eq!(rd_shortfall(&r, &only_old, e27), d("20000.00"));
+        let mut rebased = r.clone();
+        rd_rebase(&mut rebased, &carried, e27);
+        resettle(&mut rebased, vec![]);
+        assert_eq!((rebased.rd.as_ref().unwrap().forfeited, rebased.payable), (d("5000.00"), d("18250.00")));
+        let again = relieve_again(&r, d("400000"), e27, pool, Decimal::ZERO);
+        assert_eq!(
+            (again.losses_used, again.losses_forfeited, again.taxable_income),
+            (d("200000.00"), d("50000.00"), d("1200000.00"))
+        );
+        // Not tested: a listed company (Art. 39(3); MD Art. 5(2)) and a natural person's losses; the return's answer
+        // that the business did not carry on loses all of them.
+        let natural = |i: &mut Input| (i.entity, i.turnover) = (Entity::NaturalPerson, Some(d("5000000")));
+        type Case = (fn(&mut Input), &'static str, &'static str);
+        let cases: [Case; 3] = [
+            (|i| i.listed = true, "0.00", "0.00"),
+            (natural, "0.00", "0.00"),
+            (|i| i.loss_continuity = false, "300000.00", "30000.00"),
+        ];
+        for (set, losses, credits) in cases {
+            let mut x = i.clone();
+            set(&mut x);
+            let r = compute(&x);
+            assert_eq!((r.losses_forfeited, r.rd.unwrap().forfeited), (d(losses), d(credits)));
+            assert_eq!(r.continuity_cut, None);
+        }
     }
 }

@@ -1557,10 +1557,10 @@ async fn rd_overuse_counts_a_period_never_approved_between() {
     assert_eq!(vd["rd_overused"], json!([{ "period_start": "2028-01-01", "amount": "27000.00" }]));
 }
 
-/// The shareholder register tests the R&D credits from the last claim even when all of them were used (MD 24/2026
+/// The shareholder register tests the R&D credits from every earlier period even when all of them were used (MD 24/2026
 /// Art. 5(1)): 2026 (1,375,000, tax 90,000) uses all of its 90,000; 60% changes hands in June 2027, so 2027, filed with
-/// no credit carried in, records that continuity failed; 2026 corrected by -600,000 then leaves 54,000, which 2027's own
-/// disclosure does not use.
+/// no credit carried in, records that continuity fails from 2026; 2026 corrected by -600,000 then leaves 54,000, which
+/// 2027's own disclosure does not use.
 #[tokio::test]
 async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() {
     let Some(mut ceo) = owner("ct-rd-reg").await else { return };
@@ -1578,7 +1578,7 @@ async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() 
     ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
     file(&mut ceo, &ct(2026), "2026-12-01").await;
     let f = ceo.ok("GET", &ct(2027), None).await;
-    assert_eq!(f["ct"]["rd"]["carried_lost"], "continuity", "{}", f["ct"]["rd"]);
+    assert_eq!(f["ct"]["ct_result"]["continuity_cut"], "2026-12-31", "{}", f["ct"]["ct_result"]);
     file(&mut ceo, &ct(2027), "2026-12-02").await;
     let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-03").await;
     assert_eq!(vd["after"]["rd"]["carried_forward"], "54000.00", "{}", vd["after"]["rd"]);
@@ -1591,4 +1591,163 @@ async fn a_credit_restored_later_does_not_pass_a_period_whose_register_failed() 
         "{}",
         vd["after"]["rd"]
     );
+}
+
+/// The shareholder register as of `on` at `base`: `(name, percent)` each.
+async fn holders(b: &mut Browser, base: &str, on: &str, people: &[(&str, &str)]) {
+    let people: Vec<Value> =
+        people.iter().map(|(n, p)| json!({ "name": n, "kind": "natural", "percent": p })).collect();
+    b.ok("PUT", &format!("{base}/registers/shareholders"), Some(json!({ "effective_on": on, "people": people }))).await;
+}
+
+/// Each R&D credit meets the ownership test from the start of the period it arose in to the end of the one using it
+/// (MD 24/2026 Art. 5(1)(a)), a credit a disclosure gives back later too, whichever comes first: Aisha holds 100% in
+/// January 2026, sells 30% to Omar in June 2026 and 30% to Lina in June 2028. 2026 (1,375,000, tax 90,000) uses all of
+/// its 90,000; 2027 (nil) claims 75,000; 2028 (1,375,000) uses it: tested from 2027, 70% stayed with Aisha and Omar,
+/// from 2026 only Aisha's 40%. 2026 corrected by -600,000 gives back 54,000 of its credit, before 2028 is filed or
+/// after. It never reaches 2028: 2028 pays 15,000 and passes nothing on, its own disclosure of +500,000 (tax 135,000)
+/// owes 60,000, and an error of 100,000 in 2028 costs 9,000 (above nothing: the 2029 return may correct it).
+#[tokio::test]
+async fn a_credit_given_back_later_is_tested_from_its_own_period() {
+    for filed_first in [true, false] {
+        let Some(mut ceo) = owner("ct-rd-origin").await else { return };
+        let (base, pid) = rd_company(&mut ceo, "Falcon Labs LLC").await;
+        let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+        for y in [2026, 2028] {
+            let sales = journal(&format!("{y}-03-15"), "1010", "4000", "1375000");
+            ceo.ok("POST", &format!("{base}/ledger/journals"), Some(sales)).await;
+        }
+        holders(&mut ceo, &base, "2026-01-01", &[("Aisha", "100")]).await;
+        holders(&mut ceo, &base, "2026-06-01", &[("Aisha", "70"), ("Omar", "30")]).await;
+        holders(&mut ceo, &base, "2028-06-01", &[("Aisha", "40"), ("Omar", "30"), ("Lina", "30")]).await;
+        ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "600000"))).await;
+        file(&mut ceo, &ct(2026), "2026-12-01").await;
+        ceo.ok("PUT", &ct(2027), Some(rd_claim(&pid, "500000"))).await;
+        let f = ceo.ok("GET", &ct(2027), None).await;
+        assert_eq!(f["ct"]["ct_result"]["continuity_cut"], Value::Null, "{}", f["ct"]["ct_result"]);
+        file(&mut ceo, &ct(2027), "2026-12-02").await;
+        if !filed_first {
+            disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-03").await;
+        }
+        let f = ceo.ok("GET", &ct(2028), None).await;
+        let rd = &f["ct"]["rd"];
+        let forfeited = if filed_first { "0" } else { "54000.00" };
+        assert_eq!(
+            (rd["used"].as_str(), rd["forfeited"].as_str(), f["ct"]["payable"].as_str()),
+            (Some("75000.00"), Some(forfeited), Some("15000.00")),
+            "{rd}"
+        );
+        file(&mut ceo, &ct(2028), "2026-12-04").await;
+        if filed_first {
+            let vd = disclose(&mut ceo, &base, &ct(2026), "-600000", "2026-12-05").await;
+            assert_eq!(vd["after"]["rd"]["carried_forward"], "54000.00", "{}", vd["after"]["rd"]);
+        }
+        let f = ceo.ok("GET", &ct(2029), None).await;
+        assert_eq!(f["ct"]["rd"]["brought_forward"], "0.00", "filed_first {filed_first}: {}", f["ct"]["rd"]);
+        let body = json!({ "rows": [{ "box": "taxable_income", "amount": "500000" }], "reason": "Sales left out",
+                           "aware_on": "2026-12-06" });
+        let vd = ceo.ok("POST", &format!("{}/disclosures", ct(2028)), Some(body)).await;
+        assert_eq!(vd["after"]["payable"], "60000.00", "filed_first {filed_first}: {}", vd["after"]["rd"]);
+        let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2028-01-01", "increase": "100000",
+                                                                          "description": "Sales left out" }] });
+        let f = ceo.ok("PUT", &ct(2029), Some(errors)).await;
+        let periods = &f["ct"]["prior_period_errors"]["periods"];
+        assert_eq!(periods[0]["tax_impact"], "9000.00", "filed_first {filed_first}: {periods}");
+        let f = ceo.ok("GET", &ct(2028), None).await;
+        assert_eq!(f["ct"]["ct_result"]["continuity_cut"], "2026-12-31", "{}", f["ct"]["ct_result"]);
+    }
+}
+
+/// A loss meets the ownership test from the start of the period it arose in (Art. 39(1)(a)), one a disclosure gives
+/// back later too: Aisha sells 30% in June 2025 and 30% more in June 2027. 2025 (500,000) and 2026 (a loss of 200,000)
+/// are filed; 2027 (1,000,000) uses the 2026 loss: tested from 2026, 70% stayed; from 2025, 40%. 2025 corrected by
+/// -1,300,000 is a loss of 800,000, before 2027 is filed or after: it is lost in 2027, which keeps what it used, and
+/// 2028 gets nothing.
+#[tokio::test]
+async fn a_loss_given_back_later_is_tested_from_its_own_period() {
+    for filed_first in [true, false] {
+        let Some(mut ceo) = owner("ct-loss-origin").await else { return };
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+        let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+        let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+        for (date, debit, credit, amount) in [
+            ("2025-03-15", "1010", "4000", "500000"),
+            ("2026-03-15", "6300", "1010", "200000"),
+            ("2027-03-15", "1010", "4000", "1000000"),
+            ("2028-03-15", "1010", "4000", "1000000"),
+        ] {
+            ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+        }
+        holders(&mut ceo, &base, "2025-01-01", &[("Aisha", "100")]).await;
+        holders(&mut ceo, &base, "2025-06-01", &[("Aisha", "70"), ("Omar", "30")]).await;
+        holders(&mut ceo, &base, "2027-06-01", &[("Aisha", "40"), ("Omar", "30"), ("Lina", "30")]).await;
+        for (y, on) in [(2025, "2026-12-01"), (2026, "2026-12-02")] {
+            approve(&mut ceo, &ct(y)).await;
+            let filed = json!({ "reference": format!("CT-{y}"), "filed_at": on });
+            ceo.ok("POST", &format!("{}/mark-filed", ct(y)), Some(filed)).await;
+        }
+        if !filed_first {
+            disclose(&mut ceo, &base, &ct(2025), "-1300000", "2026-12-03").await;
+        }
+        let f = ceo.ok("GET", &ct(2027), None).await;
+        let c = &f["ct"];
+        let forfeited = if filed_first { "0.00" } else { "800000.00" };
+        assert_eq!(
+            (c["losses"]["used"].as_str(), c["losses"]["forfeited"].as_str()),
+            (Some("200000.00"), Some(forfeited)),
+            "{}",
+            c["losses"]
+        );
+        approve(&mut ceo, &ct(2027)).await;
+        ceo.ok(
+            "POST",
+            &format!("{}/mark-filed", ct(2027)),
+            Some(json!({ "reference": "CT-27", "filed_at": "2026-12-04" })),
+        )
+        .await;
+        if filed_first {
+            let vd = disclose(&mut ceo, &base, &ct(2025), "-1300000", "2026-12-05").await;
+            assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
+        }
+        let f = ceo.ok("GET", &ct(2028), None).await;
+        assert_eq!(f["ct"]["losses"]["available"], "0.00", "filed_first {filed_first}: {}", f["ct"]["losses"]);
+        assert!(!has_check(&f, "ct_filed_return_losses_changed"), "{}", f["checks"]);
+        let f = ceo.ok("GET", &ct(2027), None).await;
+        assert_eq!(f["ct"]["ct_result"]["continuity_cut"], "2025-12-31", "{}", f["ct"]["ct_result"]);
+    }
+}
+
+/// A prior-period error is charged only the R&D shortfall it adds to later filed returns (Executive Regulation of the
+/// Tax Procedures Law, Art. 10(1)): 2026 (nil) claims 75,000; 2027 (nil) is filed; 2028 (875,000, tax 45,000) uses 45,000
+/// and is filed. 2026 corrected by +875,000 uses 45,000 itself: 2028 is already 15,000 short, that disclosure's matter.
+/// An error of 10,000 in 2027 (in the 0% band) costs nothing and the 2029 return corrects it; one of 500,000 (tax 11,250)
+/// uses 11,250 of the 30,000 left, which 2028 then lacks too: 11,250, a voluntary disclosure.
+#[tokio::test]
+async fn an_error_is_charged_only_the_rd_shortfall_it_adds() {
+    let Some(mut ceo) = owner("ct-err-short").await else { return };
+    let (base, pid) = rd_company(&mut ceo, "Falcon Labs LLC").await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2028-03-15", "1010", "4000", "875000"))).await;
+    ceo.ok("PUT", &ct(2026), Some(rd_claim(&pid, "500000"))).await;
+    file(&mut ceo, &ct(2026), "2026-12-01").await;
+    file(&mut ceo, &ct(2027), "2026-12-02").await;
+    let f = ceo.ok("GET", &ct(2028), None).await;
+    assert_eq!(f["ct"]["rd"]["used"], "45000.00", "{}", f["ct"]["rd"]);
+    file(&mut ceo, &ct(2028), "2026-12-03").await;
+    let vd = disclose(&mut ceo, &base, &ct(2026), "875000", "2026-12-04").await;
+    assert_eq!(vd["rd_overused"], json!([{ "period_start": "2028-01-01", "amount": "15000.00" }]));
+    for (increase, impact, disclosure) in [("10000", "0.00", false), ("500000", "11250.00", true)] {
+        let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2027-01-01", "increase": increase,
+                                                                          "description": "Sales left out" }] });
+        let f = ceo.ok("PUT", &ct(2029), Some(errors)).await;
+        let periods = &f["ct"]["prior_period_errors"]["periods"];
+        assert_eq!(periods[0]["tax_impact"], impact, "{increase}: {periods}");
+        assert_eq!(
+            has_check(&f, "ct_correction_needs_voluntary_disclosure"),
+            disclosure,
+            "{increase}: {}",
+            f["checks"]
+        );
+    }
 }

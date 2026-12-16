@@ -263,7 +263,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     paid (cash, revenue up to AED 3M).
   - Add-backs derived from expense tags: client entertainment 50% (staff 100% deductible), fines,
     donations, private use, connected persons.
-  - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test.
+  - A loss pool replayed across Tax Periods: mandatory use, 75% cap, ownership-continuity test of each loss and
+    R&D credit from the period it arose in, from the shareholder register.
   - Small Business Relief: checks this and every earlier period, the exclusions and the window to
     31 Dec 2029, and shows the tax without the relief for comparison.
   - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.

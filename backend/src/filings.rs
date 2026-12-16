@@ -2083,41 +2083,54 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
 /// return's choices, after replaying earlier Tax Periods for the loss pool and the relief test.
 /// Filed or approved earlier periods use their approved snapshot, so later corrections to the books
 /// do not change what was already filed.
-/// CT Law Art. 39(1)(a) from the shareholder register, for a period whose return has no answer of its own: the same
-/// persons must have held at least 50% from the start of the Tax Period in which the oldest loss carried in was
-/// incurred to the end of this one. `None` (the return's default, losses continue) without losses to carry, without
-/// a register on that first day, or when the user answered: the same or a similar business carried on after the
-/// change (Art. 39(1)(b)) is the user's judgement, not the register's.
-/// The same test holds R&D Tax Credits from the oldest one carried in (Ministerial Decision 24/2026 Art. 5(1)): `oldest`
-/// is the end of the period the oldest loss or credit arose in.
-async fn register_continuity(
+/// CT Law Art. 39(1)(a) and MD 24/2026 Art. 5(1)(a) from the shareholder register for the Tax Period `p`: each loss or
+/// R&D credit carried in is tested from the start of the period it arose in to the end of `p`, so the test is made from
+/// the start of every earlier Tax Period (and of those of the opening losses), not only of those carried in now: one a
+/// disclosure restores later meets it too. A test that fails from one day fails from every earlier one, so the latest
+/// failing period's end is the cut (`corporate_tax::Input::continuity_cut`). Returns whether the register said who held
+/// the company on any of those days, and the cut. The same or a similar business carried on after the change (Art.
+/// 39(1)(b)) is the user's judgement, not the register's: the return's own answer wins (the caller's).
+async fn register_cut(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &Settings,
-    answer: &corporate_tax::PeriodInputs,
-    oldest: Option<Date>,
-    end: Date,
-) -> AppResult<Option<bool>> {
-    let (None, Some(oldest)) = (answer.loss_continuity, oldest) else { return Ok(None) };
-    crate::registers::continuity_keep(st, ctx, ct_period(s, oldest).start, end).await
+    profile: &corporate_tax::Profile,
+    p: &Period,
+) -> AppResult<(bool, Option<Date>)> {
+    let mut periods = earlier_periods(s, p.start);
+    periods.extend(profile.opening_losses.iter().map(|l| ct_period(s, l.origin_end)).filter(|q| q.end < p.start));
+    periods.sort_by_key(|q| std::cmp::Reverse(q.start));
+    periods.dedup_by_key(|q| q.start);
+    let starts: Vec<Date> = periods.iter().map(|q| q.start).collect();
+    let keeps = crate::registers::continuity_keeps(st, ctx, &starts, p.end).await?;
+    let cut = periods.iter().zip(&keeps).find(|(_, k)| **k == Some(false)).map(|(q, _)| q.end);
+    Ok((keeps.iter().any(Option::is_some), cut))
 }
 
-fn oldest_loss(input: &corporate_tax::Input) -> Option<Date> {
-    input.losses.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| l.origin_end).min()
-}
-
-/// The end of the period the oldest R&D credit carried in arose in; with all of them used, the last claim's: a credit
-/// a disclosure restores later must not pass a period whose ownership changed (MD 24/2026 Art. 5(1)).
-fn oldest_credit(input: &corporate_tax::Input) -> Option<Date> {
-    let carried = &input.rd_carried;
-    carried.credits.iter().map(|b| b.origin_end).min().or_else(|| carried.last_claim.as_ref().map(|c| c.end))
+/// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular
+/// year holding the day before a short first period overlaps it and is not one).
+fn earlier_periods(s: &Settings, before: Date) -> Vec<Period> {
+    let ct_start = corporate_tax::sbr_window().0;
+    let mut earlier = Vec::new();
+    let mut cursor = before;
+    while let Some(prev_day) = cursor.previous_day() {
+        let q = ct_period(s, prev_day);
+        if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.start < first) {
+            break;
+        }
+        cursor = q.start;
+        earlier.push(q);
+    }
+    earlier.reverse();
+    earlier
 }
 
 /// The extra Payable Tax (Executive Regulation of the Tax Procedures Law, Art. 10(1)) of an error raising the Taxable
 /// Income of the filed Corporate Tax return of period `p` (its `figures`) by `increase`: its tax on the increase
 /// (losses carried forward are not applied again: the larger impact), less the credits it had left (foreign tax, R&D
 /// carried: those that reach it now, `ct_carried_in`, when a disclosure of an earlier return changed them), plus the R&D
-/// credit later filed returns then used beyond what is left (their tax rises by as much).
+/// credit later filed returns then used beyond what is left (their tax rises by as much) that they did not already lack
+/// without the error (an earlier disclosure's shortfall stays that disclosure's matter).
 async fn ct_error_impact(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2125,7 +2138,7 @@ async fn ct_error_impact(
     figures: &Value,
     increase: Decimal,
 ) -> AppResult<Decimal> {
-    let Ok(mut r) = corporate_tax::Result::deserialize(&figures["ct_result"]) else {
+    let Some(mut r) = ct_result(figures) else {
         return Ok(round2(increase * corporate_tax::RATE));
     };
     let sources: Vec<corporate_tax::ForeignSource> =
@@ -2135,14 +2148,16 @@ async fn ct_error_impact(
         corporate_tax::rd_rebase(&mut r, &rd, p.end);
         corporate_tax::resettle(&mut r, sources.clone());
     }
-    let filed = r.payable;
+    let later = async |r: &corporate_tax::Result| -> AppResult<Decimal> {
+        let short = crate::disclosures::rd_overused(st, ctx, p.start, &json!({ "ct_result": r }), None).await?;
+        Ok(short.iter().map(|(_, a)| *a).sum())
+    };
+    let (filed, short) = (r.payable, later(&r).await?);
     r.tax = round2((r.tax + corporate_tax::tax_impact(&r, increase)).max(Decimal::ZERO));
     r.taxable_income += increase;
     corporate_tax::resettle(&mut r, sources);
-    let after = json!({ "ct_result": r });
-    let later: Decimal =
-        crate::disclosures::rd_overused(st, ctx, p.start, &after, None).await?.iter().map(|(_, a)| *a).sum();
-    Ok(round2(r.payable - filed + later))
+    // More of the credit used here leaves later returns only shorter (`rd_overused`).
+    Ok(round2(r.payable - filed + (later(&r).await? - short).max(Decimal::ZERO)))
 }
 
 /// A period's R&D Tax Credit input: the credits carried in and the claim on the company's pre-approved projects only;
@@ -2164,7 +2179,7 @@ fn carried_from(past: &Ctx) -> Option<&Value> {
 }
 
 /// A Corporate Tax result from a return's approved figures (or a disclosure's). One kept before `continuity_failed` was
-/// recorded takes it from the return's answer, which alone decided when nothing was carried in (`register_continuity`).
+/// recorded takes it from the return's answer, which alone decided when nothing was carried in (`register_cut`).
 pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
     let mut r = corporate_tax::Result::deserialize(&figures["ct_result"]).ok()?;
     if figures["ct_result"].get("continuity_failed").is_none() {
@@ -2335,21 +2350,8 @@ async fn ct_replay(
     rd_projects: &[Uuid],
     before: Date,
 ) -> AppResult<Replay> {
-    let ct_start = corporate_tax::sbr_window().0;
     let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
-    let mut earlier = Vec::new();
-    let mut cursor = before;
-    while let Some(prev_day) = cursor.previous_day() {
-        let q = ct_period(s, prev_day);
-        // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
-        // overlaps it.
-        if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.start < first) {
-            break;
-        }
-        cursor = q.start;
-        earlier.push(q);
-    }
-    earlier.reverse();
+    let earlier = earlier_periods(s, before);
     let mut losses = profile.opening_losses.clone();
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
@@ -2388,19 +2390,12 @@ async fn ct_replay(
                     prior.clone(),
                     interest.clone(),
                 );
-                if let Some(keep) =
-                    register_continuity(st, ctx, s, &past.data.ct, oldest_loss(&input), input.end).await?
-                {
-                    input.loss_continuity = keep;
+                if past.data.ct.loss_continuity.is_none() && !profile.listed {
+                    input.continuity_cut = register_cut(st, ctx, s, profile, &q).await?.1;
                 }
                 rd_claim(&mut input, &rd, rd_projects);
                 // Not approved yet, it is submitted today at the earliest, as this period's (CD 215/2025 Art. 9(3)).
                 input.rd_late = today() > q.due;
-                if let Some(keep) =
-                    register_continuity(st, ctx, s, &past.data.ct, oldest_credit(&input), input.end).await?
-                {
-                    input.rd_continuity = keep;
-                }
                 let mut r = corporate_tax::compute(&input);
                 if profile.qualifying_free_zone && r.taxable_person {
                     let lines = qfzp_lines(books, postings(r.basis), &q, profile, &past.data.qfzp_overrides);
@@ -2532,18 +2527,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     // A listed company's losses and credits are not tested (Art. 39(3)): the register is not read.
     if open && !profile.listed {
-        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_credit(&input), input.end).await? {
-            input.rd_continuity = keep;
-            from_register = true;
-        }
-        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_loss(&input), input.end).await? {
-            input.loss_continuity = keep;
-            from_register = true;
-        } else if f.data.ct.loss_continuity == Some(true) {
-            // The answer covers both tests: the register is read from the older of the oldest loss and credit.
-            let unanswered = corporate_tax::PeriodInputs::default();
-            let oldest = oldest_loss(&input).into_iter().chain(oldest_credit(&input)).min();
-            register_disagrees = register_continuity(st, ctx, &s, &unanswered, oldest, input.end).await? == Some(false);
+        let (register, cut) = register_cut(st, ctx, &s, &profile, &f.period).await?;
+        match f.data.ct.loss_continuity {
+            None => (input.continuity_cut, from_register) = (cut, register),
+            // The answer covers losses and credits alike.
+            Some(true) => register_disagrees = cut.is_some(),
+            Some(false) => {}
         }
     }
     let mut r = corporate_tax::compute(&input);
@@ -2754,7 +2743,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "inputs": f.data.ct,
         // What continuity was taken as (Art. 39; for R&D credits MD 24/2026 Art. 5, the same answer), and whether the
         // shareholder register said so (no answer stored).
-        "loss_continuity": { "holds": input.listed || (input.loss_continuity && input.rd_continuity),
+        "loss_continuity": { "holds": input.listed || (input.loss_continuity && input.continuity_cut.is_none()),
                              "register": from_register, "listed": input.listed },
         // The full result, so later periods can carry losses forward from what was filed.
         "ct_result": r,
@@ -3683,6 +3672,7 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result/rd", "carried_lost"),
             ("/ct_result", "losses_brought_in"),
             ("/ct_result", "continuity_failed"),
+            ("/ct_result", "continuity_cut"),
         ] {
             if approved.pointer(path).is_some_and(|s| s.get(key).is_none())
                 && let Some(s) = live.pointer_mut(path).and_then(Value::as_object_mut)

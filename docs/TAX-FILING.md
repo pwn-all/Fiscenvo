@@ -1303,11 +1303,13 @@ returns start from the corrected losses. A return approved or filed in between k
 rest on; when it used more than is now there, or less than it had to, the open return flags it
 (`ct_filed_return_losses_changed`) for a disclosure of its own, which then starts from the losses that reach it now,
 not those it carried in when filed. Losses given back keep the period they arose in; a return whose ownership
-continuity failed passes none on. R&D tax credits follow the same path: a later return's disclosure uses the credits
+continuity failed passes none on, and one whose shareholder register fails from an earlier period's start passes on
+none that arose in that period or before (`ct_result.continuity_cut`; the same for R&D credits). R&D tax credits follow the same path: a later return's disclosure uses the credits
 an earlier disclosure left it, so the credit it used beyond them is paid
 ([CORPORATE-TAX.md](CORPORATE-TAX.md#rd-tax-credit)). A disclosure that leaves less of a loss transferred to another
 company names that company (`transfers_reduced`) and is submitted though no tax changes: the other company's own
-disclosure takes the reduction off the losses it received (a row `losses_received`, negative). So is one that changes
+disclosure takes the reduction off what it received from that company (a row `losses_received`, negative, naming the
+transferor in `company`; at most what is left of that transfer). So is one that changes
 only the R&D credit carried forward or clawed back. Under Small Business Relief a
 period still neither uses nor creates losses (Art.
 21(2)(d)). A Tax Group's return is disclosed on the group's page the same way, member by member, with the members'
