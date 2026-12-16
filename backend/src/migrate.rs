@@ -1659,8 +1659,8 @@ pub mod tally {
             };
             let is_tax =
                 |e: &roxmltree::Node| ledger_kind.get(&child(*e, "LEDGERNAME")).is_some_and(|k| k.1 == "vat tax");
-            let party_entry = lines.iter().find(|e| child(**e, "LEDGERNAME") == party);
-            let total = party_entry.map(|e| num(&child(*e, "AMOUNT")).abs()).unwrap_or_default();
+            let party_entries = lines.iter().filter(|e| child(**e, "LEDGERNAME") == party);
+            let total = party_entries.clone().map(|e| num(&child(*e, "AMOUNT"))).sum::<Decimal>().abs();
             let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
             let rate = if total > tax && !tax.is_zero() {
                 (tax * Decimal::from(100)).checked_div(total - tax).unwrap_or_default().round_dp(0)
@@ -1668,13 +1668,11 @@ pub mod tally {
                 Decimal::ZERO
             };
             let label = if rate.is_zero() { "No VAT".to_string() } else { format!("VAT {rate}%") };
-            let reference = party_entry
-                .and_then(|e| {
-                    entries(*e, &["BILLALLOCATIONS.LIST"])
-                        .into_iter()
-                        .find(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
-                })
-                .map(|a| child(a, "NAME"));
+            let references: Vec<_> = party_entries
+                .flat_map(|e| entries(*e, &["BILLALLOCATIONS.LIST"]))
+                .filter(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
+                .map(|a| (child(a, "NAME"), child(a, "AMOUNT")))
+                .collect();
             let mut doc = SrcDoc {
                 id: format!("{}:{}", vtype, child(*vch, "VOUCHERNUMBER")),
                 kind: kind.into(),
@@ -1712,16 +1710,28 @@ pub mod tally {
                     });
                 }
             }
-            docs.push((doc, reference));
+            docs.push((doc, references));
         }
-        let billwise = docs.iter().any(|(_, r)| r.is_some());
+        let billwise = docs.iter().any(|(_, r)| !r.is_empty());
         if !billwise && !docs.is_empty() {
             b.problems.push("tally_no_billwise".into());
         }
-        for (mut doc, reference) in docs {
-            let paid = reference.map(|r| settled.get(&(doc.contact.clone(), r)).copied().unwrap_or_default());
-            // Without bill-wise details nothing says what is still due: treat it as settled.
-            doc.balance = paid.map_or(Decimal::ZERO, |p| (doc.total - p).max(Decimal::ZERO));
+        for (mut doc, references) in docs {
+            // A voucher can split its amount across several payment commitments. An
+            // excess on one reference cannot settle a different one. Consume each
+            // settlement only once, even when a reference occurs on several lines.
+            if v::parse_date(&doc.date).is_some_and(|date| date <= cutover) {
+                let single = references.len() == 1;
+                for (reference, raw) in references {
+                    // Older exports can omit the amount for a single reference.
+                    let amount = if single && raw.is_empty() { doc.total } else { num(&raw).abs() };
+                    let paid = settled.entry((doc.contact.clone(), reference)).or_default();
+                    let used = amount.min(*paid);
+                    *paid -= used;
+                    doc.balance += amount - used;
+                }
+                doc.balance = doc.balance.min(doc.total);
+            }
             b.documents.push(doc);
         }
         // Parties roll into the receivables and payables control accounts.
@@ -2701,6 +2711,40 @@ mod tests {
         </ENVELOPE>"#;
         let b = tally::parse(xml, v::parse_date("2026-06-30").unwrap()).unwrap();
         assert!(b.balances.is_empty(), "{:?}", b.balances);
+    }
+
+    #[test]
+    fn tally_nets_each_bill_reference_on_its_own() {
+        let xml = r#"<ENVELOPE>
+            <VOUCHER VCHTYPE="Purchase"><DATE>20260501</DATE><VOUCHERNUMBER>P1</VOUCHERNUMBER><PARTYLEDGERNAME>Atlas</PARTYLEDGERNAME>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>1000</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>A</NAME><AMOUNT>400</AMOUNT></BILLALLOCATIONS.LIST>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B</NAME><AMOUNT>600</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+            <VOUCHER VCHTYPE="Payment"><DATE>20260601</DATE>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>-600</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>Agst Ref</BILLTYPE><NAME>B</NAME><AMOUNT>-600</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+        </ENVELOPE>"#;
+        for (day, expected) in [("2026-05-31", 1000), ("2026-06-01", 400)] {
+            let b = tally::parse(xml, v::parse_date(day).unwrap()).unwrap();
+            assert_eq!(b.documents[0].balance, Decimal::from(expected));
+        }
+        let cut = v::parse_date("2026-06-30").unwrap();
+        for (paid, expected) in [(200, 800), (700, 400)] {
+            let changed = xml.replace("-600", &format!("-{paid}"));
+            let b = tally::parse(&changed, cut).unwrap();
+            assert_eq!(b.documents[0].balance, Decimal::from(expected));
+        }
+        let split = xml.replace("<AMOUNT>1000", "<AMOUNT>400").replace(
+            "<BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B",
+            "</LEDGERENTRIES.LIST><LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>600</AMOUNT>\
+             <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B",
+        );
+        let b = tally::parse(&split, cut).unwrap();
+        assert_eq!((b.documents[0].total, b.documents[0].balance), (1000.into(), 400.into()));
     }
 
     #[test]

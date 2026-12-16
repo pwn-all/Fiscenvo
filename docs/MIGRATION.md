@@ -204,7 +204,9 @@ by period and run the move once per file, which brings nothing twice).
   do not affect balances, documents or settlements.
 - Sales and Credit Note vouchers become invoices and credit notes, Purchase and Debit Note vouchers
   bills and supplier credits.
-- Open amounts come from **bill-wise details** (New Ref against Agst Ref). Without them every document
+- Open amounts come from **bill-wise details** (New Ref against Agst Ref). When a purchase
+  [splits into several references](https://help.tallysolutions.com/credit-purchases/), the importer
+  nets each reference separately for that party and adds the remainders. Without them every document
   goes to the archive and the report warns that receivables come over as one balance.
 
 ## Limits
