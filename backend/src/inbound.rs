@@ -761,6 +761,7 @@ pub fn expense_from(
     let debit_note = p.kind == "invoice" && p.type_code.as_deref() == Some("383");
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
+        supply_date: p.supply_date().map(str::to_string),
         // An amount still payable is a bill, even if due on receipt. Credit notes are
         // handled separately (a refund or credit against the original bill). A due date the purchase
         // would refuse (unreadable, before the invoice, over five years on) falls back to the invoice date.
@@ -2284,6 +2285,24 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn cash_rule_uses_the_inbound_supply_day_before_the_invoice() {
+        for (day, blocked) in [("2026-12-31", false), ("2027-01-01", true)] {
+            let xml = invoice_of(&[("120000", "S", "5")], "").replace(
+                "<cbc:InvoiceTypeCode>",
+                &format!("<cbc:TaxPointDate>{day}</cbc:TaxPointDate><cbc:InvoiceTypeCode>"),
+            );
+            let parsed = parse_ubl(&xml).unwrap();
+            let mut bill = expense_from(&parsed, None, None, None, None);
+            bill.received_on = Some("2027-02-01".into());
+            bill.intended_payment_method = Some("cash".into());
+            bill.normalize();
+            assert_eq!(bill.cash_blocked(), blocked);
+            assert_eq!(bill.supply_date.as_deref(), Some(day));
+            assert_eq!(bill.tax_point().unwrap().to_string(), "2027-02-01");
+        }
     }
 
     #[test]

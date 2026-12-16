@@ -754,6 +754,11 @@ impl ExpenseData {
         ((cash + open) / total).min(Decimal::ONE)
     }
 
+    /// MD 256/2026 dates a supply by its tax point, independent of receipt of the invoice.
+    pub(crate) fn supply_day(&self) -> Option<Date> {
+        v::parse_date(self.supply_date.as_deref().unwrap_or(&self.date))
+    }
+
     /// The part of the supply's value paid, or intended to be paid, in cash by the end of `day` (`None`: whatever is
     /// recorded), in AED: the whole value, or for a supply paid partly in cash, its share (value × cash paid ÷ the
     /// consideration; the app's reading pending FTA guidance). Zero for a supply dated before the rule (MD 256/2026
@@ -761,7 +766,7 @@ impl ExpenseData {
     // shortcut: a credit note never takes the limit; one for a supply the limit took recovers nothing only when its
     // recoverable share is set to 0 by hand.
     pub fn cash_value_aed(&self, day: Option<Date>) -> Decimal {
-        if self.credit_note || v::parse_date(&self.date).is_none_or(|d| d < cash_rule_from()) {
+        if self.credit_note || self.supply_day().is_none_or(|d| d < cash_rule_from()) {
             return Decimal::ZERO;
         }
         round2(self.value_aed() * self.cash_share(day))
@@ -1315,7 +1320,7 @@ impl ExpenseData {
 /// Supplies paid, or to be paid, in cash: `(date of supply, supplier, value paid in cash in AED)` of `all`.
 fn cash_supplies(all: &[StoredExpense]) -> Vec<(Date, &ExpenseData, Decimal)> {
     all.iter()
-        .filter_map(|e| Some((v::parse_date(&e.data.date)?, &e.data, e.data.cash_value_aed(None))))
+        .filter_map(|e| Some((e.data.supply_day()?, &e.data, e.data.cash_value_aed(None))))
         .filter(|(_, _, cash)| *cash > Decimal::ZERO)
         .collect()
 }
@@ -1329,7 +1334,7 @@ pub fn cash_over_year(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> 
     of.iter()
         .filter(|e| e.data.cash_value_aed(None) > Decimal::ZERO && e.data.claims_input_tax())
         .filter(|e| {
-            let Some(day) = v::parse_date(&e.data.date) else { return false };
+            let Some(day) = e.data.supply_day() else { return false };
             let from = add_months(day, -12);
             cash.iter().filter(|(d, _, _)| from < *d && *d <= day).map(|x| x.2).sum::<Decimal>() > CASH_LIMIT_YEAR
         })
@@ -1346,7 +1351,7 @@ pub fn cash_split(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> {
         .filter(|e| e.data.claims_input_tax())
         .filter(|e| {
             let d = &e.data;
-            let (Some(day), mine) = (v::parse_date(&d.date), d.cash_value_aed(None)) else { return false };
+            let (Some(day), mine) = (d.supply_day(), d.cash_value_aed(None)) else { return false };
             let same = |o: &ExpenseData| match (d.supplier_id, o.supplier_id) {
                 (Some(a), Some(b)) => a == b,
                 _ => crate::suppliers::same(

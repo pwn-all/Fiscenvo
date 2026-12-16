@@ -572,7 +572,7 @@
 		more.bill ? more.intended_payment_method === 'cash' : more.payment_method === 'cash' || (more.payment_method === 'employee' && more.paid_in_cash)
 	);
 	const valueAed = $derived(Number(split ? lineNet : decimalInput(x.net_amount)) * (x.currency === 'AED' ? 1 : Number(x.exchange_rate) || 0));
-	const cashOver = $derived(inCash && x.date >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
+	const cashOver = $derived(inCash && (x.supply_date || x.date) >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
 	const showAttribution = $derived(claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
 	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
 	const customsOptions = $derived(IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`), hint: t(`vr.customs.${c}_hint`) })));

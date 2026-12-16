@@ -100,11 +100,12 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     // shortcut: reads every purchase; select by date of supply in SQL when companies keep years of them.
     let mut all = expenses::load_range(&st, &ctx, None, None).await?;
     all.retain(|e| e.imported.is_none() && !e.data.credit_note && e.data.category != "supplier_advance");
-    let dated =
-        |e: &StoredExpense, a: time::Date, b: time::Date| v::parse_date(&e.data.date).is_some_and(|d| a < d && d <= b);
+    let dated = |e: &StoredExpense, a: time::Date, b: time::Date| e.data.supply_day().is_some_and(|d| a < d && d <= b);
     let mut rows: Vec<&StoredExpense> =
         all.iter().filter(|e| from.previous_day().is_some_and(|f| dated(e, f, to))).collect();
-    rows.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
+    rows.sort_by(|a, b| {
+        (a.data.supply_day(), &a.data.document_number).cmp(&(b.data.supply_day(), &b.data.document_number))
+    });
     let year_from = expenses::add_months(to, -12);
     let year_cash: Decimal = all.iter().filter(|e| dated(e, year_from, to)).map(|e| e.data.cash_value_aed(None)).sum();
     let line = |e: &StoredExpense| {
@@ -120,7 +121,7 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
                     "paid_at": d.paid_at, "account": d.paid_account })
         };
         json!({
-            "id": e.id, "date": d.date, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
+            "id": e.id, "date": d.supply_date.as_ref().unwrap_or(&d.date), "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
             "document_number": d.document_number, "currency": d.currency, "value_aed": t.net_aed, "vat_aed": t.vat_aed,
             "recovered_vat_aed": t.recoverable_vat_aed + t.residual_vat_aed, "cash_aed": d.cash_value_aed(None),
             "paid": evidence(e), "how": how, "status": status(e),

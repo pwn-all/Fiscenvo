@@ -329,7 +329,9 @@ all such supplies in twelve consecutive months (Art. 3), counts as cash "any pay
 any other means that does not enable verification of the transfer of Consideration through a licensed financial
 institution", bans splitting a supply, its consideration, invoices or payments to avoid the threshold, and asks for
 evidence of the method of payment on request (Art. 4). It applies to supplies with a date of supply from 1 January
-2027 (Art. 5).
+2027 (Art. 5). The limit, the rolling twelve months and the cash report use the date of supply, including
+the date on an incoming e-invoice. Where none is given they use the invoice date. The date the invoice
+arrives still determines when the business can first recover input tax.
 
 | Paid, or to be paid, in cash | In Fiscenvo |
 | ----------------------------- | ----------- |
