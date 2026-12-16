@@ -508,7 +508,8 @@ impl Us {
 }
 
 /// A tax invoice (389) or tax credit note (261) a customer raised for us under self-billing (Executive Regulation Art.
-/// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing): we are its seller. It is our sale, booked as one, never a
+/// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing), or a commercial invoice (480) or its credit note (81) it
+/// issued on our behalf under that specification (`self_billed`): we are its seller. It is our sale, booked as one, never a
 /// purchase (docs/E-INVOICING.md "Self-billed by your customers"). A VAT group's TRN is every member's, each with its
 /// own TIN (MoF e-invoicing guidelines §13.2): with another member's TIN it is that member's document.
 pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
@@ -516,7 +517,7 @@ pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
     let sister = |t: &str| other_tin && us.group_trn(t);
     let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| !sister(t) && us.trns_on(p).any(|u| u == t));
     let ours_tin = p.supplier.tin.is_some() && p.supplier.tin == us.tin;
-    matches!(p.type_code.as_deref(), Some("389" | "261")) && (ours_trn || ours_tin)
+    self_billed(p) && (ours_trn || ours_tin)
 }
 
 /// The document's checks with `buyer_not_us`: its buyer's TRN or TIN differs from the company's (each compared only
@@ -1018,8 +1019,15 @@ fn document_of(p: &Parsed) -> expenses::Document<'_> {
     }
 }
 
+/// Issued by the buyer: a self-billed 389 or 261, or a 480 or 81 under the self-billing specification. Commercial
+/// invoices are not self-billed for VAT, but by agreement the buyer may issue the e-invoice on the supplier's behalf
+/// (MoF e-invoicing guidelines §10.3).
 fn self_billed(p: &Parsed) -> bool {
-    matches!(p.type_code.as_deref(), Some("389" | "261"))
+    match p.type_code.as_deref() {
+        Some("389" | "261") => true,
+        Some("480" | "81") => p.profile.as_deref() == Some(crate::pint_ae::SELF_BILLING_CUSTOMIZATION_ID),
+        _ => false,
+    }
 }
 
 fn same_inbound(p: &Parsed, q: &Parsed) -> bool {
@@ -2626,6 +2634,13 @@ mod tests {
         // A 380 naming us as its seller is no self-billed document: another company's buyer, as before.
         let ours = parse_ubl(SAMPLE).unwrap();
         assert!(!raised_by_buyer(&ours, &us));
+        // A commercial invoice the buyer issued for us: only under the self-billing specification.
+        let mut commercial = p.clone();
+        commercial.type_code = Some("480".into());
+        assert!(!raised_by_buyer(&commercial, &us));
+        commercial.profile = Some(crate::pint_ae::SELF_BILLING_CUSTOMIZATION_ID.into());
+        assert!(raised_by_buyer(&commercial, &us));
+        assert_eq!(blocking(&checks(&commercial, &us)), ["self_billing_agreement_missing"]);
         // In a VAT group, the group's TRN with a sister member's TIN is that member's document, not ours; with ours, or
         // none, it is ours. Our own TRN with another TIN stays ours (a TRN is no other company's).
         let member = crate::vat_group::Member {

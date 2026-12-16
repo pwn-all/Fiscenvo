@@ -1617,6 +1617,11 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
         "unit_code": "H87", "unit_price": "20000", "tax_category": "AE", "rc_goods_type": "DL8.48.8.2",
         "gtin": "12345678" });
     let reverse = raised(&mut ceo, "SB-RC-1", phones).await;
+    // A commercial invoice (480) the buyer issued on Copper's behalf under the self-billing specification.
+    let commercial = raised(&mut ceo, "SB-EX-1", goods("500", "E"))
+        .await
+        .replace("urn:peppol:pint:billing-1@ae-1", "urn:peppol:pint:selfbilling-1@ae-1");
+    assert!(commercial.contains(">480</cbc:InvoiceTypeCode>"), "{commercial}");
     // A sister member raising Copper's sale: taxed as the buyer wrote it, and out of scope (O) as issuing writes it.
     let mut east_customer = contact("Copper East", Some(group_trn));
     east_customer["tin"] = json!("1007654322");
@@ -1674,6 +1679,20 @@ async fn customers_self_billed_reverse_charge_and_group_sales() {
         "{s}"
     );
     assert_eq!((num(&s["totals"]["tax_total"]), num(&s["totals"]["tax_inclusive"])), (dec("0"), dec("20000")));
+    // The commercial invoice: Copper's untaxed sale to the buyer, under the agreement, as the buyer wrote it.
+    let convert = upload(&mut ceo, &commercial).await;
+    let done = ceo.ok("POST", &convert, Some(json!({}))).await;
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (
+            s["type_code"].as_str(),
+            s["customer_id"].as_str(),
+            num(&s["totals"]["tax_total"]),
+            num(&s["totals"]["tax_inclusive"])
+        ),
+        (Some("480"), Some(customer.as_str()), dec("0"), dec("500")),
+        "{s}"
+    );
 
     // Between members the supply is disregarded (Decree-Law Art. 14(4)): VAT the buyer charged on it is refused, one
     // out of scope is booked as issuing books it, outside the VAT return.
