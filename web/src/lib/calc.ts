@@ -46,6 +46,25 @@ export function fmtCents(c: bigint): string {
 	return `${neg ? '-' : ''}${abs / 100n}.${frac}`;
 }
 
+/** `a / b` rounded half away from zero to 4 decimals (both positive), exactly as the server converts prices. */
+export function divRound4(a: string, b: string): string {
+	const x = parseDec(a);
+	const y = parseDec(b);
+	if (!x || !y || x.v < 0n || y.v <= 0n) return '';
+	const n = x.v * 10n ** BigInt(y.s + 4);
+	const d = y.v * 10n ** BigInt(x.s);
+	let q = n / d;
+	if ((n % d) * 2n >= d) q += 1n;
+	const str = q.toString().padStart(5, '0');
+	return `${str.slice(0, -4)}.${str.slice(-4)}`;
+}
+
+/** The catalogue holds cost in AED, even when its selling price uses another currency. */
+export function catalogueCost(cost: string | null | undefined, currency: string, rate?: string | null): string {
+	if (!cost) return '';
+	return currency.trim().toUpperCase() === 'AED' ? cost : divRound4(cost, rate ?? '');
+}
+
 /** Remove the saved manual part from a calculated VAT adjustment. */
 export function automaticAdjustment(total: string, manual?: string): string {
 	return fmtCents(round2(parseDec(total) ?? ZERO) - round2(parseDec(manual) ?? ZERO));

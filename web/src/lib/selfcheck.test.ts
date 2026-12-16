@@ -1953,7 +1953,17 @@ test('ageing buckets and open items from a spreadsheet', () => {
 });
 
 import { DIRHAM, withDirham } from './dirham.ts';
-import { retentionParts } from './calc.ts';
+import { catalogueCost, retentionParts } from './calc.ts';
+
+test('purchase and deemed supply costs are converted from AED at the document rate', () => {
+	assert.equal(catalogueCost('367.25', 'AED', '3.6725'), '367.25');
+	assert.equal(catalogueCost('3,672.50', 'USD', '3.6725'), '1000.0000');
+	assert.equal(catalogueCost('367.25', 'usd', '3.6725'), '100.0000');
+	assert.equal(catalogueCost('1', 'USD', '3'), '0.3333');
+	assert.equal(catalogueCost('1', 'USD', '0'), '');
+	assert.equal(catalogueCost('1', 'USD', null), '');
+	assert.equal(catalogueCost(undefined, 'AED'), '');
+});
 
 test('the Dirham sign replaces AED, left of the amount (B158)', () => {
 	const s = withDirham(1234.5, 'en-AE');

@@ -2,7 +2,7 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
-	import { computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
+	import { catalogueCost, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
 	import { addDays, date, money, today } from '#lib/format.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -168,8 +168,20 @@
 		}
 	});
 
-	/** Fills a line from a catalogue item; the price only when the currencies match. */
+	// Only a suggested price follows a change of rate. Typing a price takes the line out of this set.
+	const defaults = new WeakMap<Line, Item>();
+	$effect(() => {
+		if (!flags[DEEMED]) return;
+		const { currency, exchange_rate } = inv;
+		for (const line of inv.lines) {
+			const item = defaults.get(line);
+			if (item) line.unit_price = catalogueCost(item.cost, currency, exchange_rate);
+		}
+	});
+
+	/** Fills a line from a catalogue item; the selling price only when the currencies match. */
 	function pickItem(line: Line, id: string) {
+		defaults.delete(line);
 		const item = catalogue.find((x) => x.id === id);
 		if (!item) {
 			line.item_id = undefined;
@@ -190,9 +202,9 @@
 		// Its sales account and dimensions (B115, B116); the server fills them too when left out.
 		line.account = item.sales_account ?? line.account;
 		if (item.dims && Object.keys(item.dims).length && !Object.keys(line.dims ?? {}).length) line.dims = { ...item.dims };
-		if (item.currency === inv.currency) line.unit_price = item.price;
+		defaults.set(line, item);
 		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
-		if (flags[DEEMED] && item.cost) line.unit_price = item.cost;
+		line.unit_price = flags[DEEMED] ? catalogueCost(item.cost, inv.currency, inv.exchange_rate) : item.currency === inv.currency ? item.price : '';
 		onCategory(line);
 		listPrice(line);
 	}
@@ -203,7 +215,7 @@
 		if (!line.item_id || !inv.customer_id || flags[DEEMED] || selfBilled || isCredit) return;
 		const q = new URLSearchParams({ customer: inv.customer_id, quantity: decimalInput(line.quantity || '1').trim() || '1', date: inv.issue_date || today() });
 		const p = await get<{ price: string; currency: string; list: { id: string; name: string } | null }>(`/api/companies/${cid}/items/${line.item_id}/price?${q}`).catch(() => null);
-		if (p?.list && p.currency === inv.currency) line.unit_price = p.price;
+		if (p?.list && p.currency === inv.currency && !flags[DEEMED]) line.unit_price = p.price;
 	}
 
 	// Discounts and charges on the whole document (IBG-20/21): invoices and their templates, not a margin-scheme
@@ -421,6 +433,13 @@
 			inv.payment_means = '30';
 			dueAuto = true;
 			onIssueDate();
+			for (const line of inv.lines) {
+				const item = defaults.get(line);
+				if (item) {
+					line.unit_price = item.currency === inv.currency ? item.price : '';
+					listPrice(line);
+				}
+			}
 		}
 	}
 
@@ -929,7 +948,7 @@
 							</div>
 							<div class="field">
 								<label for="l{i}-price">{t('line.unit_price')}</label>
-								<input id="l{i}-price" bind:value={line.unit_price} inputmode="decimal" dir="ltr" placeholder="0.00" aria-invalid={!!lineErr(i, 'unit_price')} />
+								<input id="l{i}-price" bind:value={line.unit_price} oninput={() => defaults.delete(line)} inputmode="decimal" dir="ltr" placeholder="0.00" aria-invalid={!!lineErr(i, 'unit_price')} />
 								{#if lineErr(i, 'unit_price')}<span class="err">{tc('v', lineErr(i, 'unit_price'))}</span>{/if}
 							</div>
 							<div class="field">

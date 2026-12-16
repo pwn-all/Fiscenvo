@@ -1,6 +1,7 @@
 // Point of sale (backend/src/pos.rs, docs/POS.md): types and the cart arithmetic. Amounts follow the invoice
 // engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
-import { computeTotals, fmtCents, parseDec } from './calc.ts';
+import { computeTotals, divRound4, fmtCents, parseDec } from './calc.ts';
+export { divRound4 } from './calc.ts';
 import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
 import type { LotLine, Tracking } from './items.ts';
 
@@ -194,19 +195,6 @@ export function compound(line: string, order: string): string {
 /** The sale's currency and its rate (AED per unit); AED has none. */
 export type SaleCurrency = { code: string; rate?: string };
 export const AED: SaleCurrency = { code: 'AED' };
-
-/** `a / b` rounded half away from zero to 4 decimals (both positive), exactly as the server converts prices. */
-export function divRound4(a: string, b: string): string {
-	const x = parseDec(a);
-	const y = parseDec(b);
-	if (!x || !y || y.v === 0n) return '';
-	const n = x.v * 10n ** BigInt(y.s + 4);
-	const d = y.v * 10n ** BigInt(x.s);
-	let q = n / d;
-	if ((n % d) * 2n >= d) q += 1n;
-	const str = q.toString().padStart(5, '0');
-	return `${str.slice(0, -4)}.${str.slice(-4)}`;
-}
 
 /** A catalogue price in the sale's currency: as is in its own, converted from AED at the sale's rate; '' otherwise. */
 export function priceIn(item: Pick<PosItem, 'price' | 'currency'>, sale: SaleCurrency): string {

@@ -126,6 +126,11 @@ tracking cannot be turned off once the item has stock history (`409 stock_histor
 instead), and turning it on or changing the cost is refused when it would change postings in a closed
 period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
 
+Catalogue cost is always in AED. A purchase order or deemed supply in another currency divides that cost
+by the document's AED exchange rate, to four decimal places per unit (VAT Decree-Law Arts. 37 and 69).
+The suggested cost follows rate changes until you type a price. Without a cost or a usable rate, enter
+the unit price in the document currency.
+
 ## Price lists
 
 Named **price lists** (B153, *Items → Price lists*, `pricing.rs`, sealed like the catalogue) give trade, wholesale,
