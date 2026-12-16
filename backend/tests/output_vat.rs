@@ -995,3 +995,27 @@ async fn vat_summary_uses_the_returns_delivery_emirate() {
     let (amount, vat) = split(&vat["vat"], "1c_online");
     assert_eq!(summary["boxes"]["box1_by_emirate"], json!([{"emirate":"SHJ","taxable":amount,"vat":vat}]));
 }
+
+#[tokio::test]
+async fn ecommerce_corrections_reconcile_the_split_in_returns_and_disclosures() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    ecommerce(&mut b, &base).await;
+    let q = format!("{base}/filings/vat/2026-01-01");
+    let row =
+        json!({"period":"2025-10-01","box":"1c","amount":"100000","vat":"5000","note":"Online sales","online":true});
+    let ret = b.ok("PUT", &q, Some(json!({"adjustments":{},"corrections":[row]}))).await;
+    assert_eq!(split(&ret["vat"], "1c_online"), (json!("100000.00"), json!("5000.00")));
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let rows = json!([{"box":"1c","amount":"400000","vat":"20000","note":"Online","online":true},
+        {"box":"1c","amount":"100","vat":"5","note":"In store"}]);
+    let vd = b
+        .ok(
+            "POST",
+            &format!("{q}/disclosures"),
+            Some(json!({"rows":rows,"reason":"Missed sales","aware_on":"2026-05-01"})),
+        )
+        .await;
+    assert_eq!(split(&vd["before"], "1c_online"), (json!("100000.00"), json!("5000.00")));
+    assert_eq!(split(&vd["after"], "1c_online"), (json!("500000.00"), json!("25000.00")));
+    assert_eq!(split(&vd["after"], "1c_other"), (json!("100.00"), json!("5.00")));
+}

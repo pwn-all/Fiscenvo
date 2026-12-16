@@ -61,6 +61,8 @@ const CT_BOXES: [&str; 2] = ["taxable_income", "losses_received"];
 pub struct Row {
     #[serde(rename = "box")]
     pub box_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
     pub amount: Decimal,
     pub vat: Decimal,
     pub note: String,
@@ -185,6 +187,7 @@ pub async fn submitted_corrections(
                 Correction {
                     period: d.period_start.to_string(),
                     box_id: r.box_id.clone(),
+                    online: r.online,
                     amount: r.amount,
                     vat: r.vat,
                     note: format!("Voluntary disclosure {reference}"),
@@ -257,6 +260,25 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
                 .collect();
             out["boxes"] = json!(shown);
             out["payable"] = json!(round2(due - recoverable));
+            // Reconcile each split to the corrected return. Preserve the filed adjustments and labels.
+            if let Some(parts) = out.get_mut("emirate_split").and_then(Value::as_array_mut) {
+                for (id, (amount, vat, _)) in boxes.iter().filter(|(id, _)| filings::emirate_row(id)) {
+                    let key = format!("{id}_online");
+                    let Some(online) = parts.iter_mut().find(|p| p["box"] == key) else { continue };
+                    let (mut a, mut v) = (num(&online["amount"]), num(&online["vat"]));
+                    for r in rows.iter().filter(|r| r.online && r.box_id == *id) {
+                        a += r.amount;
+                        v += r.vat;
+                    }
+                    online["amount"] = json!(round2(a));
+                    online["vat"] = json!(round2(v));
+                    let key = format!("{id}_other");
+                    if let Some(other) = parts.iter_mut().find(|p| p["box"] == key) {
+                        other["amount"] = json!(round2(*amount - a));
+                        other["vat"] = json!(round2(*vat - v));
+                    }
+                }
+            }
         }
         "excise" => {
             let mut boxes: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
@@ -742,6 +764,9 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn)
         let field = |n: &str| format!("rows.{i}.{n}");
         if !boxes.contains(&r.box_id.as_str()) {
             e.add(field("box"), "invalid");
+        }
+        if r.online && (kind != "vat" || !filings::emirate_row(&r.box_id)) {
+            e.add(field("online"), "invalid");
         }
         // What was received only shrinks: more is a transfer of the two companies' open returns.
         let most = if r.box_id == "losses_received" { Decimal::ZERO } else { max };

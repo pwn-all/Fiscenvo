@@ -1111,7 +1111,7 @@ export type TaxAccount = {
 };
 
 /** A voluntary disclosure (B095). */
-export type DisclosureRow = { box: string; amount: string; vat: string; note: string };
+export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string };
 export type Disclosure = {
 	id: string;
 	kind: TaxKind;
@@ -1207,7 +1207,7 @@ export const CT_ADJUSTMENTS = [
 ] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
-export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string; found_on?: string };
+export type VatCorrection = { period: string; box: string; online?: boolean; amount: string; vat: string; note: string; found_on?: string };
 export type BoxFigure = { amount: string; vat: string };
 /** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
 export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };

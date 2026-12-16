@@ -1064,7 +1064,8 @@ exceeded, that year's taxable e-commerce supplies (AED 100,000,000.00 does not c
 Within the window, invoices flagged as e-commerce go to box 1a-1g of their UAE delivery address's emirate; other
 invoices are unchanged. Each emirate's box then shows its two rows as EmaraTax does: e-commerce supplies and other
 standard-rated supplies, each with amount, VAT and adjustment (entered per row), the box being their sum; bad-debt
-relief follows its invoice. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
+relief follows its invoice. Mark corrections and voluntary disclosure rows for online sales as e-commerce.
+Use separate rows to correct both channels in one emirate. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
 emirate, which stay in the emirate of the establishment. The return's export and its JSON, CSV, XLSX and XML files
 carry the rows after the boxes (`emirate_split`: `1c_online`, `1c_other`, …).
 

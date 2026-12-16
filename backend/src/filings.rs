@@ -310,6 +310,10 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
 
 const EMIRATE_BOXES: [(&str, &str); 7] =
     [("1a", "AUH"), ("1b", "DXB"), ("1c", "SHJ"), ("1d", "AJM"), ("1e", "UAQ"), ("1f", "RAK"), ("1g", "FUJ")];
+pub(crate) fn emirate_row(id: &str) -> bool {
+    EMIRATE_BOXES.iter().any(|(b, _)| *b == id)
+}
+
 /// The VAT 201 box of standard-rated supplies made in `emirate` (1b when unknown).
 pub(crate) fn emirate_box(emirate: Option<&str>) -> &'static str {
     EMIRATE_BOXES.iter().find(|(_, e)| Some(*e) == emirate).map_or("1b", |(b, _)| *b)
@@ -335,6 +339,9 @@ pub struct Correction {
     pub period: String,
     #[serde(rename = "box")]
     pub box_id: String,
+    /// The e-commerce part of a standard-rated supplies box (VATP033).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
     /// Net amount of the correction in AED, signed.
     pub amount: Decimal,
     /// Its VAT in AED, signed.
@@ -1500,6 +1507,11 @@ fn vat_figures(
     for c in &inp.corrections {
         if let Some(b) = CORRECTION_BOXES.iter().find(|b| **b == c.box_id) {
             add(b, round2(c.amount), round2(c.vat));
+            if split && c.online && emirate_row(b) {
+                let row = online.entry(b).or_insert((zero(), zero(), zero()));
+                row.0 += round2(c.amount);
+                row.1 += round2(c.vat);
+            }
         }
     }
     // Bad debts in the emirate box of the supply (Decree-Law Art. 64; FTA VATP024): the relief in the adjustment column,
@@ -4995,6 +5007,9 @@ async fn update(
         }
         if !boxes.contains(&c.box_id.as_str()) || (kind == "vat" && c.box_id == "6") {
             e.add(field("box"), "invalid");
+        }
+        if c.online && (kind != "vat" || !emirate_row(&c.box_id)) {
+            e.add(field("online"), "invalid");
         }
         e.decimal(&field("amount"), c.amount, -max, max, 2);
         e.decimal(&field("vat"), c.vat, -max, max, 2);

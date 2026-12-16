@@ -30,11 +30,14 @@
 	{#each corrections as c, i (i)}
 		<div class="grid c3 row-item">
 			<Field id="vc-period-{i}" label={t('vc.period')} type="date" bind:value={c.period} readonly={!editable} error={err(i, 'period')} />
-			<Field id="vc-box-{i}" label={t('vc.box')} bind:value={c.box} options={boxes} disabled={!editable} error={err(i, 'box')} />
+			<Field id="vc-box-{i}" label={t('vc.box')} bind:value={() => c.box, (v) => { c.box = v; if (!/^1[a-g]$/.test(v)) c.online = undefined; }} options={boxes} disabled={!editable} error={err(i, 'box')} />
 			<Field id="vc-found-{i}" label={t('vc.found_on')} type="date" bind:value={c.found_on} optional readonly={!editable} error={err(i, 'found_on')} />
 			<Field id="vc-amount-{i}" label={t('vc.amount')} bind:value={c.amount} inputmode="decimal" readonly={!editable} error={err(i, 'amount')} />
 			<Field id="vc-vat-{i}" label={t('vc.vat')} bind:value={c.vat} inputmode="decimal" readonly={!editable} error={err(i, 'vat')} />
 			<Field id="vc-note-{i}" label={t('vc.note')} bind:value={c.note} maxlength={300} readonly={!editable} error={err(i, 'note')} />
+			{#if !excise && /^1[a-g]$/.test(c.box)}
+				<label class="check span3"><input type="checkbox" bind:checked={c.online} disabled={!editable} /><span>{t('vc.online')}</span></label>
+			{/if}
 			{#if editable}
 				<div class="row end span3">
 					<button type="button" class="btn ghost sm" onclick={() => (corrections = corrections.filter((_, k) => k !== i))}>{t('vc.remove')}</button>

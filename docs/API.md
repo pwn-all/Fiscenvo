@@ -1784,6 +1784,7 @@ type Filing = {
     // purchases. Includes residual VAT at the original period's percentage (TAX-FILING.md "Unpaid bills and cash payments").
     input_vat?: { box9: string; box10: string; cash_blocked_vat: string;
                   changes: { expense_id: string; date: string; reason: string; box9: string; box10: string }[] };
+    // Corrections and disclosure rows on VAT boxes 1a–1g take online?: boolean (default false).
     // Within an e-commerce reporting window (TAX-FILING.md "E-commerce supplies by emirate"): each emirate's two rows,
     // the box being their sum; adjustments are entered as "1c_online" (≤ 0) and "1c" (the other supplies' row).
     emirate_split?: { box: string /* "1c_online" | "1c_other" … */; label: string; amount: string; vat: string;
@@ -1946,7 +1947,7 @@ type Disclosure = {
   status: "draft" | "approved" | "submitted"; aware_on: string;
   deadline: string;                 // 20 Business Days after aware_on
   submitted_on: string | null; payment_due: string | null;   // 20 Business Days after the submission
-  rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
+  rows: { box: string; online?: boolean; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
   before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
                                     // and CT `income_before_losses` and `losses` ({available, used, created, forfeited, carried_forward})

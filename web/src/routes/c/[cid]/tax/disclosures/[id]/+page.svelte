@@ -310,9 +310,12 @@
 				</div>
 				{#each form.rows as r, i (i)}
 					<div class="grid {kind === 'ct' ? 'c2 ct' : 'c3'} row-item">
-						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
+						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={() => r.box, (v) => { r.box = v; if (!/^1[a-g]$/.test(v)) r.online = undefined; }} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
+						{#if kind === 'vat' && /^1[a-g]$/.test(r.box)}
+							<label class="check span3"><input type="checkbox" bind:checked={r.online} disabled={!editable} /><span>{t('vc.online')}</span></label>
+						{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>
 						{#if editable && form.rows.length > 1}
 							<div class="row end span3"><button type="button" class="btn ghost sm" onclick={() => (form.rows = form.rows.filter((_, k) => k !== i))}>{t('vc.remove')}</button></div>
