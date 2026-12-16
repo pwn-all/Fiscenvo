@@ -3546,7 +3546,7 @@ pub(crate) async fn load_principal(
 /// While `bill`, the purchase of the invoice it corrects, is still owed, the credit note is applied to it in the same
 /// transaction (credit applied on both, `expenses::apply_credit`'s records): the bill owes that much less and only
 /// the rest is paid, whenever and however it is paid (a bill a payment batch holds keeps the open credit note for a
-/// later batch or by hand). Otherwise the supplier owes the refund: received on the credit note's date.
+/// later batch or by hand). Any balance stays open until the supplier refunds it or it is applied.
 async fn book_self_billed(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3573,10 +3573,8 @@ async fn book_self_billed(
             && b.data.reversal.is_none()
     });
     if let Some(b) = open {
-        // An open credit note of the bill's supplier until it is applied.
-        (data.due_date, data.payment_method, data.supplier_id) =
-            (Some(data.date.clone()), b.data.payment_method.clone(), b.data.supplier_id);
-        data.payment_method = data.payment_method.filter(|m| m == "bank_transfer" || m == "cheque");
+        data.supplier_id = b.data.supplier_id;
+        data.payment_method = b.data.payment_method.clone().filter(|m| m == "bank_transfer" || m == "cheque");
     }
     let date = data.validate()?;
     let approval = crate::purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());

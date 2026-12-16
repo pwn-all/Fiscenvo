@@ -745,7 +745,7 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   the invoice's purchase is still to be paid, the credit is set against it: pay the supplier only the rest
   (a payment batch with that purchase does this for you).
   If you already paid it, the supplier owes you the credit: when the money arrives, open the credit note's
-  purchase (**Open the purchase**) and enter the date.
+  purchase (**Open the purchase**) and record the refund for the amount received.
 
 - **Deemed supply** (goods given away, taken for private use, or held when your VAT registration is
   cancelled). Tick **Deemed supply** in the editor; price each line at what it cost (a catalogue item fills in
@@ -1424,7 +1424,7 @@ gross total, check the selection; to book them as they are, give a reason (kept 
 Unpaid self-billed invoices also appear as open bills. For a part-paid invoice, select the matching supplier advance
 when recording the bill; if none is recorded yet, **Record the supplier advance** opens a new purchase filled in for
 it, and you come back to the invoice afterwards.
-Record the remaining payment on the purchase when you pay the supplier.
+Record the remaining payment on the purchase when you pay the supplier. Apply a supplier credit note to an open bill or record the refund when it arrives.
 
 ### 5.7 Imported goods and customs
 

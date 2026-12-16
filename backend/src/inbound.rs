@@ -761,10 +761,9 @@ pub fn expense_from(
     let debit_note = p.kind == "invoice" && p.type_code.as_deref() == Some("383");
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
-        // An amount still payable is a bill, even if due on receipt. Credit notes are
-        // handled separately (a refund or credit against the original bill). A due date the purchase
-        // would refuse (unreadable, before the invoice, over five years on) falls back to the invoice date.
-        due_date: (p.kind == "invoice" && p.payable > Decimal::ZERO).then(|| {
+        // A supplier credit reduces input tax when received (Decree-Law Art. 63(2)). It stays
+        // open until applied or refunded. Use the issue date when there is no usable due date.
+        due_date: (p.kind == "credit_note" || p.payable > Decimal::ZERO).then(|| {
             let issued = v::parse_date(&p.issue_date);
             let usable = |d: &String| {
                 v::parse_date(d).zip(issued).is_some_and(|(due, i)| due >= i && (due - i).whole_days() <= 366 * 5)

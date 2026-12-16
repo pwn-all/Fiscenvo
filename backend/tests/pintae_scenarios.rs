@@ -505,6 +505,15 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     assert_eq!((status, err["fields"]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
     ceo.ok("DELETE", &path, None).await;
     assert_eq!((refund["paid_at"].as_str(), refund["original_document"].as_str()), (None, Some("SB-00002")));
+    assert_eq!(refund["open_balance"], "3150.00", "the refund is still owed");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    assert_eq!((balance(&tb, "1010"), balance(&tb, "2000")), (dec("-12600"), dec("-6300")));
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses/{}/payments", refund["id"].as_str().unwrap()),
+        Some(json!({"date":day,"amount":"3150","method":"bank_transfer"})),
+    )
+    .await;
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
     // Both purchases: 24,000 less 6,000 of credit; input VAT 1,200 less 300; the second paid 12,600, 3,150 back.
     assert_eq!((balance(&tb, "7900"), balance(&tb, "1300")), (dec("18000"), dec("900")));

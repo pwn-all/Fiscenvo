@@ -979,9 +979,9 @@ or terms and payment means `1`, goes to `0235:9900000097` and books only its VAT
   `original_invoice_id` must be an issued self-billed invoice of the same supplier (`422
   credit_note.original_invoice_id: invalid`) at the same exchange rate (`409 exchange_rate_mismatch`). It is
   numbered `SBCN-00001`, `261` in a PINT AE Self-Billing `CreditNote`, and books a supplier credit note
-  expense (`credit_note: true`, `original_document` the invoice number): with the invoice's purchase still to
-  be paid, at that purchase's `paid_at` and `payment_method` (applied to it: an open credit note, which a
-  payment batch of the purchase sets against it, SUPPLIERS.md "Paying suppliers"), else as a refund on its date.
+  expense (`credit_note: true`, `original_document` the invoice number). It reduces the linked bill up to
+  the amount still owed. If a payment batch holds the bill, that batch can apply the credit.
+  Any balance remains open until applied to another bill or refunded. Only a recorded refund moves cash.
 
 ### Totals algorithm (the client mirrors it for live previews; the server is authoritative)
 

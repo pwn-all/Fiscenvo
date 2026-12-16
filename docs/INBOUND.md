@@ -116,6 +116,9 @@ Transmission](E-INVOICING.md#transmission)).
   purchase's received date when later than the document's own date: input tax is recovered from then (Decree-Law
   Art. 55(1); [TAX-FILING.md](TAX-FILING.md)) and the period lock reads it, so an invoice dated 20 January and
   received 5 March is recovered in March, never in January.
+- **Supplier credit notes.** A credit reduces input VAT when received (Decree-Law Art. 63(2)). It stays
+  open until applied to a bill or settled by recording the supplier's refund. Receiving a credit note
+  alone does not move cash.
 - **Payment terms.** A positive amount due creates an open bill, payable on the stated due date or, if
   missing, the invoice date. For a partially prepaid invoice, select an existing advance from the same
   supplier in the same currency covering the prepayment. Conversion applies it in the same transaction.

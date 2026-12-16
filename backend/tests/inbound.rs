@@ -140,6 +140,17 @@ async fn inbound_e_invoices() {
         (Some("-1200.00"), Some("-60.00"))
     );
 
+    // A credit note reduces the payable, but the supplier has not sent money.
+    assert_eq!(credit["open_balance"], "1260.00");
+    let tb = ceo.ok("GET", &format!("{buyer}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert!(!tb["rows"].as_array().unwrap().iter().any(|r| r["code"] == "1010" && r["debit"] != r["credit"]));
+    let settled = ceo
+        .ok("POST", &format!("{buyer}/expenses/{eid}/apply-credit"), Some(json!({"credit_note_id":credit["id"]})))
+        .await;
+    assert_eq!(settled["open_balance"], "0.00");
+    let left = ceo.ok("GET", &format!("{buyer}/expenses/{}", credit["id"].as_str().unwrap()), None).await;
+    assert_eq!(left["open_balance"], "0.00");
+
     // The sealed inbox: only admins manage it.
     let invite = ceo
         .ok(

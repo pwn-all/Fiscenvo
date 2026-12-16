@@ -432,8 +432,8 @@ marked as covering tax invoices only (`self_billing_invoices_only`).
     payable (2000) falls by the credit and only the rest is paid, whenever and however the bill is paid (by hand,
     a bank line, a payment batch); no payment date is copied, so nothing is left behind when the bill's payment
     moves;
-  - **refunded**: once the purchase is paid, the supplier owes the credit back; it counts as received on the
-    credit note's date until its purchase is given the day the money arrives (*Open the purchase*).
+  - **outstanding credit** stays open until applied to another bill or refunded. Record the refund
+    from **Open the purchase** when the money arrives. Only the recorded refund increases the bank balance.
 - PDF and print: headed by the supplier, titled **Tax Credit Note created by buyer** / إشعار دائن ضريبي صادر
   عن المشتري, with the original invoice and the reason.
 

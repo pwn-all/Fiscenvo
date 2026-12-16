@@ -490,9 +490,9 @@ the numbers used elsewhere stay valid.
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
    and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
-   A self-billed credit note books a supplier credit note: applied to the invoice's purchase while that bill is
-   owed (credit applied on both, so it follows the bill however and whenever the bill is paid), otherwise a
-   refund; box 9 falls in its period. Payment batches set supplier credit notes off against the bills of the same
+   A self-billed credit note books a supplier credit note. It reduces the linked bill up to the amount
+   still owed. Any unused credit remains open until applied or refunded. Only an actual refund moves cash.
+   Box 9 falls in the credit's period (Decree-Law Art. 63(2)). Payment batches set supplier credit notes off against the bills of the same
    supplier, a larger one in part (the rest stays to come back). *Closed 14 December 2026:* both leftovers
    (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)). The agreement's "period of approval" (RD 3.1): its
    optional last day and whether it covers credit notes are recorded and checked, and documents a customer
