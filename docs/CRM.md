@@ -39,7 +39,9 @@ deal into a `won` or `lost` stage sets `closed_at`. Totals on the board are summ
 deals are not converted.
 
 A won deal with a customer can become a **quote** or a **draft invoice** in one step
-(`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal.
+(`POST /crm/deals/:id/document`): one line with the deal title and value, linked back to the deal. The line is
+standard-rated for a VAT-registered company and outside the scope of VAT (`O`) for one that is not, which may charge
+no VAT (Decree-Law Art. 65).
 Save edits first: the form offers no document while the deal has unsaved changes. Send the deal's `updated_at` and
 the `currency` the form showed with the request. An explicit `exchange_rate` is AED per unit of that currency and
 only applies to foreign currencies. Invoice drafts can also use the [rate service](FX-RATES.md) (VAT Decree-Law,
