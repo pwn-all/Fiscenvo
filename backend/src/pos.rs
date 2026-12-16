@@ -2674,8 +2674,8 @@ async fn refund(
     };
     // Points already spent cannot come back: never more than the customer has left.
     let take_back = match (till.points > Decimal::ZERO && !sale_total.is_zero(), orig.doc.input.customer_id) {
-        (true, Some(c)) => (till.points * total / sale_total)
-            .round()
+        // Round the cumulative entitlement once, then deduct withdrawals made by earlier refunds.
+        (true, Some(c)) => ((till.points * ((refunded + total) / sale_total)).round() + points_back)
             .min(till.points + points_back)
             .min(points_left(&mut tx, &ctx, &settings, c).await?),
         _ => Decimal::ZERO,

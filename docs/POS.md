@@ -383,7 +383,8 @@ that waited for its register while later sales were counted.
   gone), every document is counted again. It is left out of backups and counted again after a restore. Writing it
   never waits: not for another writer, nor for a sign-off or a filing holding the company exclusively while it reads
   the ledger (the checkpoint then moves on at the next read).
-- **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
+- **Refunds.** A refund takes back the points earned on the cumulative share returned, rounded to
+  whole points, less earlier withdrawals. It never takes more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
   can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the current redemption value.
 - **Books** (both bases; IFRS 15.B39-B43): the value of points earned is a liability, deferred revenue in **2400**

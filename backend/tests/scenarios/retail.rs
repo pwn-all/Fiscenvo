@@ -246,6 +246,24 @@ async fn points_spent_at_a_new_rate_release_the_carrying_amount() {
     assert_eq!(after.get("2400"), dec("-9.40"), "only the 94 newly issued points remain");
 }
 
+#[tokio::test]
+async fn partial_returns_take_back_the_cumulative_points_earned() {
+    let Some((mut co, mut order, points, _)) = points_shop("0.01").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    order["lines"][0]["quantity"] = json!("4");
+    order["lines"][0]["discount_percent"] = json!("75");
+    let sale = u.post(&format!("{base}/pos/sales"), order).await;
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ONE);
+    let path = format!("{base}/pos/sales/{}/refund", id(&sale["document"]));
+    for _ in 0..4 {
+        u.post(&path, json!({"method":"cash","lines":[{"line":0,"quantity":"1"}]})).await;
+    }
+    assert_eq!(d(&u.get(&points).await["points"]), Decimal::ZERO);
+    let t = check_books(u, &base, &today().to_string(), "All points returned", Expect::default()).await;
+    assert_eq!(t.get("2400"), Decimal::ZERO);
+}
+
 const PROBE: &[u8] = include_bytes!("../fixtures/probe.wasm");
 /// A publisher on the instance's trusted list.
 const TRUSTED: [u8; 32] = [21u8; 32];
