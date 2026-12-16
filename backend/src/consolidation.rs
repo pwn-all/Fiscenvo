@@ -415,13 +415,14 @@ async fn update(
     // Written only over the group as read: the validated definition must not overwrite an election or filing saved
     // meanwhile.
     let (g, ()) = update_locked(&st, &auth, id, &read, |cur| {
-        let filed = cur.tax_group.take().map(|mut tg| {
+        let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
-            tg.filed
+            tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
+            (tg.filed, tg.left)
         });
         *cur = g;
-        if let (Some(tg), Some(filed)) = (cur.tax_group.as_mut(), filed) {
-            tg.filed = filed;
+        if let (Some(tg), Some((filed, left))) = (cur.tax_group.as_mut(), kept) {
+            (tg.filed, tg.left) = (filed, left);
         }
         Ok(())
     })

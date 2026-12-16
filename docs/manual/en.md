@@ -1796,9 +1796,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
   and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
-  split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan, so a repayment
-  repays the scheduled principal and the rest is interest; when matching a repayment in **Find and match**, type the
-  **Interest in this repayment** from the bank statement for a prepayment or an early payoff), letters of credit with their margin, documents and settlement by
+  split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
+  repayment in **Find and match** that is not exactly the next scheduled instalment, type the **Interest in this
+  repayment** from the bank statement), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
@@ -1809,8 +1809,10 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
   and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
-  A repayment beyond the instalment (a prepayment) pays only the interest accrued so far and repays principal with the
-  rest; a payment that covers all the principal left repays the loan.
+  A line that is exactly the next scheduled instalment is split by the schedule. For anything else (a prepayment, an
+  early payoff, less than the instalment, or a variable rate's interest above or below the schedule), type the
+  interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
+  principal is left, or when you tick **The bank's final settlement of the loan** with its interest.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.

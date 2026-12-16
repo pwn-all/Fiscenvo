@@ -50,6 +50,17 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
     update: "UPDATE tax_group_records SET data = $2 WHERE id = $1",
 }];
 
+/// Keeps the first day in the group of each company of `before` that `after` no longer has: its own returns of the
+/// group's years stay the group's ([`Membership::span`]), whichever of them were marked filed.
+pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
+    for c in before.iter().filter(|c| !after.contains(c)) {
+        if let Some(on) = tg.since(*c) {
+            tg.left.insert(*c, on.to_string());
+        }
+    }
+    tg.left.retain(|c, _| !after.contains(c));
+}
+
 /// The companies the group returns marked filed name among their members, as filed or in a disclosure.
 pub(crate) fn filed_with(tg: &TaxGroup) -> impl Iterator<Item = Uuid> + '_ {
     tg.filed
@@ -70,6 +81,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     g.companies.retain(|c| *c == company);
     tg.ownership.retain(|c, _| *c == company);
     tg.joined_on.retain(|c, _| *c == company);
+    tg.left.retain(|c, _| *c == company);
     tg.pre_grouping_losses.retain(|c, _| *c == company);
     (tg.realisation, tg.realisation_history) = Default::default();
     tg.filed
@@ -83,6 +95,10 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
             d.balances.retain(|c, _| *c == company);
             d.lines.retain(|l| l.company == company);
             d.rows.retain(|r| r.company == company);
+            // One correcting nothing of its own: why, when and how it was made are the others' (its line stays).
+            if d.rows.is_empty() {
+                (d.reason, d.aware_on, d.audit_notified, d.submitted_on, d.reference) = Default::default();
+            }
         }
     }
     g
@@ -105,14 +121,23 @@ impl Membership {
     }
 
     /// The first day of the company's first group period and the last day of its last (none while it stays in the group):
-    /// a company taken out of the group was in it for the returns filed with it, its joining day left with its other
-    /// entries (`validate`).
+    /// a company taken out of the group was in it from its first day, as kept when it left (`left`) or still in its own
+    /// entries (a copy restored from a backup), to its last return filed with the group; the group's years are its
+    /// membership's, marked filed or not (Art. 40(4)). One taken out before its first day was kept: from its first
+    /// return filed with the group.
     fn span(&self) -> Option<(Date, Option<Date>)> {
         if self.companies.contains(&self.company) {
             return Some((self.tg.since(self.company)?, self.tg.effective_to.as_deref().and_then(v::parse_date)));
         }
-        let since = self.filed().filter_map(|f| v::parse_date(&f.start)).min()?;
-        Some((since, Some(self.filed().filter_map(|f| v::parse_date(&f.end)).max()?)))
+        let until = self.filed().filter_map(|f| v::parse_date(&f.end)).max()?;
+        let since = match self.tg.left.get(&self.company) {
+            Some(on) => v::parse_date(on)?,
+            None if self.company == self.tg.parent || self.tg.ownership.contains_key(&self.company) => {
+                self.tg.since(self.company)?
+            }
+            None => self.filed().filter_map(|f| v::parse_date(&f.start)).min()?,
+        };
+        Some((since, Some(until)))
     }
 
     /// The company's own Tax Period `start`..`end` is one of the group's: the Parent files for the group, which is one
@@ -199,6 +224,9 @@ pub struct TaxGroup {
     /// First day of a later subsidiary's FTA-approved membership (Arts. 40(9), 41).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub joined_on: BTreeMap<Uuid, String>,
+    /// A company taken out of the group → its first day in it, kept as it left ([`keep_left`]; set by the app only).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub left: BTreeMap<Uuid, String>,
     /// Member → its unused Tax Losses from before it joined, as declared (Art. 42(3)).
     pub pre_grouping_losses: BTreeMap<Uuid, Decimal>,
     /// The Tax Group's own Art. 20(3) election, distinct from every member's prior decision.
@@ -811,6 +839,8 @@ async fn put_tax_group(
         }
         let old = g.tax_group.take().unwrap_or_default();
         tg.filed = old.filed;
+        // Kept by the app as companies are taken out; one admitted again starts from its new joining day.
+        tg.left = old.left.into_iter().filter(|(c, _)| !companies.contains(c)).collect();
         let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
         let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
         corporate_tax::record_election(

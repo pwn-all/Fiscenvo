@@ -1,6 +1,6 @@
 //! Scenario: a trading company's treasury month, November 2026, monthly VAT. A customer's transfer short by the bank's
 //! fee (B077, the difference to bank charges), a petty cash float topped up from the bank and spent, with a cash count
-//! (B080), a term loan drawn and its first instalment with a prepayment split by the facility (B082), money back on a
+//! (B080), a term loan drawn and its first instalment with a prepayment split as the bank says (B082), money back on a
 //! supplier's credit note, and the month's bank reconciliation signed off (B078). After each phase both trial balances
 //! balance, 1100 and 2000 equal their documents, the VAT return equals the ledger and the FAF, and at the end the bank
 //! equals its statement.
@@ -208,7 +208,8 @@ async fn treasury_month_reconciles_to_the_books() {
     u.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": csv })).await;
     let all = u.get(&p(&format!("bank/transactions?account_id={bank}&limit=50"))).await;
     let r6 = all["items"].as_array().unwrap().iter().find(|t| t["reference"] == "R6").map(id).unwrap();
-    let paid = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
+    // More than the instalment: split with the interest the bank's statement shows.
+    let paid = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment", "interest": first["interest"] }] });
     u.post(&p(&format!("bank/transactions/{r6}/match")), paid).await;
     let t = check_books(u, &base, "2026-12-08", "loan", Expect::default()).await;
     assert_eq!(t.get("2610"), -(dec("50000") - d(&first["principal"])), "the principal repaid, 10,000 of it ahead");

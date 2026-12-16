@@ -44,8 +44,10 @@
 	const key = (c: BankSuggestion) => `${c.kind}:${c.id}:${c.payment_id ?? ''}`;
 	/** A facility's movement posts the whole line itself (a loan's principal and interest): nothing is left over. */
 	const facility = $derived(Object.values(chosen).find((x) => x.c.kind === 'facility')?.c);
-	/** A loan instalment's interest as the bank's statement shows it (a variable rate, a prepayment); empty: the app splits it. */
+	/** A loan instalment's interest as the bank's statement shows it; empty: the schedule's, for exactly its next instalment. */
 	let interest = $state('');
+	/** The bank's final settlement of the loan, with its interest. */
+	let payoff = $state(false);
 	const total = $derived(facility ? line : sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
 	// Signed as it moves the bank: less arrived (or more left) than the documents settle is negative.
 	const difference = $derived((Number(line) - Number(total)).toFixed(2));
@@ -85,7 +87,8 @@
 			payment_id: c.payment_id,
 			part: c.part,
 			amount: editable(c) ? decimalInput(amount) : undefined,
-			interest: c.kind === 'facility' && c.part === 'instalment' && interest.trim() ? decimalInput(interest) : undefined
+			interest: c.kind === 'facility' && c.part === 'instalment' && interest.trim() ? decimalInput(interest) : undefined,
+			payoff: c.kind === 'facility' && c.part === 'instalment' && payoff ? true : undefined
 		}));
 		const off = Number(difference) !== 0;
 		busy = true;
@@ -144,6 +147,7 @@
 		<span class="row between small"><span>{t('tr.find_chosen')}</span><Amount value={total} currency={account.currency} /></span>
 		{#if facility?.part === 'instalment'}
 			<Field id="bf-interest" label={t('tr.find_interest')} bind:value={interest} optional inputmode="decimal" dir="ltr" hint={t('tr.find_interest_hint')} />
+			<label class="check small"><input type="checkbox" bind:checked={payoff} /><span class="stack tight"><span>{t('tr.find_payoff')}</span><span class="muted">{t('tr.find_payoff_hint')}</span></span></label>
 		{/if}
 		{#if Object.keys(chosen).length && Number(difference) !== 0}
 			<span class="row between small strong"><span>{t('tr.find_difference')}</span><Amount value={difference} currency={account.currency} /></span>

@@ -49,25 +49,29 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   pending payment batches (`409 not_posted`, `not_a_bill`, `in_payment_batch`). Pay imported bills after
   the cutover day (`422 date: before_cutover`), since the opening journal holds the balance at cutover.
 - **Instalment** (money out, `part: "instalment"`). Match repayments in date order. Undo a later repayment
-  before inserting an earlier one (`422 links: repayment_order`). The next scheduled principal goes to 2610 and the rest
-  pays accrued interest (Dr 2620), but never more interest than has accrued and is unpaid by the repayment's date or by
-  the due date of the instalment it pays: what is paid beyond that repays principal ahead (a prepayment reduces the
-  liability, IFRS 9 3.3.1; it is not interest expenditure under Decree-Law 47/2022 Art. 30). A repayment that covers
-  all the principal outstanding repays the loan, the rest of it being interest, unless it is exactly the instalment
-  the schedule asks next and that is not the last one (a small last instalment: the bank still has it).
-  **Variable rate** (`loan.variable`): the schedule's interest is only an estimate, so a repayment repays the scheduled
-  principal and the rest is interest: out of what accrued (Dr 2620), and what the bank charged beyond that is the
-  period's interest expense (Dr 7150). 2610 then follows the bank's balance. It repays the loan when it covers the
-  principal and the interest accrued to its day, or is the last instalment. A prepayment or an early payoff of a
-  variable-rate loan needs the interest from the bank's statement.
-  **The bank's split** (`interest` on the match, any loan): the interest the statement shows for the repayment; the
-  rest is principal, at most what is outstanding (`422 links: exceeds_balance`; `out_of_range` for an interest below
-  0 or above the line, `facility_part` on anything but an instalment). The schedule, bank suggestions and cash-flow forecast track unpaid
+  before inserting an earlier one (`422 links: repayment_order`). Principal and interest follow the bank:
+  - A line that is exactly the instalment the schedule asks next (its principal and interest still due) is split as
+    the schedule says: the principal to 2610, the interest out of what accrued (Dr 2620).
+  - Any other repayment needs **the bank's split** (`interest` on the match, from the statement): a prepayment, a
+    partial prepayment, an early payoff, a payment short of the instalment, or a variable rate's interest above or
+    below the schedule. Without it the match is refused (`422 links: interest_required`). The app never guesses: a
+    guess would expense principal or capitalise interest, and principal repaid is not interest expenditure
+    (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30). The rest of the line is principal, at most what is outstanding
+    (`exceeds_balance`; `out_of_range` for an interest below 0 or above the line, `facility_part` on anything but an
+    instalment). The interest pays what accrued and is unpaid by the repayment's date, or by the due date of the
+    instalment it pays (Dr 2620); what the bank charged beyond that is the period's interest expense (Dr 7150).
+  - A repayment **repays the loan** only when the principal it leaves is AED 0.01 or less, or when it is marked as the
+    bank's **final settlement** (`payoff: true`, with its `interest`; `interest_required` without it). 2610 and 2620
+    then clear, and what the line leaves beyond them goes to 7150: what the bank charged beyond or short of what
+    accrued and, on a final settlement, any principal the app's schedule still showed (IFRS 9 3.3.3). Nothing accrues
+    after it. An instalment that leaves principal is never the payoff, whatever it covers.
+  - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
+    its repayments are matched the same way, with the interest the bank charged whenever it differs from the
+    schedule.
+  The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
-  principal.
-  On the last repayment the difference between interest paid and interest accrued goes
-  to 7150, so 2620 clears. On the **cash basis** nothing accrues: interest is a cost when paid (the 2620 debit becomes
+  principal. On the **cash basis** nothing accrues: interest is a cost when paid (the 2620 debit becomes
   7150, as gratuity and pensions are booked when paid, `ledger::derive`).
 - Undo loan repayments in reverse order, including those matched on the same day. Undo them all before removing
   a bank drawdown or a bill payment financed by the loan (`409 facility_used`). Reset a facility line before
@@ -83,13 +87,24 @@ and 1 March: 2610 holds 100,495.42 at 31 March; 7150 holds 1,637.63 (January 580
 531.67 and 1 March 19.69, March 486.27 of April's instalment); 2620 holds the 486.27 not paid yet.
 
 Variable rate (test `a_variable_rate_repayment_books_the_banks_interest`): 30,000 in three instalments of 10,000 with
-150, 100 and 50 of scheduled interest; the bank debits 10,180, 10,120 and 10,060. Each repays 10,000 (2610 holds 20,000
-and then 10,000, as the bank says), 2620 pays what accrued and 7150 takes the 30, 20 and 10 beyond it: 360 in all.
+150, 100 and 50 of scheduled interest; the bank debits 10,180, 10,120 and 10,060, each matched with the interest its
+statement shows. Each repays 10,000 (2610 holds 20,000 and then 10,000, as the bank says), 2620 pays what accrued and
+7150 takes the 30, 20 and 10 beyond it: 360 in all.
 
-Prepayment (test `loans_prepayment_reduces_principal`): the same loan, 60,000 paid on 1 February is 600 of interest (what
-accrued) and 59,400 of principal, so 2610 holds 60,600. The bank's settlement of 60,903 on 1 March (60,600 and 303 of
-interest on the lower balance) repays the loan; the 248.36 accrued on the original schedule and not charged comes off
-7150, so the year's interest is 903 on both bases.
+Early payoff (test `a_variable_rate_early_payoff_takes_the_banks_interest`): the same loan schedule, its first
+instalment paid, settled on 1 March with 20,090, 90 of it interest as EIBOR fell. With the 90 typed, 20,000 clears 2610,
+the 100 accrued for February clears 2620 and 10 comes off 7150: the year's interest, also in the Corporate Tax
+return, is the 240 the bank charged.
+
+Prepayment (test `loans_prepayment_reduces_principal`): the same loan, 60,000 paid on 1 February with 600 of interest
+on the statement (what accrued) is 59,400 of principal, so 2610 holds 60,600. The bank's settlement of 60,903 on 1 March
+(60,600 and 303 of interest on the lower balance) repays the loan; the 248.36 accrued on the original schedule and not
+charged comes off 7150, so the year's interest is 903 on both bases.
+
+A small last instalment (test `a_loan_is_repaid_only_by_its_last_principal_or_the_banks_settlement`): 10,100 repaid by
+10,000 + 200 and then 100 + 1. EIBOR rose and the bank debits 10,350, 350 of it interest: 10,000 is repaid and the
+loan stays open for its last 100. A settlement of 100.50 with 0.60 of interest leaves 0.10 unless it is marked as the
+bank's final settlement.
 
 ## Letters of credit and trust receipts
 
@@ -157,10 +172,11 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
-interest? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham accounts;
-`interest`: an instalment's interest from the bank's statement): `422 links: facility_part \| exceeds_facility \|
-exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
-out_of_range`. The line is then categorised to the
+interest?, payoff? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham
+accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is exactly the next
+scheduled instalment; `payoff`: the bank's final settlement of the loan): `422 links: facility_part \| exceeds_facility
+\| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
+out_of_range \| interest_required`. The line is then categorised to the
 accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the
 line takes it back.
 

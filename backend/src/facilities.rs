@@ -124,8 +124,8 @@ pub struct LoanTerms {
     pub day_count: String,
     /// The bank's schedule (`custom`).
     pub schedule: Vec<Instalment>,
-    /// The rate floats (EIBOR-linked): the bank's interest of an instalment may differ from the schedule's, so a
-    /// repayment repays the scheduled principal and the rest is interest (`plan`).
+    /// The rate floats (EIBOR-linked): the schedule's interest is an estimate, and a repayment that differs from it
+    /// is matched with the interest from the bank's statement (`plan`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub variable: bool,
 }
@@ -742,8 +742,11 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 // Bank lines
 // ---------------------------------------------------------------------------
 
+/// A fils: what the app's principal of a loan may differ from the bank's and still be repaid in full.
+const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+
 /// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts;
-/// `interest`: of a loan instalment, the interest the bank's statement shows.
+/// of a loan instalment, `interest`: the interest the bank's statement shows, and `payoff`: the bank's final settlement.
 pub async fn plan(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -751,7 +754,7 @@ pub async fn plan(
     part: &str,
     (date, amount): (Date, Decimal),
     (currency, _code): (&str, &str),
-    interest: Option<Decimal>,
+    (interest, payoff): (Option<Decimal>, bool),
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
@@ -770,7 +773,8 @@ pub async fn plan(
         _ => false,
     };
     // shortcut: a facility's money moves through dirham accounts; a margin held in dollars would need its own rate.
-    if !fits || currency != "AED" || !PARTS.contains(&part) || (interest.is_some() && part != "instalment") {
+    if !fits || currency != "AED" || !PARTS.contains(&part) || ((interest.is_some() || payoff) && part != "instalment")
+    {
         return Err(invalid("facility_part"));
     }
     let mut m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
@@ -797,9 +801,6 @@ pub async fn plan(
             if m.last_repaid.is_some_and(|last| date < last.0) {
                 return Err(invalid("repayment_order"));
             }
-            // The principal the schedule asks next, the rest interest: out of what accrued (2620), beyond it the
-            // period's interest expense, and on the last repayment what was paid beyond or short of what accrued, so
-            // 2620 clears.
             let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
             let next = remaining(&f.data, &m).find(|(_, p, i)| !(p + i).is_zero());
             if m.drawn.is_zero() {
@@ -808,53 +809,39 @@ pub async fn plan(
             if outstanding.is_zero() {
                 return Err(invalid("loan_repaid"));
             }
-            // Interest accrued and unpaid by this day, and by the due date of the instalment it pays (paid early).
-            let unpaid = |on: Date| {
-                (accruals(&f.data, Some(on)).iter().map(|x| x.1).sum::<Decimal>() - m.interest).max(Decimal::ZERO)
+            // Principal and interest as the bank split them: the schedule's for exactly the instalment it asks next;
+            // anything else (a prepayment, an early payoff, less than due, a variable rate's new interest) only with
+            // the interest from the bank's statement. Guessed, principal would be expensed or interest capitalised,
+            // and principal repaid is not interest expenditure (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30).
+            let interest = match interest {
+                Some(i) if i.is_sign_negative() || i > x || i.scale() > 2 => return Err(invalid("out_of_range")),
+                Some(i) => i,
+                None => match next {
+                    Some((_, p, i)) if !payoff && p + i == x && p <= outstanding + CENT => i,
+                    _ => return Err(invalid("interest_required")),
+                },
             };
-            let owed = unpaid(next.as_ref().and_then(|(r, ..)| day(&r.date)).map_or(date, |d| d.max(date)));
-            let variable = f.data.loan.as_ref().is_some_and(|t| t.variable);
-            // The instalment the schedule asks next, when it is not the last of the principal: paying just that is
-            // never the payoff, whatever is left on the app's figures.
-            let instalment = next.as_ref().filter(|n| n.1 < outstanding).map(|n| n.1 + n.2);
-            let principal = match interest {
-                // The bank's own split, from its statement.
-                Some(i) => {
-                    if i.is_sign_negative() || i > x || i.scale() > 2 {
-                        return Err(invalid("out_of_range"));
-                    }
-                    if x - i > outstanding {
-                        return Err(invalid("exceeds_balance"));
-                    }
-                    x - i
-                }
-                // All that is owed: a variable rate's interest is only known to cover what accrued to this day.
-                None if instalment != Some(x)
-                    && x >= outstanding + if variable { unpaid(date) } else { Decimal::ZERO } =>
-                {
-                    outstanding
-                }
-                None => {
-                    let scheduled = next.map_or(outstanding, |n| n.1).min(x).min(outstanding);
-                    if variable {
-                        // The bank's rate moved: what it charged beyond the schedule is interest, not principal.
-                        scheduled
-                    } else {
-                        // A fixed rate: interest is at most what accrued unpaid; beyond that it repays principal
-                        // ahead, a prepayment (IFRS 9 3.3.1).
-                        (x - (x - scheduled).min(owed)).min(outstanding)
-                    }
-                }
-            };
-            let interest = x - principal;
-            let mut parts = vec![post(&roles.borrowings, principal)];
-            if principal == outstanding {
-                // Repaid in full: nothing accrues after this day (`closed_on`).
+            let principal = x - interest;
+            if principal > outstanding + CENT {
+                return Err(invalid("exceeds_balance"));
+            }
+            let mut parts = Vec::new();
+            if payoff || outstanding - principal <= CENT {
+                // Repaid in full, to the fils or as the bank's final settlement: 2610 and 2620 clear, and what the
+                // payment leaves beyond them is interest, what the bank charged beyond or short of what accrued
+                // (IFRS 9 3.3.3). Nothing accrues after this day (`closed_on`).
                 let left = accruals(&f.data, Some(date)).iter().map(|x| x.1).sum::<Decimal>() - m.interest;
+                parts.push(post(&roles.borrowings, outstanding));
                 parts.push(post(&roles.accrued, left));
-                parts.push(post(&roles.interest, interest - left));
+                parts.push(post(&roles.interest, x - outstanding - left));
             } else {
+                // Out of what accrued unpaid by this day, or by the due date of the instalment it pays (paid early);
+                // beyond it the period's interest expense.
+                let on = next.as_ref().and_then(|(r, ..)| day(&r.date)).map_or(date, |d| d.max(date));
+                let owed =
+                    (accruals(&f.data, Some(on)).iter().map(|x| x.1).sum::<Decimal>() - m.interest).max(Decimal::ZERO);
                 let accrued = interest.min(owed);
+                parts.push(post(&roles.borrowings, principal));
                 parts.push(post(&roles.accrued, accrued));
                 parts.push(post(&roles.interest, interest - accrued));
             }

@@ -38,14 +38,15 @@ lives with its companies instead of the user's copy:
 
 | Table | Plaintext | Encrypted (`data`, company key) |
 | ----- | --------- | ------------------------------- |
-| `tax_group_records` | id, company, group id, timestamp | the Parent's: the whole group (name, members, year-end month, Tax Group with its filed returns and disclosures); another company's: its own part (the group's dates, whether it is still a member, its own ownership, joining day and pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows) |
+| `tax_group_records` | id, company, group id, timestamp | the Parent's: the whole group (name, members, year-end month, Tax Group with its filed returns and disclosures); another company's: its own part (the group's dates, whether it is still a member, its own ownership, joining day (kept as `left` once taken out) and pre-grouping losses, and of each return filed with it its own line, pre-grouping balance and disclosure rows; of a disclosure correcting only others, its own line alone) |
 
 The Parent files the group's returns (CT Law Art. 40(5)), so it keeps them whole; every other company keeps only what
 its own returns read, so a Subsidiary's admin, who reads its backups, never sees the Parent's or another member's
-figures (test `a_subsidiary_keeps_only_its_own_part_of_the_tax_group`). Each record is sealed with its company's key
+figures (test `a_subsidiary_keeps_only_its_own_part_of_the_tax_group`), while the Parent's admins see every member's
+filed figures in the Parent's ([SECURITY-MODEL.md](SECURITY-MODEL.md)). Each record is sealed with its company's key
 (AAD `tax_group_records:<id>`), rotated with the company key and in the company's backups (restored with the company as
-its own closed copy under a new group id, the new company taken out of it: its returns keep the years of the returns
-filed with it as the group's). Any user who owns every member sees and works with the group, read from the Parent's
+its own closed copy under a new group id, the new company taken out of it: its returns keep its years in the group,
+from its first day to the last return filed with it, as the group's). Any user who owns every member sees and works with the group, read from the Parent's
 record when every member keeps its record of it (`GET /api/groups` lists it; a restored copy never is), so a
 password reset, the creator leaving or another owner taking over loses nothing (test
 `a_tax_group_outlives_its_creators_key`). Every change writes every company's record in one transaction under their
