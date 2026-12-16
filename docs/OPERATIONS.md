@@ -333,15 +333,18 @@ Fiscenvo restarts itself with the new setting.
   install make one first account: the other is refused the same way. The owner invites people from
   **Team** and hands them the link when the install cannot email.
 - **Recovery without email.** An install with no `SMTP_URL` cannot email the second proof that account recovery
-  and a first factor for an older account ask for. In local mode, a request from this computer itself
-  (from loopback, to `localhost`, `127.0.0.1` or `[::1]`, and with no proxy headers such as `X-Forwarded-For`,
-  `Forwarded` or `CF-Connecting-IP`; never with internet access) needs no emailed code: a tunnel of your own
-  (cloudflared, ngrok) connects from loopback too, but it sends your public name or those headers, so its
-  requests still need the code. Being at the computer is
-  the second proof, as it already is for the data folder. So an owner who lost their password or authenticator
-  opens `http://localhost:<port>/recover` on this computer and uses the company recovery key. With internet
-  access, set `SMTP_URL` (or switch back to this computer only by setting `"access": "local"` in `config.json`
-  while Fiscenvo is closed) first.
+  and a first factor for an older account ask for. In local mode Fiscenvo shows that 6-digit code where only
+  someone at this computer sees it: in its own window (the console it runs in) and in `sign-in-code.txt` in the
+  data folder. It never goes over the network, and it is valid for 10 minutes and 5 attempts like an emailed
+  one. Being at the computer is the second proof, as it already is for the data folder. So an owner who lost
+  their password or authenticator opens `http://localhost:<port>/recover` on this computer, uses the company
+  recovery key, and types the code from the window. Only a request from this computer itself asks for one
+  (from loopback, to `localhost`, `127.0.0.1` or `[::1]`, with no proxy headers such as `X-Forwarded-For`,
+  `Forwarded` or `CF-Connecting-IP`): an HTTP tunnel (cloudflared, ngrok http) sends your public name or those
+  headers and gets `email_code_unavailable`. A raw TCP relay (ngrok tcp, `ssh -R`, socat) cannot be told from a
+  browser here, which is why the code, not the address, is the proof. With internet access, set `SMTP_URL`
+  (or switch back to this computer only by setting `"access": "local"` in `config.json` while Fiscenvo is
+  closed) first.
 - Passkeys belong to an address. Changing it needs the authenticator app on the owner's account; everyone
   adds their passkeys again at the new address (password and authenticator app work everywhere).
 

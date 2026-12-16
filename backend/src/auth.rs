@@ -574,8 +574,9 @@ pub struct ReqMeta {
     pub ip: String,
     pub user_agent: String,
     /// Local mode, a request made on this computer itself: from a loopback address, to a local host name, through no
-    /// proxy. A tunnel the owner runs (cloudflared, ngrok) connects from loopback too, but sends the public host name
-    /// or adds forwarding headers.
+    /// proxy. An HTTP tunnel the owner runs (cloudflared, ngrok http) connects from loopback too, but sends the public
+    /// host name or adds forwarding headers. A raw TCP relay (ngrok tcp, ssh -R) passes as here, so this alone never
+    /// proves anything.
     pub here: bool,
 }
 
@@ -1457,6 +1458,8 @@ pub(crate) async fn enrolled_factor(st: &AppState, auth: &Auth) -> AppResult<Opt
 /// The second proof for recovery and for enrolling a first factor on an account that holds company
 /// keys: a 6-digit code sent to the account's email. Without `code`, a new one is sent and
 /// `email_code_required` returned. A code expires after 10 minutes or 5 wrong attempts.
+/// A local install without email shows the code in its own window instead (`local::show_code`,
+/// `local_code_required`): being at that computer is the second proof, as it is for the data folder.
 async fn email_code(
     st: &AppState,
     user: Uuid,
@@ -1466,19 +1469,19 @@ async fn email_code(
     meta: &ReqMeta,
 ) -> AppResult<()> {
     let ip = meta.ip.as_str();
-    if st.mailer.is_none() {
-        // A local install without email, used on its own computer: being at that computer is the second proof, as
-        // it is for the data folder. Behind the owner's proxy or tunnel every request comes from this computer too,
-        // so never then (`ReqMeta::here`).
-        if meta.here {
-            return Ok(());
+    let window = match (&st.mailer, &st.cfg.local) {
+        (Some(_), _) => None,
+        // Only a request from this computer itself asks for one (`ReqMeta::here`); a raw TCP relay also looks like
+        // one, which is why the code itself is the proof.
+        (None, Some(dir)) if meta.here => Some(dir),
+        (None, _) => {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "email_code_unavailable",
+                "This step needs a code by email, and this server cannot send email. Ask the administrator to set up email.",
+            ));
         }
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "email_code_unavailable",
-            "This step needs a code by email, and this server cannot send email. Ask the administrator to set up email.",
-        ));
-    }
+    };
     let hash = |code: &str| crypto::sha256(format!("{user}:{purpose}:{code}").as_bytes());
     let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
         st.guard.hit(&format!("email-code:{user}"), 5, 3600).await?;
@@ -1494,6 +1497,15 @@ async fn email_code(
         .bind(hash(&code).as_slice())
         .execute(&st.db)
         .await?;
+        if let Some(dir) = window {
+            crate::local::show_code(dir, email, purpose, &code);
+            audit(&st.db, None, Some(user), "user.local_code_shown", json!({ "purpose": purpose }), ip).await;
+            return Err(AppError::new(
+                StatusCode::UNAUTHORIZED,
+                "local_code_required",
+                "Enter the code shown in the Fiscenvo window on this computer",
+            ));
+        }
         let (subject, body) = crate::mail::email_code(&code);
         crate::mail::send_later(st, vec![email.to_string()], subject, body);
         audit(&st.db, None, Some(user), "user.email_code_sent", json!({ "purpose": purpose }), ip).await;
