@@ -416,9 +416,13 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     let tagged = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
     assert_eq!(tagged["result"]["income_before_losses"], res["income_before_losses"], "{}", tagged["members"]);
     assert_eq!(tagged["members"][1]["add_backs"], "0.00");
-    // Continuity fails in 2025: B's pre-grouping losses are forfeited for good with the group's
-    // (CTL Art. 39(1), 42(5)); 2026 uses only the group's 2025 loss.
-    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({ "ct": { "loss_continuity": false } }))).await;
+    // The parent's loss of continuity alone cannot forfeit B's pre-grouping losses (Art. 42(5)).
+    let changed = json!({ "ct": { "loss_continuity": false } });
+    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(changed.clone())).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["losses_forfeited"], "0.00");
+    // B also fails in 2025, so 2026 uses only the group's 2025 loss.
+    ceo.ok("PUT", &format!("/api/companies/{b}/filings/ct/2025-01-01"), Some(changed)).await;
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["losses_forfeited"], "50000.00", "{}", r["result"]);
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
@@ -3242,4 +3246,37 @@ async fn bank_profit_is_outside_group_interest_ebitda() {
     let v = corrected_member(&mut b, &report, &sub, "20000000").await;
     assert_eq!(v["after"]["ct_result"]["interest"]["ebitda"], "50000000.00");
     assert_eq!(v["after"]["tax_due"], "7616250.00");
+}
+
+#[tokio::test]
+async fn each_member_keeps_only_its_own_continuous_pre_grouping_losses() {
+    let Some((mut b, _)) = owner("group-continuity").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "600000").await;
+    for day in ["2025-06-30", "2026-06-30"] {
+        book_member(&mut b, &sub, day, "1010", "4000", "1000000").await;
+    }
+    let member = |id: &str| format!("/api/companies/{id}/filings/ct/2025-01-01");
+    let r25 = format!("{report}?start=2025-01-01");
+    let answer = |kept: bool| Some(json!({"ct":{"loss_continuity":kept}}));
+    b.ok("PUT", &member(&sub), answer(false)).await;
+    let r = b.ok("GET", &r25, None).await;
+    assert_eq!(r["result"]["tax"], "56250.00");
+    assert_eq!(r["result"]["losses_forfeited"], "600000.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("0.00"));
+
+    b.ok("PUT", &member(&sub), answer(true)).await;
+    b.ok("PUT", &member(&parent), answer(false)).await;
+    let r = b.ok("GET", &r25, None).await;
+    assert_eq!(r["result"]["tax"], "2250.00");
+    assert_eq!(line(&r, &sub, "pre_grouping_used").as_deref(), Some("600000.00"));
+
+    b.ok("PUT", &member(&parent), answer(true)).await;
+    b.ok("PUT", &member(&sub), answer(false)).await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({"start":"2025-01-01","filed_on":"2026-06-30"}))).await;
+    let v = corrected_member(&mut b, &report, &sub, "100000").await;
+    assert_eq!(v["after"]["tax_due"], "65250.00");
+    assert_eq!(v["after"]["ct_result"]["losses_forfeited"], "600000.00");
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r["result"]["pre_grouping_used"], "0.00");
+    assert_eq!(r["result"]["tax"], "56250.00");
 }

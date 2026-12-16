@@ -275,6 +275,7 @@ pub struct MemberIn {
     pub foreign_tax: Vec<ForeignSource>,
     /// Pre-grouping losses still unused at the start of the period.
     pub pre_grouping: Decimal,
+    pub pre_grouping_continuity: bool,
     pub mne_member: bool,
     /// A Bank or Insurance Provider: its interest stays out of the group's net interest (MD 126/2023 Art. 12(5)).
     pub interest_excluded: bool,
@@ -309,6 +310,9 @@ pub struct MemberOut {
     pub eliminated_costs: Decimal,
     /// What it adds to the group's taxable income before losses.
     pub contribution: Decimal,
+    /// Older group filings used the parent answer for all members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_grouping_continuity: Option<bool>,
     pub pre_grouping_available: Decimal,
     pub pre_grouping_used: Decimal,
 }
@@ -319,7 +323,29 @@ impl MemberOut {
     }
 
     fn usable(&self) -> Decimal {
-        self.pre_grouping_available.min(self.loss_ceiling())
+        if self.pre_grouping_continuity == Some(false) {
+            Decimal::ZERO
+        } else {
+            self.pre_grouping_available.min(self.loss_ceiling())
+        }
+    }
+}
+
+/// CT Law Arts. 39 and 42(5), CTGTGR1 §8.4.4. A member can fail without
+/// the group failing, and vice versa. A disclosure keeps the original answers.
+fn member_losses(r: &mut corporate_tax::Result, lines: &mut [MemberOut]) {
+    let lost: Decimal =
+        lines.iter().filter(|l| l.pre_grouping_continuity == Some(false)).map(|l| l.pre_grouping_available).sum();
+    r.losses_forfeited = round2(r.losses_forfeited - r.pre_grouping_forfeited + lost);
+    r.pre_grouping_forfeited = round2(lost);
+    r.warnings.retain(|w| w != "losses_forfeited_continuity");
+    if r.losses_forfeited > Decimal::ZERO {
+        r.warnings.push("losses_forfeited_continuity".into());
+    }
+    let mut left = r.pre_grouping_used;
+    for line in lines {
+        line.pre_grouping_used = round2(line.usable().min(left));
+        left -= line.pre_grouping_used;
     }
 }
 
@@ -389,6 +415,7 @@ pub fn compute(
                 eliminated_costs: round2(m.eliminated_costs),
                 contribution: standalone - f.add_backs.total() + kept - round2(m.eliminated_income)
                     + round2(m.eliminated_costs),
+                pre_grouping_continuity: Some(m.pre_grouping_continuity),
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
             }
@@ -463,20 +490,7 @@ pub fn compute(
     let mut r = corporate_tax::compute_with_attribution(&input, None, excluded_income, |cap| {
         attribute_interest(&mut lines, cap)
     });
-    if !loss_continuity {
-        // Pre-grouping losses meet the same test (Art. 42(5)): when it fails they are gone for good.
-        let lost = lines.iter().map(|l| l.pre_grouping_available).sum::<Decimal>();
-        if lost > Decimal::ZERO && r.losses_forfeited.is_zero() {
-            r.warnings.push("losses_forfeited_continuity".into());
-        }
-        r.losses_forfeited += lost;
-    }
-    // The 75% cap (Art. 37(2)) is shared: members use it in their order.
-    let mut left = r.pre_grouping_used;
-    for l in &mut lines {
-        l.pre_grouping_used = l.usable().min(left);
-        left -= l.pre_grouping_used;
-    }
+    member_losses(&mut r, &mut lines);
     (r, lines)
 }
 
@@ -778,24 +792,29 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     let sides: Vec<Side> = postings.iter().zip(&ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
     let kind = |code: &str| books[0].account(code).kind;
     let mut shown = None;
+    let mut origins = HashMap::new();
     for p in &all[from..until] {
         if let Some(f) = filed(p) {
             // A filed return keeps what it used; what an earlier disclosure changed since passes through it.
             let (r, _, lines) = f.latest();
             let lines = named(lines, ms.iter().map(|m| m.id));
             let (pool, mut fits) = corporate_tax::losses_through(r, &c.pool, p.end);
-            let lost = r.continuity_failed || !r.losses_forfeited.is_zero();
+            let legacy_lost = r.continuity_failed || !r.losses_forfeited.is_zero();
             // Pre-grouping losses go first within the 75%, each up to its member's income, and must be used (Art. 37(2),
             // (4), 42(5); MD 301/2024 Art. 7): the return used too little when more of them reach it now.
             let mut usable = Decimal::ZERO;
             for line in &lines {
                 let b = c.balances.entry(line.company).or_insert(line.pre_grouping_available);
-                usable += (*b).min(line.loss_ceiling());
-                fits &= lost || line.pre_grouping_used <= *b;
-                *b = if lost { Decimal::ZERO } else { (*b - line.pre_grouping_used).max(Decimal::ZERO) };
+                if line.pre_grouping_continuity.unwrap_or(!legacy_lost) {
+                    usable += (*b).min(line.loss_ceiling());
+                    fits &= line.pre_grouping_used <= *b;
+                    *b = (*b - line.pre_grouping_used).max(Decimal::ZERO);
+                } else {
+                    *b = Decimal::ZERO;
+                }
             }
             let room = round2(r.income_before_losses * Decimal::new(75, 2));
-            fits &= lost || r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
+            fits &= r.sbr_applied || r.pre_grouping_used >= round2(usable.min(room));
             let (interest, interest_fits) = corporate_tax::interest_through(r, &c.interest, p.end);
             if !fits || !interest_fits {
                 c.changed.push(p.start.to_string());
@@ -862,6 +881,26 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if let Some(claim) = &mut input.rd {
                 claim.projects.retain(|x| rd_projects[i].contains(&x.project_id));
             }
+            let pre_grouping = c.balances.get(&m.id).copied().unwrap_or_default();
+            let pre_grouping_continuity = if m.profile.listed {
+                true
+            } else if let Some(kept) = choices.loss_continuity {
+                kept
+            } else if pre_grouping > Decimal::ZERO
+                && let Some(s) = &m.settings
+            {
+                let since = match origins.get(&m.id) {
+                    Some(&date) => date,
+                    None => {
+                        let date = filings::pre_grouping_since(st, &m.ctx, s, &m.profile, all[0].start).await?;
+                        origins.insert(m.id, date);
+                        date
+                    }
+                };
+                crate::registers::continuity_keep(st, &m.ctx, since, p.end).await?.unwrap_or(true)
+            } else {
+                true
+            };
             inputs.push(MemberIn {
                 company: m.id,
                 figures: input.accrual,
@@ -873,7 +912,8 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
                 )
                 .unrounded(),
                 foreign_tax: input.foreign_tax,
-                pre_grouping: c.balances.get(&m.id).copied().unwrap_or_default(),
+                pre_grouping,
+                pre_grouping_continuity,
                 mne_member: m.profile.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
                 rd: input.rd,
@@ -900,7 +940,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             (c.pool, c.interest) = (r.losses_after.clone(), r.interest_after.clone());
             for l in &lines {
                 let b = c.balances.entry(l.company).or_default();
-                *b = if continuity { *b - l.pre_grouping_used } else { Decimal::ZERO };
+                *b = if l.pre_grouping_continuity == Some(false) { Decimal::ZERO } else { *b - l.pre_grouping_used };
             }
             c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
         }
@@ -1174,6 +1214,7 @@ fn group_corrected(
     let (filed, _, lines) = base;
     let mut lines = named(lines, ms.iter().map(|m| m.id));
     for line in &mut lines {
+        line.pre_grouping_continuity.get_or_insert(!filed.continuity_failed && filed.losses_forfeited.is_zero());
         let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
         line.standalone_income += change;
         line.contribution += change;
@@ -1197,20 +1238,22 @@ fn group_corrected(
     );
     let mut r: corporate_tax::Result =
         serde_json::from_value(after["ct_result"].clone()).unwrap_or_else(|_| filed.clone());
-    let kept = !r.continuity_failed && r.losses_forfeited.is_zero();
-    if !kept {
-        // The pre-grouping losses are lost with the pool (Art. 39, 42(5)).
-        let available: Decimal = lines.iter().map(|l| l.pre_grouping_available).sum();
-        r.losses_forfeited = round2(r.losses_available + available);
+    // Split the forfeitures on legacy disclosures, which recorded only a total.
+    if r.continuity_failed && r.pre_grouping_forfeited.is_zero() {
+        r.losses_forfeited = r.losses_available;
     }
-    // The 75% cap (Art. 37(2)) is shared: members use it in their order, as `compute` does.
-    let (mut left, mut balances) = (r.pre_grouping_used, BTreeMap::new());
-    for line in &mut lines {
-        line.pre_grouping_used = line.usable().min(left);
-        left -= line.pre_grouping_used;
-        let balance = if kept { line.pre_grouping_available - line.pre_grouping_used } else { Decimal::ZERO };
-        balances.insert(line.company, round2(balance));
-    }
+    member_losses(&mut r, &mut lines);
+    let balances = lines
+        .iter()
+        .map(|line| {
+            let balance = if line.pre_grouping_continuity == Some(false) {
+                Decimal::ZERO
+            } else {
+                line.pre_grouping_available - line.pre_grouping_used
+            };
+            (line.company, round2(balance))
+        })
+        .collect();
     (r, lines, balances)
 }
 
@@ -1690,6 +1733,7 @@ mod tests {
             eliminated_add_backs: Decimal::ZERO,
             foreign_tax: vec![],
             pre_grouping: d(pre),
+            pre_grouping_continuity: true,
             mne_member: false,
             interest_excluded: false,
             rd: None,
@@ -1855,11 +1899,12 @@ mod tests {
         assert_eq!(r.losses_used, d("600000.00"), "then 500k of the group pool");
         assert_eq!(r.taxable_income, d("500000.00"));
 
-        // Continuity fails: the pre-grouping losses are forfeited with the pool (CTL Art. 39, 42(5)).
+        // Both the group and the subsidiary fail their own test (CTL Art. 39, 42(5)).
+        let mut ms = ms;
+        ms[1].pre_grouping_continuity = false;
         let (r, lines) = compute(s, e, false, &ms, pool, vec![], false, vec![], Default::default());
         assert_eq!((r.losses_forfeited, lines[1].pre_grouping_used), (d("1500000.00"), d("0.00")));
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
-        let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
         let (r, _) = compute(s, e, false, &ms, vec![], vec![], false, vec![], Default::default());
         assert_eq!(r.losses_forfeited, d("1000000.00"), "also when the group has no pool");
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));

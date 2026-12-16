@@ -401,7 +401,9 @@
 										<tr>
 											<td>
 												<span class="strong">{m.name}</span>
-												{#if Number(m.pre_grouping_available) && m.attributable_income}
+												{#if Number(m.pre_grouping_available) && m.pre_grouping_continuity === false}
+													<div class="small">{t('tg.member_loss_failed')}</div>
+												{:else if Number(m.pre_grouping_available) && m.attributable_income}
 													<div class="small muted">{t('tg.attributable_income', { amount: money(m.attributable_income) })}</div>
 												{/if}
 												{#if m.parent}<span class="badge accent">{t('tg.parent_badge')}</span>{:else if m.ownership}<span class="small muted">{m.ownership}%</span>{/if}

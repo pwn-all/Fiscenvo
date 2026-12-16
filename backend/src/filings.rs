@@ -3844,6 +3844,27 @@ pub(crate) async fn group_tp(
     Ok((tp.upward, tp.downward))
 }
 
+/// CTGTGR1 §8.4.4. A declared pre-grouping amount does not carry dates.
+/// Use the company's own history when available, otherwise test from joining.
+pub(crate) async fn pre_grouping_since(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    profile: &corporate_tax::Profile,
+    joined: Date,
+) -> AppResult<Date> {
+    let previous = ct_period(s, joined.previous_day().unwrap_or(joined));
+    let oldest = if let Some(carried) = ct_carried_in(st, ctx, joined).await? {
+        carried.losses.into_iter().map(|b| b.origin_end).min()
+    } else {
+        let past = load(st, ctx, "ct", previous).await?;
+        carried_from(&past).and_then(ct_result).and_then(|r| r.losses_after.into_iter().map(|b| b.origin_end).min())
+    };
+    let known =
+        oldest.or_else(|| profile.opening_losses.iter().filter(|b| b.origin_end < joined).map(|b| b.origin_end).min());
+    Ok(known.map_or(joined, |end| ct_period(s, end).start))
+}
+
 /// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
 /// contains `day`, for a Tax Group computing its members.
 pub(crate) async fn ct_choices(

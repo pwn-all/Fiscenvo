@@ -707,8 +707,12 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 5. **Pre-grouping losses** you declare per member are used first (MD301 Art. 7(2)), each only up to
    that member's own taxable income before losses, and all together within the 75% cap of the
    group's income (MD301 Art. 7(1); the FTA's example 36). Unused amounts stay with the member.
-   They meet the same continuity test as the group's losses (Art. 39, 42(5)): when the Parent's
-   return says it fails, both are forfeited for good. When a submitted disclosure of a member's own return from before
+   Apply continuity separately to each member's pre-grouping losses (Art. 39, 42(5), CTGTGR1 §8.4.4).
+   The Parent answers for the group pool. Each member's own CT return answers for its pre-grouping amount.
+   Listed companies are exempt. Without an answer the share register checks continuous holdings from the
+   oldest known loss period, or from joining when the declaration contains no dates. If the register lacks
+   that history, the return assumes continuity. Confirm the full history and any business-continuity exception
+   in each member's return. A failed test permanently removes only the affected balance. When a submitted disclosure of a member's own return from before
    it joined changes the losses it brings into the group (`filings::ct_carried_in` to the group's first day), the
    report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
    declaration is yours to update (Art. 42(3)).

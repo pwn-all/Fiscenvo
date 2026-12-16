@@ -214,6 +214,7 @@ export type TaxGroupMember = {
 	eliminated_income: string;
 	eliminated_costs: string;
 	contribution: string;
+	pre_grouping_continuity?: boolean;
 	pre_grouping_available: string;
 	pre_grouping_used: string;
 };

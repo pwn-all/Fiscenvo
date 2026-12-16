@@ -627,6 +627,9 @@ pub struct Result {
     pub pre_grouping_used: Decimal,
     pub loss_created: Decimal,
     pub losses_forfeited: Decimal,
+    /// The part lost by individual members, independent of the group pool.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub pre_grouping_forfeited: Decimal,
     /// Pool to carry into the next period.
     pub losses_after: Vec<LossBlock>,
     /// The pool brought in, by the period each loss arose in: a disclosure gives back what the period used with its
@@ -1350,7 +1353,7 @@ pub(crate) fn relieve_again(
     };
     let before = round2(before + change);
     let received = r.losses_received + r.losses_received_unused;
-    let continuity = !r.continuity_failed && r.losses_forfeited.is_zero();
+    let continuity = !r.continuity_failed && r.losses_forfeited == r.pre_grouping_forfeited;
     let a = apply_losses(pool.clone(), continuity, pre_grouping, received, r.losses_transferred, end, before);
     out.income_before_losses = before;
     // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
@@ -1381,7 +1384,7 @@ pub(crate) fn relieve_again(
 /// adds up: it used or transferred more than is now there, or used less than the 75% it now had to (Art. 37(2), (4));
 /// that return needs its own disclosure.
 pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
-    if r.continuity_failed || !r.losses_forfeited.is_zero() {
+    if r.continuity_failed || r.losses_forfeited > r.pre_grouping_forfeited {
         return (r.losses_after.clone(), true);
     }
     let take = |pool: &mut Vec<LossBlock>, mut left: Decimal| {
@@ -1572,7 +1575,9 @@ fn apply_losses(
         }
     } else {
         let mut room = round2(before * Decimal::new(75, 2));
-        let pre = if continuity { round2(pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
+        // The member's own continuity test already limited pre-grouping
+        // relief. Only the group pool is subject to the group test.
+        let pre = round2(pre_grouping.max(Decimal::ZERO).min(room));
         room -= pre;
         let mut used = pre;
         for block in pool.iter_mut() {
