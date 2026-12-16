@@ -165,6 +165,9 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
 - **Credit applied** between documents at different rates: accepted, the difference booked on the invoice or the bill
   (an advance applied to a bill leaves its account at the advance's rate).
+  The final settlement takes the last fils, even when it is an application of credit. Any
+  difference on application is recognised on that day in 7300. Earlier bank movements stay as
+  recorded. An imported invoice clears against the AED balance actually brought forward.
 - Payments recorded before this keep the document's rate.
 
 ## Revaluation

@@ -578,3 +578,53 @@ async fn asset_allowance_stays_in_its_tax_category() {
         (dec("1800"), dec("6800"), dec("9000"))
     );
 }
+
+#[tokio::test]
+async fn credit_takes_the_last_fils_on_its_own_date() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let customer=co.owner.post(&co.p("customers"),json!({"kind":"business","name":"Bavaria","legal_name":"Bavaria GmbH",
+        "peppol_endpoint":"9900000099","address":{"street":"Leopoldstrasse 1","city":"Munich","region":"Bavaria","country":"DE"}})).await;
+    let mut sale = invoice(&customer, "2026-01-03", "USD", json!([line("Study", "1", "2", "Z")]));
+    sale["exchange_rate"] = json!("3.6725");
+    sale["transaction_flags"] = json!("00000001");
+    let inv = issue(&mut co.owner, &co.base, sale).await;
+    let p = co.p(&format!("invoices/{}", id(&inv)));
+    co.owner.post(&format!("{p}/payments"), json!({"amount":"1","date":"2026-01-04","method":"30"})).await;
+    assert_eq!(tb(&mut co.owner, &co.base, "2026-01-31").await.get("1010"), dec("3.67"));
+    let mut cn = co.owner.post(&format!("{p}/credit-note"), json!({})).await;
+    let credit = id(&cn);
+    cn["lines"][0]["unit_price"] = json!("1");
+    cn["issue_date"] = json!("2026-02-01");
+    co.owner.put(&co.p(&format!("invoices/{credit}")), cn).await;
+    issue_draft(&mut co.owner, &co.base, &credit).await;
+    for basis in ["accrual", "cash"] {
+        let jan = tb_basis(&mut co.owner, &co.base, "2026-01-31", basis).await;
+        assert_eq!(jan.get("1010"), dec("3.67"), "{basis}");
+    }
+    let feb = tb(&mut co.owner, &co.base, "2026-02-28").await;
+    assert_eq!((feb.get("1100"), feb.get("7300")), (Decimal::ZERO, dec("0.01")));
+}
+
+#[tokio::test]
+async fn payment_clears_the_actual_opening_receivable() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner
+        .post(
+            &co.p("ledger/journals"),
+            json!({"date":"2026-01-01","memo":"Opening balances","lines":[
+        {"account":"1100","debit":"3.67","credit":"0"},{"account":"3000","credit":"3.67","debit":"0"}]}),
+        )
+        .await;
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
+        {"number":"OLD-1","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf","currency":"USD","rate":"3.6725","total":"2","open":"1"}]})).await;
+    let inv = id(&co.owner.get(&co.p("invoices")).await[0]);
+    co.owner
+        .post(&co.p(&format!("invoices/{inv}/payments")), json!({"amount":"1","date":"2026-01-04","method":"30"}))
+        .await;
+    let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!((t.get("1100"), t.get("1010")), (Decimal::ZERO, dec("3.67")));
+}

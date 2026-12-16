@@ -840,12 +840,15 @@ impl Money<'_> {
     }
 }
 
+type Settlement = (Decimal, bool, Option<Uuid>, bool, Option<Decimal>);
+type AmountsAed = (Decimal, Decimal);
+
 /// The document value settled and the money moved, in AED. A new cheque return freezes the
 /// preceding settlement as it was, even if a different payment took the last fils. Reverse the
 /// actual PDC value, reopen the debt at the document rate and book the difference on the return
 /// (IAS 21.28). Older returns keep the previous treatment so closed periods stay put.
 fn settlement_values(
-    payments: impl Iterator<Item = (Decimal, bool, Option<Uuid>, bool, Option<Decimal>)>,
+    payments: impl Iterator<Item = Settlement>,
     fx: Decimal,
     gross: Decimal,
     gross_aed: Decimal,
@@ -869,7 +872,7 @@ fn settlement_values(
             }
         }
     };
-    for (amount, moves, cheque, returned, rate) in payments {
+    for (amount, takes_rounding, cheque, returned, rate) in payments {
         if returned && paid == gross {
             settle(last, gross_aed - booked, &mut out, &mut cheques);
             booked = gross_aed;
@@ -883,7 +886,7 @@ fn settlement_values(
                 *cheques.entry(id).or_default() += money;
             }
         }
-        if moves {
+        if takes_rounding {
             last = Some((out.len(), rate.is_some(), cheque));
         }
         out.push((aed, money));
@@ -896,20 +899,72 @@ fn settlement_values(
     out
 }
 
-/// Money received on an invoice, or paid back on a credit note, in AED at the document rate; the
-/// payment that settles it takes the rounding.
-fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<Money<'_>> {
-    let aed = settlement_values(
-        s.doc.payments.iter().map(|p| (p.amount, p.applied_with.is_none(), p.cheque, p.reverse_settlement, p.rate)),
-        s.doc.fx(),
-        s.doc.totals().tax_inclusive,
+/// Assign rounding to the event that actually clears the debt, including an application of
+/// credit. Return values in input order so the cheque, rate and payment stay together.
+fn dated_settlements<'a>(
+    payments: impl Iterator<Item = (&'a str, Settlement)>,
+    fx: Decimal,
+    gross: Decimal,
+    mut gross_aed: Decimal,
+    settled: bool,
+    cutover: Option<Date>,
+    rules_from: Option<Date>,
+) -> Vec<AmountsAed> {
+    let mut rows: Vec<_> = payments.enumerate().collect();
+    let current =
+        rules_from.is_none_or(|from| rows.iter().any(|(_, (d, _))| v::parse_date(d).is_some_and(|d| d >= from)));
+    if current {
+        rows.sort_by_key(|(_, (day, _))| *day);
+        if let Some(cut) = cutover {
+            // The opening journal holds round(open × rate). The synthetic settlement of the
+            // rest never entered the books, including any rounding from splitting the total.
+            let mut open = gross;
+            gross_aed = Decimal::ZERO;
+            for (_, (_, (amount, ..))) in rows.iter().filter(|(_, (d, _))| v::parse_date(d).is_some_and(|d| d <= cut)) {
+                open -= amount;
+                gross_aed += round2(*amount * fx);
+            }
+            gross_aed += round2(open * fx);
+        }
+    }
+    let values = settlement_values(
+        rows.iter().map(|&(_, (_, (amount, moves, cheque, returned, rate)))| {
+            (amount, moves || current, cheque, returned, rate)
+        }),
+        fx,
+        gross,
         gross_aed,
         settled,
     );
+    let mut out = vec![AmountsAed::default(); rows.len()];
+    for ((i, _), value) in rows.into_iter().zip(values) {
+        out[i] = value;
+    }
+    out
+}
+
+fn invoice_values(s: &Stored, rules_from: Option<Date>) -> Vec<AmountsAed> {
+    let t = s.doc.totals();
+    dated_settlements(
+        s.doc
+            .payments
+            .iter()
+            .map(|p| (p.date.as_str(), (p.amount, p.applied_with.is_none(), p.cheque, p.reverse_settlement, p.rate))),
+        s.doc.fx(),
+        t.tax_inclusive,
+        t.tax_inclusive_aed,
+        t.due.is_zero(),
+        s.imported,
+        rules_from,
+    )
+}
+
+/// Money received on an invoice, or paid back on a credit note, in AED.
+fn payments_aed<'a>(s: &'a Stored, values: &[AmountsAed]) -> Vec<Money<'a>> {
     s.doc
         .payments
         .iter()
-        .zip(aed)
+        .zip(values.iter().copied())
         // Credit applied between an invoice and a credit note moves no money: the credit note's own
         // entry already reduced the receivable (accrual) and neither side reached cash (cash basis).
         .filter(|(p, _)| p.applied_with.is_none())
@@ -931,13 +986,14 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<Money<'_>>
 /// rate, the credit at the credit note's (`BillPayment::rate` on the bill's entry), and the difference is an exchange
 /// difference on the day it is applied. Posted from the bill's side only; an advance applied leaves its own account at
 /// its rate as a payment does (`bill_payments_aed`). Credit moves no money: nothing on the cash basis.
-fn applied_bill_fx(e: &StoredExpense, after: Option<Date>) -> Vec<Posting> {
+fn applied_bill_fx(e: &StoredExpense, values: &[AmountsAed]) -> Vec<Posting> {
     let (fx, d) = (e.data.fx(), &e.data);
     d.paid()
         .iter()
-        .filter(|p| p.applied_with.is_some() && p.ledger_account().is_none())
-        .filter_map(|p| Some((v::parse_date(&p.date)?, round2(p.amount * fx) - round2(p.amount * p.rate?))))
-        .filter(|(day, diff)| !diff.is_zero() && after.is_none_or(|c| *day > c))
+        .zip(values)
+        .filter(|(p, _)| p.applied_with.is_some() && p.ledger_account().is_none())
+        .filter_map(|(p, (aed, _))| Some((v::parse_date(&p.date)?, *aed - round2(p.amount * p.rate.unwrap_or(fx)))))
+        .filter(|(day, diff)| !diff.is_zero() && e.imported.is_none_or(|c| *day > c))
         .map(|(day, diff)| {
             let lines = vec![signed(acct::PAYABLES, diff), signed(acct::FX_DIFFERENCES, -diff)];
             let memo = format!("Exchange difference, credit applied: {}", d.supplier_name);
@@ -948,16 +1004,25 @@ fn applied_bill_fx(e: &StoredExpense, after: Option<Date>) -> Vec<Posting> {
 
 /// Credit applied to an invoice from a credit note at another exchange rate (B063): the invoice's receivable is
 /// settled at its own rate, the credit at the credit note's (`Payment::rate` on the invoice's entry), and the
-/// difference is an exchange difference on the application's date. Posted from the invoice's side only.
-fn applied_fx(s: &Stored, after: Option<Date>) -> Vec<Posting> {
+/// difference is an exchange difference on the application's date. The credit note posts only
+/// its own rounding remainder, if any. Neither side changes cash.
+fn applied_fx(s: &Stored, values: &[AmountsAed]) -> Vec<Posting> {
     let (fx, reference) = (s.doc.fx(), s.number.clone().unwrap_or_default());
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
     s.doc
         .payments
         .iter()
-        .filter(|p| p.applied_with.is_some() && s.kind == "invoice")
-        .filter_map(|p| Some((v::parse_date(&p.date)?, round2(p.amount * fx) - round2(p.amount * p.rate?))))
-        .filter(|(d, diff)| !diff.is_zero() && after.is_none_or(|c| *d > c))
+        .zip(values)
+        .filter(|(p, _)| p.applied_with.is_some())
+        .filter_map(|(p, (aed, _))| {
+            let diff = if s.kind == "credit_note" {
+                round2(p.amount * fx) - aed
+            } else {
+                *aed - round2(p.amount * p.rate.unwrap_or(fx))
+            };
+            Some((v::parse_date(&p.date)?, diff))
+        })
+        .filter(|(d, diff)| !diff.is_zero() && s.imported.is_none_or(|c| *d > c))
         .map(|(d, diff)| {
             let lines = vec![signed(acct::FX_DIFFERENCES, diff), signed(acct::RECEIVABLES, -diff)];
             entry(d, "payment", s.id, &reference, &format!("Exchange difference, credit applied: {who}"), lines)
@@ -968,11 +1033,10 @@ fn applied_fx(s: &Stored, after: Option<Date>) -> Vec<Posting> {
 /// Money in hand (cash, cheques in undeposited funds) a bank line deposited (B064): moved to the line's account on its
 /// date, on either basis. A cheque of the register clears the same way (B085); on the cash basis its receipt is booked
 /// on that day straight to the bank instead (`cash_receipt`).
-fn deposits(s: &Stored, basis: Basis) -> Vec<Posting> {
-    let t = s.doc.totals();
+fn deposits(s: &Stored, basis: Basis, values: &[AmountsAed]) -> Vec<Posting> {
     let (reference, who) =
         (s.number.clone().unwrap_or_default(), s.doc.customer.as_ref().map(|c| c.data.name.as_str()));
-    payments_aed(s, t.tax_inclusive_aed, t.due.is_zero())
+    payments_aed(s, values)
         .into_iter()
         .filter(|m| s.kind == "invoice" && !(m.cheque && basis == Basis::Cash && s.imported.is_none()))
         .filter_map(|m| {
@@ -1021,10 +1085,14 @@ fn invoice_postings_since(s: &Stored, basis: Basis, rules_from: Option<Date>) ->
     if s.doc.deemed {
         return deemed_postings(s);
     }
-    let mut out = document_postings(s, basis, rules_from);
+    let values = invoice_values(s, rules_from);
+    let mut out = document_postings(s, basis, rules_from, &values);
+    if basis == Basis::Accrual || s.imported.is_some() {
+        out.extend(applied_fx(s, &values));
+    }
     out.extend(overpayment_refunds(s, s.imported));
     out.extend(write_off_postings(s, basis));
-    out.extend(deposits(s, basis));
+    out.extend(deposits(s, basis, &values));
     out
 }
 
@@ -1096,9 +1164,9 @@ fn booked_on(s: &Stored) -> Option<Date> {
     Some(if s.doc.booked_on_supply { crate::filings::tax_date(s).unwrap_or(issue) } else { issue })
 }
 
-fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
+fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>, values: &[AmountsAed]) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
-        return imported_invoice_postings(s, cutover);
+        return imported_invoice_postings(s, cutover, values);
     }
     let Some(booked) = booked_on(s) else { return Vec::new() };
     let t = s.doc.totals();
@@ -1209,7 +1277,7 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<
             out.extend(retention_events(s, r.account, who, &reference));
             if credit_note {
                 let mut out: Vec<Posting> = out.into_iter().map(flipped).collect();
-                for m in payments_aed(s, gross, t.due.is_zero()) {
+                for m in payments_aed(s, values) {
                     out.push(normal(entry(
                         m.date,
                         "refund",
@@ -1225,7 +1293,7 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<
                 }
                 return out;
             }
-            for m in payments_aed(s, gross, t.due.is_zero()) {
+            for m in payments_aed(s, values) {
                 let memo = match (m.amount < Decimal::ZERO, m.cheque) {
                     (true, true) => "Cheque returned",
                     (true, false) => "Payment reversed", // a card chargeback (`bank::match_chargeback`)
@@ -1244,7 +1312,6 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<
                     ],
                 )));
             }
-            out.extend(applied_fx(s, None));
         }
         Basis::Cash => {
             // A credit note counts when the money goes back to the customer; credit applied to an
@@ -1252,14 +1319,12 @@ fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>) -> Vec<
             let (kind, memo) = if credit_note { ("refund", "Refund paid") } else { ("payment", "Payment received") };
             // Money beyond what the document still asks for (e.g. two payment links both paid) is no
             // more sales or VAT: it stays a credit on the customer (receivables), as on the accrual basis.
-            let fx = s.doc.fx();
             let applied: Decimal =
-                s.doc.payments.iter().filter(|p| p.applied_with.is_some()).map(|p| round2(p.amount * fx)).sum();
+                s.doc.payments.iter().zip(values).filter(|(p, _)| p.applied_with.is_some()).map(|(_, x)| x.0).sum();
             let limit = (gross - applied).max(Decimal::ZERO);
             let mut collected = Decimal::ZERO;
             // The earliest receipt is the sale, whatever order the receipts were recorded in (e.g. a Stripe sync).
-            let mut receipts: Vec<Money> =
-                payments_aed(s, gross, t.due.is_zero()).into_iter().filter_map(cash_receipt).collect();
+            let mut receipts: Vec<Money> = payments_aed(s, values).into_iter().filter_map(cash_receipt).collect();
             receipts.sort_by_key(|r| r.date);
             // Sales follow the running total received, so each receipt's part stays within it and the parts add
             // up to the sales of the whole.
@@ -1452,12 +1517,11 @@ fn retention_events(s: &Stored, account: &str, who: &str, reference: &str) -> Ve
 
 /// An open document brought over from another app (docs/MIGRATION.md): the opening journal already
 /// holds its receivable, so only money moving after the cut-over posts, whatever the basis.
-fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
-    let t = s.doc.totals();
+fn imported_invoice_postings(s: &Stored, cutover: Date, values: &[AmountsAed]) -> Vec<Posting> {
     let reference = s.number.clone().unwrap_or_default();
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
     let refund = s.kind == "credit_note";
-    let mut out: Vec<Posting> = payments_aed(s, t.tax_inclusive_aed, t.due.is_zero())
+    payments_aed(s, values)
         .into_iter()
         .filter(|m| m.date > cutover)
         .map(|m| {
@@ -1477,9 +1541,7 @@ fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
             lines.push(m.fx_line(!refund));
             normal(entry(m.date, kind, s.id, &reference, &format!("{memo}: {who}"), lines))
         })
-        .collect();
-    out.extend(applied_fx(s, Some(cutover)));
-    out
+        .collect()
 }
 
 /// The account an expense's payment leaves: the bank account of the bank line that paid it, else cash, 2210 owed
@@ -1591,22 +1653,30 @@ struct BillMoney {
     retention: bool,
 }
 
+fn bill_values(e: &StoredExpense, total_aed: Decimal, rules_from: Option<Date>) -> Vec<AmountsAed> {
+    dated_settlements(
+        e.data.paid().iter().map(|p| {
+            (p.date.as_str(), (p.amount, p.ledger_account().is_some(), p.cheque, p.reverse_settlement, p.rate))
+        }),
+        e.data.fx(),
+        e.payable_amount(),
+        total_aed.abs(),
+        e.open_balance().is_zero(),
+        None,
+        rules_from,
+    )
+}
+
 /// A bill's payments that move money, in AED at its rate (what each settles), with the account each leaves and what
 /// left it at the payment's own rate (`BillPayment::rate`, B063; the difference is a realised exchange difference):
 /// once nothing is left to pay the last one takes the exchange rounding, so the payable clears exactly. Credit applied
 /// moves none.
-fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
-    let (fx, ps) = (e.data.fx(), e.data.paid());
-    let aed = settlement_values(
-        ps.iter().map(|p| (p.amount, p.ledger_account().is_some(), p.cheque, p.reverse_settlement, p.rate)),
-        fx,
-        e.payable_amount(),
-        total_aed,
-        e.open_balance().is_zero(),
-    );
-    let mut out: Vec<BillMoney> = ps
+fn bill_payments_aed(e: &StoredExpense, values: &[AmountsAed]) -> Vec<BillMoney> {
+    let mut out: Vec<BillMoney> = e
+        .data
+        .paid()
         .iter()
-        .zip(aed)
+        .zip(values.iter().copied())
         .filter_map(|(p, (a, money))| {
             Some(BillMoney {
                 day: v::parse_date(&p.date)?,
@@ -1626,8 +1696,8 @@ fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
 
 /// A bill's payments as the cash basis counts them: a cheque of the register on the day the bank paid it, from that
 /// account (`BillPayment::money_day`); never while outstanding or once returned.
-fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
-    let mut out: Vec<BillMoney> = bill_payments_aed(e, total_aed)
+fn bill_cash_money(e: &StoredExpense, values: &[AmountsAed]) -> Vec<BillMoney> {
+    let mut out: Vec<BillMoney> = bill_payments_aed(e, values)
         .into_iter()
         .filter_map(|m| match (m.cheque, m.cleared.clone()) {
             _ if m.retention => None,
@@ -1653,7 +1723,7 @@ pub(crate) fn cash_vat_shares(e: &StoredExpense, amount: Decimal) -> Vec<(Date, 
         return day.into_iter().map(|d| (d, amount)).collect();
     }
     let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
-    bill_cash_money(e, gross)
+    bill_cash_money(e, &bill_values(e, gross, None))
         .into_iter()
         .map(|m| {
             paid += m.aed;
@@ -1716,11 +1786,12 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
         // An open bill brought over from another app: the opening journal holds the payable, so only its payments
         // after the cut-over post (`add_payment` and bank matches refuse earlier ones).
         let t = d.totals();
-        return bill_payments_aed(e, t.net_aed + t.vat_aed)
+        let values = bill_values(e, t.net_aed + t.vat_aed, rules_from);
+        return bill_payments_aed(e, &values)
             .iter()
             .filter(|m| e.imported.is_some_and(|c| m.day > c))
             .flat_map(|m| bill_payment_entries(e, m, &d.supplier_name, "AED"))
-            .chain(applied_bill_fx(e, e.imported))
+            .chain(applied_bill_fx(e, &values))
             .collect();
     }
     let (Some(date), Some(paid)) = (d.tax_point(), d.paid_date()) else { return Vec::new() };
@@ -1760,7 +1831,7 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
     let mut lines = vec![PostLine::debit(acct::VAT_INPUT, input), PostLine::credit(acct::VAT_OUTPUT, self_assessed)];
     if basis == Basis::Cash {
         if bill {
-            return cash_bill(e, costs, input, self_assessed, to_pay, &reference, &memo);
+            return cash_bill(e, costs, input, self_assessed, to_pay, &bill_values(e, to_pay, rules_from), &memo);
         }
         // Everything, capital purchases included, is a cost of the day it is paid.
         lines.extend(costs.iter().flat_map(Cost::full));
@@ -1795,10 +1866,11 @@ fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Da
     if bill {
         let currency = d.currency.as_str();
         lines.push(PostLine::credit(acct::PAYABLES, to_pay).fcy(currency, e.payable_amount()));
-        for m in bill_payments_aed(e, to_pay) {
+        let values = bill_values(e, to_pay, rules_from);
+        for m in bill_payments_aed(e, &values) {
             out.extend(bill_payment_entries(e, &m, &memo, currency));
         }
-        out.extend(applied_bill_fx(e, None));
+        out.extend(applied_bill_fx(e, &values));
     } else if paid == date {
         lines.push(PostLine::credit(money, to_pay));
     } else {
@@ -1825,9 +1897,10 @@ fn cash_bill(
     input: Decimal,
     self_assessed: Decimal,
     to_pay: Decimal,
-    reference: &str,
+    values: &[AmountsAed],
     memo: &str,
 ) -> Vec<Posting> {
+    let reference = e.data.document_number.as_deref().unwrap_or_default();
     let largest = (0..costs.len()).max_by_key(|&i| costs[i].total.abs()).unwrap_or(0);
     let mut parts = costs;
     parts.push(Cost::new(acct::VAT_INPUT.into(), Dims::new(), input));
@@ -1835,7 +1908,7 @@ fn cash_bill(
     let mut booked = vec![Decimal::ZERO; parts.len()];
     let mut paid = Decimal::ZERO;
     let mut out = Vec::new();
-    for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, to_pay) {
+    for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, values) {
         paid += aed;
         let mut shares: Vec<Decimal> = parts
             .iter()
@@ -3127,15 +3200,15 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
     for s in
         src.invoices.iter().filter(|s| s.doc.input.currency != "AED" || s.doc.payments.iter().any(|p| p.rate.is_some()))
     {
-        let t = s.doc.totals();
+        let values = invoice_values(s, src.rules_from);
         let (currency, number) = (s.doc.input.currency.clone(), s.number.clone().unwrap_or_default());
         let invoice = s.kind == "invoice";
-        for m in payments_aed(s, t.tax_inclusive_aed, t.due.is_zero()) {
+        for m in payments_aed(s, &values) {
             let gain = if invoice { m.money - m.aed } else { m.aed - m.money };
             let kind = if invoice { "payment" } else { "refund" };
             out.push((m.date, currency.clone(), kind, s.id, number.clone(), m.amount, gain));
         }
-        for p in applied_fx(s, s.imported) {
+        for p in applied_fx(s, &values) {
             let gain: Decimal =
                 p.lines.iter().filter(|l| l.account == acct::FX_DIFFERENCES).map(|l| l.credit - l.debit).sum();
             out.push((p.date, currency.clone(), "credit_applied", s.id, number.clone(), Decimal::ZERO, gain));
@@ -3145,13 +3218,15 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
         let (currency, number) = (e.data.currency.clone(), e.data.document_number.clone().unwrap_or_default());
         let t = e.data.totals();
         let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
-        for m in bill_payments_aed(e, total).into_iter().filter(|_| e.is_bill()) {
+        let values = bill_values(e, total, src.rules_from);
+        for m in bill_payments_aed(e, &values).into_iter().filter(|_| e.is_bill()) {
             let gain = if e.data.credit_note { m.money - m.aed } else { m.aed - m.money };
             out.push((m.day, currency.clone(), "bill_payment", e.id, number.clone(), m.amount, gain));
         }
-        for p in applied_bill_fx(e, e.imported) {
+        for p in applied_bill_fx(e, &values) {
             let gain: Decimal =
                 p.lines.iter().filter(|l| l.account == acct::FX_DIFFERENCES).map(|l| l.credit - l.debit).sum();
+            let gain = if e.data.credit_note { -gain } else { gain };
             out.push((p.date, currency.clone(), "credit_applied", e.id, number.clone(), Decimal::ZERO, gain));
         }
     }
