@@ -510,7 +510,9 @@ arrangements with customers".
   (`409 unsupported`: record it by hand and apply the payment). It books receivables, revenue and output VAT (VAT 201
   box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
   to it. One commit books the sale and marks the received document converted; the number refuses the same
-  document twice (`409 duplicate`), so neither side books a transaction twice: the buyer has its purchase, you your
+  document twice (`409 duplicate`). The full buyer number stays in `raised_by_buyer.number` and the XML.
+  Above 100 characters the indexed number uses the first 40 characters and a SHA-256 digest of the complete
+  buyer number before the customer suffix, so neither side books a transaction twice: the buyer has its purchase, you your
   sale.
 - **Never sent**: submitting it returns `409 self_billed_by_buyer`, the automation queue drops it, and neither the
   e-invoice worklist nor the VAT return's `einvoice_not_sent` check counts it; its XML

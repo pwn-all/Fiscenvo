@@ -1822,7 +1822,12 @@ async fn convert_sale(
             format!("Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
         ));
     }
-    if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
+    // Earlier stored numbers may have been shortened or suffixed with the group's TRN.
+    // The full issuer number on a booked document still identifies that sale.
+    let booked = all.iter().any(|s| {
+        s.doc.invoice_id.is_some() && s.doc.parsed.as_ref().is_some_and(|q| p.number == q.number && same_inbound(p, q))
+    });
+    if booked || (!opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some()) {
         return Err(AppError::conflict("duplicate", "This document looks like one that is already recorded"));
     }
     let customer = us.customer(p).cloned().ok_or_else(|| {

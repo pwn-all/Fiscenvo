@@ -3385,7 +3385,7 @@ pub fn received_input(
         exchange_rate: p.exchange_rate.or(exchange_rate).filter(|_| p.currency != "AED"),
         credit_note: credit.then(|| CreditNoteRef {
             original_invoice_id: original.map(|o| o.id),
-            original_number: p.preceding.clone().map(|n| n.chars().take(100).collect()),
+            original_number: p.preceding.clone(),
             // IBG-03's date is optional in UBL: the sale's, when it was booked here.
             original_issue_date: date(&p.preceding_date).or_else(|| original.map(|o| o.doc.input.issue_date.clone())),
             reason_code: reason.unwrap_or_else(|| "DL8.61.1.C".into()),
@@ -3489,12 +3489,20 @@ pub async fn received_sale(
             ),
         ));
     }
+    // Keep the entire supplier-facing identifier in raised_by_buyer. The indexed local number
+    // must fit even for large XML text. A hashed form is longer than any verbatim prefix.
+    let number = if p.number.chars().count() <= 100 {
+        p.number.clone()
+    } else {
+        let digest = crate::crypto::hex(&crate::crypto::sha256(p.number.as_bytes()));
+        format!("{}~{digest}", p.number.chars().take(40).collect::<String>())
+    };
     let now = OffsetDateTime::now_utc();
     let s = Stored {
         id: Uuid::now_v7(),
         kind: doc.input.kind.clone(),
         status: "issued".into(),
-        number: Some(format!("{}/{issuer}", p.number.chars().take(60).collect::<String>())),
+        number: Some(format!("{number}/{issuer}")),
         doc,
         imported: None,
         created_at: now,

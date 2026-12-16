@@ -1524,8 +1524,9 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         (Some(sale.as_str()), Some("2027-01-15"))
     );
     // One in another currency stating no rate (no calculation rate, no VAT in AED) is booked at the rate given.
+    let long_number = format!("SB-{}2", "0".repeat(100));
     let usd = xml
-        .replace("SB-00001", "SB-00002")
+        .replace("SB-00001", &long_number)
         .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
         .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
     let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd }))).await;
@@ -1542,7 +1543,7 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     assert_eq!(s["exchange_rate"], "3.6725", "{s}");
     let usd_credit = cn_xml
         .replace("SBCN-00001", "SBCN-00002")
-        .replace("SB-00001", "SB-00002")
+        .replace("SB-00001", &long_number)
         .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
         .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
     let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd_credit }))).await;
@@ -1556,6 +1557,7 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     let credit =
         ceo.ok("GET", &format!("{copper}/invoices/{}", corrected["invoice"]["id"].as_str().unwrap()), None).await;
     assert_eq!(credit["credit_note"]["original_invoice_id"], s["id"]);
+    assert_eq!(credit["credit_note"]["original_number"], long_number);
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a
@@ -1692,6 +1694,32 @@ async fn external_self_bill(b: &mut Browser, base: &str, customer: &str, number:
         .await
         .replace(issued["number"].as_str().unwrap(), number)
         .replace(">380</cbc:InvoiceTypeCode>", ">389</cbc:InvoiceTypeCode>")
+}
+
+#[tokio::test]
+async fn self_billed_numbers_keep_their_distinguishing_suffix() {
+    let Some((_app, mut ceo, base)) = company("sbseries").await else { return };
+    let mut buyer = contact("East", Some("100765432100003"));
+    let customer = add_contact(&mut ceo, &base, buyer.clone()).await;
+    let mut docs = Vec::new();
+    for length in [60, 3000] {
+        for suffix in ["A", "B"] {
+            let number = format!("{}{suffix}", "N".repeat(length));
+            let xml = external_self_bill(&mut ceo, &base, &customer, &number).await;
+            docs.push((xml, number));
+        }
+    }
+    buyer["self_billed_by"] = json!({"agreed_on":"2026-01-01"});
+    ceo.ok("PUT", &format!("{base}/customers/{customer}"), Some(buyer)).await;
+    let mut stored = std::collections::HashSet::new();
+    for (xml, number) in docs {
+        let doc = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":xml}))).await;
+        let done =
+            ceo.ok("POST", &format!("{base}/inbound/{}/convert", doc["id"].as_str().unwrap()), Some(json!({}))).await;
+        let sale = ceo.ok("GET", &format!("{base}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+        assert_eq!(sale["raised_by_buyer"]["number"], number);
+        assert!(stored.insert(sale["number"].as_str().unwrap().to_string()));
+    }
 }
 
 #[tokio::test]
