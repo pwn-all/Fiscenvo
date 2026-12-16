@@ -1041,20 +1041,24 @@ async fn project_rates(st: &AppState, ctx: &CompanyCtx, projects: &[&Project]) -
 
 /// Invoice lines for unbilled time: one line per task and rate (and member, on member-rate
 /// projects), in the order the work was first done; quantities in hours.
-pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> Vec<Line> {
+pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> AppResult<Vec<Line>> {
     let by_member = p.data.billing == "member_rate";
     let mut sorted: Vec<&&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
     type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
     let mut groups: Vec<(Key, u32)> = Vec::new();
     for e in sorted {
-        let key = (e.data.task.clone(), e.user_id.filter(|_| by_member), e.data.rate.unwrap_or_default());
+        let key = (
+            e.data.task.clone(),
+            e.user_id.filter(|_| by_member),
+            e.data.rate.ok_or_else(|| AppError::field("entry_ids", "missing_rate"))?,
+        );
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, m)) => *m += e.data.minutes,
             None => groups.push((key, e.data.minutes)),
         }
     }
-    groups
+    Ok(groups
         .into_iter()
         .map(|((task, member, rate), minutes)| {
             let mut description = p.data.name.clone();
@@ -1076,7 +1080,7 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
                 ..Default::default()
             }
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -1111,7 +1115,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     {
         return Err(time_changed());
     }
-    let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
+    let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?)?;
     let mut tx = ctx.begin(&st.db).await?;
     hold_project(&mut tx, ctx, &p).await?;
     hold_entries(&mut tx, ctx, &chosen).await?;
@@ -1909,7 +1913,7 @@ mod tests {
         ];
         let refs: Vec<&Entry> = es.iter().collect();
         let names = HashMap::from([(a, "Aisha".to_string()), (b, "Omar".to_string())]);
-        let lines = time_lines(&project("project_rate"), &refs, &names);
+        let lines = time_lines(&project("project_rate"), &refs, &names).unwrap();
         let got: Vec<(String, Decimal, Decimal)> =
             lines.iter().map(|l| (l.description.clone(), l.quantity, l.unit_price)).collect();
         assert_eq!(
@@ -1922,7 +1926,7 @@ mod tests {
         );
         assert!(lines.iter().all(|l| l.unit_code == "HUR" && l.project_id == Some(Uuid::nil())));
         // Member-rate projects also split by member and name them.
-        let lines = time_lines(&project("member_rate"), &refs, &names);
+        let lines = time_lines(&project("member_rate"), &refs, &names).unwrap();
         assert_eq!(lines[1].description, "Website — Design (Aisha)");
         assert_eq!(lines.len(), 4);
     }

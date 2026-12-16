@@ -92,6 +92,7 @@
 		} catch (err) {
 			billError = errorText(err);
 			billErrors = fieldErrors(err);
+			if (billErrors.entry_ids === 'missing_rate') billError = t('pj.missing_rate');
 		} finally {
 			busy = false;
 		}
@@ -263,7 +264,7 @@
 						<label class="check pick">
 							<input type="checkbox" bind:checked={pickTime[e.id]} />
 							<span class="grow">{date(e.date)} · {[e.task, e.description].filter(Boolean).join(' · ') || p.name}{e.user_name ? ` · ${e.user_name}` : ''}</span>
-							<span class="num">{formatDuration(e.minutes)} · {money(e.value, p.currency)}</span>
+							<span class="num">{formatDuration(e.minutes)} · {e.rate == null ? t('pj.no_rate') : money(e.value, p.currency)}</span>
 						</label>
 					{/each}
 				</fieldset>

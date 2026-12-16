@@ -299,6 +299,33 @@ async fn billing_rechecks_time_versions_under_lock() {
     assert_eq!(ceo.ok("GET", &format!("{base}/projects/{a}"), None).await["invoices"], json!([]));
 }
 
+#[tokio::test]
+async fn missing_member_rate_never_consumes_the_selected_time() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "A", "200").await;
+    let path = format!("{base}/projects/{pid}");
+    let log = json!({"project_id":pid,"date":"2026-03-03","minutes":60});
+    let entries = format!("{base}/time-entries");
+    let a = ceo.ok("POST", &entries, Some(log.clone())).await;
+    let mut project = json!({"name":"A","customer_id":customer,"billing":"member_rate"});
+    ceo.ok("PUT", &path, Some(project.clone())).await;
+    let b = ceo.ok("POST", &entries, Some(log.clone())).await;
+    let selected = json!({"entry_ids":[a["id"], b["id"]]});
+    let url = format!("{path}/invoice");
+    let (status, err) = ceo.call("POST", &url, Some(selected.clone())).await;
+    assert_eq!((status.as_u16(), err["fields"]["entry_ids"].as_str()), (422, Some("missing_rate")));
+    let detail = ceo.ok("GET", &path, None).await;
+    assert_eq!(detail["invoices"], json!([]));
+    assert_eq!(detail["figures"]["unbilled_hours"], "2");
+    project["hourly_rate"] = json!("150");
+    ceo.ok("PUT", &path, Some(project)).await;
+    let mut update = log;
+    update["reprice"] = json!(true);
+    ceo.ok("PUT", &format!("{entries}/{}", b["id"].as_str().unwrap()), Some(update)).await;
+    let out = ceo.ok("POST", &url, Some(selected)).await;
+    assert_eq!(out["project"]["figures"]["draft"], "350.00");
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.
