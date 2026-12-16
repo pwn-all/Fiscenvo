@@ -33,10 +33,10 @@
 	const span = (p: Punch[]) => `${uaeTime(p[0]?.at)}–${uaeTime(p.findLast((x) => x.kind === 'out')?.at) || '…'}`;
 	const inNow = $derived(team?.people.filter((p) => p.state === 'in' || p.state === 'break').length ?? 0);
 
-	async function decide(path: string, approve: boolean, comment?: string) {
+	async function decide(path: string, approve: boolean, comment?: string, request_at?: string) {
 		busy = true;
 		try {
-			team = await post<Team>(`${base}/${path}/${approve ? 'approve' : 'reject'}`, { comment: comment ?? null });
+			team = await post<Team>(`${base}/${path}/${approve ? 'approve' : 'reject'}`, { comment: comment ?? null, request_at });
 			toast(approve ? t('att.approved_toast') : t('att.rejected_toast'));
 			return true;
 		} catch (e) {
@@ -52,7 +52,9 @@
 	let rejectPath = $state('');
 	let reason = $state('');
 	let rejectErr = $state('');
-	function askReject(path: string) {
+	let rejectAt = $state<string>();
+	function askReject(path: string, at?: string) {
+		rejectAt = at;
 		rejectPath = path;
 		reason = '';
 		rejectErr = '';
@@ -60,7 +62,7 @@
 	}
 	async function sendReject(e: SubmitEvent) {
 		e.preventDefault();
-		if (await decide(rejectPath, false, reason)) rejectOpen = false;
+		if (await decide(rejectPath, false, reason, rejectAt)) rejectOpen = false;
 	}
 </script>
 
@@ -117,8 +119,8 @@
 					<p class="small muted">“{r.request?.reason}”</p>
 					{#if canWrite('attendance')}
 						<div class="row">
-							<button type="button" class="btn sm primary" disabled={busy} onclick={() => decide(`shifts/${r.id}`, true)}><Icon name="check" size={14} />{t('att.approve')}</button>
-							<button type="button" class="btn sm ghost danger" disabled={busy} onclick={() => askReject(`shifts/${r.id}`)}><Icon name="x" size={14} />{t('att.reject')}</button>
+							<button type="button" class="btn sm primary" disabled={busy} onclick={() => decide(`shifts/${r.id}`, true, undefined, r.request?.at)}><Icon name="check" size={14} />{t('att.approve')}</button>
+							<button type="button" class="btn sm ghost danger" disabled={busy} onclick={() => askReject(`shifts/${r.id}`, r.request?.at)}><Icon name="x" size={14} />{t('att.reject')}</button>
 						</div>
 					{/if}
 				</article>

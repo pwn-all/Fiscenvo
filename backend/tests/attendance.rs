@@ -241,7 +241,23 @@ async fn time_and_attendance_end_to_end() {
     let req = json!({ "shift_id": open["id"], "punches": day("2026-12-01", "08:00", "18:30", Some(("12:00", "13:00"))), "reason": "Left at 18:30" });
     let (status, _) = noor.call("POST", &format!("{att}/me/requests"), Some(req.clone())).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "not her shift");
-    eva.ok("POST", &format!("{att}/me/requests"), Some(req)).await;
+    let shifts = format!("{att}/shifts/{}", id(&open));
+    let requests = format!("{att}/me/requests");
+    let requested = eva.ok("POST", &requests, Some(req.clone())).await;
+    let decision = |me: &Value| {
+        let s = me["shifts"].as_array().unwrap().iter().find(|s| s["id"] == open["id"]).unwrap();
+        json!({"request_at":s["request"]["at"]})
+    };
+    let stale = decision(&requested);
+    let corrected = json!({"punches":day("2026-12-01","08:00","17:30",Some(("12:00","13:00"))),"reason":"Shift log"});
+    let row = ceo.ok("PUT", &shifts, Some(corrected)).await;
+    let (status, err) = sara.call("POST", &format!("{shifts}/approve"), Some(stale.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_request")));
+    assert!(row["request"].is_null());
+    assert_eq!(row["history"].as_array().unwrap().last().unwrap()["request"]["reason"], "Left at 18:30");
+    assert!(ceo.ok("GET", &format!("{att}/team"), None).await["requests"].as_array().unwrap().is_empty());
+    let latest = eva.ok("POST", &requests, Some(req)).await;
+    assert_eq!(sara.call("POST", &format!("{shifts}/approve"), Some(stale)).await.0, StatusCode::CONFLICT);
     let bell = ceo.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
     assert!(
         bell["notices"].as_array().unwrap().iter().any(|n| n["code"] == "attendance_pending" && n["n"] == 1),
@@ -256,7 +272,7 @@ async fn time_and_attendance_end_to_end() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "a reason"
     );
-    sara.ok("POST", &format!("{att}/shifts/{}/approve", id(&open)), Some(json!({}))).await;
+    sara.ok("POST", &format!("{att}/shifts/{}/approve", id(&open)), Some(decision(&latest))).await;
     let dec = eva.ok("GET", &format!("{att}/me?month=2026-12"), None).await;
     let line = dec["sheet"]["days"].as_array().unwrap().iter().find(|d| d["date"] == "2026-12-01").unwrap();
     assert_eq!(
@@ -269,7 +285,12 @@ async fn time_and_attendance_end_to_end() {
     let missed = mine["shifts"].as_array().unwrap().iter().find(|s| s["day"] == "2026-12-02").unwrap().clone();
     let (status, err) = sara.call("POST", &format!("{att}/shifts/{}/approve", id(&missed)), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")));
-    ceo.ok("POST", &format!("{att}/shifts/{}/reject", id(&missed)), Some(json!({ "comment": "National Day" }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{att}/shifts/{}/reject", id(&missed)),
+        Some(json!({ "comment": "National Day","request_at":missed["request"]["at"] })),
+    )
+    .await;
 
     // --- Leave and balances -------------------------------------------------------------------------
     let leave = |kind: &str, from: &str, to: &str| json!({ "kind": kind, "from": from, "to": to });

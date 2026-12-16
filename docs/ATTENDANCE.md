@@ -135,7 +135,8 @@ warns instead of refusing in these cases:
   - Both correction forms show each break in order. **Add break** adds another pair of times.
     Changing clock-out keeps all the breaks, including breaks after midnight.
   - **By a manager.** A manager adds, changes or deletes a shift with a reason. A shift without a
-    clock-out stays open, so a manager can clock someone in.
+    clock-out stays open, so a manager can clock someone in. A correction or removal retires any
+    waiting proposal and keeps it with the change. Decisions refer to the specific proposal shown.
   - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
     shift. A deleted shift no longer counts toward hours, open shifts or pending requests. Managers
     can expand **Removed shifts** below the monthly timesheet to see its corrections and the reason
@@ -362,7 +363,7 @@ months `YYYY-MM`.
 | GET | `team` | Today: `people` (state, since, line, plan), `requests` (edit requests), `leave` (pending) |
 | POST | `shifts` | `{ employee_id, date, punches, reason }` → `201`. `422 punches: overlap` |
 | PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes. `422 punches: overlap` |
-| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ comment? }` (required to reject) → as `team`. Approving: `422 punches: overlap` |
+| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ request_at, comment? }` (copy `request.at` from `team`, comment required to reject) → as `team`. `409 no_request` or `changed` for old proposals. Approving: `422 punches: overlap` |
 | GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave |
 | POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` |
 | DELETE | `leave/:id` | Cancels pending or approved leave |

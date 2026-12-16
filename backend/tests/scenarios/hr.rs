@@ -411,7 +411,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     let requests = team["requests"].as_array().unwrap().clone();
     assert_eq!(requests.len(), 2, "{team}");
     for r in &requests {
-        khalid.post(&format!("{att}/shifts/{}/approve", id(r)), json!({})).await;
+        khalid.post(&format!("{att}/shifts/{}/approve", id(r)), json!({"request_at":r["request"]["at"]})).await;
     }
     let pending = team["leave"].as_array().unwrap().clone();
     assert_eq!(pending.len(), 1, "{team}");
