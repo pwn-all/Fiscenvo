@@ -1,4 +1,4 @@
-//! Participation exemption register (CT Law Art. 22-23; Ministerial Decision 116/2023). Rules: docs/CORPORATE-TAX.md,
+//! Participation exemption register (CT Law Art. 22-23; Ministerial Decisions 116/2023 and 302/2024). Rules: docs/CORPORATE-TAX.md,
 //! "Participations".
 //!
 //! A company records each holding in another juridical person once (the CT profile) and, in each return, the income
@@ -10,7 +10,8 @@
 //!   Art. 23(5)(b)); subject to a tax similar to Corporate Tax at 9% or more (Art. 23(2)(b); MD 116/2023 Art. 6),
 //!   deemed met for a Qualifying Free Zone Person or an Exempt Person (Art. 23(4)) and for a UAE resident; at least 5%
 //!   of the profits and of the liquidation proceeds (Art. 23(2)(c)); and the 50% asset test (Art. 23(2)(d)), which only
-//!   the company can confirm.
+//!   the company can confirm. For periods from 2025 the cost alternative covers the rights condition too
+//!   and the asset test applies to Related Parties (MD 302/2024 Arts. 8–10, 15–16).
 //!
 //! Not modelled: a loss on liquidation stays deductible (Art. 23(8)); the claw-back when a holding meant to be kept
 //! 12 months is sold earlier (Art. 23(10)) is flagged, not computed; holdings of a Qualifying Group aggregated (MD
@@ -54,6 +55,9 @@ pub struct Participation {
     pub rights_5: bool,
     /// Confirmed: not more than 50% of its direct and indirect assets are holdings that would not qualify (Art. 23(2)(d)).
     pub asset_test: bool,
+    /// Only an explicit unrelated holding can dispense with the asset test from 2025.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_party: Option<bool>,
     pub disposed_on: Option<String>,
 }
 
@@ -82,8 +86,16 @@ pub struct Line {
     pub reason: String,
 }
 
+fn held_on(p: &Participation, day: Date) -> bool {
+    v::parse_date(&p.acquired_on).is_some_and(|start| day >= start)
+        && p.disposed_on.as_deref().is_none_or(|d| v::parse_date(d).is_some_and(|end| day <= end))
+}
+
 /// Why `p` does not exempt income of `kind` dated `day` (`None`: exempt), checked in the order of Art. 23(2).
-pub fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str> {
+fn failure(p: &Participation, kind: &str, day: Date, start: Date) -> Option<&'static str> {
+    if !held_on(p, day) {
+        return Some("outside_holding");
+    }
     if p.country == "AE" && kind == "dividend" {
         return None; // Art. 22(1)
     }
@@ -100,23 +112,26 @@ pub fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str>
     if !taxed {
         return Some("taxed_below_9");
     }
-    if !p.rights_5 {
+    // MD 302/2024 Arts. 8–9, 15–16. It is the Tax Period's start, not the income date.
+    let revised = start.year() >= 2025;
+    if !(p.rights_5 || revised && cost) {
         return Some("rights_below_5");
     }
-    if !p.asset_test {
+    if !p.asset_test && (!revised || p.related_party != Some(false)) {
         return Some("asset_test");
     }
     None
 }
 
 /// The period's income lines, tested; a line whose holding was removed from the register is not exempt.
-pub fn lines(register: &[Participation], income: &[Income]) -> Vec<Line> {
+pub fn lines(register: &[Participation], income: &[Income], start: Date, end: Date) -> Vec<Line> {
     income
         .iter()
         .map(|i| {
             let p = register.iter().find(|p| p.id == i.participation);
             let fails = match (p, v::parse_date(&i.date)) {
-                (Some(p), Some(day)) => failure(p, &i.kind, day),
+                (_, Some(day)) if !(start..=end).contains(&day) => Some("outside_period"),
+                (Some(p), Some(day)) => failure(p, &i.kind, day, start),
                 _ => Some("unknown_participation"),
             };
             let reason = match (fails, p) {
@@ -191,21 +206,26 @@ pub fn validate(list: &mut [Participation], e: &mut Errors) {
     }
 }
 
-pub fn validate_income(list: &[Income], register: &[Participation], e: &mut Errors) {
+pub fn validate_income(list: &[Income], register: &[Participation], start: Date, end: Date, e: &mut Errors) {
     if list.len() > 200 {
         e.add("ct.participation_income", "too_many");
     }
     let max = Decimal::from(1_000_000_000_000i64);
     for (i, x) in list.iter().enumerate() {
         let f = |name: &str| format!("ct.participation_income.{i}.{name}");
-        if !register.iter().any(|p| p.id == x.participation) {
+        let holding = register.iter().find(|p| p.id == x.participation);
+        if holding.is_none() {
             e.add(f("participation"), "invalid");
         }
         if !KINDS.contains(&x.kind.as_str()) {
             e.add(f("kind"), "invalid");
         }
-        if v::parse_date(&x.date).is_none() {
-            e.add(f("date"), "invalid_date");
+        match v::parse_date(&x.date) {
+            None => e.add(f("date"), "invalid_date"),
+            Some(day) if !(start..=end).contains(&day) || holding.is_some_and(|p| !held_on(p, day)) => {
+                e.add(f("date"), "out_of_range")
+            }
+            Some(_) => {}
         }
         e.decimal(&f("amount"), x.amount, -max, max, 2);
         e.opt_text(&f("description"), &x.description, 200);
@@ -233,6 +253,22 @@ mod tests {
             asset_test: true,
             ..Default::default()
         }
+    }
+
+    fn failure(p: &Participation, kind: &str, day: Date) -> Option<&'static str> {
+        super::failure(p, kind, day, date!(2026 - 01 - 01))
+    }
+
+    #[test]
+    fn acquisition_cost_uses_period_start_even_across_new_year() {
+        let p = Participation {
+            rights_5: false,
+            acquisition_cost: Some(d("4000000")),
+            ..holding("2", "2022-01-01", "SA", "20")
+        };
+        let day = date!(2025 - 01 - 01);
+        assert_eq!(super::failure(&p, "dividend", day, date!(2024 - 12 - 31)), Some("rights_below_5"));
+        assert_eq!(super::failure(&p, "dividend", day, day), None);
     }
 
     /// A 5% holding bought 13 months ago in a country taxing at 9% exempts a dividend; 4%, or two months without the
@@ -294,6 +330,8 @@ mod tests {
                 inc("impairment", "-30000"),
                 Income { participation: Uuid::now_v7(), ..inc("fx", "5000") },
             ],
+            date!(2026 - 01 - 01),
+            date!(2026 - 12 - 31),
         );
         assert_eq!(
             ls.iter().map(|l| (l.exempt, l.reason.as_str())).collect::<Vec<_>>(),

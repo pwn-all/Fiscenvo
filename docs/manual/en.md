@@ -2226,8 +2226,9 @@ What the computation includes:
   tax to pay. Credits lost to a change of ownership or a repayment stay lost, even when a disclosure of an earlier
   year gives some back;
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
-  conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
-  exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;
+  conditions of Art. 23. For periods starting from 2025, the AED 4 million cost test also covers profit
+  and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain
+  within both the holding and the return. Enter the costs as **Costs of earning exempt income**.
 - **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
   when realised, with the accounts that hold them; once a return under it is approved it cannot change;
 - **Tax → Related parties**: transactions with related parties and payments to connected persons (a connected

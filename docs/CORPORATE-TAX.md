@@ -34,6 +34,7 @@ for your accountant to review; it is not tax advice.** See the [disclaimer](../R
 | FTAD15 | [FTA Decision No. 15 of 2026](https://tax.gov.ae/datafolder/Files/Legislation/2026/FTADecisionNo15Of2026onProvisionsonExemptionFromCorporateTax.pdf) on exemption applications (in force 15 September 2026) |
 | CTGTP1 | [FTA guide: Transfer Pricing](https://tax.gov.ae/Datafolder/Files/Pdf/2023/Transfer%20Pricing%20Guide%20-%20EN%20-%2023%2010%202023.pdf) (Oct 2023) |
 | MD97 | [Ministerial Decision No. 97 of 2023 on TP documentation](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-97-of-2023-for-the-Purposes-of-Federal-Decree-Law-No.-47-of-2022.pdf) |
+| MD302 | [Ministerial Decision No. 302 of 2024 on the Participation Exemption and Foreign Permanent Establishment Exemption](https://mof.gov.ae/wp-content/uploads/2024/12/2-Ministerial-Decision-No-302-of-2024-on-the-Participation-Exemption-and-Foreign-Permanent-Establishment-Exemption-on-the-Taxation-of-Corporations-and-Businesses-for-publishing.pdf) |
 | MD116 | [Ministerial Decision No. 116 of 2023 on the Participation Exemption](https://mof.gov.ae/wp-content/uploads/2023/08/Ministerial-Decision-No.-116-of-2023-on-the-Participation-Exemption-for-Corporate-Tax-Purposes.pdf) (read 14 December 2026) |
 | MD134 | Ministerial Decision No. 134 of 2023 on the General Rules for Determining Taxable Income (realisation basis, Art. 2 and 8) |
 | CTGIDL1 | [FTA guide: Interest Deduction Limitation Rules](https://tax.gov.ae/Datafolder/Files/Guides/CT/Interest-Deduction-guide.pdf) (examples 20 and 21) |
@@ -464,21 +465,31 @@ foreign tax credit.
 
 ## Participations
 
-The participation exemption (Art. 22-23; MD116). **Settings → Tax → Participations** (`PUT
+The participation exemption (Art. 22–23, MD116 and MD302). **Settings → Tax → Participations** (`PUT
 /ct-profile/participations`, accountants) records each holding: name, country, share of capital, acquisition cost,
 date acquired (and disposed of), the intention to hold 12 months, the rate of the tax on its profits, whether it is a
 Qualifying Free Zone Person or Exempt Person, the 5% profit and liquidation rights, and your confirmation of the 50%
 asset test. Each return lists the period's income from them (`ct.participation_income`: dividend, gain or loss on
-disposal, exchange difference or impairment, dated, gains positive). A line is exempt when, on its date:
+disposal, exchange difference or impairment, dated, gains positive). The income date must fall within the
+return and between acquisition and disposal, including those dates. A holding edited after a draft was saved
+is checked again. An out-of-range line no longer earns an exemption.
+
+For periods starting **on or after 1 January 2025**, MD302 replaces MD116 (Arts. 15–16). AED 4 million
+of aggregate acquisition cost now satisfies both the minimum holding and the profit and liquidation
+rights condition (Art. 8). The asset test applies only to Related Parties (Arts. 9–10). Confirm
+`related_party: false` for an unrelated investment. Where this is unknown the asset test remains in use.
+Earlier periods keep both tests even if the income was received in 2025.
+
+A line is exempt when the applicable conditions hold:
 
 | Condition | Rule |
 | --------- | ---- |
 | A UAE company's dividend | exempt whatever the holding (Art. 22(1)) |
-| 5% or more, or an acquisition cost of AED 4,000,000 or more | Art. 23(2), 23(11); MD116 Art. 8(1) |
+| 5% or more, or an acquisition cost of AED 4,000,000 or more | Arts. 23(2), 23(11), MD116 and MD302 Art. 8(1) |
 | Held 12 months, or bought to be (a disposal needs the 12 months passed) | Art. 23(2)(a), 23(5)(b) |
-| Taxed at 9% or more where resident (a UAE company, a QFZP or Exempt Person counts as met) | Art. 23(2)(b), 23(4); MD116 Art. 6 |
-| At least 5% of the profits and of the liquidation proceeds | Art. 23(2)(c) |
-| Not more than 50% of its assets would not qualify (your confirmation) | Art. 23(2)(d) |
+| Taxed at 9% or more where resident (a UAE company, a QFZP or Exempt Person counts as met) | Arts. 23(2)(b), 23(4), MD116 and MD302 Art. 6 |
+| At least 5% of profits and liquidation proceeds, or the cost alternative from 2025 | Art. 23(2)(c), MD302 Art. 8 |
+| At most 50% of assets would fail to qualify (Related Parties only from 2025) | Art. 23(2)(d), MD302 Arts. 9–10 |
 
 Otherwise it stays taxable and the return says which condition failed (`ct.participations.lines[].reason`, check
 `ct_participation_not_exempt`). Exempt gains less exempt losses come out of taxable income
@@ -888,7 +899,7 @@ type TpValue = { method?: 'cup' | 'resale_price' | 'cost_plus' | 'tnmm' | 'profi
                  market_income?: string; market_expenditure?: string; evidence?: string; downward_approved?: boolean };
 type Participation = { id?: string; name: string; country: string; percent: string; acquisition_cost?: string;
                        acquired_on: string; intends_12_months: boolean; tax_rate?: string; qfzp_or_exempt: boolean;
-                       rights_5: boolean; asset_test: boolean; disposed_on?: string };
+                       rights_5: boolean; asset_test: boolean; related_party?: boolean; disposed_on?: string };
 type Manual = { party: string; type: string; income: boolean; amount: string; description?: string };
 ```
 

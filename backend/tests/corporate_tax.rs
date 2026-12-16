@@ -1973,3 +1973,76 @@ async fn exemption_includes_dividends_booked_as_revenue() {
     let f = b.ok("PUT", &ct, Some(exemption("1000000.01"))).await;
     assert_eq!(f["ct"]["exempt_income"], "1000000.00");
 }
+
+#[tokio::test]
+async fn participation_cost_and_asset_tests_follow_period_start() {
+    let Some(mut b) = owner("ct-part-cost").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let register = format!("{base}/ct-profile/participations");
+    let holding = |name: &str, cost: &str, related: bool, assets: bool| {
+        json!({"name":name,"country":"GB","percent":"2",
+        "acquired_on":"2022-01-01","acquisition_cost":cost,"tax_rate":"20","rights_5":false,
+        "asset_test":assets,"related_party":related})
+    };
+    let p = b
+        .ok(
+            "PUT",
+            &register,
+            Some(json!({"participations":[
+        holding("A","4000000",true,true),holding("B","5000000",false,false),holding("C","5000000",true,false),
+        holding("D","3999999.99",false,true)]})),
+        )
+        .await;
+    for (year, reasons) in [
+        (2024, ["rights_below_5", "rights_below_5", "rights_below_5", "ownership_below_5"]),
+        (2025, ["art_23", "art_23", "asset_test", "ownership_below_5"]),
+    ] {
+        let date = format!("{year}-01-01");
+        let dividends: Vec<_> = p["participations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|holding| {
+                json!({
+            "participation":holding["id"],"date":date,"kind":"dividend","amount":"100000"})
+            })
+            .collect();
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(&date, "1010", "4100", "1000000"))).await;
+        let f = b
+            .ok("PUT", &format!("{base}/filings/ct/{date}"), Some(json!({"ct":{"participation_income":dividends}})))
+            .await;
+        let lines = f["ct"]["participations"]["lines"].as_array().unwrap();
+        assert_eq!(lines.iter().map(|l| l["reason"].as_str().unwrap()).collect::<Vec<_>>(), reasons);
+        assert_eq!(f["ct"]["tax_due"], if year == 2024 { "56250.00" } else { "38250.00" });
+    }
+}
+
+#[tokio::test]
+async fn participation_income_must_be_in_the_period_and_held() {
+    let Some(mut b) = owner("ct-part-date").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2025-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let register = format!("{base}/ct-profile/participations");
+    let p = b
+        .ok(
+            "PUT",
+            &register,
+            Some(json!({"participations":[{"name":"Gulf","country":"AE","percent":"1",
+        "acquired_on":"2025-01-02","disposed_on":"2026-12-30"}]})),
+        )
+        .await;
+    let income = |date: &str| {
+        json!({"ct":{"participation_income":[{"participation":p["participations"][0]["id"],
+        "date":date,"kind":"dividend","amount":"100000"}]}})
+    };
+    let first = format!("{base}/filings/ct/2025-01-01");
+    let next = format!("{base}/filings/ct/2026-01-01");
+    b.ok("PUT", &first, Some(income("2025-01-02"))).await;
+    b.ok("PUT", &next, Some(income("2026-12-30"))).await;
+    for (path, date) in [(&next, "2025-12-31"), (&first, "2026-01-01"), (&first, "2025-01-01"), (&next, "2026-12-31")] {
+        let (status, error) = b.call("PUT", path, Some(income(date))).await;
+        assert_eq!(status.as_u16(), 422, "{date}");
+        assert!(error["fields"]["ct.participation_income.0.date"].is_string());
+    }
+}

@@ -150,7 +150,7 @@ export type Classification = {
 	tp_values: Record<string, TpValue>;
 };
 
-/** A holding in another juridical person (CT Law Art. 23; MD 116/2023) and income from it in one return. */
+/** A holding in another juridical person (CT Law Art. 23, MD 116/2023 and MD 302/2024) and income from it in one return. */
 export type Participation = {
 	id?: string;
 	name: string;
@@ -163,6 +163,7 @@ export type Participation = {
 	qfzp_or_exempt: boolean;
 	rights_5: boolean;
 	asset_test: boolean;
+	related_party?: boolean | null;
 	disposed_on?: string | null;
 };
 export const PARTICIPATION_KINDS = ['dividend', 'disposal', 'fx', 'impairment'] as const;

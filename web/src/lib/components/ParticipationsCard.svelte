@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Participations held (CT Law Art. 22-23; MD 116/2023): the conditions each holding meets, so a return's dividends
+	// Participations held (CT Law Art. 22-23; MD 116/2023 and 302/2024): the conditions each holding meets, so a return's dividends
 	// and gains from it are exempt or say which condition failed (docs/CORPORATE-TAX.md "Participations").
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
@@ -116,6 +116,9 @@
 			<label class="check"><input type="checkbox" bind:checked={draft.intends_12_months} /><span>{t('ctx.part_intends')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.qfzp_or_exempt} /><span>{t('ctx.part_qfzp')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.rights_5} /><span>{t('ctx.part_rights')}</span></label>
+			<p class="small muted">{t('ctx.part_law_2025')}</p>
+			<label class="check"><input type="checkbox" checked={draft.related_party === false}
+				onchange={(e) => (draft.related_party = !e.currentTarget.checked)} /><span>{t('ctx.part_unrelated')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.asset_test} /><span>{t('ctx.part_assets')}</span></label>
 		</div>
 		<div class="row end">

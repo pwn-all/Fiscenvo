@@ -2723,7 +2723,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         Some((qr, lines)) => Some(qfzp_schedule(st, ctx, f, inp, &profile, qr, lines, figures_on, &pl).await?),
         None => None,
     };
-    let participation_lines = crate::participations::lines(&profile.participations, &f.data.ct.participation_income);
+    let participation_lines = crate::participations::lines(
+        &profile.participations,
+        &f.data.ct.participation_income,
+        f.period.start,
+        f.period.end,
+    );
 
     let mut checks = Vec::new();
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
@@ -5287,7 +5292,13 @@ async fn update(
             e.opt_text(&field("evidence"), &x.evidence, 200);
         }
         let profile = corporate_tax::load_profile(&st, &ctx).await?;
-        crate::participations::validate_income(&c.participation_income, &profile.participations, &mut e);
+        crate::participations::validate_income(
+            &c.participation_income,
+            &profile.participations,
+            f.period.start,
+            f.period.end,
+            &mut e,
+        );
         qfzp::validate_ip(&c.ip_assets, &mut e);
         if c.audit_opinion.as_deref().is_some_and(|o| !corporate_tax::AUDIT_OPINIONS.contains(&o)) {
             e.add("ct.audit_opinion", "invalid");
