@@ -15,7 +15,7 @@
 //!
 //! Losses moved between two companies of the user's group that are not a Tax Group (Art. 38) are written into both
 //! companies' returns here ([`put_loss_transfer`]): each return then computes its own side.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -679,9 +679,10 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     // Postings and intercompany documents once; each period is then computed from them.
     let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
-    let ic: Vec<HashMap<Uuid, (usize, bool)>> =
-        books.iter().enumerate().map(|(i, b)| consolidation::intercompany(b, i, &trns)).collect();
-    let sides: Vec<Side> = postings.iter().zip(&ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
+    let members: Vec<_> = ms.iter().map(|m| &m.ctx).zip(&books).collect();
+    let group = consolidation::eliminations(st, &members, &trns, Basis::Accrual, all[idx].end).await?;
+    let ic = &group.links;
+    let sides: Vec<Side> = postings.iter().zip(ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
     let kind = |code: &str| books[0].account(code).kind;
     let mut shown = None;
     for p in &all[from..until] {
@@ -749,7 +750,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
                 company: m.id,
                 figures: input.accrual,
                 eliminated_income: elim[i].0,
-                eliminated_costs: elim[i].1,
+                eliminated_costs: elim[i].1 + group.released(i, p.start, p.end),
                 eliminated_add_backs: corporate_tax::add_backs(
                     &books[i].tax_summary(&postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
                     &BTreeMap::new(),
@@ -896,12 +897,16 @@ async fn group_schedule(st: &AppState, ms: &[Member], p: &Period) -> AppResult<V
     let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
     let (mut pnl, mut position) = (BTreeMap::new(), BTreeMap::new());
     let mut employees = Decimal::ZERO;
+    let members: Vec<_> = ms.iter().map(|m| &m.ctx).zip(&books).collect();
+    let group = consolidation::eliminations(st, &members, &trns, Basis::Accrual, p.end).await?;
     for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
-        let postings = b.postings(Basis::Accrual);
-        let ic = consolidation::intercompany(b, i, &trns);
+        let mut postings = b.postings(Basis::Accrual);
+        postings.extend_from_slice(&group.stock[i]);
+        let ic = &group.links[i];
         let skip = |x: &Posting, l: &crate::ledger::PostLine| {
-            x.source_id.is_some_and(|id| ic.contains_key(&id))
-                && consolidation::eliminated(&l.account, b.account(&l.account).kind)
+            l.account == consolidation::DIFFERENCES
+                || (x.source_id.is_some_and(|id| ic.contains_key(&id))
+                    && consolidation::eliminated(&l.account, b.account(&l.account).kind))
         };
         let interest = |a: &crate::ledger::Account| corporate_tax::is_interest(a, &m.profile.interest_accounts);
         for (k, v) in b.emaratax_pnl(&postings, (p.start, p.end), interest, skip) {

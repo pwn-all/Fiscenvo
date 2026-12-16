@@ -59,8 +59,13 @@ buyer sells them on. When the buyer receives them into stock with a receipt link
 invoice (same document number, receipts up to the purchase's net amount), the report puts the seller's cost of sales
 back and takes the margin still held in the buyer's stock out of inventory and profit; a purchase received in part
 traces each receipt's share of the seller's cost, and what is not received yet stays out of the group's profit and
-stock (goods on their way, among the elimination differences) until its receipt. Each sale or delivery by the buyer outside the group releases its weighted-average share of that
-margin. Example (scenario test
+stock (goods on their way, among the elimination differences) until its receipt. The seller's cost comes from the
+goods issued on the invoice or the deliveries it bills, earliest delivery first. For several products, the
+companies need matching SKUs or unique matching product names and units. A bill received later clears the cost
+on its posting date. Each sale or delivery outside the group releases its weighted-average share of that product's
+margin against cost of sales. A write-off releases the same share against stock adjustments. The Tax Group's
+computation and accounting schedule use the same eliminations (CT Law Art. 42(1), IFRS 10.B86(c), IAS 2.34).
+Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
 AED 100 carry at AED 80 in the group's stock and no profit; when the buyer resells them outside the group, the group's
 profit includes the AED 20 in that period. Not traced: receipts beyond the purchase's net amount, returns, and goods
