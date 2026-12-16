@@ -45,7 +45,7 @@
 		if (!f.project_id) errors.project_id = 'required';
 		if (!minutes || minutes > 1440) errors.minutes = minutes === null ? 'invalid' : 'out_of_range';
 		if (Object.keys(errors).length) return;
-		const body = { project_id: f.project_id, date: f.date, minutes, task: f.task.trim() || null, description: f.description.trim() || null, billable: f.billable, reprice: f.reprice };
+		const body = { project_id: f.project_id, date: f.date, minutes, task: f.task.trim() || null, description: f.description.trim() || null, billable: f.billable, reprice: f.reprice, updated_at: entry?.updated_at };
 		busy = true;
 		error = '';
 		try {

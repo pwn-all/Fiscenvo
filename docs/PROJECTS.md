@@ -72,7 +72,9 @@ Lines carry the project's VAT category (with its exemption reason on an exempt `
 `project_id`. A project cannot use the domestic reverse charge (`AE`), which covers listed goods only
 (Decree-Law Art. 48). The draft is created and the entries and expenses are marked billed in one
 transaction; if another request billed some of them first, nothing is created and the call fails with
-`409 already_billed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
+`409 already_billed`. Selected entries are locked and checked against the versions used to price them.
+Send `entry_versions` (entry id to `updated_at`) to check the versions shown when selecting time as well.
+A changed entry returns `409 time_changed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
 being edited or deleted keeps its invoice (`409 billed`).
 
 ## Profitability

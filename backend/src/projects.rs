@@ -288,6 +288,7 @@ pub struct Entry {
     /// The live (not trashed) invoice that billed it.
     pub invoice_id: Option<Uuid>,
     pub running_since: Option<OffsetDateTime>,
+    pub updated_at: OffsetDateTime,
     pub data: EntryData,
 }
 
@@ -306,6 +307,7 @@ impl Entry {
         o.insert("user_name".into(), json!(self.user_id.and_then(|u| names.get(&u))));
         o.insert("invoice_id".into(), json!(self.invoice_id));
         o.insert("running_since".into(), json!(self.running_since.map(rfc3339)));
+        o.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
         o.insert("value".into(), json!(self.data.value()));
         out
     }
@@ -411,7 +413,7 @@ pub async fn load_project(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
 /// Time entries, optionally of one project; billed only counts while the invoice is not trashed.
 pub async fn load_entries(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Vec<Entry>> {
     let rows = sqlx::query(
-        "SELECT t.id, t.project_id, t.user_id, t.running_since, t.data, \
+        "SELECT t.id, t.project_id, t.user_id, t.running_since, t.updated_at, t.data, \
                 CASE WHEN i.deleted_at IS NULL THEN t.invoice_id END AS invoice_id \
          FROM time_entries t LEFT JOIN invoices i ON i.id = t.invoice_id \
          WHERE t.company_id = $1 AND ($2::uuid IS NULL OR t.project_id = $2)",
@@ -430,6 +432,7 @@ pub async fn load_entries(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>
                 user_id: r.get("user_id"),
                 invoice_id: r.get("invoice_id"),
                 running_since: r.get("running_since"),
+                updated_at: r.get("updated_at"),
                 data: open_doc(&ctx.dek, "time_entries", id, r.get::<Vec<u8>, _>("data").as_slice())?,
             })
         })
@@ -630,6 +633,7 @@ pub struct EntryIn {
     pub billable: Option<bool>,
     /// On edit, explicitly take the current project rates.
     pub reprice: bool,
+    pub updated_at: Option<String>,
 }
 
 /// The entry for `req` on `project`, rates snapshotted from the project.
@@ -678,23 +682,54 @@ pub async fn log_time(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppResul
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     hold_project(&mut tx, ctx, &project).await?;
-    sqlx::query("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5)")
+    let updated_at = sqlx::query_scalar("INSERT INTO time_entries (id, company_id, project_id, user_id, data) VALUES ($1, $2, $3, $4, $5) RETURNING updated_at")
         .bind(id)
         .bind(ctx.id)
         .bind(project.id)
         .bind(user)
         .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.logged", json!({ "entry_id": id, "project_id": project.id })).await;
-    Ok(Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: None, data })
+    Ok(Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: None, updated_at, data })
+}
+
+fn time_changed() -> AppError {
+    AppError::conflict("time_changed", "Reload the time entries before continuing")
+}
+
+/// Get the locks in id order, then inspect the links in a fresh statement. Restoring a trashed
+/// invoice can change a link's availability even if the entry itself has not changed.
+async fn hold_entries(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, entries: &[&Entry]) -> AppResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+    let rows = sqlx::query(
+        "SELECT id, project_id, updated_at FROM time_entries WHERE company_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let versions: HashMap<_, _> = rows
+        .into_iter()
+        .map(|r| (r.get::<Uuid, _>("id"), (r.get::<Uuid, _>("project_id"), r.get::<OffsetDateTime, _>("updated_at"))))
+        .collect();
+    if entries.iter().any(|e| versions.get(&e.id) != Some(&(e.project_id, e.updated_at))) {
+        return Err(time_changed());
+    }
+    Ok(())
 }
 
 async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> AppResult<Entry> {
     let old = load_entry(st, ctx, id).await?;
     check_owner(ctx, old.user_id)?;
     check_open(&old)?;
+    if req.updated_at.as_ref().is_some_and(|v| *v != rfc3339(old.updated_at)) {
+        return Err(time_changed());
+    }
     let project = if req.project_id.is_none_or(|p| p == old.project_id) {
         load_project(st, ctx, old.project_id).await?
     } else {
@@ -715,23 +750,21 @@ async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -
     data.validate()?;
     let mut tx = ctx.begin(&st.db).await?;
     hold_project(&mut tx, ctx, &project).await?;
-    let done = sqlx::query(concat!(
-        "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = now() \
+    hold_entries(&mut tx, ctx, &[&old]).await?;
+    let updated_at = sqlx::query_scalar(concat!(
+        "UPDATE time_entries t SET project_id = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE t.id = $1 AND t.company_id = $2 AND t.running_since IS NULL AND ",
-        open_entry!()
+        open_entry!(), " RETURNING updated_at"
     ))
     .bind(id)
     .bind(ctx.id)
     .bind(project.id)
     .bind(seal_doc(&ctx.dek, "time_entries", id, &data))
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(billed());
-    }
+    .fetch_optional(&mut *tx)
+    .await?.ok_or_else(billed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.updated", json!({ "entry_id": id })).await;
-    Ok(Entry { project_id: project.id, data, ..old })
+    Ok(Entry { project_id: project.id, data, updated_at, ..old })
 }
 
 async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
@@ -740,16 +773,19 @@ async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()
     if old.invoice_id.is_some() {
         check_open(&old)?;
     }
+    let mut tx = ctx.begin(&st.db).await?;
+    hold_entries(&mut tx, ctx, &[&old]).await?;
     // Billed meanwhile by a concurrent invoice: the entry stays with that invoice.
     let done =
         sqlx::query(concat!("DELETE FROM time_entries t WHERE t.id = $1 AND t.company_id = $2 AND ", open_entry!()))
             .bind(id)
             .bind(ctx.id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
     if done.rows_affected() == 0 {
         return Err(billed());
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "time.deleted", json!({ "entry_id": id })).await;
     Ok(())
 }
@@ -783,15 +819,16 @@ pub async fn stop_timer(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Ent
     let since = e.running_since.expect("running entries have a start");
     e.data.minutes = elapsed_minutes(since, OffsetDateTime::now_utc());
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
+    e.updated_at = sqlx::query_scalar(
         "UPDATE time_entries SET running_since = NULL, data = $3, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND running_since IS NOT NULL",
+         WHERE id = $1 AND company_id = $2 AND running_since IS NOT NULL RETURNING updated_at",
     )
     .bind(e.id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "time_entries", e.id, &e.data))
-    .execute(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(time_changed)?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.timer_stopped", json!({ "entry_id": e.id })).await;
     e.running_since = None;
@@ -829,7 +866,15 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
     })?;
     tx.commit().await?;
     ctx.audit(&st.db, "time.timer_started", json!({ "entry_id": id, "project_id": project.id })).await;
-    let entry = Entry { id, project_id: project.id, user_id: user, invoice_id: None, running_since: Some(since), data };
+    let entry = Entry {
+        id,
+        project_id: project.id,
+        user_id: user,
+        invoice_id: None,
+        running_since: Some(since),
+        updated_at: since,
+        data,
+    };
     Ok((entry, stopped))
 }
 
@@ -1038,6 +1083,7 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
 #[serde(default)]
 pub struct InvoiceIn {
     pub entry_ids: Vec<Uuid>,
+    pub entry_versions: HashMap<Uuid, String>,
     pub expense_ids: Vec<Uuid>,
     /// A fixed-fee instalment in the project currency.
     pub fixed_amount: Option<Decimal>,
@@ -1060,9 +1106,15 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             _ => return Err(AppError::field("entry_ids", "invalid")),
         }
     }
+    if !req.entry_versions.is_empty()
+        && chosen.iter().any(|e| req.entry_versions.get(&e.id) != Some(&rfc3339(e.updated_at)))
+    {
+        return Err(time_changed());
+    }
     let mut lines = time_lines(&p, &chosen, &member_names(st, ctx).await?);
     let mut tx = ctx.begin(&st.db).await?;
     hold_project(&mut tx, ctx, &p).await?;
+    hold_entries(&mut tx, ctx, &chosen).await?;
     let all_expenses = expenses::lock_for_billing(&mut tx, ctx, &req.expense_ids).await?;
     let billed = billed_expenses(&mut *tx, ctx).await?;
     let mut costs = Vec::new();
@@ -1124,13 +1176,14 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     let invoice_id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
     // Concurrent requests may bill the same work: every row must still be unbilled when marked.
     let marked = sqlx::query(concat!(
-        "UPDATE time_entries t SET invoice_id = $3, updated_at = now() \
-         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.running_since IS NULL AND ",
+        "UPDATE time_entries t SET invoice_id = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE t.company_id = $1 AND t.id = ANY($2) AND t.project_id = $4 AND t.running_since IS NULL AND ",
         open_entry!()
     ))
     .bind(ctx.id)
     .bind(&entry_ids)
     .bind(invoice_id)
+    .bind(id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1262,6 +1315,7 @@ async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> 
                 billable: Some(e.data.billable),
                 user_id: None,
                 reprice: false,
+                updated_at: Some(rfc3339(e.updated_at)),
             };
             update_entry(st, ctx, e.id, req).await?;
         }
@@ -1737,6 +1791,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     billable: flag(&input["billable"]),
                     user_id: None,
                     reprice: false,
+                    updated_at: None,
                 };
                 let e = log_time(st, ctx, req).await?;
                 let summary = format!("{} h on {} ({})", hours(e.data.minutes), p.data.name, e.data.date);
@@ -1762,6 +1817,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let time = flag(&input["include_time"]).unwrap_or(true) && p.data.hourly();
                 let req = InvoiceIn {
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
+                    entry_versions: entries.iter().filter(|e| time && e.unbilled()).map(|e| (e.id, rfc3339(e.updated_at))).collect(),
                     expense_ids: if flag(&input["include_expenses"]).unwrap_or(false) {
                         let billed = billed_expenses(&st.db, ctx).await?;
                         expenses::load_range(st, ctx, None, None)
@@ -1815,6 +1871,7 @@ mod tests {
             user_id: Some(user),
             invoice_id: None,
             running_since: None,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
             data: EntryData {
                 date: date.into(),
                 minutes,

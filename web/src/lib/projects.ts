@@ -54,6 +54,7 @@ export type ProjectFx = { rate: string; short: string; rate_date: string };
 export type Project = ProjectData & { id: string; customer_name: string | null; figures: Figures; fx?: ProjectFx | null; created_at: string; updated_at: string };
 export type Member = { id: string; name: string };
 export type TimeEntry = {
+	updated_at: string;
 	id: string;
 	project_id: string;
 	project_name: string | null;

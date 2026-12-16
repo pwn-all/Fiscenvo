@@ -264,6 +264,41 @@ async fn time_edits_keep_prices_and_currency_until_repriced() {
     assert_eq!((&edit["rate"], &edit["cost_rate"]), (&json!("150"), &json!("60")));
 }
 
+#[tokio::test]
+async fn billing_rechecks_time_versions_under_lock() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "A", "100").await;
+    let b = hourly(&mut ceo, &base, &customer, "B", "200").await;
+    let input = json!({"project_id":a, "date":"2026-03-03", "minutes":60});
+    let entry = ceo.ok("POST", &format!("{base}/time-entries"), Some(input.clone())).await;
+    let id = entry["id"].as_str().unwrap();
+    let path = format!("{base}/time-entries/{id}");
+    let invoice = format!("{base}/projects/{a}/invoice");
+    let mut tab = ceo.clone();
+    for target in [&a, &b] {
+        let mut tx = db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM time_entries WHERE id=$1::uuid FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let edit = json!({"project_id":target, "date":"2026-03-03", "minutes":120});
+        let bill = json!({"entry_ids":[id]});
+        let (result, (saved, ())) = tokio::join!(tab.call("PUT", &path, Some(edit)), async {
+            common::wait_behind(&db, holder, 1).await;
+            tokio::join!(ceo.call("POST", &invoice, Some(bill)), async {
+                common::wait_behind(&db, holder, 2).await;
+                tx.commit().await.unwrap();
+            })
+        });
+        assert!(result.0.is_success(), "{result:?}");
+        assert_eq!(saved.0.as_u16(), 409, "the selected entry changed: {saved:?}");
+    }
+    let project = ceo.ok("GET", &format!("{base}/projects/{b}"), None).await;
+    assert_eq!(project["figures"]["unbilled_time"], "400.00");
+    assert_eq!(ceo.ok("GET", &format!("{base}/projects/{a}"), None).await["invoices"], json!([]));
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.

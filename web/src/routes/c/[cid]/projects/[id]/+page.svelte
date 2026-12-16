@@ -82,6 +82,7 @@
 		try {
 			const r = await post<{ invoice_id: string }>(`/api/companies/${cid}/projects/${id}/invoice`, {
 				entry_ids: Object.keys(pickTime).filter((k) => pickTime[k]),
+				entry_versions: Object.fromEntries(unbilled.filter((e) => pickTime[e.id]).map((e) => [e.id, e.updated_at])),
 				expense_ids: Object.keys(pickExp).filter((k) => pickExp[k]),
 				fixed_amount: fixedAmount.trim() && Number(fixedAmount) > 0 ? fixedAmount.trim() : null,
 				exchange_rate: p?.currency !== 'AED' ? rate.trim() || null : null,
