@@ -398,14 +398,61 @@ struct PaidLayer {
     supported: bool,
 }
 
-/// Excise ER Art. 16(2)-(4). Keep a balance in fils so split deductions never round up past the receipt.
-fn allocate(events: &mut Vec<Ev>, from: Option<Date>) {
-    let mut stock: HashMap<Uuid, Vec<PaidLayer>> = HashMap::new();
-    events.sort_by_key(|e| (e.date, !e.incoming(), e.source_id));
+/// A transfer owns its layers between dispatch and arrival. A local sale reserves its own layers
+/// for a possible return. Neither makes paid units available to another warehouse.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Warehouse(Uuid),
+    InTransit(Uuid),
+    Sold(Uuid),
+}
+
+fn take_layers(pool: &mut Vec<PaidLayer>, lot: &Option<String>, qty: &mut Decimal, out: &mut Vec<PaidLayer>) {
+    for layer in pool.iter_mut().filter(|l| lot.is_none() || l.lot == *lot) {
+        if *qty <= Decimal::ZERO {
+            break;
+        }
+        let n = (*qty).min(layer.quantity);
+        // Keep a balance in fils so the last part receives precisely the remaining duty.
+        let amount = if n == layer.quantity { layer.tax } else { round2(layer.tax * n / layer.quantity) };
+        layer.tax -= amount;
+        layer.quantity -= n;
+        *qty -= n;
+        out.push(PaidLayer { tax: amount, quantity: n, ..layer.clone() });
+    }
+    pool.retain(|l| l.quantity > Decimal::ZERO);
+}
+
+/// Excise ER Art. 16(2)–(4): only duty previously paid on the same goods. Allocation also follows
+/// untaxed transfers and sales, omitted from the declarations once their layers have moved.
+fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, invoices: &[Stored]) {
+    let returns: HashMap<_, _> =
+        invoices.iter().filter_map(|s| Some((s.id, s.doc.input.credit_note.as_ref()?))).collect();
+    let mut stock: HashMap<(Uuid, Place), Vec<PaidLayer>> = HashMap::new();
+    events.sort_by_key(|e| {
+        let rank = if !locations {
+            u8::from(!e.incoming())
+        } else if e.source == "transfer" {
+            1
+        } else if e.incoming() {
+            0
+        } else {
+            2
+        };
+        (e.date, rank, e.source_id)
+    });
     for e in events.iter_mut() {
-        let pool = stock.entry(e.item_id).or_default();
         let incoming = e.incoming();
-        if !incoming && e.box_id != "7" && e.kind != "issue" {
+        let here = Place::Warehouse(if locations { e.location_id } else { Uuid::nil() });
+        let transit = Place::InTransit(e.source_id);
+        let source = if locations && matches!(e.kind, "release" | "arrival" | "enter_zone") { transit } else { here };
+        let target = match e.kind {
+            "dispatch" => Some(transit),
+            "arrival" | "return" => Some(here),
+            "issue" if locations && e.source == "invoice" => Some(Place::Sold(e.source_id)),
+            _ => None,
+        };
+        if !incoming && e.box_id != "7" && e.kind != "issue" && target.is_none() {
             continue;
         }
         let mut left = e.quantity;
@@ -415,11 +462,10 @@ fn allocate(events: &mut Vec<Ev>, from: Option<Date>) {
         if rest > Decimal::ZERO {
             parts.push((None, rest));
         }
-        let mut paid = Decimal::ZERO;
         for (lot, mut qty) in parts {
             if incoming {
                 let part = if qty == left { tax } else { round2(tax * qty / left) };
-                pool.push(PaidLayer {
+                stock.entry((e.item_id, source)).or_default().push(PaidLayer {
                     receipt: e.source_id,
                     lot,
                     quantity: qty,
@@ -429,31 +475,91 @@ fn allocate(events: &mut Vec<Ev>, from: Option<Date>) {
                 });
                 tax -= part;
                 left -= qty;
-            } else {
-                for layer in pool.iter_mut().filter(|l| lot.is_none() || l.lot == lot) {
-                    if qty <= Decimal::ZERO {
-                        break;
+                continue;
+            }
+            if e.kind == "return" {
+                // A credit may name several invoices. Take their unreturned units in reference order.
+                if let Some(note) = returns.get(&e.source_id) {
+                    for id in
+                        note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id))
+                    {
+                        if let Some(pool) = stock.get_mut(&(e.item_id, Place::Sold(id))) {
+                            take_layers(pool, &lot, &mut qty, &mut e.paid);
+                        }
                     }
-                    let n = qty.min(layer.quantity);
-                    let amount = if n == layer.quantity { layer.tax } else { round2(layer.tax * n / layer.quantity) };
-                    layer.tax -= amount;
-                    layer.quantity -= n;
-                    qty -= n;
-                    e.missing |= !layer.supported;
-                    paid += amount;
-                    e.paid.push(PaidLayer { tax: amount, quantity: n, ..layer.clone() });
                 }
-                pool.retain(|l| l.quantity > Decimal::ZERO);
-                e.missing |= qty > Decimal::ZERO;
+            } else if let Some(pool) = stock.get_mut(&(e.item_id, source)) {
+                take_layers(pool, &lot, &mut qty, &mut e.paid);
+            }
+            if qty > Decimal::ZERO {
+                e.missing = true;
+                // Unmatched units still travel in FIFO order. They cannot acquire another receipt's duty.
+                if target.is_some() {
+                    e.paid.push(PaidLayer {
+                        receipt: e.source_id,
+                        lot,
+                        quantity: qty,
+                        tax: Decimal::ZERO,
+                        file: None,
+                        supported: false,
+                    });
+                }
             }
         }
-        if e.box_id == "7" {
-            if from.is_none_or(|d| e.date >= d) {
-                e.tax = -paid;
+        if let Some(dest) = target {
+            stock.entry((e.item_id, dest)).or_default().append(&mut e.paid);
+        } else if e.box_id == "7" {
+            if paid_from.is_none_or(|d| e.date >= d) {
+                e.missing |= e.paid.iter().any(|l| !l.supported);
+                e.tax = -e.paid.iter().map(|l| l.tax).sum::<Decimal>();
             } else {
                 e.missing = false;
             }
         }
+    }
+}
+
+fn allocate(events: &mut Vec<Ev>, paid_from: Option<Date>, movements_from: Option<Date>, invoices: &[Stored]) {
+    replay_layers(events, paid_from, true, invoices);
+    if let Some(from) = movements_from {
+        // Reconstruct the frozen declarations under their original pooled FIFO. Replaying all physical
+        // movements above still locates the remaining stock and any sales that can be returned.
+        let mut old: Vec<_> = events
+            .iter()
+            .filter(|e| e.date < from && !matches!(e.kind, "dispatch" | "arrival" | "return"))
+            .cloned()
+            .collect();
+        let mut remaining = HashMap::new();
+        for e in &mut old {
+            if e.incoming() {
+                *remaining.entry((e.item_id, e.source_id)).or_insert(Decimal::ZERO) += e.tax;
+            }
+            e.paid.clear();
+            e.missing = false;
+        }
+        replay_layers(&mut old, paid_from, false, &[]);
+        // If a closed claim used a different warehouse's receipt, never deduct that duty twice.
+        for e in old.iter().filter(|e| e.box_id == "7") {
+            for l in &e.paid {
+                *remaining.entry((e.item_id, l.receipt)).or_default() -= l.tax;
+            }
+        }
+        events.retain(|e| e.date >= from);
+        for e in events.iter_mut().filter(|e| e.box_id == "7") {
+            for l in &mut e.paid {
+                if let Some(balance) = remaining.get_mut(&(e.item_id, l.receipt)) {
+                    let allowed = l.tax.min((*balance).max(Decimal::ZERO));
+                    if allowed < l.tax {
+                        e.missing = true;
+                        e.tax += l.tax - allowed;
+                        l.tax = allowed;
+                        l.supported = false;
+                    }
+                    *balance -= allowed;
+                }
+            }
+        }
+        events.extend(old);
     }
     events.retain(|e| !e.box_id.is_empty());
     events.sort_by_key(|e| (e.date, e.source_id));
@@ -754,31 +860,39 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         // Leaving a zone for a duty-paid location releases the goods on the day they leave; duty-paid goods
         // entering a zone are deductible when they arrive (EX202A "Enter DZ"); zone to zone is suspended
         // (Law Art. 14).
-        let (kind, box_id, date, loc) = match (from_zone, to_zone) {
-            (true, false) => {
-                ("release", b.release_box(d.input.from_location_id), &d.sent_date, d.input.from_location_id)
+        if from_zone && to_zone {
+            continue;
+        }
+        let from = d.input.from_location_id;
+        let to = d.input.to_location_id;
+        let legs = [
+            if from_zone {
+                ("release", b.release_box(from), &d.sent_date, from)
+            } else {
+                ("dispatch", "", &d.sent_date, from)
+            },
+            if to_zone { ("enter_zone", "7", &d.received_date, to) } else { ("arrival", "", &d.received_date, to) },
+        ];
+        for (kind, box_id, day, loc) in legs {
+            let Some(date) = day.as_deref().and_then(v::parse_date) else { continue };
+            for l in &d.input.lines {
+                let Some((_, x)) = b.excise(l.item_id) else { continue };
+                push(
+                    date,
+                    x,
+                    l.item_id,
+                    kind,
+                    box_id,
+                    l.quantity,
+                    loc,
+                    "transfer",
+                    t.id,
+                    &t.number,
+                    &l.lots,
+                    None,
+                    d.release_tax.get(&l.item_id).copied(),
+                );
             }
-            (false, true) => ("enter_zone", "7", &d.received_date, d.input.to_location_id),
-            _ => continue,
-        };
-        let Some(date) = date.as_deref().and_then(v::parse_date) else { continue };
-        for l in &d.input.lines {
-            let Some((_, x)) = b.excise(l.item_id) else { continue };
-            push(
-                date,
-                x,
-                l.item_id,
-                kind,
-                box_id,
-                l.quantity,
-                loc,
-                "transfer",
-                t.id,
-                &t.number,
-                &l.lots,
-                None,
-                d.release_tax.get(&l.item_id).copied(),
-            );
         }
     }
     for s in &b.invoices {
@@ -788,6 +902,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             Some("release") => ("release", b.release_box(loc)),
             Some(k) => (k, "7"),
             None if s.kind == "invoice" && moves_goods(s) && b.zone(loc).is_none() => ("issue", ""),
+            None if s.kind == "credit_note" && moves_goods(s) && b.zone(loc).is_none() => ("return", ""),
             _ => continue,
         };
         let number = s.number.clone().unwrap_or_default();
@@ -797,7 +912,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number, &l.lots, None, None);
         }
     }
-    allocate(&mut out, b.paid_from);
+    allocate(&mut out, b.paid_from, b.movements_from, &b.invoices);
     out
 }
 
@@ -2224,12 +2339,27 @@ mod tests {
         events.push(event(7, "export", None, "1", "-2"));
         let mut legacy = events.clone();
         let cut = events[3].date;
-        allocate(&mut legacy, Some(cut));
+        allocate(&mut legacy, Some(cut), None, &[]);
         assert_eq!((legacy[0].tax, legacy[1].tax), (d("-2"), d("-0.34")));
-        allocate(&mut events, None);
+        allocate(&mut events, None, None, &[]);
         assert_eq!(events.iter().map(|e| e.tax).collect::<Vec<_>>(), ["-0.33", "-0.34", "-0.33", "0", "-3"].map(d));
         assert_eq!(events[0].paid[0].file, Some(file));
         assert!(events[3].missing);
+
+        // Before warehouse tracking the first export from B used A's receipt.
+        // Preserve that filed figure, but don't claim A's duty a second time.
+        let b = Uuid::now_v7();
+        let mut history = vec![
+            event(1, "purchase", None, "1", "5"),
+            Ev { location_id: b, ..event(2, "purchase", None, "1", "2") },
+            Ev { location_id: b, ..event(3, "export", None, "1", "-2") },
+            event(4, "export", None, "1", "-5"),
+        ];
+        let day = history[3].date;
+        allocate(&mut history, None, Some(day), &[]);
+        assert_eq!((history[0].tax, history[1].tax), (d("-5"), Decimal::ZERO));
+        assert!(history[1].missing);
+        assert_eq!(history[0].paid[0].receipt, history[1].paid[0].receipt);
     }
 
     #[test]

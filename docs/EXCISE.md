@@ -149,8 +149,10 @@ Notes:
   New imports, production and releases into stock keep the unit duty at entry. The company key lets the
   app reconstruct older sealed receipts on demand. Migration 0190 preserves the old calculation through
   the last locked date. Filed returns retain their snapshots.
-- Ordinary issues and eligible deductions consume the named batch first, otherwise the item's earliest
-  duty-paid stock. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
+- Ordinary issues and eligible deductions consume the named batch first, otherwise the earliest
+  duty-paid stock of that item in the issuing warehouse. A transfer reserves the same layers while in
+  transit. The receiving warehouse can use those layers from receipt. Entry into a zone consumes them,
+  and a fresh release starts a new layer at the duty paid then. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
   receipt, lot, quantity, tax and declaration file. A thousand 330 ml cans taxed at AED 1 each in
   December 2025 still support AED 1,000 on export after the 1 January 2026 sugar change (CD 197/2025).
 - For a duty-paid purchase from a registered supplier, record `supplier_excise_declaration` with AED
@@ -167,8 +169,11 @@ Notes:
   is issued and kept on it (`moves_goods`), and stock uses the same answer ([ITEMS.md](ITEMS.md#valuation)).
   Documents issued before it was recorded keep their old meaning (every credit note took goods back), so
   filed periods never change.
-- Credit notes change no excise figure. A return of released goods is flagged by the check
-  `excise_credit_notes`; ask the FTA before you deduct anything.
+- A goods return restores the original receipt, batch and remaining paid duty from the invoices named
+  in the credit note, in reference order. A partial backup restore reconnects every credited invoice.
+  The return gives no immediate deduction. A later documented export
+  can use that duty once. Price-only credits, quantities beyond the sale and units already deducted
+  cannot create paid duty. Review returns of released goods under `excise_credit_notes`.
 - The duty status of a location applies to its whole history. Once an excise return is filed, a location
   cannot be turned into a zone or back, nor change whether it clears customs (box 3 or 4)
   (`409 excise_filed`); add a new location instead.
@@ -305,7 +310,7 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
 - Excise goods are never kit components and are never assembled or taken apart by an assembly order
   (`422 components.<i>.item_id`, `item_id: invalid`): their production and use as inputs are excise events, recorded
   as receipts (`production`) and adjustments (`input`). They can be tracked by batch or serial like other goods;
-  batches change no excise figure.
+  name the batch on both the sale and the return to keep the chain of evidence.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
   them.
 

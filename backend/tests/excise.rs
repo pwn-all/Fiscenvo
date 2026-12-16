@@ -1475,3 +1475,155 @@ async fn excise_stock_and_audit_file_follow_the_release_day() {
     assert_eq!(restored["created"]["invoices"], 0);
     assert_eq!(restored["errors"][0]["fields"]["stock_release_date"], "period_locked");
 }
+
+impl Warehouse {
+    async fn transfer(&mut self, from: &str, to: &str, item: &str, n: &str, sent: &str, received: &str) {
+        let path = format!("{}/stock/transfers", self.base);
+        let tr = self
+            .b
+            .ok(
+                "POST",
+                &path,
+                Some(json!({"from_location_id":from,"to_location_id":to,
+            "lines":[{"item_id":item,"quantity":n}]})),
+            )
+            .await;
+        for (action, date) in [("send", sent), ("receive", received)] {
+            self.b
+                .ok("POST", &format!("{path}/{}/{action}", tr["id"].as_str().unwrap()), Some(json!({"date":date})))
+                .await;
+        }
+    }
+
+    async fn evidenced_export(&mut self, date: &str, item: &str, qty: &str, location: &str) {
+        let doc = self.export(date, item, qty, location);
+        let path = self.issue(doc).await;
+        self.proof(&path, date).await;
+    }
+}
+
+#[tokio::test]
+async fn deductions_follow_paid_units_between_warehouses() {
+    let Some(mut w) = warehouse("2025-12-01").await else { return };
+    let other = w.b.ok("POST", &format!("{}/stock/locations", w.base), Some(json!({"name":"East"}))).await;
+    let other = other["id"].as_str().unwrap();
+    let main = w.main.clone();
+    let zone = w.zone.clone();
+    let juice = item(
+        &mut w.b,
+        &w.base,
+        "Juice",
+        "J",
+        json!({"category":"sweetened","retail_price":"3",
+        "volume_l":"0.33","sugar_g":"9"}),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (date, location) in [("2025-12-31", main.as_str()), ("2026-01-01", other)] {
+        ids.push(
+            movement(
+                &mut w.b,
+                &w.base,
+                &juice,
+                json!({"kind":"receipt","date":date,
+            "quantity":"100","unit_cost":"1","excise":"import","location_id":location}),
+            )
+            .await,
+        );
+    }
+    w.evidenced_export("2026-01-03", &juice, "100", other).await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "7").1, d("35.97"));
+    assert_eq!(jan["excise"]["declarations"]["deductible"][0]["paid_layers"][0]["receipt"], ids[1]);
+    w.transfer(&main, other, &juice, "40", "2026-01-04", "2026-01-05").await;
+    w.evidenced_export("2026-01-06", &juice, "30", other).await;
+    w.transfer(other, &zone, &juice, "10", "2026-01-07", "2026-01-08").await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("75.97"));
+    // Releasing the same 10 units starts a fresh layer at the current duty.
+    w.transfer(&zone, other, &juice, "10", "2026-01-09", "2026-01-10").await;
+    w.evidenced_export("2026-01-11", &juice, "10", other).await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "3").1, d("3.60"));
+    assert_eq!(boxed(&jan, "7").1, d("79.57"));
+}
+
+#[tokio::test]
+async fn restored_return_follows_every_credited_invoice() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let (main, item) = (w.main.clone(), w.energy.clone());
+    movement(
+        &mut w.b,
+        &w.base,
+        &item,
+        json!({"kind":"receipt","date":"2026-01-01",
+        "quantity":"4","unit_cost":"3","location_id":main,"excise":"import"}),
+    )
+    .await;
+    let first = w.issue(w.sale("2026-01-02", &item, "1", &main)).await;
+    let second = w.issue(w.sale("2026-01-03", &item, "1", &main)).await;
+    let mut note = w.b.ok("POST", &format!("{first}/credit-note"), None).await;
+    note["issue_date"] = json!("2026-01-04");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    note["credit_note"]["references"] = json!([{"invoice_id":second.rsplit('/').next().unwrap()}]);
+    note["lines"][0]["quantity"] = json!("2");
+    let path = format!("{}/invoices/{}", w.base, note["id"].as_str().unwrap());
+    w.b.ok("PUT", &path, Some(note)).await;
+    w.b.ok("POST", &format!("{path}/issue"), None).await;
+
+    // Restore a second pair of sales and their combined return. Both links must
+    // use the new document IDs, since the first pair has already been returned.
+    let mut backup = w.b.ok("POST", &format!("{}/export", w.base), Some(json!({"password":FIXTURE_PASSWORD}))).await;
+    for row in backup["invoices"].as_array_mut().unwrap() {
+        row["doc"]["uuid"] = json!(uuid::Uuid::new_v4());
+        row["number"] = json!(format!("B-{}", row["number"].as_str().unwrap()));
+    }
+    let report = w.b.ok("POST", &format!("{}/import/backup", w.base), Some(json!({"backup":backup}))).await;
+    assert_eq!(report["created"]["invoices"], 3);
+    w.evidenced_export("2026-01-05", &item, "4", &main).await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("20"));
+}
+
+#[tokio::test]
+async fn a_return_restores_the_original_lot_and_duty_once() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let item =
+        w.b.ok(
+            "POST",
+            &format!("{}/items", w.base),
+            Some(json!({"name":"Tracked","sku":"B1",
+        "item_type":"G","unit_code":"H87","price":"10","hs_code":"220299","track_stock":true,
+        "tracking":"batch","excise":{"category":"energy","retail_price":"10"}})),
+        )
+        .await;
+    let item = item["id"].as_str().unwrap();
+    let lots = json!([{"lot":"A","quantity":"1"}]);
+    let receipt = movement(
+        &mut w.b,
+        &w.base,
+        item,
+        json!({"kind":"receipt","date":"2026-01-01","quantity":"1",
+        "unit_cost":"3","location_id":w.main,"excise":"import","lots":lots}),
+    )
+    .await;
+    let mut sale = w.sale("2026-01-03", item, "1", &w.main);
+    sale["lines"][0]["lots"] = lots.clone();
+    let invoice = w.issue(sale).await;
+    let mut note = w.b.ok("POST", &format!("{invoice}/credit-note"), None).await;
+    note["issue_date"] = json!("2026-01-04");
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    note["lines"][0]["lots"] = lots.clone();
+    let path = format!("{}/invoices/{}", w.base, note["id"].as_str().unwrap());
+    w.b.ok("PUT", &path, Some(note)).await;
+    w.b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(boxed(&w.period("2026-01").await, "7").1, d("0"));
+    let mut export = w.export("2026-01-05", item, "1", &w.main);
+    export["lines"][0]["lots"] = lots;
+    let path = w.issue(export).await;
+    w.proof(&path, "2026-01-06").await;
+    let jan = w.period("2026-01").await;
+    assert_eq!(boxed(&jan, "7").1, d("5"));
+    let paid = &jan["excise"]["declarations"]["deductible"][0]["paid_layers"];
+    assert_eq!(paid[0]["receipt"], receipt);
+    assert_eq!(paid[0]["lot"], "A");
+    assert_eq!(num(&paid[0]["tax"]), d("5"));
+}

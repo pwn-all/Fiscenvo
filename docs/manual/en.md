@@ -1801,7 +1801,9 @@ again before filing." An owner or admin chooses **Reopen**, and the return goes 
 overseas customer. Set **Stock release date** to the day goods left the warehouse. If you leave it blank,
 the invoice uses the delivery date, then the supply date, then the issue date for stock and Excise.
 For goods sent abroad, mark the export and record its evidence on the invoice.
-A sale from a designated zone counts as a release until the export is evidenced.
+A sale from a designated zone counts as a release until the export is evidenced. Use stock transfers
+between warehouses and record the actual batch on any goods return. The deduction follows the units
+from their original receipt and is available only once.
 
 ### 6.6 Filing
 

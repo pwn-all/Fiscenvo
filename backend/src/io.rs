@@ -1261,6 +1261,10 @@ async fn import_backup(
         }
         for c in [doc.input.credit_note.as_mut(), doc.input.debit_note.as_mut()].into_iter().flatten() {
             c.original_invoice_id = c.original_invoice_id.map(remap);
+            // A goods return can draw paid duty from every credited sale.
+            for r in &mut c.references {
+                r.invoice_id = r.invoice_id.map(remap);
+            }
         }
     }
 
