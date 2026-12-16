@@ -20,6 +20,10 @@
 		<dt>{t('reg.expenses')}</dt>
 		<dd class="num">{money(r.expenses)}</dd>
 		{#if !r.registered}
+			{#if r.since}
+				<dt>{t('reg.since')}</dt>
+				<dd>{date(r.since)}</dd>
+			{/if}
 			<dt>{t('reg.upcoming')}</dt>
 			<dd class="num">{money(r.upcoming)}</dd>
 		{/if}

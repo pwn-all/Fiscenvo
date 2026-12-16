@@ -1395,9 +1395,16 @@ Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table
 | Company | Test | Notice |
 | ------- | ---- | ------ |
 | Not registered | Taxable supplies of 12 months above AED 375,000.00 at the end of a month | `vat_registration_required`: apply within 30 days |
-| Not registered | Sales dated in the next 30 days above AED 375,000.00 | `vat_registration_expected` |
+| Not registered | Taxable supplies and concerned imports expected in the next 30 days above AED 375,000.00 | `vat_registration_expected` |
 | Not registered | Supplies or taxable expenses above AED 187,500.00 | `vat_registration_voluntary` |
 | Registered | Taxable supplies below AED 187,500.00 and taxable expenses not above it, over 12 consecutive months the books hold | `vat_deregistration_due`: apply within 20 Business Days |
+
+The forecast uses the first day the recorded supplies due within 30 days exceeded the threshold.
+Sales (including drafts) and concerned imports count from the day first recorded. Zero-rated
+bank income counts from categorisation. Goods under suspension count on release.
+The clock keeps running after the supply date. **Company settings → Tax** lets you record earlier grounds,
+such as a signed contract. Keep that date if a draft is later changed or removed. The earliest trigger sets
+the 30-day deadline (Executive Regulation Art. 7(2),(5)).
 
 Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
 notes netted, capital assets sold left out: Art. 20), zero-rated bank income net of refunds, and the services and goods received from abroad (reverse charge

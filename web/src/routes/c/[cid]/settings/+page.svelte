@@ -620,6 +620,9 @@
 		background: color-mix(in srgb, var(--bg) 85%, transparent);
 		backdrop-filter: blur(8px);
 	}
+	:global(body:has(.fab)) .save-bar {
+		padding-inline-end: 72px;
+	}
 	@media (min-width: 640px) {
 		.save-bar {
 			bottom: var(--s2);

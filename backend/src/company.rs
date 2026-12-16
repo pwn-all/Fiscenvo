@@ -477,6 +477,9 @@ pub struct CompanyProfile {
     pub passport_country: Option<String>,
     pub licence_expiry: Option<String>,
     pub vat_registered: bool,
+    /// First documented grounds for expecting mandatory VAT registration (ER Art. 7(5)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vat_expected_on: Option<String>,
     pub trn: Option<String>,
     pub tin: Option<String>,
     pub ct_trn: Option<String>,
@@ -532,6 +535,7 @@ impl Default for CompanyProfile {
             passport_country: None,
             licence_expiry: None,
             vat_registered: false,
+            vat_expected_on: None,
             trn: None,
             tin: None,
             ct_trn: None,
@@ -646,6 +650,13 @@ impl CompanyProfile {
         if let Some(d) = &self.licence_expiry {
             if v::parse_date(d).is_none() {
                 e.add(format!("{p}licence_expiry"), "invalid_date");
+            }
+        }
+        if let Some(date) = &self.vat_expected_on {
+            match v::parse_date(date) {
+                None => e.add(format!("{p}vat_expected_on"), "invalid_date"),
+                Some(d) if d > crate::filings::today() => e.add(format!("{p}vat_expected_on"), "out_of_range"),
+                _ => {}
             }
         }
         if self.vat_registered && self.trn.is_none() {

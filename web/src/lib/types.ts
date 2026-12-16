@@ -139,6 +139,7 @@ export type CompanyProfile = {
 	passport_country?: string;
 	licence_expiry?: string;
 	vat_registered: boolean;
+	vat_expected_on?: string;
 	trn?: string;
 	tin?: string;
 	ct_trn?: string;

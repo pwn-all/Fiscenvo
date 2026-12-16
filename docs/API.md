@@ -494,6 +494,7 @@ type CompanyProfile = {
   passport_country?: string;       // ISO alpha-2, required when legal_id_type == "PAS"
   licence_expiry?: string;         // date
   vat_registered: boolean;
+  vat_expected_on?: string;       // first grounds for anticipating taxable supplies above AED 375,000 in 30 days, up to UAE today
   trn?: string;                    // 15 digits, ^1\d{12}03$ — required when vat_registered
   tin?: string;                    // 10 digits ^1\d{9}$ — defaults to the first 10 digits of ct_trn, else of trn
                                    // (not for a VAT group member: 422 tin: required without one of its own)
@@ -1847,7 +1848,8 @@ still owing is `due`, then `overdue`); a VAT group member's own return of a peri
 the FTA set) carries `reporting_start` and `reporting_end`, the days it reports, in `GET /filings`, the filing and its
 export's `period` (the period's first day stays its address); and the overview a `registration` block:
 `{registered, from, to, supplies, expenses, upcoming, status: "required" | "expected" | "voluntary" |
-"deregistration_due" | null, since?, apply_by?}` (includes net zero-rated bank income for the past and expected supplies tests, for members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
+"deregistration_due" | null, since?, apply_by?}` (`since` keeps the earliest registration trigger even after supplies fall out of the 30-day forecast.
+Includes net zero-rated bank income for the past and expected supplies tests, for members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |

@@ -3851,3 +3851,76 @@ async fn a_bank_reset_queued_first_prevents_a_stale_fta_payment() {
     let a = b.ok("GET", &format!("{base}/tax-account"), None).await;
     assert_eq!(a["outstanding"]["vat"], "1000.00");
 }
+
+#[tokio::test]
+async fn registration_keeps_the_first_reasonable_expectation_date() {
+    let Some((_, mut b, base, _)) = setup(false).await else { return };
+    let today = fiscenvo::filings::today();
+    let start = today - time::Duration::days(12);
+    let buyer = json!({"kind":"individual","name":"Walk-in",
+        "address":{"street":"Marina Walk","city":"Dubai","emirate":"DXB","country":"AE"}});
+    let customer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let sale = |day: time::Date, amount: &str| {
+        json!({"kind":"invoice","customer_id":customer,
+        "issue_date":day.to_string(),"currency":"AED","payment_means":"10","transaction_flags":"00000000",
+        "lines":[{"description":"Design work","item_type":"S","quantity":"1","unit_code":"C62",
+        "unit_price":amount,"tax_category":"O"}]})
+    };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let filings = format!("{base}/filings");
+    for (day, amount) in [(today, "375000.00"), (today + time::Duration::days(3), "0.01")] {
+        let invoice = b.ok("POST", &format!("{base}/invoices"), Some(sale(day, amount))).await;
+        sqlx::query(
+            "UPDATE invoices SET created_at=($2::date + time '12:00') AT TIME ZONE 'Asia/Dubai' WHERE id=$1::uuid",
+        )
+        .bind(id(&invoice))
+        .bind(start)
+        .execute(&db)
+        .await
+        .unwrap();
+        let o = b.ok("GET", &filings, None).await;
+        let r = &o["registration"];
+        if day == today {
+            assert_ne!(r["status"], "expected");
+        } else {
+            assert_eq!(r["upcoming"], "0.01");
+            assert_eq!(r["status"], "expected");
+            assert_eq!(r["since"], start.to_string());
+            assert_eq!(r["apply_by"], (start + time::Duration::days(30)).to_string());
+        }
+    }
+
+    // A binding contract the business had before recording those drafts.
+    let mut profile = b.ok("GET", &base, None).await["profile"].clone();
+    let signed = start.previous_day().unwrap();
+    profile["vat_expected_on"] = json!(signed.to_string());
+    b.ok("PUT", &base, Some(json!({"profile":profile}))).await;
+    let o = b.ok("GET", &filings, None).await;
+    assert_eq!(o["registration"]["since"], signed.to_string());
+    profile["vat_expected_on"] = json!(today.next_day().unwrap().to_string());
+    let res = b.call("PUT", &base, Some(json!({"profile":profile}))).await;
+    assert_eq!(res.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn registration_forecast_includes_concerned_imports_within_thirty_days() {
+    let Some((_, mut b, base, _)) = setup(false).await else { return };
+    let today = fiscenvo::filings::today();
+    let filings = format!("{base}/filings");
+    for days in [31, 30] {
+        let when = today + time::Duration::days(days);
+        let import = json!({"date":when.to_string(), "supplier_name":"Shenzhen Parts Ltd", "supplier_country":"CN",
+            "document_number":format!("PO-{days}"), "description":"Parts", "category":"cost_of_sales", "currency":"AED",
+            "net_amount":"370000", "import_value":"375000.01", "vat_amount":"18750", "treatment":"import_goods",
+            "customs":"paid_at_customs", "recoverable_percent":"0", "permit_no":format!("101-26-12345{days}")});
+        b.ok("POST", &format!("{base}/expenses"), Some(import)).await;
+        let f = b.ok("GET", &filings, None).await;
+        if days == 31 {
+            assert_ne!(f["registration"]["status"], "expected");
+        } else {
+            assert_eq!(f["registration"]["upcoming"], "375000.01");
+            assert_eq!(f["registration"]["since"], today.to_string());
+            assert_eq!(f["registration"]["apply_by"], when.to_string());
+        }
+    }
+}

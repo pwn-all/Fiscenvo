@@ -4467,6 +4467,7 @@ pub(crate) struct Thresholds {
     pub expenses: BTreeMap<i32, Decimal>,
     /// The first month with a sale: 12 months of history are known from 11 months after it.
     pub first: Option<i32>,
+    forecast: BTreeMap<Date, Decimal>,
 }
 
 /// What a sales document adds to the taxable supplies of the thresholds, in AED (`Thresholds`).
@@ -4503,6 +4504,33 @@ fn taxable_value(s: &Stored, registered: bool) -> Decimal {
 }
 
 impl Thresholds {
+    /// Use the same signed supplies for both tests under VAT Arts. 13 and 19.
+    /// Each enters the forecast when both known and within 30 days, then
+    /// leaves it on the supply day. Only actual supplies count historically.
+    fn supply(&mut self, known: Date, supply: Date, amount: Decimal, actual: bool) {
+        let start = known.max(supply.saturating_sub(Duration::days(30)));
+        if start < supply {
+            *self.forecast.entry(start).or_default() += amount;
+            *self.forecast.entry(supply).or_default() -= amount;
+        }
+        if actual {
+            *self.supplies.entry(month_index(supply)).or_default() += amount;
+        }
+    }
+
+    /// Keep the first crossing after today's window has moved past it
+    /// (Executive Regulation Art. 7(2),(5)).
+    fn expected(&self, today: Date, mut since: Option<Date>) -> (Decimal, Option<Date>) {
+        let mut upcoming = Decimal::ZERO;
+        for (day, change) in self.forecast.range(..=today) {
+            upcoming += change;
+            if upcoming > MANDATORY_THRESHOLD {
+                since = Some(since.map_or(*day, |d| d.min(*day)));
+            }
+        }
+        (upcoming, since)
+    }
+
     pub fn of(
         invoices: &[Stored],
         expenses: &[StoredExpense],
@@ -4510,27 +4538,32 @@ impl Thresholds {
         registered: bool,
     ) -> Self {
         let mut t = Thresholds::default();
-        for s in invoices.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
-            let Some(month) = tax_date(s).map(month_index) else { continue };
-            *t.supplies.entry(month).or_default() += taxable_value(s, registered);
-            t.first = Some(t.first.map_or(month, |f| f.min(month)));
+        for s in invoices.iter().filter(|s| (s.issued() || s.status == "draft") && !s.doc.input.agent()) {
+            let Some(day) = tax_date(s) else { continue };
+            let known = s.created_at.to_offset(time::macros::offset!(+4)).date();
+            t.supply(known, day, taxable_value(s, registered), s.issued());
+            if s.issued() {
+                let month = month_index(day);
+                t.first = Some(t.first.map_or(month, |f| f.min(month)));
+            }
         }
         // Art. 19 includes the signed zero-rated supplies posted directly to income (VAT201 box 4).
         for i in income.iter().filter(|i| i.treatment == "zero") {
             let month = month_index(i.date);
-            *t.supplies.entry(month).or_default() += i.aed;
+            t.supply(i.known_on, i.date, i.aed, true);
             t.first = Some(t.first.map_or(month, |f| f.min(month)));
         }
         for e in expenses {
             for d in e.data.parts() {
-                let Some(month) = d.liability_day().or_else(|| d.tax_point()).map(month_index) else { continue };
+                let Some(day) = d.liability_day().or_else(|| d.tax_point()) else { continue };
+                let month = month_index(day);
                 // A supplier credit note lowers the signed purchase value.
                 let net = d.vat_base_aed();
                 // Goods under a customs suspension are not imported yet (Executive Regulation Art. 47(1)): their
                 // release, an import of its own, counts.
                 let imported = d.treatment == "import_goods" && d.customs != "suspended";
                 if d.treatment == "reverse_charge" || imported {
-                    *t.supplies.entry(month).or_default() += net;
+                    t.supply(e.created_at.to_offset(time::macros::offset!(+4)).date(), day, net, true);
                     *t.expenses.entry(month).or_default() += net;
                 } else if d.treatment == "standard" {
                     *t.expenses.entry(month).or_default() += net;
@@ -4550,7 +4583,14 @@ impl Thresholds {
 /// Executive Regulation Art. 7(2)), `expected` (above it within the next 30 days, `upcoming` supplies), `voluntary`
 /// (above AED 187,500), or `deregistration_due` (a registrant below AED 187,500 over 12 consecutive months, apply within
 /// 20 Business Days: Executive Regulation Art. 14(1)).
-pub(crate) fn registration(t: &Thresholds, registered: bool, upcoming: Decimal, today: Date, h: &Holidays) -> Value {
+pub(crate) fn registration(
+    t: &Thresholds,
+    registered: bool,
+    forecast: (Decimal, Option<Date>),
+    today: Date,
+    h: &Holidays,
+) -> Value {
+    let (upcoming, expected) = forecast;
     let last = month_index(today) - 1; // the last month that has ended
     let window = |m: i32| (first_of(m - 11).to_string(), last_of(m).to_string());
     let (from, to) = window(last);
@@ -4561,12 +4601,12 @@ pub(crate) fn registration(t: &Thresholds, registered: bool, upcoming: Decimal, 
     });
     if !registered {
         if let Some(m) = (last - 23..=last).find(|m| Thresholds::rolling(&t.supplies, *m) > MANDATORY_THRESHOLD) {
-            let since = last_of(m);
+            let since = expected.map_or(last_of(m), |d| last_of(m).min(d));
             (out["status"], out["since"]) = (json!("required"), json!(since.to_string()));
             out["apply_by"] = json!((since + Duration::days(30)).to_string());
-        } else if upcoming > MANDATORY_THRESHOLD {
-            (out["status"], out["since"]) = (json!("expected"), json!(today.to_string()));
-            out["apply_by"] = json!((today + Duration::days(30)).to_string());
+        } else if let Some(since) = expected {
+            (out["status"], out["since"]) = (json!("expected"), json!(since.to_string()));
+            out["apply_by"] = json!((since + Duration::days(30)).to_string());
         } else if Thresholds::rolling(&t.supplies, last) > VOLUNTARY_THRESHOLD
             || Thresholds::rolling(&t.expenses, last) > VOLUNTARY_THRESHOLD
         {
@@ -4601,8 +4641,10 @@ fn registration_notices(block: &Value, cid: Uuid) -> Vec<Value> {
                                          "tone": "danger", "href": href, "key": format!("vat_registration_required:{}", block["since"]) })]
         }
         Some("expected") => {
-            vec![json!({ "code": "vat_registration_expected", "date": block["apply_by"], "tone": "warn", "href": href,
-                                         "key": "vat_registration_expected" })]
+            vec![
+                json!({ "code": "vat_registration_expected", "date": block["apply_by"], "since": block["since"], "tone": "warn", "href": href,
+                                         "key": format!("vat_registration_expected:{}", block["since"]) }),
+            ]
         }
         Some("voluntary") => vec![json!({ "code": "vat_registration_voluntary", "tone": "info", "href": href,
                                           "key": "vat_registration_voluntary" })],
@@ -4651,19 +4693,12 @@ async fn registration_data(
         let invoices = invoices::load_all(st, ctx).await?;
         let from = first_of(month_index(today) - 35);
         let expenses = expenses::load_range(st, ctx, Some(from), None).await?;
-        let registered = ctx.profile(&st.db).await?.vat_registered;
+        let profile = ctx.profile(&st.db).await?;
+        let registered = profile.vat_registered;
         let income = crate::bank::income(st, ctx).await?;
         let t = Thresholds::of(&invoices, &expenses, &income, registered);
-        // Sales dated within the next 30 days, drafts included: the expected supplies (Art. 13(1)(b)).
-        let soon = |d: Date| today < d && d <= today + Duration::days(30);
-        let upcoming: Decimal = invoices
-            .iter()
-            .filter(|s| (s.issued() || s.status == "draft") && !s.doc.input.agent())
-            .filter(|s| tax_date(s).is_some_and(soon))
-            .map(|s| taxable_value(s, registered))
-            .chain(income.iter().filter(|i| i.treatment == "zero" && soon(i.date)).map(|i| i.aed))
-            .sum();
-        block = registration(&t, registered, upcoming, today, &h);
+        let forecast = t.expected(today, profile.vat_expected_on.as_deref().and_then(v::parse_date));
+        block = registration(&t, registered, forecast, today, &h);
         notices.extend(registration_notices(&block, ctx.id));
     }
     if let Some(cal) = cal.filter(|_| ctx.reaches(crate::access::Area::Tax, false)) {
@@ -4730,8 +4765,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                 format!("تجاوزت قيمة توريداتك الخاضعة للضريبة 375,000 درهم إماراتي على مدار 12 شهراً: تقدم بطلب التسجيل في ضريبة القيمة المضافة بحلول {date}. ويُفرض غرامة قدرها 10,000 درهم إماراتي في حالة التأخر في التسجيل."),
             ),
             "vat_registration_expected" => (
-                format!("Your supplies of the next 30 days pass AED 375,000: apply for VAT registration by {date}."),
-                format!("إذا تجاوزت مشترياتك خلال الـ 30 يوماً القادمة مبلغ 375,000 درهم إماراتي: تقدم بطلب للتسجيل في ضريبة القيمة المضافة بحلول {date}."),
+                format!("Your forecast showed supplies for the next 30 days passing AED 375,000 on {}. Apply for VAT registration by {date}.", n["since"].as_str().unwrap_or_default()),
+                format!("تجاوزت توريداتك المتوقعة خلال 30 يوماً مبلغ 375,000 درهم إماراتي. تقدم بطلب للتسجيل في ضريبة القيمة المضافة بحلول {date}."),
             ),
             "vat_registration_voluntary" => (
                 "Your supplies or expenses of the last 12 months passed AED 187,500: you may register for VAT voluntarily.".to_string(),
@@ -7075,38 +7110,43 @@ mod tests {
             first: supplies.keys().next().copied(),
             supplies,
             expenses,
+            ..Default::default()
         };
         let at = Thresholds { supplies: months(&[(9, "375000.00")]), ..Default::default() };
         assert_eq!(
-            registration(&at, false, Decimal::ZERO, today, &h)["status"],
+            registration(&at, false, (Decimal::ZERO, None), today, &h)["status"],
             "voluntary",
             "375,000.00 is not above"
         );
         let over = Thresholds { supplies: months(&[(9, "375000.01")]), ..Default::default() };
-        let r = registration(&over, false, Decimal::ZERO, today, &h);
+        let r = registration(&over, false, (Decimal::ZERO, None), today, &h);
         assert_eq!(
             (r["status"].as_str(), r["since"].as_str(), r["apply_by"].as_str()),
             (Some("required"), Some("2026-10-31"), Some("2026-11-30"))
         );
-        let expected = registration(&Thresholds::default(), false, "375000.01".parse().unwrap(), today, &h);
+        let expected =
+            registration(&Thresholds::default(), false, ("375000.01".parse().unwrap(), Some(today)), today, &h);
         assert_eq!(
             (expected["status"].as_str(), expected["apply_by"].as_str()),
             (Some("expected"), Some("2027-01-13"))
         );
-        assert_eq!(registration(&Thresholds::default(), false, Decimal::ZERO, today, &h)["status"], Value::Null);
+        assert_eq!(
+            registration(&Thresholds::default(), false, (Decimal::ZERO, None), today, &h)["status"],
+            Value::Null
+        );
         // A registrant with twelve months of 12,500 (150,000): deregistration, 20 Business Days after the first month
         // the twelve months were below.
         let year: Vec<(i32, &str)> = (-13..=10).map(|m| (m, "12500")).collect();
-        let r = registration(&t(months(&year), BTreeMap::new()), true, Decimal::ZERO, today, &h);
+        let r = registration(&t(months(&year), BTreeMap::new()), true, (Decimal::ZERO, None), today, &h);
         assert_eq!(r["status"], "deregistration_due");
         assert_eq!(
             r["apply_by"].as_str(),
             Some(business_days_after(&h, date!(2025 - 11 - 30), 20).to_string().as_str())
         );
         // Expenses above the voluntary threshold keep it registered (Art. 21(1)(b), 17(2)); so does a short history.
-        let r = registration(&t(months(&year), months(&[(5, "187500.01")])), true, Decimal::ZERO, today, &h);
+        let r = registration(&t(months(&year), months(&[(5, "187500.01")])), true, (Decimal::ZERO, None), today, &h);
         assert_eq!(r["status"], Value::Null);
-        let r = registration(&t(months(&[(5, "1000")]), BTreeMap::new()), true, Decimal::ZERO, today, &h);
+        let r = registration(&t(months(&[(5, "1000")]), BTreeMap::new()), true, (Decimal::ZERO, None), today, &h);
         assert_eq!(r["status"], Value::Null, "less than 12 months in the books");
     }
 

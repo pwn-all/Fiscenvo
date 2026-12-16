@@ -51,6 +51,10 @@
 		<input type="checkbox" bind:checked={profile.vat_registered} />
 		<span>{t('f.vat_registered')}</span>
 	</label>
+	{#if !profile.vat_registered}
+		<Field id="co-vat_expected_on" type="date" optional label={t('reg.grounds')} hint={t('reg.grounds_hint')}
+			bind:value={profile.vat_expected_on} error={errors.vat_expected_on} />
+	{/if}
 	<label class="check">
 		<input type="checkbox" bind:checked={profile.vat_group} onchange={onTrn} />
 		<span>{t('mnd.vat_group')}</span>

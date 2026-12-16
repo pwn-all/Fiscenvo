@@ -206,6 +206,7 @@ fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
 #[derive(Clone, Debug)]
 pub struct Income {
     pub id: Uuid,
+    pub known_on: Date,
     pub part: u32,
     pub date: Date,
     pub aed: Decimal,
@@ -247,6 +248,7 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
             n += 1;
             out.push(Income {
                 id: t.id,
+                known_on: t.updated_at.to_offset(time::macros::offset!(+4)).date(),
                 part: n,
                 date: t.date,
                 aed: if t.data.amount < Decimal::ZERO { -aed } else { aed },

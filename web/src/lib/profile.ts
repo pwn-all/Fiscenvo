@@ -76,6 +76,7 @@ export function validateStep(step: number, p: CompanyProfile): Record<string, st
 		case 2:
 			return clean({
 				trn: p.vat_registered ? (!p.trn ? 'required' : isTrn(p.trn) ? null : 'invalid_trn') : p.trn && !isTrn(p.trn) ? 'invalid_trn' : null,
+				vat_expected_on: optDate(p.vat_expected_on),
 				tin: optTin(p.tin),
 				ct_trn: p.ct_trn && !/^\d{15}$/.test(p.ct_trn) ? 'invalid' : null,
 				lei: optLei(p.lei),
@@ -108,7 +109,7 @@ export function validateStep(step: number, p: CompanyProfile): Record<string, st
 /** Which wizard step owns a field path (server errors use `profile.<path>`). */
 export function stepOf(field: string): number {
 	const f = field.replace(/^profile\./, '');
-	if (/^(trn|tin|ct_trn|lei|duns|vat_registered|tax_agency_name|tan|tax_agent_name|taan)/.test(f)) return 2;
+	if (/^(trn|tin|ct_trn|lei|duns|vat_registered|vat_expected_on|tax_agency_name|tan|tax_agent_name|taan)/.test(f)) return 2;
 	if (/^(address|phone|email|website)/.test(f)) return 3;
 	if (/^(invoice_prefix|credit_note_prefix|payment_terms_days|bank|invoice_footer|brand_color|logo)/.test(f)) return 4;
 	return 1;
@@ -139,6 +140,7 @@ export function normalizeProfile(p: CompanyProfile): CompanyProfile {
 		legal_id_authority: p.legal_id_type === 'TL' ? trimOrUndef(p.legal_id_authority) : undefined,
 		passport_country: p.legal_id_type === 'PAS' ? trimOrUndef(p.passport_country)?.toUpperCase() : undefined,
 		licence_expiry: trimOrUndef(p.licence_expiry),
+		vat_expected_on: trimOrUndef(p.vat_expected_on),
 		trn,
 		tin: trimOrUndef(p.tin) ?? trn?.slice(0, 10),
 		ct_trn: trimOrUndef(p.ct_trn),

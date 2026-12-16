@@ -2094,8 +2094,10 @@ only in the register appears among the excluded amounts and leaves your other su
 The **Tax** page compares your taxable supplies of the last 12 months, including zero-rated bank income less refunds,
 with the VAT thresholds: above AED 375,000 a
 company not registered must apply within 30 days, above AED 187,500 it may register voluntarily, and a registered
-company below AED 187,500 for 12 months applies to deregister within 20 business days. A notice and one email tell
-you when.
+company below AED 187,500 for 12 months applies to deregister within 20 business days. The forecast
+counts sales recorded for the next 30 days, including draft invoices. If a commitment such as a signed contract
+established the expectation earlier, record the date in the company's tax details. The registration deadline
+runs from the first trigger, even once the sale date passes.
 
 **Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
