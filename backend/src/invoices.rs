@@ -2562,7 +2562,10 @@ pub async fn issue_with(
 ) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let draft = load_any(st, ctx, id, true).await?;
-    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, approved)).await
+    if approved.is_some_and(|v| v != rfc3339(draft.updated_at)) {
+        return Err(changed());
+    }
+    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None)).await
 }
 
 /// Issue the version the caller checked. The conditional update rejects an intervening edit.
@@ -2572,13 +2575,13 @@ pub(crate) async fn issue_loaded(
     mut s: Stored,
     number: Option<&str>,
     credit_override_reason: Option<&str>,
-    approved: Option<&str>,
+    approval: Option<&mut crate::approvals::Request>,
 ) -> AppResult<Stored> {
     let id = s.id;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
-    if approved.is_some_and(|v| v != rfc3339(s.updated_at)) {
+    if approval.as_ref().is_some_and(|a| a.record_id != id || a.doc.version != rfc3339(s.updated_at)) {
         return Err(changed());
     }
     need_assets(ctx, &s.doc.input)?;
@@ -2919,6 +2922,9 @@ pub(crate) async fn issue_loaded(
     }
     let issued = json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id });
     ctx.audit_tx(&mut tx, "invoice.issued", issued).await?;
+    if let Some(request) = approval {
+        request.finish(&mut tx, ctx, true).await?;
+    }
     tx.commit().await?;
     crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
     match &booked {

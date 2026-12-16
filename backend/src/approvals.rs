@@ -125,6 +125,55 @@ pub async fn needed(st: &AppState, ctx: &CompanyCtx, kind: &str, amount_aed: Dec
     Ok(s.rule(kind).is_some_and(|r| purchasing::needs_approval(r, ctx.role, amount_aed)))
 }
 
+fn changed_request() -> AppError {
+    AppError::conflict("changed", "It was changed since it was submitted. Reload it")
+}
+
+/// Take the invoice lock before the request lock, as issuance does. A submission waiting behind
+/// a successful approval cannot create a new pending request for an already issued document.
+async fn check_draft(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, record: Uuid, doc: &Submitted) -> AppResult<()> {
+    let version: Option<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT updated_at FROM invoices WHERE id=$1 AND company_id=$2 AND status='draft' AND deleted_at IS NULL FOR UPDATE"
+    ).bind(record).bind(ctx.id).fetch_optional(db).await?;
+    if version.map(rfc3339).as_ref() != Some(&doc.version) {
+        return Err(changed_request());
+    }
+    Ok(())
+}
+
+impl Request {
+    /// Record the decision and audit entry in the same transaction as the action it authorises.
+    pub(crate) async fn finish(
+        &mut self,
+        tx: &mut sqlx::PgConnection,
+        ctx: &CompanyCtx,
+        approve: bool,
+    ) -> AppResult<()> {
+        let status = if approve { "approved" } else { "rejected" };
+        let updated: Option<OffsetDateTime> = sqlx::query_scalar(
+            "UPDATE approval_requests SET status = $3, data = $4, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
+        )
+        .bind(self.id)
+        .bind(ctx.id)
+        .bind(status)
+        .bind(seal_doc(&ctx.dek, "approval_requests", self.id, &self.doc))
+        .bind(&self.status)
+        .bind(self.updated_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        self.updated_at = updated.ok_or_else(changed_request)?;
+        if self.kind == "dd_collection" {
+            crate::direct_debits::decided(tx, ctx, self.record_id, approve).await?;
+        }
+        let details = json!({ "request_id": self.id, "kind": self.kind, "record_id": self.record_id });
+        ctx.audit_tx(tx, if approve { "approval.approved" } else { "approval.rejected" }, details).await?;
+        self.status = status.into();
+        Ok(())
+    }
+}
+
 /// Submits `record` for approval in the caller's transaction; a request still pending takes the new version.
 pub async fn submit(
     db: &mut sqlx::PgConnection,
@@ -133,6 +182,9 @@ pub async fn submit(
     record: Uuid,
     doc: &Submitted,
 ) -> AppResult<Uuid> {
+    if matches!(kind, "invoice" | "credit_note") {
+        check_draft(db, ctx, record, doc).await?;
+    }
     let open: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM approval_requests WHERE company_id = $1 AND kind = $2 AND record_id = $3 AND status = 'pending' \
          FOR UPDATE",
@@ -389,10 +441,10 @@ async fn decide_locked(
     }
     e.finish()?;
     let reviewed = v::version(&req.updated_at)?.unwrap_or(r.updated_at);
-    let changed = || AppError::conflict("changed", "It was changed since it was submitted; reload it");
     if reviewed != r.updated_at {
-        return Err(changed());
+        return Err(changed_request());
     }
+    let mut issue = None;
     match r.kind.as_str() {
         "invoice" | "credit_note" => {
             let s = invoices::load_any(st, ctx, record, true).await?;
@@ -400,18 +452,16 @@ async fn decide_locked(
                 return Err(AppError::conflict("conflict", "Already issued"));
             }
             if rfc3339(s.updated_at) != r.doc.version {
-                return Err(changed());
+                return Err(changed_request());
             }
             if approve {
-                let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
-                let reason = given.or(r.doc.credit_override_reason.as_deref());
-                Box::pin(invoices::issue_with(st, ctx, record, None, reason, Some(&r.doc.version))).await?;
+                issue = Some(s);
             }
         }
         "purchase_order" => {
             let po = purchasing::load(st, ctx, record).await?;
             if po.status != "draft" || rfc3339(po.updated_at) != r.doc.version {
-                return Err(changed());
+                return Err(changed_request());
             }
         }
         "journal" if approve => {
@@ -429,29 +479,19 @@ async fn decide_locked(
         at: rfc3339(OffsetDateTime::now_utc()),
         comment: comment.clone(),
     });
-    // `begin` checks again that the books were not closed meanwhile: an approved journal posts.
-    let mut tx = ctx.begin(&st.db).await?;
-    let updated: Option<OffsetDateTime> = sqlx::query_scalar(
-        "UPDATE approval_requests SET status = $3, data = $4, \
-         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
-    )
-    .bind(r.id)
-    .bind(ctx.id)
-    .bind(status)
-    .bind(seal_doc(&ctx.dek, "approval_requests", r.id, &r.doc))
-    .bind(&r.status)
-    .bind(reviewed)
-    .fetch_optional(&mut *tx)
-    .await?;
-    r.updated_at = updated.ok_or_else(changed)?;
-    if r.kind == "dd_collection" {
-        crate::direct_debits::decided(&mut tx, ctx, record, approve).await?;
+    if let Some(invoice) = issue {
+        let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
+        let reason = given.map(str::to_owned).or_else(|| r.doc.credit_override_reason.clone());
+        Box::pin(invoices::issue_loaded(st, ctx, invoice, None, reason.as_deref(), Some(&mut r))).await?;
+    } else {
+        // An approved journal posts. Check that the books were not closed meanwhile.
+        let mut tx = ctx.begin(&st.db).await?;
+        if matches!(r.kind.as_str(), "invoice" | "credit_note") {
+            check_draft(&mut tx, ctx, record, &r.doc).await?;
+        }
+        r.finish(&mut tx, ctx, approve).await?;
+        tx.commit().await?;
     }
-    let details = json!({ "request_id": r.id, "kind": r.kind, "record_id": record });
-    ctx.audit_tx(&mut tx, if approve { "approval.approved" } else { "approval.rejected" }, details).await?;
-    tx.commit().await?;
-    r.status = status.into();
     if approve && matches!(r.kind.as_str(), "purchase_order") {
         crate::rules::emit(st, ctx.id, "purchase_order", record, "approved", &[], &[]).await;
     }

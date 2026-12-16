@@ -842,7 +842,7 @@ fn tb_amount(tb: &Value, code: &str) -> Decimal {
 /// a version changed after it was submitted is not approved; no assistant tool approves.
 #[tokio::test]
 async fn document_approvals() {
-    let Some((app, inbox, _db)) = start().await else { return };
+    let Some((app, inbox, db)) = start().await else { return };
     let (mut ceo, base, run) = company(&app, &inbox, "docapr").await;
     let mut sara = member(&app, &mut ceo, &base, &inbox, ("Sara", "admin", &run)).await;
     let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
@@ -892,6 +892,23 @@ async fn document_approvals() {
         "the badge counts it"
     );
     assert_eq!(omar.call("POST", &format!("{invoices}/{big}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // An unchanged draft resubmitted during approval changes the request version. A failed
+    // decision cannot consume an invoice number or let the invoice out of the queue.
+    let mut tx = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "UPDATE approval_requests SET updated_at=updated_at+interval '1 second' WHERE id=$1::uuid RETURNING pg_backend_pid()"
+    ).bind(req["id"].as_str().unwrap()).fetch_one(&mut *tx).await.unwrap();
+    let path = format!("{invoices}/{big}/approve");
+    let (stale, ()) = tokio::join!(sara.call("POST", &path, Some(json!({"updated_at":req["updated_at"]}))), async {
+        common::wait_behind(&db, holder, 1).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    let unchanged = ceo.ok("GET", &format!("{invoices}/{big}"), None).await;
+    assert_eq!(unchanged["status"], "draft");
+    assert!(unchanged["number"].is_null());
+    let queue = sara.ok("GET", &format!("{base}/approvals"), None).await;
+    let req = find(&queue["requests"], "record_id", &big).expect("still pending");
     // (2) An admin's approval issues it with the next number of the series.
     sara.ok("POST", &format!("{invoices}/{big}/approve"), Some(json!({ "updated_at": req["updated_at"] }))).await;
     let issued = ceo.ok("GET", &format!("{invoices}/{big}"), None).await;

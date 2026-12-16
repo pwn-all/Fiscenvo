@@ -110,7 +110,8 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
 
 - **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
   schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number
-  until an admin approves it, and the approval issues it with the next number of its series (gapless). A rejected
+  until an admin approves it. The decision, issue and next number of the series commit together.
+  A resubmission that changes the request during approval leaves the draft unnumbered for review. A rejected
   draft shows why; issuing it again submits it again. Credit and re-issue (`POST /invoices/:id/reissue`), whose credit
   note is issued at once, is refused while the member's credit notes wait (`409 approval_required`). Till receipts
   (point of sale) and marketplace settlement invoices issue immediately because they record completed sales.
