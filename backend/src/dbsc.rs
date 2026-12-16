@@ -162,6 +162,20 @@ pub(crate) fn bound(headers: &HeaderMap, row: &sqlx::postgres::PgRow, now: Offse
     fresh("dbsc_cookie", "dbsc_until") || fresh("dbsc_cookie_prev", "dbsc_prev_until")
 }
 
+/// Drops a session's device binding: Chrome registered it but never renewed the bound cookie before it lapsed, so the
+/// session goes on with the device signature alone (audited as `session.dbsc_dropped`).
+pub(crate) async fn unbind(st: &AppState, session_hash: &[u8], user: uuid::Uuid, ip: &str) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE sessions SET dbsc_id = NULL, dbsc_key = NULL, dbsc_cookie = NULL, dbsc_until = NULL, \
+         dbsc_cookie_prev = NULL, dbsc_prev_until = NULL WHERE id_hash = $1",
+    )
+    .bind(session_hash)
+    .execute(&st.db)
+    .await?;
+    crate::audit(&st.db, None, Some(user), "session.dbsc_dropped", serde_json::json!({}), ip).await;
+    Ok(())
+}
+
 /// The request's address and User-Agent against the session's binding (as `auth::authenticate` checks them).
 fn same_client(st: &AppState, meta: &ReqMeta, row: &sqlx::postgres::PgRow) -> bool {
     meta.user_agent == row.get::<String, _>("user_agent")

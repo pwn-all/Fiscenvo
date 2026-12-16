@@ -264,3 +264,77 @@ async fn device_bound_sessions() {
     let (_, header) = sign_in(&plain, &email).await;
     assert!(header.is_none());
 }
+
+/// A browser that registered a device-bound session but never renewed the bound cookie (its DBSC refresh does not run)
+/// is not signed out when the cookie lapses: the binding is dropped once the device signature proves the key, audited.
+/// While the cookie is current, or once the session has renewed, the cookie stays required.
+#[tokio::test]
+async fn a_binding_never_renewed_is_dropped_not_signed_out() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut cfg = test_config(url.clone());
+    cfg.cookie_secure = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let key = SigningKey::from_slice(&fiscenvo::crypto::random_bytes::<32>()).unwrap();
+    let mut bound_session = async |n: u32| {
+        let email = format!("dbsc-lapse-{run}-{n}@falcon.ae");
+        Browser::new(&app).register("Aisha", &email, PW).await;
+        let (tab, header) = sign_in(&app, &email).await;
+        let header = header.unwrap();
+        let good = proof(
+            &key,
+            true,
+            json!({ "jti": param(&header, "challenge"), "authorization": param(&header, "authorization") }),
+        );
+        let (status, _, session) =
+            raw(&app, dbsc(&tab, "/api/auth/dbsc/register", &[("secure-session-response", &good)])).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        (tab, email, session["session_identifier"].as_str().unwrap().to_string())
+    };
+
+    // Registered, never renewed, the cookie still current: it is required.
+    let (mut tab, email, id) = bound_session(1).await;
+    let (status, err) = tab.call("GET", "/api/me", None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("dbsc_refresh_required")));
+    // …and once it has lapsed without a single renewal, the binding goes and the person stays signed in.
+    sqlx::query("UPDATE sessions SET dbsc_until = now() - interval '1 second' WHERE dbsc_id = $1")
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(tab.call("GET", "/api/me", None).await.0, StatusCode::OK);
+    assert_eq!(tab.call("GET", "/api/me", None).await.0, StatusCode::OK, "no longer bound");
+    let still: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sessions WHERE dbsc_id = $1)")
+        .bind(&id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!still, "the binding is gone");
+    let dropped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log a JOIN users u ON u.id = a.user_id WHERE u.email = $1 \
+         AND a.action = 'session.dbsc_dropped'",
+    )
+    .bind(&email)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(dropped, 1);
+
+    // A session that has renewed at least once keeps needing the cookie, even after it lapsed.
+    let (mut tab, _, id) = bound_session(2).await;
+    sqlx::query(
+        "UPDATE sessions SET dbsc_cookie_prev = dbsc_cookie, dbsc_until = now() - interval '1 second', \
+         dbsc_prev_until = now() - interval '1 second' WHERE dbsc_id = $1",
+    )
+    .bind(&id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, err) = tab.call("GET", "/api/me", None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("dbsc_refresh_required")));
+}
