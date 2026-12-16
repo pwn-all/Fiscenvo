@@ -222,12 +222,13 @@ export function sumPurchaseVat(values: string[]): string {
 	return vatAmount(values.reduce((sum, v) => sum + units4(v), 0n));
 }
 
-/** Mirror ExpenseData::claimable_vat_aed. Round each line in AED before applying its recovery share. */
-export function recoverableVatAed(lines: { vat_amount: string; recoverable_percent: string }[], exchangeRate: string): string {
+/** Mirror ExpenseData::totals. Residual VAT is apportioned in the return (Executive Regulation Art. 55). */
+export function recoverableVatAed(lines: { vat_amount: string; recoverable_percent: string; attribution?: string }[], exchangeRate: string): string {
 	const fx = parseDec(exchangeRate);
 	if (!fx || fx.v <= 0n) return '';
 	let total = 0n;
 	for (const line of lines) {
+		if (line.attribution === 'exempt' || line.attribution === 'residual') continue;
 		const vat = parseDec(line.vat_amount || '0');
 		const pct = parseDec(line.recoverable_percent);
 		if (!vat || !pct) return '';

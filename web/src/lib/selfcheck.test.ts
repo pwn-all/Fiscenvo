@@ -167,6 +167,16 @@ test('purchase order remainders keep four decimal places without float errors', 
 	assert.equal(calculate.quantityLeft('3.0000'), '3');
 });
 
+test('a split purchase previews the input tax available now on each project', () => {
+	const lines = [
+		{ project_id: 'a', vat_amount: '25', recoverable_percent: '100', attribution: 'taxable' },
+		{ project_id: 'b', vat_amount: '20', recoverable_percent: '100', attribution: 'exempt' },
+		{ project_id: 'b', vat_amount: '10', recoverable_percent: '100', attribution: 'residual' }
+	];
+	assert.equal(calculate.recoverableVatAed(lines, '1'), '25.00');
+	assert.equal(calculate.recoverableVatAed(lines.reverse(), '1'), '25.00');
+});
+
 test('recoverable input VAT starts with each tax amount rounded to fils', () => {
 	const part = (vat_amount: string, recoverable_percent = '100') => ({ vat_amount, recoverable_percent });
 	assert.equal(calculate.recoverableVatAed([part('5.005')], '3.6725'), '18.38');

@@ -46,7 +46,9 @@ or been billed elsewhere, or the costs are no longer available, the draft is ref
 
 The purchase project is the default for its lines. Choose a different project on a line to
 override it or leave the purchase project blank and tag individual lines. To combine lines,
-choose the same project on each. Invoice lines also accept `project_id`. An unknown project id
+choose the same project on each. The editor keeps each line’s VAT attribution, Corporate Tax
+classification and employee-benefit evidence when you update its project or the purchase notes.
+Invoice lines also accept `project_id`. An unknown project id
 is never counted.
 
 ## Roles
