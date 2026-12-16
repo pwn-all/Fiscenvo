@@ -1221,3 +1221,50 @@ async fn an_open_period_cannot_be_filed_and_past_periods_need_a_real_filing_day(
     let filed = b.ok("POST", &format!("{past}/mark-filed"), body("2026-04-01")).await;
     assert_eq!(filed["status"], "filed");
 }
+
+#[tokio::test]
+async fn margin_book_follows_partial_returns_and_resale_through_the_cutoff() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut purchase = margin_purchase("Two instruments", "21000");
+    purchase["date"] = json!("2026-01-03");
+    let lot = id(&b.ok("POST", &format!("{base}/expenses"), Some(purchase)).await);
+    let mut sale = margin_sale(&buyer, "15750", json!([lot]));
+    sale["lines"][0]["quantity"] = json!("2");
+    sale["issue_date"] = json!("2026-02-01");
+    let sold = issued(&mut b, &base, sale.clone()).await;
+    let book = async |b: &mut Browser, day: &str| {
+        let path = format!("{base}/reports/vat-registers/margin?from=2026-01-01&to={day}");
+        b.ok("GET", &path, None).await["rows"].as_array().unwrap().clone()
+    };
+    for day in ["2026-03-01", "2026-04-01"] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sold)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["issue_date"] = json!(day);
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["lines"][0]["quantity"] = json!("1");
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    assert_eq!(book(&mut b, "2026-01-31").await[0][8], "on_hand");
+    let feb = book(&mut b, "2026-02-28").await;
+    assert_eq!(feb[0][7], "500.00");
+    let march = book(&mut b, "2026-03-31").await;
+    assert_eq!(march.len(), 2);
+    let held = march.iter().find(|r| r[8] == "on_hand").unwrap();
+    let out = march.iter().find(|r| r[8] == "sold").unwrap();
+    assert_eq!(held[3], "10500.00");
+    assert_eq!(held[9], "1");
+    assert_eq!(out[9], "1");
+    assert_eq!(out[6], "15750.00");
+    assert_eq!(out[7], "250.00");
+    let back = book(&mut b, "2026-04-01").await;
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0][8], "on_hand");
+    assert_eq!(back[0][9], "2");
+    sale["issue_date"] = json!("2026-04-10");
+    issued(&mut b, &base, sale).await;
+    let resold = book(&mut b, "2026-04-10").await;
+    assert_eq!(resold.len(), 1);
+    assert_eq!(resold[0][4], "2026-04-10");
+}

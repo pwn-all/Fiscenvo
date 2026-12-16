@@ -123,12 +123,9 @@ impl MarginLine<'_> {
     }
 }
 
-fn margin_lines(docs: &[Stored], customer: Option<Uuid>) -> Vec<MarginLine<'_>> {
+fn margin_lines<'a>(docs: impl Iterator<Item = &'a Stored>) -> Vec<MarginLine<'a>> {
     let mut lines = Vec::new();
-    for s in docs
-        .iter()
-        .filter(|s| s.issued() && s.doc.input.customer_id == customer && s.doc.input.margin() && !s.doc.input.credit())
-    {
+    for s in docs.filter(|s| s.issued() && s.doc.input.margin() && !s.doc.input.credit()) {
         for (index, (line, lt)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).enumerate() {
             if line.quantity > Decimal::ZERO {
                 lines.push(MarginLine {
@@ -198,10 +195,62 @@ fn margin_delta(s: &Stored, lines: &mut [MarginLine<'_>]) -> Option<Vec<Vec<Marg
     Some(credits)
 }
 
+/// A new note keeps its exact allocations. Reconstruct older ones from the
+/// original goods and consideration without changing the note itself.
+fn replay_margin(n: &Stored, lines: &mut [MarginLine<'_>]) -> Vec<MarginPart> {
+    let parts: Vec<_> = n.doc.input.lines.iter().flat_map(|l| &l.margin_credit).cloned().collect();
+    if parts.is_empty() {
+        return margin_delta(n, lines).unwrap_or_default().into_iter().flatten().collect();
+    }
+    for p in &parts {
+        if let Some(m) = lines.iter_mut().find(|m| m.sale == p.sale && m.index == p.index) {
+            m.price -= p.amount;
+            m.units -= p.qty;
+        }
+    }
+    parts
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MarginChange {
+    pub qty: Decimal,
+    pub price_aed: Decimal,
+    pub vat_aed: Decimal,
+}
+
+/// Through the reporting date: all credits reduce the price, only cancelled
+/// supplies and returns put units back on hand.
+pub(crate) fn margin_changes(docs: &[Stored], to: time::Date) -> HashMap<(Uuid, usize), MarginChange> {
+    let mut changes = HashMap::new();
+    let mut notes: Vec<_> = docs
+        .iter()
+        .filter(|s| {
+            s.issued()
+                && s.kind == "credit_note"
+                && s.doc.input.margin()
+                && crate::filings::tax_date(s).is_some_and(|d| d <= to)
+        })
+        .collect();
+    if notes.is_empty() {
+        return changes;
+    }
+    notes.sort_by_key(|s| (&s.doc.issued_at, s.created_at, s.id));
+    let mut lines = margin_lines(docs.iter());
+    for note in notes {
+        for p in replay_margin(note, &mut lines) {
+            let change = changes.entry((p.sale, p.index)).or_insert_with(MarginChange::default);
+            change.qty += p.qty;
+            change.price_aed += round2(p.amount * note.doc.fx());
+            change.vat_aed += p.vat_aed;
+        }
+    }
+    changes
+}
+
 /// Apply earlier credits to the corresponding supplies. Keep the tax of existing credits
 /// unchanged, including notes written before the allocation was saved.
 fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
-    let mut lines = margin_lines(docs, s.doc.input.customer_id);
+    let mut lines = margin_lines(docs.iter().filter(|n| n.doc.input.customer_id == s.doc.input.customer_id));
     let mut prior: Vec<_> = docs
         .iter()
         .filter(|n| {
@@ -213,16 +262,7 @@ fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
         .collect();
     prior.sort_by_key(|n| (&n.doc.issued_at, n.created_at, n.id));
     for n in prior {
-        if n.doc.input.lines.iter().all(|l| l.margin_credit.is_empty()) {
-            margin_delta(n, &mut lines);
-        } else {
-            for p in n.doc.input.lines.iter().flat_map(|l| &l.margin_credit) {
-                if let Some(m) = lines.iter_mut().find(|m| m.sale == p.sale && m.index == p.index) {
-                    m.price -= p.amount;
-                    m.units -= p.qty;
-                }
-            }
-        }
+        replay_margin(n, &mut lines);
     }
     let parts = margin_delta(s, &mut lines).ok_or_else(|| {
         AppError::conflict(

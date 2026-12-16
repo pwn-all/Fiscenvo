@@ -727,6 +727,9 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   that VAT was charged on the margin; the app books the VAT on your margin and puts it in box 1. Record
   the goods you buy for the scheme as expenses with the treatment **Goods for the margin scheme**. When the
   return page says so, answer **Yes** to the return's profit margin scheme question.
+  In **VAT registers**, choose the margin stock book and set the end date. A partial return puts
+  the returned quantity back on hand and leaves the rest sold. Price credits reduce the reported
+  price and VAT without bringing units back.
 - **Disclosed agent.** When you sell in the name and on behalf of someone else (for example as an
   insurance broker), tick **Billing as a disclosed agent** and choose the principal (a customer with a
   TRN). The invoice carries your details and the principal's TRN. The sale is not your revenue and is

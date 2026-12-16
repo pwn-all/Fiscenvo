@@ -572,22 +572,16 @@ pub(crate) async fn margin_prices(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
     let all = invoices::load_kinds(&mut *tx, ctx, false).await?;
     let mut e = Errors::default();
     let rows = margin_costs(s, &costs);
+    let changes = invoices::credits::margin_changes(&all, sale_day);
     for o in all.iter().filter(|o| o.issued() && o.kind == "invoice" && o.id != s.id && o.doc.input.margin()) {
         let Some(i) = o.doc.input.lines.iter().flat_map(|l| &l.margin_sources).find_map(|id| ids.get(id)) else {
             continue;
         };
-        let returned: Decimal = all
-            .iter()
-            .filter(|n| {
-                n.issued()
-                    && n.kind == "credit_note"
-                    && invoices::goods_move(&n.kind, &n.doc.input)
-                    && n.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) == Some(o.id)
-            })
-            .flat_map(|n| &n.doc.input.lines)
-            .map(|l| l.quantity)
-            .sum();
-        if returned < o.doc.input.lines.iter().map(|l| l.quantity).sum::<Decimal>() {
+        let still_sold = o.doc.input.lines.iter().enumerate().any(|(index, l)| {
+            l.margin_sources.iter().any(|id| ids.contains_key(id))
+                && changes.get(&(o.id, index)).is_none_or(|c| c.qty < l.quantity)
+        });
+        if still_sold {
             e.add(format!("lines.{i}.margin_sources"), "already_sold");
         }
     }
@@ -755,6 +749,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("bought", "Bought on"),
     ("supplier", "Seller"),
     ("goods", "Goods"),
+    ("quantity", "Quantity"),
     ("cost_aed", "Purchase price (AED)"),
     ("sold", "Sold on"),
     ("price_aed", "Selling price (AED)"),
@@ -850,7 +845,18 @@ async fn register(
             (keys, rows)
         }
         "margin" => (
-            &["bought", "supplier", "goods", "cost_aed", "sold", "invoice", "price_aed", "margin_vat_aed", "status"],
+            &[
+                "bought",
+                "supplier",
+                "goods",
+                "cost_aed",
+                "sold",
+                "invoice",
+                "price_aed",
+                "margin_vat_aed",
+                "status",
+                "quantity",
+            ],
             margin_book(&st, &ctx, &all, to).await?,
         ),
         "tax_free" => {
@@ -908,31 +914,75 @@ async fn margin_book(st: &AppState, ctx: &CompanyCtx, all: &[Stored], to: Date) 
             costs.insert(p.id, t.total_aed);
         }
     }
-    let mut on_hand = goods.clone();
-    for s in all.iter().filter(|s| {
-        s.issued()
-            && s.kind == "invoice"
-            && s.doc.input.margin()
-            && crate::filings::tax_date(s).is_some_and(|d| d <= to)
-    }) {
+    #[derive(Default)]
+    struct Position {
+        sold: Decimal,
+        held: Decimal,
+        sold_cost: Decimal,
+        held_cost: Decimal,
+        price: Decimal,
+        vat: Decimal,
+    }
+    let changes = invoices::credits::margin_changes(all, to);
+    // A purchase has no unit count before it is linked. A later resale
+    // replaces the quantity previously returned to stock.
+    let mut on_hand: BTreeMap<_, _> = goods.keys().map(|id| (*id, (costs[id], None))).collect();
+    let mut sales: Vec<_> = all
+        .iter()
+        .filter(|s| {
+            s.issued()
+                && s.kind == "invoice"
+                && s.doc.input.margin()
+                && crate::filings::tax_date(s).is_some_and(|d| d <= to)
+        })
+        .collect();
+    sales.sort_by_key(|s| (crate::filings::tax_date(s), &s.doc.issued_at, s.id));
+    for s in sales {
         let sold = crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default();
         let invoice = s.number.clone().unwrap_or_default();
-        let mut totals: BTreeMap<Uuid, [Decimal; 3]> = BTreeMap::new();
+        let mut totals: BTreeMap<Uuid, Position> = BTreeMap::new();
         let by_line = margin_costs(s, &costs);
-        for ((l, t), portions) in s.doc.input.lines.iter().zip(s.doc.totals().lines).zip(by_line) {
+        for (index, ((l, t), portions)) in s.doc.input.lines.iter().zip(s.doc.totals().lines).zip(by_line).enumerate() {
+            if l.quantity <= Decimal::ZERO {
+                continue;
+            }
+            let change = changes.get(&(s.id, index)).copied().unwrap_or_default();
+            let held = change.qty.min(l.quantity);
+            let qty = l.quantity - held;
+            let share = held / l.quantity;
+            let net = (t.net_aed - change.price_aed).max(Decimal::ZERO);
+            let tax = (t.margin_vat_aed - change.vat_aed).max(Decimal::ZERO);
             if l.margin_sources.is_empty() {
                 let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
-                rows.push(vec![
-                    String::new(),
-                    String::new(),
-                    l.description.clone(),
-                    typed.to_string(),
-                    sold.clone(),
-                    invoice.clone(),
-                    t.net_aed.to_string(),
-                    t.margin_vat_aed.to_string(),
-                    "typed".into(),
-                ]);
+                let back = round2(typed * share);
+                if qty > Decimal::ZERO {
+                    rows.push(vec![
+                        String::new(),
+                        String::new(),
+                        l.description.clone(),
+                        (typed - back).to_string(),
+                        sold.clone(),
+                        invoice.clone(),
+                        net.to_string(),
+                        tax.to_string(),
+                        "typed".into(),
+                        qty.normalize().to_string(),
+                    ]);
+                }
+                if held > Decimal::ZERO {
+                    rows.push(vec![
+                        String::new(),
+                        String::new(),
+                        l.description.clone(),
+                        back.to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "on_hand".into(),
+                        held.normalize().to_string(),
+                    ]);
+                }
                 continue;
             }
             // Only goods appear as rows. Share the fees, proceeds and VAT by purchase cost.
@@ -940,42 +990,56 @@ async fn margin_book(st: &AppState, ctx: &CompanyCtx, all: &[Stored], to: Date) 
             let weights: Vec<_> = ids.iter().map(|id| portions[id]).collect();
             let fees = portions.iter().filter(|(id, _)| !goods.contains_key(id)).map(|(_, x)| *x).sum();
             let extra = shares(fees, &weights);
-            let prices = shares(t.net_aed, &weights);
-            let vat = shares(t.margin_vat_aed, &weights);
+            let prices = shares(net, &weights);
+            let vat = shares(tax, &weights);
             for (i, id) in ids.into_iter().enumerate() {
                 let row = totals.entry(id).or_default();
-                row[0] += weights[i] + extra[i];
-                row[1] += prices[i];
-                row[2] += vat[i];
+                let cost = weights[i] + extra[i];
+                let back = round2(cost * share);
+                row.sold += qty;
+                row.held += held;
+                row.sold_cost += cost - back;
+                row.held_cost += back;
+                row.price += prices[i];
+                row.vat += vat[i];
             }
         }
-        for (id, [cost, price, vat]) in totals {
+        for (id, row) in totals {
             let p = &goods[&id].data;
-            on_hand.remove(&id);
-            rows.push(vec![
-                p.date.clone(),
-                p.supplier_name.clone(),
-                p.description.clone(),
-                cost.to_string(),
-                sold.clone(),
-                invoice.clone(),
-                price.to_string(),
-                vat.to_string(),
-                "sold".into(),
-            ]);
+            if row.held > Decimal::ZERO {
+                on_hand.insert(id, (row.held_cost, Some(row.held)));
+            } else {
+                on_hand.remove(&id);
+            }
+            if row.sold > Decimal::ZERO {
+                rows.push(vec![
+                    p.date.clone(),
+                    p.supplier_name.clone(),
+                    p.description.clone(),
+                    row.sold_cost.to_string(),
+                    sold.clone(),
+                    invoice.clone(),
+                    row.price.to_string(),
+                    row.vat.to_string(),
+                    "sold".into(),
+                    row.sold.normalize().to_string(),
+                ]);
+            }
         }
     }
-    for p in on_hand.values() {
+    for (id, (cost, qty)) in on_hand {
+        let p = &goods[&id].data;
         rows.push(vec![
-            p.data.date.clone(),
-            p.data.supplier_name.clone(),
-            p.data.description.clone(),
-            p.data.totals().net_aed.to_string(),
+            p.date.clone(),
+            p.supplier_name.clone(),
+            p.description.clone(),
+            cost.to_string(),
             String::new(),
             String::new(),
             String::new(),
             String::new(),
             "on_hand".into(),
+            qty.map(|q| q.normalize().to_string()).unwrap_or_default(),
         ]);
     }
     rows.sort();

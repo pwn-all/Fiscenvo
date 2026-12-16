@@ -1268,7 +1268,8 @@ out_of_range` when `to` is before `from`)
 
 `GET /api/companies/:cid/reports/vat-registers/:kind?from&to&format` (tax area with a view of sales and purchases):
 the VAT registers ([TAX-FILING.md](TAX-FILING.md#registers)), `kind` one of `bad_debts`, `exports`, `margin` (the
-profit margin scheme's stock book up to `to`) or `tax_free`; dates default to this year. JSON `{kind, from, to,
+profit margin scheme's stock book through `to`, including returns and price reductions. `quantity` is blank
+for a purchase not yet linked to a sale) or `tax_free`; dates default to this year. JSON `{kind, from, to,
 columns: string[], rows: string[][]}`, or with `format` `csv`, `xlsx` or `pdf` a download (audited `report.exported`).
 `404` for another kind, `422 from \| to: invalid_date`.
 
