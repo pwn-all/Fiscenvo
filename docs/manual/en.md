@@ -2684,8 +2684,11 @@ changed or damaged, or the company already has records. Each refusal is recorded
 earlier version**: customers, invoices and expenses are added, and records the company already has
 (an invoice with the same number, a customer with the same TRN or name, an expense with the same
 supplier, document number and date, or without a document number the same amounts and description) are
-skipped. Every expense of the file comes back as it was, two purchases with the same supplier and
-document number on different dates included; restoring the same file twice adds nothing. An issued invoice whose customer was deleted keeps the buyer printed on it.
+skipped. Two purchases with the same supplier and document number on different dates can both
+come back. Restoring the same file twice adds nothing. Expected purchases stay out of the books
+until confirmed. Use a full backup for a supplier write-off notice, an applied advance or credit, a set-off,
+a loan or a retention payment. The JSON merge reports these purchases as errors.
+An issued invoice whose customer was deleted keeps the buyer printed on it.
 Nothing can be imported into a filed VAT period, payments included.
 
 ### 11.3 Database backups (for the operator)

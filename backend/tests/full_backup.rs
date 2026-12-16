@@ -1349,6 +1349,68 @@ async fn legacy_json_backup_rules() {
     );
     assert_eq!(r["created"]["invoices"], 1, "the issued invoice of a deleted customer is restored: {r}");
     assert_eq!(r["created"]["expenses"], 2, "same supplier and day without a number, different amounts: {r}");
+    // A scheduled purchase stays outside the books. Old JSON cannot restore the VAT
+    // evidence of a write-off or both sides of a supplier application.
+    let bill = |n: &str| {
+        json!({"id":Uuid::new_v4(),"date":"2026-01-01","due_date":"2026-04-01",
+        "supplier_name":"City Taxi","document_number":n,"category":"travel","description":"Trips",
+        "currency":"AED","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope"})
+    };
+    let taxable = |n: &str| {
+        let mut d = bill(n);
+        d["supplier_trn"] = json!("100765432100003");
+        d["treatment"] = json!("standard");
+        d["vat_amount"] = json!("50");
+        d["recoverable_percent"] = json!("100");
+        d
+    };
+    let mut expected = taxable("EXPECTED");
+    expected["approval"] = json!("expected");
+    let mut noticed = taxable("NOTICE");
+    noticed["bad_debt_notice"] = json!({"date":"2026-07-10","amount":"1050"});
+    let mut advance = bill("ADV");
+    let mut settled = bill("APPLIED");
+    advance["category"] = json!("supplier_advance");
+    advance["due_date"] = Value::Null;
+    let pid = Uuid::new_v4();
+    let apply = |method: &str, other: &Value| json!([{"id":pid,"method":method,"amount":"1000","date":"2026-02-02","applied_with":other["id"]}]);
+    advance["payments"] = apply("applied", &settled);
+    settled["payments"] = apply("advance", &advance);
+    let mut offset = bill("BATCH");
+    offset["payments"] = json!([{"id":Uuid::new_v4(),"method":"set_off","amount":"1000","date":"2026-02-02"}]);
+    let mut paid = bill("SETTLED");
+    paid["payments"] = json!([{"id":Uuid::new_v4(),"method":"bank_transfer","amount":"1000.000","date":"2026-02-02"}]);
+    let mut invalid = bill("FRACTIONAL");
+    invalid["payments"] =
+        json!([{"id":Uuid::new_v4(),"method":"bank_transfer","amount":"500.001","date":"2026-02-02"}]);
+    let partial = json!({"format":"fiscenvo/backup","version":1,"expenses":[expected,noticed,advance,settled,offset,paid,invalid]});
+    for dry_run in [true, false] {
+        let report =
+            ceo.ok("POST", &format!("{b}/import/backup"), Some(json!({"backup":partial,"dry_run":dry_run}))).await;
+        assert_eq!(report["created"]["expenses"], 2, "{report}");
+        let fields: Vec<_> = report["errors"].as_array().unwrap().iter().map(|e| e["fields"].clone()).collect();
+        assert_eq!(
+            fields,
+            [
+                json!({"bad_debt_notice":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"full_backup_required"}),
+                json!({"payments":"invalid"})
+            ]
+        );
+    }
+    let target: Uuid = b.rsplit('/').next().unwrap().parse().unwrap();
+    let expected_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM expenses WHERE company_id=$1 AND approval='expected'")
+            .bind(target)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(expected_count, 1);
+    let saved = ceo.ok("GET", &format!("{b}/expenses"), None).await;
+    let payment = saved.as_array().unwrap().iter().find(|e| e["document_number"] == "SETTLED").unwrap();
+    assert_eq!(payment["paid_at"], "2026-02-02");
     let list = ceo.ok("GET", &format!("{b}/invoices"), None).await;
     let restored = list.as_array().unwrap().iter().find(|i| i["status"] == "issued").unwrap();
     assert_eq!(

@@ -2,6 +2,33 @@
 // Simulate the end of a restore without writing any records.
 import assert from 'node:assert/strict';
 
+// Two sections can have an error on the same row. The valid row remains available for import.
+export async function checkLegacyBackupPreview(page) {
+	const picker = page.locator('details input[accept*="json"]').first();
+	const card = picker.locator('xpath=ancestor::details').first();
+	if (!(await card.evaluate((el) => el.open))) await card.locator('summary').click();
+	const bill = {
+		date: '2026-01-01', due_date: '2026-04-01', supplier_name: 'City Taxi', supplier_trn: '100765432100003',
+		category: 'travel', description: 'Trips', currency: 'AED', net_amount: '1000', vat_amount: '50', treatment: 'standard'
+	};
+	const backup = {
+		format: 'fiscenvo/backup', version: 1, customers: [{}],
+		expenses: [
+			{ ...bill, document_number: 'T-01', bad_debt_notice: { date: '2026-07-10', amount: '1050' } },
+			{ ...bill, document_number: 'T-02', approval: 'expected' }
+		]
+	};
+	const response = page.waitForResponse((r) => r.url().endsWith('/import/backup'));
+	await picker.setInputFiles({ name: 'purchases.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
+	const result = await (await response).json();
+	assert.equal(result.dry_run, true);
+	assert.equal(result.created.expenses, 1);
+	assert.equal(result.errors.length, 2);
+	await card.locator('.errors li').nth(1).waitFor({ timeout: 5000 });
+	assert.equal(await card.locator('.errors li').count(), 2);
+	await card.locator('button.primary').waitFor();
+}
+
 export async function checkRestoreRefresh(page) {
 	const settings = new URL(page.url());
 	settings.search = '?tab=data';

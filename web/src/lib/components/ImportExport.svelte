@@ -200,10 +200,11 @@
 		{/if}
 		{#if r.errors.length}
 			<ul class="errors small">
-				{#each r.errors.slice(0, 50) as e (e.row)}
+				{#each r.errors.slice(0, 50) as e (`${e.section}:${e.row}`)}
 					<li>
+						{#if e.section && Object.keys(r.created).length > 1}{tc('io.kind', e.section)} · {/if}
 						<span class="strong">{t('io.line', { n: line(e.row) })}</span>
-						{Object.entries(e.fields).map(([f, code]) => f === '_' ? tc('v', code) : `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}
+						<bdi>{Object.entries(e.fields).map(([f, code]) => f === '_' ? tc('v', code) : `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}</bdi>
 					</li>
 				{/each}
 			</ul>
@@ -233,23 +234,25 @@
 	{#if admin}{#key cid}<OpeningItems {cid} />{/key}{/if}
 
 	{#if admin}
-		<details class="card stack">
+		<details class="card">
 			<summary class="strong">{t('bk.legacy_title')}</summary>
-			<p class="small muted">{t('io.restore_sub')}</p>
-			<div class="row">
-				<label class="btn">
-					<Icon name="upload" size={18} />{t('io.pick_backup')}
-					<input class="sr-only" type="file" accept="application/json,.json" onchange={pickBackup} />
-				</label>
-				{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
-			</div>
-			{#if backupError}<p class="err" role="alert">{backupError}</p>{/if}
-			{#if backupResult}
-				{@render result(backupResult, (row) => row + 1)}
-				{#if backupResult.dry_run && backupFile && created(backupResult)}
-					<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
+			<div class="stack">
+				<p class="small muted">{t('io.restore_sub')}</p>
+				<div class="row">
+					<label class="btn">
+						<Icon name="upload" size={18} />{t('io.pick_backup')}
+						<input class="sr-only" type="file" accept="application/json,.json" onchange={pickBackup} />
+					</label>
+					{#if backupFile}<span class="small">{backupFile.name}</span>{/if}
+				</div>
+				{#if backupError}<p class="err" role="alert">{backupError}</p>{/if}
+				{#if backupResult}
+					{@render result(backupResult, (row) => row + 1)}
+					{#if backupResult.dry_run && backupFile && created(backupResult)}
+						<div class="row end"><button class="btn primary" onclick={() => importBackup(false)} disabled={busy}>{t('io.confirm')}</button></div>
+					{/if}
 				{/if}
-			{/if}
+			</div>
 		</details>
 	{/if}
 

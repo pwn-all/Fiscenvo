@@ -198,7 +198,11 @@ The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) 
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
 with the same number, a customer with the same TRN or name, an expense with the same supplier, kind, document number
 and date (without a number, the same amounts and description), each matched once. Every expense of the file
-comes back, the same supplier document on two dates included, and restoring a file twice adds nothing. Those files do not hold deleted customers, so an issued document
+that passes validation comes back, the same supplier document on two dates included, and restoring a file twice adds nothing.
+Expected purchases remain unposted until confirmed. Use a full backup for purchases with a supplier
+write-off notice (VAT Decree-Law Art. 64(2)) or a credit, advance, set-off, loan or retention settlement. A legacy merge
+refuses those rows because omitting a notice or either side of the application changes the books.
+Those files do not hold deleted customers, so an issued document
 whose customer was deleted comes back with its frozen buyer and no customer link; rows whose kind differs
 from their document, payments on drafts, and payments dated in a filed VAT period of the company are
 refused row by row.

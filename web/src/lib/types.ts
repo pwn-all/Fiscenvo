@@ -1504,7 +1504,7 @@ export type ImportResult = {
 	skipped: number;
 	/** Purchases whose supplier document is already recorded (`date`) or on an earlier row (`of_row`); counted in `skipped`. */
 	duplicates?: { row: number; date?: string; of_row?: number }[];
-	errors: { row: number; fields: Record<string, string> }[];
+	errors: { section?: string; row: number; fields: Record<string, string> }[];
 };
 
 // Phase 4: online payments, AI agent ---------------------------------------------------------------

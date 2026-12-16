@@ -666,6 +666,14 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
         }
     }
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
+    // A row-by-row merge cannot substantiate the supplier notice (VAT Decree-Law
+    // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
+    if d.bad_debt_notice.is_some() {
+        return Err(AppError::field("bad_debt_notice", "full_backup_required"));
+    }
+    if d.paid().iter().any(|p| p.applied_with.is_some() || !expenses::MONEY_METHODS.contains(&p.method.as_str())) {
+        return Err(AppError::field("payments", "full_backup_required"));
+    }
     // Only the destination's profiles can establish identity, never an id from a file.
     d.supplier_id = None;
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
@@ -683,10 +691,16 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             _ => None,
         })
         .collect();
+    if paid.iter().any(|p| {
+        d.due_date.is_none()
+            || v::parse_date(&p.date).is_none()
+            || p.amount <= Decimal::ZERO
+            || p.amount.normalize().scale() > 2
+    }) {
+        return Err(AppError::field("payments", "invalid"));
+    }
     let kept: Vec<expenses::BillPayment> = paid
         .iter()
-        .filter(|p| d.due_date.is_some() && expenses::MONEY_METHODS.contains(&p.method.as_str()))
-        .filter(|p| v::parse_date(&p.date).is_some() && p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2)
         .map(|p| expenses::BillPayment {
             id: Uuid::now_v7(),
             reference: p.reference.as_deref().map(|r| r.trim().chars().take(100).collect()),
@@ -700,8 +714,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             ..p.clone()
         })
         .collect();
-    // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
-    (d.payments, d.bad_debt_notice) = (Some(kept), None);
+    d.payments = Some(kept);
     d.plan_as_bill(crate::invoices::today());
     d.normalize();
     let date = d.validate()?;
@@ -1336,8 +1349,15 @@ async fn import_backup(
             report.error("expenses", i, AppError::field("imported_cutover", "not_restorable"));
             continue;
         }
-        // Pending and rejected expenses stay out of the books, as in the backup.
-        let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
+        // A non-posting purchase must never turn into a posted bill on restore.
+        let approval = match &row["approval"] {
+            Value::Null => None,
+            Value::String(a) if matches!(a.as_str(), "pending" | "rejected" | "expected") => Some(a.clone()),
+            _ => {
+                report.error("expenses", i, AppError::field("approval", "invalid"));
+                continue;
+            }
+        };
         let (mut d, date) = match expense_row(row, &filed) {
             Err(e) => {
                 report.error("expenses", i, e);
