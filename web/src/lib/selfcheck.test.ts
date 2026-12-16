@@ -1032,6 +1032,14 @@ test('Amazon detail and payout inherit the settlement header currency', () => {
 	}
 });
 
+test('noon transaction totals without a payment row are not payouts', () => {
+	const csv = parseCsv('Transaction Date,Order Number,Transaction Type,Currency,Net Proceeds,Referral Fee,Total\n' +
+		'2026-03-01,N1,Order,AED,100,-5,95\n2026-03-01,N2,Order,AED,200,-10,190\n');
+	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
+	assert.equal(out.rows.length, 4);
+	assert.deepEqual(out.payouts, []);
+});
+
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
 	assert.equal(parseCsv('a\tb\n1\t2\n').headers[1], 'b', 'tab-separated');
 	assert.equal(presetKind('Order / ItemPrice / Tax', 'amazon_v2'), 'sale');

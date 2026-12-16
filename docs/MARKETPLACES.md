@@ -178,7 +178,7 @@ agent's receipt is the principal's.
 
 - Amazon's comes from the report's first line (`total-amount`, `deposit-date`). Its currency also applies
   to blank detail currencies. A non-AED settlement header stops the import, including the payout.
-- noon's transaction view gives its payment lines;
+- noon's transaction view gives its payment lines. Individual order totals are never treated as payouts.
 - otherwise the check step proposes the report's net, which you can change, add to or remove.
 
 In [bank reconciliation](BANK.md) a line of exactly that amount is suggested as **Marketplace payout**.

@@ -644,10 +644,10 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 		}
 	}
 	// Amazon: the settlement's own first row carries the total paid and its deposit date.
-	if (!payouts.length && m.payout >= 0) {
-		const total = csv.rows.map((r) => cell(r.cells, m.payout)).find(Boolean);
+	if (!payouts.length && header && m.payout >= 0) {
+		const total = cell(header.cells, m.payout);
 		const value = total ? normDecimal(total) : null;
-		const when = csv.rows.map((r) => dayOf(cell(r.cells, m.payout_date), m.date_format)).find((d) => d);
+		const when = dayOf(cell(header.cells, m.payout_date), m.date_format);
 		if (value !== null && Number(value) !== 0) payouts.push({ date: when ?? latest, amount: value, reference });
 	}
 	return {
