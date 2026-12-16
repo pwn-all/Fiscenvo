@@ -798,6 +798,11 @@ mod small {
                 "1.0,1",
                 "AED 100",
                 "999.999",
+                "3 seats",
+                "10%",
+                "1e5",
+                "-0.5",
+                "١٢٣",
             ]),
             DICT,
             nasty_texts(),
@@ -820,6 +825,14 @@ mod small {
                 let _ = crate::bank::statement::amount(&s, false);
                 if let Some(amount) = crate::agent::payment_amount(&s) {
                     assert!(amount.normalize().scale() <= 2);
+                }
+                // A tool's line amount is a plain number or refused, never another reading of the text.
+                match crate::agent::tool_decimal(&serde_json::json!({ "n": s }), "n", "n") {
+                    Ok(Some(n)) => assert!(
+                        !n.is_sign_negative() && s.trim().bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b'.')
+                    ),
+                    Ok(None) => assert!(s.trim().is_empty()),
+                    Err(_) => {}
                 }
                 let _ = crate::suppliers::is_bic(&s);
             },

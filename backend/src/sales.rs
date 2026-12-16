@@ -3739,30 +3739,31 @@ pub(crate) async fn describe_recurring(st: &AppState, ctx: &CompanyCtx, input: &
 
 pub(crate) async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
     let vat = ctx.profile(&st.db).await?.vat_registered;
-    let dec = |l: &Value, k: &str| text(l, k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
     let lines = input["lines"]
         .as_array()
-        .map(|ls| {
-            ls.iter()
-                .map(|l| invoices::Line {
-                    description: text(l, "description").unwrap_or_default(),
-                    item_type: text(l, "item_type").unwrap_or_else(|| "S".into()),
-                    hs_code: text(l, "hs_code"),
-                    quantity: dec(l, "quantity").unwrap_or(Decimal::ONE),
-                    unit_code: text(l, "unit_code").unwrap_or_else(|| "C62".into()),
-                    unit_price: dec(l, "unit_price").unwrap_or_default(),
-                    discount_percent: dec(l, "discount_percent"),
-                    tax_category: text(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
-                    ..Default::default()
-                })
-                .collect()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let dec = |k: &str| crate::agent::tool_decimal(l, k, &format!("lines.{i}.{k}"));
+            Ok(invoices::Line {
+                description: text(l, "description").unwrap_or_default(),
+                item_type: text(l, "item_type").unwrap_or_else(|| "S".into()),
+                hs_code: text(l, "hs_code"),
+                quantity: dec("quantity")?.unwrap_or(Decimal::ONE),
+                unit_code: text(l, "unit_code").unwrap_or_else(|| "C62".into()),
+                unit_price: dec("unit_price")?.unwrap_or_default(),
+                discount_percent: dec("discount_percent")?,
+                tax_category: text(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
+                ..Default::default()
+            })
         })
-        .unwrap_or_default();
+        .collect::<AppResult<_>>()?;
     Ok(InvoiceInput {
         customer_id: text(input, "customer_id").and_then(|c| c.parse().ok()),
         issue_date: invoices::today().to_string(),
         currency: text(input, "currency").unwrap_or_else(|| "AED".into()).to_ascii_uppercase(),
-        exchange_rate: text(input, "exchange_rate").and_then(|r| r.parse().ok()),
+        exchange_rate: crate::agent::tool_decimal(input, "exchange_rate", "exchange_rate")?,
         notes: text(input, "notes"),
         terms: text(input, "terms"),
         lines,
