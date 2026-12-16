@@ -86,7 +86,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.email_code_unavailable': 'تتطلب هذه الخطوة رمزًا بالبريد الإلكتروني، لكن هذا الخادم لا يستطيع إرسال البريد. اطلب من المسؤول إعداد البريد الإلكتروني.',
 	'err.local_code_required': 'أدخل الرمز الموضح في نافذة Fiscenvo على هذا الكمبيوتر.',
 	'err.last_factor': 'هذه هي خطوتك الثانية الوحيدة. أضف مفتاح مرور آخر أو تطبيق مصادقة أولًا.',
-	'err.totp_reused': 'This code was already used. Wait for the next one in your authenticator app.',
+	'err.totp_reused': 'تم استخدام هذا الرمز بالفعل. انتظر الرمز التالي في تطبيق المصادقة الخاص بك.',
 	'pwc.title': 'اختر كلمة مرور جديدة',
 	'pwc.sub': 'طلب منك مالك أو مسؤول الشركة التي تنتمي إليها تغيير كلمة مرورك. ولن تتمكن من استخدام أي ميزة أخرى حتى تقوم بذلك.',
 	'team.pw_require': 'طلب تغيير كلمة المرور',

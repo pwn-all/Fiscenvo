@@ -204,7 +204,7 @@ pub const ALERTS: &[Alert] = &[
         "user.totp_failed",
         To::User,
         "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
-        "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
+        "تم إدخال كلمة مرورك بشكل صحيح، ولكن تم إدخال رمز المصادقة الخاطئ بعد ذلك. إذا لم تكن أنت من قام بذلك، فقم بتغيير كلمة مرورك الآن.",
     ),
     alert(
         "user.totp_replayed",
@@ -505,22 +505,14 @@ async fn events(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Va
 mod tests {
     use super::*;
 
-    /// Alerts whose Arabic is still their English text, waiting for the translation pass (DeepL).
-    const AWAITING_ARABIC: &[&str] = &["user.totp_failed"];
-
     #[test]
     fn alert_table_is_consistent() {
         let mut seen = std::collections::HashSet::new();
+        let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
         for a in ALERTS {
             assert!(seen.insert(a.action), "duplicate alert {}", a.action);
             assert!(!a.en.is_empty() && !a.ar.is_empty(), "{} needs both languages", a.action);
-            let untranslated = a.en == a.ar;
-            assert_eq!(
-                untranslated,
-                AWAITING_ARABIC.contains(&a.action),
-                "{}: Arabic, or listed as awaiting it",
-                a.action
-            );
+            assert!(a.en != a.ar && arabic(a.ar) && !arabic(a.en), "{}: English and Arabic text", a.action);
         }
         assert_eq!(outcome("user.login_failed"), "failure");
         assert_eq!(outcome("user.totp_failed"), "failure");
