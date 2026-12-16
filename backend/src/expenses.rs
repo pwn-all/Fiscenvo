@@ -494,6 +494,10 @@ pub struct ExpenseData {
     /// read as one by `decode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payments: Option<Vec<BillPayment>>,
+    /// New bills and first settlements clear stock as each payment posts.
+    /// Older links already settled on the first payment keep that posting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stock_by_payment: bool,
     /// The supplier's address it was dealt with (an office, or its registered address with an empty label), copied
     /// from the supplier profile when saved (`suppliers::place`): profile edits never rewrite it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -579,6 +583,7 @@ impl Default for ExpenseData {
             vat_date: None,
             due_date: None,
             payments: None,
+            stock_by_payment: false,
             supplier_office: None,
             supply_check: None,
             intended_payment_method: None,
@@ -1016,6 +1021,7 @@ impl ExpenseData {
         // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
         // the benefit record is a tag (its share posts). The supplier's office and the supply's checks are evidence.
         (d.due_date, d.payments, d.employee_benefit, d.bad_debt_notice) = (None, None, None, None);
+        d.stock_by_payment = false;
         d.late_recovery = None; // a note on the returns, not on the purchase
         (d.intended_payment_method, d.paid_in_cash) = (None, false);
         (d.supplier_office, d.supply_check) = (None, None);
@@ -1881,6 +1887,7 @@ pub(crate) async fn insert_row(
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
     data.capitalize_residual = data.capitalize;
+    data.stock_by_payment = true;
     data.reversal = None; // a new purchase is in the books until `reverse` takes it out
     if data.corrects.is_none() {
         data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
@@ -2067,6 +2074,7 @@ pub async fn update(
     // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
+    data.stock_by_payment = e.data.stock_by_payment;
     data.late_recovery = e.data.late_recovery.clone();
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
@@ -2510,6 +2518,9 @@ pub(crate) async fn change_payments(
 ) -> AppResult<(StoredExpense, StoredExpense)> {
     change_settlement(st, tx, ctx, id, undo, |before, d| {
         let mut list = d.payments.take().unwrap_or_default();
+        if !list.iter().any(|p| p.method != "retention" && p.ledger_account().is_some() && p.money_day().is_some()) {
+            d.stock_by_payment = true;
+        }
         f(before, &mut list)?;
         d.payments = Some(list);
         Ok(())

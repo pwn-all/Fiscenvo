@@ -223,6 +223,12 @@ receipt's open period, and the filed period never changes. Linking a receipt to 
 (`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before
 a purchase in a filed period).
 
+On the cash basis, a payment covering 10% of a supplier bill clears 10% of the linked stock and freight.
+Each payment takes the change in the cumulative share, rounded to fils. The final payment clears the remainder.
+A cheque counts on bank clearance and undoing a payment removes its share. Existing links already cleared
+in full under the earlier cash method keep that posting. See Ministerial Decision 114/2023 Arts. 1–2 on
+cash accounting and eligibility.
+
 ## Locations
 
 Every company has a **main location**, created on first use. Everything recorded before locations

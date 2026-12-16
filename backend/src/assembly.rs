@@ -359,6 +359,8 @@ pub struct LandedLine {
 pub struct LandedDoc {
     /// The purchase that charged it (its booked cost is what is allocated).
     pub expense_id: Uuid,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cash_by_payment: bool,
     /// freight | duty | insurance | clearing | other
     pub charge: String,
     /// quantity | value | weight
@@ -531,6 +533,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     }
     let doc = LandedDoc {
         expense_id: expense.id,
+        cash_by_payment: true,
         charge: req.charge,
         method: req.method,
         amount,
@@ -576,7 +579,7 @@ async fn ensure_landed_open(
     date: Date,
 ) -> AppResult<()> {
     items::ensure_after_locked(st, ctx, date).await?;
-    for (_, when) in items::clearing_dates(e, date) {
+    for (_, when, _) in items::clearings(e, date, doc.amount, doc.cash_by_payment) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
     }
     let ids: Vec<Uuid> = doc.lines.iter().map(|l| l.item_id).collect();
@@ -666,7 +669,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
 /// (labour and overhead, IAS 2.12) and, for what back-dated movements changed in the components' cost since
 /// it was recorded, 5000 Cost of sales. And per landed cost: the purchase's cost moves out of its expense
 /// account and clears the amount owed (Dr 2000 / Cr the account) when the purchase posts, never before the
-/// landed cost's date (`items::clearing_dates`).
+/// landed cost's date (`items::clearings`).
 pub async fn postings(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -729,7 +732,7 @@ pub async fn postings(
             continue;
         }
         let account = e.data.cost_account();
-        for (basis, when) in items::clearing_dates(e, date) {
+        for (basis, when, amount) in items::clearings(e, date, amount, l.doc.cash_by_payment) {
             out.push((
                 Some(basis),
                 Posting {
@@ -738,7 +741,7 @@ pub async fn postings(
                     source_id: Some(l.id),
                     reference: l.number.clone(),
                     memo: format!("Landed cost ({}) cleared", l.doc.charge),
-                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(&account, amount)],
+                    lines: vec![ledger::signed(acct::PAYABLES, amount), ledger::signed(&account, -amount)],
                 },
             ));
         }

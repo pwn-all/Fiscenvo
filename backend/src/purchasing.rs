@@ -1336,7 +1336,13 @@ fn receipt_shares(
         let take = (*remaining).min(quantity - used);
         used += take;
         let through = round2(used * unit_cost);
-        out.push(items::ReceiptBill { expense_id: *id, part: *part, quantity: take, amount: through - cost });
+        out.push(items::ReceiptBill {
+            expense_id: *id,
+            part: *part,
+            quantity: take,
+            amount: through - cost,
+            legacy_cash: false,
+        });
         cost = through;
         *remaining -= take;
         if remaining.is_zero() {

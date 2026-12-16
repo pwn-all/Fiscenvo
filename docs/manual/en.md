@@ -1642,6 +1642,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
   for the company (Inventory → Locations → Settings). The date cannot be in a closed period.
 
+If you use the cash basis, each part payment of a supplier bill clears the same fraction of the stock
+or landed cost. The unpaid share stays in payables.
+
 Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
 
 ### 5.11 Branches, cost centres and income accounts

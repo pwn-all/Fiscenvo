@@ -109,6 +109,49 @@ async fn stock_links_commit_with_the_matching_document() {
 }
 
 #[tokio::test]
+async fn cash_clears_the_paid_share_of_goods_and_freight() {
+    let Some(mut co) = Co::start("Dina", profile("Freight LLC", "الشحن للتجارة", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let po = u.post(&format!("{order}/receive"), quantity("2026-03-02", "100")).await;
+    let bill = u.post(&format!("{order}/bill"), quantity("2026-03-03", "100")).await;
+    let freight = u
+        .post(
+            &format!("{base}/expenses"),
+            json!({"date":"2026-03-03","supplier_name":"Freight Co","description":"Delivery","category":"other",
+        "currency":"AED","net_amount":"100","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-03-31"}),
+        )
+        .await;
+    u.post(
+        &format!("{base}/stock/landed-costs"),
+        json!({"expense_id":freight["id"],"method":"quantity","charge":"freight","date":"2026-03-03",
+        "movement_ids":[po["receipts"][0]["movements"][0]]}),
+    )
+    .await;
+    let payments = |e: &serde_json::Value| format!("{base}/expenses/{}/payments", id(e));
+    let goods = payments(&bill["expense"]);
+    let fees = payments(&freight);
+    let pay = |date: &str, amount: &str| json!({"date":date,"amount":amount,"method":"bank_transfer"});
+    u.post(&goods, pay("2026-03-04", "100")).await;
+    u.post(&fees, pay("2026-03-04", "10")).await;
+    let t = tb_basis(u, &base, "2026-03-04", "cash").await;
+    assert_eq!((t.get("5000"), t.get("7900"), t.get("2000")), (dec("0"), dec("0"), dec("-990")));
+    let paid = u.post(&goods, pay("2026-03-05", "900")).await;
+    u.post(&fees, pay("2026-03-05", "90")).await;
+    let t = tb_basis(u, &base, "2026-03-05", "cash").await;
+    assert_eq!((t.get("5000"), t.get("7900"), t.get("2000")), (dec("0"), dec("0"), dec("0")));
+    let last = paid["payments"].as_array().unwrap().iter().find(|p| d(&p["amount"]) == dec("900")).unwrap();
+    u.ok("DELETE", &format!("{goods}/{}", id(last)), None).await;
+    let t = tb_basis(u, &base, "2026-03-05", "cash").await;
+    assert_eq!((t.get("5000"), t.get("2000")), (dec("0"), dec("-900")));
+    check_books(u, &base, "2026-03-05", "part-paid stock", Expect::default()).await;
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

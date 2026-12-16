@@ -537,6 +537,8 @@ pub struct ReceiptBill {
     pub quantity: Decimal,
     pub amount: Decimal,
     pub part: usize,
+    #[serde(skip)]
+    pub legacy_cash: bool,
 }
 
 /// A stored movement (encrypted in `stock_movements.data`). Sales are derived from invoices.
@@ -586,6 +588,7 @@ impl MovementData {
                 quantity: self.quantity,
                 amount: round2(self.quantity * self.unit_cost.unwrap_or_default()),
                 part: 0,
+                legacy_cash: true,
             }];
         }
         self.receipt_bills.clone()
@@ -1515,7 +1518,7 @@ fn billed_receipts(
             }
             // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
             let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
-            for (basis, date) in clearing_dates(e, a.date) {
+            for (basis, date, amount) in clearings(e, a.date, amount, !share.legacy_cash) {
                 let account = e.data.cost_account();
                 out.push((
                     Some(basis),
@@ -1526,8 +1529,8 @@ fn billed_receipts(
                         reference: e.data.document_number.clone().unwrap_or_default(),
                         memo: format!("Stock received, billed: {}", item.data.name),
                         lines: vec![
-                            PostLine::debit(acct::PAYABLES, amount),
-                            PostLine::credit(&account, amount).with_dims(&dims),
+                            ledger::signed(acct::PAYABLES, amount),
+                            ledger::signed(&account, -amount).with_dims(&dims),
                         ],
                     },
                 ));
@@ -1537,17 +1540,28 @@ fn billed_receipts(
     out
 }
 
-/// When a billed receipt's debt is cleared, per basis: on the purchase's posting date (its date, or the
-/// payment date on the cash basis), but never before the receipt. Goods paid for in an earlier period are
-/// thus reclassified when they arrive, in the receipt's open period, and a filed period never changes.
-pub(crate) fn clearing_dates(e: &StoredExpense, receipt: Date) -> Vec<(Basis, Date)> {
-    [Basis::Accrual, Basis::Cash]
-        .into_iter()
-        .filter_map(|b| {
-            let posted = ledger::expense_postings(e, b).into_iter().find(|p| p.source == "expense")?;
-            Some((b, posted.date.max(receipt)))
-        })
-        .collect()
+/// Clear when the purchase posts, never before the goods arrive. A bill
+/// recognised in instalments on cash books clears in those same instalments.
+/// Keep earlier links that already posted in full unchanged (CD 74/2023 Art. 4).
+pub(crate) fn clearings(
+    e: &StoredExpense,
+    receipt: Date,
+    amount: Decimal,
+    by_payment: bool,
+) -> Vec<(Basis, Date, Decimal)> {
+    let mut out = Vec::new();
+    for basis in [Basis::Accrual, Basis::Cash] {
+        if basis == Basis::Cash
+            && (by_payment || e.data.stock_by_payment)
+            && e.is_bill()
+            && e.data.totals().total_aed > Decimal::ZERO
+        {
+            out.extend(ledger::cash_stock(e, amount).into_iter().map(|(d, a)| (basis, d.max(receipt), a)));
+        } else if let Some(p) = ledger::expense_postings(e, basis).into_iter().find(|p| p.source == "expense") {
+            out.push((basis, p.date.max(receipt), amount));
+        }
+    }
+    out
 }
 
 /// Inventory postings for the ledger (see `registry::module_postings`).
@@ -1654,6 +1668,11 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
     } else {
         resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
     }
+    if m.expense_id.is_some() {
+        // Store new manual links the same way as purchase-order allocations.
+        m.receipt_bills = m.shares();
+        m.expense_id = None;
+    }
     let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
@@ -1714,7 +1733,7 @@ pub async fn checked_movement(
         let bill = expenses::load_one(st, ctx, eid).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
         // The link adds the clearing entry; it must not land in a filed period either.
         if let Some(d) = v::parse_date(&m.date) {
-            for (_, when) in clearing_dates(&bill, d) {
+            for (_, when, _) in clearings(&bill, d, round2(m.quantity * m.unit_cost.unwrap_or_default()), true) {
                 crate::filings::ensure_unlocked(&st.db, ctx.id, when).await?;
             }
         }

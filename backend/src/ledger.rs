@@ -1585,7 +1585,7 @@ fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<Cost> {
 }
 
 /// A debit, or a credit when negative.
-fn signed(account: &str, amount: Decimal) -> PostLine {
+pub(crate) fn signed(account: &str, amount: Decimal) -> PostLine {
     if amount.is_sign_negative() { PostLine::credit(account, -amount) } else { PostLine::debit(account, amount) }
 }
 
@@ -1796,6 +1796,30 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     out
 }
 
+fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decimal {
+    if paid >= total { cost } else { round2(cost * paid / total) }
+}
+
+/// The cash-basis share of a receipt or landed cost. Use the same settled
+/// AED, clearing dates and cumulative rounding as the bill itself.
+pub(crate) fn cash_stock(e: &StoredExpense, cost: Decimal) -> Vec<(Date, Decimal)> {
+    let total = e.data.totals().total_aed;
+    if total <= Decimal::ZERO || e.imported.is_some() {
+        return Vec::new();
+    }
+    let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+    let mut out = Vec::new();
+    for m in bill_cash_money(e, total) {
+        paid += m.aed;
+        let through = paid_share(cost, paid, total);
+        if booked != through {
+            out.push((m.day, through - booked));
+            booked = through;
+        }
+    }
+    out
+}
+
 /// A bill on the cash basis: each payment recognises the same share of every line's cost, of the input VAT and of
 /// the self-assessed VAT, taken on what has been paid so far so the shares add up to the whole; the cent a share's
 /// rounding leaves goes to the largest cost, and the payment that settles the bill takes what is left of each.
@@ -1817,11 +1841,8 @@ fn cash_bill(
     let mut out = Vec::new();
     for BillMoney { day, aed, account, money, cleared, .. } in bill_cash_money(e, to_pay) {
         paid += aed;
-        let mut shares: Vec<Decimal> = parts
-            .iter()
-            .zip(&booked)
-            .map(|(c, done)| (if paid >= to_pay { c.total } else { round2(c.total * paid / to_pay) }) - done)
-            .collect();
+        let mut shares: Vec<Decimal> =
+            parts.iter().zip(&booked).map(|(c, done)| paid_share(c.total, paid, to_pay) - done).collect();
         let rest = aed - shares.iter().sum::<Decimal>();
         shares[largest] += rest;
         let mut lines: Vec<PostLine> =
