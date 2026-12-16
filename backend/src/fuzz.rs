@@ -381,7 +381,9 @@ mod bank {
 
     #[test]
     fn fuzz_bank_camt053() {
-        fuzz("bank camt053", seeds(&[CAMT]), DICT, nasty_texts(), 3000, target("camt053"));
+        let batch = CAMT.replace("</NtryDtls>", "<TxDtls><Refs><EndToEndId>R2</EndToEndId></Refs></TxDtls></NtryDtls>");
+        let mixed = CAMT.replace("</Stmt>", "</Stmt><Stmt><Acct><Ccy>USD</Ccy></Acct></Stmt>");
+        fuzz("bank camt053", seeds(&[CAMT, &batch, &mixed]), DICT, nasty_texts(), 3000, target("camt053"));
     }
 
     #[test]

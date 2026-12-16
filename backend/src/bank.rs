@@ -130,6 +130,9 @@ pub(crate) struct TxData {
     counterparty: Option<String>,
     balance: Option<Decimal>,
     links: Vec<Link>,
+    /// One statement movement combining multiple transactions. The user must allocate it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    aggregate: bool,
     /// Created from this receipt. Reset removes its payment but the invoice keeps its number.
     #[serde(skip_serializing_if = "Option::is_none")]
     created_invoice: Option<Uuid>,
@@ -1595,12 +1598,14 @@ fn dedupe_keys(salt: &str, lines: &[Line]) -> Vec<Vec<u8>> {
     lines
         .iter()
         .map(|l| {
+            let (description, reference) =
+                l.batch_identity.as_ref().map_or((&l.description, &l.reference), |(d, r)| (d, r));
             let base = format!(
                 "{}|{}|{}|{}",
                 l.date,
                 l.amount.normalize(),
-                l.description.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase(),
-                l.reference.as_deref().unwrap_or("")
+                description.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase(),
+                reference.as_deref().unwrap_or("")
             );
             let n = seen.entry(base.clone()).or_default();
             *n += 1;
@@ -1662,7 +1667,7 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
 
 fn line_json(l: &Line) -> Value {
     json!({ "date": l.date.to_string(), "amount": l.amount, "description": l.description, "reference": l.reference,
-            "counterparty": l.counterparty, "balance": l.balance })
+            "counterparty": l.counterparty, "balance": l.balance, "aggregate": l.batch_identity.is_some() })
 }
 
 async fn preview(
@@ -1774,6 +1779,7 @@ async fn insert_lines(
         let tid = Uuid::now_v7();
         let data = TxData {
             amount: round2(l.amount),
+            aggregate: l.batch_identity.is_some(),
             description: l.description.chars().take(1000).collect(),
             reference: l.reference.as_ref().map(|r| r.chars().take(200).collect()),
             counterparty: l.counterparty.as_ref().map(|c| c.chars().take(200).collect()),
@@ -2281,7 +2287,7 @@ async fn undo_import(
 fn tx_json(t: &Tx) -> Value {
     json!({
         "id": t.id, "account_id": t.account_id, "import_id": t.import_id, "date": t.date.to_string(),
-        "amount": t.data.amount, "description": t.data.description, "reference": t.data.reference,
+        "amount": t.data.amount, "description": t.data.description, "reference": t.data.reference, "aggregate": t.data.aggregate,
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
         "transfer_peer": t.data.transfer_peer,
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
@@ -2612,6 +2618,9 @@ fn suggest(
     (account, currency, code): (Uuid, &str, &str),
     book: &Book,
 ) -> Vec<Candidate> {
+    if d.aggregate {
+        return Vec::new();
+    }
     let text = d.text();
     let (flat, text_words) = (norm(&text), words(&text));
     let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
@@ -5433,7 +5442,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut open = load_txs(st, ctx, None, Some("unmatched")).await?;
     // A notified line waits for its statement line (`feed_import`): booked by a rule or a match before the statement
     // confirms it, a posting that never pairs would be booked twice. A person may still reconcile it at once.
-    open.retain(|t| !t.provisional);
+    open.retain(|t| !t.provisional && !t.data.aggregate);
     let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
     if open.is_empty() {
         return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
@@ -6421,6 +6430,7 @@ mod tests {
             date: day("2026-12-01"),
             amount: d("-5.00"),
             description: "COFFEE".into(),
+            batch_identity: None,
             reference: None,
             counterparty: None,
             balance: None,

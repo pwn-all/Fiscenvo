@@ -14,6 +14,10 @@ pub struct Line {
     pub reference: Option<String>,
     pub counterparty: Option<String>,
     pub balance: Option<Decimal>,
+    /// For an aggregate booking only, the text and reference previously used for duplicate
+    /// detection. Re-imports must still recognise the original statement.
+    #[serde(skip)]
+    pub(crate) batch_identity: Option<(String, Option<String>)>,
 }
 
 /// Which CSV column holds what (0-based), and how dates and numbers are written.
@@ -331,6 +335,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             reference: cell(row, m.reference).map(str::to_string),
             counterparty: cell(row, m.counterparty).map(str::to_string),
             balance: num(m.balance).flatten(),
+            batch_identity: None,
         });
     }
     m.date_format = format.into();
@@ -462,6 +467,7 @@ fn mt940_line(value: &str) -> Option<Line> {
         reference,
         counterparty: None,
         balance: None,
+        batch_identity: None,
     })
 }
 
@@ -478,6 +484,22 @@ fn path<'a, 'i>(n: Node<'a, 'i>, names: &[&str]) -> Option<Node<'a, 'i>> {
 
 fn text_at(n: Node<'_, '_>, names: &[&str]) -> Option<String> {
     path(n, names).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+fn remittance(tx: Node<'_, '_>) -> String {
+    let notes = path(tx, &["RmtInf"])
+        .into_iter()
+        .flat_map(|r| r.children())
+        .filter(|c| c.tag_name().name() == "Ustrd")
+        .filter_map(|c| c.text())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    [notes, text_at(tx, &["AddtlTxInf"]).unwrap_or_default()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn camt053(text: &str) -> Result<Parsed, String> {
@@ -525,40 +547,56 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 continue;
             };
             let value = if credit { value } else { -value };
-            let tx = path(entry, &["NtryDtls", "TxDtls"]);
+            let mut details = entry.children().filter(|n| n.tag_name().name() == "NtryDtls");
+            let transactions: Vec<_> =
+                details.clone().flat_map(|d| d.children()).filter(|n| n.tag_name().name() == "TxDtls").collect();
+            let batch = transactions.len() > 1
+                || details.any(|d| {
+                    text_at(d, &["Btch", "NbOfTxs"]).and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 1)
+                });
+            let tx = transactions.first().copied();
             let party_role = if value > Decimal::ZERO { "Dbtr" } else { "Cdtr" };
-            let counterparty = tx.and_then(|t| {
+            let counterparty = tx.filter(|_| !batch).and_then(|t| {
                 text_at(t, &["RltdPties", party_role, "Nm"])
                     .or_else(|| text_at(t, &["RltdPties", party_role, "Pty", "Nm"]))
             });
-            let unstructured: Vec<String> = tx
-                .and_then(|t| path(t, &["RmtInf"]))
-                .map(|r| {
-                    r.children()
-                        .filter(|c| c.tag_name().name() == "Ustrd")
-                        .filter_map(|c| c.text())
-                        .map(|t| t.trim().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let description = [
-                unstructured.join(" "),
-                tx.and_then(|t| text_at(t, &["AddtlTxInf"])).unwrap_or_default(),
-                text_at(entry, &["AddtlNtryInf"]).unwrap_or_default(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-            let reference = tx
-                .and_then(|t| text_at(t, &["Refs", "EndToEndId"]))
-                .filter(|r| r != "NOTPROVIDED")
-                .or_else(|| text_at(entry, &["AcctSvcrRef"]))
-                .or_else(|| text_at(entry, &["NtryRef"]));
+            let note = text_at(entry, &["AddtlNtryInf"]).unwrap_or_default();
+            let mut description = [tx.map(remittance).unwrap_or_default(), note.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let entry_ref = text_at(entry, &["AcctSvcrRef"]).or_else(|| text_at(entry, &["NtryRef"]));
+            let tx_ref = |t| text_at(t, &["Refs", "EndToEndId"]).filter(|r| r != "NOTPROVIDED");
+            let mut reference = tx.and_then(tx_ref).or_else(|| entry_ref.clone());
+            let batch_identity = if batch {
+                // A batch is one statement movement. Allocation of its individual transactions
+                // requires the member's confirmation, even when one reference matches exactly.
+                let old = (description, reference);
+                description = transactions
+                    .into_iter()
+                    .flat_map(|t| [tx_ref(t).unwrap_or_default(), remittance(t)])
+                    .chain([note])
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                reference = entry_ref;
+                Some(old)
+            } else {
+                None
+            };
             if let Some(b) = balance.as_mut() {
                 *b += value;
             }
-            out.lines.push(Line { date: day, amount: value, description, reference, counterparty, balance });
+            out.lines.push(Line {
+                date: day,
+                amount: value,
+                description,
+                reference,
+                counterparty,
+                balance,
+                batch_identity,
+            });
         }
     }
     Ok(out)
@@ -600,7 +638,15 @@ fn ofx(text: &str) -> Parsed {
         let description = [name.clone(), memo].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let reference =
             ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| ofx_field(block, "FITID"));
-        out.lines.push(Line { date: day, amount: value, description, reference, counterparty: name, balance: None });
+        out.lines.push(Line {
+            date: day,
+            amount: value,
+            description,
+            reference,
+            counterparty: name,
+            balance: None,
+            batch_identity: None,
+        });
     }
     out
 }
@@ -647,6 +693,7 @@ fn qif(text: &str) -> Parsed {
             reference: field(r, 'N'),
             counterparty: payee,
             balance: None,
+            batch_identity: None,
         });
     }
     out

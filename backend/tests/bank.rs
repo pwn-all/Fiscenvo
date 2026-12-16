@@ -1865,6 +1865,34 @@ async fn camt_cannot_mix_accounts_or_currencies() {
 }
 
 #[tokio::test]
+async fn camt_batch_is_left_for_manual_allocation() {
+    let Some((_, mut b, base, customer, acc)) = bank_fixture("camt-batch").await else { return };
+    let inv = issue(&mut b, &base, &customer).await;
+    let details = format!(
+        r#"<NtryDtls><TxDtls><Refs><EndToEndId>{}</EndToEndId></Refs></TxDtls>
+        <TxDtls><Refs><EndToEndId>OTHER</EndToEndId></Refs></TxDtls></NtryDtls>"#,
+        inv["number"].as_str().unwrap()
+    );
+    let xml = CAMT.replace("12.00", "1050.00").replace("DBIT", "CRDT").replace("</Ntry>", &(details + "</Ntry>"));
+    let bank = format!("{base}/bank");
+    let r = b.ok("POST", &format!("{bank}/accounts/{acc}/import"), Some(json!({"content":xml}))).await;
+    assert_eq!(r["imported"], 1);
+    assert_eq!(r["automation"]["invoices"], 0);
+    assert_eq!(
+        b.ok("POST", &format!("{bank}/accept-suggestions"), Some(json!({"account_id":acc}))).await["matched"],
+        0
+    );
+    let tx = b.ok("GET", &format!("{bank}/transactions?account_id={acc}"), None).await;
+    let line = &tx["items"][0];
+    assert_eq!(line["status"], "unmatched");
+    assert_eq!(line["reference"], "C1");
+    assert!(line["description"].as_str().unwrap().contains("OTHER"));
+    let manual = json!({"links":[{"kind":"invoice","id":inv["id"]}]});
+    let path = format!("{bank}/transactions/{}/match", line["id"].as_str().unwrap());
+    assert_eq!(b.ok("POST", &path, Some(manual)).await["status"], "matched");
+}
+
+#[tokio::test]
 async fn bank_claims_receipts_before_checking_other_matches() {
     let Some((db, mut ceo, base, customer, acc)) = bank_fixture("claims").await else { return };
     let lines =

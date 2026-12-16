@@ -290,6 +290,11 @@ async fn fuzz_api_imports() {
             json!({ "content": CAMT, "format": "camt053" }),
         ),
         (
+            "bank camt batch",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({ "content": CAMT.replace("</Ntry>", "<NtryDtls><TxDtls/><TxDtls/></NtryDtls></Ntry>"), "format": "camt053" }),
+        ),
+        (
             "payroll",
             format!("{base}/payroll/import"),
             json!({ "month": "2026-11", "dry_run": true, "create_unknown": true, "rows": [row] }),
