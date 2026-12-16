@@ -882,12 +882,12 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
 // Profitability
 // ---------------------------------------------------------------------------
 
-/// An invoice line of the project: AED net (signed: credit notes negative), the same in the
-/// document currency, and whether the document is issued (else a draft).
+/// Project share of an invoice net, signed for credit notes. Both AED and the project currency
+/// when the latter can be valued.
 #[derive(Clone, Copy, Debug)]
 pub struct Billed {
     pub aed: Decimal,
-    pub amount: Decimal,
+    pub amount: Option<Decimal>,
     pub issued: bool,
 }
 
@@ -957,8 +957,56 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
         used_amount,
         hours_used_percent: percent(all_hours, p.budget_hours),
         amount_used_percent: used_amount.and_then(|u| percent(u, p.budget_amount)),
-        fee_remaining: p.fixed_fee.map(|f| (f - billed.iter().map(|b| b.amount).sum::<Decimal>()).max(Decimal::ZERO)),
+        fee_remaining: p.fixed_fee.and_then(|f| {
+            let used: Decimal = billed.iter().map(|b| b.amount).sum::<Option<_>>()?;
+            Some((f - used).max(Decimal::ZERO))
+        }),
     }
+}
+
+/// IFRS 15.47, 81 and VAT Decree-Law Arts. 39, 69. Include untagged work in the weights.
+fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Option<Billed> {
+    let input = &s.doc.input;
+    if input.kind == "self_billed"
+        || input.agent()
+        || s.doc.deemed
+        || !input.lines.iter().any(|l| l.project_id == Some(p.id))
+    {
+        return None;
+    }
+    let t = s.doc.totals();
+    let mut groups: Vec<(Option<Uuid>, Decimal)> = Vec::new();
+    let mut net = t.tax_exclusive - t.margin_vat - t.on_behalf;
+    for (line, lt) in input.lines.iter().zip(&t.lines) {
+        if line.asset_id.is_some() || line.retention || line.retention_of.is_some() {
+            net -= lt.net;
+            continue;
+        }
+        if line.deposit_id.is_some() {
+            continue;
+        }
+        if let Some((_, weight)) = groups.iter_mut().find(|(id, _)| *id == line.project_id) {
+            *weight += lt.net;
+        } else {
+            groups.push((line.project_id, lt.net));
+        }
+    }
+    let share = |total| {
+        crate::ledger::apportion_by(total, &groups, || None)
+            .into_iter()
+            .find(|(id, _)| *id == Some(p.id))
+            .map(|(_, amount)| amount)
+    };
+    let sign = if input.credit() { -Decimal::ONE } else { Decimal::ONE };
+    let aed = sign * share(s.doc.revenue_aed())?;
+    let amount = if p.data.currency == "AED" {
+        Some(aed)
+    } else if input.currency == p.data.currency {
+        share(net).map(|amount| sign * amount)
+    } else {
+        fx.and_then(|rate| aed.checked_div(rate)).map(round2)
+    };
+    Some(Billed { aed, amount, issued: s.issued() })
 }
 
 /// Everything profitability needs, loaded once for all projects.
@@ -992,24 +1040,9 @@ impl Book {
             .flat_map(|e| self.billed_expenses.shares(e, p.id))
             .map(|share| Cost { aed: share.net, billed: share.invoice_id.is_some() })
             .collect();
-        let billed: Vec<Billed> = self
-            .invoices
-            .iter()
-            .flat_map(|s| {
-                let sign = if s.kind == "credit_note" { -Decimal::ONE } else { Decimal::ONE };
-                let t = s.doc.totals();
-                s.doc
-                    .input
-                    .lines
-                    .iter()
-                    .zip(t.lines)
-                    .filter(|(l, _)| l.project_id == Some(p.id))
-                    .map(move |(_, lt)| Billed { aed: sign * lt.net_aed, amount: sign * lt.net, issued: s.issued() })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
         let fx =
             if p.data.currency == "AED" { Some(Decimal::ONE) } else { rates.get(&p.data.currency).map(|q| q.rate) };
+        let billed: Vec<Billed> = self.invoices.iter().filter_map(|s| billed_share(s, p, fx)).collect();
         figures(&p.data, &entries, &costs, &billed, fx)
     }
 }
@@ -1963,9 +1996,9 @@ mod tests {
         p.budget_amount = Some(d("5000"));
         let costs = [Cost { aed: d("300"), billed: true }, Cost { aed: d("200"), billed: false }];
         let billed = [
-            Billed { aed: d("1100"), amount: d("1100"), issued: true },
-            Billed { aed: d("-100"), amount: d("-100"), issued: true },
-            Billed { aed: d("600"), amount: d("600"), issued: false },
+            Billed { aed: d("1100"), amount: Some(d("1100")), issued: true },
+            Billed { aed: d("-100"), amount: Some(d("-100")), issued: true },
+            Billed { aed: d("600"), amount: Some(d("600")), issued: false },
         ];
         let f = figures(&p, &refs, &costs, &billed, Some(Decimal::ONE));
         assert_eq!((f.hours, f.billable_hours, f.unbilled_hours), (d("4.5"), d("3.5"), d("1.5")));

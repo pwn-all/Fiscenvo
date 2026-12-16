@@ -166,7 +166,7 @@
 					{/if}
 				</div>
 			{/if}
-			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: money(p.figures.fee_remaining, p.currency) })}</p>{/if}
+			{#if p.fixed_fee}<p class="small">{t('pj.fee_remaining', { amount: p.figures.fee_remaining === null ? '—' : money(p.figures.fee_remaining, p.currency) })}</p>{/if}
 		</section>
 
 		{#key p.updated_at}<CustomValues {cid} object="project" id={p.id} values={p.custom_fields} />{/key}

@@ -1341,15 +1341,24 @@ fn revenue_groups(s: &Stored, t: &crate::calc::Totals) -> Vec<(Group, Decimal)> 
 /// line in proportion, IFRS 15.81). One group, or weights cancelling out: all of it in one, sales without dimensions
 /// when there is none, so a document of earlier days posts as it always did.
 fn apportion(total: Decimal, groups: &[(Group, Decimal)]) -> Vec<(Group, Decimal)> {
+    apportion_by(total, groups, || (acct::SALES.into(), Dims::new()))
+}
+
+/// Share the same invoice net by account, dimension or project.
+pub(crate) fn apportion_by<K: Clone>(
+    total: Decimal,
+    groups: &[(K, Decimal)],
+    unassigned: impl FnOnce() -> K,
+) -> Vec<(K, Decimal)> {
     let weight: Decimal = groups.iter().map(|g| g.1).sum();
     if groups.len() < 2 || weight.is_zero() {
         let key = match groups {
             [one] => one.0.clone(),
-            _ => (acct::SALES.into(), Dims::new()),
+            _ => unassigned(),
         };
         return vec![(key, total)];
     }
-    let mut out: Vec<(Group, Decimal)> = groups.iter().map(|(k, w)| (k.clone(), round2(total * w / weight))).collect();
+    let mut out: Vec<(K, Decimal)> = groups.iter().map(|(k, w)| (k.clone(), round2(total * w / weight))).collect();
     let largest = (0..groups.len()).max_by_key(|&i| groups[i].1.abs()).unwrap_or(0);
     let rest = total - out.iter().map(|x| x.1).sum::<Decimal>();
     out[largest].1 += rest;

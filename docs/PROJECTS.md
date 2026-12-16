@@ -97,7 +97,14 @@ All amounts in AED, net of VAT, except where noted.
 | `margin` | `revenue − expenses − time_cost` (`margin_percent` of revenue) |
 | `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies |
 | `hours_used_percent`, `amount_used_percent` | budget burn |
-| `fee_remaining` | fixed fee minus project lines invoiced so far, drafts included (project currency) |
+| `fee_remaining` | fixed fee minus the project's share of invoiced work, drafts included (project currency) |
+
+Revenue and drafts include document discounts and charges in proportion to each project's net lines,
+including unassigned lines in the allocation (IFRS 15.47, 81 and VAT Decree-Law Art. 39). Charges for
+third parties are excluded. The AED figures use the invoice's booked exchange rate (VAT Decree-Law
+Art. 69). For the remaining fee, a matching invoice currency needs no conversion. Other currencies
+use the booked AED amount and the same project rate as `used_amount`. Without that rate the remaining
+fee is unavailable.
 
 ## R&D projects
 

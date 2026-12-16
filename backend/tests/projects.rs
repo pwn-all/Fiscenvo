@@ -345,6 +345,33 @@ async fn invoicing_minutes_matches_the_recorded_value_to_the_fils() {
     }
 }
 
+#[tokio::test]
+async fn project_revenue_and_fixed_fee_use_discounted_converted_totals() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let project = ceo
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({
+                "name":"Advisory", "customer_id":customer, "billing":"fixed_fee", "fixed_fee":"1000"
+            })),
+        )
+        .await;
+    let url = format!("{base}/projects/{}", project["id"].as_str().unwrap());
+    let bill = json!({ "kind":"invoice", "customer_id":customer, "issue_date":"2026-03-08",
+        "currency":"USD", "exchange_rate":"3.67", "payment_means":"30", "transaction_flags":"00000000",
+        "lines":[{"project_id":project["id"], "description":"Advice","item_type":"S","quantity":"1","unit_code":"HUR","unit_price":"100","tax_category":"S"}],
+        "adjustments":[{"reason":"Discount","amount":"10","tax_category":"S"}] });
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(bill)).await;
+    let detail = ceo.ok("GET", &url, None).await;
+    assert_eq!(detail["figures"]["draft"], "330.30");
+    assert_eq!(detail["figures"]["fee_remaining"], "669.70");
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let issued = ceo.ok("GET", &url, None).await;
+    assert_eq!(issued["figures"]["revenue"], "330.30");
+    assert_eq!(issued["figures"]["fee_remaining"], "669.70");
+}
+
 /// Exempt projects invoice with their exemption reason, the domestic reverse charge is refused, a supplier
 /// credit note or a repeated id is never billed, a refused invoice leaves no draft behind, and time billed
 /// while it is being edited or deleted stays as billed.
