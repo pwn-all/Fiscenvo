@@ -498,8 +498,26 @@ async fn read_with_ai(
     let prompt = Part::Text("Extract the contract's key terms.".into());
     let raw =
         ai::json_call(&st, &ctx, &settings, "contract_read", READ_SYSTEM, vec![part, prompt], read_schema()).await?;
+    // The provider may take minutes. Lock only now and merge into the latest terms, leaving
+    // the expiry, notice and reminder columns entirely under the control of the editor.
+    let mut tx = ctx.begin(&st.db).await?;
+    let data: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM contracts WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    c.data = open_doc(&ctx.dek, "contracts", id, &data)?;
     c.data.suggestion = Some(sanitize(&raw));
-    save(&st, &ctx, &c).await?;
+    sqlx::query("UPDATE contracts SET data = $3, updated_at = clock_timestamp() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "contracts", id, &c.data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "contract.read_by_ai", json!({ "contract_id": id })).await;
     Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))
 }

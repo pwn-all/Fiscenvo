@@ -151,7 +151,9 @@ unless its draft names a contract; keep the value current after a change of the 
 **AI reading** (`POST /contracts/:id/read`, AI switched on and configured) sends the file to the
 company's AI provider and stores the result as a `suggestion` only. AI output is untrusted: values are
 kept only when well formed (valid dates, non-negative decimals, ISO currency, known renewal). The terms
-change only when a person saves them (`PUT`), which also clears the suggestion. Audited as
+change only when a person saves them (`PUT`), which also clears the suggestion. If someone edits
+the contract while extraction runs, the suggestion attaches to the latest terms and preserves
+those edits and the reminder schedule. Audited as
 `contract.read_by_ai`.
 
 ## Bank payment justification
