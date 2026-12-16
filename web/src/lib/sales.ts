@@ -73,6 +73,7 @@ export type Subscription = {
 };
 export type Recurring = RecurringSummary & {
 	subscription?: Subscription;
+	ends?: string | null;
 	mrr?: string;
 	template: InvoiceInput;
 	start_date: string;

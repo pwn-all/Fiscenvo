@@ -10,7 +10,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 
 	type Month = { month: string; mrr: string; arr: string; new: string; expansion: string; contraction: string; churn: string; active: number };
-	type Sub = { id: string; name: string; plan: string; mrr: string; cancelled_on: string | null };
+	type Sub = { id: string; name: string; plan: string; mrr: string; ends: string | null };
 	const cid = $derived(page.params.cid!);
 	const now = new Date();
 	const ym = (d: Date) => d.toISOString().slice(0, 7);
@@ -108,7 +108,7 @@
 					<li class="list-item row between wrap">
 						<a href="/c/{cid}/recurring/{s.id}" class="stack tight"><span class="strong">{s.name}</span><span class="small muted">{s.plan}</span></a>
 						<span class="row">
-							{#if s.cancelled_on}<span class="badge warn">{t('sub.ends', { date: date(s.cancelled_on) })}</span>{/if}
+							{#if s.ends}<span class="badge warn">{t('sub.ends', { date: date(s.ends) })}</span>{/if}
 							<span class="num">{money(s.mrr)}</span>
 						</span>
 					</li>

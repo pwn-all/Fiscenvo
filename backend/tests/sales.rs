@@ -1557,6 +1557,35 @@ async fn stale_edits_cannot_restart_a_cancelled_subscription() {
     assert_eq!(detail["history"], json!([]));
 }
 
+#[tokio::test]
+async fn fixed_term_revenue_ends_after_the_last_service_period() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("fixedterm").await else { return };
+    let start = month_start(4);
+    let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), start, Some(3)).await;
+    let from = &start.to_string()[..7];
+    let to = &month_start(0).to_string()[..7];
+    let path = format!("{base}/recurring/{id}");
+    let report = format!("{base}/reports/mrr?from={from}&to={to}");
+    for max_runs in [true, false] {
+        let detail = ceo.ok("GET", &path, None).await;
+        let data = ceo.ok("GET", &report, None).await;
+        let m = &data["months"];
+        assert_eq!(m[2]["mrr"], "100.00", "the entire final period counts");
+        assert_eq!(m[3]["churn"], "100.00", "{data}");
+        assert_eq!(m[4]["active"], 0);
+        for amount in [&m[4]["mrr"], &m[4]["arr"], &data["subscriptions"][0]["mrr"], &detail["mrr"]] {
+            assert!(dec(amount).is_zero());
+        }
+        assert_eq!(detail["subscription"]["changes"].as_array().unwrap().len(), 1);
+        if max_runs {
+            let mut by_date = detail;
+            by_date["max_runs"] = Value::Null;
+            by_date["end_date"] = json!(month_start(2).to_string());
+            ceo.ok("PUT", &path, Some(by_date)).await;
+        }
+    }
+}
+
 /// The invoice the run of `day` made.
 async fn run_invoice(ceo: &mut Browser, base: &str, id: &str, day: time::Date) -> Value {
     let detail = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;

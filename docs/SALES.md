@@ -191,7 +191,11 @@ of a month): its start (new), each change of plan and its cancellation.
   cannot remove the cancellation or move the last run past it. Existing invoices stay as issued.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each
   month's end, the active subscriptions, and what moved MRR in the month: new, expansion, contraction, churn. A
-  cancellation effective 1 April shows in April.
+  cancellation effective 1 April shows in April. A fixed term ends after the final run's service period.
+  For example, a monthly plan starting on 1 January for three runs (or with 1 March as the last run
+  date) counts through March and shows churn on 1 April. An earlier cancellation takes precedence.
+  The detail, report and portal use `ends` for the first day without service. This does not change
+  invoices or the VAT date of supply (VAT Decree-Law Art. 26(1)).
 - The customer portal lists the customer's subscriptions (plan, amount, how often, next invoice or the day it ends);
   one cancelled with effect from today or earlier is no longer listed.
 

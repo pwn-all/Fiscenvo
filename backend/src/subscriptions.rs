@@ -195,7 +195,8 @@ async fn change(
             invoices::today()
         }),
     };
-    if v::parse_date(&d.start_date).is_some_and(|s| date < s) {
+    let ended = d.service_end().is_some_and(|end| date >= end);
+    if v::parse_date(&d.start_date).is_some_and(|s| date < s) || (ended && !req.prorate) {
         e.add("date", "out_of_range");
     }
     e.finish()?;
@@ -219,6 +220,9 @@ async fn change(
         }
         let next = r.next_run == Some(period.0);
         let parts = differences(&r.data.template, &d.template, date, period, next);
+        if ended {
+            return Err(unavailable_period(&parts));
+        }
         if next {
             if sub.pending_on.as_deref().and_then(v::parse_date) != Some(period.0) {
                 sub.pending.clear();
@@ -301,6 +305,14 @@ fn differences(
     parts
 }
 
+fn unavailable_period(parts: &[Adjustment]) -> AppError {
+    if parts.iter().any(|a| !a.charge) {
+        AppError::conflict("nothing_to_credit", "This period has no eligible issued invoice to credit")
+    } else {
+        AppError::field("date", "out_of_range")
+    }
+}
+
 /// Increases and decreases need separate documents (VAT Decree-Law Art. 62).
 /// Save both with the plan so a failed credit cannot leave a stray invoice.
 async fn prorated(
@@ -313,13 +325,7 @@ async fn prorated(
     start: Date,
 ) -> AppResult<Vec<Uuid>> {
     let credit = parts.iter().any(|a| !a.charge);
-    let unavailable = || {
-        if credit {
-            AppError::conflict("nothing_to_credit", "This period has no eligible issued invoice to credit")
-        } else {
-            AppError::field("date", "out_of_range")
-        }
-    };
+    let unavailable = || unavailable_period(&parts);
     let invoice = crate::sales::period_invoice(tx, ctx, id, start).await?.ok_or_else(unavailable)?;
     let orig = invoices::load_in(tx, ctx, invoice).await?;
     if (credit && !orig.issued())
@@ -411,12 +417,17 @@ async fn cancel(
     let start = v::parse_date(&d.start_date);
     match date {
         None => e.add("date", "invalid_date"),
-        Some(x) if start.is_some_and(|s| x <= s) => e.add("date", "out_of_range"),
+        Some(x) if start.is_some_and(|s| x <= s) || d.service_end().is_some_and(|end| x > end) => {
+            e.add("date", "out_of_range")
+        }
         _ => {}
     }
     e.finish()?;
     let date = date.expect("validated");
-    d.end_date = Some((date - Duration::DAY).to_string());
+    let last = date - Duration::DAY;
+    if d.end_date.as_deref().and_then(v::parse_date).is_none_or(|end| end > last) {
+        d.end_date = Some(last.to_string());
+    }
     sub.cancelled_on = Some(date.to_string());
     sub.cancel_reason = req.reason.clone();
     sub.record(date, Decimal::ZERO, req.reason, None);
@@ -455,13 +466,15 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
         return Err(AppError::field("from", "out_of_range"));
     }
     let all = crate::sales::subscriptions(&st, &ctx).await?;
-    let subs: Vec<&Subscription> = all.iter().map(|(_, _, s)| s).collect();
+    let subs: Vec<&Subscription> = all.iter().map(|p| &p.plan).collect();
     let rows = months(&subs, from, to);
     let Some(format) = q.format else {
         let list: Vec<Value> = all
             .iter()
-            .map(|(id, name, s)| {
-                json!({ "id": id, "name": name, "plan": s.plan, "mrr": s.mrr_on(invoices::today()),
+            .map(|p| {
+                let s = &p.plan;
+                json!({ "id": p.id, "name": p.name, "plan": s.plan, "mrr": s.mrr_on(invoices::today()),
+                                         "ends": p.ends.map(|d| d.to_string()),
                                          "cancelled_on": s.cancelled_on, "changes": s.changes })
             })
             .collect();

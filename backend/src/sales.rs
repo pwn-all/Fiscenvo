@@ -1693,6 +1693,18 @@ pub struct RecurringData {
     pub subscription: Option<crate::subscriptions::Subscription>,
 }
 
+impl RecurringData {
+    /// First day without service. The schedule's end date limits run dates, so the final run still
+    /// covers its full period. Cancellation can cut the service short.
+    pub(crate) fn service_end(&self) -> Option<Date> {
+        let start = v::parse_date(&self.start_date)?;
+        let by_count = self.max_runs.and_then(|n| run_date(start, &self.frequency, self.interval, n));
+        let by_date =
+            self.end_date.as_deref().and_then(v::parse_date).and_then(|date| period_end(self, date)?.next_day());
+        [self.cancellation(), by_count, by_date].into_iter().flatten().min()
+    }
+}
+
 /// What a schedule makes: `recurring.kind`, plaintext so each area lists its own.
 pub const KINDS: [&str; 3] = ["invoice", "bill", "journal"];
 
@@ -2075,20 +2087,34 @@ pub(crate) async fn period_invoice(
     .await?)
 }
 
-/// Every subscription: its schedule, the schedule's name and its plan and log.
-pub(crate) async fn subscriptions(
-    st: &AppState,
-    ctx: &CompanyCtx,
-) -> AppResult<Vec<(Uuid, String, crate::subscriptions::Subscription)>> {
+/// The log used for reporting includes the end of a fixed term, without recording a cancellation
+/// in the stored plan or erasing history there when the term is edited.
+pub(crate) struct PlanReport {
+    pub id: Uuid,
+    pub name: String,
+    pub plan: crate::subscriptions::Subscription,
+    pub ends: Option<Date>,
+}
+
+pub(crate) async fn subscriptions(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<PlanReport>> {
     Ok(load_recurring(st, ctx, None, "invoice")
         .await?
         .into_iter()
-        .filter_map(|r| Some((r.id, r.data.name.clone(), r.data.subscription?)))
+        .filter_map(|r| {
+            let ends = r.data.service_end();
+            let mut plan = r.data.subscription?;
+            if let Some(end) = ends {
+                plan.changes
+                    .retain(|c| v::parse_date(&c.date).is_some_and(|d| d < end || (d == end && c.mrr.is_zero())));
+                plan.record(end, Decimal::ZERO, None, None);
+            }
+            Some(PlanReport { id: r.id, name: r.data.name, plan, ends })
+        })
         .collect())
 }
 
 /// The customer portal's list of a company's subscriptions: per customer, the plan, the amount and how often, the next
-/// run, and the day a cancelled one ends.
+/// run, and the first day without service.
 pub(crate) async fn portal_subscriptions(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Value)>> {
     let today = invoices::today();
     Ok(load_recurring(st, ctx, None, "invoice")
@@ -2096,8 +2122,8 @@ pub(crate) async fn portal_subscriptions(st: &AppState, ctx: &CompanyCtx) -> App
         .into_iter()
         .filter_map(|r| {
             let s = r.data.subscription.as_ref()?;
-            // A subscription cancelled with effect from today or earlier is over: the portal lists the live ones.
-            if s.cancelled_on.as_deref().and_then(v::parse_date).is_some_and(|d| d <= today) {
+            let ends = r.data.service_end();
+            if ends.is_some_and(|d| d <= today) {
                 return None;
             }
             let t = &r.data.template;
@@ -2105,7 +2131,7 @@ pub(crate) async fn portal_subscriptions(st: &AppState, ctx: &CompanyCtx) -> App
             let total = calc::compute_doc(&t.lines, &t.adjustments, &[], fx).tax_inclusive;
             let row = json!({ "plan": s.plan, "currency": t.currency, "amount": total, "frequency": r.data.frequency,
                               "interval": r.data.interval, "next_run": r.next_run.filter(|_| !r.paused).map(|d| d.to_string()),
-                              "ends": s.cancelled_on });
+                              "ends": ends.map(|d| d.to_string()) });
             Some((t.customer_id?, row))
         })
         .collect())
@@ -2273,7 +2299,10 @@ async fn recurring_detail(st: &AppState, ctx: &CompanyCtx, id: Uuid, kind: &str)
     out["history"] = json!(history);
     if let Some(s) = &r.data.subscription {
         out["subscription"] = json!(s);
-        out["mrr"] = json!(s.mrr_on(invoices::today()));
+        let ends = r.data.service_end();
+        let today = invoices::today();
+        out["ends"] = json!(ends.map(|d| d.to_string()));
+        out["mrr"] = json!(if ends.is_some_and(|d| d <= today) { Decimal::ZERO } else { s.mrr_on(today) });
     }
     Ok(out)
 }
