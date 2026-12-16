@@ -1879,11 +1879,13 @@ What filed returns and submitted disclosures assessed, payments, penalties, cred
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/tax-account` | – | all (Tax) | `TaxAccount` |
-| POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
+| POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, arose_on?, authority_decision?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
 | DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first) |
 
 `entry`: `payment` and `penalty` (on a return filed here, `period_start`, or a submitted disclosure, `disclosure_id`:
-`422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app; `origin_end` required),
+`422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app, `origin_end` required).
+For an opening credit that arose late, supply `arose_on` no later than `on_date`. It is required for
+`authority_decision: true`. Keep the decision or evidence for the application deadline. Other entries include
 `offset` (credit the FTA used outside the app) and `refund_requested` (`422 amount: above_available_credit`),
 `refund_decided` (`refund_id`, the approved amount, 0 for a refusal; `409 already_decided`, `422 amount:
 above_requested | below_paid`: less than its payments already recorded), `refund_paid` (`refund_id`; `422 amount:
@@ -1907,15 +1909,17 @@ type TaxAccount = {
                  settled_on: string | null; state: "paid" | "unpaid" | "overdue" }[];
   lots: { id: string; kind: string; source: "return" | "disclosure" | "opening" | "overpayment";
           period_start: string | null; origin_end: string; amount: string; offset: string; refunded: string;
-          remaining: string; lapsed: string; expires_on: string;   // five years after origin_end
+          remaining: string; lapsed: string; expires_on: string; refund_by: string;   // offsets and applications respectively
           state: "available" | "expiring" | "lapsed" | "used" }[];
   refunds: { id: string; kind: string; amount: string; submitted_on: string; reference: string | null;
              decided_on: string | null; approved: string | null; paid: string; paid_on: string | null;
              status: "submitted" | "decided" | "paid" }[];
   entries: { id: string; kind: string; period_start: string | null; disclosure_id: string | null; entry: string;
-             amount: string; on_date: string; due_on: string | null; origin_end: string | null; refund_id: string | null;
+             amount: string; on_date: string; due_on: string | null; origin_end: string | null; arose_on: string | null;
+             authority_decision: boolean; refund_id: string | null;
              reference: string | null; bank_tx_id: string | null }[];
-  available: { vat: string; excise: string; ct: string };   // credit usable today
+  available: { vat: string; excise: string; ct: string };   // credit usable today for offsets
+  refundable: { vat: string; excise: string; ct: string };   // includes any refund-only amount
   outstanding: { vat: string; excise: string; ct: string };
 };
 ```

@@ -3655,3 +3655,39 @@ async fn an_assessment_received_after_the_submission() {
     let again = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-11" }))).await;
     assert_eq!(code(again).0, StatusCode::CONFLICT);
 }
+
+fn vat_entry(entry: &str, amount: &str, day: &str) -> Value {
+    json!({ "entry": entry, "kind": "vat", "amount": amount, "on_date": day })
+}
+
+#[tokio::test]
+async fn transitional_and_late_credit_claims_keep_their_own_deadlines() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let entries = format!("{base}/tax-account/entries");
+    let mut held = vat_entry("opening", "20000", "2020-12-31");
+    held["origin_end"] = json!("2020-12-31");
+    let mut invalid = held.clone();
+    invalid["authority_decision"] = json!(true);
+    let response = b.call("POST", &entries, Some(invalid)).await;
+    assert_eq!(refused(response, "arose_on").1.as_deref(), Some("required"));
+    b.ok("POST", &entries, Some(held)).await;
+    let a = b.ok("POST", &entries, Some(vat_entry("refund_requested", "20000", "2026-06-01"))).await;
+    assert_eq!(a["lots"][0]["expires_on"], "2026-12-31");
+    assert_eq!(a["lots"][0]["refunded"], "20000.00");
+
+    for (arose, decision, deadline) in [
+        ("2026-10-02", true, "2026-12-31"),
+        ("2026-10-03", true, "2027-10-03"),
+        ("2026-11-20", true, "2027-11-20"),
+        ("2026-11-20", false, "2027-02-18"),
+    ] {
+        let mut opening = vat_entry("opening", "500", "2026-11-20");
+        opening["origin_end"] = json!("2021-12-31");
+        opening["arose_on"] = json!(arose);
+        opening["authority_decision"] = json!(decision);
+        let a = b.ok("POST", &entries, Some(opening)).await;
+        let lot = a["lots"].as_array().unwrap().last().unwrap();
+        assert_eq!(lot["expires_on"], "2026-12-31");
+        assert_eq!(lot["refund_by"], deadline);
+    }
+}

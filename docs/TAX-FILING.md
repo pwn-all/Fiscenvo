@@ -1225,8 +1225,8 @@ thresholds](#registration-thresholds) and the Exempt Person's application date e
 from `POST /automation/run` (they read sealed figures).
 
 The Tax page also shows **notices**:
-- refund applications for VAT credits older than 5 years must be made by **31 Dec 2026** (Federal
-  Decree-Law 16/2025, Art. 74);
+- the transitional deadline for using or claiming older tax credits is **31 Dec 2026** (Federal
+  Decree-Law 17/2025 Art. 3). Check the individual credit if it arose late,
 - returns filed but unpaid, credits lapsing within 90 days, voluntary disclosures due, the registration thresholds
   and the Exempt Person's application date;
 - the deadline to appoint an e-invoicing ASP;
@@ -1252,6 +1252,12 @@ them without the company key; they carry identifiers and FTA references only.
   before the app are credits, usable until five years after the end of the period they arose in (Art. 74(3) as
   amended by Federal Decree-Law 16/2025): a credit of the quarter ending 31 March 2026 is usable on 31 March 2031 and
   lapsed on 1 April 2031 (a period ending 29 February runs to 28 February).
+  Credits still held by the FTA whose five years ended before or during 2026 can be used or claimed up to
+  31 December 2026 under the transitional provision (Federal Decree-Law 17/2025 Art. 3). If a credit arose
+  during the final 90 days of its five years or later, the **refund application** has a separate deadline
+  (Tax Procedures Law Art. 38(2)–(4)). Count one year from the day the credit arose from an FTA decision,
+  or 90 days for other credits. The longer refund window does not extend offsets. Enter the actual date
+  when bringing forward a late credit. The day you transfer the balance to Fiscenvo does not extend it.
 - **The FTA's offsets.** The FTA uses credits against payable tax and penalties of the same tax (Art. 74(2)): the account
   offsets the oldest usable credit against the oldest liability as soon as both exist. An offset the FTA made against
   something outside the app is recorded as *credit used elsewhere*.

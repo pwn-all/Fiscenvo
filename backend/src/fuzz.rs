@@ -2662,6 +2662,8 @@ mod stripe_balance {
                     on_date: day(&mut rng),
                     due_on: (rng.below(2) == 0).then(|| day(&mut rng)),
                     origin_end: (rng.below(2) == 0).then(|| day(&mut rng)),
+                    arose_on: (rng.below(2) == 0).then(|| day(&mut rng)),
+                    authority_decision: rng.below(2) == 0,
                     refund_id: (rng.below(2) == 0).then(|| *rng.pick(&ids)),
                     reference: Some(rng.text(20)),
                     bank_tx_id: None,

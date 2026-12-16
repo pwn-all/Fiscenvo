@@ -1075,6 +1075,7 @@ export type CreditLot = {
 	remaining: string;
 	lapsed: string;
 	expires_on: string;
+	refund_by?: string;
 	state: 'available' | 'expiring' | 'lapsed' | 'used';
 };
 export type TaxRefund = {
@@ -1107,6 +1108,7 @@ export type TaxAccount = {
 	refunds: TaxRefund[];
 	entries: TaxEntry[];
 	available: Record<TaxKind, string>;
+	refundable?: Record<TaxKind, string>;
 	outstanding: Record<TaxKind, string>;
 };
 

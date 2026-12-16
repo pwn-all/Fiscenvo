@@ -313,9 +313,9 @@ pub fn credit_lapses(
     (
         format!("Tax credit lapses on {expires} / انقضاء مدة سريان الائتمان الضريبي"),
         format!(
-            "AED {remaining} of credit from the {en} for the period ending {period} can be refunded or used until {expires}; \
-             after that day the right to it lapses. Apply for a refund on EmaraTax before then.\n\n\
-             يمكن استرداد أو استخدام رصيد بقيمة {remaining} درهم إماراتي من {ar} للفترة المنتهية في {period} حتى {expires}؛ وبعد ذلك التاريخ يسقط الحق في ذلك. تقدم بطلب استرداد المبلغ على EmaraTax قبل ذلك التاريخ.",
+            "AED {remaining} of credit from the {en} for the period ending {period} can be claimed for refund until {expires}. \
+             After that day the right to it lapses. Apply for a refund on EmaraTax before then.\n\n\
+             يمكن طلب استرداد رصيد بقيمة {remaining} درهم إماراتي من {ar} للفترة المنتهية في {period} حتى {expires}؛ وبعد ذلك التاريخ يسقط الحق في ذلك. تقدم بطلب استرداد المبلغ على EmaraTax قبل ذلك التاريخ.",
             period = origin_end
         ),
     )

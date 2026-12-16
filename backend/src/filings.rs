@@ -4765,7 +4765,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     let today = today();
     let mut notices = Vec::new();
     let date = |y, m, d| Date::from_calendar_date(y, m, d).expect("valid");
-    // Federal Decree-Law 16/2025: refunds of credits older than 5 years must be requested by this date.
+    // Federal Decree-Law 17/2025 Art. 3. Individual deadlines can be later (Tax Procedures Law Art. 38).
     if today <= date(2026, Month::December, 31) {
         notices.push(json!({ "code": "vat_credit_refund_deadline", "date": "2026-12-31" }));
     }

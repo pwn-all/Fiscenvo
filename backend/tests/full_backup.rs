@@ -1529,3 +1529,30 @@ async fn a_restored_members_own_return_closes_its_days_only() {
         assert!(!locked(time::macros::date!(2026 - 11 - 15)).await.unwrap(), "{base}: the group's days");
     }
 }
+
+#[tokio::test]
+async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db, test_config(url))));
+    b.register("Aisha", &format!("refund-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let company = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
+    let entries = format!("{company}/tax-account/entries");
+    let opening = json!({"entry":"opening","kind":"vat","on_date":"2026-11-20","amount":"500",
+        "origin_end":"2021-12-31","arose_on":"2026-11-20","authority_decision":true});
+    b.ok("POST", &entries, Some(opening)).await;
+    let request = json!({"entry":"refund_requested","kind":"vat","on_date":"2026-11-21","amount":"250"});
+    let id = b.ok("POST", &entries, Some(request)).await["refunds"][0]["id"].clone();
+    let paid = json!({"entry":"refund_paid","kind":"vat","on_date":"2026-11-22","amount":"250","refund_id":id});
+    b.ok("POST", &entries, Some(paid)).await;
+    let target = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Restored LLC") }))).await;
+    let target = format!("/api/companies/{}", target["company"]["id"].as_str().unwrap());
+    let parts: Vec<_> = export(&mut b, &company, 1).await.into_iter().map(|(_, b)| b).collect();
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    let acc = b.ok("GET", &format!("{target}/tax-account"), None).await;
+    assert_ne!(acc["refunds"][0]["id"], id);
+    assert_eq!(acc["refunds"][0]["status"], "paid");
+    assert_eq!(acc["lots"][0]["refund_by"], "2027-11-20");
+    assert_eq!(acc["lots"][0]["remaining"], "250.00");
+}

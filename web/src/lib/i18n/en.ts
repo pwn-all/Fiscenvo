@@ -883,7 +883,7 @@ export const en = {
 	'dl.title': 'Upcoming deadlines',
 	'dl.setup': 'Set up tax calendar',
 	'dl.none': 'Nothing due right now.',
-	'notice.vat_credit_refund_deadline': 'Excess VAT credits older than 5 years can only be refunded if you apply by {date} (new VAT law, Art. 74).',
+	'notice.vat_credit_refund_deadline': 'The transition period to use or claim old tax credits ends on {date}. Check the FTA account for individual refund deadlines.',
 	'notice.einvoicing_asp_deadline': 'Appoint an e-invoicing service provider (ASP) by {date} (businesses under AED 50M).',
 	'notice.einvoicing_golive': 'E-invoicing becomes mandatory for your business on {date}.',
 	'fw.fta_prefilled': 'Prefilled by the FTA on EmaraTax. Our figure is an estimate for reconciliation.',
