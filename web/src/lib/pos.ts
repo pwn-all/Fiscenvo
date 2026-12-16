@@ -25,6 +25,7 @@ export type PosItem = {
 export type PosCustomer = { id: string; name: string; trn: string | null; consumer: boolean };
 
 export type TenderMethod = 'cash' | 'card' | 'loyalty';
+export const tenderLabel = (method: TenderMethod) => `pos.tender.${method}` as const;
 /**
  * A card payment on a terminal (a terminal plugin). The till names only the `operation` it started; the server
  * fills in the rest from what the plugin answered the server itself.

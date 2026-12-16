@@ -11,7 +11,7 @@
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import {
 		AED, byCode, cardDue, cardRefund, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
-		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
+		sameAmount, shelfPrice, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
@@ -1088,7 +1088,7 @@
 			</div>
 			<div class="tabs seg" role="tablist" aria-label={t('pos.refund_method')}>
 				{#each refundMethods as m (m)}
-					<button role="tab" aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
+					<button role="tab" aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{t(tenderLabel(m))}</button>
 				{/each}
 			</div>
 			<Field id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
@@ -1152,7 +1152,7 @@
 			<dl class="facts">
 				<dt>{t('pos.sales_n')}</dt><dd class="num">{r.sales} · {money(r.gross_sales)}</dd>
 				<dt>{t('pos.refunds_n')}</dt><dd class="num">{r.refunds} · {money(r.refunded)}</dd>
-				{#each r.tenders as tn (tn.method + tn.currency)}<dt>{tc('pos.tender', tn.method)}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]), tn.currency)}</dd>{/each}
+				{#each r.tenders as tn (tn.method + tn.currency)}<dt>{t(tenderLabel(tn.method))}</dt><dd class="num">{money(sumAmounts([tn.sales, `-${tn.refunds}`]), tn.currency)}</dd>{/each}
 				<dt>{t('pos.float_short')}</dt><dd class="num">{money(r.float)}</dd>
 				<dt>{t('pos.cash_in')} / {t('pos.cash_out')}</dt><dd class="num">{money(r.cash_in)} / {money(r.cash_out)}</dd>
 				<dt class="strong">{t('pos.expected')}</dt><dd class="num strong">{money(r.expected_cash)}</dd>

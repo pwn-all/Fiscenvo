@@ -44,7 +44,7 @@ import { memberRow, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
+import { byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
@@ -878,6 +878,12 @@ test('card refund retries replace only definitive failures', async () => {
 	assert.equal((await refund('first', 'approved')).operation, paid.operation);
 	await cardRefund(ops, 'reloaded', '50.00', async () => ({ operation: 'held', status: 'pending', transaction_id: 'reloaded' }));
 	assert.equal((await refund('reloaded', 'approved')).operation, 'held');
+});
+
+test('receipts name each tender as it appears in the register report', () => {
+	assert.equal(tenderLabel('loyalty'), 'pos.tender.loyalty');
+	assert.equal(tenderLabel('cash'), 'pos.tender.cash');
+	assert.equal(tenderLabel('card'), 'pos.tender.card');
 });
 
 test('point of sale: tenders, change and banknotes', () => {

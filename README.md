@@ -353,7 +353,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books
   ([details](docs/POS.md)).
 - **Loyalty points** at the till: earned, spent as a tender, expiring and taken back on refunds, their value a
-  liability in deferred revenue; a sale paid on two cards is refunded to each card its own share
+  liability in deferred revenue. Receipts and register reports show points separately. Each card on a split
+  sale gets its own share of a refund
   ([details](docs/POS.md#loyalty-points)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic

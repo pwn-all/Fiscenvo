@@ -38,13 +38,14 @@ async fn next_number(tx: &mut PgConnection, ctx: &CompanyCtx, receipt: bool) -> 
 }
 
 /// How it was paid, in English and Arabic, from a payment's method (UNTDID 4461 codes or the purchase methods).
-fn method(m: &str, online: bool) -> (String, String) {
+pub(crate) fn method(m: &str, online: bool) -> (String, String) {
     let (en, ar) = match m {
         _ if online => ("Online payment", "الدفع عبر الإنترنت"),
         "10" | "cash" => ("Cash", "النقد"),
         "20" | "cheque" => ("Cheque", "الشيك"),
         "30" | "31" | "42" | "58" | "bank_transfer" => ("Bank transfer", "التحويل المصرفي"),
         "48" | "54" | "55" | "card" | "credit_card" => ("Card", "بطاقة"),
+        "loyalty" => ("Loyalty points", "نقاط الولاء"),
         "49" => ("Direct debit", "الخصم المباشر"),
         "68" => ("Online payment", "الدفع عبر الإنترنت"),
         other => (other, other),
@@ -441,6 +442,13 @@ async fn expense_voucher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_have_their_own_tender_on_printed_documents() {
+        assert_eq!(method("loyalty", false), ("Loyalty points".into(), "نقاط الولاء".into()));
+        assert_eq!(method("card", false).0, "Card");
+        assert_eq!(method("cash", false).0, "Cash");
+    }
 
     fn invoice(id: u128, payments: Vec<Payment>) -> Stored {
         let doc = crate::invoices::InvoiceDoc { payments, ..Default::default() };

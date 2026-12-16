@@ -1436,7 +1436,7 @@ async fn loyalty_points_are_earned_redeemed_and_taken_back() {
     // Refunding the second sale takes back its 99 points; refunded as points, 105.00 comes back as 2,100 points.
     let s2_id = s2["document"]["id"].as_str().unwrap();
     let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "loyalty" });
-    ceo.ok("POST", &format!("{pos}/sales/{s2_id}/refund"), Some(refund)).await;
+    let returned = ceo.ok("POST", &format!("{pos}/sales/{s2_id}/refund"), Some(refund)).await;
     assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2100".into(), "105.00".into()));
     // The liability: the points outstanding at their value (2400 credit 105.00).
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date() + time::Duration::days(1);
@@ -1486,6 +1486,32 @@ async fn loyalty_points_are_earned_redeemed_and_taken_back() {
     let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(60), signing).await.expect("not held");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2106".into(), "105.30".into()));
+
+    let points_only =
+        sale("1", json!([{ "method": "loyalty", "amount": "105.00" }]), "00000000-0000-4000-8000-0000000000a4");
+    let redeemed = ceo.ok("POST", &format!("{pos}/sales"), Some(points_only)).await;
+    for receipt in [&redeemed, &returned] {
+        let d = &receipt["document"];
+        assert_eq!(receipt["tenders"][0]["method"], "loyalty");
+        assert_eq!(d["payments"][0]["method"], "loyalty");
+        let doc_id = d["id"].as_str().unwrap();
+        let payment_id = d["payments"][0]["id"].as_str().unwrap();
+        let voucher =
+            ceo.ok("GET", &format!("{base}/invoices/{doc_id}/payments/{payment_id}/voucher?format=json"), None).await;
+        assert_eq!(voucher["method"], json!(["Loyalty points", "نقاط الولاء"]));
+        assert_eq!(d["payment_means"], "1");
+        assert_eq!(d["payment_means_text"], "Loyalty points");
+        let doc = serde_json::from_value(d.clone()).unwrap();
+        let xml = fiscenvo::pint_ae::to_xml(d["number"].as_str().unwrap(), &doc).unwrap();
+        assert!(xml.contains(r#"<cbc:PaymentMeansCode name="Loyalty points">1</cbc:PaymentMeansCode>"#));
+    }
+    assert_eq!(s2["document"]["payment_means"], "10");
+    assert_eq!(s2["document"]["payment_means_text"], "Cash and loyalty points");
+    let state = ceo.ok("GET", &pos, None).await;
+    let sales =
+        state["session"]["report"]["tenders"].as_array().unwrap().iter().find(|t| t["method"] == "loyalty").unwrap();
+    assert_eq!(sales["sales"], "105.00");
+    assert_eq!(sales["refunds"], "105.00");
 }
 
 /// A sale redeeming points waits for its register while another till's sale is issued and counted: its draft, written

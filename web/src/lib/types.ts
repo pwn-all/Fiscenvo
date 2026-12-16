@@ -546,6 +546,7 @@ export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_anci
 export type EinvoiceExclusion = (typeof EINVOICE_EXCLUSIONS)[number];
 
 export type Invoice = InvoiceInput & {
+	payment_means_text?: string;
 	/** A draft sent for approval (docs/PURCHASING.md "Approvals"): waiting, or rejected with the reason. */
 	approval?: import('./purchasing.ts').ApprovalRequest | null;
 	/** Where its e-invoice goes, `scheme:value`: on a predefined endpoint (`0235:99000000…`) nobody receives it over Peppol. */

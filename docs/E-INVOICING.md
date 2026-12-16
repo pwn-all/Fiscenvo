@@ -250,9 +250,10 @@ A deemed supply is a taxable supply: a wholly exempt or out-of-scope one is refu
 
 The payment method is one of the UAE list of PINT AE 1.0.5 (codelist `UNCL4461.gc`): `10` cash, `20` cheque
 (post-dated cheques too), `21` banker's draft, `30` credit transfer, `49` direct debit, `54` credit card, `55`
-debit card, `68` online payment service, `1` instrument not defined (deemed supplies). Drafts saved before with
+debit card, `68` online payment service, `1` instrument not defined (deemed supplies and points-only sales or refunds). Drafts saved before with
 `42` (payment to bank account) or `48` (bank card) become `30` and `54`; any other code is refused
-(`payment_means: invalid`). A point-of-sale card sale is `54`.
+(`payment_means: invalid`). A point-of-sale card sale is `54`. When the customer pays or receives loyalty points,
+`PaymentMeansCode/@name` (IBT-082) lists the methods used, including the points.
 
 A credit transfer names the account paid (ibr-192-ae): ours on what we sell, on a credit note as on an invoice
 (without our IBAN issuing is refused: `payment_means: requires_iban`); on a **self-billed** invoice the

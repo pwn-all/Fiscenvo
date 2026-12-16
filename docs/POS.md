@@ -118,7 +118,7 @@ The limit applies to the **combined discount of each line**. Line and order disc
   period that has already been filed.
 - **Tenders.** Cash is payment means `10` and posts to **1000 Cash**. Card is `48` and posts to **1010
   Bank**. A card can never be charged more than is due. Cash beyond the total is change: it is not a payment
-  and stays in the till record. A refund is paid back from the cash drawer or to the card.
+  and stays in the till record. A refund can go back in cash, to the card or as loyalty points.
 - **Refunds** are credit notes for the returned quantities, at the sale's prices and discounts. Reason
   `DL8.61.1.D` means goods returned (Decree-Law Art. 61(1)). A returned quantity can never exceed what was
   sold less earlier refunds. This is checked under a lock on the sale. Stock comes back and cost of sales
@@ -350,6 +350,12 @@ invalid`); spending more than the customer has is `422 payments: loyalty_balance
 customer so two tills never spend the same points; the points of every sale not issued yet count as spent, also of one
 that waited for its register while later sales were counted.
 
+- **Points on the receipt.** Sales and refunds show each tender separately on printed receipts, vouchers and
+  the register report. A loyalty payment uses `method: "loyalty"` and releases the points liability. The
+  invoice or credit note identifies points in `payment_means_text`. Under [PINT AE IBT-082](https://docs.peppol.eu/poac/ae/v1.0.5/pint-ae/trn-invoice/semantic-model/ibt-082/)
+  that text travels in `PaymentMeansCode/@name`. The UAE list has no loyalty code, so points alone use
+  `payment_means: "1"`. Mixed tenders keep the cash code (`10`) or, without cash, the card code (`54`)
+  and name all the methods. Previously issued documents keep their original code.
 - **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
   point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
   finds its receipt (as every sale's `client_id`), so it never earns twice. Points are used oldest first and expire

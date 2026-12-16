@@ -827,6 +827,9 @@ pub struct InvoiceDoc {
     pub customer: Option<Customer>,
     pub seller: Option<Box<CompanyProfile>>, // boxed: documents travel through deep async call chains
     pub payments: Vec<Payment>,
+    /// Payment means text (PINT AE IBT-082), frozen by the till when the tender includes points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_means_text: Option<String>,
     pub einvoice: EInvoiceState,
     /// Issued to a consumer (`pint_ae::consumer`): a simplified tax invoice, not an e-invoice.
     pub b2c: bool,

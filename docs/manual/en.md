@@ -1181,7 +1181,8 @@ contact never lifts a hold.
   point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
   them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
   points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
-  customer do not earn or spend points.
+  customer do not earn or spend points. Look for **Points** on the receipt and register report to see
+  how much the customer paid or received in points.
 - **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
   turn for its own share, never more than that card paid less its earlier refunds. If one card declines,
   retry the refund. The till keeps approvals on the other cards and retries the declined card.

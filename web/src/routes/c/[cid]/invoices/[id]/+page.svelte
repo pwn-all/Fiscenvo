@@ -890,7 +890,7 @@
 													{#if p.applied_with}
 														{t('cr.applied_entry')} · <a href="/c/{cid}/invoices/{p.applied_with}" class="mono">{p.reference ?? ''}</a>
 													{:else}
-														{credit ? `${t('cr.refund_entry')} · ` : ''}{p.cheque ? '' : tc('pm', p.method)}{p.reference ? `${p.cheque ? '' : ' · '}${p.reference}` : ''}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}
+														{credit ? `${t('cr.refund_entry')} · ` : ''}{p.cheque ? '' : p.method === 'loyalty' ? t('pos.tender.loyalty') : tc('pm', p.method)}{p.reference ? `${p.cheque ? '' : ' · '}${p.reference}` : ''}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}
 													{/if}
 													{#if p.cheque}{' · '}<a href="/c/{cid}/bank?view=cheques&cheque={p.cheque}">{Number(p.amount) < 0 ? t('chq.returned_entry') : t('chq.in_register')}</a>{/if}
 												</span>
