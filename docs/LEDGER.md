@@ -302,6 +302,8 @@ Under [IFRS 16](https://www.ifrs.org/issued-standards/list-of-standards/ifrs-16-
 contractual maturities and splits principal due within twelve months from later amounts. Each month's entries
 include straight-line depreciation and interest (annual interest spread over the payment year). Link the
 landlord's single rent purchase with `lease_id` to debit the current liability while preserving invoice VAT.
+Only the VAT-exclusive amount settles that liability. Blocked VAT is expensed in 7260 and the
+recoverable share follows the usual input VAT rules.
 Actual bills drive settlement, so reconcile their net amounts to the schedule. Cash books expense rent when paid.
 Remeasure on a later payment-period boundary with replacement terms for the remaining term. Earlier months
 stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered

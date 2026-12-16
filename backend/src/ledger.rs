@@ -1693,6 +1693,10 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
 }
 
 pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
+    expense_postings_since(e, basis, None)
+}
+
+fn expense_postings_since(e: &StoredExpense, basis: Basis, rules_from: Option<Date>) -> Vec<Posting> {
     if e.data.credit_note {
         // A supplier credit note: the entries of the same purchase, debits and credits swapped.
         let purchase = StoredExpense {
@@ -1708,7 +1712,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
             updated_at: e.updated_at,
             deferral: None,
         };
-        return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
+        return expense_postings_since(&purchase, basis, rules_from).into_iter().map(flipped).collect();
     }
     let d = &e.data;
     let reference = d.document_number.clone().unwrap_or_default();
@@ -1726,9 +1730,17 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let (Some(date), Some(paid)) = (d.tax_point(), d.paid_date()) else { return Vec::new() };
     let t = d.totals();
     let mut costs = part_costs(d);
-    if basis == Basis::Cash && d.lease_id.is_some() {
-        for c in &mut costs {
-            c.account = expense_account("rent").into();
+    if d.lease_id.is_some() {
+        // A linked bill is a single rent purchase. The IFRS 16 schedule measures payments
+        // excluding VAT, so blocked tax must never settle the lease principal.
+        if basis == Basis::Cash {
+            costs[0].account = expense_account("rent").into();
+        } else if rules_from.is_none_or(|from| date >= from) {
+            let blocked = t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed;
+            if !blocked.is_zero() {
+                costs[0].total -= blocked;
+                costs.push(Cost::new(acct::VAT_NOT_RECOVERED.into(), d.dims.clone(), blocked));
+            }
         }
     }
     let cost: Decimal = costs.iter().map(|c| c.total).sum();
@@ -1859,10 +1871,15 @@ pub const INPUT_VAT: &str = "input_vat";
 /// takes or gives back moves between its cost (its first line's account) and 1300. On the cash basis the books hold a
 /// bill's input VAT only as it is paid, so these book nothing there (the return lists them as entered).
 pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
-    input_vat_postings_with(e, suspended, Default::default())
+    input_vat_postings_with(e, suspended, Default::default(), None)
 }
 
-fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decimal, Decimal)) -> Vec<Posting> {
+fn input_vat_postings_with(
+    e: &StoredExpense,
+    suspended: &str,
+    residual: (Decimal, Decimal),
+    rules_from: Option<Date>,
+) -> Vec<Posting> {
     let d = &e.data;
     // A capital purchase's too: the register keeps the cost of its tax point (`expense_asset`), so 1500 stays equal to
     // it and a disposal clears it.
@@ -1881,9 +1898,14 @@ fn input_vat_postings_with(e: &StoredExpense, suspended: &str, residual: (Decima
                 "released" => "Input VAT released: supplier and supply verified",
                 _ => "Input VAT and the cash payment limit",
             };
+            let tax_cost = if d.lease_id.is_some() && rules_from.is_none_or(|from| c.date >= from) {
+                acct::VAT_NOT_RECOVERED
+            } else {
+                &cost
+            };
             let lines = vec![
                 signed(suspended, c.suspended),
-                signed(&cost, -c.cost).with_dims(&dims),
+                signed(tax_cost, -c.cost).with_dims(&dims),
                 signed(acct::VAT_INPUT, c.cost - c.suspended),
             ];
             entry(c.date, INPUT_VAT, e.id, &reference, &format!("{memo}: {}", d.supplier_name), lines)
@@ -2869,9 +2891,9 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules_from)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let with_vat = |e: &StoredExpense| {
-        let mut p = expense_postings(e, basis);
+        let mut p = expense_postings_since(e, basis, src.rules_from);
         if basis == Basis::Accrual {
-            p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id)));
+            p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id), src.rules_from));
         }
         p
     };

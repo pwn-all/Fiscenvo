@@ -484,3 +484,29 @@ async fn asset_sale_across_vat_periods() {
         assert_eq!(vat_box(&f, "12").1, dec(vat));
     }
 }
+
+#[tokio::test]
+async fn a_lease_settles_only_its_vat_exclusive_payment() {
+    let Some(mut co) =
+        Co::start("Aisha", profile("Al Noor Consulting LLC", "النور للاستشارات ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    co.owner.put(&co.p("ledger/settings"), json!({"framework":"ifrs"})).await;
+    let lease = co
+        .owner
+        .post(
+            &co.p("ledger/leases"),
+            json!({
+                "name":"Office", "start":"2026-01-01", "term_months":12, "payment":"1000", "annual_rate":"0"
+            }),
+        )
+        .await;
+    let mut rent = purchase("2026-12-31", "Annual rent", "rent", "1000", "50", "exempt");
+    rent["lease_id"] = lease["id"].clone();
+    co.owner.post(&co.p("expenses"), rent).await;
+    let accrual = tb(&mut co.owner, &co.base, "2026-12-31").await;
+    assert_eq!((accrual.get("2630"), accrual.get("7260")), (dec("0"), dec("50")));
+    let cash = tb_basis(&mut co.owner, &co.base, "2026-12-31", "cash").await;
+    assert_eq!((cash.get("6100"), cash.get("2630")), (dec("1050"), dec("0")));
+}
