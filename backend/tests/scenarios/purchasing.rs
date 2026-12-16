@@ -280,6 +280,40 @@ async fn settled_bill_stays_posted_when_an_edit_needs_approval() {
 }
 
 #[tokio::test]
+async fn immediate_purchase_keeps_the_matched_bank_settlement() {
+    let Some(mut co) = Co::start("Zara", profile("Supply LLC", "التوريدات", "100123456700003")).await else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let input = json!({"date":"2026-03-08","supplier_name":"Supply","description":"Stationery","category":"office","currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard"});
+    let expense = u.post(&format!("{base}/expenses"), input).await;
+    let path = format!("{base}/expenses/{}", id(&expense));
+    let bank = purchase_debit(u, &base, "105").await;
+    u.post(&format!("{bank}/match"), json!({"links":[{"kind":"expense","id":expense["id"]}]})).await;
+    let mut edit = u.get(&path).await;
+    for changes in [
+        json!({"net_amount":"200","vat_amount":"10"}),
+        json!({"due_date":"2026-03-20"}),
+        json!({"date":"2026-03-07"}),
+        json!({"payment_method":"cash"}),
+    ] {
+        let mut next = edit.clone();
+        next.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        let err = u.fails(axum::http::StatusCode::CONFLICT, "PUT", &path, Some(next)).await;
+        assert_eq!(err["error"], "reconciled");
+    }
+    edit["notes"] = json!("Filed");
+    u.put(&path, edit).await;
+    check_books(u, &base, "2026-03-31", "matched purchase unchanged", Expect::default()).await;
+    u.post(&format!("{bank}/reset"), json!({})).await;
+    let mut free = u.get(&path).await;
+    free["net_amount"] = json!("200");
+    free["vat_amount"] = json!("10");
+    u.put(&path, free).await;
+}
+
+#[tokio::test]
 async fn order_billed_in_parts_with_matching_and_approvals() {
     let Some(mut co) =
         Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await

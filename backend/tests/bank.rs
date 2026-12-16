@@ -1920,6 +1920,21 @@ async fn hidden_invoice_number_still_blocks_automatic_matching() {
 }
 
 #[tokio::test]
+async fn immediate_foreign_expenses_match_their_booked_dirhams() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("expense-foreign").await else { return };
+    let e = b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-12-04","supplier_name":"Software Co",
+       "supplier_country":"IE","description":"Subscription","category":"software","currency":"USD","exchange_rate":"3.6725",
+       "net_amount":"299","vat_amount":"14.95","treatment":"reverse_charge"}))).await;
+    let lines =
+        statement(&mut b, &base, &acc, "04/12/2026;Software;F1;1098.09;\n04/12/2026;Subscription;F2;1098.08;\n").await;
+    let path = |key: &str| format!("{base}/bank/transactions/{}/match", lines[key]["id"].as_str().unwrap());
+    let links = json!({"links":[{"kind":"expense","id":e["id"]}]});
+    assert_eq!(b.call("POST", &path("F1"), Some(links.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    b.ok("POST", &path("F2"), Some(links)).await;
+    assert_eq!(balance(&mut b, &base, "2026-12-04", "1010").await, dec("-1098.08"));
+}
+
+#[tokio::test]
 async fn a_close_expense_match_requires_an_explicit_difference() {
     let Some((_, mut b, base, _, acc)) = bank_fixture("expense-gap").await else { return };
     let bill = json!({"date":"2026-12-04","supplier_name":"Dubai Electricity","document_number":"DEWA-99",

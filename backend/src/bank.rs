@@ -3764,11 +3764,19 @@ async fn match_locked(
                 }
                 settling += amount;
             } else {
-                if e.data.currency != a.currency || !books_on_bank(&e) {
+                if !books_on_bank(&e) {
                     return Err(AppError::field("links", "allocations_must_equal_amount"));
                 }
-                let gross = round2(to_supplier(&e.data));
-                ordinary += if e.data.credit_note { -gross } else { gross };
+                // On an AED account a foreign card purchase is reconciled to the signed
+                // amount actually credited to the bank, net of any self-assessed VAT.
+                if a.currency == AED {
+                    ordinary += e.data.totals().total_aed;
+                } else if e.data.currency == a.currency {
+                    let gross = round2(to_supplier(&e.data));
+                    ordinary += if e.data.credit_note { -gross } else { gross };
+                } else {
+                    return Err(AppError::field("links", "allocations_must_equal_amount"));
+                }
             }
             // An expense entered on its own posts its payment to 1010 Bank: the match moves it to this line's
             // account (a card's liability, another bank account), undone with the match.

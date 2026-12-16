@@ -1362,7 +1362,8 @@ Approvals are off by default. To switch them on, an admin opens **Purchases → 
 Admins and the owner decide. Nobody decides on their own expense, except the owner. Rejecting needs a
 reason. Until an expense is approved, it stays out of the VAT return, the books, Corporate Tax and the
 FAF. An edit that needs fresh approval returns the expense to pending. If you have already recorded a
-payment, applied credit or matched a bank line, undo that settlement before resubmitting. An expense
+payment, applied credit or matched a bank line, undo that settlement before resubmitting. To change how much was paid on a matched immediate purchase,
+reset the bank match first. An expense
 dated in a filed VAT period cannot be approved.
 
 **Other documents.** On the **Documents** tab of **Purchases → Approvals**, an admin also switches approvals on for

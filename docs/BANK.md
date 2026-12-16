@@ -58,7 +58,9 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
   account's code (a credit card's 202x, a second bank account's), so the entries that changes must be in open
-  periods (`409 period_locked`); undoing the match restores it. A **bill** (a purchase to pay later, or an open
+  periods (`409 period_locked`); undoing the match restores it. A matched immediate expense keeps its payment
+  amount, currency, rate, direction, method, date and account. Reset the match before changing them or turning
+  it into a bill (`409 reconciled`). A **bill** (a purchase to pay later, or an open
   bill brought over from another app, [MIGRATION.md](MIGRATION.md), [PURCHASING.md](PURCHASING.md#bills-and-payments))
   is paid by the match: it records a payment of what the line allocates to it (unsaid: the line's amount when it
   names one bill, what is left of each when it names several), from this account on the line's date, up to what is
@@ -166,6 +168,8 @@ control accounts 1100, 2000 and 1160, whose documents would not show it, income 
 would not show) and bank-module accounts (the line's own or another's: a transfer) (`422 difference: account`).
 An expense within 1% appears as a suggestion for manual review only. The bank debit must equal the amount paid
 to the supplier, including on an immediately paid purchase, unless you explicitly post the difference.
+An AED debit can match an immediately paid foreign purchase at the dirham amount posted to the bank, excluding
+self-assessed VAT.
 Without it, allocations that do not add up are refused (`422 links: allocations_must_equal_amount`); expense
 claims, payouts, transfers, pay runs and facilities take none (`422 difference: invalid`). The difference posts from the line (`source: "bank"`, Dr the account and Cr the
 bank when less came in or more went out, else the other way), at the account's rate of the day for a foreign account;

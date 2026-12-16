@@ -2133,6 +2133,24 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     } else {
         data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     }
+    // A purchase paid when bought has no BillPayment row. Its document is
+    // the settlement, even if it already posted to the matched bank account.
+    if by_line
+        && !e.is_bill()
+        && (data.due_date.is_some()
+            || data.currency != e.data.currency
+            || data.fx() != e.data.fx()
+            || data.gross() != e.data.gross()
+            || data.totals().total_aed != e.data.totals().total_aed
+            || data.credit_note != e.data.credit_note
+            || data.paid_date() != e.data.paid_date()
+            || Paid::of(&data) != Paid::of(&e.data))
+    {
+        return Err(AppError::conflict(
+            "reconciled",
+            "Reset the bank match before changing this purchase's settlement",
+        ));
+    }
     // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
