@@ -705,6 +705,17 @@ async fn buyers_not_on_peppol_and_abroad() {
         (missing["registered"].as_bool(), missing["einvoicing_status"].as_str()),
         (Some(false), Some("not_onboarded"))
     );
+    // Looking up a stale form must not give it the revision of a credit hold another member added.
+    let path = format!("{base}/customers/{gulf}");
+    let mut contact_edit = ceo.ok("GET", &path, None).await;
+    let seen = json!({"updated_at":contact_edit["updated_at"]});
+    contact_edit["credit_hold"] = json!(true);
+    let held = ceo.ok("PUT", &path, Some(contact_edit)).await;
+    let lookup = format!("{path}/peppol-check");
+    let (status, err) = ceo.call("POST", &lookup, Some(seen)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("customer_changed")));
+    let current = ceo.ok("POST", &lookup, Some(json!({"updated_at":held["updated_at"]}))).await;
+    assert_eq!(current["credit_hold"], true);
     // Without a TIN or a participant id there is nothing to look up.
     let mut no_tin = contact("No TIN Trading", None);
     no_tin["einvoicing_status"] = json!("not_subject");

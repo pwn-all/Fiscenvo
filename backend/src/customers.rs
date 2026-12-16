@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::company::{Address, CompanyCtx, Role, open_doc, seal_doc, validate_legal_id};
 use crate::error::{AppError, AppResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, rfc3339};
 
 /// Fields a user edits. `id` and timestamps are added on output.
@@ -640,11 +640,20 @@ async fn store(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| match version {
-        Some(_) => AppError::conflict("customer_changed", "This customer was changed meanwhile; reload it"),
+        Some(_) => customer_changed(),
         None => AppError::not_found(),
     })?;
     tx.commit().await?;
     Ok(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) })
+}
+
+fn customer_changed() -> AppError {
+    AppError::conflict("customer_changed", "This customer was changed meanwhile; reload it")
+}
+
+#[derive(Default, Deserialize)]
+struct CheckIn {
+    updated_at: Option<String>,
 }
 
 /// Asks the company's e-invoicing provider whether the customer is on Peppol (its participant id, else its TIN) and
@@ -654,9 +663,16 @@ async fn peppol_check(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(req): InputOr<CheckIn>,
 ) -> AppResult<Json<serde_json::Value>> {
     ctx.require(Role::Accountant)?;
     let c = load(&st.db, &ctx, id).await?;
+    let version = v::version(&Some(c.updated_at))?;
+    if let Some(seen) = v::version(&req.updated_at)?
+        && version != Some(seen)
+    {
+        return Err(customer_changed());
+    }
     let participant = match (c.data.peppol_endpoint.as_deref().map(crate::pint_ae::participant), &c.data.tin) {
         // A predefined endpoint is nobody's participant id.
         (Some((crate::pint_ae::EAS_UAE_TIN, v)), _) if v.starts_with("99") => {
@@ -675,7 +691,7 @@ async fn peppol_check(
     });
     data.normalize();
     // Over the version read: an edit saved while the provider answered is not overwritten (409).
-    let saved = store(&st, &ctx, id, data, v::version(&Some(c.updated_at))?).await?;
+    let saved = store(&st, &ctx, id, data, version).await?;
     ctx.audit(&st.db, "customer.peppol_checked", json!({ "customer_id": id, "registered": registered })).await;
     let mut out = json!(saved);
     out["registered"] = json!(registered);

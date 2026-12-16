@@ -265,11 +265,14 @@ simultaneous data editing)?"**
   read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses, customers and items
   are edited the same way: the form sends back the version it opened (`updated_at`), and a save after
   someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`)
-  with a message to reopen it and see their change. An API script that sends no version gets the last
-  write; both versions are then kept in the record's history.
+  with a message to reopen it and see their change. The invoice confirmation, quote editor and Peppol
+  lookup all use the revision originally displayed. A changed draft must be checked again before issue
+  or approval. API clients should also send `updated_at`. A versionless write can overwrite an earlier
+  change, with both versions kept in the record's history.
 - **Where:** tests `backend/tests/fta_gaps.rs` (`stale_edits_are_refused`), `api_flow.rs`
   (`concurrent_writes_fx_credit_and_provider_errors`), `phase2.rs`
-  (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.
+  (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`, `purchasing.rs` (`document_approvals`)
+  and `pintae_scenarios.rs` (`buyers_not_on_peppol_and_abroad`).
 
 ### Output Controls
 

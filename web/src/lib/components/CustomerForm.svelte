@@ -63,7 +63,7 @@
 		if (!customer) return;
 		checking = true;
 		try {
-			const r = await post<Customer & { registered: boolean }>(`/api/companies/${cid}/customers/${customer.id}/peppol-check`);
+			const r = await post<Customer & { registered: boolean }>(`/api/companies/${cid}/customers/${customer.id}/peppol-check`, { updated_at: version });
 			[c.einvoicing_status, c.einvoicing_from, version] = [r.einvoicing_status, r.einvoicing_from, r.updated_at];
 			toast(r.registered ? t('pe.found') : t('pe.not_found'));
 		} catch (err) {

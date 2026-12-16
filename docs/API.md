@@ -547,7 +547,8 @@ e-invoicing provider whether the customer is on Peppol (its `peppol_endpoint`, e
 the answer as its `einvoicing_status` (`on_peppol`, else `not_onboarded`; `not_subject` stays): `200 Customer &
 { registered: boolean }`. `422 tin: required` without a TIN or participant id, `422 peppol_endpoint: invalid` for a
 predefined endpoint, `409 no_lookup` when the provider has none (the sandbox, A-Cube), `424 asp_error` when it does
-not answer, `409 customer_changed` when the customer was saved meanwhile ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
+not answer. The optional body `{updated_at}` binds the lookup to the editing form’s original version.
+The lookup returns `409 customer_changed` if another edit landed before the lookup or while the provider answered ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
 
 Every record people edit (customers, items, invoices, credit notes, quotes, expenses, purchase orders,
 projects, deals, employees) carries `custom_fields`, its values of the company's custom fields
