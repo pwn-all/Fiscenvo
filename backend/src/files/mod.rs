@@ -111,7 +111,7 @@ pub struct FileData {
     pub name: String,
     pub tags: Vec<String>,
     pub description: Option<String>,
-    /// The document's own date (search); the retention counts from when it was added.
+    /// The document's own date (search). Retention follows the latest version.
     pub date: Option<String>,
     pub links: Vec<RecordLink>,
     pub archived: bool,
@@ -144,6 +144,7 @@ struct Stored {
     folder_id: Option<Uuid>,
     data: FileData,
     created_at: OffsetDateTime,
+    evidence_date: Date,
     updated_at: OffsetDateTime,
     expires_on: Option<Date>,
     version_id: Uuid,
@@ -153,8 +154,9 @@ struct Stored {
 }
 
 const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, f.expires_on, v.id AS version_id, v.mime, v.size, \
+     GREATEST(f.created_at, v.created_at) AS evidence_at, \
      (SELECT count(*) FROM file_versions c WHERE c.file_id = f.id) AS versions FROM files f \
-     JOIN LATERAL (SELECT id, mime, size FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
+     JOIN LATERAL (SELECT id, mime, size, created_at FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
      WHERE f.company_id = $1 AND f.deleted_at IS NULL";
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
@@ -164,6 +166,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
         folder_id: r.get("folder_id"),
         data: open_doc(&ctx.dek, "files", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         created_at: r.get("created_at"),
+        evidence_date: r.get::<OffsetDateTime, _>("evidence_at").to_offset(time::macros::offset!(+4)).date(),
         updated_at: r.get("updated_at"),
         expires_on: r.get("expires_on"),
         version_id: r.get("version_id"),
@@ -310,16 +313,16 @@ impl Tree {
     }
 }
 
-/// The last day a file added on `added` is kept in a folder with `years` of retention: the end of the year it
-/// was added, plus the years. UAE record keeping (docs/FILES.md "Retention"): 5 years for accounting and VAT
+/// The last protected day, counting full years after the latest version's UAE year.
+/// UAE record keeping (docs/FILES.md "Retention"): 5 years for accounting and VAT
 /// records, 7 for Corporate Tax, 15 for VAT records of real estate, counted from the end of the tax period.
-pub fn keep_until(added: Date, years: u32) -> Date {
-    let year = added.year().saturating_add(years.min(100) as i32);
+pub fn keep_until(latest: Date, years: u32) -> Date {
+    let year = latest.year().saturating_add(years.min(100) as i32);
     Date::from_calendar_date(year, Month::December, 31).unwrap_or(Date::MAX)
 }
 
-fn file_keep(tree: &Tree, f: &Stored) -> Option<Date> {
-    tree.retention(f.folder_id).map(|y| keep_until(f.created_at.date(), y))
+fn file_keep(tree: &Tree, f: &Stored, folder: Option<Uuid>) -> Option<Date> {
+    tree.retention(folder).map(|y| keep_until(f.evidence_date, y))
 }
 
 fn retained(until: Date) -> AppError {
@@ -740,7 +743,7 @@ fn file_json(tree: &Tree, ctx: &CompanyCtx, f: &Stored) -> Value {
         "custom_fields": f.data.custom_fields,
         "uploaded_by": f.data.uploaded_by, "mime": f.mime, "size": f.size, "versions": f.versions,
         "expires_on": f.expires_on.map(|d| d.to_string()),
-        "version_id": f.version_id, "keep_until": file_keep(tree, f).map(|d| d.to_string()),
+        "version_id": f.version_id, "keep_until": file_keep(tree, f, f.folder_id).map(|d| d.to_string()),
         "can_write": can_write(ctx, tree, f.folder_id),
         "created_at": rfc3339(f.created_at), "updated_at": rfc3339(f.updated_at),
     })
@@ -1173,8 +1176,8 @@ async fn update(
             return Err(crate::access::restricted());
         }
         // A file under retention moves only where it is kept at least as long.
-        let now = file_keep(&tree, &f);
-        let then = tree.retention(req.folder_id).map(|y| keep_until(f.created_at.date(), y));
+        let now = file_keep(&tree, &f, f.folder_id);
+        let then = file_keep(&tree, &f, req.folder_id);
         if let Some(until) = now.filter(|u| *u >= crate::invoices::today() && then.is_none_or(|t| t < *u)) {
             return Err(retained(until));
         }
@@ -1538,7 +1541,7 @@ pub(crate) async fn check_trash(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, k
     let tree = Tree::locked(tx, ctx, false).await?;
     if kind == "file" {
         let f = load_from(tx, ctx, &tree, id, true).await?;
-        if let Some(until) = file_keep(&tree, &f).filter(|u| *u >= crate::invoices::today()) {
+        if let Some(until) = file_keep(&tree, &f, f.folder_id).filter(|u| *u >= crate::invoices::today()) {
             return Err(retained(until));
         }
         return Ok(());

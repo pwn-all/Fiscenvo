@@ -2060,8 +2060,9 @@ which applies to a company, so voided records are kept as long as the company's 
 | POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it; `409 folder_in_trash` for a file or folder whose folder is in the trash) |
 
 Files and folders of Files are listed and restored only where the member may see them (folder access,
-[FILES.md](FILES.md#access)); a file kept by its folder's retention cannot be deleted in the first place
-(`409 retention`).
+[FILES.md](FILES.md#access)). A file under retention cannot be deleted or moved to shorter retention
+(`409 retention`). The inclusive `keep_until` date counts from 31 December of the latest version’s
+UAE calendar year, including a signed copy.
 
 A record purged from the trash takes its amendment history with it.
 

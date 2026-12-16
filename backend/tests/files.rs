@@ -228,6 +228,41 @@ async fn opposing_folder_moves_cannot_make_a_cycle() {
 }
 
 #[tokio::test]
+async fn retention_follows_the_latest_version_in_uae_time() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let folder =
+        sid(&owner.ok("POST", &format!("{base}/folders"), Some(json!({"name":"Receipts","retention_years":5}))).await);
+    let file = data_url("text/csv", b"item,total\nOffice,105\n");
+    let doc = owner.ok("POST", &base, Some(json!({"filename":"report.csv","file":file,"folder_id":folder}))).await;
+    let id = sid(&doc).parse::<Uuid>().unwrap();
+    let path = format!("{base}/{id}");
+    let mut dates = Vec::new();
+    for time in ["2019-12-31 19:59:59+00", "2019-12-31 20:00:00+00"] {
+        sqlx::query("UPDATE files SET created_at=$2::text::timestamptz WHERE id=$1")
+            .bind(id)
+            .bind(time)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_versions SET created_at=$2::text::timestamptz WHERE file_id=$1")
+            .bind(id)
+            .bind(time)
+            .execute(&db)
+            .await
+            .unwrap();
+        dates.push(owner.ok("GET", &path, None).await["keep_until"].clone());
+    }
+    let latest = owner.ok("POST", &format!("{path}/versions"), Some(json!({"filename":"new.csv","file":file}))).await;
+    dates.push(latest["keep_until"].clone());
+    let renewed = format!("{}-12-31", fiscenvo::invoices::today().year() + 5);
+    assert_eq!(dates, ["2024-12-31", "2025-12-31", renewed.as_str()]);
+    for (method, body) in [("PUT", Some(json!({"name":"report.csv","folder_id":null}))), ("DELETE", None)] {
+        let (status, err) = owner.call(method, &path, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
+    }
+}
+
+#[tokio::test]
 async fn files_workspace() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
@@ -468,6 +503,11 @@ async fn files_workspace() {
         omar.call("PUT", &at(&format!("files/folders/{finance}")), Some(json!({ "name": "Finance" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "removing the retention is not an accountant's");
     sqlx::query("UPDATE files SET created_at = '2019-06-01' WHERE id = $1")
+        .bind(Uuid::parse_str(&rates_id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE file_versions SET created_at = '2019-06-01' WHERE file_id = $1")
         .bind(Uuid::parse_str(&rates_id).unwrap())
         .execute(&db)
         .await

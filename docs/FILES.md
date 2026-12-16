@@ -291,7 +291,7 @@ finds that it is gone. Restore a trashed parent before copying a template that a
 Purging an old folder skips it if any file, live subfolder or subfolder still within its own 30 days remains.
 
 A folder can keep its files for **N years** (1 to 50; the folder settings offer 5, 7, 10 and 15). A file in it,
-or in a folder below it, cannot be deleted before the **end of the year it was added plus N years**
+or in a folder below it, is protected through **31 December of its latest version’s UAE year plus N years**
 (`409 retention`), and cannot move to a folder that keeps it for less time; the longest retention up the tree
 applies. Only an owner can shorten a retention or move a folder out from under a longer one (`403 owner_only`);
 both are audited (`folder.updated` with the old and new years).
@@ -305,11 +305,10 @@ Decision No. 52 of 2017, Art. 71(2)), longer during an audit or a dispute.
 
 Judgement calls, documented here and in the folder form:
 
-- The law counts from the end of the tax period a record relates to; the app does not know which period a
-  file belongs to, so it counts from the end of the calendar year the file was **added** (not its editable
-  document date, which could otherwise be moved back to shorten the period). A file is never added before its
-  period, so for calendar-year periods this keeps it at least as long as required. When the financial year or
-  a VAT quarter ends after 31 December, choose one more year: the form says so.
+- The law counts from the end of the relevant tax period. Files uses the end of the calendar year in
+  the UAE (UTC+4) of the most recent upload, including a signed copy. This protects the entire version
+  history, even on a file created years earlier. Editing the document date has no effect.
+  If the relevant tax period ends later, select a longer retention to cover it.
 - Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.
 - An audit or a dispute extends the periods; raise the folder's years for as long as it lasts.
 
