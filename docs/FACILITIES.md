@@ -12,7 +12,7 @@ date its reminders read stay in plaintext (`bank_facilities`).
 | Kind | What it holds | Posts |
 | ---- | ------------- | ----- |
 | `line` | A credit line: bank, limit, review date | Nothing. Its loans, credits and guarantees count against the limit (`utilised`, `available`, in AED: a limit in another currency at its `rate`). |
-| `loan` | Principal (AED), drawn on (`start`), maturity (`expiry`), interest (`loan.rate`, % a year), repayment (`loan.method`), `every` months, day count | Interest accrued (below). Drawdown and instalments come from bank lines. |
+| `loan` | Principal (AED), drawn on (`start`), maturity (`expiry`), interest (`loan.rate`, % a year; `loan.variable` when it floats, e.g. EIBOR-linked), repayment (`loan.method`), `every` months, day count | Interest accrued (below). Drawdown and instalments come from bank lines. |
 | `lc` | Letter of credit: amount and currency (`rate` AED per unit), opened, expiry, supplier, purchase order, cash margin % | Nothing itself: margin and charges are bank lines; a trust receipt makes a loan. |
 | `guarantee` | `direction` `issued` (for the company: performance, advance payment, tender, retention, financial, customs, labour) or `received` (from a supplier or subcontractor), amount, issued, expiry, claim expiry, beneficiary, margin %, commission % a year every `commission_months` | An invocation's use of the margin. A received guarantee never posts. |
 
@@ -53,7 +53,16 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   pays accrued interest (Dr 2620), but never more interest than has accrued and is unpaid by the repayment's date or by
   the due date of the instalment it pays: what is paid beyond that repays principal ahead (a prepayment reduces the
   liability, IFRS 9 3.3.1; it is not interest expenditure under Decree-Law 47/2022 Art. 30). A repayment that covers
-  all the principal outstanding repays the loan, the rest of it being interest. The schedule, bank suggestions and cash-flow forecast track unpaid
+  all the principal outstanding repays the loan, the rest of it being interest, unless it is exactly the instalment
+  the schedule asks next and that is not the last one (a small last instalment: the bank still has it).
+  **Variable rate** (`loan.variable`): the schedule's interest is only an estimate, so a repayment repays the scheduled
+  principal and the rest is interest: out of what accrued (Dr 2620), and what the bank charged beyond that is the
+  period's interest expense (Dr 7150). 2610 then follows the bank's balance. It repays the loan when it covers the
+  principal and the interest accrued to its day, or is the last instalment. A prepayment or an early payoff of a
+  variable-rate loan needs the interest from the bank's statement.
+  **The bank's split** (`interest` on the match, any loan): the interest the statement shows for the repayment; the
+  rest is principal, at most what is outstanding (`422 links: exceeds_balance`; `out_of_range` for an interest below
+  0 or above the line, `facility_part` on anything but an instalment). The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
   principal.
@@ -72,6 +81,10 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
 Example (tests `loans_accrue_interest_and_split_instalments`): drawn 1 January, instalments of 10,327.97 on 1 February
 and 1 March: 2610 holds 100,495.42 at 31 March; 7150 holds 1,637.63 (January 580.65 and 1 February 19.35, February
 531.67 and 1 March 19.69, March 486.27 of April's instalment); 2620 holds the 486.27 not paid yet.
+
+Variable rate (test `a_variable_rate_repayment_books_the_banks_interest`): 30,000 in three instalments of 10,000 with
+150, 100 and 50 of scheduled interest; the bank debits 10,180, 10,120 and 10,060. Each repays 10,000 (2610 holds 20,000
+and then 10,000, as the bank says), 2620 pays what accrued and 7150 takes the 30, 20 and 10 beyond it: 360 in all.
 
 Prepayment (test `loans_prepayment_reduces_principal`): the same loan, 60,000 paid on 1 February is 600 of interest (what
 accrued) and 59,400 of principal, so 2610 holds 60,600. The bank's settlement of 60,903 on 1 March (60,600 and 303 of
@@ -137,15 +150,17 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
-| POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`, `loan.schedule.N.principal` or `.interest: out_of_range`; `amount: terms_locked` once lines are matched); `409 period_locked` |
+| POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, variable?, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`, `loan.schedule.N.principal` or `.interest: out_of_range`; `amount: terms_locked` once lines are matched); `409 period_locked` |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
 | POST | `/:id/events` | `{ kind, date, amount?, amount_currency?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 
-A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part }] }`
-(`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham accounts): `422 links:
-facility_part \| exceeds_facility \| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order`. The line is then categorised to the
+A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
+interest? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham accounts;
+`interest`: an instalment's interest from the bank's statement): `422 links: facility_part \| exceeds_facility \|
+exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
+out_of_range`. The line is then categorised to the
 accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the
 line takes it back.
 

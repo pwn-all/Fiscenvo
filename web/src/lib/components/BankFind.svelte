@@ -42,7 +42,11 @@
 	);
 	const KINDS = $derived(incoming ? ['invoice', 'payment', 'expense', 'facility'] : ['expense', 'claim', 'batch', 'payment', 'facility']);
 	const key = (c: BankSuggestion) => `${c.kind}:${c.id}:${c.payment_id ?? ''}`;
-	const total = $derived(sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
+	/** A facility's movement posts the whole line itself (a loan's principal and interest): nothing is left over. */
+	const facility = $derived(Object.values(chosen).find((x) => x.c.kind === 'facility')?.c);
+	/** A loan instalment's interest as the bank's statement shows it (a variable rate, a prepayment); empty: the app splits it. */
+	let interest = $state('');
+	const total = $derived(facility ? line : sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
 	// Signed as it moves the bank: less arrived (or more left) than the documents settle is negative.
 	const difference = $derived((Number(line) - Number(total)).toFixed(2));
 	const editable = (c: BankSuggestion) => c.kind === 'invoice' || c.kind === 'expense';
@@ -80,7 +84,8 @@
 			id: c.id,
 			payment_id: c.payment_id,
 			part: c.part,
-			amount: editable(c) ? decimalInput(amount) : undefined
+			amount: editable(c) ? decimalInput(amount) : undefined,
+			interest: c.kind === 'facility' && c.part === 'instalment' && interest.trim() ? decimalInput(interest) : undefined
 		}));
 		const off = Number(difference) !== 0;
 		busy = true;
@@ -137,6 +142,9 @@
 	<div class="totals stack tight">
 		<span class="row between small"><span>{t('tr.find_line')}</span><Amount value={line} currency={account.currency} /></span>
 		<span class="row between small"><span>{t('tr.find_chosen')}</span><Amount value={total} currency={account.currency} /></span>
+		{#if facility?.part === 'instalment'}
+			<Field id="bf-interest" label={t('tr.find_interest')} bind:value={interest} optional inputmode="decimal" dir="ltr" hint={t('tr.find_interest_hint')} />
+		{/if}
 		{#if Object.keys(chosen).length && Number(difference) !== 0}
 			<span class="row between small strong"><span>{t('tr.find_difference')}</span><Amount value={difference} currency={account.currency} /></span>
 			<Field id="bf-off" label={t('tr.write_off_to')} bind:value={writeOff} options={offAccounts} hint={t('tr.write_off_hint')} />

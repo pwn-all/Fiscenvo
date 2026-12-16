@@ -1795,7 +1795,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
   and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
-  split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
+  split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan, so a repayment
+  repays the scheduled principal and the rest is interest; when matching a repayment in **Find and match**, type the
+  **Interest in this repayment** from the bank statement for a prepayment or an early payoff), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
