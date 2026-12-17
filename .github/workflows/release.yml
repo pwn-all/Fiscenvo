@@ -102,7 +102,7 @@ jobs:
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: web
           path: web/build
@@ -191,7 +191,7 @@ jobs:
     env:
       LABEL: ${{ needs.identity.outputs.label }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: dist-*
