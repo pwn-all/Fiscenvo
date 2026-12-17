@@ -176,7 +176,7 @@
 		<span class="row between small"><span>{t('tr.find_line')}</span><Amount value={line} currency={account.currency} /></span>
 		<span class="row between small"><span>{t('tr.find_chosen')}</span><Amount value={total} currency={account.currency} /></span>
 		{#if facility?.part === 'instalment'}
-			<Field id="bf-interest" label={t('tr.find_interest')} bind:value={interest} optional inputmode="decimal" dir="ltr" hint={t('tr.find_interest_hint')} />
+			<Field id="bf-interest" label={t('tr.find_interest')} bind:value={interest} optional={!facility.interest_required} inputmode="decimal" dir="ltr" hint={t('tr.find_interest_hint')} />
 			<label class="check small"><input type="checkbox" bind:checked={payoff} /><span class="stack tight"><span>{t('tr.find_payoff')}</span><span class="muted">{t('tr.find_payoff_hint')}</span></span></label>
 			{#if payoff && gapAsked && Number(gap) > 1}
 				<label class="check small"><input type="checkbox" bind:checked={bookGap} /><span class="stack tight"><span>{t('tr.find_book_gap', { amount: money(gap) })}</span><span class="muted">{t('tr.find_book_gap_hint')}</span></span></label>

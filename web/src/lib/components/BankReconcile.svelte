@@ -116,10 +116,15 @@
 						: kind === 'facility'
 							? 'chart'
 							: 'receipt';
+	/** A variable-rate instalment's interest as the bank's statement shows it: it is accepted only with it. */
+	let interest = $state('');
 	// A set of recorded payments (a deposit of cheques, a provider's day) is sent as its links.
 	const accept = (s: BankSuggestion) =>
 		act(
-			() => post<BankTx>(`${base}/match`, { links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id, part: s.part }] }),
+			() =>
+				post<BankTx>(`${base}/match`, {
+					links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id, part: s.part, interest: s.interest_required ? decimalInput(interest) : undefined }]
+				}),
 			t('bank.matched')
 		);
 
@@ -236,7 +241,8 @@
 		if (busy || mode !== 'none' || ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(el.tagName)) return;
 		if (e.key === 'Enter' && suggestions?.[0] && tx.status === 'unmatched' && canWrite()) {
 			e.preventDefault();
-			accept(suggestions[0]);
+			if (suggestions[0].interest_required && !interest.trim()) document.getElementById('br-interest-0')?.focus();
+			else accept(suggestions[0]);
 		} else if (e.key.toLowerCase() === 'i' && tx.status === 'unmatched' && canWrite()) {
 			act(() => post<BankTx>(`${base}/ignore`, { ignored: true }), t('bank.status.ignored'));
 		} else if (e.key.toLowerCase() === 'j' && onnext) {
@@ -330,11 +336,15 @@
 							<span class="grow stack tight">
 								<span class="strong">{s.label}</span>
 								<span class="small muted">{s.links ? t('mny.set', { n: s.links.length }) : s.kind === 'facility' ? `${tc('tr.part', s.part ?? '')} · ${date(s.detail)}` : s.kind === 'payment' || s.kind === 'transfer' ? `${tc('bank.kind', s.kind)} · ${s.detail}` : s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>
+								{#if s.interest_required}<span class="small muted">{t('tr.sugg_interest')}</span>{/if}
 							</span>
 							<span class="badge {s.confidence === 'high' ? 'ok' : s.confidence === 'medium' ? 'warn' : ''}">{tc('bank.conf', s.confidence)}</span>
 							<span class="num small"><Amount value={s.amount} currency={account.currency} /></span>
 							{#if canWrite()}
-								<button class="btn sm {i === 0 ? 'primary' : ''}" disabled={busy} onclick={() => accept(s)}>{t('bank.accept')}</button>
+								{#if s.interest_required}
+									<input id="br-interest-{i}" class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.find_interest')} placeholder={t('tr.find_interest')} bind:value={interest} onkeydown={(e) => e.key === 'Enter' && interest.trim() && !busy && accept(s)} />
+								{/if}
+								<button class="btn sm {i === 0 ? 'primary' : ''}" disabled={busy || (s.interest_required && !interest.trim())} onclick={() => accept(s)}>{t('bank.accept')}</button>
 							{/if}
 						</li>
 					{/each}
@@ -448,6 +458,10 @@
 		gap: 10px;
 		padding: 10px 0;
 		flex-wrap: nowrap;
+	}
+	.sugg .amt {
+		inline-size: 9rem;
+		text-align: end;
 	}
 	.actions {
 		gap: 8px;

@@ -95,7 +95,11 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     `a_true_up_of_earlier_tax_periods_interest_is_flagged`).
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     each of its repayments is matched with the interest the bank charged, so its principal never drifts from the
-    bank's.
+    bank's. Its next instalment is still suggested for a line of the schedule's amount, at most at medium confidence
+    and with `interest_required: true`: the bank screen asks for the statement's interest beside **Accept**, "accept
+    clear matches" and the rules never match it by itself, and it does not keep another clear match from being
+    accepted. The assistant's `suggest_bank_matches` marks the loan `variable` (tests
+    `a_variable_rate_instalment_waits_for_the_banks_interest`, `a_variable_rate_early_payoff_takes_the_banks_interest`).
   The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no

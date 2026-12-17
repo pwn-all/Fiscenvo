@@ -2808,6 +2808,10 @@ struct Candidate {
     /// it is booked against interest.
     #[serde(skip_serializing_if = "Option::is_none")]
     outstanding: Option<Decimal>,
+    /// A variable-rate loan's instalment: matched only with the interest of the bank's statement (`facilities::plan`),
+    /// so never accepted by itself (`clear_winner`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    interest_required: bool,
 }
 
 /// Ranks open documents for one line (`id`, on the account with ledger code `code`): amount, document number and name
@@ -3065,10 +3069,14 @@ fn suggest(
             score += 20;
             reasons.push("name");
         }
+        // A variable rate's instalment is the schedule's estimate: at most medium, and it waits for the interest.
+        if f.variable {
+            score = score.min(79);
+        }
         if score >= 50 {
             let mut c =
                 candidate("facility", f.id, f.label.clone(), f.date.to_string(), d.amount.abs(), score, reasons);
-            (c.part, c.outstanding) = (Some(f.part), f.outstanding);
+            (c.part, c.outstanding, c.interest_required) = (Some(f.part), f.outstanding, f.variable);
             out.push(c);
         }
     }
@@ -3160,7 +3168,7 @@ fn browse(d: &TxData, date: Date, currency: &str, book: &Book, q: &str, kind: Op
     }
     for f in book.facilities.iter().filter(|f| f.currency == currency && (f.amount > Decimal::ZERO) == incoming) {
         let mut c = candidate("facility", f.id, f.label.clone(), f.date.to_string(), f.amount.abs(), 0, vec![]);
-        (c.part, c.outstanding) = (Some(f.part), f.outstanding);
+        (c.part, c.outstanding, c.interest_required) = (Some(f.part), f.outstanding, f.variable);
         add(f.date, c);
     }
     let q = q.trim().to_uppercase();
@@ -3234,6 +3242,7 @@ fn candidate(
         links: Vec::new(),
         part: None,
         outstanding: None,
+        interest_required: false,
     }
 }
 
@@ -3262,13 +3271,15 @@ impl Candidate {
     }
 }
 
-/// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest.
+/// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest. One that needs the
+/// bank's interest is never it, and stands in no other's way.
 fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
-    let top = cands.first().filter(|c| c.confidence == "high" && !c.reasons.contains(&"amount_close"))?;
+    let mut open = cands.iter().filter(|c| !c.interest_required);
+    let top = open.next().filter(|c| c.confidence == "high" && !c.reasons.contains(&"amount_close"))?;
     if cands.iter().filter(|c| c.reasons.contains(&"number")).nth(1).is_some() {
         return None;
     }
-    cands.get(1).is_none_or(|second| second.score + 20 <= top.score).then_some(top)
+    open.next().is_none_or(|second| second.score + 20 <= top.score).then_some(top)
 }
 
 /// Stricter, for automation: an invoice paid in full (or a recorded payment of exactly the line) with its number or
@@ -6064,7 +6075,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "suggest_bank_matches",
-        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, marketplace payouts, with confidence and reasons. For money out, also `loans`: each open loan on the line's account with its next instalment and the principal outstanding as the app shows it (for a prepayment or a final settlement of another amount).",
+        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, marketplace payouts, with confidence and reasons. For money out, also `loans`: each open loan on the line's account with its next instalment, the principal outstanding as the app shows it (for a prepayment or a final settlement of another amount) and whether its rate is variable. A suggestion with interest_required (a variable-rate instalment) is matched only with the interest of the bank's statement: ask the user for it.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "transaction_id": { "type": "string" } }), &["transaction_id"]),
@@ -6086,7 +6097,7 @@ pub const TOOLS: &[Tool] = &[
                         "payment_id": { "type": "string", "description": "kind payment: the recorded payment on invoice id" },
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
                         "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
-                        "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; required unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due, a variable rate's new interest)" },
+                        "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; always required for a variable-rate loan (loans variable, suggestions interest_required), and for a fixed rate unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due)" },
                         "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it; what its split leaves of the principal the app shows (the loan's outstanding) is booked against interest. While an instalment is due more than 7 days after the line, a gap above AED 1.00 is refused (principal_left): usually a prepayment or an ordinary instalment marked by mistake" },
                         "book_gap": { "type": "string", "description": "with payoff, after principal_left: the gap the user confirmed as the bank's final figure, booked against interest: the loan's outstanding (suggest_bank_matches loans) less the line's principal (the line less its interest), to the fils; another figure is refused (principal_left). The user confirms it in the app" }
                     }, "required": ["kind", "id"] } }
@@ -6187,7 +6198,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .filter(|f| f.code.as_deref().is_none_or(|c| c == a.ledger_code))
                     .map(|f| {
                         json!({ "id": f.id, "label": f.label, "next_due": f.date, "next_instalment": f.amount.abs(),
-                                "outstanding": f.outstanding })
+                                "outstanding": f.outstanding, "variable": f.variable })
                     })
                     .collect();
                 Ok((json!({ "transaction": tx_json(&t), "suggestions": suggestions, "loans": loans }), None))
@@ -6436,6 +6447,7 @@ mod tests {
                 date: day("2027-02-01"),
                 words: vec!["Emirates NBD".into(), "TL-4471".into()],
                 outstanding: None,
+                variable: false,
             }],
             cheques: Vec::new(),
         }
@@ -6475,6 +6487,27 @@ mod tests {
             browse(&line("1050.00", "x"), day("2026-12-05"), "AED", &b, "", Some("invoice"))[0].reasons,
             ["amount"]
         );
+    }
+
+    /// A variable-rate loan's instalment of the schedule's amount, on its day with the bank's reference, is the
+    /// schedule's estimate: a medium suggestion that needs the bank's interest, never accepted by itself, and a bill of
+    /// the same amount clearly named still is.
+    #[test]
+    fn a_variable_rate_instalment_waits_for_the_banks_interest() {
+        let mut b = book();
+        b.facilities[0].variable = true;
+        let c = suggest(
+            &line("-10327.97", "LOAN REPAYMENT TL-4471"),
+            (Uuid::nil(), day("2027-02-01")),
+            (Uuid::nil(), "AED", "1010"),
+            &b,
+        );
+        assert_eq!((c[0].kind, c[0].confidence, c[0].interest_required), ("facility", "medium", true));
+        assert!(clear_winner(&c).is_none());
+        let mut loan = candidate("facility", Uuid::from_u128(11), "Loan".into(), String::new(), d("1"), 90, vec![]);
+        loan.interest_required = true;
+        let bill = candidate("expense", Uuid::from_u128(12), "Bill".into(), String::new(), d("1"), 85, vec![]);
+        assert_eq!(clear_winner(&[loan, bill]).map(|c| c.id), Some(Uuid::from_u128(12)));
     }
 
     #[test]

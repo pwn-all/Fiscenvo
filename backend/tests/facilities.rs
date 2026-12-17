@@ -1028,7 +1028,8 @@ async fn outstanding(b: &mut Browser, base: &str, loan: &Value) -> rust_decimal:
 /// A variable-rate loan of 30,000 (10,000 with 150, 100 and 50 of scheduled interest) paid off on 1 March with 20,090:
 /// EIBOR fell, so 90 of it is interest, not the schedule's 100, and not the 9,990 that guessing the rest as interest
 /// would book. Every repayment of a variable rate needs the statement's interest, even one of exactly the scheduled
-/// instalment, whose split is only an estimate. Refused until the statement's interest is typed, it then clears 2610
+/// instalment, whose split is only an estimate: suggested at medium confidence as needing it, never accepted by "accept
+/// clear matches". Refused until the statement's interest is typed, it then clears 2610
 /// and 2620, and the year's interest expense, on the books and in the Corporate Tax return's net interest (Decree-Law
 /// 47/2022 Art. 30), is the 240 the bank charged.
 #[tokio::test]
@@ -1042,10 +1043,16 @@ async fn a_variable_rate_early_payoff_takes_the_banks_interest() {
         &mut ceo,
         &base,
         &acc,
-        "01/02/2026;LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN SETTLEMENT;P;20,090.00;\n",
+        "01/02/2026;ADCB LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN SETTLEMENT;P;20,090.00;\n",
     )
     .await;
-    // Exactly the instalment the schedule asks, but at a variable rate: with the interest from the statement.
+    // Exactly the instalment the schedule asks, on its day with the bank's name, but at a variable rate: suggested as
+    // the schedule's estimate that needs the statement's interest, and never accepted by itself.
+    let s = ceo.ok("GET", &format!("{base}/bank/transactions/{}/suggestions", lines["I1"]), None).await;
+    let c = s.as_array().unwrap().iter().find(|c| c["kind"] == "facility").cloned().unwrap_or_default();
+    assert_eq!((&c["confidence"], &c["interest_required"]), (&json!("medium"), &json!(true)), "{s}");
+    let accepted = ceo.ok("POST", &format!("{base}/bank/accept-suggestions"), Some(json!({}))).await;
+    assert_eq!(accepted["matched"], 0, "{accepted}");
     let (status, err) = repay(&mut ceo, &base, &lines["I1"], &loan, None, false).await;
     assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("interest_required")), "{err}");
     let (status, t) = repay(&mut ceo, &base, &lines["I1"], &loan, Some("150"), false).await;

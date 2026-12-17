@@ -70,9 +70,11 @@ export type BankSuggestion = {
 	 * payment batch the bank paid as one debit; accepting it pays each of its bills. */
 	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch' | 'payroll_run' | 'payroll_return' | 'payment' | 'transfer' | 'facility' | 'cheque';
 	id: string;
-	/** A `facility` candidate's movement; a loan instalment's principal outstanding as the app shows it. */
+	/** A `facility` candidate's movement; a loan instalment's principal outstanding as the app shows it;
+	 * `interest_required`: a variable-rate instalment, matched only with the interest of the bank's statement. */
 	part?: FacilityPart;
 	outstanding?: string;
+	interest_required?: boolean;
 	/** A `payroll_return`'s employee. */
 	employee_id?: string;
 	/** A `payment` candidate's recorded payment; `links`: several recorded payments the line is together. `transfer`:

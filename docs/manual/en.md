@@ -1802,7 +1802,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
   repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
-  type the **Interest in this repayment** from the bank statement), letters of credit with their margin, documents and settlement by
+  type the **Interest in this repayment** from the bank statement; a variable-rate instalment suggested on the line
+  has the same field beside **Accept**, and **Accept clear matches** leaves it to you), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.

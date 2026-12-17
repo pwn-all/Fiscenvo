@@ -179,6 +179,8 @@ pub struct Expected {
     pub words: Vec<String>,
     /// A loan instalment's principal outstanding.
     pub outstanding: Option<Decimal>,
+    /// A variable-rate loan's instalment: matched only with the interest of the bank's statement (`plan`).
+    pub variable: bool,
 }
 
 /// A term loan's repayments never replenish the draw limit.
@@ -979,6 +981,7 @@ pub async fn expected(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Expected
                     date,
                     words: words.clone(),
                     outstanding: (part == "instalment").then_some((m.drawn - m.repaid).max(Decimal::ZERO)),
+                    variable: part == "instalment" && d.loan.as_ref().is_some_and(|t| t.variable),
                 });
             }
         };
