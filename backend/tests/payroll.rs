@@ -1913,6 +1913,78 @@ async fn undated_unpaid_days_beside_a_timesheet_are_never_deducted_from_a_leaver
     }
 }
 
+/// A line's unpaid days lowered below its timesheets' leave which of them stay unpaid unknown: only those that cannot have
+/// fallen after the last day come off a leaver's pay (Art. 25(1)(b)). April, fixed pay 6,000, last day 20 April. Lina's
+/// timesheet has 3 unpaid days on 6–8 April and 2 on 27–28 April, lowered to 2: the run paid 28 days (5,600), and the 2
+/// kept may be the 27th and 28th, so 20 are earned, 8 overpaid, 1,600 deducted, and the 400 more if they fell before it
+/// is shown. Sara's 5 are on 6–10 April, lowered to 2: those 2 fell before it whichever they are, 18 earned, 2,000.
+#[tokio::test]
+async fn unpaid_days_lowered_below_the_timesheets_are_deducted_only_where_certain() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("lowered-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let lina =
+        ceo.ok("POST", &p("employees"), Some(person("Lina", "307", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let sara =
+        ceo.ok("POST", &p("employees"), Some(person("Sara", "308", "IN", "2024-01-01", "4000", "2000", None))).await;
+    for (e, from, to) in
+        [(&lina, "2026-04-06", "2026-04-08"), (&lina, "2026-04-27", "2026-04-28"), (&sara, "2026-04-06", "2026-04-10")]
+    {
+        let leave = json!({ "employee_id": e["id"], "kind": "unpaid", "from": from, "to": to });
+        ceo.ok("POST", &p("attendance/leave"), Some(leave)).await;
+    }
+    for e in [&lina, &sara] {
+        let id = e["id"].as_str().unwrap();
+        ceo.ok("POST", &p(&format!("attendance/timesheets/{id}/approve")), Some(json!({ "month": "2026-04" }))).await;
+    }
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let rid = april["id"].as_str().unwrap();
+    let applied = ceo
+        .ok(
+            "POST",
+            &p(&format!("payroll/runs/{rid}/attendance")),
+            Some(json!({ "employee_ids": [lina["id"], sara["id"]] })),
+        )
+        .await;
+    for e in [&lina, &sara] {
+        assert_eq!(line_of(&applied, e).1["leave_days"].as_u64(), Some(5), "{applied}");
+    }
+    let lines = json!({ "lines": [{ "employee_id": lina["id"], "leave_days": 2 }, { "employee_id": sara["id"], "leave_days": 2 }] });
+    let april = ceo.ok("PUT", &p(&format!("payroll/runs/{rid}")), Some(lines)).await;
+    for e in [&lina, &sara] {
+        let l = line_of(&april, e).1;
+        assert_eq!((l["leave_days"].as_u64(), dec(&l["fixed_paid"])), (Some(2), Decimal::from(5600)), "{l}");
+        assert!(l["attendance"].is_object(), "{l}");
+    }
+    ceo.approve_payroll(&p(&format!("payroll/runs/{rid}"))).await;
+
+    for (e, deducted, days, shown) in [(&lina, 1600, 8, Some(400)), (&sara, 2000, 10, None)] {
+        let settle =
+            json!({ "employee_id": e["id"], "last_day": "2026-04-20", "reason": "resignation", "leave_days": "0" });
+        let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
+        let items = ss["lines"][0]["deduction_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{ss}");
+        assert_eq!(
+            (items[0]["kind"].as_str(), dec(&items[0]["amount"])),
+            (Some("overpayment"), Decimal::from(deducted)),
+            "{ss}"
+        );
+        assert_eq!(ss["settlement"]["overpaid_days"], days, "{ss}");
+        let undated = &ss["settlement"]["undated_overpayment"];
+        assert_eq!(undated.as_str().map(|_| dec(undated)), shown.map(Decimal::from), "{ss}");
+    }
+}
+
 /// A temporary contract ending six months in that the worker was kept on past is judged by the service actually given
 /// (Art. 51(1)): joined 1 January 2025, contract end 30 June 2025, last day 31 March 2026, basic 10,000: 455 days,
 /// 10,000 / 30 × 21 × 455 / 365 = 8,726.03; and the months run since accrue the provision.

@@ -502,8 +502,11 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
    the days left after the settlement. If the month's run already paid days after the last working day, the
-   settlement takes their pay back as an overpayment deduction. Unpaid days typed on that run are counted before
-   the last day (the deduction's note says how many); edit the deduction in the draft if they fell after it. If unused leave changed since you drafted the
+   settlement takes their pay back as an overpayment deduction. Unpaid days dated by an approved timesheet before
+   the last day count before it (the deduction's note says how many). Unpaid days the run cannot date are never
+   deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
+   fallen after the last day. The settlement shows what more was overpaid if they fell before it; add it as a
+   deduction in the draft when they did. If unused leave changed since you drafted the
    settlement, recreate it.
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and

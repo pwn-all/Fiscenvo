@@ -237,7 +237,12 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   day 20 April: 5 days overpaid either way, 5,000 × 5 / 25 = 1,000 comes off, and another 1,000 is shown (unpaid 1–5
   April: 15 days earned, 10 overpaid, 2,000 in all). With 2 of the 5 dated 6–7 April by the timesheet and 3 typed:
   18 days earned, 7 overpaid, 1,400 comes off and 600 is shown (test
-  `undated_unpaid_days_beside_a_timesheet_are_never_deducted_from_a_leaver`).
+  `undated_unpaid_days_beside_a_timesheet_are_never_deducted_from_a_leaver`). Unpaid days lowered on the run below
+  the timesheets' (some excused) leave which stay unpaid unknown: only as many as cannot all have fallen after the last
+  day count before it, and the rest that might have are shown. Fixed pay 6,000, 3 unpaid days on 6–8 April and 2 on
+  27–28 April lowered to 2: 28 days paid (5,600), 20 earned, 8 overpaid, 1,600 comes off and 400 is shown; 5 on 6–10
+  April lowered to 2: both fell before the 20th, 18 earned, 2,000 (test
+  `unpaid_days_lowered_below_the_timesheets_are_deducted_only_where_certain`).
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans

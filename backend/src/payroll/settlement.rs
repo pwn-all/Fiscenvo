@@ -218,8 +218,13 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
                     .flat_map(|x| &x.data.days)
                     .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d <= last))
                     .count();
-                // Days typed beyond the timesheets' have no date either.
-                (u32::try_from(dated).unwrap_or(u32::MAX).min(l.leave_days), l.leave_days.saturating_sub(a.unpaid_days))
+                let dated = u32::try_from(dated).unwrap_or(u32::MAX);
+                // Lowered below the timesheets', which of their days stay unpaid is unknown: only those that cannot all
+                // have fallen after the last day are before it, the others might be. Days typed beyond the timesheets'
+                // have no date either.
+                let kept = l.leave_days.min(a.unpaid_days);
+                let before = kept.saturating_sub(a.unpaid_days.saturating_sub(dated)).min(dated);
+                (before, dated.min(kept) - before + l.leave_days.saturating_sub(a.unpaid_days))
             }
             _ => (0, l.leave_days),
         };
