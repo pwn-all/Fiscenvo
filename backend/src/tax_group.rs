@@ -165,6 +165,11 @@ impl Membership {
         })
     }
 
+    /// The group return for the period starting `start` is marked filed with the company in it.
+    pub(crate) fn filed_for(&self, start: Date) -> bool {
+        self.filed().any(|f| v::parse_date(&f.start) == Some(start))
+    }
+
     /// The first day of the first group return filed with the company.
     fn first_filed(&self) -> Option<Date> {
         self.filed().filter_map(|f| v::parse_date(&f.start)).min()

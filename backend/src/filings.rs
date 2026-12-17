@@ -579,11 +579,14 @@ pub struct Check {
     pub severity: String,
     pub count: usize,
     pub refs: Vec<String>,
+    /// What the check lists beyond its references, read live (a loan's true-up: its shares).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 fn check(out: &mut Vec<Check>, code: &str, severity: &str, refs: Vec<String>) {
     if !refs.is_empty() {
-        out.push(Check { code: code.into(), severity: severity.into(), count: refs.len(), refs });
+        out.push(Check { code: code.into(), severity: severity.into(), count: refs.len(), refs, detail: None });
     }
 }
 
@@ -2386,6 +2389,26 @@ pub(crate) fn ct_applies(s: &Settings, start: Date) -> bool {
     start >= corporate_tax::sbr_window().0 && s.ct_started(start)
 }
 
+/// The status of the company's Corporate Tax return for `p` (`open` while there is none); for a Tax Group period the
+/// group return's, `filed` once the Parent marked it so, as the group files one return (Art. 40(4)-(5)).
+pub(crate) async fn ct_status(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    groups: &[crate::tax_group::Membership],
+    p: Period,
+) -> AppResult<String> {
+    if let Some(g) = groups.iter().find(|g| g.covers(p.start, p.end)) {
+        return Ok(if g.filed_for(p.start) { "filed" } else { "open" }.into());
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_start = $2")
+            .bind(ctx.id)
+            .bind(p.start)
+            .fetch_optional(&st.db)
+            .await?;
+    Ok(status.unwrap_or_else(|| "open".into()))
+}
+
 /// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular
 /// year holding the day before a short first period overlaps it and is not one; a natural person's are calendar years).
 fn earlier_periods(s: &Settings, profile: &corporate_tax::Profile, before: Date) -> Vec<Period> {
@@ -2980,6 +3003,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     earlier.sort();
     earlier.dedup();
     check(&mut checks, "ct_loan_interest_trued_up", "warning", earlier);
+    // Beside the check, not in the figures: an approved return's snapshot would show an older list and older statuses.
+    if let Some(c) = checks.last_mut().filter(|c| c.code == "ct_loan_interest_trued_up") {
+        c.detail = Some(json!(trued));
+    }
     // The Parent files the group's return (Art. 40(4)-(5)): approving this one is refused (`approve`).
     let grouped = groups.iter().any(|g| g.covers(f.period.start, f.period.end));
     check(
@@ -3183,9 +3210,6 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     if !errors.is_empty() {
         figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
-    }
-    if !trued.is_empty() {
-        figures["interest_trued_up"] = json!(trued);
     }
     for (key, amount) in [("transfer_pricing", ab.transfer_pricing), ("exempt_income_costs", ab.exempt_income_costs)] {
         if !amount.is_zero() {

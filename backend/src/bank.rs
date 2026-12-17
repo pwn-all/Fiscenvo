@@ -6241,25 +6241,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let labels = t.data.links.iter().map(|l| l.label.clone()).collect::<Vec<_>>().join(", ");
                 let out = matched_json(st, ctx, &t).await?;
                 // The card is what a confirmed action keeps (`agent::decide_action`): it carries the true-up too.
-                let trued = out["warnings"].as_array().into_iter().flatten().map(|w| {
-                    let periods = w["periods"].as_array().into_iter().flatten();
-                    let periods: Vec<String> = periods
-                        .map(|p| format!("from {} AED {}", p["start"].as_str().unwrap_or(""), p["amount"].as_str().unwrap_or("")))
-                        .collect();
-                    format!(
-                        ". AED {} of principal booked against interest trues up interest these earlier Tax Periods deducted: {}. \
-                         If correcting an earlier return raises its Payable Tax by more than AED 10,000, submit a Voluntary \
-                         Disclosure within 20 Business Days of becoming aware of the error (Executive Regulation of the Tax \
-                         Procedures Law, Art. 10(1)(a)); if by AED 10,000 or less, correct it \"in the Tax Return that has not \
-                         become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which \
-                         the error has been discovered, whichever is earlier\" (Art. 10(1)(b)(1)). If you correct an earlier \
-                         period, take the same amount out of this period's taxable income with the Corporate Tax adjustment \
-                         \"Less: other deductions\", so it is not taxed twice",
-                        w["amount"].as_str().unwrap_or(""),
-                        periods.join(", ")
-                    )
-                });
-                let summary = format!("Bank line {} {} matched to {labels}{}", t.date, t.data.amount, trued.collect::<String>());
+                let trued = out["warnings"].as_array().into_iter().flatten().map(crate::facilities::advice);
+                let summary =
+                    format!("Bank line {} {} matched to {labels}{}", t.date, t.data.amount, trued.collect::<String>());
                 Ok((out, card(summary)))
             }
             "categorise_bank_transaction" => {

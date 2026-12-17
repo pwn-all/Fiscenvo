@@ -9,6 +9,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
+	import { trueUpNotes } from '#lib/ct.ts';
+	import type { TrueUp } from '#lib/types.ts';
 	import type { BankAccount, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -108,11 +110,12 @@
 		const off = Number(difference) !== 0;
 		busy = true;
 		try {
-			type Trued = { code: string; amount: string; periods: { start: string; amount: string }[] };
+			type Trued = Pick<TrueUp, 'amount' | 'status' | 'periods'> & { code: string };
 			const r = await post<BankTx & { warnings?: Trued[] }>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
 			// The true-up lands in this period, as the server booked it; each earlier period's share is the user's to check.
 			const trued = r.warnings?.find((w) => w.code === 'interest_trued_up');
-			const body = trued && t('tr.trued_up', { amount: money(trued.amount), periods: trued.periods.map((p) => `${date(p.start)}: ${money(p.amount)}`).join(', ') });
+			const shares = trued?.periods.map((p) => `${date(p.start)}: ${money(p.amount)} (${tc('fstatus', p.status)})`).join(', ');
+			const body = trued && [t('tr.trued_up', { amount: money(trued.amount), periods: shares ?? '' }), ...trueUpNotes([trued]).map((k) => t(k))].join(' ');
 			onmatched(r);
 			if (body) await ask({ title: t('tr.trued_up_title'), body, confirm: t('common.close') });
 		} catch (err) {

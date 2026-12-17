@@ -5057,8 +5057,9 @@ async fn a_tax_group_definition_cannot_supply_filed_returns() {
 
 /// A member's loan settled in a group year that trued up interest its instalments of an earlier year overstated is
 /// named on the group's return (Decree-Law 47/2022 Art. 30, 40(5)): the Subsidiary's loan of 20,000, 200 of interest
-/// in its 2025 instalment and 100 in its 2026 one, both at the schedule's split, settled on 1 February 2026 leaving 150,
-/// of which 100 is 2025's.
+/// in its 2024 instalment and 100 in its 2025 one, both at the schedule's split, settled on 1 February 2025 leaving 150,
+/// of which 100 is 2024's. The returns' statuses are the group's, as the Parent marks them filed: the 2025 return
+/// marked filed no longer reads the member's own adjustments, and the warning says so.
 #[tokio::test]
 async fn a_members_loan_true_up_is_named_on_the_group_return() {
     let Some((mut ceo, _)) = owner("ctg-trued").await else { return };
@@ -5075,21 +5076,21 @@ async fn a_members_loan_true_up_is_named_on_the_group_return() {
         .as_str()
         .unwrap()
         .to_string();
-    let schedule = json!([{ "date": "2025-12-01", "principal": "10000", "interest": "200" },
-                          { "date": "2026-01-01", "principal": "5000", "interest": "100" },
-                          { "date": "2026-02-01", "principal": "5000", "interest": "50" }]);
+    let schedule = json!([{ "date": "2024-12-01", "principal": "10000", "interest": "200" },
+                          { "date": "2025-01-01", "principal": "5000", "interest": "100" },
+                          { "date": "2025-02-01", "principal": "5000", "interest": "50" }]);
     let loan = ceo
         .ok(
             "POST",
             &format!("{base}/bank/facilities"),
             Some(json!({ "kind": "loan", "name": "Term loan", "bank": "ADCB", "account_id": acc, "amount": "20000",
-                         "start": "2025-11-01", "expiry": "2026-02-01",
+                         "start": "2024-11-01", "expiry": "2025-02-01",
                          "loan": { "rate": "6", "method": "custom", "schedule": schedule } })),
         )
         .await;
-    let content = "Date;Description;Reference;Debit;Credit\n01/11/2025;LOAN DRAWDOWN;D;;20,000.00\n\
-                   01/12/2025;LOAN INSTALMENT;I1;10,200.00;\n01/01/2026;LOAN INSTALMENT;I2;5,100.00;\n\
-                   01/02/2026;LOAN SETTLEMENT;F;4,880.00;\n";
+    let content = "Date;Description;Reference;Debit;Credit\n01/11/2024;LOAN DRAWDOWN;D;;20,000.00\n\
+                   01/12/2024;LOAN INSTALMENT;I1;10,200.00;\n01/01/2025;LOAN INSTALMENT;I2;5,100.00;\n\
+                   01/02/2025;LOAN SETTLEMENT;F;4,880.00;\n";
     ceo.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({ "content": content }))).await;
     let list = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}&limit=50"), None).await;
     let line = |r: &str| {
@@ -5110,15 +5111,23 @@ async fn a_members_loan_true_up_is_named_on_the_group_return() {
     }
     let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
     let gid = g["id"].as_str().unwrap();
-    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" } });
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100" } });
     ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
-    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let share = |status: &str| json!([{ "start": "2024-01-01", "amount": "100.00", "status": status }]);
+    let r = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     let t = &r["interest_trued_up"];
     assert_eq!(
-        (&t[0]["company"], &t[0]["amount"], &t[0]["periods"]),
-        (&json!(s), &json!("150.00"), &json!([{ "start": "2025-01-01", "amount": "100.00" }])),
+        (&t[0]["company"], &t[0]["amount"], &t[0]["status"], &t[0]["periods"]),
+        (&json!(s), &json!("150.00"), &json!("open"), &share("open")),
         "{t}"
     );
-    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
+    let r = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
     assert_eq!(r["interest_trued_up"], json!([]), "{}", r["interest_trued_up"]);
+    for (start, filed_on) in [("2024-01-01", "2025-03-01"), ("2025-01-01", "2026-03-01")] {
+        ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": start, "filed_on": filed_on }))).await;
+    }
+    let r = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    let t = &r["interest_trued_up"][0];
+    assert_eq!((&t["status"], &t["periods"]), (&json!("filed"), &share("filed")), "{t}");
 }

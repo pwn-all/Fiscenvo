@@ -1410,8 +1410,8 @@ async fn earlier_loan(
 #[tokio::test]
 async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
     let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-periods", false).await else { return };
-    let warned = json!([{ "code": "interest_trued_up", "amount": "150.00",
-                          "periods": [{ "start": "2025-01-01", "amount": "100.00" }] }]);
+    let warned = json!([{ "code": "interest_trued_up", "amount": "150.00", "status": "open",
+                          "periods": [{ "start": "2025-01-01", "amount": "100.00", "status": "open" }] }]);
     let (status, t) = repay(&mut ceo, &base, &lines["Z"], &loan, Some("200"), true).await;
     assert_eq!(status, StatusCode::OK, "{t}");
     assert_eq!(splits(&t), [("2610".into(), dec("5000")), ("2620".into(), dec("50"))].into(), "{t}");
@@ -1422,7 +1422,8 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
         check.map(|c| (c["severity"].clone(), c["refs"].clone())),
         Some((json!("warning"), json!(["2025-01-01"])))
     );
-    let shares = &ct["ct"]["interest_trued_up"][0];
+    let shares = &ct["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_loan_interest_trued_up").unwrap()["detail"]
+        [0];
     assert_eq!((&shares["amount"], &shares["periods"]), (&warned[0]["amount"], &warned[0]["periods"]), "{shares}");
     let ct = ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
     assert!(!ct["checks"].as_array().unwrap().iter().any(|c| c["code"] == "ct_loan_interest_trued_up"), "{ct}");
@@ -1460,7 +1461,55 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
     take(&mut ceo, &base, &lines["I2"], &loan, "instalment").await;
     let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("30"), true).await;
     assert_eq!(status, StatusCode::OK, "{t}");
-    assert_eq!(t["warnings"][0]["periods"], json!([{ "start": "2024-01-01", "amount": "50.00" }]), "{t}");
+    assert_eq!(
+        t["warnings"][0]["periods"],
+        json!([{ "start": "2024-01-01", "amount": "50.00", "status": "open" }]),
+        "{t}"
+    );
+}
+
+/// The check and the match name the status of each return a true-up concerns, read live: each earlier period's (not
+/// filed yet: corrected before filing; filed: Art. 10(1) of the Executive Regulation of the Tax Procedures Law) and the
+/// settlement period's own. The 2026 return approved before the settlement is matched still lists the shares under its
+/// check, though the figures it approved hold none, and lists 2025 as filed once it is, without that counting as a
+/// change of what was approved.
+#[tokio::test]
+async fn a_true_up_names_the_status_of_each_return() {
+    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-status", false).await else { return };
+    let approve = async |ceo: &mut Browser, ct: &str| {
+        for item in fiscenvo::filings::CT_CHECKLIST {
+            ceo.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+        }
+        ceo.ok("POST", &format!("{ct}/approve"), None).await;
+    };
+    let (ct25, ct26) = (format!("{base}/filings/ct/2025-01-01"), format!("{base}/filings/ct/2026-01-01"));
+    approve(&mut ceo, &ct26).await;
+    let (status, t) = repay(&mut ceo, &base, &lines["Z"], &loan, Some("200"), true).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let share = |status: &str| json!([{ "start": "2025-01-01", "amount": "100.00", "status": status }]);
+    assert_eq!(
+        (&t["warnings"][0]["status"], &t["warnings"][0]["periods"]),
+        (&json!("approved"), &share("open")),
+        "{t}"
+    );
+    let detail = |ct: &Value| {
+        let c = ct["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_loan_interest_trued_up").cloned();
+        c.map(|c| (c["detail"][0]["status"].clone(), c["detail"][0]["periods"].clone()))
+    };
+    let ct = ceo.ok("GET", &ct26, None).await;
+    assert_eq!((&ct["status"], detail(&ct)), (&json!("approved"), Some((json!("approved"), share("open")))), "{ct}");
+    assert_eq!(ct["ct"].get("interest_trued_up"), None, "{}", ct["ct"]);
+
+    approve(&mut ceo, &ct25).await;
+    ceo.ok("POST", &format!("{ct25}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-02-15" })))
+        .await;
+    let ct = ceo.ok("GET", &ct26, None).await;
+    assert_eq!(detail(&ct), Some((json!("approved"), share("filed"))), "{ct}");
+    // The 2026 return reopened and approved again after the settlement: filing 2025 changes nothing it approved.
+    let r = ceo.ok("POST", &format!("{ct26}/reopen"), Some(json!({ "revision": ct["revision"] }))).await;
+    assert_eq!(r["status"], "open", "{r}");
+    approve(&mut ceo, &ct26).await;
+    assert_eq!(ceo.ok("GET", &ct26, None).await["changed_since_approval"], false);
 }
 
 /// The true-up is a warning: the app changes no Corporate Tax figure for it. The 2026 return's own computation (income,
@@ -1497,7 +1546,11 @@ async fn a_true_up_warning_leaves_the_ct_computation_alone() {
         "{}",
         before["ct"]
     );
-    assert_eq!(after["ct"]["interest_trued_up"][0]["periods"], json!([{ "start": "2025-01-01", "amount": "100.00" }]));
+    let check = after["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_loan_interest_trued_up").cloned();
+    assert_eq!(
+        check.map(|c| c["detail"][0]["periods"].clone()),
+        Some(json!([{ "start": "2025-01-01", "amount": "100.00", "status": "filed" }]))
+    );
     assert_eq!(vd["rows"][0].get("loan"), None, "{vd}");
 }
 
@@ -2172,9 +2225,16 @@ async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
     assert!(
         said.contains(
             "AED 150.00 of principal booked against interest trues up interest these earlier Tax Periods \
-                       deducted: from 2025-01-01 AED 150.00"
+                       deducted: from 2025-01-01 AED 150.00 (return open)"
         ),
         "{after}"
     );
-    assert!(said.contains("take the same amount out of this period's taxable income"), "{after}");
+    for part in [
+        "only where you add it back",
+        "A return not filed yet: correct it before you file it",
+        "neither \\\"Less: other deductions\\\" nor an add-back changes it",
+    ] {
+        assert!(said.contains(part), "{part}: {after}");
+    }
+    assert!(!said.contains("A filed or submitted return"), "{after}");
 }

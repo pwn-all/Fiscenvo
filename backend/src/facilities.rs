@@ -921,21 +921,24 @@ fn noted_gap(splits: &[Split], interest: &str) -> Option<Decimal> {
 }
 
 /// A loan's final settlement that booked principal the app still showed against interest (`Ref::trued_up`), with the
-/// share of that amount of each earlier Tax Period.
+/// share of that amount of each earlier Tax Period and the status of the settlement period's own return
+/// (`filings::ct_status`).
 #[derive(Serialize)]
 pub(crate) struct TrueUp {
     pub loan: Uuid,
     pub name: String,
     pub date: String,
     pub amount: Decimal,
+    pub status: String,
     pub periods: Vec<Share>,
 }
 
-/// An earlier Tax Period's share of a true-up: its first day and the amount.
+/// An earlier Tax Period's share of a true-up: its first day, the amount and the status of that period's return.
 #[derive(Serialize)]
 pub(crate) struct Share {
     pub start: String,
     pub amount: Decimal,
+    pub status: String,
 }
 
 /// The final settlements dated within `within` of each loan (or of loan `only`) that trued up interest, each with the
@@ -953,10 +956,15 @@ pub(crate) async fn trued_up(
 ) -> AppResult<Vec<TrueUp>> {
     let Ok(roles) = Roles::of(&ledger::settings(st, ctx).await?.accounts) else { return Ok(Vec::new()) };
     let lines = crate::bank::facility_lines(st, ctx).await?;
-    let mut out = Vec::new();
+    let (mut out, mut groups) = (Vec::new(), None);
     for (r, d, _, _, splits) in &lines {
         let mine = r.part == "instalment" && (within.0..=within.1).contains(d) && only.is_none_or(|id| id == r.id);
         let Some(amount) = r.trued_up.or_else(|| noted_gap(splits, &roles.interest)).filter(|_| mine) else { continue };
+        if groups.is_none() {
+            groups = Some(crate::tax_group::memberships(st, ctx).await?);
+        }
+        let groups = groups.as_deref().unwrap_or_default();
+        let status = |q: Date| crate::filings::ct_status(st, ctx, groups, crate::filings::ct_period(s, q));
         let own = crate::filings::ct_period(s, *d).start;
         let (mut total, mut by) = (Decimal::ZERO, BTreeMap::<Date, Decimal>::new());
         for (_, on, _, _, splits) in lines.iter().filter(|(e, on, ..)| e.id == r.id && e.part == "instalment" && on < d)
@@ -972,14 +980,15 @@ pub(crate) async fn trued_up(
                 *by.entry(q).or_default() += interest;
             }
         }
-        let periods = by
-            .into_iter()
-            .filter(|_| total > Decimal::ZERO)
-            .map(|(q, i)| Share { start: q.to_string(), amount: round2(amount * i / total) })
-            .filter(|x| x.amount > Decimal::ZERO)
-            .collect();
+        let mut periods = Vec::new();
+        for (q, i) in by.into_iter().filter(|_| total > Decimal::ZERO) {
+            let share = round2(amount * i / total);
+            if share > Decimal::ZERO {
+                periods.push(Share { start: q.to_string(), amount: share, status: status(q).await? });
+            }
+        }
         let name = label(st, ctx, r.id).await.unwrap_or_default();
-        out.push(TrueUp { loan: r.id, name, date: d.to_string(), amount, periods });
+        out.push(TrueUp { loan: r.id, name, date: d.to_string(), amount, status: status(*d).await?, periods });
     }
     Ok(out)
 }
@@ -997,8 +1006,68 @@ pub(crate) async fn match_warnings(
         .await?
         .into_iter()
         .filter(|t| !t.periods.is_empty())
-        .map(|t| json!({ "code": "interest_trued_up", "amount": t.amount, "periods": t.periods }))
+        .map(|t| json!({ "code": "interest_trued_up", "amount": t.amount, "status": t.status, "periods": t.periods }))
         .collect())
+}
+
+/// What a match's true-up warning (`match_warnings`) asks of the user, in English for the assistant's card: each share
+/// with the status of its return, what Art. 10(1) of the Executive Regulation of the Tax Procedures Law (Cabinet
+/// Decision 74/2023 as amended by 17/2026) asks of a filed return and what is done with one not filed yet, the
+/// settlement period's own return once approved or filed, and the interest limitation (Decree-Law 47/2022 Art. 30).
+pub(crate) fn advice(w: &Value) -> String {
+    let shares = w["periods"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let status = |p: &Value| p["status"].as_str().unwrap_or("open").to_string();
+    let filed = |p: &Value| matches!(status(p).as_str(), "submitted" | "filed");
+    let listed: Vec<String> = shares
+        .iter()
+        .map(|p| {
+            format!(
+                "from {} AED {} (return {})",
+                p["start"].as_str().unwrap_or(""),
+                p["amount"].as_str().unwrap_or(""),
+                status(p).replace('_', " ")
+            )
+        })
+        .collect();
+    let mut out = format!(
+        ". AED {} of principal booked against interest trues up interest these earlier Tax Periods deducted: {}. Take a \
+         share out of this period's taxable income with the Corporate Tax adjustment \"Less: other deductions\" only \
+         where you add it back: on an earlier return, by a Voluntary Disclosure, or under \"Errors of earlier Tax \
+         Periods\" on this period's return or a later one. Then it is not taxed twice; a share you add back nowhere \
+         stays taxed in this period",
+        w["amount"].as_str().unwrap_or(""),
+        listed.join(", ")
+    );
+    if shares.iter().any(|p| !filed(p)) {
+        out += ". A return not filed yet: correct it before you file it. No Voluntary Disclosure applies, as Art. 10(1) \
+                of the Executive Regulation of the Tax Procedures Law is about \"a Tax Return submitted to the Authority\"";
+    }
+    if shares.iter().any(filed) {
+        out += ". A filed or submitted return: if correcting it raises its Payable Tax by \"more than (10,000) ten \
+                thousand Dirhams\", \"submit a Voluntary Disclosure within (20) twenty Business Days from the date when \
+                the Taxable Person became aware of the error\" (Executive Regulation of the Tax Procedures Law, Art. \
+                10(1)(a)). If by an amount \"equal to (10,000) ten thousand Dirhams or less\", \"correct the error in \
+                the Tax Return that has not become due for submission for a previous Tax Period or in the Tax Return for \
+                the Tax Period in which the error has been discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in \
+                the event that there is no Tax Return through which the error can be corrected according to \
+                subparagraph 1 of this Clause\", \"submit a Voluntary Disclosure within (20) twenty Business Days from \
+                the date of becoming aware of the error\" (Art. 10(1)(b)(2))";
+    }
+    match w["status"].as_str() {
+        Some("filed") => {
+            out += ". This period's return is already filed (for a Tax Group, the group's return is marked filed), so \
+                    \"Less: other deductions\" on it, or on a member's own return, no longer reaches it: take the shares \
+                    you add back elsewhere out of it by a Voluntary Disclosure of that return instead"
+        }
+        Some("approved" | "submitted") => {
+            out += ". This period's return is already approved or submitted: reopen it to make that adjustment, or, \
+                    once it is filed, correct it by a Voluntary Disclosure of that return too"
+        }
+        _ => {}
+    }
+    out + ". Where net interest expenditure exceeds AED 12 million, neither \"Less: other deductions\" nor an add-back \
+           changes it, so the share does not go through the interest limitation (Art. 30): ask your tax adviser to \
+           adjust net interest expenditure instead, in this period and in the earlier one"
 }
 
 /// What facilities expect to move, for the bank suggestions: a loan's drawdown and next instalment, a margin to place

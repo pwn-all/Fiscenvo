@@ -1558,7 +1558,13 @@ pub async fn figures(
     let mut checks = Vec::new();
     let mut check = |code: &str, severity: &str, refs: Vec<String>| {
         if !refs.is_empty() {
-            checks.push(filings::Check { code: code.into(), severity: severity.into(), count: refs.len(), refs });
+            checks.push(filings::Check {
+                code: code.into(),
+                severity: severity.into(),
+                count: refs.len(),
+                refs,
+                detail: None,
+            });
         }
     };
     check(

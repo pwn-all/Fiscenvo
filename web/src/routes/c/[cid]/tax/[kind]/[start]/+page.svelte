@@ -11,7 +11,7 @@
 	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import { ctAdjustmentEntries, rdBody, rdErrors, rdInputs, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
+	import { ctAdjustmentEntries, rdBody, rdErrors, rdInputs, trueUpNotes, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
@@ -702,7 +702,10 @@
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
-								{#if c.code === 'ct_loan_interest_trued_up'}{#each f.ct?.interest_trued_up ?? [] as l (l.loan)}<span class="small">{t('ctx.trued_loan', { name: l.name, date: date(l.date), amount: money(l.amount) })}{' · '}{l.periods.map((p) => `${t('ctx.trued_period', { date: date(p.start) })}: ${money(p.amount)}`).join(', ')}</span>{/each}{/if}
+								{#if c.code === 'ct_loan_interest_trued_up'}
+									{#each c.detail ?? [] as l (l.loan)}<span class="small">{t('ctx.trued_loan', { name: l.name, date: date(l.date), amount: money(l.amount) })}{' · '}{l.periods.map((p) => `${t('ctx.trued_period', { date: date(p.start) })}: ${money(p.amount)} (${tc('fstatus', p.status)})`).join(', ')}</span>{/each}
+									{#each trueUpNotes(c.detail ?? []) as k (k)}<span class="small">{t(k)}</span>{/each}
+								{/if}
 								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each checkLinks(c.code, c.refs, source) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
