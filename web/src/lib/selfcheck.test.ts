@@ -2749,6 +2749,25 @@ test('a refused field no control shows (a hidden section) is listed by its name 
 	assert.deepEqual(hiddenProblems({ 'lines.0.account': 'required', 'lines.1.description': 'required' }, desc, message), [{ id: '', label: 'lines › 0 › account', message: 'Required' }]);
 	// A shown field the server did not refuse (checked in the browser) accounts for nothing.
 	assert.deepEqual(hiddenProblems({ iban: 'invalid_iban' }, [{ id: 'emp-iban', label: 'IBAN', message: 'Required' }], message), [{ id: '', label: 'iban', message: 'Not a valid IBAN' }]);
+	// An id that names no word of its field (`emp-pid` shows `person_id`) says it with `data-field`.
+	const pid = [{ id: 'emp-pid', label: 'Person code', message: 'Required', field: 'person_id' }];
+	assert.deepEqual(hiddenProblems({ designation: 'required', person_id: 'required' }, pid, message), [{ id: '', label: 'designation', message: 'Required' }]);
+	const od = [{ id: 'ba-od', label: 'Opening date', message: 'Required', field: 'opening_date' }];
+	assert.deepEqual(hiddenProblems({ bank: 'required', opening_date: 'required' }, od, message), [{ id: '', label: 'bank', message: 'Required' }]);
+	// Named but not refused: as if unnamed, by its id.
+	const stale = [{ id: 'emp-iban', label: 'IBAN', message: 'Required', field: 'iban_old' }];
+	assert.deepEqual(hiddenProblems({ name: 'required', iban: 'required' }, stale, message), [{ id: '', label: 'name', message: 'Required' }]);
+	// A form's prefix is no word of the field: `ba-name` shows `name`, not `bank` or `opening_balance`.
+	const ba = [{ id: 'ba-name', label: 'Name', message: 'Required' }];
+	assert.deepEqual(
+		hiddenProblems({ bank: 'required', name: 'required', opening_balance: 'required' }, ba, message).map((p) => p.label),
+		['bank', 'opening balance']
+	);
+	type Fake = { id: string; textContent: string | null; getAttribute(n: string): string | null };
+	const dom: Record<string, Fake> = { '[id="emp-eid-err"]': { id: '', textContent: 'Required', getAttribute: () => null } };
+	const eid: Fake = { id: 'emp-eid', textContent: '', getAttribute: (n) => ({ 'aria-label': 'Emirates ID', 'data-field': 'emirates_id' })[n] ?? null };
+	const root = { querySelectorAll: () => [eid], querySelector: (s: string) => dom[s] ?? null };
+	assert.deepEqual(problemsIn(root), [{ id: 'emp-eid', label: 'Emirates ID', message: 'Required', field: 'emirates_id' }], 'read from the control');
 });
 
 import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';

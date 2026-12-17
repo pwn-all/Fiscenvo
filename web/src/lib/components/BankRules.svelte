@@ -233,7 +233,7 @@
 				<div class="cond">
 					<Field id="rl-f-{i}" label={t('tr.field_label')} bind:value={c.field} options={FIELDS.map((f) => ({ value: f, label: tc('tr.field', f) }))} oninput={() => (c.op = opsOf(c.field)[0])} />
 					<Field id="rl-o-{i}" label={t('tr.op_label')} bind:value={c.op} options={opsOf(c.field).map((o) => ({ value: o, label: tc('tr.op', o) }))} />
-					<Field id="rl-v-{i}" label={c.op === 'between' ? t('tr.from') : t('tr.value')} bind:value={c.value} inputmode={c.field === 'amount' ? 'decimal' : undefined} error={errors[`conditions.${i}`]} />
+					<Field id="rl-v-{i}" field={`conditions.${i}`} label={c.op === 'between' ? t('tr.from') : t('tr.value')} bind:value={c.value} inputmode={c.field === 'amount' ? 'decimal' : undefined} error={errors[`conditions.${i}`]} />
 					{#if c.op === 'between'}<Field id="rl-t-{i}" label={t('tr.to')} bind:value={c.to} inputmode="decimal" />{/if}
 					<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => form.conditions.splice(i, 1)}><Icon name="trash" size={16} /></button>
 				</div>
@@ -271,10 +271,10 @@
 			{:else if form.action === 'split'}
 				{#each form.splits as s, i (i)}
 					<div class="cond">
-						<Field id="rl-s-a-{i}" label={t('bank.account')} bind:value={s.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors[`splits.${i}.account`]} />
+						<Field id="rl-s-a-{i}" field={`splits.${i}.account`} label={t('bank.account')} bind:value={s.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors[`splits.${i}.account`]} />
 						<Field id="rl-s-h-{i}" label={t('tr.split_how')} bind:value={s.how} options={(['percent', 'amount', 'rest'] as const).map((h) => ({ value: h, label: tc('tr.how', h) }))} />
-						{#if s.how !== 'rest'}<Field id="rl-s-v-{i}" label={s.how === 'percent' ? '%' : t('tr.amount')} bind:value={s.value} inputmode="decimal" dir="ltr" error={errors[`splits.${i}.percent`] ?? errors[`splits.${i}.amount`]} />{/if}
-						<DimsPicker {cid} id="rl-s-d-{i}" bind:value={s.dims} error={errors[`splits.${i}.dims`]} />
+						{#if s.how !== 'rest'}<Field id="rl-s-v-{i}" field={`splits.${i}.percent`} label={s.how === 'percent' ? '%' : t('tr.amount')} bind:value={s.value} inputmode="decimal" dir="ltr" error={errors[`splits.${i}.percent`] ?? errors[`splits.${i}.amount`]} />{/if}
+						<DimsPicker {cid} id="rl-s-d-{i}" field={`splits.${i}.dims`} bind:value={s.dims} error={errors[`splits.${i}.dims`]} />
 						<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} disabled={form.splits.length <= 2} onclick={() => form.splits.splice(i, 1)}><Icon name="trash" size={16} /></button>
 					</div>
 				{/each}

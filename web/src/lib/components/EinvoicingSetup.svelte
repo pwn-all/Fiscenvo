@@ -122,7 +122,7 @@
 		<form class="stack" onsubmit={save} novalidate>
 			<Picker id="einv-provider" label={t('einv.provider')} bind:value={form.provider} options={providers} error={errs.provider} disabled={!isAdmin()} />
 			{#if form.provider === 'acube'}
-				<Picker id="einv-env" label={t('asp.env')} bind:value={form.env} options={envs} error={errs.endpoint_url} disabled={!isAdmin()} />
+				<Picker id="einv-env" field="endpoint_url" label={t('asp.env')} bind:value={form.env} options={envs} error={errs.endpoint_url} disabled={!isAdmin()} />
 				{#if form.env === ACUBE.sandbox}<div class="alert warn" role="status">{t('asp.sandbox_note')}</div>{/if}
 				<div class="grid c2">
 					<Field id="einv-account" label={t('asp.acube.email')} type="email" bind:value={form.account} dir="ltr" autocomplete="off" error={errs.account} disabled={!isAdmin()} />

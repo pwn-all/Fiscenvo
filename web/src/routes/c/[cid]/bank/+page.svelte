@@ -521,11 +521,11 @@
 			{#if form.currency !== 'AED'}
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
-			{#if form.kind !== 'cash'}<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />{/if}
+			{#if form.kind !== 'cash'}<Field id="ba-ob" field="opening_balance" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />{/if}
 			{#if form.kind === 'clearing'}
-				<Field id="ba-od" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
+				<Field id="ba-od" field="opening_date" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
 			{:else}
-				<Field id="ba-od" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />
+				<Field id="ba-od" field="opening_date" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />
 			{/if}
 		</div>
 		{#if editing}<p class="small muted">{t('bank.ledger_code', { code: editing.ledger_code })}</p>{/if}

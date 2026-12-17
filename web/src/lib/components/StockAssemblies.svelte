@@ -200,7 +200,7 @@
 			<Picker id="as-kind" label={t('lot.as_kind')} value={f.kind} options={kindOpts} onchange={(v) => ((f.kind = v as Kind), prefill())} />
 			<div class="grid c2">
 				<Field id="as-item" label={t('lot.finished')} bind:value={f.item_id} options={buildable.map((i) => ({ value: i.id, label: i.sku ? `${i.name} · ${i.sku}` : i.name }))} oninput={prefill} error={errs.item_id} />
-				<Field id="as-qty" label={t('stk.quantity')} bind:value={f.quantity} inputmode="decimal" dir="ltr" oninput={prefill} error={errs.quantity} />
+				<Field id="as-qty" field="quantity" label={t('stk.quantity')} bind:value={f.quantity} inputmode="decimal" dir="ltr" oninput={prefill} error={errs.quantity} />
 				<Field id="as-date" label={t('items.date')} type="date" bind:value={f.date} error={errs.date} />
 				{#if active.length > 1}
 					<Field id="as-loc" label={t('stk.location')} bind:value={f.location_id} options={active.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errs.location_id} />
@@ -220,7 +220,7 @@
 								<span>{itemName(c.item_id)}</span>
 								<span class="small muted">{t('lot.per_unit_n', { n: num(finished?.components?.find((x) => x.item_id === c.item_id)?.quantity ?? '0') })}</span>
 							</span>
-							<div class="qty"><Field id="as-cq-{i}" label={t('stk.quantity')} bind:value={c.quantity} inputmode="decimal" dir="ltr" error={errs[`components.${i}.quantity`]} /></div>
+							<div class="qty"><Field id="as-cq-{i}" field={`components.${i}.quantity`} label={t('stk.quantity')} bind:value={c.quantity} inputmode="decimal" dir="ltr" error={errs[`components.${i}.quantity`]} /></div>
 						</div>
 						{#if tracked(c.item_id)}
 							<LotsEditor

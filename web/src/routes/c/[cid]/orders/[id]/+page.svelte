@@ -561,7 +561,7 @@
 				<p class="small muted">{t('var.intro')}</p>
 				<Field id="vr-desc" label={t('line.description')} bind:value={vr.description} maxlength={1000} error={vrErrors['lines.0.description']} />
 				<div class="grid c2">
-					<Field id="vr-qty" label={t('line.quantity')} bind:value={vr.quantity} inputmode="decimal" dir="ltr" error={vrErrors['lines.0.quantity']} />
+					<Field id="vr-qty" field="lines.0.quantity" label={t('line.quantity')} bind:value={vr.quantity} inputmode="decimal" dir="ltr" error={vrErrors['lines.0.quantity']} />
 					<Field id="vr-price" label={t('line.unit_price')} bind:value={vr.unit_price} inputmode="decimal" dir="ltr" error={vrErrors['lines.0.unit_price']} />
 					<Field id="vr-cat" label={t('ei.category')} bind:value={vr.tax_category} options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', c) }))} />
 					{#if vr.tax_category === 'E'}
@@ -583,7 +583,7 @@
 					<button type="button" role="tab" aria-selected={dp.by === 'amount'} onclick={() => (dp = { by: 'amount', value: '' })}>{t('dep.by_amount')}</button>
 				</div>
 				<Field
-					id="dp-value"
+					id="dp-value" field="percent"
 					label={dp.by === 'percent' ? t('dep.percent') : t('dep.amount', { currency: order.currency })}
 					bind:value={dp.value}
 					inputmode="decimal"

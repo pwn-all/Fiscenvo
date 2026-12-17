@@ -488,7 +488,7 @@
 			<div class="grid c3">
 				<Field id="ap-start" label={t('rcr.f_start')} type="date" bind:value={form.offer.start_date} optional error={errors['offer.start_date']} />
 				<Field id="ap-salary" label={t('rcr.f_salary')} bind:value={form.offer.salary} optional inputmode="decimal" dir="ltr" error={errors['offer.salary']} />
-				<Field id="ap-onote" label={t('rcr.f_offer_note')} bind:value={form.offer.note} optional error={errors['offer.note']} />
+				<Field id="ap-onote" field="offer.note" label={t('rcr.f_offer_note')} bind:value={form.offer.note} optional error={errors['offer.note']} />
 			</div>
 			{#if !current}
 				<label class="stack tight small" for="ap-cv">
@@ -588,8 +588,8 @@
 		<div class="grid c2">
 			<Field id="hire-name" label={t('hr.f_name')} bind:value={hire.name} error={hireErrors.name} />
 			<CountrySelect id="hire-nat" label={t('hr.f_nationality')} bind:value={hire.nationality} error={hireErrors.nationality} />
-			<Field id="hire-title" label={t('hr.f_designation')} bind:value={hire.designation} optional error={hireErrors.designation} />
-			<Field id="hire-dept" label={t('hr.f_department')} bind:value={hire.department} optional error={hireErrors.department} />
+			<Field id="hire-title" field="designation" label={t('hr.f_designation')} bind:value={hire.designation} optional error={hireErrors.designation} />
+			<Field id="hire-dept" field="department" label={t('hr.f_department')} bind:value={hire.department} optional error={hireErrors.department} />
 			<Field id="hire-join" label={t('hr.f_joining')} type="date" bind:value={hire.joining_date} error={hireErrors.joining_date} />
 		</div>
 		<CustomFields {cid} record="employee" bind:values={hire.custom_fields} errors={hireErrors} fresh idp="hire-cf" />
@@ -606,7 +606,7 @@
 		<div class="grid c2">
 			<Field id="job-title" label={t('rcr.f_title')} bind:value={job.title} error={jobErrors.title} />
 			<Field id="job-status" label={t('rcr.f_status')} bind:value={job.status} options={['draft', 'open', 'closed'].map((s) => ({ value: s, label: tc('rcrjob', s) }))} hint={t('rcr.f_status_hint')} error={jobErrors.status} />
-			<Field id="job-dept" label={t('hr.f_department')} bind:value={job.department} optional error={jobErrors.department} />
+			<Field id="job-dept" field="department" label={t('hr.f_department')} bind:value={job.department} optional error={jobErrors.department} />
 			<Field id="job-loc" label={t('rcr.f_location')} bind:value={job.location} optional error={jobErrors.location} />
 			<Field id="job-type" label={t('hr.f_contract_type')} bind:value={job.contract_type} options={contractOptions} error={jobErrors.contract_type} />
 		</div>

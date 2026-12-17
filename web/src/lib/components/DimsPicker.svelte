@@ -10,6 +10,7 @@
 	let {
 		cid,
 		id,
+		field,
 		value = $bindable(),
 		required,
 		error,
@@ -17,6 +18,8 @@
 	}: {
 		cid: string;
 		id: string;
+		/** The server's name of the field, where the id does not say it (refusal.ts `hiddenProblems`). */
+		field?: string;
 		value: Dims | undefined;
 		/** Where the line is entered (`KINDS`): dimensions required there are marked. */
 		required?: string;
@@ -59,7 +62,7 @@
 		{#if named.length > 1}
 			<button type="button" class="btn sm split" id="{id}-{d.id}" {disabled} onclick={() => pick(d, 'split')}>{sharesLabel(d, value)}</button>
 		{:else}
-			<select id="{id}-{d.id}" value={named[0] ?? ''} {disabled} aria-invalid={!!error} onchange={(e) => {
+			<select id="{id}-{d.id}" value={named[0] ?? ''} {disabled} aria-invalid={!!error} data-field={field} onchange={(e) => {
 					const v = e.currentTarget.value;
 					if (v === 'split') e.currentTarget.value = named[0] ?? ''; // the modal decides
 					pick(d, v);

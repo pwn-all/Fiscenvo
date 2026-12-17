@@ -139,8 +139,8 @@
 				<Field id="pj-ex" label={t('line.exemption')} bind:value={d.exemption_code} error={errors.exemption_code} options={EXEMPTION_CODES.map((c) => ({ value: c, label: tc('ex', c) }))} />
 			{/if}
 		{/if}
-		<Field id="pj-bh" label={t('pj.budget_hours')} bind:value={d.budget_hours} inputmode="decimal" dir="ltr" optional error={errors.budget_hours} />
-		<Field id="pj-ba" label={t('pj.budget_amount')} bind:value={d.budget_amount} inputmode="decimal" dir="ltr" optional hint={t('pj.budget_amount_hint')} error={errors.budget_amount} />
+		<Field id="pj-bh" field="budget_hours" label={t('pj.budget_hours')} bind:value={d.budget_hours} inputmode="decimal" dir="ltr" optional error={errors.budget_hours} />
+		<Field id="pj-ba" field="budget_amount" label={t('pj.budget_amount')} bind:value={d.budget_amount} inputmode="decimal" dir="ltr" optional hint={t('pj.budget_amount_hint')} error={errors.budget_amount} />
 		<Field id="pj-start" label={t('pj.start_date')} type="date" bind:value={d.start_date} optional error={errors.start_date} />
 		<Field id="pj-end" label={t('pj.end_date')} type="date" bind:value={d.end_date} optional error={errors.end_date} />
 		{#if project}
@@ -152,7 +152,7 @@
 	<p class="small muted">{t('pj.members_hint')}</p>
 	{#each d.members as m, i (i)}
 		<div class="row member">
-			<Field id="pj-m-{i}" label={t('pj.member')} bind:value={m.user_id} error={errors[`members.${i}.user_id`]} options={members.filter((x) => x.id === m.user_id || unused.includes(x)).map((x) => ({ value: x.id, label: x.name }))} />
+			<Field id="pj-m-{i}" field={`members.${i}.user_id`} label={t('pj.member')} bind:value={m.user_id} error={errors[`members.${i}.user_id`]} options={members.filter((x) => x.id === m.user_id || unused.includes(x)).map((x) => ({ value: x.id, label: x.name }))} />
 			{#if hourly}<Field id="pj-m-rate-{i}" label={t('pj.rate')} bind:value={m.rate} inputmode="decimal" dir="ltr" optional error={errors[`members.${i}.rate`]} />{/if}
 			<Field id="pj-m-cost-{i}" label={t('pj.cost_rate')} bind:value={m.cost_rate} inputmode="decimal" dir="ltr" optional error={errors[`members.${i}.cost_rate`]} />
 			<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => d.members.splice(i, 1)}><Icon name="trash" size={18} /></button>

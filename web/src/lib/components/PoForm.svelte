@@ -164,7 +164,7 @@
 					/>
 				</div>
 				<div class="wide-sm"><Field id="po-desc-{i}" label={t('po.description')} bind:value={line.description} error={errs[`lines.${i}.description`]} /></div>
-				<Field id="po-qty-{i}" label={t('po.qty')} bind:value={line.quantity} error={errs[`lines.${i}.quantity`]} inputmode="decimal" dir="ltr" />
+				<Field id="po-qty-{i}" field={`lines.${i}.quantity`} label={t('po.qty')} bind:value={line.quantity} error={errs[`lines.${i}.quantity`]} inputmode="decimal" dir="ltr" />
 				<Field
 					id="po-unit-{i}"
 					label={t('po.unit')}
@@ -175,7 +175,7 @@
 				<Field id="po-price-{i}" label={t('po.price')} bind:value={line.unit_price} oninput={() => defaults.delete(line)} error={errs[`lines.${i}.unit_price`]} inputmode="decimal" dir="ltr" />
 				<div class="wide-sm">
 					<Field
-						id="po-vat-{i}"
+						id="po-vat-{i}" field={`lines.${i}.tax_category`}
 						label={t('po.vat')}
 						bind:value={line.tax_category}
 						options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', supplierCategory(c, f.supplier.country)) }))}

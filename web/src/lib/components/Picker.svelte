@@ -9,6 +9,7 @@
 
 	let {
 		id,
+		field,
 		label,
 		value = $bindable(),
 		options,
@@ -19,6 +20,8 @@
 		onchange
 	}: {
 		id: string;
+		/** The server's name of the field, where the id does not say it (refusal.ts `hiddenProblems`). */
+		field?: string;
 		label: string;
 		value: string;
 		options: PickerOption[];
@@ -107,6 +110,7 @@
 			aria-labelledby="{id}-label {id}"
 			aria-activedescendant={open && options[active] ? `${id}-o-${active}` : undefined}
 			aria-invalid={!!error}
+			data-field={field}
 			aria-describedby={describedBy}
 			{disabled}
 			onclick={(e) => (e.currentTarget.focus(), open ? (open = false) : show())}

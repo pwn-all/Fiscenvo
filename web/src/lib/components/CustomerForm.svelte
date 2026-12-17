@@ -212,7 +212,7 @@
 			{/if}
 			<Field id="cu-peppol" label={t('pe.peppol')} bind:value={c.peppol_endpoint} optional dir="ltr" hint={t('pe.peppol_hint')} error={errors.peppol_endpoint} />
 			{#if abroad || c.foreign_tax_id}
-				<Field id="cu-ftid" label={t('pe.foreign_tax_id')} bind:value={c.foreign_tax_id} optional dir="ltr" hint={t('pe.foreign_tax_id_hint')} error={errors.foreign_tax_id} />
+				<Field id="cu-ftid" field="foreign_tax_id" label={t('pe.foreign_tax_id')} bind:value={c.foreign_tax_id} optional dir="ltr" hint={t('pe.foreign_tax_id_hint')} error={errors.foreign_tax_id} />
 			{/if}
 		</div>
 		<p class="small muted">{t('pe.status_hint')}</p>
@@ -261,7 +261,7 @@
 			</label>
 			{#if optIn === number}
 				<div class="grid c2">
-					<Field id="cu-wa-date" label={t('rcv.wa_date')} type="date" bind:value={consentDate} error={errors.whatsapp_consent} />
+					<Field id="cu-wa-date" field="whatsapp_consent" label={t('rcv.wa_date')} type="date" bind:value={consentDate} error={errors.whatsapp_consent} />
 					<Field id="cu-wa-lang" label={t('rcv.wa_language')} bind:value={language} options={[{ value: 'en', label: t('rcv.wa_en') }, { value: 'ar', label: t('rcv.wa_ar') }]} />
 				</div>
 			{/if}
@@ -333,7 +333,7 @@
 		<legend class="section-title">{t('cust.sb')}</legend>
 		<p class="small muted">{t('cust.sb_hint')}</p>
 		<div class="grid c2">
-			<Field id="cu-sb" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
+			<Field id="cu-sb" field="self_billing_agreed" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
 			{#if c.self_billing_agreed}
 				<Field id="cu-sb-until" label={t('ei.sb_until')} type="date" bind:value={() => c.self_billing_until ?? '', (v) => (c.self_billing_until = v || null)} optional hint={t('ei.sb_until_hint')} error={errors.self_billing_until} />
 			{/if}
@@ -348,7 +348,7 @@
 		</label>
 		{#if c.self_billed_by}
 			<div class="grid c2">
-				<Field id="cu-sbb-from" label={t('ei.sbb_from')} type="date" bind:value={c.self_billed_by.agreed_on} error={errors['self_billed_by.agreed_on']} />
+				<Field id="cu-sbb-from" field="self_billed_by.agreed_on" label={t('ei.sbb_from')} type="date" bind:value={c.self_billed_by.agreed_on} error={errors['self_billed_by.agreed_on']} />
 				<Field id="cu-sbb-until" label={t('ei.sbb_until')} type="date" bind:value={() => c.self_billed_by?.valid_until ?? '', (v) => c.self_billed_by && (c.self_billed_by.valid_until = v || null)} optional error={errors['self_billed_by.valid_until']} />
 			</div>
 			<label class="check"><input type="checkbox" bind:checked={c.self_billed_by.invoices_only} /><span>{t('ei.sbb_invoices_only')}</span></label>

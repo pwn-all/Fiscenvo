@@ -429,7 +429,7 @@
 <Modal bind:open={emailOpen} title={t('po.email')}>
 	<form class="stack" onsubmit={send} novalidate>
 		<Field id="po-mail-to" label={t('po.email_to')} type="email" bind:value={mail.to} error={mailErrs.to ?? mailErrs['to.0']} dir="ltr" />
-		<Field id="po-mail-msg" label={t('po.email_message')} type="textarea" rows={3} bind:value={mail.message} error={mailErrs.message} />
+		<Field id="po-mail-msg" field="message" label={t('po.email_message')} type="textarea" rows={3} bind:value={mail.message} error={mailErrs.message} />
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (emailOpen = false)}>{t('common.cancel')}</button>
 			<button class="btn primary" type="submit" disabled={busy === 'email'}><Icon name="send" size={18} />{busy === 'email' ? t('common.loading') : t('po.send')}</button>

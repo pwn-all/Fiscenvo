@@ -150,7 +150,7 @@
 					<strong>{t('chq.void')}</strong>
 					<p class="hint">{t('chq.void_hint')}</p>
 					<div class="grid c2">
-						<Field id="void-no" label={t('chq.number')} bind:value={voidForm.number} dir="ltr" error={errors.number} />
+						<Field id="void-no" field="number" label={t('chq.number')} bind:value={voidForm.number} dir="ltr" error={errors.number} />
 						<Field id="void-reason" label={t('chq.reason')} bind:value={voidForm.reason} error={errors.reason} />
 					</div>
 					<div class="row end"><button class="btn danger" type="submit">{t('chq.void')}</button></div>

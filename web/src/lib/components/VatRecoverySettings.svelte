@@ -173,7 +173,7 @@
 					{#if special}
 						<div class="grid c2">
 							<Field id="vr-ref" label={t('vr.reference')} bind:value={form.reference} dir="ltr" maxlength={100} error={errs['special.reference']} />
-							<Field id="vr-pct" label={t('vr.percent')} bind:value={form.percent} inputmode="numeric" dir="ltr" maxlength={3} error={errs['special.percent']} />
+							<Field id="vr-pct" field="special.percent" label={t('vr.percent')} bind:value={form.percent} inputmode="numeric" dir="ltr" maxlength={3} error={errs['special.percent']} />
 							<Field id="vr-from" label={t('vr.from')} type="date" bind:value={form.from} hint={t('vr.from_hint')} error={errs['special.from']} />
 							<Field id="vr-until" label={t('vr.until')} type="date" bind:value={form.until} optional hint={t('vr.until_hint')} error={errs['special.until']} />
 						</div>
@@ -184,7 +184,7 @@
 					{#each yearEnds as y, i (i)}
 						<div class="row line">
 							<Field id="vr-ye-{i}" label={t('vr.year_end_date')} type="date" bind:value={y.date} error={errs[`year_ends.${i}.date`]} />
-							<Field id="vr-yr-{i}" label={t('vr.year_end_reason')} bind:value={y.reason} options={REASONS.map((r) => ({ value: r, label: t(`vr.reason.${r}`) }))} error={errs[`year_ends.${i}.reason`]} />
+							<Field id="vr-yr-{i}" field={`year_ends.${i}.reason`} label={t('vr.year_end_reason')} bind:value={y.reason} options={REASONS.map((r) => ({ value: r, label: t(`vr.reason.${r}`) }))} error={errs[`year_ends.${i}.reason`]} />
 							<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (yearEnds = yearEnds.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
 						</div>
 					{/each}
@@ -194,9 +194,9 @@
 						<p class="small muted">{t('vr.au_how')}</p>
 						{#each actualUse as a, i (i)}
 							<div class="row line">
-								<Field id="vr-au-{i}" label={t('vr.au_year_end')} type="date" bind:value={a.year_end} error={errs[`actual_use.${i}.year_end`]} />
-								<Field id="vr-am-{i}" label={t('vr.au_method')} bind:value={a.method} options={METHODS.map((m) => ({ value: m, label: t(`vr.au.${m}`) }))} error={errs[`actual_use.${i}.method`]} />
-								<Field id="vr-ap-{i}" label={t('vr.au_percent')} bind:value={a.percent} inputmode="numeric" dir="ltr" maxlength={3} optional={a.method === 'outputs'} error={errs[`actual_use.${i}.percent`]} />
+								<Field id="vr-au-{i}" field={`actual_use.${i}.year_end`} label={t('vr.au_year_end')} type="date" bind:value={a.year_end} error={errs[`actual_use.${i}.year_end`]} />
+								<Field id="vr-am-{i}" field={`actual_use.${i}.method`} label={t('vr.au_method')} bind:value={a.method} options={METHODS.map((m) => ({ value: m, label: t(`vr.au.${m}`) }))} error={errs[`actual_use.${i}.method`]} />
+								<Field id="vr-ap-{i}" field={`actual_use.${i}.percent`} label={t('vr.au_percent')} bind:value={a.percent} inputmode="numeric" dir="ltr" maxlength={3} optional={a.method === 'outputs'} error={errs[`actual_use.${i}.percent`]} />
 								<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (actualUse = actualUse.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
 							</div>
 						{/each}

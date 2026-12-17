@@ -109,7 +109,7 @@
 		<div class="stack tight">
 			<div class="grid c2">
 				<Field id="task-due" label={t('crm.task_due')} type="date" bind:value={d.due_date} optional error={errors.due_date} />
-				<Field id="task-time" label={t('ntf.task_time')} type="time" bind:value={d.due_time} optional error={errors.due_at} />
+				<Field id="task-time" field="due_at" label={t('ntf.task_time')} type="time" bind:value={d.due_time} optional error={errors.due_at} />
 			</div>
 			{#if !readonly}
 				<div class="row" role="group" aria-label={t('ntf.quick')}>

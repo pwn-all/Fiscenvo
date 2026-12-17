@@ -262,7 +262,7 @@
 		<!-- What it is for belongs to the tax chosen: a VAT period or refund is never sent with Corporate Tax. -->
 		<Field id="fa-kind" label={t('fa.kind')} bind:value={form.kind} options={KINDS.map((k) => ({ value: k, label: kindLabel(k) }))} error={errors.kind} oninput={() => ((form.target = ''), (form.refund_id = ''))} />
 		{#if form.entry === 'payment' || form.entry === 'penalty'}
-			<Field id="fa-for" label={t('fa.for')} bind:value={form.target} options={[{ value: '', label: '—' }, ...targets]} error={errors.period_start ?? errors.disclosure_id} />
+			<Field id="fa-for" field="period_start" label={t('fa.for')} bind:value={form.target} options={[{ value: '', label: '—' }, ...targets]} error={errors.period_start ?? errors.disclosure_id} />
 		{/if}
 		{#if form.entry === 'refund_decided' || form.entry === 'refund_paid'}
 			<Field id="fa-refund" label={t('fa.refund')} bind:value={form.refund_id} options={[{ value: '', label: '—' }, ...refunds]} error={errors.refund_id} />

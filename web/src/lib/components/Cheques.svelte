@@ -346,7 +346,7 @@
 			<Field id="chq-amount" label={form.several ? t('chq.amount_each') : t('chq.amount')} bind:value={form.amount} inputmode="decimal" dir="ltr" error={errors.amount} />
 			{#if direction === 'in'}<Field id="chq-currency" label={t('chq.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} />{/if}
 			<Field id="chq-date" label={direction === 'in' ? t('chq.received_on') : t('chq.issued_on')} type="date" bind:value={form.date} error={errors.date} />
-			<Field id="chq-cdate" label={form.several ? t('chq.first_date') : t('chq.cheque_date')} type="date" bind:value={form.cheque_date} error={errors.cheque_date} hint={t('chq.cheque_date_hint')} />
+			<Field id="chq-cdate" field="cheque_date" label={form.several ? t('chq.first_date') : t('chq.cheque_date')} type="date" bind:value={form.cheque_date} error={errors.cheque_date} hint={t('chq.cheque_date_hint')} />
 		</div>
 		<label class="row small"><input type="checkbox" bind:checked={form.several} />{t('chq.several')}</label>
 		{#if form.several}
@@ -434,7 +434,7 @@
 						{#if ['bounce', 'return', 'cancel'].includes(action)}<Field id="act-reason" label={t('chq.reason')} bind:value={act.reason} optional error={actErrors.reason} />{/if}
 						{#if action === 'replace' || action === 'edit'}
 							<Field id="act-number" label={t('chq.number')} bind:value={act.number} dir="ltr" optional={action === 'edit'} error={actErrors.number} />
-							<Field id="act-cdate" label={t('chq.cheque_date')} type="date" bind:value={act.cheque_date} error={actErrors.cheque_date} />
+							<Field id="act-cdate" field="cheque_date" label={t('chq.cheque_date')} type="date" bind:value={act.cheque_date} error={actErrors.cheque_date} />
 						{/if}
 					</div>
 					{#if action === 'allocate'}

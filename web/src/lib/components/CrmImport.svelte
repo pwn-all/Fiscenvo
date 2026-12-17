@@ -331,7 +331,7 @@
 						<div class="grid c2">
 							<Field id="crmi-client-id" label={t('crmi.client_id')} bind:value={conn.client_id} autocomplete="off" dir="ltr" error={errs.client_id} />
 							<Field id="crmi-client-secret" label={t('crmi.client_secret')} type="password" bind:value={conn.client_secret} autocomplete="off" dir="ltr" error={errs.client_secret} />
-							<Field id="crmi-domain" label={t('crmi.my_domain')} bind:value={conn.host} hint={t('crmi.my_domain_hint')} dir="ltr" error={errs.host} optional />
+							<Field id="crmi-domain" field="host" label={t('crmi.my_domain')} bind:value={conn.host} hint={t('crmi.my_domain_hint')} dir="ltr" error={errs.host} optional />
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={conn.sandbox} /><span>{t('crmi.sandbox')}</span></label>
 					{:else if source === 'bitrix24'}

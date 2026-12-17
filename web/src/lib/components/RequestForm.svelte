@@ -92,11 +92,11 @@
 			<Field id="req-due" label={t('fl.due')} type="date" bind:value={due} min={today()} optional error={errors.due_date} />
 			<Field id="req-folder" label={t('fl.into_folder')} bind:value={folder} options={places} error={errors.folder_id} />
 		</div>
-		<Picker id="req-who" label={t('fl.who')} bind:value={who} options={whoOptions} error={errors.recipient} />
+		<Picker id="req-who" field="recipient" label={t('fl.who')} bind:value={who} options={whoOptions} error={errors.recipient} />
 		{#if who === 'member'}
 			<Field id="req-member" label={t('fl.member')} bind:value={member} options={people} placeholder={t('fl.member')} error={errors.member_id} />
 		{:else if who === 'customer'}
-			<Field id="req-contact" label={t('fl.contact')} bind:value={customer} options={contactOptions} placeholder={t('fl.contact')} error={errors.customer_id} />
+			<Field id="req-contact" field="customer_id" label={t('fl.contact')} bind:value={customer} options={contactOptions} placeholder={t('fl.contact')} error={errors.customer_id} />
 			{#if customer && !chosenContact?.email}
 				<Field id="req-contact-email" label={t('fl.person_email')} type="email" bind:value={email} error={errors.email} />
 			{:else if errors.email}<p class="err small" role="alert">{tc('v', errors.email)}</p>{/if}

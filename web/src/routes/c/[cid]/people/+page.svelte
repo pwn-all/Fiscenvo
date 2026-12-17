@@ -522,7 +522,7 @@
 						<span class="section-title">{t('hx.issue_new')}</span>
 						<div class="grid c2">
 							<Picker id="cert-kind" label={t('hx.cert_kind')} value={issue.kind} options={[{ value: 'salary', label: t('hx.cert_salary') }, { value: 'experience', label: t('hx.cert_experience') }]} onchange={(v) => (issue.kind = v)} />
-							<Field id="cert-to" label={t('hx.addressee')} bind:value={issue.addressee} optional hint={t('hx.addressee_hint')} error={certErrors.addressee} />
+							<Field id="cert-to" field="addressee" label={t('hx.addressee')} bind:value={issue.addressee} optional hint={t('hx.addressee_hint')} error={certErrors.addressee} />
 						</div>
 						<p class="small muted">{t('hx.issue_hint')}</p>
 						<div class="row end"><button class="btn" type="submit" disabled={!!busy}><Icon name="file" size={18} />{t('hx.issue')}</button></div>
@@ -591,7 +591,7 @@
 							<Field id="as-desc-{i}" label={t('hr.f_asset_desc')} bind:value={a.description} error={errors[`assets.${i}.description`]} />
 							<Field id="as-serial-{i}" label={t('hr.f_serial')} bind:value={a.serial} optional dir="ltr" />
 							<Field id="as-given-{i}" label={t('hr.f_assigned')} type="date" bind:value={a.assigned_on} optional />
-							<Field id="as-back-{i}" label={t('hr.f_returned')} type="date" bind:value={a.returned_on} optional error={errors[`assets.${i}.returned_on`]} />
+							<Field id="as-back-{i}" field={`assets.${i}.returned_on`} label={t('hr.f_returned')} type="date" bind:value={a.returned_on} optional error={errors[`assets.${i}.returned_on`]} />
 						</div>
 						{#if write}<div class="row end"><button type="button" class="btn sm ghost danger" onclick={() => (person.assets = person.assets.filter((_, k) => k !== i))}><Icon name="trash" size={16} />{t('common.delete')}</button></div>{/if}
 					</div>
@@ -615,22 +615,22 @@
 				{:else}
 				<span class="section-title">{t('hr.sec_identity')}</span>
 				<div class="grid c2">
-					<Field id="hr-name" label={t('hr.f_name')} bind:value={person.name} error={errors.name} />
+					<Field id="hr-name" field="name" label={t('hr.f_name')} bind:value={person.name} error={errors.name} />
 					<CountrySelect id="hr-nat" label={t('hr.f_nationality')} bind:value={person.nationality} error={errors.nationality} />
-					<Field id="hr-eid" label={t('hr.f_emirates_id')} bind:value={person.emirates_id} optional inputmode="numeric" dir="ltr" placeholder="784-XXXX-XXXXXXX-X" error={errors.emirates_id} />
-					<Field id="hr-pid" label={t('hr.f_person_id')} bind:value={person.person_id} optional inputmode="numeric" dir="ltr" hint={t('hr.f_person_id_hint')} error={errors.person_id} />
+					<Field id="hr-eid" field="emirates_id" label={t('hr.f_emirates_id')} bind:value={person.emirates_id} optional inputmode="numeric" dir="ltr" placeholder="784-XXXX-XXXXXXX-X" error={errors.emirates_id} />
+					<Field id="hr-pid" field="person_id" label={t('hr.f_person_id')} bind:value={person.person_id} optional inputmode="numeric" dir="ltr" hint={t('hr.f_person_id_hint')} error={errors.person_id} />
 				</div>
 				<span class="section-title">{t('hr.sec_job')}</span>
 				<div class="grid c2">
-					<Field id="hr-title" label={t('hr.f_designation')} bind:value={person.designation} optional error={errors.designation} />
-					<Field id="hr-dept" label={t('hr.f_department')} bind:value={person.department} optional error={errors.department} />
+					<Field id="hr-title" field="designation" label={t('hr.f_designation')} bind:value={person.designation} optional error={errors.designation} />
+					<Field id="hr-dept" field="department" label={t('hr.f_department')} bind:value={person.department} optional error={errors.department} />
 					<Field id="hr-manager" label={t('hr.f_manager')} bind:value={person.manager_id} options={managerOptions} error={errors.manager_id} />
-					<Field id="hr-ctype" label={t('hr.f_contract_type')} bind:value={person.contract_type} options={contractOptions} error={errors.contract_type} />
+					<Field id="hr-ctype" field="contract_type" label={t('hr.f_contract_type')} bind:value={person.contract_type} options={contractOptions} error={errors.contract_type} />
 					<Field id="hr-join" label={t('hr.f_joining')} type="date" bind:value={person.joining_date} error={errors.joining_date} />
-					<Field id="hr-cend" label={t('hr.f_contract_end')} type="date" bind:value={person.contract_end} optional error={errors.contract_end} />
+					<Field id="hr-cend" field="contract_end" label={t('hr.f_contract_end')} type="date" bind:value={person.contract_end} optional error={errors.contract_end} />
 					<Field id="hr-prob" label={t('hr.f_probation_end')} type="date" bind:value={person.probation_end} optional hint={t('hr.f_probation_hint')} error={errors.probation_end} />
 					<Field id="hr-notice" label={t('hr.f_notice_days')} type="number" min="30" max="90" bind:value={person.notice_days} optional hint={t('hr.f_notice_hint')} error={errors.notice_days} />
-					<Field id="hr-end" label={t('hr.f_end')} type="date" bind:value={person.end_date} optional hint={t('hr.f_end_hint')} error={errors.end_date} />
+					<Field id="hr-end" field="end_date" label={t('hr.f_end')} type="date" bind:value={person.end_date} optional hint={t('hr.f_end_hint')} error={errors.end_date} />
 				</div>
 				<label class="check"><input type="checkbox" bind:checked={person.skilled} /><span>{t('hx.skilled')}</span></label>
 				<p class="small muted">{t('hx.skilled_hint')}</p>
@@ -639,7 +639,7 @@
 				{#each person.work_locations ?? [] as w, i (i)}
 					<div class="row loc">
 						<Field id="hr-wl-from-{i}" label={t('ctx.wl_from')} type="date" bind:value={w.from} error={errors[`work_locations.${i}.from`]} />
-						<Field id="hr-wl-em-{i}" label={t('ctx.wl_emirate')} bind:value={w.emirate} options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))} error={errors[`work_locations.${i}.emirate`]} />
+						<Field id="hr-wl-em-{i}" field={`work_locations.${i}.emirate`} label={t('ctx.wl_emirate')} bind:value={w.emirate} options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))} error={errors[`work_locations.${i}.emirate`]} />
 						<label class="check"><input type="checkbox" bind:checked={w.free_zone} /><span>{t('ctx.wl_free_zone')}</span></label>
 						<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (person.work_locations = (person.work_locations ?? []).filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
 					</div>
@@ -647,18 +647,18 @@
 				<div><button type="button" class="btn sm" onclick={() => (person.work_locations = [...(person.work_locations ?? []), { from: person.joining_date, emirate: 'DXB', free_zone: false }])}><Icon name="plus" size={16} />{t('ctx.wl_add')}</button></div>
 				<span class="section-title">{t('hr.sec_contacts')}</span>
 				<div class="grid c2">
-					<Field id="hr-wemail" label={t('hr.f_work_email')} type="email" bind:value={person.work_email} optional dir="ltr" error={errors.work_email} />
-					<Field id="hr-wphone" label={t('hr.f_work_phone')} type="tel" bind:value={person.work_phone} optional dir="ltr" error={errors.work_phone} />
-					<Field id="hr-pemail" label={t('hr.f_personal_email')} type="email" bind:value={person.personal.email} optional dir="ltr" error={errors['personal.email']} />
-					<Field id="hr-pphone" label={t('hr.f_personal_phone')} type="tel" bind:value={person.personal.phone} optional dir="ltr" error={errors['personal.phone']} />
-					<Field id="hr-addr" label={t('hr.f_address')} bind:value={person.personal.address} optional error={errors['personal.address']} />
-					<Field id="hr-ename" label={t('hr.f_emergency_name')} bind:value={person.personal.emergency_name} optional error={errors['personal.emergency_name']} />
+					<Field id="hr-wemail" field="work_email" label={t('hr.f_work_email')} type="email" bind:value={person.work_email} optional dir="ltr" error={errors.work_email} />
+					<Field id="hr-wphone" field="work_phone" label={t('hr.f_work_phone')} type="tel" bind:value={person.work_phone} optional dir="ltr" error={errors.work_phone} />
+					<Field id="hr-pemail" field="personal.email" label={t('hr.f_personal_email')} type="email" bind:value={person.personal.email} optional dir="ltr" error={errors['personal.email']} />
+					<Field id="hr-pphone" field="personal.phone" label={t('hr.f_personal_phone')} type="tel" bind:value={person.personal.phone} optional dir="ltr" error={errors['personal.phone']} />
+					<Field id="hr-addr" field="personal.address" label={t('hr.f_address')} bind:value={person.personal.address} optional error={errors['personal.address']} />
+					<Field id="hr-ename" field="personal.emergency_name" label={t('hr.f_emergency_name')} bind:value={person.personal.emergency_name} optional error={errors['personal.emergency_name']} />
 					<Field id="hr-erel" label={t('hr.f_emergency_relation')} bind:value={person.personal.emergency_relation} optional />
-					<Field id="hr-ephone" label={t('hr.f_emergency_phone')} type="tel" bind:value={person.personal.emergency_phone} optional dir="ltr" error={errors['personal.emergency_phone']} />
+					<Field id="hr-ephone" field="personal.emergency_phone" label={t('hr.f_emergency_phone')} type="tel" bind:value={person.personal.emergency_phone} optional dir="ltr" error={errors['personal.emergency_phone']} />
 				</div>
 				<CustomFields {cid} record="employee" bind:values={person.custom_fields} {errors} fresh={!person.id} idp="hr-cf" />
 				<span class="section-title">{t('hr.sec_login')}</span>
-				<Field id="hr-login" label={t('hr.f_login')} bind:value={person.user_id} options={loginOptions} hint={t('hr.f_login_hint')} error={errors.user_id} />
+				<Field id="hr-login" field="user_id" label={t('hr.f_login')} bind:value={person.user_id} options={loginOptions} hint={t('hr.f_login_hint')} error={errors.user_id} />
 				{/if}
 				{#if write}
 					<div class="row between">

@@ -5,6 +5,7 @@
 
 	let {
 		id,
+		field,
 		label,
 		value = $bindable(),
 		error,
@@ -14,6 +15,8 @@
 		onchange
 	}: {
 		id: string;
+		/** The server's name of the field, where the id does not say it (refusal.ts `hiddenProblems`). */
+		field?: string;
 		label: string;
 		value: string | undefined;
 		error?: string | null;
@@ -93,6 +96,7 @@
 			aria-autocomplete="list"
 			aria-activedescendant={open && shown[active] ? `${id}-o-${shown[active].code}` : undefined}
 			aria-invalid={!!error}
+			data-field={field}
 			aria-describedby={describedBy}
 			autocomplete="off"
 			spellcheck="false"

@@ -68,7 +68,7 @@
 	<Field id="be-desc" label={t('tr.description')} bind:value={form.description} maxlength={500} error={errors.description} />
 	{#if transfer}
 		<Field
-			id="be-other"
+			id="be-other" field="transfer_account_id"
 			label={kind === 'top_up' ? t('tr.from_account') : t('tr.to_account')}
 			bind:value={form.other}
 			options={[{ value: '', label: t('common.select') }, ...others.map((a) => ({ value: a.id, label: `${a.ledger_code} · ${a.name}` }))]}
@@ -77,7 +77,7 @@
 		/>
 	{:else}
 		<Field id="be-counterparty" label={t('tr.counterparty')} bind:value={form.counterparty} optional maxlength={200} error={errors.counterparty} />
-		<Field id="be-target" label={t('bank.account')} bind:value={form.target} options={[{ value: '', label: t('tr.reconcile_later') }, ...targets]} error={errors.account} />
+		<Field id="be-target" field="account" label={t('bank.account')} bind:value={form.target} options={[{ value: '', label: t('tr.reconcile_later') }, ...targets]} error={errors.account} />
 		{#if /^4/.test(form.target)}
 			<Field
 				id="be-vat"

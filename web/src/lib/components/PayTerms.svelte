@@ -25,7 +25,7 @@
 			<Field id="{idp}-housing" label={t('prl.f_housing')} bind:value={terms.housing} optional inputmode="decimal" dir="ltr" error={errors['pay.housing']} />
 			<Field id="{idp}-transport" label={t('prl.f_transport')} bind:value={terms.transport} optional inputmode="decimal" dir="ltr" error={errors['pay.transport']} />
 			<Field id="{idp}-other" label={t('prl.f_other')} bind:value={terms.other_allowances} optional inputmode="decimal" dir="ltr" error={errors['pay.other_allowances']} />
-			<Field id="{idp}-route" label={t('prl.f_routing')} bind:value={terms.routing_code} optional inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={errors['pay.routing_code']} />
+			<Field id="{idp}-route" field="pay.routing_code" label={t('prl.f_routing')} bind:value={terms.routing_code} optional inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={errors['pay.routing_code']} />
 			<Field id="{idp}-iban" label={t('prl.f_iban')} bind:value={terms.iban} optional dir="ltr" error={errors['pay.iban']} />
 			{#if partTime}<Field id="{idp}-hours" label={t('hx.hours')} bind:value={terms.hours_per_week} optional inputmode="decimal" dir="ltr" hint={t('hx.hours_hint')} error={errors['pay.hours_per_week']} />{/if}
 		</div>
