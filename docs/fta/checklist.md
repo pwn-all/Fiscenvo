@@ -493,33 +493,33 @@ the numbers used elsewhere stay valid.
    The VAT and Excise FAF are sealed too, by a `.seal` file kept beside them.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, by uploading EmaraTax's
-   offline template filled from the approved return (14 December 2026, B098;
-   [TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)), or sent to an FTA-approved integrator through
+   offline template filled from the approved return
+   ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)), or sent to an FTA-approved integrator through
    the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says the integration "is not an immediate
-   need" (p. 13). *15 December 2026:* a template filled by Fiscenvo was uploaded into EmaraTax and every box was
+   need" (p. 13). On 15 December 2026 a template filled by Fiscenvo was uploaded into EmaraTax and every box was
    read as filled ([test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format)). Left: filing itself
    stays a person's step on EmaraTax.
-3. *Closed 12 December 2026:* self-billed invoices and credit notes (RD 3.1). **Invoices → Self-billed**
+3. **Self-billed invoices and credit notes (RD 3.1).** Closed. **Invoices → Self-billed**
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
    and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
    A self-billed credit note books a supplier credit note. It reduces the linked bill up to the amount
    still owed. Any unused credit remains open until applied or refunded. Only an actual refund moves cash.
    Box 9 falls in the credit's period (Decree-Law Art. 63(2)). Payment batches set supplier credit notes off against the bills of the same
-   supplier, a larger one in part (the rest stays to come back). *Closed 14 December 2026:* both leftovers
-   (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)). The agreement's "period of approval" (RD 3.1): its
+   supplier, a larger one in part (the rest stays to come back;
+   [PURCHASING.md](../PURCHASING.md#bills-and-payments)). The agreement's "period of approval" (RD 3.1): its
    optional last day and whether it covers credit notes are recorded and checked, and documents a customer
-   self-bills for the company are booked as its sales (B105, B112; [E-INVOICING.md](../E-INVOICING.md#self-billed-by-your-customers)).
-4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
+   self-bills for the company are booked as its sales ([E-INVOICING.md](../E-INVOICING.md#self-billed-by-your-customers)).
+4. **Duplicate purchases (2.17).** Closed. Manual entry, received e-invoices and CSV imports
    apply one rule (folded supplier and number, same kind, any date). The import preview lists such rows, including
    repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full
    backup goes into an empty company; the older JSON backup skips only a record already present (same
    supplier, kind, number and date). The import checks and inserts under the lock manual entry takes, so a purchase
    typed in at the same moment is recorded once (`fta_gaps.rs`, `an_import_and_a_purchase_typed_in_at_once`).
-5. *Closed 12 December 2026:* concurrency of expenses, customers and items (2.20).
-6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).
-7. *Closed 12 December 2026:* closing the books up to a date (2.22).
-8. *Closed 12 December 2026:* corrections by adjusting entries only (2.23), with the company setting on
+5. **Concurrency of expenses, customers and items (2.20).** Closed.
+6. **Fixed assets and payroll under the period lock (2.22).** Closed.
+7. **Closing the books up to a date (2.22).** Closed.
+8. **Corrections by adjusting entries only (2.23).** Closed, with the company setting on
    (**Reverse and re-enter** for purchases, fixed assets and journals; on from the start for a VAT-registered
    company created in the web app; bank-matched purchases keep their match through the reversal). Left: with the
    setting off, unfiled expenses are edited in place with history; claim, landed-cost and opening-balance purchases
@@ -536,14 +536,13 @@ the numbers used elsewhere stay valid.
 12. **Open source (2.27).** The example in the question ("source codes are not provided to users") does
     not hold: the source is public. The answer relies on official signed releases and the hosted
     service being the accredited product; the FTA may not accept that.
-13. *Closed 12 December 2026:* quarterly and annual management packs (RD 3.2.4 item 12).
+13. **Quarterly and annual management packs (RD 3.2.4 item 12).** Closed.
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
-    yet. *15 December 2026:* the vendor has asked the FTA for the test data.
-15. *Closed 12 December 2026:* Arabic manual. The sections of the English manual corrected or added on
-    12 December 2026 were translated again into `docs/manual/ar.md` (DeepL with the UAE tax glossary). A
-    native speaker's terminology review is still advisable before the manual is sent.
-16. *Closed 12 December 2026:* partial exemption (test case 1, item 14). Each purchase says what its input
+    yet. The vendor asked the FTA for the test data on 15 December 2026.
+15. **Arabic manual.** Closed: `docs/manual/ar.md` is a machine translation of the English manual with the UAE tax
+    glossary. A native speaker's terminology review is advisable before the manual is sent.
+16. **Partial exemption (test case 1, item 14).** Closed. Each purchase says what its input
     tax is used for; the VAT return computes the standard-method percentage per period (Executive Regulation
     Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024 and 149/2026), the yearly correction
     (Art. 55(9)-(10)) and the actual-use adjustment above AED 250,000, in proportion for a shorter year
@@ -552,17 +551,17 @@ the numbers used elsewhere stay valid.
     or 10 tax years, changes of use, disposal) in box 9's adjustment column; and the ledger entries (7260).
     Capital assets that go with a business or into or out of a tax group follow Art. 58(13). Left: the
     actual-use percentage is measured by the user with an FTA special method (the outputs method is computed).
-    *Closed 14 December 2026:* a VAT tax group registered on a consolidation group gets one return from its
+    VAT groups: a VAT tax group registered on a consolidation group gets one return from its
     representative member, pooled from every member's books without the supplies between them, with partial
     exemption over the group and joining and leaving ending the members' tax years
-    ([TAX-FILING.md](../TAX-FILING.md#vat-groups)). *15 December 2026:* a company can join the group
+    ([TAX-FILING.md](../TAX-FILING.md#vat-groups)). A company can join the group
     later, and a member can join or leave on a day the FTA set within a period (Executive Regulation Art. 11(2)):
     the group's return takes its days in the group, its own return the rest.
-17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
+17. **Imports under suspension or VAT deferment (test case 1, item 11).** Closed.
     Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
     "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a
     designated zone (no VAT, Executive Regulation Art. 47(1)), with their release into the UAE as a
     VAT-only entry ([TAX-FILING.md](../TAX-FILING.md#imported-goods)). Left: no FTA text names the box
     for import VAT paid at customs; box 9 follows public clarification VATP012.
-18. *Closed 12 December 2026:* password change on first logon (2.14). An owner or admin can require a
+18. **Password change on first logon (2.14).** Closed. An owner or admin can require a
     password change at the next sign-in, audited; first passwords are always the user's own.
