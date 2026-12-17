@@ -79,7 +79,7 @@ libc = "0.2"
 
 # The same limits on Windows, in a Job Object (pdf::probe_child); already in the tree through tokio and others.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [features]
 # The one-file download of the release workflow: local mode with its own PostgreSQL and the web app inside the
