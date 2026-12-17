@@ -12778,4 +12778,12 @@ export const es: Record<string, string> = {
   "notice_cta.pay_missing": "Establecer la remuneración",
   "v.with_pay": "Una persona que no figura en nómina no percibe remuneración alguna.",
   "v.not_on_payroll": "Marcado como «fuera de nómina»",
+  "tr.find_interest": "Intereses de esta cuota de amortización",
+  "tr.find_interest_hint": "Tal y como aparece en el extracto bancario. Es necesario a menos que la línea corresponda exactamente a la siguiente cuota programada: un pago anticipado, una amortización anticipada, un importe inferior al adeudado o los nuevos intereses de un tipo variable.",
+  "tr.find_payoff": "La liquidación definitiva del préstamo por parte del banco",
+  "tr.find_payoff_hint": "Incluidos los intereses: el préstamo se cierra cuando el saldo pendiente del capital que muestra la aplicación no supera los 1,00 AED.",
+  "tr.f_variable": "Tipo de interés variable (vinculado al EIBOR)",
+  "tr.f_variable_hint": "El interés del calendario es una estimación: cuando el banco cobre otro importe, introduzca el interés que figure en el extracto al cotejar el pago.",
+  "v.interest_required": "No coincide con la próxima cuota programada: introduzca los intereses que figuran en el extracto bancario",
+  "v.principal_left": "Con estos intereses, queda pendiente más de 1,00 AED del capital: no se trata de la liquidación final del préstamo por parte del banco",
 };
