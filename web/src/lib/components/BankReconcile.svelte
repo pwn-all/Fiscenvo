@@ -342,7 +342,7 @@
 							<span class="num small"><Amount value={s.amount} currency={account.currency} /></span>
 							{#if canWrite()}
 								{#if s.interest_required}
-									<input id="br-interest-{i}" class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.find_interest')} placeholder={t('tr.find_interest')} bind:value={interest} onkeydown={(e) => e.key === 'Enter' && interest.trim() && !busy && accept(s)} />
+									<input id="br-interest-{i}" class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.find_interest')} placeholder={t('tr.f_interest_col')} bind:value={interest} onkeydown={(e) => e.key === 'Enter' && interest.trim() && !busy && accept(s)} />
 								{/if}
 								<button class="btn sm {i === 0 ? 'primary' : ''}" disabled={busy || (s.interest_required && !interest.trim())} onclick={() => accept(s)}>{t('bank.accept')}</button>
 							{/if}
