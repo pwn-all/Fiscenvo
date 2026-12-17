@@ -4213,19 +4213,19 @@ pub(crate) async fn pre_grouping_since(
     Ok(known.map_or(joined, |end| ct_period(s, end).start))
 }
 
-/// A Corporate Tax return's own choices (manual adjustments, period inputs and errors of earlier Tax Periods) for the
-/// period that contains `day`, for a Tax Group computing its members.
+/// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
+/// contains `day`, for a Tax Group computing its members.
 pub(crate) async fn ct_choices(
     st: &AppState,
     ctx: &CompanyCtx,
     day: Date,
-) -> AppResult<(BTreeMap<String, Decimal>, corporate_tax::PeriodInputs, Vec<CtError>)> {
+) -> AppResult<(BTreeMap<String, Decimal>, corporate_tax::PeriodInputs)> {
     let s = require_settings(st, ctx).await?;
     if !s.ct_started(day) {
         return Ok(Default::default());
     }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
-    Ok((f.data.adjustments, f.data.ct, f.data.ct_errors))
+    Ok((f.data.adjustments, f.data.ct))
 }
 
 fn checklist_items(kind: &str) -> &'static [&'static str] {

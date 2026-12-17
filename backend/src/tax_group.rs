@@ -284,13 +284,6 @@ impl TaxGroup {
     fn since(&self, id: Uuid) -> Option<Date> {
         v::parse_date(&self.effective_from).max(self.joined(id))
     }
-
-    /// The Tax Period starting `start` was one of the group's for the member: in its stay now, or in a return marked
-    /// filed with it.
-    fn had(&self, id: Uuid, start: Date) -> bool {
-        self.since(id).is_some_and(|s| s <= start)
-            || self.filed.iter().any(|f| v::parse_date(&f.start) == Some(start) && named_in(f, id))
-    }
 }
 
 /// A group return marked filed: its result as computed then, what it carried forward and each member's line.
@@ -1269,18 +1262,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if !active(i) {
                 continue;
             }
-            let (mut adj, choices, errors) = filings::ct_choices(st, &m.ctx, p.start).await?;
-            // Errors of the group's earlier Tax Periods (return fields 9.5.1-9.5.4) entered on the member's own return,
-            // as its other adjustments: the group filed those periods as one Taxable Person (Art. 40(4), 42(1)). Those of
-            // the member's own periods outside the group are its own returns' to correct.
-            let ours: Decimal = errors
-                .iter()
-                .filter(|x| v::parse_date(&x.period).is_some_and(|d| tg.had(m.id, d)))
-                .map(|x| x.increase)
-                .sum();
-            if !ours.is_zero() {
-                adj.insert("prior_period_errors".into(), ours);
-            }
+            let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
             if m.profile.connected_limit_exempt() {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
@@ -2144,7 +2126,7 @@ async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &
     for id in companies {
         let Ok(m) = member(st, auth, *id).await else { continue };
         let Some(s) = &m.settings else { continue };
-        let (_, choices, _) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
+        let (_, choices) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
         for t in choices.loss_transfers.iter().filter(|t| t.direction == "out") {
             out.push(json!({ "from": m.id, "to": t.company, "amount": t.amount, "ownership": t.ownership }));
         }
