@@ -6248,8 +6248,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         .collect();
                     format!(
                         ". AED {} of principal booked against interest trues up interest these earlier Tax Periods deducted: {}. \
-                         Where correcting one changes its tax by more than AED 10,000, file a voluntary disclosure within 20 \
-                         business days naming the loan; this period's Corporate Tax return then takes it out",
+                         If correcting an earlier return raises its Payable Tax by more than AED 10,000, submit a Voluntary \
+                         Disclosure within 20 Business Days of becoming aware of the error (Executive Regulation of the Tax \
+                         Procedures Law, Art. 10(1)(a)); if by AED 10,000 or less, correct it \"in the Tax Return that has not \
+                         become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which \
+                         the error has been discovered, whichever is earlier\" (Art. 10(1)(b)(1)). If you correct an earlier \
+                         period, take the same amount out of this period's taxable income with the Corporate Tax adjustment \
+                         \"Less: other deductions\", so it is not taxed twice",
                         w["amount"].as_str().unwrap_or(""),
                         periods.join(", ")
                     )

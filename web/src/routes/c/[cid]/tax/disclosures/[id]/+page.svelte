@@ -23,8 +23,6 @@
 	const asked = page.url.searchParams.get('kind');
 	let kind = $state(asked === 'excise' || asked === 'ct' ? asked : 'vat');
 	let start = $state(page.url.searchParams.get('start') ?? '');
-	// From a loan's true-up on the return of its settlement (docs/FACILITIES.md): the row naming the loan, with its share.
-	const trueUp = { loan: page.url.searchParams.get('loan') ?? '', amount: page.url.searchParams.get('amount') ?? '' };
 	let d = $state<Disclosure | null>(null);
 	let filed = $state<Filing | null>(null);
 	const period = $derived(d ?? filed);
@@ -83,7 +81,7 @@
 				accounts = await get<Account[]>(`/api/companies/${c}/ledger/accounts`).catch(() => []);
 				if (i === 'new') {
 					form.book_to = kind === 'ct' ? '8000' : '7900';
-					form.rows = [kind === 'ct' && trueUp.loan ? { box: 'taxable_income', amount: trueUp.amount, vat: '', note: '', loan: trueUp.loan } : { box: BOXES[kind][0], amount: '', vat: '', note: '' }];
+					form.rows = [{ box: BOXES[kind][0], amount: '', vat: '', note: '' }];
 					filed = await get<Filing>(`/api/companies/${c}/filings/${kind}/${encodeURIComponent(start)}`);
 					return;
 				}
@@ -108,7 +106,7 @@
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const dec = (v: string) => decimalInput(v.trim() || '0').trim();
 	const body = () => ({
-		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim(), company: r.box === 'losses_received' ? r.company || undefined : undefined, loan: r.box === 'taxable_income' ? r.loan || undefined : undefined })),
+		rows: form.rows.map((r) => ({ ...r, amount: dec(r.amount), vat: kind === 'ct' ? '0' : dec(r.vat), note: r.note.trim(), company: r.box === 'losses_received' ? r.company || undefined : undefined })),
 		reason: form.reason,
 		aware_on: form.aware_on,
 		refund_id: form.refund_id || undefined,
@@ -373,10 +371,6 @@
 						{/if}
 						{#if kind === 'vat' && /^1[a-g]$/.test(r.box)}
 							<label class="check span3"><input type="checkbox" bind:checked={r.online} disabled={!editable} /><span>{t('vc.online')}</span></label>
-						{/if}
-						{#if r.loan && r.box === 'taxable_income'}
-							<p class="small muted span3">{t('vd.trued_row')}</p>
-							{#if errors[`rows.${i}.loan`]}<span class="err span3" role="alert">{tc('v', errors[`rows.${i}.loan`])}</span>{/if}
 						{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>
 						{#if editable && form.rows.length > 1}

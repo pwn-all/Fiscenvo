@@ -314,9 +314,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
     repayments split in date order (the schedule's split for a fixed rate's instalment, the bank statement's interest for
     anything else and every variable-rate repayment; a variable-rate instalment is suggested with a field for the
     statement's interest), a final settlement that leaves principal confirmed for its amount, its true-up shared among
-    the earlier Tax Periods that overstated the interest, with a disclosure per period prefilled, and taken out of the
-    settlement's Corporate Tax return once disclosed, so it is never taxed twice; current principal and direct
-    payments in the bill currency.
+    the earlier Tax Periods that overstated the interest and flagged on the settlement's Corporate Tax return; current
+    principal and direct payments in the bill currency.
     Letters of credit with margins, trust receipts paying the
     supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
     reminders and a commitments report.

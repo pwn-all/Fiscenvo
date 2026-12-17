@@ -158,7 +158,6 @@
 			{#if ct.realisation && Number(ct.realisation.unrealised)}<dt>{t('ctx.realisation_line')}</dt><dd class="num">− {money(ct.realisation.unrealised)}</dd>{/if}
 			{#if Number(ct.transfer_pricing?.downward ?? 0)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(ct.transfer_pricing!.downward!)}</dd>{/if}
 			{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}
-			{#if Number(ct.interest_trued_up?.excluded ?? 0)}<dt class="muted">{t('ctx.trued_of_which')}</dt><dd class="num muted">{money(ct.interest_trued_up!.excluded)}</dd>{/if}
 			{#if ct.interest_cap && Number(ct.interest_cap.adjustment)}<dt>{t('ctx.interest_line')}</dt><dd class="num">{Number(ct.interest_cap.adjustment) > 0 ? '+' : '−'} {money(String(Math.abs(Number(ct.interest_cap.adjustment))))}</dd>{/if}
 			{#if ct.qfzp?.qualifying_income}
 				<dt>{t('ct.qualifying_result')}</dt><dd class="num">{money(ct.qfzp.qualifying_income)}</dd>

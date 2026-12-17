@@ -1136,9 +1136,7 @@ export type TaxAccount = {
 
 /** A voluntary disclosure (B095). */
 /** `company`: a Corporate Tax `losses_received` row's transferor (its line of return schedule 17.2). */
-/** `loan`: a Corporate Tax row adding back interest that loan's final settlement in a later period trued up; that
- * period's return takes it out again (docs/FACILITIES.md). */
-export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string; company?: string; loan?: string };
+export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string; company?: string };
 export type Disclosure = {
 	unsupported?: boolean;
 	reporting_start?: string;
@@ -1420,21 +1418,13 @@ export type CtFigures = {
 	/** The return as EmaraTax shows it (docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): a taxable person's. */
 	accounting_schedule?: CtSchedule;
 	tax_summary?: CtSummaryLine[];
-	/** Loans whose final settlement in this period trued up interest of earlier periods, and what disclosures of those
-	 * moved back to them: `excluded` comes out of this return's taxable income, part of `other_deductions`. */
-	interest_trued_up?: { excluded: string; loans: TrueUp[] };
+	/** Loans whose final settlement in this period trued up interest of earlier periods: the check
+	 * `ct_loan_interest_trued_up` shows them. */
+	interest_trued_up?: TrueUp[];
 };
-/** A loan's final settlement that booked principal the app still showed against interest (docs/FACILITIES.md): its
- * share in each earlier Tax Period, that period's return status, the tax the share adds to a filed return, and what
- * submitted disclosures naming the loan added there. */
-export type TrueUp = {
-	loan: string;
-	name: string;
-	date: string;
-	amount: string;
-	excluded?: string;
-	periods: { start: string; amount: string; status?: string; tax_impact?: string | null; disclosed?: string }[];
-};
+/** A loan's final settlement that booked principal the app still showed against interest (docs/FACILITIES.md), with
+ * each earlier Tax Period's share (its first day). */
+export type TrueUp = { loan: string; name: string; date: string; amount: string; periods: { start: string; amount: string }[] };
 /** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
  * approved return, a payroll total, for a member without payroll totals). */
 export type CtLine = { key: string; amount: string | null; aed: string | null };

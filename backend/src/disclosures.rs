@@ -70,10 +70,6 @@ pub struct Row {
     /// `losses_received`: the transferor whose transfer it reduces (its line of return schedule 17.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub company: Option<Uuid>,
-    /// `taxable_income`: the loan whose final settlement in a later Tax Period trued up the interest this row adds back
-    /// (`facilities::trued_up`); that period's return takes it out again (`filings::trued_up_exclusion`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loan: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1118,43 +1114,6 @@ fn received_checked(rows: &[Row], figures: &Value, e: &mut Errors) {
     }
 }
 
-/// Rows naming a loan add back interest its final settlement in a later Tax Period trued up (`facilities::trued_up`): a
-/// Corporate Tax row raising taxable income, of a period that settlement has a share of; the return of the settlement's
-/// period takes it out again, which it cannot once approved or filed (`409 true_up_filed`).
-async fn check_trued_up(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Date, rows: &[Row]) -> AppResult<()> {
-    if rows.iter().all(|r| r.loan.is_none()) {
-        return Ok(());
-    }
-    let s = filings::require_settings(st, ctx).await?;
-    let later = (start.next_day().unwrap_or(start), Date::MAX);
-    let trued = crate::facilities::trued_up(st, ctx, &s, later, None).await?;
-    let mut e = Errors::default();
-    let mut settled = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        let Some(loan) = r.loan else { continue };
-        let of =
-            |t: &&crate::facilities::TrueUp| t.loan == loan && t.periods.iter().any(|p| p.start == start.to_string());
-        match trued.iter().find(of) {
-            Some(t) if kind == "ct" && r.box_id == "taxable_income" && r.amount > Decimal::ZERO => {
-                settled.push(&t.date)
-            }
-            _ => e.add(format!("rows.{i}.loan"), "invalid"),
-        }
-    }
-    e.finish()?;
-    for day in settled.into_iter().filter_map(|d| v::parse_date(d)) {
-        let status = filings::status_of(st, ctx, "ct", filings::ct_period(&s, day).start).await?;
-        if matches!(status.as_deref(), Some("approved" | "submitted" | "filed")) {
-            return Err(AppError::conflict(
-                "true_up_filed",
-                "The Corporate Tax return of the period the loan was settled in is already approved or filed: correct it \
-                 by a disclosure as well, or remove the loan from the row",
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// A disclosure of a filed return (accountants prepare, owners and admins approve and submit).
 async fn create(
     State(st): State<AppState>,
@@ -1168,7 +1127,6 @@ async fn create(
     let (figures, _) = prior_figures(&st, &ctx, &kind, start, None).await?;
     let (aware, data) = checked(&st, &ctx, &kind, req, &figures).await?;
     check_rows(&kind, &figures, &data.rows)?;
-    check_trued_up(&st, &ctx, &kind, start, &data.rows).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -1233,7 +1191,6 @@ async fn update(
     let (figures, _) = base(&st, &ctx, &d).await?;
     let (aware, data) = checked(&st, &ctx, &d.kind, req, &figures).await?;
     check_rows(&d.kind, &figures, &data.rows)?;
-    check_trued_up(&st, &ctx, &d.kind, d.period_start, &data.rows).await?;
     (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &mut d).await?;
@@ -1325,7 +1282,6 @@ async fn submit(
     }
     e.finish()?;
     let on = on.expect("validated");
-    check_trued_up(&st, &ctx, &d.kind, d.period_start, &d.data.rows).await?;
     // Its entries post on the submission day, which must be open.
     filings::ensure_unlocked(&st.db, ctx.id, on).await?;
     // Serialize the read of the previous submission with the write of its successor.
