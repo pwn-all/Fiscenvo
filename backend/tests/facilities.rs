@@ -2233,7 +2233,9 @@ async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
     for part in [
         "only where you add it back",
         "If an earlier return has been submitted to the FTA and correcting it raises",
-        "(Art. 10(1)(b)(2)). If it has not been submitted yet, correct it before you submit it",
+        "If the Taxable Person is obligated to submit a Tax Return to the Authority, correct the error",
+        "(Art. 10(1)(b)(2)). To prepare a Voluntary Disclosure in the app, mark that return filed here first. If it has \
+         not been submitted yet, correct it before you submit it",
         "(Corporate Tax Law, Art. 30)",
     ] {
         assert!(said.contains(part), "{part}: {after}");

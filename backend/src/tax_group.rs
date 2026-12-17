@@ -165,6 +165,14 @@ impl Membership {
         })
     }
 
+    /// The company's Tax Period `start`..`end` is in one of its stays in the group, so the group's return covers it: a
+    /// group return marked filed with the company, or its stay now (once out, its last one). Unlike `covers`, the years
+    /// between two stays are its own.
+    pub(crate) fn in_stay(&self, start: Date, end: Date) -> bool {
+        self.filed_for(start)
+            || self.span().is_some_and(|(since, until)| since <= start && until.is_none_or(|u| end <= u))
+    }
+
     /// The group return for the period starting `start` is marked filed with the company in it.
     pub(crate) fn filed_for(&self, start: Date) -> bool {
         self.filed().any(|f| v::parse_date(&f.start) == Some(start))
@@ -283,13 +291,6 @@ impl TaxGroup {
     /// The member's first day in the group: its start, or a later subsidiary's joining day.
     fn since(&self, id: Uuid) -> Option<Date> {
         v::parse_date(&self.effective_from).max(self.joined(id))
-    }
-
-    /// The Tax Period starting `start` was one of the group's for the member: in its stay now, or in a return marked
-    /// filed with it.
-    fn had(&self, id: Uuid, start: Date) -> bool {
-        self.since(id).is_some_and(|s| s <= start)
-            || self.filed.iter().any(|f| v::parse_date(&f.start) == Some(start) && named_in(f, id))
     }
 }
 
@@ -1269,18 +1270,7 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if !active(i) {
                 continue;
             }
-            let (mut adj, choices, errors) = filings::ct_choices(st, &m.ctx, p.start).await?;
-            // Errors of the group's earlier Tax Periods (return fields 9.5.1-9.5.4) entered on the member's own return,
-            // as its other adjustments: the group filed those periods as one Taxable Person (Art. 40(4), 42(1)). Those of
-            // the member's own periods outside the group are its own returns' to correct.
-            let ours: Decimal = errors
-                .iter()
-                .filter(|x| v::parse_date(&x.period).is_some_and(|d| tg.had(m.id, d)))
-                .map(|x| x.increase)
-                .sum();
-            if !ours.is_zero() {
-                adj.insert("prior_period_errors".into(), ours);
-            }
+            let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
             if m.profile.connected_limit_exempt() {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
@@ -2144,7 +2134,7 @@ async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &
     for id in companies {
         let Ok(m) = member(st, auth, *id).await else { continue };
         let Some(s) = &m.settings else { continue };
-        let (_, choices, _) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
+        let (_, choices) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
         for t in choices.loss_transfers.iter().filter(|t| t.direction == "out") {
             out.push(json!({ "from": m.id, "to": t.company, "amount": t.amount, "ownership": t.ownership }));
         }
@@ -2378,6 +2368,66 @@ mod tests {
         unfiled.tg.filed.clear();
         assert_eq!(unfiled.carry_out().0[0].amount, d("500"));
         assert_eq!(unfiled.unfiled_before(date!(2026 - 01 - 01)).as_deref(), Some("2025-12-31"));
+    }
+
+    /// The periods the group's return covers for each kind of member (Art. 40(4)-(5)): its stay now, or once it is out
+    /// its last one, and every group return marked filed with it; not its years before, after or between two stays.
+    #[test]
+    fn a_members_stays_are_the_groups_periods() {
+        let (p, s, x) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let year = |y: i32| {
+            let start = Date::from_calendar_date(y, time::Month::January, 1).unwrap();
+            (start, Date::from_calendar_date(y, time::Month::December, 31).unwrap())
+        };
+        let filed = |y: i32, with: &[Uuid]| GroupFiling {
+            start: year(y).0.to_string(),
+            end: year(y).1.to_string(),
+            lines: with.iter().map(|&company| MemberOut { company, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let years = |m: &Membership| (2023..=2028).filter(|y| m.in_stay(year(*y).0, year(*y).1)).collect::<Vec<_>>();
+        let tg = TaxGroup {
+            parent: p,
+            effective_from: "2024-01-01".into(),
+            ownership: BTreeMap::from([(s, d("100")), (x, d("100"))]),
+            joined_on: BTreeMap::from([(x, "2026-01-01".into())]),
+            ..Default::default()
+        };
+        let at = |company, companies: &[Uuid], tg: &TaxGroup| Membership {
+            company,
+            companies: companies.to_vec(),
+            tg: tg.clone(),
+        };
+        // The Parent and a founding Subsidiary from its first day, a later one from joining.
+        assert_eq!(years(&at(p, &[p, s, x], &tg)), [2024, 2025, 2026, 2027, 2028]);
+        assert_eq!(years(&at(x, &[p, s, x], &tg)), [2026, 2027, 2028]);
+        // The group ended with 2026: the years after are their own.
+        let ended = TaxGroup { effective_to: Some("2026-12-31".into()), ..tg.clone() };
+        assert_eq!(years(&at(s, &[p, s, x], &ended)), [2024, 2025, 2026]);
+        // In 2024 (marked filed with it), on its own in 2025, admitted again from 2026.
+        let again = TaxGroup {
+            joined_on: BTreeMap::from([(s, "2026-01-01".into())]),
+            left: BTreeMap::from([(s, "2024-01-01".into())]),
+            filed: vec![filed(2024, &[p, s]), filed(2025, &[p])],
+            ..tg.clone()
+        };
+        assert_eq!(years(&at(s, &[p, s], &again)), [2024, 2026, 2027, 2028]);
+        // Taken out again after 2026 was marked filed with it: 2025 between its stays is still its own, though `covers`
+        // joins them.
+        let out = TaxGroup {
+            left: BTreeMap::from([(s, "2026-01-01".into())]),
+            filed: vec![filed(2024, &[p, s]), filed(2025, &[p]), filed(2026, &[p, s])],
+            joined_on: BTreeMap::new(),
+            ..tg.clone()
+        };
+        let gone = at(s, &[p], &out);
+        assert_eq!(years(&gone), [2024, 2026]);
+        assert!(gone.covers(year(2025).0, year(2025).1));
+        // Taken out again before its later stay was marked filed: that stay is its own.
+        let early = TaxGroup { filed: vec![filed(2024, &[p, s]), filed(2025, &[p])], ..out.clone() };
+        assert_eq!(years(&at(s, &[p], &early)), [2024]);
+        // Never in it: nothing.
+        assert!(years(&at(Uuid::now_v7(), &[p, s], &tg)).is_empty());
     }
 
     /// Worked example: the Parent earns 600k of which 100k from selling to the Subsidiary, which

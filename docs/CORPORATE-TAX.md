@@ -634,11 +634,14 @@ disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxe
 impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). Losses carried forward are not applied again to
 the increase (the impact shown is the larger one).
 
-In a Tax Group the group's return is the one corrected: the group is one Taxable Person (Art. 40(4)) whose Taxable
-Income the Parent works out from its members' results (Art. 42(1)). A member's errors of earlier Tax Periods entered on
-its own return of a group period reach the group's return, as its other adjustments do, when they name a period of the
-group with the member in it (its stay now, or a group return marked filed with it). Those of the member's own periods
-outside the group stay with its own returns. Test `a_members_errors_of_the_groups_earlier_periods_reach_the_group_return`.
+A Tax Group's periods are the group's, whose return the Parent files: members do not file returns of their own
+(Decree-Law 47/2022 Art. 40(4)-(5)). A company's own return therefore refuses a new row of a Tax Period in one of its
+stays in a group, still a member or taken out (`422 tax_group_period`), and any new row while its own period is one
+(`422 tax_group_member`). Its stays are the group returns marked filed with it and its stay now (once it is out, its
+last one); the years between two stays are its own. The group's return does not read members' rows: the Parent corrects
+the group's earlier periods in the group's later return in EmaraTax, or by a voluntary disclosure of the group's
+return, in EmaraTax or [on the group's page](#tax-groups) once that return is marked filed here. Rows saved before
+keep their periods and stay editable. Test `a_company_return_takes_no_errors_of_a_group_period`.
 
 ## Filing
 
@@ -701,9 +704,9 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
   it changes).
 - Each member keeps its own CT return and computation. **A group period is the group's** (Art. 40(4)-(5)): the
-  member's own return of it holds only the answers the group computation reads (its manual adjustments, period inputs
-  and errors of earlier Tax Periods), shows the error check
-  `ct_tax_group_member` and is not approved (`409 tax_group_member`): the Parent files the group's return. The member's
+  member's own return of it holds only the answers the group computation reads (its manual adjustments and period
+  inputs, not errors of earlier Tax Periods: [errors of earlier periods](#errors-of-earlier-periods)), shows the error
+  check `ct_tax_group_member` and is not approved (`409 tax_group_member`): the Parent files the group's return. The member's
   later returns skip its group periods: its losses of those years stay with the group. After its last group period a
   Subsidiary carries on with only its own unused pre-grouping losses (Art. 42(6), 42(7)(b)); the Parent, when the
   group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from the group's last

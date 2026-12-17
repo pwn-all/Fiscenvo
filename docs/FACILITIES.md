@@ -97,12 +97,12 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
       start, amount, status, group? }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`), the
       assistant (its card says it, as that is what a confirmed action keeps) and MCP alike. Each `status` is that of the
       Corporate Tax return covering the period (`open` while there is none, `in_review`, `approved`, `submitted`,
-      `filed`): beside `amount` the settlement period's, in a share its period's. A group return marked filed with the
-      company in it covers its period (`filed`, `group: true`); otherwise the company's own return once approved, as a
-      Tax Group period refuses its approval; otherwise, in a Tax Group period, the group's return not marked filed
-      (`open`, `group: true`). So a member admitted again reads its earlier stay's periods from the group's returns
-      marked filed with it, and its periods outside the group from its own returns (test
-      `a_true_up_names_the_return_that_covered_each_period`). The Corporate Tax return of the settlement's period
+      `filed`): beside `amount` the settlement period's, in a share its period's. A period in one of the company's stays
+      in a Tax Group is covered by the group's return (`group: true`): `filed` once it is marked filed with the company
+      in it, else `open`, whatever the company's own return of that period says (one approved before the group was
+      recorded included). Its stays are the group returns marked filed with it and its stay now (once it is out, its
+      last one). Any other period, the years between two stays included, is covered by its own return (tests
+      `a_true_up_names_the_return_that_covered_each_period`, `each_membership_pattern_names_its_return`). The Corporate Tax return of the settlement's period
       shows the warning `ct_loan_interest_trued_up` with a link to each earlier period; the check's `detail` lists each
       loan's true-up in the same shape. It is read live on every return, approved and filed ones included, and is not
       part of the figures an approval keeps, so a status changing later is no change to them. A Tax Group's return
@@ -115,20 +115,26 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
       - Submitted to the FTA: where correcting it raises its Payable Tax by "more than (10,000) ten thousand
         Dirhams", a voluntary disclosure is due "within (20) twenty Business Days from the date when the Taxable Person
         became aware of the error" (Art. 10(1)(a)). Where the amount is "equal to (10,000) ten thousand Dirhams or
-        less", the error is corrected "in the Tax Return that has not become due for submission for a previous Tax
-        Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier"
-        (Art. 10(1)(b)(1)), or by a voluntary disclosure "in the event that there is no Tax Return through which the
-        error can be corrected according to subparagraph 1" (Art. 10(1)(b)(2)).
+        less": "If the Taxable Person is obligated to submit a Tax Return to the Authority, correct the error in the Tax
+        Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period
+        in which the error has been discovered, whichever is earlier" (Art. 10(1)(b)(1)), or by a voluntary disclosure
+        "in the event that there is no Tax Return through which the error can be corrected according to subparagraph
+        1" (Art. 10(1)(b)(2)). A voluntary disclosure is prepared in the app on a return marked filed here, so the
+        warning says to mark it filed first.
       - Not submitted yet: it is corrected before it is submitted.
 
-      A share of a Tax Group period is in the group's return: the Parent corrects it, or discloses it
-      (`POST /api/groups/:id/corporate-tax/disclosures`), from the group's page (Decree-Law 47/2022 Art. 40(4)-(5)).
+      A share of a Tax Group period is in the group's return, which the Parent files, as members do not file returns of
+      their own (Decree-Law 47/2022 Art. 40(4)-(5)); a member's own return refuses the error
+      ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). The group's page has no field for errors of earlier Tax
+      Periods, so the warning says that a correction in the group's later return is made in EmaraTax, and a voluntary
+      disclosure of the group's return is submitted in EmaraTax or prepared on the group's page
+      (`POST /api/groups/:id/corporate-tax/disclosures`) once that return is marked filed here.
       Wherever a share is added back (on the earlier return, by a voluntary disclosure, or under **Errors of earlier
       Tax Periods** on the settlement period's return or a later one), the user takes the same amount out of the
       settlement period's taxable income with the manual adjustment `other_deductions` (**Less: other deductions**),
       so it is not taxed twice. A share added back nowhere stays taxed in the settlement period. For a Tax Group
-      member both go on its own return of the period, which the group's return reads until it is marked filed: its
-      errors of the group's earlier Tax Periods too ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). When the
+      member the adjustment goes on its own return of the period, which the group's return reads until it is marked
+      filed. When the
       settlement period's return is approved or submitted here, the warning says to reopen it for the adjustment if it
       has not been submitted to the FTA, and otherwise to mark it filed here and correct it by a voluntary disclosure
       (the app discloses a return marked filed). When it is marked filed, or the group's return is, the adjustment no

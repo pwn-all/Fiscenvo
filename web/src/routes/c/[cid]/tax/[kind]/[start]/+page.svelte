@@ -682,7 +682,8 @@
 						onanswer={save}
 					/>
 				{/if}
-				{#if editable || ctErrors.length}
+				<!-- A Tax Group period's own return takes no errors of earlier Tax Periods: the Parent files the group's. -->
+				{#if (editable && !f.checks.some((c) => c.code === 'ct_tax_group_member')) || ctErrors.length}
 					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
 			{/if}
