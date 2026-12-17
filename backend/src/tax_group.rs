@@ -832,7 +832,7 @@ async fn pre_grouping(
         .filter(|f| v::parse_date(&f.end).is_some_and(|end| end < on))
         .filter_map(|f| Some((f, f.latest().1.get(&q.company)?)))
         .filter_map(|(f, amount)| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?, *amount, "group_return")))
-        .last();
+        .next_back();
     let own = filings::ct_losses_left(&st, &m.ctx, on).await?.map(|(p, amount)| (p.start, p.end, amount, "own_return"));
     let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
     Ok(Json(json!({
