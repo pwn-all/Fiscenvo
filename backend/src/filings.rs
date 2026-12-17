@@ -2389,24 +2389,29 @@ pub(crate) fn ct_applies(s: &Settings, start: Date) -> bool {
     start >= corporate_tax::sbr_window().0 && s.ct_started(start)
 }
 
-/// The status of the company's Corporate Tax return for `p` (`open` while there is none); for a Tax Group period the
-/// group return's, `filed` once the Parent marked it so, as the group files one return (Art. 40(4)-(5)).
+/// The status of the Corporate Tax return that covers `p` (`open` while there is none), and whether it is a Tax Group's,
+/// which the Parent files for the group (Art. 40(4)-(5)): a group return marked filed with the company in it; else the
+/// company's own once approved, which a group period refuses (`approve`); else, in a group period, the group's.
 pub(crate) async fn ct_status(
     st: &AppState,
     ctx: &CompanyCtx,
     groups: &[crate::tax_group::Membership],
     p: Period,
-) -> AppResult<String> {
-    if let Some(g) = groups.iter().find(|g| g.covers(p.start, p.end)) {
-        return Ok(if g.filed_for(p.start) { "filed" } else { "open" }.into());
+) -> AppResult<(String, bool)> {
+    if groups.iter().any(|g| g.filed_for(p.start)) {
+        return Ok(("filed".into(), true));
     }
-    let status: Option<String> =
+    let own: Option<String> =
         sqlx::query_scalar("SELECT status FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_start = $2")
             .bind(ctx.id)
             .bind(p.start)
             .fetch_optional(&st.db)
             .await?;
-    Ok(status.unwrap_or_else(|| "open".into()))
+    Ok(match own {
+        Some(s) if !matches!(s.as_str(), "open" | "in_review") => (s, false),
+        _ if groups.iter().any(|g| g.covers(p.start, p.end)) => ("open".into(), true),
+        own => (own.unwrap_or_else(|| "open".into()), false),
+    })
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular

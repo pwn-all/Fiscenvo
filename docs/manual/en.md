@@ -1824,17 +1824,21 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   match it as one. If it really is the bank's early payoff, tick **Book the … of principal it leaves against
   interest**, which shows the amount it will book, and match again. Changing the loan, the interest or the tick asks
   again. If the loan had instalments in earlier Tax Periods, the app shows each period's share of that amount, in
-  proportion to the interest its instalments booked, with the status of that period's Corporate Tax return, which
-  deducts it. A return not filed yet: correct it before you file it (a voluntary disclosure is only for a submitted
-  return). A filed return: where correcting it raises its tax by more than AED 10,000, submit a voluntary disclosure
-  within 20 business days; up to that, correct it in the return of an earlier Tax Period that is not yet due or in the
-  return of the period you found it in, whichever is earlier, or by a voluntary disclosure if there is no such return.
+  proportion to the interest its instalments booked, and whether the Corporate Tax return that deducts it (for a Tax
+  Group period, the group's) is marked filed here. That is for information: a return may have been submitted outside
+  the app. If that return has been submitted to the FTA: where correcting it raises its tax by more than AED 10,000,
+  submit a voluntary disclosure within 20 business days; up to that, correct it in the return of an earlier Tax Period
+  that is not yet due or in the return of the period you found it in, whichever is earlier, or by a voluntary
+  disclosure if there is no such return. If it has not been submitted yet, correct it before you submit it. A share of
+  a Tax Group period is in the group's return: the Parent corrects it, or discloses it, from the group's page.
   The app changes no tax figure for this. Wherever you add a share back (on the earlier return, by a disclosure, or
   under **Errors of earlier Tax Periods**), take the same amount out of the settlement period's taxable income with the
   adjustment **Less: other deductions**, so it is not taxed twice; a share you add back nowhere stays taxed in the
-  settlement period. If the settlement period's return is already approved, reopen it for that; if it is filed (for a
-  Tax Group, if the group's return is marked filed), take the amount out by a voluntary disclosure of that return
-  instead. Where net interest expenditure exceeds AED 12 million, these adjustments do not go through the interest
+  settlement period. A Tax Group member enters both on its own return of the period, which the group's return reads.
+  If the settlement period's return is already approved or submitted here, reopen it for that if it has not been
+  submitted to the FTA; if it has, mark it filed here and correct it by a voluntary disclosure. If it is marked filed
+  (for a Tax Group, if the group's return is marked filed), take the amount out by a voluntary disclosure of that
+  return instead. Where net interest expenditure exceeds AED 12 million, these adjustments do not go through the interest
   limitation: ask your tax adviser to adjust net interest expenditure instead. The settlement period's Corporate Tax
   return shows the same warning with each share, and a Tax Group's return names a member's true-ups too.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
