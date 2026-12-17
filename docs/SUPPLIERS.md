@@ -2,7 +2,7 @@
 
 Purchases → **Suppliers** lists the suppliers of your purchase orders and purchases. Opening one makes its
 **profile**: name, TRN, email, country and its bank details (IBAN, BIC). Orders and purchases keep their own
-copy of the supplier, as before; a profile is found for them by TRN, else by name (the rule incoming
+copy of the supplier; a profile is found for them by TRN, else by name (the rule incoming
 e-invoices use, [INBOUND.md](INBOUND.md); names compare folded: case, spaces, Unicode forms and invisible
 characters aside, so a look-alike spelling is the same supplier). A supplier has one profile: creating it again returns the existing
 one.
@@ -48,7 +48,7 @@ history), are linked the first time they are needed (the bills to pay, a batch, 
 a profile saved or deleted, by an accountant or above), once and audited (`expense.supplier_linked`): one in a
 sent or paid payment batch to the profile the batch paid it to (none if that profile is gone since: an admin
 links it), the others by the rule above; until then they cannot be put in a batch. A batch made before links
-checks such a bill by the supplier it recorded (TRN, else name): its bank match works as before, and its file
+checks such a bill by the supplier it recorded (TRN, else name): its bank match is unchanged, and its file
 and sending while the batch's profile is the one profile that fits the bill (a bill edited to fit several, e.g.
 given another profile's TRN, refuses them: `409 batch_changed`, make the batch again once an admin chose).
 Profile saves, deletes and these links take the company's supplier lease, one at a time (`409 conflict`:
@@ -67,7 +67,7 @@ deducted rest on (Requirements Document Appendix 1 "Supplier file"; FTA Decision
 - the **purchases expected** from it over the next 12 months (AED, excluding VAT), a judgement only you can make,
   which decides the checks its purchases need (below).
 
-All of these are optional: profiles from before, and suppliers added in a hurry, work as before.
+All of these are optional: a profile without them works normally.
 
 **Outsourcing provider (Corporate Tax).** A supplier that performs core income-generating activities a Qualifying Free
 Zone Person outsourced (Cabinet Decision 100/2023 Art. 8(2)-(3)) is marked as such (`outsourcing: { ct_trn, fte,
@@ -79,7 +79,7 @@ The Free Zone schedule of the Corporate Tax return lists it with the period's pu
 into the purchase, the office it names (the purchase form offers the supplier's offices; `supplier_office: {
 label }`, `422 supplier_office: invalid` for one the profile does not have), else the profile's address. The copy
 is taken when the purchase is saved with that supplier or names another office, never when the profile changes: two
-offices of one supplier stay apart on past purchases after the supplier moves. Purchases saved before this, or
+offices of one supplier stay apart on past purchases after the supplier moves. Purchases saved by earlier versions, or
 before the supplier had an address, have none. The copy is evidence, not a posting: it can be set on a purchase in
 the books.
 

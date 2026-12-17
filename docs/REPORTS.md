@@ -230,7 +230,7 @@ Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `sta
 
 ## Cash-flow forecast
 
-*Accounting → Cash-flow forecast* (B152, `forecast.rs`): from today's cash and bank balance (1000, the bank module's
+*Accounting → Cash-flow forecast* (`forecast.rs`): from today's cash and bank balance (1000, the bank module's
 accounts and floats, money received and not yet deposited; accrual basis), the money expected in and out, week by
 week for 13 weeks (`weeks` 1–26) or month by month (`months` 1–12, the first from today to the month's end), each
 period's opening, in, out and closing balance. Payments and refunds already recorded for a future

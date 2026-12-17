@@ -33,7 +33,7 @@ People is its own functional area, **`people`** ("People (HR)" in Team → Acces
 
 People extends the payroll employee; it does not duplicate it.
 
-- `employees.data` keeps the person and the pay, as before: name, nationality, Emirates ID, labour card
+- `employees.data` keeps the person and the pay: name, nationality, Emirates ID, labour card
   number, job title, department (also edited in Payroll and used by attendance reports), joining and end
   dates, bank, pay.
 - The new `employees.hr_enc` holds the HR profile.

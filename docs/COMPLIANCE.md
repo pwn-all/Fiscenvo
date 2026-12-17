@@ -400,7 +400,7 @@ deletes the movements recorded in it too (their retention ends with the case).
 
 The XML and the CSV are a data pack in the app's own layout, not a goAML
 schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
-describes web reporting and compliant XML. No public UAE validation XSD was located (searched again on 15 December
+describes web reporting and compliant XML. No public UAE validation XSD was located (searched on 15 December
 2026: uaefiu.gov.ae's guides answer 403 to automated access and name no schema; the UNODC goAML site publishes none;
 a DFSA circular said to attach "XSD (XML Schema)" is not reachable; the goAML 5.0.2 schemas Malta's FIAU and
 Switzerland's fedpol publish carry their own report types and code lists, so XML valid against them would not be a

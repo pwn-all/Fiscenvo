@@ -278,7 +278,7 @@ Finance's consolidated text of the Executive Regulation on 11 December 2026.
 
 A customer is a **consumer** when its kind is `individual` and it has no TRN, TIN or Peppol endpoint
 (the customer form says so). An individual with a TRN (a sole trader registered for VAT) is a business
-buyer and gets an e-invoice as before; a business or government buyer without a TIN is still refused.
+buyer and gets an e-invoice; a business or government buyer without a TIN is still refused.
 Invoices and credit notes to a consumer (not deemed supplies):
 
 - skip the PINT AE buyer rules (endpoint, legal ID, legal name, free zone beneficiary, IBAN for credit
@@ -578,7 +578,7 @@ invoice line amounts") is not built: the negative line is accepted by the offici
 
 ## Continuous supplies and summary invoices
 
-**Continuous supply** (transaction flag 5, B106): the invoice can state the period it bills (IBT-073/074,
+**Continuous supply** (transaction flag 5): the invoice can state the period it bills (IBT-073/074,
 `period_start`, `period_end`), how often it is billed (IBT-008, `billing_frequency`, code list FreqBilling: `DLY`,
 `WKY`, `Q15`, `MTH`, `Q45`, `Q60`, `QTR`, `YRL`, `HYR`, `OTH`; ibr-005-ae) and the contract it bills under
 (`contract: { reference, value? }`: IBT-012 and BTAE-05, written as in the official sample *Continuous supplies*,
@@ -981,7 +981,7 @@ document as refused ("credit and re-issue"), and nothing is archived as sent. A-
 their own per document, so for them a reference an earlier version was answered with says the same.
 
 The three optional fields tell the delivery to the buyer and the reporting to the FTA apart; a bridge that
-leaves them out works as before, and its documents show both as not stated.
+leaves them out still works, and its documents show both as not stated.
 
 - `2xx` with a JSON object carrying `id` → state from `status` (`delivered` is shown as accepted).
 - `4xx` on a submit → the document is marked *rejected* and `message` is shown to the user, except `401`,
@@ -1039,7 +1039,7 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
   hours), for 30 days after the provider took it. An answer that says nothing new writes nothing: no new
   version, no amendment. Documents submitted before this release are checked once they are refreshed or changed.
 - **Status webhooks: applied at once** (Settings → E-invoicing, *Apply provider status at once*, Flick and A-Cube,
-  owner only; optional). Without it the checks above are the source of status, as before. With it the provider tells
+  owner only; optional). Without it the checks above are the source of status. With it the provider tells
   the server which document changed and the server asks the provider about it at once, through the same check
   (`refresh`, under the document's lease: `409 einvoice_busy` meanwhile, so never two writers at once; a busy
   document is tried again after 5 and 10 seconds). Nothing in the webhook is believed but *which document*: the
@@ -1316,7 +1316,7 @@ reporting, and the Tax Data Document where the provider serves one (A-Cube). The
 under the company key's lock: a key rotated while the provider was being asked refuses the row (`409
 key_rotated`, sent again safely) rather than keep one sealed with the retired key. Download, email and any
 later hand-over use the kept XML, so a later change of the generator (a new PINT AE version) never changes what
-was sent. Documents sent before this was kept have no copy and are generated as before; documents validated in a
+was sent. Documents sent before this was kept have no copy and are generated again; documents validated in a
 sandbox or test service are not kept (nothing was transmitted). **E-invoice record** (`GET …/einvoice`)
 lists each version. Download even a refused version with `GET …/xml?record=<id>`. Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
 least 5 years after the tax period), and records related to real estate are kept 15 years after the end

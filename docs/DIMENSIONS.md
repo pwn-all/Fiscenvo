@@ -1,10 +1,10 @@
 # Tracking dimensions and income accounts per line
 
 A company with two shops, two partners' practices or several departments wants the profit of each without a second
-company. Tracking dimensions (B115) cut the books that way: the company names its own dimensions (Branch, Cost
+company. Tracking dimensions cut the books that way: the company names its own dimensions (Branch, Cost
 centre, Department…) and their values (Deira, Dubai Marina…), document lines name a value of each, and the reports,
 budgets and custom reports show each value and what is left unassigned. Each invoice line can also post its revenue
-to an income account of its own (B116), so goods, services and rentals are separate lines of the P&L (IFRS 15.114,
+to an income account of its own, so goods, services and rentals are separate lines of the P&L (IFRS 15.114,
 disaggregation of revenue).
 
 Neither changes a balance, the VAT return or the FTA Audit File: a dimension only labels the income and expense lines
@@ -73,7 +73,7 @@ stays unassigned), no value required, and values archived since allowed. A new l
   document's revenue exactly. A service period spreads each group over the same months; on the cash basis each receipt
   books what its running total adds to each group, so the receipts end as the accrual basis has it. A credit note
   posts the same groups reversed. A deposit invoice's advance, an agent's billing and lines that book no revenue
-  (a deposit deducted, an asset sold, retention) keep posting as before.
+  (a deposit deducted, an asset sold, retention) post as they would without dimensions.
 - **Cost of sales** of a stock line lands in its line's dimensions (a kit's components too); goods delivered on a
   delivery note post their cost in the note line's values, set when the goods leave (notes delivered before keep
   posting unassigned).
@@ -81,7 +81,7 @@ stays unassigned), no value required, and values archived since allowed. A new l
   period, its cash-basis shares and the input VAT moved by the six-month rule or the cash limit carry the line's
   values.
 - **Payroll.** A run whose employees are in different dimension sets is posted in parts, one per set (each part's
-  income and expense lines in its values), and put together again: one entry per day and memo as before, with a
+  income and expense lines in its values), and put together again: one entry per day and memo, with a
   salary line per set and one line owed to the employees. Debits and credits of an account are added up on their own
   side, never netted: a set's deductions stay a line beside its salaries, as on the payslips.
 - **Corrections by adjusting entries only** (docs/LEDGER.md): a posted purchase's or fixed asset's values post, so

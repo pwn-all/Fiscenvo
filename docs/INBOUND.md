@@ -104,7 +104,7 @@ Transmission](E-INVOICING.md#transmission)).
   in its own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and
   rate (its `TaxSubtotal`) is shared out over that category's lines by net, rounded on the running total: the shares
   add up to it and none has the opposite sign of its line (a purchase refuses that). A
-  document of one line is stored as before, as a one-line purchase. Past 200 lines, lines of the same category
+  document of one line is stored as a one-line purchase. Past 200 lines, lines of the same category
   and rate are summed (the purchase limit). The preview updates when you change the category or treatment.
   Ready invoices stored without allowance details recover them from their original XML. A payable the supplier
   rounded (`PayableRoundingAmount`, IBT-114; MoF e-invoicing guidelines §12.2(21)) adds a *Rounding* line, out of

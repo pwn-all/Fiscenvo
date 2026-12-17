@@ -90,13 +90,13 @@ Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `back
 
 ## The Dirham sign
 
-With **Show AED amounts with the Dirham sign** (Settings → Company → branding, `CompanyProfile.dirham_sign`; B158) the
+With **Show AED amounts with the Dirham sign** (Settings → Company → branding, `CompanyProfile.dirham_sign`) the
 app and the PDFs of invoices, notes, quotes and orders write AED amounts with the UAE Dirham sign (U+20C3, encoded in
 Unicode 18.0) left of the amount instead of "AED", never both (the Central Bank's guidelines). Fonts lag behind
 Unicode, so the sign comes from a one-glyph font of its own (`scripts/dirham-font.py`): the web app loads it for that
 character only (CSS `unicode-range`), the PDFs draw it from the same glyph and map it back to U+20C3, so a copy of the
 text reads the sign. E-invoices keep the ISO code AED, receipt printers print AED, and with the option off the output
-is the same as before. An issued document prints as its seller was when it was issued.
+shows AED. An issued document prints as its seller was when it was issued.
 
 ## Amount in words
 
@@ -175,7 +175,7 @@ use the same schedules (`recurring.kind`): [PURCHASING.md](PURCHASING.md#recurri
 
 ## Subscriptions
 
-A recurring invoice can be a **subscription** (B154, `subscription: { plan }`): besides billing it, the app keeps the
+A recurring invoice can be a **subscription** (`subscription: { plan }`): besides billing it, the app keeps the
 plan and a log of its monthly recurring revenue (MRR, AED excluding VAT: a run's net over its months, a week as 52/12
 of a month): its start (new), each change of plan and its cancellation.
 

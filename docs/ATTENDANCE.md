@@ -292,7 +292,7 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   - Overtime is variable income.
   - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.
   - Deductions come off variable pay first ([PAYROLL.md](PAYROLL.md#wps-salary-information-file-sif)).
-  - The gratuity counts the unpaid days as before.
+  - The gratuity counts the unpaid days as for any payroll run.
 - **Unpaid sick days** beyond 45 count as unpaid leave days.
 
 ## Reports and exports

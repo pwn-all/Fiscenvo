@@ -7,7 +7,7 @@ matched, as for a file ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)).
 
 It works through the [bank bridge](BANK-CONNECTORS.md): the bridge's provider must offer the `payments` capability
 (transfers) or `bill_payments` (utility bills). Without it, or without a bridge, nothing here shows and batches are
-paid by file or cheque as before.
+paid by file or cheque.
 
 ## Setup
 
@@ -113,7 +113,7 @@ See [API.md](API.md#payment-batches) and the protocol in [BANK-CONNECTORS.md](BA
 | --- | --- | --- |
 | `GET /payment-batches/bank?account_id=` | accountant+ | `{ enabled, purpose, payments: { provider_name, sandbox } \| null, bill_payments: { provider_name, sandbox, billers? } \| null }` |
 | `POST /payment-batches/bill-inquiry` | accountant+ | `{ account_id, biller, consumer_number, bill_type?, auth_code? }` → `{ amount_due, currency, bill_reference, customer_name }` |
-| `POST /payment-batches` | accountant+ | as before; `method: "biller"` with `biller: { biller, name?, consumer_number, bill_type?, auth_code?, amount_due? }` |
+| `POST /payment-batches` | accountant+ | as in [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers); `method: "biller"` with `biller: { biller, name?, consumer_number, bill_type?, auth_code?, amount_due? }` |
 | `POST /payment-batches/:id/bank-send` | owner, admin; token `full` | `{ live, purpose?, ibans_confirmed? }` → the batch |
 | `POST /payment-batches/:id/bank-status` | accountant+ | the batch, statuses refreshed |
 

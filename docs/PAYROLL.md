@@ -80,7 +80,7 @@ Each deduction of a line has a type (`deduction_items`): a **loan** or **advance
 loan), **absence** (pay not earned), a **penalty**, **overpaid wages**, **damage**, an **unemployment
 insurance (ILOE) fine** or **other**, with an amount and a note. The line's `deductions` is their total with the
 employee's pension share and attendance's half-pay sick days. Lines of runs approved before deductions had
-types keep their total only, posted as before.
+types keep their total only.
 
 Federal Decree-Law No. 33 of 2021, Art. 25, checked at approval (`422 lines.N.deductions: exceeds_legal_limit`):
 
@@ -97,7 +97,7 @@ comes off the end-of-service benefits (Art. 51(7); Executive Regulation, Cabinet
 Art. 29).
 
 Postings: the pension share is owed to the fund (2310), loan and advance instalments repay 1460; absence,
-penalties and the other deductions reduce the salary cost (6300) as before.
+penalties and the other deductions reduce the salary cost (6300).
 
 ### Unemployment insurance (ILOE)
 
@@ -171,7 +171,7 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   when the employer decides otherwise). The books count it so from the first approved run that records the
   pension: months booked before keep their provision, and that run releases what accrued since the day first
   insured, so a pension recorded late never moves a closed period. UAE nationals without a pension record keep
-  no gratuity, as before.
+  no gratuity.
 - **Postings**: Dr 6300 gross, Cr 2200 net, Cr 2310 Pension contributions payable (employee's share); Dr 6305
   Employer pension contributions, Cr 2310 (employer's share). The payment to the fund is a bank line categorised
   to 2310. On the cash basis contributions are a cost when 2310 is paid (to 6305, both shares).
@@ -317,7 +317,7 @@ balance was entered manually. If either changed, check the balance and recreate 
 (`409 leave_balance_changed`). Once settled, the paid leave is included in Attendance's encashed days
 and a regular run cannot encash leave again. The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
 the difference is the settlement's cost (or release) in 6330 and 6340. Employees whose provisions no approval measured
-(runs approved before these provisions, or no Attendance) settle as before: leave in 6300, the ticket in 6400.
+(runs approved before these provisions, or no Attendance) settle directly: leave in 6300, the ticket in 6400.
 
 Encashed leave and tickets are part of gross pay and the WPS file's variable pay. On the cash basis there are no
 provisions: what is paid is the cost (6330, 6340) when paid. **Gratuity and provisions** (`GET /payroll/gratuity`)

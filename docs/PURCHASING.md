@@ -92,7 +92,7 @@ the order is billed (turned into a purchase).
 
 ## Several bills and matching
 
-An order is billed in as many bills as the supplier sends (B089). Each order line keeps what arrived (`received`) and
+An order is billed in as many bills as the supplier sends. Each order line keeps what arrived (`received`) and
 what was billed (`billed`, by every bill); each bill is kept on the order (`bills: [{ expense_id, date,
 document_number, lines: [{ line, quantity, unit_price, net }], variances, by, at }]`), so no quantity is billed twice
 without it being seen.
@@ -100,7 +100,7 @@ without it being seen.
 Every bill is checked line by line against the company's matching rules (Purchases → Approvals → Documents, admins;
 `matching` in the approval settings):
 
-- **A bill may cover** (`bill_on`): what was ordered (`ordered`, two-way matching, the default: billing works as before)
+- **A bill may cover** (`bill_on`): what was ordered (`ordered`, two-way matching, the default)
   or what was received (`received`, three-way matching: goods must arrive before they are billed);
 - **Quantity tolerance** (`quantity_tolerance_pct`): a line's billed quantity, with every earlier bill, may exceed the
   ordered (or received) quantity by this share;
@@ -125,7 +125,7 @@ for batches. Notes and part-payments leave the match intact. Both decisions must
 `updated_at` from the approvals queue. Reload on `409 changed`. For an older pending request whose
 purchase has already changed, save the current bill again to submit it for review.
 
-Orders from before multiple bills were supported read as before: their lines show what that bill
+Orders billed by earlier versions, which allowed one bill per order, show on their lines what that bill
 covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
 
 ## Approvals
@@ -168,7 +168,7 @@ the company key); each request stays with its decision for the history. The assi
 
 ## Recurring bills
 
-Rent, subscriptions and utilities repeat (Purchases → Recurring bills, `/recurring-bills`; B090). A schedule holds the
+Rent, subscriptions and utilities repeat (Purchases → Recurring bills, `/recurring-bills`). A schedule holds the
 purchase (supplier, description, category, amounts, VAT treatment, currency) and its cadence as recurring invoices do
 ([SALES.md](SALES.md): weekly, monthly, quarterly or yearly, every N, first and last date, at most N times). Each run
 of the automation (`POST /automation/run`, when a member opens the app) makes the due bills, each dated on its run,
@@ -189,7 +189,7 @@ when two runs meet (`recurring_runs`).
 
 ## Bills by email
 
-A mailbox for bills (Settings → Email server → **Mailbox for bills**, owners and admins, browser sessions only; B091):
+A mailbox for bills (Settings → Email server → **Mailbox for bills**, owners and admins, browser sessions only):
 suppliers email their bills to it and each automation run (and **Check now**, `POST /inbound/mailbox/fetch`, accountants)
 reads up to 20 new messages:
 
@@ -247,8 +247,8 @@ zero-rated goods) or kinds of cost. A purchase can have **lines** (`lines`, at m
 description, category, ledger account (`account`: an expense account of the chart, the category's when empty),
 net and VAT amounts, VAT treatment, customs status, recoverable share, attribution, project, Corporate Tax tag
 and employee-benefit record. The document's net and VAT are their totals; its treatment and category those of
-the first line. A purchase without lines (every one recorded before lines existed) is one line, its header, and a
-single line sent is stored as the header: one-line purchases post and report exactly as before.
+the first line. A purchase without lines (such as every purchase recorded by earlier versions) is one line, its header, and a
+single line sent is stored as the header: one-line purchases post and report the same as purchases without lines.
 
 - **Receipt scans.** For reverse charge, the suggested purchase keeps the full price paid to the
   supplier and calculates 5% separately. Confirm the treatment and, for goods, the customs status.
@@ -352,7 +352,7 @@ negative line.
 
 ## Retention
 
-A contractor holds back a share of a subcontractor's bill until the work is accepted (B151). **Hold back** on a bill
+A contractor holds back a share of a subcontractor's bill until the work is accepted. **Hold back** on a bill
 (`POST /expenses/:id/retention { percent | amount, date? }`, a percent of its net) moves that much of what is
 payable into **2010 Retention payable** (Dr 2000 / Cr 2010): it is kept among the bill's settlements as a
 `retention` entry (no money moves), so the bill's open balance, payment batches, statements and ageing ask only for

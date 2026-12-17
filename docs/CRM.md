@@ -107,7 +107,7 @@ A bell next to the avatar (top right, also on phones) lists what needs the membe
 - their own CRM tasks due today or earlier, with the time, customer and deal and a link that opens the
   task; **Done** and **Snooze 1 hour** (the due time moves an hour on, from now or from a later due time,
   which re-arms the email reminder); accountants and above, as for any task edit;
-- the company notices that used to sit on the dashboard: trade licence renewal (3 months before expiry),
+- the company notices: trade licence renewal (3 months before expiry),
   items at or below their reorder point, batches expired or expiring within the warning window
   ([ITEMS.md](ITEMS.md#batches-serials-and-bins)) and the regulatory deadlines from `GET /filings`. Each can be
   dismissed on this device (the tax page shares the dismissals); it comes back at its next stage;

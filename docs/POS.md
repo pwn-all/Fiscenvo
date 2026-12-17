@@ -365,7 +365,7 @@ With one installed, the payment window offers its terminals, and **Card recorded
   unused_approvals`); an admin may close anyway with a reason (`override_reason`), which the audit log keeps
   with the operation ids (`pos.closed_with_unused_approvals`), and the Z report lists the approved ones. A card
   refund left so still counts against its sale at every register: the money may have gone back.
-- **A sale paid on several cards** refunds each card its own share (B156). The sale's receipt lists its terminal
+- **A sale paid on several cards** refunds each card its own share. The sale's receipt lists its terminal
   cards (`cards`: transaction, card, amount and what is `left` to pay back after the card refunds recorded against
   it). A terminal refund names the card (`card`: the sale card's `transaction_id`; without it, the card a refund of
   the sale is open on, else the first with something left) and is refused above what that card has left
@@ -379,7 +379,7 @@ With one installed, the payment window offers its terminals, and **Card recorded
 
 ## Loyalty points
 
-Shops can run loyalty points (B155, *POS settings → Loyalty points*: `loyalty: { earn, value, expiry_months? }`).
+Shops can run loyalty points (*POS settings → Loyalty points*: `loyalty: { earn, value, expiry_months? }`).
 Points apply to AED sales and refunds only. A foreign-currency return is paid back in its own currency
 by cash or card. A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
 down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
@@ -424,8 +424,8 @@ including a refund paid back as points, become available only when the document 
 
 ## Price lists at the till
 
-A register (or the till as a whole, `price_list_id` in the settings) can sell at a **price list** (B153,
-[ITEMS.md](ITEMS.md#price-lists)): the till shows its prices, and a sale is priced on the server at the list of the
+A register (or the till as a whole, `price_list_id` in the settings) can sell at a **price list**
+([ITEMS.md](ITEMS.md#price-lists)): the till shows its prices, and a sale is priced on the server at the list of the
 customer chosen at the till, else the register's, else the catalogue, for the quantity sold on the day of the sale.
 An offline sale at a list price is not a cashier's discount.
 
