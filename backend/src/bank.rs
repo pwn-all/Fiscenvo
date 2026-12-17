@@ -4238,7 +4238,18 @@ async fn match_tx(
     let mut t = load_tx(&st, &ctx, id).await?;
     let a = load_account(&st, &ctx, t.account_id).await?;
     apply_match(&st, &ctx, &mut t, &a, req.links, req.difference, None).await?;
-    Ok(Json(tx_json(&t)))
+    Ok(Json(matched_json(&st, &ctx, &t).await?))
+}
+
+/// A line just matched, with what the match asks the user to check (`warnings`: a loan's final settlement that trued up
+/// interest of earlier Tax Periods, `facilities::match_warnings`).
+async fn matched_json(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<Value> {
+    let mut out = tx_json(t);
+    let warnings = crate::facilities::match_warnings(st, ctx, t.data.facility.as_ref(), t.date, &t.data.splits).await?;
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
@@ -5221,12 +5232,16 @@ pub(crate) async fn facility_lines(
                 return Some((f, t.date, t.updated_at, t.data.difference.as_ref()?.amount, Vec::new()));
             }
             let rate = accounts.get(&t.account_id).map_or(Decimal::ONE, |a| t.rate(a));
-            let parts = t.data.parts().into_iter().map(|(account, amount, _)| Split {
-                account: account.into(),
-                amount,
-                ..Default::default()
-            });
-            Some((f, t.date, t.updated_at, round2(t.data.amount * rate), parts.collect()))
+            // With their notes: a loan's true-up (`facilities::trued_up_before`).
+            let parts = if t.data.splits.is_empty() {
+                let parts = t.data.parts().into_iter();
+                parts
+                    .map(|(account, amount, _)| Split { account: account.into(), amount, ..Default::default() })
+                    .collect()
+            } else {
+                t.data.splits.clone()
+            };
+            Some((f, t.date, t.updated_at, round2(t.data.amount * rate), parts))
         })
         .collect())
 }
@@ -6210,7 +6225,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .collect::<AppResult<_>>()?;
                 apply_match(st, ctx, &mut t, &a, links, None, None).await?;
                 let labels = t.data.links.iter().map(|l| l.label.clone()).collect::<Vec<_>>().join(", ");
-                Ok((tx_json(&t), card(format!("Bank line {} {} matched to {labels}", t.date, t.data.amount))))
+                let card = card(format!("Bank line {} {} matched to {labels}", t.date, t.data.amount));
+                Ok((matched_json(st, ctx, &t).await?, card))
             }
             "categorise_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;

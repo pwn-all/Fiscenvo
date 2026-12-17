@@ -2958,6 +2958,13 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
+    let trued_up = (f.period.start, f.period.end);
+    check(
+        &mut checks,
+        "ct_loan_interest_trued_up",
+        "warning",
+        crate::facilities::trued_up_before(st, ctx, &s, trued_up, None).await?,
+    );
     // The Parent files the group's return (Art. 40(4)-(5)): approving this one is refused (`approve`).
     let grouped = groups.iter().any(|g| g.covers(f.period.start, f.period.end));
     check(

@@ -1801,8 +1801,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   and description. Undoing the match removes the payment and keeps the invoice for reuse.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
-  repayment in **Find and match** that is not exactly the next scheduled instalment, type the **Interest in this
-  repayment** from the bank statement), letters of credit with their margin, documents and settlement by
+  repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
+  type the **Interest in this repayment** from the bank statement), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
@@ -1813,15 +1813,18 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
   and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
-  A line that is exactly the next scheduled instalment is split by the schedule. For anything else (a prepayment, an
-  early payoff, less than the instalment, or a variable rate's interest above or below the schedule), type the
+  A line that is exactly the next scheduled instalment of a fixed-rate loan is split by the schedule. For anything else
+  (a prepayment, an early payoff, less than the instalment, or any repayment of a variable-rate loan), type the
   interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
   principal is left, or when you tick **The bank's final settlement of the loan** with its interest. What a final
   settlement leaves of the principal the app shows is booked against interest: instalments matched at the schedule's
-  split repaid less principal than a variable-rate bank's. With an instalment still to come, a settlement leaving more
-  than AED 1.00 is refused, as it is usually an ordinary instalment ticked by mistake: match it as one. If it really
-  is the bank's early payoff, tick **Book the … of principal it leaves against interest**, which then shows the gap,
-  and match again. To avoid the gap, type the interest from the statement on each instalment of a variable-rate loan.
+  split repaid less principal than the bank took. While an instalment is due more than 7 days later, a settlement
+  leaving more than AED 1.00 is refused, as it is usually a prepayment or an ordinary instalment ticked by mistake:
+  match it as one. If it really is the bank's early payoff, tick **Book the … of principal it leaves against
+  interest**, which shows the amount it will book, and match again. Changing the loan, the interest or the tick asks
+  again. If the loan had instalments in earlier Tax Periods, the app says which: their Corporate Tax returns deducted
+  that interest, so check whether each needs a voluntary disclosure (required when its tax changes by more than AED
+  10,000). The return of the settlement's period shows the same warning with links to them.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.

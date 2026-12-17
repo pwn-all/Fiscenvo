@@ -53,8 +53,9 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   - A line that is exactly the instalment the schedule asks next (its principal and interest still due) is split as
     the schedule says: the principal to 2610, the interest out of what accrued (Dr 2620).
   - Any other repayment needs **the bank's split** (`interest` on the match, from the statement): a prepayment, a
-    partial prepayment, an early payoff, a payment short of the instalment, or a variable rate's interest above or
-    below the schedule. Without it the match is refused (`422 links: interest_required`). The app never guesses: a
+    partial prepayment, an early payoff, a payment short of the instalment, and every repayment of a variable-rate loan,
+    even one of exactly the scheduled instalment (its schedule only estimates the interest, and a bank that keeps the
+    instalment while the rate moves splits it otherwise). Without it the match is refused (`422 links: interest_required`). The app never guesses: a
     guess would expense principal or capitalise interest, and principal repaid is not interest expenditure
     (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30). The rest of the line is principal, at most what is outstanding
     (`exceeds_balance`; `out_of_range` for an interest below 0 or above the line, `facility_part` on anything but an
@@ -82,9 +83,19 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     asking (tests `a_final_settlement_leaving_principal_is_refused`,
     `a_final_settlement_before_the_last_instalment_is_due_is_refused`,
     `a_final_settlement_trues_up_interest_the_schedule_split_differently`).
+  - A gap comes from instalments matched at the schedule's split, without the bank's interest (a fixed rate whose bank
+    splits otherwise, or a variable-rate loan's instalments matched before every repayment needed its interest). The
+    true-up corrects their interest in the settlement's own Tax Period, while their periods' returns deducted it. When
+    the loan had instalments in earlier Tax Periods, the match answers `warnings: [{ code: "interest_trued_up", periods
+    }]` (the first days of those periods), and the Corporate Tax return of the settlement's period shows the warning
+    `ct_loan_interest_trued_up` with a link to each. Those returns overstated interest expenditure and so understated
+    net interest (Art. 30) and taxable income: correct each whose tax changes by more than AED 10,000 by a voluntary
+    disclosure within 20 business days (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023, Art.
+    10(1)(a)); up to that, in a return not yet due (Art. 10(1)(b)) (test
+    `a_true_up_of_earlier_tax_periods_interest_is_flagged`).
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
-    its repayments are matched the same way, with the interest the bank charged whenever it differs from the
-    schedule.
+    each of its repayments is matched with the interest the bank charged, so its principal never drifts from the
+    bank's.
   The schedule, bank suggestions and cash-flow forecast track unpaid
   principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
   bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
@@ -191,12 +202,13 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
 interest?, payoff?, book_gap? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`;
 alone; dirham accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is
-exactly the next scheduled instalment; `payoff`: the bank's final settlement of the loan;
+exactly the next scheduled instalment of a fixed-rate loan; `payoff`: the bank's final settlement of the loan;
 `book_gap`: the gap of an early one the user confirmed, a decimal string equal to the gap to the fils, which needs the
 `full` scope on an API token): `422 links: facility_part \| exceeds_facility \| exceeds_margin \| exceeds_invocation
 \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \| out_of_range \| interest_required \|
 principal_left`. The line is then categorised to the accounts above (`splits`) with `facility: { id, part }`, or (a
-charge) matched to the purchase made from it. Undoing the line takes it back. The assistant's `suggest_bank_matches` lists,
+charge) matched to the purchase made from it; the answer is the line, with `warnings` when a final settlement trued up
+interest of earlier Tax Periods (above). Undoing the line takes it back. The assistant's `suggest_bank_matches` lists,
 for money out, each open loan's next instalment and `outstanding` principal (`loans`), so it can name the gap before it
 asks.
 

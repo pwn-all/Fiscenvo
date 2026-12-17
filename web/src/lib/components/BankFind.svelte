@@ -4,6 +4,7 @@
 	// discount), with no VAT effect.
 	import { onMount } from 'svelte';
 	import { get, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
@@ -107,8 +108,12 @@
 		const off = Number(difference) !== 0;
 		busy = true;
 		try {
-			const r = await post<BankTx>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
+			const r = await post<BankTx & { warnings?: { code: string; periods: string[] }[] }>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
+			// The true-up lands in this period; the earlier returns that deducted the interest are the user's to check.
+			const trued = r.warnings?.find((w) => w.code === 'interest_trued_up');
+			const body = trued && t('tr.trued_up', { amount: money(gap), periods: trued.periods.map((p) => date(p)).join(', ') });
 			onmatched(r);
+			if (body) await ask({ title: t('tr.trued_up_title'), body, confirm: t('common.close') });
 		} catch (err) {
 			// Say which allocation is wrong (`links: …`, `difference: …`) rather than only that something is.
 			const fields = fieldErrors(err);
