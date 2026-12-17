@@ -94,16 +94,17 @@ Every feature, by area: [docs/FEATURES.md](docs/FEATURES.md).
 [releases](https://github.com/pwn-all/Fiscenvo/releases), unpack it and double-click `fiscenvo`. It opens in
 your browser. ([Details](docs/GETTING-STARTED.md#download-and-run))
 
-**On a server, with Docker Compose and Git:**
+**On a server, with Docker Compose:**
 
 ```bash
-git clone https://github.com/pwn-all/Fiscenvo.git && cd Fiscenvo
+mkdir fiscenvo && cd fiscenvo && curl -fsSLO https://raw.githubusercontent.com/pwn-all/Fiscenvo/main/docker-compose.yml
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d --build
+docker compose up -d
 ```
 
-The first run builds Fiscenvo from source (about 25 minutes on 3 CPU cores with 8 GB of memory). Then open
-**http://localhost:8080**, create your account and follow the company wizard.
+Open **http://localhost:8080**, create your account and follow the company wizard. The signed image
+`ghcr.io/pwn-all/fiscenvo` is published from release v1.0.1-beta on; to build from source instead, see
+[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#build-from-source).
 
 > [!WARNING]
 > At the end of the wizard you get a **recovery key**. Store it offline. Company data is encrypted

@@ -4,7 +4,7 @@ Two ways to run Fiscenvo: the desktop download on your own computer, or Docker C
 company wizard, and for a server the steps to put it in production.
 
 - [Download and run](#download-and-run): Windows, macOS or Linux, no Docker
-- [Docker Compose](#docker-compose): a server or a computer with Docker
+- [Docker Compose](#docker-compose): a server or a computer with Docker, or [build from source](#build-from-source)
 - [First setup](#first-setup): the company wizard and its services
 - [Deployment](#deployment): HTTPS, the reverse proxy, hosting and backups
 - [Configuration](#configuration): the server's environment variables
@@ -29,18 +29,18 @@ browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop i
 
 ## Docker Compose
 
-Requires Docker with Compose and Git.
+Requires Docker with Compose.
 
 ```bash
-git clone https://github.com/pwn-all/Fiscenvo.git && cd Fiscenvo
+mkdir fiscenvo && cd fiscenvo && curl -fsSLO https://raw.githubusercontent.com/pwn-all/Fiscenvo/main/docker-compose.yml
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d --build
+docker compose up -d
 ```
 
-The first run builds the web app and the server from source. On 17 December 2026, version 1.0.1-beta took
-25 minutes from an empty build cache on 3 CPU cores with 8 GB of memory; the image is about 290 MB.
-
-Then open **http://localhost:8080**, create your account and follow the company wizard.
+This pulls PostgreSQL 18 and `ghcr.io/pwn-all/fiscenvo:latest`, the signed release image for linux/amd64 and
+linux/arm64 ([check its signature](RELEASES.md#the-container-image)). The image is published from release
+v1.0.1-beta on; before that, [build from source](#build-from-source). Then open **http://localhost:8080**, create
+your account and follow the company wizard.
 
 > [!WARNING]
 > At the end of the wizard you get a **recovery key**. Store it offline. Company data is encrypted
@@ -49,11 +49,27 @@ Then open **http://localhost:8080**, create your account and follow the company 
 
 - The app listens on `127.0.0.1:8080` only; the database is reachable from the app container only.
 - `.env` holds the database password (keep it; the database volume needs it) and any variable of
-  [Configuration](#configuration); `.env.example` lists them all with comments.
-- Stop with `docker compose down`; the data stays in the `pgdata` volume. Update with `git pull` and
-  `docker compose up -d --build`.
-- To run a verified official release image instead of building one, load it and set `FISCENVO_IMAGE`
-  in `.env` ([RELEASES.md](RELEASES.md)).
+  [Configuration](#configuration); [`.env.example`](../.env.example) lists them all with comments.
+- Stop with `docker compose down`; the data stays in the `pgdata` volume. Update with `docker compose pull` and
+  `docker compose up -d`.
+- `latest` moves to each new release. To stay on one, set `FISCENVO_IMAGE=ghcr.io/pwn-all/fiscenvo:1.0.1-beta`
+  (or its `@sha256:` digest) in `.env`; a release image loaded with `docker load` works the same way
+  ([RELEASES.md](RELEASES.md)).
+
+### Build from source
+
+Requires Docker with Compose and Git. The result is a community build ([RELEASES.md](RELEASES.md)).
+
+```bash
+git clone https://github.com/pwn-all/Fiscenvo.git && cd Fiscenvo
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
+docker compose up -d --build
+```
+
+The first run builds the web app and the server from source; give Docker at least 10 GB of memory. Measured on
+17 December 2026 with version 1.0.1-beta from an empty build cache on 3 CPU cores: 25 minutes with an 8 GB limit,
+then a second run out of memory at that limit, and 18 minutes with a 12 GB limit (peak 9.3 GB, page cache
+included). The image is about 290 MB. Update with `git pull` and `docker compose up -d --build`.
 
 ## First setup
 

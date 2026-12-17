@@ -103,16 +103,17 @@
 التشغيل الخاص بك من قسم [الإصدارات](https://github.com/pwn-all/Fiscenvo/releases)، وقم بفك ضغطه، ثم انقر نقرًا
 مزدوجًا على `fiscenvo`. سيتم فتحه في متصفحك. ([التفاصيل](docs/GETTING-STARTED.md#download-and-run))
 
-**على الخادم، باستخدام Docker Compose و Git:**
+**على الخادم، باستخدام Docker Compose:**
 
 ```bash
-git clone https://github.com/pwn-all/Fiscenvo.git && cd Fiscenvo
+mkdir fiscenvo && cd fiscenvo && curl -fsSLO https://raw.githubusercontent.com/pwn-all/Fiscenvo/main/docker-compose.yml
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d --build
+docker compose up -d
 ```
 
-يتم عند التشغيل الأول تجميع Fiscenvo من الكود المصدري (يستغرق ذلك حوالي 25 دقيقة على 3 نوى معالج مع ذاكرة سعة 8
-جيجابايت). ثم افتح الرابط **http://localhost:8080**، وأنشئ حسابك واتبع خطوات معالج إنشاء الشركة.
+افتح الرابط **http://localhost:8080**، وأنشئ حسابك واتبع إرشادات معالج إنشاء الشركة. تُنشر الصورة الموقعة
+`ghcr.io/pwn-all/fiscenvo` بدءًا من الإصدار v1.0.1-beta؛ وللبناء من المصدر بدلاً من ذلك، راجع
+[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#build-from-source).
 
 > [!WARNING]
 > في نهاية المعالج، ستحصل على **مفتاح استعادة**. احفظه في مكان غير متصل بالإنترنت. يتم تشفير بيانات الشركة

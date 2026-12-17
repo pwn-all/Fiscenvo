@@ -111,17 +111,17 @@ Fiscenvo — это бухгалтерская программа для мал�
 системы из раздела [Релизы](https://github.com/pwn-all/Fiscenvo/releases), распакуйте его и дважды щелкните по
 файлу `fiscenvo`. Программа откроется в вашем браузере. ([Подробнее](docs/GETTING-STARTED.md#download-and-run))
 
-**На сервере с использованием Docker Compose и Git:**
+**На сервере с использованием Docker Compose:**
 
 ```bash
-git clone https://github.com/pwn-all/Fiscenvo.git && cd Fiscenvo
+mkdir fiscenvo && cd fiscenvo && curl -fsSLO https://raw.githubusercontent.com/pwn-all/Fiscenvo/main/docker-compose.yml
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d --build
+docker compose up -d
 ```
 
-При первом запуске Fiscenvo компилируется из исходного кода (около 25 минут на 3 ядрах процессора с 8 ГБ
-оперативной памяти). Затем откройте **http://localhost:8080**, создайте учётную запись и следуйте инструкциям
-мастера настройки компании.
+Откройте **http://localhost:8080**, создайте учётную запись и следуйте инструкциям мастера настройки.
+Подписанный образ `ghcr.io/pwn-all/fiscenvo` публикуется начиная с версии v1.0.1-beta; чтобы собрать программу
+из исходного кода, см. [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#build-from-source).
 
 > [!WARNING]
 > В конце работы мастера вы получите **ключ восстановления**. Храните его офлайн. Данные компании
