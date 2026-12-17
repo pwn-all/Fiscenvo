@@ -2942,6 +2942,101 @@ async fn a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_
     );
 }
 
+/// The Falcon group with a June year end from 1 July 2023: the Subsidiary's 300,000 of pre-grouping losses, 200,000 of
+/// them used against its 200,000 in the group's first return, which is filed and then corrected by a disclosure for the
+/// Parent. Taken out after it, the Subsidiary makes `own` on its own, is admitted again from `again` with `declared`,
+/// and earns 400,000 on `income_on`; the group's returns up to its new joining period are marked filed. Returns the
+/// Subsidiary's line in the return of that period as filed and in a disclosure of it for the Parent (`pre_grouping_available`,
+/// `pre_grouping_used`).
+async fn disclosed_after_admitted_again(
+    prefix: &str,
+    own: Option<(&str, &str, &str, &str)>,
+    again: &str,
+    income_on: &str,
+    declared: &str,
+) -> Option<[(rust_decimal::Decimal, rust_decimal::Decimal); 2]> {
+    let (mut ceo, _) = owner(prefix).await?;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    let mut ids = Vec::new();
+    for (name, trn) in [
+        ("Falcon Holding LLC", "100123456700003"),
+        ("Falcon Services LLC", "100345345300003"),
+        ("Falcon Retail LLC", "100456456400003"),
+    ] {
+        let cid = company(&mut ceo, name, trn).await;
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+        ids.push(cid);
+    }
+    let [p, s, x] = [ids[0].clone(), ids[1].clone(), ids[2].clone()];
+    let mut entries = vec![("2024-03-31", "1010", "4000", "100000", &p), ("2024-03-31", "1010", "4000", "200000", &s)];
+    entries.extend(own.map(|(date, debit, credit, amount)| (date, debit, credit, amount, &s)));
+    entries.push((income_on, "1010", "4000", "400000", &s));
+    for (date, debit, credit, amount, cid) in entries {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    let vd = |start: &str, reference: &str| {
+        json!({ "start": start, "rows": [{ "company": p, "amount": "500000" }], "reason": "Sales left out",
+                "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": reference })
+    };
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd("2023-07-01", "VD-G-24"))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): again }, "pre_grouping_losses": { s.clone(): declared } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    for (start, on) in [("2024-07-01", "2025-12-31"), ("2025-07-01", "2026-09-30")] {
+        if start <= again {
+            ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": start, "filed_on": on }))).await;
+        }
+    }
+    let filed = ceo.ok("GET", &format!("{report}?start={again}"), None).await;
+    let seen = ceo.ok("POST", &format!("{report}/disclosures?preview=true"), Some(vd(again, "VD-G-AGAIN"))).await;
+    let of = |lines: &Value| {
+        let l = lines.as_array().unwrap().iter().find(|l| l["company"] == s.as_str()).cloned().unwrap_or_default();
+        let get = |k: &str| l[k].as_str().unwrap_or("-1").parse::<rust_decimal::Decimal>().unwrap();
+        (get("pre_grouping_available"), get("pre_grouping_used"))
+    };
+    Some([of(&filed["members"]), of(&seen["lines"])])
+}
+
+/// A disclosure of the first return of a re-admitted company's new stay starts it from the pre-grouping losses declared
+/// for that stay, its own unused Tax Losses on its new joining day (CT Law Art. 42(3)), as the return as filed did: not
+/// from the 100,000 its first stay left, which it took out (Art. 42(6)) and its own return since used or added to (Art.
+/// 37; MD 301/2024 Art. 7). Losing 150,000 on its own, it comes back with 250,000, all used against its 400,000; earning
+/// 200,000 on its own and using the 100,000 there, it comes back with 0, and uses none again. Admitted again straight
+/// after its first stay, it starts from what was declared then too.
+#[tokio::test]
+async fn a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay() {
+    let cases = [
+        (
+            "ctg-again-lost",
+            Some(("2025-03-31", "6300", "1010", "150000")),
+            "2025-07-01",
+            "2026-03-31",
+            "250000",
+            250_000,
+        ),
+        ("ctg-again-twice", Some(("2025-03-31", "1010", "4000", "200000")), "2025-07-01", "2026-03-31", "0", 0),
+        ("ctg-again-next", None, "2024-07-01", "2025-03-31", "60000", 60_000),
+    ];
+    for (prefix, own, again, income_on, declared, want) in cases {
+        let Some([filed, disclosed]) = disclosed_after_admitted_again(prefix, own, again, income_on, declared).await
+        else {
+            return;
+        };
+        let want = rust_decimal::Decimal::from(want);
+        assert_eq!(filed, (want, want), "{prefix}: as filed");
+        assert_eq!(disclosed, filed, "{prefix}: the disclosure");
+    }
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.

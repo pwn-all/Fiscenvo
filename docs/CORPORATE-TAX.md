@@ -669,8 +669,10 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   its own returns of them before it leaves the second time. While it is a member again, its group years start from
   its new joining day, and so do its pre-grouping losses: those declared when it was admitted again, its own unused
   Tax Losses on that day (Art. 42(3)), replace what its earlier stay left, which it took out (Art. 42(6)) and its own
-  returns since used or added to (Art. 37) (test
-  `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`). Taken out again before a return of its
+  returns since used or added to (Art. 37). The report, the return as filed and a voluntary disclosure of any return
+  of the new stay all start from them, so they are neither lost nor used twice (`replay`; tests
+  `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`,
+  `a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay`). Taken out again before a return of its
   later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
   before that stay began, so its own returns between the stays use it (test
   `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
