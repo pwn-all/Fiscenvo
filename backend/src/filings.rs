@@ -2478,6 +2478,30 @@ pub(crate) async fn ct_carried_in(
     ct_carried_with(st, ctx, &ct_disclosed(st, ctx, None).await?, start).await
 }
 
+/// The Tax Losses the company's own latest Corporate Tax return marked filed for a period ending before `before`
+/// carries forward, as its last submitted disclosure left them, with its period: what it would declare as pre-grouping
+/// losses on joining a Tax Group that day (CT Law Art. 42(3)).
+pub(crate) async fn ct_losses_left(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    before: Date,
+) -> AppResult<Option<(Period, Decimal)>> {
+    let row: Option<(Date, Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end, due_date FROM filings WHERE company_id = $1 AND kind = 'ct' \
+         AND status = 'filed' AND period_end < $2 ORDER BY period_start DESC LIMIT 1",
+    )
+    .bind(ctx.id)
+    .bind(before)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((start, end, due)) = row else { return Ok(None) };
+    let p = Period { start, end, due };
+    let filed = load(st, ctx, "ct", p).await?;
+    let disclosed = ct_disclosed(st, ctx, None).await?;
+    let figures = disclosed.get(&start).or(filed.data.approved.as_ref().map(|a| &a.figures));
+    Ok(figures.and_then(ct_result).map(|r| (p, round2(r.losses_after.iter().map(|b| b.amount).sum()))))
+}
+
 /// The figures of the submitted Corporate Tax disclosures by period, the last one of each (but `except`).
 pub(crate) async fn ct_disclosed(
     st: &AppState,

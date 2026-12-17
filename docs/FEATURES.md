@@ -486,7 +486,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files
   ([details](TAX-FILING.md#fta-account)).
   A disclosure checks the five-year limit and the exception for a pending overclaimed refund.
-  Tax Groups can add a subsidiary from its approved joining date and keep earlier losses separate.
+  Tax Groups can add a subsidiary from its approved joining date and keep earlier losses separate; one admitted again
+  declares its pre-grouping losses, filled in from its last filed return.
 - **Email reminders** before VAT, Excise and CT deadlines, for returns filed but unpaid and credits about to lapse,
   plus notices for e-invoicing and VAT-refund deadlines.
 - An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the

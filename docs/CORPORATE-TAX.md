@@ -672,7 +672,13 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   returns since used or added to (Art. 37). The report, the return as filed and a voluntary disclosure of any return
   of the new stay all start from them, so they are neither lost nor used twice (`replay`; tests
   `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`,
-  `a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay`). Taken out again before a return of its
+  `a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay`). The figure is
+  required when it is admitted again, 0 too (`422 tax_group.pre_grouping_losses.<id>: required`): a company admitted
+  again is one taken out of the group (`left`) or named by a return filed for a period before its new joining day. The
+  setup fills in the latest figure the app has and says where it is from (`GET
+  /api/groups/:id/tax-group/pre-grouping?company&joined_on`): the losses its own last Corporate Tax return marked
+  filed carried forward, as its last submitted disclosure left them, or what the group's return of its earlier stay
+  left it, whichever period ended later (test `a_company_admitted_again_declares_its_pre_grouping_losses`). Taken out again before a return of its
   later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
   before that stay began, so its own returns between the stays use it (test
   `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
@@ -700,7 +706,8 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   750,000 of the group's 1,000,000 against its own 1,000,000. Its pre-grouping losses are dated the day before it
   joined.
 - To admit another subsidiary, edit the Tax Group. Select it under **Add subsidiaries**, enter the
-  FTA-approved first day of membership, the ownership percentage and any pre-grouping losses.
+  FTA-approved first day of membership, the ownership percentage and any pre-grouping losses (required, 0 too, for a
+  company admitted again; the latest figure the app has is filled in with its source).
   The company enters the consolidation group in the same update. In the Tax Group it participates
   from that Tax Period, including in eliminations, R&D and the accounting schedule. A joining date
   cannot change a filed period (CT Law Arts. 40(9), 41). An original member without a date starts
@@ -1042,7 +1049,8 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, realisation?: { option, from, accounts, approved_ref? }, revision? }`; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, realisation?: { option, from, accounts, approved_ref? }, revision? }`; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; PUT `422 tax_group.pre_grouping_losses.<id>: required` for a company admitted again without its figure (0 too); DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| GET | `/api/groups/:id/tax-group/pre-grouping?company&joined_on?` | owner of the group and of `company`, session | `{ admitted_again, amount, source: own_return \| group_return \| null, period_start, period_end }`: whether a figure is required, and the latest unused Tax Losses the app has of the company before its joining day (default today), from its own last Corporate Tax return marked filed or the group's return of its earlier stay ([above](#tax-groups)); `422 joined_on: invalid_date` |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |

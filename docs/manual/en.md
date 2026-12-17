@@ -2609,9 +2609,12 @@ What the computation includes:
   percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.
   Save these changes together. The new subsidiary enters the calculation from that period onward. Its
   income cannot absorb the Tax Group’s earlier losses. Previously filed returns keep their original members.
-  A company taken out earlier is admitted again the same way: enter the unused losses it has on the first day of its
-  new membership (the losses it took with it when it left the group, less what its own returns have used since, plus
-  any new losses). The group starts from that amount, not from what its earlier membership left.
+  A company taken out earlier is admitted again the same way, and its unused losses on the first day of its new
+  membership are required (0 if it has none): the losses it took with it when it left the group, less what its own
+  returns have used since, plus any new losses. The app fills in the latest figure it has and says where it is from:
+  its own last Corporate Tax return marked filed, or the group's return of its earlier stay. Check it before saving.
+  The group starts from that amount, not from what its earlier membership left, and so does a voluntary disclosure of
+  a return of its new stay.
 
   **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
