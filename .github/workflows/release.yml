@@ -181,6 +181,113 @@ jobs:
           name: dist-image
           path: dist/*
 
+  # The image on GHCR, so docker-compose.yml runs a release without a build: arm64 built natively here, amd64
+  # below is the `image` job's own image (its program is the one in SHA256SUMS).
+  ghcr-arm64:
+    name: Container image (arm64) for GHCR
+    if: github.event_name == 'push' && github.repository == 'pwn-all/Fiscenvo'
+    runs-on: ubuntu-24.04-arm
+    needs: identity
+    permissions:
+      contents: read
+      packages: write # push the arm64 image by digest; the ghcr job tags it
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/pwn-all/fiscenvo
+      LABEL: ${{ needs.identity.outputs.label }}
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push by digest
+        id: push
+        env:
+          BUILT: ${{ needs.identity.outputs.built }}
+          OFFICIAL: ${{ needs.identity.outputs.official }}
+        run: |
+          docker buildx create --use --name ghcr
+          docker buildx build --platform linux/arm64 --provenance=false --metadata-file meta.json \
+            --build-arg FISCENVO_OFFICIAL_BUILD="$OFFICIAL" \
+            --build-arg FISCENVO_COMMIT="$GITHUB_SHA" \
+            --build-arg FISCENVO_BUILD_DATE="$BUILT" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.version="${LABEL#v}" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.created="$BUILT" \
+            --label org.opencontainers.image.title=Fiscenvo \
+            --label org.opencontainers.image.licenses=AGPL-3.0-or-later \
+            --output "type=image,name=$IMAGE,oci-mediatypes=true,push-by-digest=true,name-canonical=true,push=true" .
+          echo "digest=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_OUTPUT"
+
+  ghcr:
+    name: Container image on GHCR
+    if: github.event_name == 'push' && github.repository == 'pwn-all/Fiscenvo'
+    runs-on: ubuntu-latest
+    needs: [identity, image, ghcr-arm64]
+    permissions:
+      contents: read
+      packages: write # push ghcr.io/pwn-all/fiscenvo:<version> and :latest
+      id-token: write # keyless signing, as for SHA256SUMS
+    env:
+      IMAGE: ghcr.io/pwn-all/fiscenvo
+      LABEL: ${{ needs.identity.outputs.label }}
+      ARM64: ${{ needs.ghcr-arm64.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: dist-image
+          path: dist
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # The released amd64 image (its OCI layout from `docker save`) with the OCI labels added: the same layers, so
+      # the program is the one in SHA256SUMS.
+      - name: Push amd64 by digest
+        env:
+          BUILT: ${{ needs.identity.outputs.built }}
+        run: |
+          mkdir layout ctx
+          tar -xzf "dist/fiscenvo-$LABEL-image.tar.gz" -C layout
+          echo 'FROM release' > ctx/Dockerfile
+          docker buildx create --use --name ghcr
+          docker buildx build --platform linux/amd64 --provenance=false --metadata-file meta.json \
+            --build-context release="oci-layout://$PWD/layout@$(jq -r '.manifests[0].digest' layout/index.json)" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.version="${LABEL#v}" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.created="$BUILT" \
+            --label org.opencontainers.image.title=Fiscenvo \
+            --label org.opencontainers.image.licenses=AGPL-3.0-or-later \
+            --output "type=image,name=$IMAGE,oci-mediatypes=true,push-by-digest=true,name-canonical=true,push=true" ctx
+          echo "AMD64=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_ENV"
+      # One tag for both architectures; the index carries the source label so the package links to the repository.
+      - name: Tag <version> and latest
+        run: |
+          version=${LABEL#v}
+          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:latest" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.description=Fiscenvo server: accounting, VAT, Corporate Tax and e-invoicing for UAE businesses" \
+            --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+            "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$version" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4 (no moving v4 tag)
+      - name: Sign the image
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - name: Verify as a user would
+        run: |
+          cosign verify "$IMAGE:${LABEL#v}" \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
   publish:
     name: Checksum, sign, publish
     runs-on: ubuntu-latest
