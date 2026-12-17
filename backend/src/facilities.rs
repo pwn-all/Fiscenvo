@@ -61,6 +61,10 @@ const REMIND_DAYS: i64 = 30;
 pub struct Ref {
     pub id: Uuid,
     pub part: String,
+    /// A loan's final settlement: the principal the app still showed beyond the bank's, booked against interest
+    /// (`plan`), so interest earlier instalments overstated is trued up here (`trued_up`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trued_up: Option<Decimal>,
 }
 
 fn legacy_periods() -> bool {
@@ -193,8 +197,8 @@ fn check_draw(loan: &Stored, m: &Moved, aed: Decimal, field: &'static str) -> Ap
 
 /// What matching a line does (`bank::match_facility`).
 pub enum Plan {
-    /// Post it across these accounts.
-    Post(Vec<Split>),
+    /// Post it across these accounts; a loan's final settlement with what it trues up (`Ref::trued_up`).
+    Post(Vec<Split>, Option<Decimal>),
     /// Make it the bank's charge: a purchase of bank charges from the bank.
     Charge { supplier: String, treatment: String },
 }
@@ -733,7 +737,7 @@ pub(crate) async fn settlement(
         lease.release().await;
         return Err(e);
     }
-    Ok((Ref { id, part: "settlement".into() }, lease))
+    Ok((Ref { id, part: "settlement".into(), trued_up: None }, lease))
 }
 
 /// The margin the bank still holds: placed, less released, less what invocations took (nothing of it comes back).
@@ -803,7 +807,7 @@ pub async fn plan(
     Ok(match part {
         "drawdown" => {
             check_draw(&f, &m, x, "links")?;
-            Plan::Post(vec![post(&roles.borrowings, x)])
+            Plan::Post(vec![post(&roles.borrowings, x)], None)
         }
         "instalment" => {
             // Prior splits already consumed principal and accrued interest. A backdated payment
@@ -858,6 +862,7 @@ pub async fn plan(
                 return Err(invalid("principal_left"));
             }
             let mut parts = Vec::new();
+            let mut trued_up = None;
             if payoff || outstanding - principal <= CENT {
                 // Repaid in full, to the fils or as the bank's final settlement: 2610 and 2620 clear, and what the
                 // payment leaves beyond them is interest, what the bank charged beyond or short of what accrued
@@ -871,6 +876,7 @@ pub async fn plan(
                         "Final settlement: AED {} of principal the bank no longer held, booked against interest",
                         round2(gap)
                     ));
+                    trued_up = Some(round2(gap)); // kept on the line: the 7150 split may net to nothing
                 }
                 parts.push(trued);
             } else {
@@ -885,72 +891,105 @@ pub async fn plan(
                 parts.push(post(&roles.interest, interest - accrued));
             }
             parts.retain(|p| !p.amount.is_zero());
-            Plan::Post(parts)
+            Plan::Post(parts, trued_up)
         }
         "margin" => {
             let most = round2(face(&f.data) * fx(&f.data));
             if m.margin + x > most {
                 return Err(invalid("exceeds_facility"));
             }
-            Plan::Post(vec![post(&roles.margin, x)])
+            Plan::Post(vec![post(&roles.margin, x)], None)
         }
         "release" => {
             if x > margin_held(&f, &m) {
                 return Err(invalid("exceeds_margin"));
             }
-            Plan::Post(vec![post(&roles.margin, x)])
+            Plan::Post(vec![post(&roles.margin, x)], None)
         }
-        "invocation" => Plan::Post(vec![post(acct::OTHER_EXPENSES, x)]),
+        "invocation" => Plan::Post(vec![post(acct::OTHER_EXPENSES, x)], None),
         _ => Plan::Charge { supplier: f.data.bank.clone(), treatment: "standard".into() },
     })
 }
 
-/// The Tax Periods (their first days) before `p` in which a loan had instalments, of each loan (or only of loan `only`)
-/// whose final settlement in `p` booked principal the app still showed against interest (`plan` notes that interest
-/// line): the true-up corrects interest those instalments overstated, which those periods' own returns deducted
-/// (Decree-Law 47/2022 Art. 30), and a later return does not correct them. Each needs a voluntary disclosure if its tax
-/// changes by more than AED 10,000 (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)).
-pub(crate) async fn trued_up_before(
+/// A loan's final settlement that booked principal the app still showed against interest (`Ref::trued_up`), with the
+/// share of that amount of each earlier Tax Period.
+#[derive(Serialize)]
+pub(crate) struct TrueUp {
+    pub loan: Uuid,
+    pub name: String,
+    pub date: String,
+    pub amount: Decimal,
+    pub periods: Vec<Share>,
+}
+
+/// An earlier Tax Period's share of a true-up: its first day and the amount.
+#[derive(Serialize)]
+pub(crate) struct Share {
+    pub start: String,
+    pub amount: Decimal,
+}
+
+/// The final settlements dated within `within` of each loan (or of loan `only`) that trued up interest, each with the
+/// share of every earlier Tax Period that has a Corporate Tax return (`filings::ct_applies`): in proportion to the
+/// interest that period's instalments of the loan booked (Dr 2620 and 7150) of all its instalments before the
+/// settlement. Instalments split by the schedule overstated their periods' interest expenditure, which those returns
+/// deducted (Decree-Law 47/2022 Art. 30); the share of the settlement's own period, and of any before Corporate Tax,
+/// stays where it was booked.
+pub(crate) async fn trued_up(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &crate::filings::Settings,
-    p: (Date, Date),
+    within: (Date, Date),
     only: Option<Uuid>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<Vec<TrueUp>> {
     let Ok(roles) = Roles::of(&ledger::settings(st, ctx).await?.accounts) else { return Ok(Vec::new()) };
     let lines = crate::bank::facility_lines(st, ctx).await?;
-    let instalments = || lines.iter().filter(|(r, ..)| r.part == "instalment" && only.is_none_or(|id| id == r.id));
-    let settled: Vec<Uuid> = instalments()
-        .filter(|(_, d, _, _, splits)| {
-            (p.0..=p.1).contains(d) && splits.iter().any(|x| x.account == roles.interest && x.note.is_some())
-        })
-        .map(|(r, ..)| r.id)
-        .collect();
-    let mut out: Vec<String> = instalments()
-        .filter(|(r, d, ..)| *d < p.0 && settled.contains(&r.id))
-        .map(|(_, d, ..)| crate::filings::ct_period(s, *d).start.to_string())
-        .collect();
-    out.sort();
-    out.dedup();
+    let mut out = Vec::new();
+    for (r, d, ..) in &lines {
+        let mine = r.part == "instalment" && (within.0..=within.1).contains(d) && only.is_none_or(|id| id == r.id);
+        let Some(amount) = r.trued_up.filter(|_| mine) else { continue };
+        let own = crate::filings::ct_period(s, *d).start;
+        let (mut total, mut by) = (Decimal::ZERO, BTreeMap::<Date, Decimal>::new());
+        for (_, on, _, _, splits) in lines.iter().filter(|(e, on, ..)| e.id == r.id && e.part == "instalment" && on < d)
+        {
+            let interest: Decimal = splits
+                .iter()
+                .filter(|x| x.account == roles.accrued || x.account == roles.interest)
+                .map(|x| x.amount)
+                .sum();
+            total += interest;
+            let q = crate::filings::ct_period(s, *on).start;
+            if q < own && crate::filings::ct_applies(s, q) {
+                *by.entry(q).or_default() += interest;
+            }
+        }
+        let periods = by
+            .into_iter()
+            .filter(|_| total > Decimal::ZERO)
+            .map(|(q, i)| Share { start: q.to_string(), amount: round2(amount * i / total) })
+            .filter(|x| x.amount > Decimal::ZERO)
+            .collect();
+        let name = label(st, ctx, r.id).await.unwrap_or_default();
+        out.push(TrueUp { loan: r.id, name, date: d.to_string(), amount, periods });
+    }
     Ok(out)
 }
 
-/// What a loan line just matched trued up of earlier Tax Periods (`trued_up_before`), for the match's response.
+/// What a loan line just matched trued up of earlier Tax Periods (`trued_up`), for the match's response.
 pub(crate) async fn match_warnings(
     st: &AppState,
     ctx: &CompanyCtx,
     r: Option<&Ref>,
     date: Date,
-    splits: &[Split],
 ) -> AppResult<Vec<Value>> {
-    // Only `plan`'s true-up gives a facility line's split a note.
-    let Some(r) = r.filter(|r| r.part == "instalment" && splits.iter().any(|x| x.note.is_some())) else {
-        return Ok(Vec::new());
-    };
+    let Some(r) = r.filter(|r| r.trued_up.is_some()) else { return Ok(Vec::new()) };
     let Some(s) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(Vec::new()) };
-    let p = crate::filings::ct_period(&s, date);
-    let periods = trued_up_before(st, ctx, &s, (p.start, p.end), Some(r.id)).await?;
-    Ok(if periods.is_empty() { Vec::new() } else { vec![json!({ "code": "interest_trued_up", "periods": periods })] })
+    Ok(trued_up(st, ctx, &s, (date, date), Some(r.id))
+        .await?
+        .into_iter()
+        .filter(|t| !t.periods.is_empty())
+        .map(|t| json!({ "code": "interest_trued_up", "amount": t.amount, "periods": t.periods }))
+        .collect())
 }
 
 /// What facilities expect to move, for the bank suggestions: a loan's drawdown and next instalment, a margin to place

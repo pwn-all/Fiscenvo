@@ -4256,7 +4256,7 @@ async fn match_tx(
 /// interest of earlier Tax Periods, `facilities::match_warnings`).
 async fn matched_json(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<Value> {
     let mut out = tx_json(t);
-    let warnings = crate::facilities::match_warnings(st, ctx, t.data.facility.as_ref(), t.date, &t.data.splits).await?;
+    let warnings = crate::facilities::match_warnings(st, ctx, t.data.facility.as_ref(), t.date).await?;
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
@@ -4947,7 +4947,7 @@ async fn create_entry(
     Input(req): Input<EntryIn>,
 ) -> AppResult<Response> {
     let t = add_entry(&st, &ctx, id, req).await?;
-    Ok((StatusCode::CREATED, Json(tx_json(&t))).into_response())
+    Ok((StatusCode::CREATED, Json(matched_json(&st, &ctx, &t).await?)).into_response())
 }
 
 async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> AppResult<Tx> {
@@ -5182,9 +5182,13 @@ async fn match_facility(
             (l.interest, l.payoff, l.book_gap),
         )
         .await?;
-        t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
+        let trued_up = match &plan {
+            crate::facilities::Plan::Post(_, trued_up) => *trued_up,
+            crate::facilities::Plan::Charge { .. } => None,
+        };
+        t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone(), trued_up });
         match plan {
-            crate::facilities::Plan::Post(splits) => {
+            crate::facilities::Plan::Post(splits, _) => {
                 categorise_tx(st, ctx, t, splits, None, None, None, None, false).await
             }
             crate::facilities::Plan::Charge { supplier, treatment } => {
@@ -5243,7 +5247,6 @@ pub(crate) async fn facility_lines(
                 return Some((f, t.date, t.updated_at, t.data.difference.as_ref()?.amount, Vec::new()));
             }
             let rate = accounts.get(&t.account_id).map_or(Decimal::ONE, |a| t.rate(a));
-            // With their notes: a loan's true-up (`facilities::trued_up_before`).
             let parts = if t.data.splits.is_empty() {
                 let parts = t.data.parts().into_iter();
                 parts
@@ -6236,8 +6239,23 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .collect::<AppResult<_>>()?;
                 apply_match(st, ctx, &mut t, &a, links, None, None).await?;
                 let labels = t.data.links.iter().map(|l| l.label.clone()).collect::<Vec<_>>().join(", ");
-                let card = card(format!("Bank line {} {} matched to {labels}", t.date, t.data.amount));
-                Ok((matched_json(st, ctx, &t).await?, card))
+                let out = matched_json(st, ctx, &t).await?;
+                // The card is what a confirmed action keeps (`agent::decide_action`): it carries the true-up too.
+                let trued = out["warnings"].as_array().into_iter().flatten().map(|w| {
+                    let periods = w["periods"].as_array().into_iter().flatten();
+                    let periods: Vec<String> = periods
+                        .map(|p| format!("from {} AED {}", p["start"].as_str().unwrap_or(""), p["amount"].as_str().unwrap_or("")))
+                        .collect();
+                    format!(
+                        ". AED {} of principal booked against interest trues up interest these earlier Tax Periods deducted: {}. \
+                         Where correcting one changes its tax by more than AED 10,000, file a voluntary disclosure within 20 \
+                         business days naming the loan; this period's Corporate Tax return then takes it out",
+                        w["amount"].as_str().unwrap_or(""),
+                        periods.join(", ")
+                    )
+                });
+                let summary = format!("Bank line {} {} matched to {labels}{}", t.date, t.data.amount, trued.collect::<String>());
+                Ok((out, card(summary)))
             }
             "categorise_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;

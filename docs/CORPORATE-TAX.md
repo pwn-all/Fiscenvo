@@ -321,6 +321,14 @@ P&L of the period, on the basis the return uses:
   persons are outside the rule (Art. 30(6)).
 - **Tax Groups** add the members' net interest (interest between members nets out), leaving out a member that is
   a bank or insurer, its depreciation too (MD126 Art. 12(5)).
+- **A loan's interest trued up from earlier periods.** A loan's final settlement that books principal the app still
+  showed against interest corrects interest its earlier instalments overstated
+  ([FACILITIES.md](FACILITIES.md#loans)). What submitted voluntary disclosures of the earlier returns added back for
+  it, on rows naming the loan, at most the gap, comes out of the settlement period's taxable income (with the other
+  deductions) and back into its interest expenditure, so the same interest is neither deducted twice nor taxed twice
+  (Art. 20, 30). It is not a manual adjustment: the return works it out (`interest_trued_up` in the figures, with each
+  earlier period's share, its return's status, the tax the share adds while that return is filed and not disclosed,
+  and what was disclosed). Nothing disclosed, nothing is taken out.
 - **The limitation (Schedule 19; Art. 30(1)-(4); MD126 Art. 8-9; CTGIDL1 §6).** When the period's net interest
   with the disallowed interest brought forward (19.2.4) exceeds the de minimis, net interest is deductible up to the
   higher of the de minimis and 30% of adjusted EBITDA (19.2.6): taxable income before this rule and before losses,

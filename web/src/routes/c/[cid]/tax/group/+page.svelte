@@ -504,6 +504,9 @@
 					{/each}
 					{#if report.result.warnings.includes('sbr_available')}<div class="alert">{t('tg.sbr_available')}</div>{/if}
 					{#if report.losses_changed?.length}<div class="alert warn" role="status">{t('tg.losses_changed', { periods: report.losses_changed.map(date).join(', ') })}</div>{/if}
+					{#each report.interest_trued_up ?? [] as x (x.company + x.loan)}
+						<div class="alert warn" role="status">{t('tg.trued_up', { name: companyName(x.company), amount: money(x.amount), periods: x.periods.map((p) => `${date(p.start)}: ${money(p.amount)}`).join(', ') })}</div>
+					{/each}
 					{#each report.pre_grouping_changed ?? [] as x (x.company)}
 						<div class="alert warn" role="status">{t('tg.pre_grouping_changed', { name: companyName(x.company), amount: money(x.corrected), declared: money(x.declared) })}</div>
 					{/each}

@@ -85,14 +85,35 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     `a_final_settlement_trues_up_interest_the_schedule_split_differently`).
   - A gap comes from instalments matched at the schedule's split, without the bank's interest (a fixed rate whose bank
     splits otherwise, or a variable-rate loan's instalments matched before every repayment needed its interest). The
-    true-up corrects their interest in the settlement's own Tax Period, while their periods' returns deducted it. When
-    the loan had instalments in earlier Tax Periods, the match answers `warnings: [{ code: "interest_trued_up", periods
-    }]` (the first days of those periods), and the Corporate Tax return of the settlement's period shows the warning
-    `ct_loan_interest_trued_up` with a link to each. Those returns overstated interest expenditure and so understated
-    net interest (Art. 30) and taxable income: correct each whose tax changes by more than AED 10,000 by a voluntary
-    disclosure within 20 business days (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023, Art.
-    10(1)(a)); up to that, in a return not yet due (Art. 10(1)(b)) (test
-    `a_true_up_of_earlier_tax_periods_interest_is_flagged`).
+    true-up corrects their interest in the settlement's own Tax Period, while their periods' returns deducted it
+    (Decree-Law 47/2022 Art. 30). The line keeps the gap (`facility.trued_up`), so the true-up is known even when the
+    7150 line nets to nothing (interest charged beyond what accrued equal to the gap).
+    - **Shares.** Each earlier Tax Period with a Corporate Tax return (from 1 June 2023 and the company's first Tax
+      Period) gets a share of the gap in proportion to the interest its instalments of the loan booked (Dr 2620 and
+      7150), of all the loan's instalments before the settlement. The share of the settlement's own period, and of
+      any period before Corporate Tax, stays where it was booked.
+    - **Where it is shown.** The match answers `warnings: [{ code: "interest_trued_up", amount, periods: [{ start,
+      amount }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`), the assistant (its
+      card says it, as that is what a confirmed action keeps) and MCP alike. The Corporate Tax return of the
+      settlement's period shows the warning `ct_loan_interest_trued_up` with a link to each earlier period, and the
+      section `interest_trued_up`: each share, that period's return status, the tax the share adds to it while filed
+      and not disclosed (the Art. 10(1) test, `ct_error_impact`), and what disclosures added there. A Tax Group's
+      return names a member's true-ups (`interest_trued_up` in `GET /api/groups/:id/corporate-tax`).
+    - **What to do.** Where correcting a filed return changes its tax by more than AED 10,000, a voluntary disclosure
+      is due within 20 business days (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as
+      amended by 17/2026, Art. 10(1)(a)). Its row raises taxable income by the share and names the loan (`loan`;
+      **Prepare a voluntary disclosure** fills it in). Once it is submitted, the return of the settlement's period takes what
+      such rows added out of its taxable income and adds it back to interest expenditure, so Art. 30's net interest
+      and the 30% EBITDA cap read the bank's interest (`interest_trued_up`, at most the gap, part of other
+      deductions). Anything not disclosed stays in the settlement's period: nothing is excluded, so nothing is taxed
+      twice or left out. A row naming a loan must raise taxable income of a period the true-up has a share of
+      (`422 rows.N.loan: invalid`), and is refused once the settlement period's return is approved or filed, which
+      can then no longer take it out (`409 true_up_filed`): correct that return by a disclosure too.
+    - **Limits.** A share of an earlier period whose return is not filed yet stays in the settlement's period. A Tax
+      Group's return takes out what a member's own disclosures added; a disclosure of an earlier group return names
+      no loan, so what it adds is not taken out. Tests `a_true_up_of_earlier_tax_periods_interest_is_flagged`,
+      `a_disclosed_true_up_comes_out_of_the_settlement_period`,
+      `the_assistant_says_what_a_confirmed_settlement_trued_up`, `a_members_loan_true_up_is_named_on_the_group_return`.
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     each of its repayments is matched with the interest the bank charged, so its principal never drifts from the
     bank's. Its next instalment is still suggested for a line of the schedule's amount, at most at medium confidence

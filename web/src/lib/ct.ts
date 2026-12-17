@@ -316,6 +316,8 @@ export type TaxGroupReport = {
 	losses_changed?: string[];
 	/** Members whose own disclosure changed the losses they brought into the group, against what is declared. */
 	pre_grouping_changed?: { company: string; declared: string; corrected: string }[];
+	/** Members' loans settled in the period that trued up interest of earlier Tax Periods (docs/FACILITIES.md). */
+	interest_trued_up?: (import('./types.ts').TrueUp & { company: string })[];
 };
 
 /** A group return's figures before or after a voluntary disclosure (backend `disclosures::shown`). */

@@ -272,6 +272,13 @@ export const en = {
 	'chk.ct_qfzp_ip_records': 'Keep the records Ministerial Decision 229/2025 Art. 4(4) asks for each Qualifying IP asset',
 	'chk.ct_qfzp_aup_due': 'A Designated Zone distributor files an agreed-upon procedures report 30 days after this return (FTA Decision 6/2026)',
 	'ctx.listed_continuity': 'Listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3); Ministerial Decision 24/2026 Art. 5(2)).',
+	'ctx.trued_title': 'Loan interest trued up from earlier Tax Periods',
+	'ctx.trued_hint': 'A loan’s final settlement in this period corrected interest that its earlier instalments overstated, as the schedule split them rather than the bank. Each earlier Tax Period’s share follows the interest its instalments booked. If correcting a filed return changes its tax by more than AED 10,000, file a voluntary disclosure within 20 business days (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)) with the share on a row that names the loan. This return then takes that amount back out (Decree-Law 47/2022 Art. 30), so it is not taxed twice. What is not disclosed stays in this return.',
+	'ctx.trued_loan': '{name}: final settlement on {date}, {amount} booked against interest',
+	'ctx.trued_period': 'Tax Period from {date}',
+	'ctx.trued_disclosed': 'disclosed {amount}',
+	'ctx.trued_excluded': 'Taken out of this return (disclosed in earlier returns)',
+	'ctx.trued_of_which': 'of which loan interest disclosed in earlier returns'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -545,4 +552,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_qfzp_ip_records': 'الاحتفاظ بالسجلات: ينص القرار الوزاري رقم 229/2025، المادة 4(4)، على أن يتم الاحتفاظ بسجلات لكل أصل من أصول الملكية الفكرية المؤهلة',
 	'chk.ct_qfzp_aup_due': 'يقوم الموزع المعتمد في المنطقة المحددة بتقديم تقرير الإجراءات المتفق عليها بعد 30 يومًا من تقديم هذا الإقرار (قرار هيئة التجارة الحرة رقم 6/2026)',
 	'ctx.listed_continuity': 'المدرجة في بورصة معترف بها: يتم ترحيل الخسائر وائتمانات البحث والتطوير بغض النظر عن تغيير الملكية (المادة 39(3)؛ القرار الوزاري رقم 24/2026، المادة 5(2)).',
+	'ctx.trued_title': 'فوائد القروض التي تم تسويتها من الفترات الضريبية السابقة',
+	'ctx.trued_hint': 'أدت التسوية النهائية للقرض في هذه الفترة إلى تصحيح الفائدة التي تم المبالغة فيها في الأقساط السابقة، حيث أن الجدول الزمني هو الذي قسمها وليس البنك. وتتبع حصة كل فترة ضريبية سابقة الفائدة التي تم قيدها في أقساطها. إذا أدى تصحيح الإقرار المقدم إلى تغيير الضريبة بأكثر من 10,000 درهم إماراتي، فيجب تقديم إفصاح طوعي في غضون 20 يوم عمل (اللائحة التنفيذية لقانون الإجراءات الضريبية، المادة 10(1)(أ)) مع إدراج الحصة في الصف الذي يحدد القرض. ثم تقوم هذه الإقرار باسترداد هذا المبلغ (المرسوم القانوني رقم 47/2022، المادة 30)، بحيث لا يخضع للضريبة مرتين. أما ما لم يتم الإفصاح عنه فيبقى في هذا الإقرار.',
+	'ctx.trued_loan': '{name}: التسوية النهائية لـ {date}، {amount} تم قيدها مقابل الفائدة',
+	'ctx.trued_period': 'الفترة الضريبية من {date}',
+	'ctx.trued_disclosed': 'تم الإفصاح عنه {amount}',
+	'ctx.trued_excluded': 'مستخرج من هذه الإقرار (تم الإفصاح عنه في إقرارات سابقة)',
+	'ctx.trued_of_which': 'منها فوائد القروض المُفصح عنها في الإقرارات السابقة'
 };

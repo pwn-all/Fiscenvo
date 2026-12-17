@@ -1468,7 +1468,9 @@ an earlier disclosure left it, so the credit it used beyond them is paid
 company names that company (`transfers_reduced`) and is submitted though no tax changes: the other company's own
 disclosure takes the reduction off what it received from that company (a row `losses_received`, negative, naming the
 transferor in `company`; at most what is left of that transfer). So is one that changes
-only the R&D credit carried forward or clawed back. Under Small Business Relief a
+only the R&D credit carried forward or clawed back. A `taxable_income` row may name a loan (`loan`): it adds back
+interest that loan's final settlement in a later period trued up, and that period's return takes it out again
+([FACILITIES.md](FACILITIES.md#loans)). Under Small Business Relief a
 period still neither uses nor creates losses (Art.
 21(2)(d)). A Tax Group's return is disclosed on the group's page the same way, member by member, with the members'
 pre-grouping losses ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)).

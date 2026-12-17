@@ -108,10 +108,11 @@
 		const off = Number(difference) !== 0;
 		busy = true;
 		try {
-			const r = await post<BankTx & { warnings?: { code: string; periods: string[] }[] }>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
-			// The true-up lands in this period; the earlier returns that deducted the interest are the user's to check.
+			type Trued = { code: string; amount: string; periods: { start: string; amount: string }[] };
+			const r = await post<BankTx & { warnings?: Trued[] }>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
+			// The true-up lands in this period, as the server booked it; each earlier period's share is the user's to check.
 			const trued = r.warnings?.find((w) => w.code === 'interest_trued_up');
-			const body = trued && t('tr.trued_up', { amount: money(gap), periods: trued.periods.map((p) => date(p)).join(', ') });
+			const body = trued && t('tr.trued_up', { amount: money(trued.amount), periods: trued.periods.map((p) => `${date(p.start)}: ${money(p.amount)}`).join(', ') });
 			onmatched(r);
 			if (body) await ask({ title: t('tr.trued_up_title'), body, confirm: t('common.close') });
 		} catch (err) {

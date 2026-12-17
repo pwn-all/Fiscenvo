@@ -1261,6 +1261,15 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             if m.profile.connected_limit_exempt() {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
+            // What its own disclosures of earlier returns put back of a loan's true-up here (`filings::trued_up_exclusion`).
+            // shortcut: a group disclosure's rows name no loan, so a true-up corrected in an earlier group return is not
+            // taken out here; naming the loan on a group row would, when a group needs it.
+            if let Some(s) = &m.settings {
+                let trued = filings::trued_up_exclusion(st, &m.ctx, s, (p.start, p.end)).await?;
+                if !trued.is_zero() {
+                    adj.insert("interest_trued_up".into(), trued);
+                }
+            }
             // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
             let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
             for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1)] {
@@ -1450,6 +1459,18 @@ async fn report(
     // The version shown with the figures marking it filed keeps (`file_period`).
     let revision = consolidation::revision(&auth, &consolidation::version(g), &kept(&c, &schedule));
     let h = filings::holidays(&st.db, ms[l.parent].id).await?;
+    // A member's loan settled here that trued up interest of earlier Tax Periods: those returns deducted it (Art. 30).
+    let mut trued_up = Vec::new();
+    for m in ms.iter().filter(|m| tg.active(m.id, p.start)) {
+        let Some(s) = &m.settings else { continue };
+        for t in crate::facilities::trued_up(&st, &m.ctx, s, (p.start, p.end), None).await? {
+            if !t.periods.is_empty() {
+                let mut v = json!(t);
+                v["company"] = json!(m.id);
+                trued_up.push(v);
+            }
+        }
+    }
     let mut disclosures = Vec::new();
     if let Some(f) = &c.filed {
         for (i, d) in f.disclosures.iter().enumerate() {
@@ -1483,6 +1504,7 @@ async fn report(
         "disclosures": disclosures,
         "losses_changed": c.changed,
         "pre_grouping_changed": pre_grouping_changed(&st, &l, p.start).await?,
+        "interest_trued_up": trued_up,
         "revision": revision,
     }))
     .into_response())
