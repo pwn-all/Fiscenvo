@@ -1,7 +1,7 @@
 # UAE accounting & e-invoicing market (December 2026)
 
-This research was compiled from public sources on 9 December 2026 to decide what Fiscenvo must
-do better. Accreditation statuses come from the official registers:
+Compiled from public sources on 9 December 2026, with later checks on 11, 12 and 15 December 2026 (below).
+Accreditation statuses come from the official registers:
 - the [FTA tax accounting software register](https://tax.gov.ae/en/tax.support/tax.accounting.software.vendors/accredited.tax.accounting.software.vendors.aspx);
 - the [MoF ASP list](https://mof.gov.ae/en/about-us/initiatives/einvoicing/einvoicing-accredited-service-providers-asps/), with 91 accredited providers on that date.
 
@@ -47,7 +47,7 @@ quoting them.
    device-bound sessions. No competitor documents anything comparable.
 5. **No tiers.** Unlimited users, currencies and documents, because it is open source (AGPL-3.0).
 
-Gaps we still have to close are listed in the [roadmap](../README.md#roadmap).
+Planned work is in [ROADMAP.md](ROADMAP.md).
 
 ## Sources
 
@@ -67,10 +67,10 @@ Reviews and analysis: [Capterra – Zoho Books](https://www.capterra.com/p/16311
 
 ## Re-check of 11 December 2026
 
-This section backs the comparison table in the [README](../README.md#why). Every claim was checked on
+This section backs the table in [COMPARISON.md](COMPARISON.md). Every claim was checked on
 11 December 2026 against official sources: vendor pages, help centres and app stores, the FTA register and the
 MoF ASP list. Where an official page did not confirm a claim, the table shows "?". Where no official page
-mentions a feature, it shows "–". The section above is from 9 December and is kept as it was; where they
+mentions a feature, it shows "–". The section above is from 9 December; where they
 differ, this section is newer.
 
 ### Registers
@@ -192,13 +192,13 @@ Updated on 15 December 2026 for version 1.0.1-beta.
 - The encryption and session design ([SECURITY-MODEL.md](SECURITY-MODEL.md)) has not had an independent
   audit yet.
 
-### What changed since 9 December
+### Differences from the 9 December table
 
-- QuickBooks e-invoicing is now marketed as built in through Fonoa, "subject to launch and plan
-  eligibility"; on 9 December it was "coming soon".
-- QuickBooks has an Arabic interface in its international product, so the earlier "no Arabic UI" was wrong.
-- Zoho Books' register listing (to Nov 2026) has now passed its date.
-- Wafeq's own press release puts its servers in Dammam on Oracle Cloud; the earlier note said Google Cloud.
+- QuickBooks: e-invoicing is marketed as built in through Fonoa, "subject to launch and plan
+  eligibility" (9 December: "coming soon").
+- QuickBooks: its international product has an Arabic interface (the 9 December table says no Arabic UI).
+- Zoho Books: its register listing (to Nov 2026) has passed its date.
+- Wafeq: its own press release puts its servers in Dammam on Oracle Cloud (the 9 December table says Google Cloud).
 - Odoo: its privacy page names India and Saudi Arabia for the region; Dammam is not confirmed. The PINT AE
   module exists, but Peppol is not enabled for the UAE in the documentation.
 - Xero: e-invoicing is included in the plan, not a separate cost.
@@ -206,8 +206,8 @@ Updated on 15 December 2026 for version 1.0.1-beta.
 ## Re-check of 12 December 2026
 
 Sales orders, inventory depth, time and attendance, HR and recruitment, documents, custom fields and
-automation, and supplier portals and payment files, checked against official pages only. The README table
-uses these cells. In the tables below CE is Odoo Community and EE is Odoo Enterprise.
+automation, and supplier portals and payment files, checked against official pages only.
+[COMPARISON.md](COMPARISON.md) uses these cells. In the tables below CE is Odoo Community and EE is Odoo Enterprise.
 
 |  | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -234,7 +234,7 @@ so ISO 20022 pain.001: **?**
 
 | Claim | Finding | Source |
 | --- | --- | --- |
-| Plan gating (rows 1, 2, 5, 6, 7) | "Sales orders", "Retainer invoicing", "Apply landed costs to purchases": Professional+. "Delivery Challans": all plans. "Batch tracking", "Track serial numbers": Elite, Ultimate. "Track bin locations": Elite 2,000, Ultimate 5,000 bins per warehouse. "Vendor portal", "Zoho Sign", "Custom functions": Premium+. "Custom fields": Standard+. "Workflow rules": Professional 10, Premium+ 200. "Custom approval workflows": Premium+. "Document management": all plans. Re-checked by me today. | https://www.zoho.com/ae/books/pricing/pricing-comparison.html |
+| Plan gating (rows 1, 2, 5, 6, 7) | "Sales orders", "Retainer invoicing", "Apply landed costs to purchases": Professional+. "Delivery Challans": all plans. "Batch tracking", "Track serial numbers": Elite, Ultimate. "Track bin locations": Elite 2,000, Ultimate 5,000 bins per warehouse. "Vendor portal", "Zoho Sign", "Custom functions": Premium+. "Custom fields": Standard+. "Workflow rules": Professional 10, Premium+ 200. "Custom approval workflows": Premium+. "Document management": all plans. | https://www.zoho.com/ae/books/pricing/pricing-comparison.html |
 | Partial deliveries | Packages and shipments come from the "Zoho Inventory add-on"; "You must have a paid Zoho Inventory organization to enable Zoho Inventory add-ons". "You can create multiple packages for a single sales order." | https://www.zoho.com/ae/books/help/items/advanced-inventory.html, https://www.zoho.com/inventory/help/sales-orders/packages.html |
 | Batch expiry | Batch tracking with "details like expiry dates" | https://www.zoho.com/ae/books/accounting-software/inventory-accounting/ |
 | Customer advances | Retainer invoices for "advance payment", held as a liability; excess payments kept as credit | https://www.zoho.com/ae/books/help/retainer-invoice/, https://www.zoho.com/ae/books/help/payments-received/basic-functions.html |
@@ -251,7 +251,7 @@ so ISO 20022 pain.001: **?**
 
 | Claim | Finding | Source |
 | --- | --- | --- |
-| Plan gating (UAE) | "Sales orders", "Purchase orders", "Inventory", "Contract upload and e-signature": Plus and Advanced. "Custom fields": Essentials 4, Plus 4, Advanced 12. "Workflow automation": Advanced only. "Enter time": all plans. Payroll not listed. Re-checked by me today. | https://quickbooks.intuit.com/ae/pricing/ |
+| Plan gating (UAE) | "Sales orders", "Purchase orders", "Inventory", "Contract upload and e-signature": Plus and Advanced. "Custom fields": Essentials 4, Plus 4, Advanced 12. "Workflow automation": Advanced only. "Enter time": all plans. Payroll not listed. | https://quickbooks.intuit.com/ae/pricing/ |
 | Sales orders | "You can create sales orders manually if you have QuickBooks Online Plus or QuickBooks Online Advanced"; one order can link to several invoices | https://quickbooks.intuit.com/learn-support/en-global/help-article/sales-orders/create-manage-sales-orders/L1K2AQ1Lx_ROW_en |
 | Delivery notes | One non-editable packing slip per invoice | https://quickbooks.intuit.com/learn-support/en-global/help-article/manage-customers/create-print-packing-slip/L6t0iNK2k_ROW_en |
 | Deposits | Workaround: liability account plus a "retainer item" deducted on the final invoice | https://quickbooks.intuit.com/learn-support/en-global/help-article/service-items/record-retainer-deposit/L6B5RsY6l_ROW_en |
@@ -312,7 +312,7 @@ so ISO 20022 pain.001: **?**
 #### FTA tax accounting software register: no change
 
 Register: https://tax.gov.ae/en/tax.support/tax.accounting.software.vendors/accredited.tax.accounting.software.vendors.aspx
-— 46 entries on 4 pages, header "Page last updated: Tuesday, November 17, 2026". I read all four pages.
+— 46 entries on 4 pages, header "Page last updated: Tuesday, November 17, 2026". All four pages were read.
 
 | Vendor | Entry | Valid till | Status on 12 Dec 2026 |
 | --- | --- | --- | --- |
@@ -322,17 +322,16 @@ Register: https://tax.gov.ae/en/tax.support/tax.accounting.software.vendors/accr
 | Odoo | Odoo Middle East DMCC, Odoo, 17 | Jun 2025 | Expired |
 | Wafeq | Wafeq FZ-LLC, Wafeq, 26 | Aug 2026 | Expired |
 
-The README row stays as it is.
 
-#### Apps and integrations: one change
+#### Apps and integrations
 
-| Vendor | README now | Finding | Source | Change |
-| --- | --- | --- | --- | --- |
-| Zoho Books | 2,000+ (all of Zoho) | Marketplace JSON `"totalExtensions":175` for product=books; "over 2000" is all Zoho products | https://marketplace.zoho.com/getdata?startFrom=0&limit=15&product=books&plan=All&price=All&rating=0&categoryId=-1&pageaction=viewall&deployment=0, https://www.zoho.com/marketplace/faq.html | **175 (2,000+ across Zoho)** |
-| QuickBooks | 750+ | "750+" supported apps | https://quickbooks.intuit.com/ae/accounting-software/ | none |
-| Xero | 1,000+ | "Integrate with 1000+ apps" | https://www.xero.com/ae/ | none |
-| Odoo | 120k+ listings | "121039 Apps found" (each version counted separately) | https://apps.odoo.com/apps/modules/browse | none (120k+ still true) |
-| Wafeq | 21 | Category filters total 21 (AI 5, analytics 2, banking 5, HR 2, inventory 4, payments 3) | https://www.wafeq.com/en-ae/integrations | none |
+| Vendor | Count shown | Finding | Source |
+| --- | --- | --- | --- |
+| Zoho Books | 175 (2,000+ across Zoho) | Marketplace JSON `"totalExtensions":175` for product=books; "over 2000" is all Zoho products | https://marketplace.zoho.com/getdata?startFrom=0&limit=15&product=books&plan=All&price=All&rating=0&categoryId=-1&pageaction=viewall&deployment=0, https://www.zoho.com/marketplace/faq.html |
+| QuickBooks | 750+ | "750+" supported apps | https://quickbooks.intuit.com/ae/accounting-software/ |
+| Xero | 1,000+ | "Integrate with 1000+ apps" | https://www.xero.com/ae/ |
+| Odoo | 120k+ listings | "121039 Apps found" (each version counted separately) | https://apps.odoo.com/apps/modules/browse |
+| Wafeq | 21 | Category filters total 21 (AI 5, analytics 2, banking 5, HR 2, inventory 4, payments 3) | https://www.wafeq.com/en-ae/integrations |
 
 ### Uncertainties
 
@@ -365,7 +364,7 @@ above was re-checked; vendor prices and features are as of 11 and 12 December.
 | Naqood | Naqood LLC, Naqood - Free Accounting Software, 1.72 | Feb 2027 |
 | Fiscenvo | not listed | – |
 
-Change from the table at the top: TallyPrime 6.2's date (Nov 2026) has now passed too, as Zoho Books' has.
+Against the table at the top: TallyPrime 6.2's date (Nov 2026) has passed, as Zoho Books' has.
 
 ### MoF ASP list
 
