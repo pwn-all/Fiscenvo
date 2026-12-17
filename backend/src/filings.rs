@@ -2390,16 +2390,17 @@ pub(crate) fn ct_applies(s: &Settings, start: Date) -> bool {
 }
 
 /// The status of the Corporate Tax return that covers `p` (`open` while there is none), and whether it is a Tax Group's,
-/// which the Parent files for the group (Art. 40(4)-(5)): a group return marked filed with the company in it; else the
-/// company's own once approved, which a group period refuses (`approve`); else, in a group period, the group's.
+/// which the Parent files for the group (Art. 40(4)-(5)): in one of the company's stays in a group (`in_stay`), the
+/// group's (`filed` once marked filed with the company in it), whatever its own return of that period says; else its own.
 pub(crate) async fn ct_status(
     st: &AppState,
     ctx: &CompanyCtx,
     groups: &[crate::tax_group::Membership],
     p: Period,
 ) -> AppResult<(String, bool)> {
-    if groups.iter().any(|g| g.filed_for(p.start)) {
-        return Ok(("filed".into(), true));
+    if groups.iter().any(|g| g.in_stay(p.start, p.end)) {
+        let filed = groups.iter().any(|g| g.filed_for(p.start));
+        return Ok((if filed { "filed" } else { "open" }.into(), true));
     }
     let own: Option<String> =
         sqlx::query_scalar("SELECT status FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_start = $2")
@@ -2407,11 +2408,7 @@ pub(crate) async fn ct_status(
             .bind(p.start)
             .fetch_optional(&st.db)
             .await?;
-    Ok(match own {
-        Some(s) if !matches!(s.as_str(), "open" | "in_review") => (s, false),
-        _ if groups.iter().any(|g| g.covers(p.start, p.end)) => ("open".into(), true),
-        own => (own.unwrap_or_else(|| "open".into()), false),
-    })
+    Ok((own.unwrap_or_else(|| "open".into()), false))
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular
@@ -5856,6 +5853,35 @@ async fn update(
         e.text(&field("description"), x.description.trim(), 1, 300);
     }
     e.finish()?;
+    // A Tax Group's periods are the group's, whose return the Parent files (Art. 40(4)-(5)): a company's own return
+    // takes no error of one, nor any error while it is one. Rows saved before keep their periods.
+    let new: Vec<&CtError> =
+        ct_errors.iter().filter(|x| !f.data.ct_errors.iter().any(|o| o.period == x.period)).collect();
+    if let Some(cal) = calendar.as_ref().filter(|_| !new.is_empty()) {
+        let groups = crate::tax_group::memberships(&st, &ctx).await?;
+        if groups.iter().any(|g| g.in_stay(f.period.start, f.period.end)) {
+            return Err(AppError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax_group_member",
+                "This Tax Period is one of a Tax Group's: the Parent files the group's return, as members do not file \
+                 returns of their own (Corporate Tax Law, Art. 40(5)), so this company's own return of it takes no errors \
+                 of earlier Tax Periods",
+            ));
+        }
+        let grouped = |d: Date| groups.iter().any(|g| g.in_stay(d, ct_period(cal, d).end));
+        if let Some(d) = new.iter().find_map(|x| v::parse_date(&x.period).filter(|d| grouped(*d))) {
+            return Err(AppError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax_group_period",
+                format!(
+                    "The Tax Period from {d} is one of a Tax Group's, so it is corrected through the group's return, which \
+                     the Parent files: members do not file returns of their own (Corporate Tax Law, Art. 40(5)). The \
+                     Parent corrects it in the group's later return in EmaraTax, or by a Voluntary Disclosure of the \
+                     group's return, in EmaraTax or on the group's page once that return is marked filed here"
+                ),
+            ));
+        }
+    }
     f.data.adjustments =
         req.adjustments.into_iter().filter(|(k, _)| kind != "vat" || k != "10").map(|(k, v)| (k, round2(v))).collect();
     f.data.corrections = corrections;

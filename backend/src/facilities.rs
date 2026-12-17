@@ -1018,7 +1018,7 @@ pub(crate) async fn match_warnings(
 /// with whether its return is marked filed here, as information only (a return may be submitted outside the app);
 /// what Art. 10(1) of the Executive Regulation of the Tax Procedures Law (Cabinet Decision 74/2023 as amended by
 /// 17/2026) asks of an earlier return submitted to the FTA, and that one not submitted yet is corrected first; who
-/// corrects a Tax Group period's share; the settlement period's own return once approved or filed here; and the
+/// corrects a Tax Group period's share, and where (Decree-Law 47/2022 Art. 40(5)); the settlement period's own return once approved or filed here; and the
 /// interest limitation (Decree-Law 47/2022 Art. 30).
 pub(crate) fn advice(w: &Value) -> String {
     let shares = w["periods"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1043,19 +1043,24 @@ pub(crate) fn advice(w: &Value) -> String {
          stays taxed in this period. If an earlier return has been submitted to the FTA and correcting it raises its \
          Payable Tax by \"more than (10,000) ten thousand Dirhams\", \"submit a Voluntary Disclosure within (20) twenty \
          Business Days from the date when the Taxable Person became aware of the error\" (Executive Regulation of the \
-         Tax Procedures Law, Art. 10(1)(a)). If by an amount \"equal to (10,000) ten thousand Dirhams or less\", \
-         \"correct the error in the Tax Return that has not become due for submission for a previous Tax Period or in \
-         the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier\" (Art. \
-         10(1)(b)(1)); \"in the event that there is no Tax Return through which the error can be corrected according to \
-         subparagraph 1 of this Clause\", \"submit a Voluntary Disclosure within (20) twenty Business Days from the \
-         date of becoming aware of the error\" (Art. 10(1)(b)(2)). If it has not been submitted yet, correct it before \
-         you submit it",
+         Tax Procedures Law, Art. 10(1)(a)). If by an amount \"equal to (10,000) ten thousand Dirhams or less\": \"If \
+         the Taxable Person is obligated to submit a Tax Return to the Authority, correct the error in the Tax Return \
+         that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in \
+         which the error has been discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in the event that there is \
+         no Tax Return through which the error can be corrected according to subparagraph 1 of this Clause\", \"submit \
+         a Voluntary Disclosure within (20) twenty Business Days from the date of becoming aware of the error\" (Art. \
+         10(1)(b)(2)). To prepare a Voluntary Disclosure in the app, mark that return filed here first. If it has not \
+         been submitted yet, correct it before you submit it",
         w["amount"].as_str().unwrap_or(""),
         listed.join(", ")
     );
     if shares.iter().any(group) {
-        out += ". A share of a Tax Group period is in the group's return: the Parent corrects it, or discloses it, from \
-                the group's page";
+        out += ". A share of a Tax Group period is in the group's return, which the Parent files, as members do not \
+                file returns of their own (Corporate Tax Law, Art. 40(5)); a member's own return does not take it. The \
+                Parent applies the rules above to the group's return: the group's page has no field for errors of \
+                earlier Tax Periods, so a correction in the group's later return is made in EmaraTax, and a Voluntary \
+                Disclosure of the group's return is submitted in EmaraTax or prepared on the group's page once that \
+                return is marked filed here";
     }
     match w["status"].as_str() {
         Some("filed") => {
