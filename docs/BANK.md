@@ -275,7 +275,7 @@ guard) in the check `bank_income_zero_rated` (warning); all bank income stays in
 
 ## Recorded receipts
 
-A cheque or transfer typed on its invoice ([API.md](API.md#payments)) is reconciled with its statement line without
+A cheque or transfer typed on its invoice ([API.md](API.md#invoices-and-credit-notes)) is reconciled with its statement line without
 recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
 a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
 Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts

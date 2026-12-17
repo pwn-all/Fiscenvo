@@ -107,7 +107,7 @@ by hand. The PIN is sealed with the batch and never shown again.
 
 ## API
 
-See [API.md](API.md#payment-batches) and the protocol in [BANK-CONNECTORS.md](BANK-CONNECTORS.md#payments).
+See [SUPPLIERS.md](SUPPLIERS.md#api) and the protocol in [BANK-CONNECTORS.md](BANK-CONNECTORS.md#payments).
 
 | Call | Who | What |
 | --- | --- | --- |

@@ -357,4 +357,4 @@ IBAN only when its check digits hold.
 
 ## API
 
-See [API.md](API.md#bank-feeds).
+See [API.md](API.md#bank-feeds-session-only-no-api-token-reaches-these).

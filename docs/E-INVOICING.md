@@ -356,7 +356,7 @@ In the editor, **Billing as a disclosed agent** asks for the principal: a custom
   <principal>, TRN …" in English and Arabic.
 - The sale and its VAT are the principal's: our books record what the buyer owes as due to the principal
   (account 2050), not as sales or VAT, and our VAT return leaves the invoice out. Our commission is a
-  separate, ordinary invoice to the principal ([LEDGER.md](LEDGER.md#disclosed-agent-billing)).
+  separate, ordinary invoice to the principal ([LEDGER.md](LEDGER.md#pint-ae-special-scenarios)).
 - Credit notes copied from it keep the principal.
 
 ## Self-billing
