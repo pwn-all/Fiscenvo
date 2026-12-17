@@ -12184,4 +12184,12 @@ export const zh: Record<string, string> = {
   "notice_cta.pay_missing": "设置薪酬",
   "v.with_pay": "不在工资单上的人员没有工资",
   "v.not_on_payroll": "标记为“非薪资名单”",
+  "tr.find_interest": "本次还款中的利息",
+  "tr.find_interest_hint": "按银行对账单所示填写。除非该行项目金额与下一期应还分期金额完全一致，否则必须填写：包括预付款、提前还清、还款金额少于应还金额，或浮动利率产生的新利息。",
+  "tr.find_payoff": "银行对该贷款的最终结算",
+  "tr.find_payoff_hint": "包含利息在内：当应用显示的贷款本金余额不超过 1.00 阿联酋迪拉姆时，该贷款即被结清。",
+  "tr.f_variable": "浮动利率（与EIBOR挂钩）",
+  "tr.f_variable_hint": "还款计划表中的利息仅为预估金额：当银行收取的金额与预估不符时，请在核对还款时，根据对账单输入实际利息金额。",
+  "v.interest_required": "非下一期计划还款：请输入银行对账单上的利息金额",
+  "v.principal_left": "按此利息计算，尚有超过 1.00 阿联酋迪拉姆的本金未偿还：这并非银行对该贷款的最终结算",
 };

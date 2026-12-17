@@ -234,7 +234,7 @@
 				{#if how === 'plan'}
 					<Field id="dd-count" label={t('ddb.count')} bind:value={count} options={several.map((n) => ({ value: n, label: String(n) }))} />
 				{/if}
-				<Field id="dd-first" label={t('ddb.first_date')} type="date" bind:value={first} min={earliest} max={mandate?.expiry_date ?? undefined} error={errs['instalments.0.date']} />
+				<Field id="dd-first" field="instalments.0.date" label={t('ddb.first_date')} type="date" bind:value={first} min={earliest} max={mandate?.expiry_date ?? undefined} error={errs['instalments.0.date']} />
 			</div>
 			{#if !instalments.length}
 				<p class="alert warn small" role="status">{t('ddb.outside_dates')}</p>

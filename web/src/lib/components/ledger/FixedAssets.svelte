@@ -250,7 +250,7 @@
 			<Field id="class-name" label={t('fa.class')} bind:value={model.name} error={errors.name}/>
 			<Field id="class-life" label={t('lg.assets.life')} inputmode="numeric" bind:value={model.useful_life_months} error={errors.useful_life_months}/>
 			{#each accountFields as k,i}
-				<Field id={'class-'+k} label={tc('fa', k)} bind:value={model[k]} options={accounts.filter(a=>a.type===(i<2?'asset':'expense') && (a.custom || a.code===newClass()[k])).map(a=>({value:a.code,label:a.code+' · '+accountName(a)}))} error={errors[k]}/>
+				<Field id={'class-'+k} field={k} label={tc('fa', k)} bind:value={model[k]} options={accounts.filter(a=>a.type===(i<2?'asset':'expense') && (a.custom || a.code===newClass()[k])).map(a=>({value:a.code,label:a.code+' · '+accountName(a)}))} error={errors[k]}/>
 			{/each}
 			<Field id="class-method" label={t('fa.method')} options={methods} bind:value={model.method}/>
 			{#if model.method==='declining_balance'}<Field id="class-rate" label={t('fa.rate')} inputmode="decimal" bind:value={model.rate} error={errors.rate}/>
@@ -323,13 +323,13 @@
 				<label class="check"><input type="checkbox" bind:checked={f.building} /><span>{t('vr.cas.building')}</span></label>
 				<div class="grid c2">
 					<Field id="fa-first-use" label={t('vr.cas.first_use')} type="date" bind:value={f.first_use} optional hint={t('vr.cas.first_use_hint')} error={errors['capital_scheme.first_use']} />
-					<Field id="fa-w" label={t('vr.cas.input_tax')} bind:value={f.input_tax} inputmode="decimal" dir="ltr" optional={fromExpense} hint={fromExpense ? t('vr.cas.from_purchase') : undefined} error={errors['capital_scheme.input_tax']} />
-					<Field id="fa-x" label={t('vr.cas.initial_percent')} bind:value={f.initial_percent} inputmode="numeric" dir="ltr" maxlength={3} optional={fromExpense} hint={fromExpense ? t('vr.cas.x_hint') : undefined} error={errors['capital_scheme.initial_percent']} />
+					<Field id="fa-w" field="capital_scheme.input_tax" label={t('vr.cas.input_tax')} bind:value={f.input_tax} inputmode="decimal" dir="ltr" optional={fromExpense} hint={fromExpense ? t('vr.cas.from_purchase') : undefined} error={errors['capital_scheme.input_tax']} />
+					<Field id="fa-x" field="capital_scheme.initial_percent" label={t('vr.cas.initial_percent')} bind:value={f.initial_percent} inputmode="numeric" dir="ltr" maxlength={3} optional={fromExpense} hint={fromExpense ? t('vr.cas.x_hint') : undefined} error={errors['capital_scheme.initial_percent']} />
 				</div>
 				{#each f.uses as u, i (i)}
 					<div class="row line">
-						<Field id="fa-uy-{i}" label={t('vr.cas.from_year')} bind:value={u.year} options={Array.from({ length: intervals - 1 }, (_, k) => ({ value: k + 2, label: String(k + 2) }))} error={errors[`capital_scheme.uses.${i}.year`]} />
-						<Field id="fa-ua-{i}" label={t('vr.cas.use')} bind:value={u.attribution} options={attributions} error={errors[`capital_scheme.uses.${i}.attribution`]} />
+						<Field id="fa-uy-{i}" field={`capital_scheme.uses.${i}.year`} label={t('vr.cas.from_year')} bind:value={u.year} options={Array.from({ length: intervals - 1 }, (_, k) => ({ value: k + 2, label: String(k + 2) }))} error={errors[`capital_scheme.uses.${i}.year`]} />
+						<Field id="fa-ua-{i}" field={`capital_scheme.uses.${i}.attribution`} label={t('vr.cas.use')} bind:value={u.attribution} options={attributions} error={errors[`capital_scheme.uses.${i}.attribution`]} />
 						<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (f.uses = f.uses.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
 					</div>
 				{/each}

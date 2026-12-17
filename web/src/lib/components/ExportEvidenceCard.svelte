@@ -117,9 +117,9 @@
 		<Field id="xp-kind" label={t('xp.kind')} bind:value={form.kind} options={kinds} error={errors.kind} />
 		<div class="grid c2">
 			<Field id="xp-on" label={t('xp.exported_on')} type="date" bind:value={form.exported_on} optional error={errors.exported_on} />
-			<Field id="xp-cd" label={t('xp.customs_declaration')} bind:value={form.customs_declaration} optional dir="ltr" maxlength={100} error={errors.customs_declaration} />
-			<Field id="xp-td" label={t('xp.transport_document')} bind:value={form.transport_document} optional dir="ltr" maxlength={100} hint={t('xp.transport_hint')} error={errors.transport_document} />
-			<Field id="xp-oe" label={t('xp.official_evidence')} bind:value={form.official_evidence} optional dir="ltr" maxlength={100} hint={t('xp.official_hint')} error={errors.official_evidence} />
+			<Field id="xp-cd" field="customs_declaration" label={t('xp.customs_declaration')} bind:value={form.customs_declaration} optional dir="ltr" maxlength={100} error={errors.customs_declaration} />
+			<Field id="xp-td" field="transport_document" label={t('xp.transport_document')} bind:value={form.transport_document} optional dir="ltr" maxlength={100} hint={t('xp.transport_hint')} error={errors.transport_document} />
+			<Field id="xp-oe" field="official_evidence" label={t('xp.official_evidence')} bind:value={form.official_evidence} optional dir="ltr" maxlength={100} hint={t('xp.official_hint')} error={errors.official_evidence} />
 			<Field id="xp-ext" label={t('xp.extension_until')} type="date" bind:value={form.extension_until} optional hint={t('xp.extension_hint')} error={errors.extension_until} />
 		</div>
 		<label class="check"><input type="checkbox" bind:checked={form.suspension} /><span>{t('xp.suspension')}</span></label>

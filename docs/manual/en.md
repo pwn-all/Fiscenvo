@@ -1813,7 +1813,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   A line that is exactly the next scheduled instalment is split by the schedule. For anything else (a prepayment, an
   early payoff, less than the instalment, or a variable rate's interest above or below the schedule), type the
   interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
-  principal is left, or when you tick **The bank's final settlement of the loan** with its interest.
+  principal is left, or when you tick **The bank's final settlement of the loan** with its interest. A final
+  settlement may leave at most AED 1.00 of the principal the app shows (its rounding); if it leaves more, the bank
+  still holds that principal and the match is refused: match it as an ordinary repayment.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.

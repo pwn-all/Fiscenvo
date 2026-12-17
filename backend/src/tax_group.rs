@@ -141,9 +141,17 @@ impl Membership {
     }
 
     /// The company's own Tax Period `start`..`end` is one of the group's: the Parent files for the group, which is one
-    /// Taxable Person (Art. 40(4)-(5)), and its losses are the group's.
+    /// Taxable Person (Art. 40(4)-(5)), and its losses are the group's. A company taken out of it again after it was
+    /// admitted again keeps its earlier stay too: from its first return filed with the group (`left` is its last
+    /// joining day).
+    // shortcut: one span, so the years between two stays count as the group's once it is out; keep each stay when
+    // companies leave and rejoin the same group often.
     pub(crate) fn covers(&self, start: Date, end: Date) -> bool {
-        self.span().is_some_and(|(since, until)| since <= start && until.is_none_or(|u| end <= u))
+        let out = !self.companies.contains(&self.company);
+        let first = self.filed().filter_map(|f| v::parse_date(&f.start)).min().filter(|_| out);
+        self.span().is_some_and(|(since, until)| {
+            first.map_or(since, |f| f.min(since)) <= start && until.is_none_or(|u| end <= u)
+        })
     }
 
     /// The company's last group period ends on `end`.

@@ -115,10 +115,10 @@
 				{#if step === 1}
 					<p class="small muted">{t('vp.people_how')}</p>
 					{#each ROLES as r (r)}
-						<Field id="vp-{r}" label={t(`vp.${r}`)} bind:value={form[r]} {options} hint={t(`vp.${r}_hint`)} error={errs[r]} />
+						<Field id="vp-{r}" field={r} label={t(`vp.${r}`)} bind:value={form[r]} {options} hint={t(`vp.${r}_hint`)} error={errs[r]} />
 					{/each}
 				{:else}
-					<Field id="vp-duties" label={t('vp.responsibilities')} type="textarea" rows={6} bind:value={form.responsibilities} hint={t('vp.responsibilities_hint')} error={errs.responsibilities} />
+					<Field id="vp-duties" field="responsibilities" label={t('vp.responsibilities')} type="textarea" rows={6} bind:value={form.responsibilities} hint={t('vp.responsibilities_hint')} error={errs.responsibilities} />
 					<Field id="vp-adopted" label={t('vp.adopted_on')} type="date" bind:value={form.adopted_on} optional error={errs.adopted_on} />
 					{#if saved.adopted_on}<p class="small muted">{t('vp.adopted_was', { date: date(saved.adopted_on) })}</p>{/if}
 				{/if}

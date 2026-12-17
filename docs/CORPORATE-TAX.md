@@ -663,7 +663,11 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   company taken out of the group was in it from its first day in the group (the group's start or its joining day, kept
   as `left` when it is taken out) to the last return filed with it: a group year is the group's whether or not its
   return was marked filed, so the company's own return of that year is refused and its loss stays pooled. A company
-  taken out before the app kept that day counts from its first return filed with the group. Every change rewrites every record in one
+  taken out before the app kept that day counts from its first return filed with the group. One taken out, admitted
+  again and taken out again counts from the earlier of the two, so its first stay's years stay the group's (test
+  `a_member_taken_out_twice_keeps_its_first_stint`); the years between its stays then count as the group's too: approve
+  its own returns of them before it leaves the second time. While it is a member again, its group years start from
+  its new joining day. Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
   defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
   the group: its own returns keep its group years, and it never becomes a group to work with or writes into the

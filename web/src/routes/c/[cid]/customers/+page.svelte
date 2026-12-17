@@ -180,7 +180,7 @@
 				{#if runForm.type === 'activity'}<Field id="run-from" label={t('lg.from')} type="date" bind:value={runForm.from} error={runErrors.from} />{/if}
 				<Field id="run-until" label={runForm.type === 'open' ? t('lg.as_of') : t('lg.to')} type="date" bind:value={runForm.until} error={runErrors.until} />
 			</div>
-			<Field id="run-msg" label={t('mail.message')} type="textarea" rows={3} bind:value={runForm.message} optional error={runErrors.message} />
+			<Field id="run-msg" field="message" label={t('mail.message')} type="textarea" rows={3} bind:value={runForm.message} optional error={runErrors.message} />
 			<div class="row end">
 				<button type="button" class="btn" onclick={() => (runOpen = false)}>{t('common.cancel')}</button>
 				<button type="submit" class="btn primary" disabled={runBusy}><Icon name="send" size={18} />{runBusy ? t('common.loading') : t('rcv.send_statements')}</button>

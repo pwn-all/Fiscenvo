@@ -131,7 +131,7 @@
 
 	<Modal bind:open title={t('att.record_leave')}>
 		<form class="stack" onsubmit={record} novalidate>
-			<Picker id="rl-who" label={t('att.employee')} bind:value={form.employee_id} options={people} error={errors.employee_id} />
+			<Picker id="rl-who" field="employee_id" label={t('att.employee')} bind:value={form.employee_id} options={people} error={errors.employee_id} />
 			<Picker id="rl-kind" label={t('att.leave_kind')} bind:value={form.kind} options={kinds} error={errors.kind} />
 			<div class="grid c2">
 				<Field id="rl-from" label={t('att.from')} type="date" bind:value={form.from} error={errors.from} />

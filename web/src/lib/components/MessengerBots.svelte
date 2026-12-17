@@ -202,7 +202,7 @@
 				<p class="small muted">{t('rcv.wa_hint')}</p>
 				<div class="grid c2">
 					{#each fields as field (field)}
-						<Field id={'wa-' + field} label={t(`rcv.${field}`)} bind:value={templates[field]} optional dir="ltr" maxlength={512} error={errs.templates} />
+						<Field id={'wa-' + field} field="templates" label={t(`rcv.${field}`)} bind:value={templates[field]} optional dir="ltr" maxlength={512} error={errs.templates} />
 					{/each}
 				</div>
 			{/if}

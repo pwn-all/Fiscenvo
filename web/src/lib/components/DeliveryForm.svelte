@@ -149,8 +149,8 @@
 								</select>
 							</label>
 						{/if}
-						<Field id="dl-d{i}" label={t('p.description')} bind:value={l.description} error={errors[`lines.${i}.description`]} />
-						<Field id="dl-q{i}" label={t('dlv.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.quantity`]} />
+						<Field id="dl-d{i}" field={`lines.${i}.description`} label={t('p.description')} bind:value={l.description} error={errors[`lines.${i}.description`]} />
+						<Field id="dl-q{i}" field={`lines.${i}.quantity`} label={t('dlv.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.quantity`]} />
 						<label class="field">
 							<span class="label">{t('dlv.unit')}</span>
 							<select bind:value={l.unit_code}>{#each UNIT_CODES as u (u)}<option value={u}>{tc('unit', u)}</option>{/each}</select>

@@ -1307,7 +1307,7 @@
 				{#if isAdmin}<Field id="close-override" label={t('pos.close_override')} bind:value={overrideReason} maxlength={500} />{/if}
 			{/if}
 			{#each r.drawers.filter((d) => d.currency !== 'AED') as d (d.currency)}
-				<Field id="close-{d.currency}" label={t('pos.counted_in', { currency: d.currency, expected: money(d.expected, d.currency) })} bind:value={countedForeign[d.currency]} inputmode="decimal" dir="ltr" placeholder="0.00" error={closeErrors[`counted_foreign.${d.currency}`]} />
+				<Field id="close-{d.currency}" field={`counted_foreign.${d.currency}`} label={t('pos.counted_in', { currency: d.currency, expected: money(d.expected, d.currency) })} bind:value={countedForeign[d.currency]} inputmode="decimal" dir="ltr" placeholder="0.00" error={closeErrors[`counted_foreign.${d.currency}`]} />
 			{/each}
 			<Field id="close-counted" label={t('pos.counted')} bind:value={counted} inputmode="decimal" dir="ltr" placeholder="0.00" hint={t('pos.close_hint')} error={closeErrors.counted} />
 			{#if diff !== null}

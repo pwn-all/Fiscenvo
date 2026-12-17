@@ -249,7 +249,7 @@
 			<Field id="it-hs" label={t('items.hs_code')} bind:value={d.hs_code} optional inputmode="numeric" dir="ltr" hint={t('items.hs_hint')} error={errors.hs_code} />
 		{/if}
 		{#if d.item_type !== 'G'}
-			<Field id="it-sac" label={t('pv.service_code')} bind:value={d.service_code} optional dir="ltr" maxlength={50} hint={t('pv.service_code_hint')} error={errors.service_code} />
+			<Field id="it-sac" field="service_code" label={t('pv.service_code')} bind:value={d.service_code} optional dir="ltr" maxlength={50} hint={t('pv.service_code_hint')} error={errors.service_code} />
 		{/if}
 		<div class="span2">
 			<Field id="it-desc" label={t('items.description')} type="textarea" rows={2} bind:value={d.description} optional maxlength={1000} hint={t('items.description_hint')} error={errors.description} />
@@ -292,10 +292,10 @@
 						{#each d.reorder ?? [] as r, i (i)}
 							<div class="row rule">
 								<div class="grow">
-									<Field id="it-rl-{i}" label={t('stk.location')} bind:value={r.location_id} options={locs!.locations.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errors[`reorder.${i}.location_id`]} />
+									<Field id="it-rl-{i}" field={`reorder.${i}.location_id`} label={t('stk.location')} bind:value={r.location_id} options={locs!.locations.map((l) => ({ value: l.id, label: l.name || t('stk.main') }))} error={errors[`reorder.${i}.location_id`]} />
 								</div>
-								<div class="num-in"><Field id="it-rv-{i}" label={t('stk.reorder_point')} bind:value={r.level} inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.level`]} /></div>
-								<div class="num-in"><Field id="it-rq-{i}" label={t('stk.reorder_quantity')} bind:value={r.quantity} optional inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.quantity`]} /></div>
+								<div class="num-in"><Field id="it-rv-{i}" field={`reorder.${i}.level`} label={t('stk.reorder_point')} bind:value={r.level} inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.level`]} /></div>
+								<div class="num-in"><Field id="it-rq-{i}" field={`reorder.${i}.quantity`} label={t('stk.reorder_quantity')} bind:value={r.quantity} optional inputmode="decimal" dir="ltr" error={errors[`reorder.${i}.quantity`]} /></div>
 								<button type="button" class="btn ghost sm" aria-label={t('stk.remove_line')} onclick={() => d.reorder!.splice(i, 1)}><Icon name="trash" size={16} /></button>
 							</div>
 						{/each}
@@ -319,7 +319,7 @@
 						<div class="grow">
 							<Field id="it-comp-{i}" label={t('lot.component')} bind:value={c.item_id} options={[{ value: '', label: '—' }, ...componentOpts]} error={errors[`components.${i}.item_id`]} />
 						</div>
-						<div class="num-in"><Field id="it-cq-{i}" label={t('lot.per_unit')} bind:value={c.quantity} inputmode="decimal" dir="ltr" error={errors[`components.${i}.quantity`]} /></div>
+						<div class="num-in"><Field id="it-cq-{i}" field={`components.${i}.quantity`} label={t('lot.per_unit')} bind:value={c.quantity} inputmode="decimal" dir="ltr" error={errors[`components.${i}.quantity`]} /></div>
 						<button type="button" class="btn ghost sm" aria-label={t('stk.remove_line')} onclick={() => d.components!.splice(i, 1)}><Icon name="trash" size={16} /></button>
 					</div>
 				{/each}

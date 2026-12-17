@@ -5,6 +5,7 @@
 	type Option = { value: string | number; label: string };
 	let {
 		id,
+		field,
 		label,
 		value = $bindable(),
 		type = 'text',
@@ -27,6 +28,8 @@
 		onblur
 	}: {
 		id: string;
+		/** The server's name of the field, where the id does not say it (refusal.ts `hiddenProblems`). */
+		field?: string;
 		label: string;
 		value: any;
 		type?: string;
@@ -60,15 +63,16 @@
 		{#if optional}<span class="opt">({t('common.optional')})</span>{/if}
 	</label>
 	{#if options}
-		<select {id} bind:value aria-invalid={!!error} aria-describedby={describedBy} {disabled} onchange={oninput}>
+		<select {id} data-field={field} bind:value aria-invalid={!!error} aria-describedby={describedBy} {disabled} onchange={oninput}>
 			{#if placeholder}<option value="" disabled>{placeholder}</option>{/if}
 			{#each options as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
 		</select>
 	{:else if type === 'textarea'}
-		<textarea {id} bind:value aria-invalid={!!error} aria-describedby={describedBy} {placeholder} {maxlength} {readonly} {disabled} {dir} rows={rows ?? 3} {oninput} {onblur}></textarea>
+		<textarea {id} data-field={field} bind:value aria-invalid={!!error} aria-describedby={describedBy} {placeholder} {maxlength} {readonly} {disabled} {dir} rows={rows ?? 3} {oninput} {onblur}></textarea>
 	{:else}
 		<input
 			{id}
+			data-field={field}
 			{type}
 			bind:value
 			aria-invalid={!!error}

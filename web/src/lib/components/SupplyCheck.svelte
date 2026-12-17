@@ -141,7 +141,7 @@
 						{/if}
 						<label class="check"><input type="checkbox" bind:checked={form.intermediary} /><span>{t('vf.intermediary_q')}</span></label>
 						{#if form.intermediary}
-							<Field id="sc-mid" label={t('vf.intermediary_explanation')} type="textarea" rows={2} bind:value={form.intermediary_explanation as string} error={errs.intermediary_explanation} />
+							<Field id="sc-mid" field="intermediary_explanation" label={t('vf.intermediary_explanation')} type="textarea" rows={2} bind:value={form.intermediary_explanation as string} error={errs.intermediary_explanation} />
 						{/if}
 						<Field id="sc-notes" label={t('vf.notes')} type="textarea" rows={2} bind:value={form.notes as string} optional />
 					</fieldset>

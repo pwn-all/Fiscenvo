@@ -209,7 +209,7 @@
 			<div class="grid c3">
 				<Field id="mv-date" label={t('items.date')} type="date" bind:value={f.date} error={errors.date} />
 				<Field
-					id="mv-qty"
+					id="mv-qty" field="quantity"
 					label={mode === 'value' ? t('fa.value') : t('items.quantity')}
 					bind:value={f.quantity}
 					inputmode="decimal"

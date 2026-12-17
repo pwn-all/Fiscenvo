@@ -235,7 +235,7 @@
 
 	<fieldset class="stack loose" disabled={readOnly}>
 		<div class="grid c2">
-			<div class:ai={hl('supplier_name')}><Field id="rc-merchant" label={t('ecl.r.merchant')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
+			<div class:ai={hl('supplier_name')}><Field id="rc-merchant" field="supplier_name" label={t('ecl.r.merchant')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
 			<div class:ai={hl('date')}><Field id="rc-date" label={t('ecl.r.date')} type="date" bind:value={x.date} error={errors.date} /></div>
 			<div class="span2" class:ai={hl('treatment')}>
 				<Picker id="rc-treatment" label={t('ecl.treatment')} value={x.treatment} options={treatments} onchange={chooseTreatment} error={errors.treatment} disabled={readOnly} />

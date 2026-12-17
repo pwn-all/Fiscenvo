@@ -206,7 +206,7 @@
 							<div class="grow">
 								<Field id="tr-item-{i}" label={t('stk.item')} bind:value={l.item_id} options={[{ value: '', label: '—' }, ...items.map((it) => ({ value: it.id, label: it.sku ? `${it.name} · ${it.sku}` : it.name }))]} error={errs[`lines.${i}.item_id`]} oninput={() => (l.lots = [])} />
 							</div>
-							<div class="qty"><Field id="tr-qty-{i}" label={t('stk.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errs[`lines.${i}.quantity`]} /></div>
+							<div class="qty"><Field id="tr-qty-{i}" field={`lines.${i}.quantity`} label={t('stk.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errs[`lines.${i}.quantity`]} /></div>
 							{#if toBins.length}
 								<div class="to-bin"><Picker id="tr-bin-{i}" label={t('lot.to_bin')} value={l.to_bin ?? ''} options={[{ value: '', label: t('lot.no_bin') }, ...toBins.map((b) => ({ value: b, label: b }))]} onchange={(v) => (l.to_bin = v || null)} error={errs[`lines.${i}.to_bin`]} /></div>
 							{/if}

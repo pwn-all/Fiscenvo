@@ -226,7 +226,7 @@
 			<fieldset class="stack tight">
 				<legend class="label">{t('svc.phone.hours')}</legend>
 				<div class="grid c2">
-					<Field id="svc-phone-start" label={t('svc.phone.from')} bind:value={form.start} options={hourOpts(current?.instance.hours.start ?? 9)} error={errs.hours} />
+					<Field id="svc-phone-start" field="hours" label={t('svc.phone.from')} bind:value={form.start} options={hourOpts(current?.instance.hours.start ?? 9)} error={errs.hours} />
 					<Field id="svc-phone-end" label={t('svc.phone.until')} bind:value={form.end} options={hourOpts(current?.instance.hours.end ?? 18)} />
 				</div>
 				<p class="small muted">{t('svc.phone.hours_hint')}</p>

@@ -1004,14 +1004,14 @@
 						<Field id="fx-hs-{i}" label={t('line.hs_code')} bind:value={l.hs_code} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.hs_code`]} />
 					{/if}
 					{#if l.item_type !== 'G'}
-						<Field id="fx-sac-{i}" label={t('pv.service_code')} bind:value={l.service_code} optional dir="ltr" maxlength={50} error={fixErrors[`lines.${i}.service_code`]} />
+						<Field id="fx-sac-{i}" field={`lines.${i}.service_code`} label={t('pv.service_code')} bind:value={l.service_code} optional dir="ltr" maxlength={50} error={fixErrors[`lines.${i}.service_code`]} />
 					{/if}
 					<Field id="fx-gtin-{i}" label={t('line.gtin')} bind:value={l.gtin} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.gtin`]} />
 				</div>
 			</fieldset>
 		{/each}
 		<div class="grid c2">
-			<Field id="fx-po" label={t('ed.po')} bind:value={fix.purchase_order} optional dir="ltr" error={fixErrors.purchase_order} />
+			<Field id="fx-po" field="purchase_order" label={t('ed.po')} bind:value={fix.purchase_order} optional dir="ltr" error={fixErrors.purchase_order} />
 			<Field id="fx-ref" label={t('ed.buyer_ref')} bind:value={fix.buyer_reference} optional dir="ltr" error={fixErrors.buyer_reference} />
 		</div>
 		<div class="row end">

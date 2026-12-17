@@ -2814,6 +2814,51 @@ async fn a_member_from_the_start_taken_out_keeps_its_unmarked_first_year() {
     assert_eq!(brought, &json!([{ "amount": "50000", "origin_end": "2023-12-31" }]));
 }
 
+/// A Subsidiary taken out after 2024, admitted again from 2025 and taken out again keeps its first stint's year as the
+/// group's (CT Law Art. 40(4)-(5)): its own 2024 return is refused, so its 400,000 loss of 2024, pooled in the group's
+/// return, is not claimed again in its own return or brought into its 2026 one (Art. 42(6)).
+#[tokio::test]
+async fn a_member_taken_out_twice_keeps_its_first_stint() {
+    let Some((mut ceo, _)) = owner("ctg-twice-out").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2024-03-31", "1010", "4000", "500000", &p),
+        ("2024-03-31", "6300", "1010", "400000", &s),
+        ("2025-03-31", "1010", "4000", "100000", &p),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg =
+        json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): "2025-01-01" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    let s24 = own("2024");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{s24}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    assert!(has_check(&ceo.ok("GET", &s24, None).await, "ct_tax_group_member"));
+    let (status, err) = ceo.call("POST", &format!("{s24}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_member")), "{err}");
+    assert!(has_check(&ceo.ok("GET", &own("2025"), None).await, "ct_tax_group_member"));
+    let s26 = ceo.ok("GET", &own("2026"), None).await;
+    assert!(!has_check(&s26, "ct_tax_group_member"));
+    assert_eq!(s26["ct"]["ct_result"]["losses_available"], "0.00", "{}", s26["ct"]["ct_result"]);
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.

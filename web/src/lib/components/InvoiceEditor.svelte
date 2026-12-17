@@ -776,7 +776,7 @@
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}
 					{#if isCredit}
-						<Field id="inv-fx" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
+						<Field id="inv-fx" field="exchange_rate" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
 					{:else}
 						<!-- The Central Bank's rate on the date of supply (docs/FX-RATES.md); a credit note keeps its invoice's. -->
 						<FxRate {cid} id="inv-fx" label={t('ed.exchange_rate')} currency={inv.currency} date={inv.supply_date || inv.issue_date} bind:value={inv.exchange_rate} error={errors.exchange_rate} />
@@ -784,7 +784,7 @@
 				{/if}
 				{#if !flags[DEEMED]}
 					<!-- 1 "instrument not defined" is a deemed supply's: offered only to a draft that has it. -->
-					<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS.filter((m) => m !== '1' || inv.payment_means === '1'), 'pm')} error={errors.payment_means} />
+					<Field id="inv-pm" field="payment_means" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS.filter((m) => m !== '1' || inv.payment_means === '1'), 'pm')} error={errors.payment_means} />
 				{/if}
 				{#if askLocation}
 					<Field
@@ -1343,7 +1343,7 @@
 				{/if}
 				{#if flags[3] || flags[4]}
 					<div class="grid c3">
-						<Field id="inv-ps" label={t('ed.period_start')} type="date" bind:value={inv.period_start} optional={!flags[3]} error={errors.period_start} />
+						<Field id="inv-ps" field="period_start" label={t('ed.period_start')} type="date" bind:value={inv.period_start} optional={!flags[3]} error={errors.period_start} />
 						<Field id="inv-pe" label={t('ed.period_end')} type="date" bind:value={inv.period_end} optional={!flags[3]} hint={flags[3] ? t('cs.summary_month') : undefined} error={errors.period_end} />
 						{#if flags[4]}
 							<Field
@@ -1403,7 +1403,7 @@
 					</fieldset>
 				{/if}
 				{#if mode === 'invoice' && inv.kind === 'invoice' && !isDebit && buyer?.kind === 'individual'}
-					<Field id="inv-tft" label={t('tf.tag')} bind:value={inv.tax_free_tag} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} error={errors.tax_free_tag} />
+					<Field id="inv-tft" field="tax_free_tag" label={t('tf.tag')} bind:value={inv.tax_free_tag} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} error={errors.tax_free_tag} />
 				{/if}
 				<div class="grid c2">
 					<Field id="inv-po" label={t('ed.po')} bind:value={inv.purchase_order} optional dir="ltr" />

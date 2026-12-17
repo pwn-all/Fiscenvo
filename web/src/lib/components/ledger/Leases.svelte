@@ -105,7 +105,7 @@
 			<Field id="lease-start" type="date" label={t('fa.start')} bind:value={f.start} error={errors.start}/>
 			<Field id="lease-term" label={t('fa.term')} inputmode="numeric" bind:value={f.term_months} error={errors.term_months}/>
 			{#each ['payment','annual_rate','incentive'] as k}
-				<Field id={'lease-'+k} label={tc('fa', k)} inputmode="decimal" dir="ltr" bind:value={f[k as 'payment'|'annual_rate'|'incentive']} error={errors[k]}/>
+				<Field id={'lease-'+k} field={k} label={tc('fa', k)} inputmode="decimal" dir="ltr" bind:value={f[k as 'payment'|'annual_rate'|'incentive']} error={errors[k]}/>
 			{/each}
 			<Field id="lease-options" label={t('fa.options')} optional bind:value={f.options} error={errors.options}/>
 		</div>

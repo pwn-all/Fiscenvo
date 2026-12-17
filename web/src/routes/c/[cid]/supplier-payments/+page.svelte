@@ -403,7 +403,7 @@
 						<Field id="pb-consumer" label={t('bpay.consumer')} bind:value={biller.consumer_number} dir="ltr" maxlength={40} error={errors['biller.consumer_number']} oninput={() => (due = null)} />
 						{#if chosenBiller?.needs_type}<Field id="pb-type" label={t('bpay.bill_type')} bind:value={biller.bill_type} maxlength={40} error={errors['biller.bill_type']} />{/if}
 						{#if chosenBiller?.needs_auth_code}
-							<Field id="pb-pin" label={t('bpay.auth_code')} type="password" autocomplete="off" bind:value={biller.auth_code} maxlength={40} hint={t('bpay.auth_code_hint')} error={errors['biller.auth_code']} />
+							<Field id="pb-pin" field="biller.auth_code" label={t('bpay.auth_code')} type="password" autocomplete="off" bind:value={biller.auth_code} maxlength={40} hint={t('bpay.auth_code_hint')} error={errors['biller.auth_code']} />
 						{/if}
 					</div>
 					<div class="row wrap">
@@ -547,10 +547,10 @@
 			{#each rules.columns as c, i (i)}
 				<li class="col">
 					<span class="small muted n">{i + 1}</span>
-					<Field id="pr-h-{i}" label={t('spay.col_header')} bind:value={c.header} error={rulesErrors[`csv.columns.${i}.header`]} />
-					<Picker id="pr-f-{i}" label={t('spay.col_field')} bind:value={c.field} options={fieldOptions} error={rulesErrors[`csv.columns.${i}.field`]} />
+					<Field id="pr-h-{i}" field={`csv.columns.${i}.header`} label={t('spay.col_header')} bind:value={c.header} error={rulesErrors[`csv.columns.${i}.header`]} />
+					<Picker id="pr-f-{i}" field={`csv.columns.${i}.field`} label={t('spay.col_field')} bind:value={c.field} options={fieldOptions} error={rulesErrors[`csv.columns.${i}.field`]} />
 					{#if c.field === 'fixed'}
-						<Field id="pr-v-{i}" label={t('spay.col_value')} bind:value={c.value} error={rulesErrors[`csv.columns.${i}.value`]} />
+						<Field id="pr-v-{i}" field={`csv.columns.${i}.value`} label={t('spay.col_value')} bind:value={c.value} error={rulesErrors[`csv.columns.${i}.value`]} />
 					{/if}
 					<button type="button" class="btn ghost icon sm" aria-label={t('spay.remove_column')} onclick={() => (rules.columns = rules.columns.filter((_, j) => j !== i))}><Icon name="x" size={16} /></button>
 				</li>

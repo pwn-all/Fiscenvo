@@ -78,7 +78,7 @@
 	<div class="grid c2">
 		<Field id="te-project" label={t('pj.project')} bind:value={f.project_id} error={errors.project_id} options={projects.map((p) => ({ value: p.id, label: p.name }))} />
 		<Field id="te-date" label={t('pj.date')} type="date" bind:value={f.date} error={errors.date} />
-		<Field id="te-duration" label={t('pj.duration')} bind:value={f.duration} inputmode="decimal" dir="ltr" placeholder="1:30" hint={t('pj.duration_hint')} error={errors.minutes} />
+		<Field id="te-duration" field="minutes" label={t('pj.duration')} bind:value={f.duration} inputmode="decimal" dir="ltr" placeholder="1:30" hint={t('pj.duration_hint')} error={errors.minutes} />
 		<Field id="te-task" label={t('pj.task')} bind:value={f.task} optional />
 	</div>
 	<Field id="te-desc" label={t('pj.description')} type="textarea" rows={2} bind:value={f.description} optional />

@@ -156,7 +156,7 @@
 		<form class="card inset stack" onsubmit={record} novalidate>
 			<div class="grid c2">
 				<Picker id="st-item" label={t('ex.stamps_item')} value={f.item_id} options={goods.map((i) => ({ value: i.id, label: i.name, hint: i.sku ?? undefined }))} onchange={pickItem} error={errs.item_id} />
-				<Picker id="st-batch" label={t('ex.stamps_batch')} bind:value={f.movement_id} options={[{ value: '', label: t('common.none') }, ...batches]} hint={t('ex.stamps_batch_hint')} error={errs.movement_id} />
+				<Picker id="st-batch" field="movement_id" label={t('ex.stamps_batch')} bind:value={f.movement_id} options={[{ value: '', label: t('common.none') }, ...batches]} hint={t('ex.stamps_batch_hint')} error={errs.movement_id} />
 				<Field id="st-first" label={t('ex.stamps_first')} bind:value={f.first} dir="ltr" maxlength={40} error={errs.first} />
 				<Field id="st-last" label={t('ex.stamps_last')} bind:value={f.last} dir="ltr" maxlength={40} error={errs.last} />
 				<Field id="st-order" label={t('ex.stamps_order')} bind:value={f.order_ref} optional dir="ltr" maxlength={50} error={errs.order_ref} />
@@ -228,7 +228,7 @@
 		</div>
 		{#if docs.length}
 			<form class="stack" onsubmit={allow} novalidate>
-				<Picker id="ov-doc" label={t('ex.override_doc')} bind:value={o.source_id} options={docs} error={oErrs.source_id} />
+				<Picker id="ov-doc" field="source_id" label={t('ex.override_doc')} bind:value={o.source_id} options={docs} error={oErrs.source_id} />
 				<Field id="ov-reason" label={t('ex.override_reason')} type="textarea" rows={2} bind:value={o.reason} maxlength={500} error={oErrs.reason} />
 				<div class="row end"><button type="submit" class="btn" disabled={busy}>{t('ex.override_save')}</button></div>
 			</form>

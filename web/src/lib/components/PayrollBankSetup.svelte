@@ -107,7 +107,7 @@
 			{:else}
 				<div class="grid c2">
 					<Field id="pbk-reg" label={t('pbk.registration')} bind:value={form.registration_number} dir="ltr" autocomplete="off" hint={t('pbk.registration_hint')} error={errs.registration_number} />
-					<Field id="pbk-eid" label={t('pbk.emirates_id')} bind:value={form.emirates_id} dir="ltr" inputmode="numeric" autocomplete="off" placeholder="784-0000-0000000-0" hint={t('pbk.emirates_id_hint')} error={errs.emirates_id} />
+					<Field id="pbk-eid" field="emirates_id" label={t('pbk.emirates_id')} bind:value={form.emirates_id} dir="ltr" inputmode="numeric" autocomplete="off" placeholder="784-0000-0000000-0" hint={t('pbk.emirates_id_hint')} error={errs.emirates_id} />
 				</div>
 			{/if}
 			<div class="row between wrap">

@@ -240,7 +240,7 @@
 			{#each form.lines as l, i (i)}
 				<div class="jl">
 					<Field id="je-acc-{i}" label={t('lg.account')} bind:value={l.account} options={accountOptions} error={errors[`lines.${i}.account`]} />
-					<Field id="je-dr-{i}" label={t('lg.debit')} bind:value={l.debit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.debit`]} oninput={() => Number(l.debit) && (l.credit = '')} />
+					<Field id="je-dr-{i}" field={`lines.${i}.debit`} label={t('lg.debit')} bind:value={l.debit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.debit`]} oninput={() => Number(l.debit) && (l.credit = '')} />
 					<Field id="je-cr-{i}" label={t('lg.credit')} bind:value={l.credit} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.credit`]} oninput={() => Number(l.credit) && (l.debit = '')} />
 					<button type="button" class="btn ghost icon" aria-label={t('lg.remove_line')} disabled={form.lines.length <= 2} onclick={() => form.lines.splice(i, 1)}><Icon name="trash" size={18} /></button>
 				</div>

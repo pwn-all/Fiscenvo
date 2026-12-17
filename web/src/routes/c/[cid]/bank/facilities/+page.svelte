@@ -396,7 +396,7 @@
 		</div>
 		{#if form.kind === 'loan'}
 			<div class="grid c2">
-				<Field id="fa-lrate" label={t('tr.f_interest')} bind:value={form.loan_rate} inputmode="decimal" dir="ltr" error={errors['loan.rate']} />
+				<Field id="fa-lrate" field="loan.rate" label={t('tr.f_interest')} bind:value={form.loan_rate} inputmode="decimal" dir="ltr" error={errors['loan.rate']} />
 				<Field id="fa-method" label={t('tr.f_method')} bind:value={form.method} options={['annuity', 'equal', 'bullet', 'custom'].map((m) => ({ value: m, label: tc('tr.f_methods', m) }))} error={errors['loan.method']} />
 				{#if form.method === 'annuity' || form.method === 'equal'}
 					<Field id="fa-every" label={t('tr.f_every')} bind:value={form.every} options={['1', '3', '6', '12'].map((m) => ({ value: m, label: tc('tr.f_every_n', m) }))} error={errors['loan.every']} />
@@ -411,7 +411,7 @@
 			<div class="grid c2">
 				<Field id="fa-supplier" label={t('tr.f_supplier')} bind:value={form.supplier} optional maxlength={200} />
 				<Field
-					id="fa-po"
+					id="fa-po" field="purchase_order_id"
 					label={t('tr.f_po')}
 					bind:value={form.purchase_order_id}
 					optional

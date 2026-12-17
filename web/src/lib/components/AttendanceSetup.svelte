@@ -161,7 +161,7 @@
 	<div class="stack">
 		<SetupCard id="att-rules" icon="sliders" title={t('att.rules')} status={st.policy.annual_leave_days ? t('att.rules_done', { counting: t(`att.counting.${st.policy.annual_leave_days}`) }) : t('att.rules_todo')} done={!!st.policy.annual_leave_days} bind:open={opened.rules}>
 			<form class="stack" onsubmit={(e) => { e.preventDefault(); save(); }} novalidate>
-				<Picker id="att-counting" label={t('att.counting.label')} value={st.policy.annual_leave_days ?? ''} placeholder={t('att.choose')} options={counting} onchange={(v) => (st.policy.annual_leave_days = v as 'calendar' | 'working')} error={errors['policy.annual_leave_days']} />
+				<Picker id="att-counting" field="policy.annual_leave_days" label={t('att.counting.label')} value={st.policy.annual_leave_days ?? ''} placeholder={t('att.choose')} options={counting} onchange={(v) => (st.policy.annual_leave_days = v as 'calendar' | 'working')} error={errors['policy.annual_leave_days']} />
 				<div class="grid c2">
 					<Field id="att-grace" label={t('att.grace')} type="number" min="0" max="120" bind:value={st.policy.grace_minutes} hint={t('att.grace_hint')} error={errors['policy.grace_minutes']} />
 					<Picker id="att-basis" label={t('att.basis.label')} bind:value={st.policy.rates.basis} options={bases} />

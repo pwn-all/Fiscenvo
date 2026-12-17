@@ -798,7 +798,7 @@
 											<DeductionRows bind:items={ed.items} kinds={DEDUCTION_KINDS} loans={loanLabels} idp="ded-{i}" errors={lineErrors} prefix="lines.{i}.deduction_items." />
 											<div class="grid c2 extras">
 												<Field id="enc-{i}" label={t('hx.encash_days')} bind:value={ed.encash} optional inputmode="decimal" dir="ltr" hint={t('hx.encash_hint')} error={lineErrors[`lines.${i}.leave_encashment_days`]} />
-												<Field id="tkt-{i}" label={t('hx.ticket_paid')} bind:value={ed.ticket} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_paid_hint')} error={lineErrors[`lines.${i}.air_ticket`]} />
+												<Field id="tkt-{i}" field={`lines.${i}.air_ticket`} label={t('hx.ticket_paid')} bind:value={ed.ticket} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_paid_hint')} error={lineErrors[`lines.${i}.air_ticket`]} />
 											</div>
 											{#if l.pension}<p class="small muted">{t('pen.line', { scheme: l.pension.scheme, employee: amt(l.pension.employee), employer: amt(l.pension.employer), government: amt(l.pension.government) })}</p>{/if}
 											{#if lineErrors[`lines.${i}.deductions`]}<p class="err small" role="alert">{tc('v', lineErrors[`lines.${i}.deductions`])}</p>{/if}
@@ -944,13 +944,13 @@
 		<div class="grid c2">
 			<Field id="emp-name" label={t('prl.f_name')} bind:value={emp.name} error={empErrors.name} />
 			<CountrySelect id="emp-nat" label={t('prl.f_nationality')} bind:value={emp.nationality} error={empErrors.nationality} />
-			<Field id="emp-pid" label={t('prl.f_person_id')} bind:value={emp.person_id} inputmode="numeric" dir="ltr" hint={t('prl.f_person_id_hint')} error={empErrors.person_id} />
-			<Field id="emp-eid" label={t('prl.f_emirates_id')} bind:value={emp.emirates_id} optional inputmode="numeric" dir="ltr" placeholder="784-XXXX-XXXXXXX-X" error={empErrors.emirates_id} />
+			<Field id="emp-pid" field="person_id" label={t('prl.f_person_id')} bind:value={emp.person_id} inputmode="numeric" dir="ltr" hint={t('prl.f_person_id_hint')} error={empErrors.person_id} />
+			<Field id="emp-eid" field="emirates_id" label={t('prl.f_emirates_id')} bind:value={emp.emirates_id} optional inputmode="numeric" dir="ltr" placeholder="784-XXXX-XXXXXXX-X" error={empErrors.emirates_id} />
 		</div>
 		<span class="section-title">{t('prl.section_employment')}</span>
 		<div class="grid c2">
-			<Field id="emp-title" label={t('prl.f_designation')} bind:value={emp.designation} optional error={empErrors.designation} />
-			<Field id="emp-dept" label={t('att.department')} bind:value={emp.department} optional error={empErrors.department} />
+			<Field id="emp-title" field="designation" label={t('prl.f_designation')} bind:value={emp.designation} optional error={empErrors.designation} />
+			<Field id="emp-dept" field="department" label={t('att.department')} bind:value={emp.department} optional error={empErrors.department} />
 			<Field id="emp-join" label={t('prl.f_joining')} type="date" bind:value={emp.joining_date} error={empErrors.joining_date} />
 			<Field id="emp-end" label={t('prl.f_end')} type="date" bind:value={emp.end_date} optional error={empErrors.end_date} />
 			<DimsPicker {cid} id="emp-dims" bind:value={emp.dims} error={empErrors.dims} />
@@ -959,11 +959,11 @@
 		<label class="check"><input type="checkbox" bind:checked={emp.off_payroll} /><span>{t('hx.off_payroll_check')}</span></label>
 		{#if !emp.off_payroll || payRefused}
 		<div class="grid c2">
-			<Field id="emp-basic" label={t('prl.f_basic')} bind:value={emp.basic} inputmode="decimal" dir="ltr" error={empErrors.basic} />
+			<Field id="emp-basic" field="basic" label={t('prl.f_basic')} bind:value={emp.basic} inputmode="decimal" dir="ltr" error={empErrors.basic} />
 			<Field id="emp-housing" label={t('prl.f_housing')} bind:value={emp.housing} inputmode="decimal" dir="ltr" error={empErrors.housing} />
 			<Field id="emp-transport" label={t('prl.f_transport')} bind:value={emp.transport} inputmode="decimal" dir="ltr" error={empErrors.transport} />
 			<Field id="emp-other" label={t('prl.f_other')} bind:value={emp.other_allowances} inputmode="decimal" dir="ltr" error={empErrors.other_allowances} />
-			<Field id="emp-route" label={t('prl.f_routing')} bind:value={emp.routing_code} inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={empErrors.routing_code} />
+			<Field id="emp-route" field="routing_code" label={t('prl.f_routing')} bind:value={emp.routing_code} inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={empErrors.routing_code} />
 			<Field id="emp-iban" label={t('prl.f_iban')} bind:value={emp.iban} dir="ltr" error={empErrors.iban} />
 		</div>
 		<PensionFields bind:pension={emp.pension} nationality={emp.nationality} errors={empErrors} />
@@ -984,9 +984,9 @@
 			/>
 			{#if emp.eos}
 				<Field id="emp-scheme-from" label={t('hx.scheme_from')} type="date" bind:value={emp.eos.from} error={empErrors['eos.from']} />
-				{#if emp.eos.scheme === 'savings'}<Field id="emp-scheme-basic" label={t('hx.scheme_basic')} bind:value={emp.eos.basic} inputmode="decimal" dir="ltr" hint={t('hx.scheme_basic_hint')} error={empErrors['eos.basic']} />{/if}
+				{#if emp.eos.scheme === 'savings'}<Field id="emp-scheme-basic" field="eos.basic" label={t('hx.scheme_basic')} bind:value={emp.eos.basic} inputmode="decimal" dir="ltr" hint={t('hx.scheme_basic_hint')} error={empErrors['eos.basic']} />{/if}
 			{/if}
-			<Field id="emp-ticket" label={t('hx.ticket')} bind:value={ticket.amount} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_hint')} error={empErrors['air_ticket.amount']} />
+			<Field id="emp-ticket" field="air_ticket.amount" label={t('hx.ticket')} bind:value={ticket.amount} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_hint')} error={empErrors['air_ticket.amount']} />
 			{#if ticket.amount.trim()}<Field id="emp-ticket-every" label={t('hx.ticket_every')} type="number" min="1" max="60" bind:value={ticket.every} error={empErrors['air_ticket.every_months']} />{/if}
 		</div>
 		{#if emp.iloe}<p class="small muted">{t('hx.iloe_category', { category: emp.iloe.category, premium: money(emp.iloe.monthly_premium) })}</p>{/if}

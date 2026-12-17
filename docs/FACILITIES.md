@@ -63,8 +63,12 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   - A repayment **repays the loan** only when the principal it leaves is AED 0.01 or less, or when it is marked as the
     bank's **final settlement** (`payoff: true`, with its `interest`; `interest_required` without it). 2610 and 2620
     then clear, and what the line leaves beyond them goes to 7150: what the bank charged beyond or short of what
-    accrued and, on a final settlement, any principal the app's schedule still showed (IFRS 9 3.3.3). Nothing accrues
-    after it. An instalment that leaves principal is never the payoff, whatever it covers.
+    accrued and, on a final settlement, the principal the app's schedule still showed beyond the bank's, at most
+    AED 1.00, its rounding (IFRS 9 3.3.3). A final settlement whose own split (the line less its interest) leaves more
+    than AED 1.00 of the principal is refused (`422 links: principal_left`): that principal is still owed, and closing
+    the loan would book it as negative interest, understating the interest expenditure Corporate Tax reads (Decree-Law
+    47/2022 Art. 30). Nothing accrues after it. An instalment that leaves principal is never the payoff, whatever it
+    covers (test `a_final_settlement_leaving_principal_is_refused`).
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     its repayments are matched the same way, with the interest the bank charged whenever it differs from the
     schedule.
@@ -174,9 +178,9 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
 interest?, payoff? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham
 accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is exactly the next
-scheduled instalment; `payoff`: the bank's final settlement of the loan): `422 links: facility_part \| exceeds_facility
+scheduled instalment; `payoff`: the bank's final settlement of the loan, leaving at most AED 1.00 of its principal): `422 links: facility_part \| exceeds_facility
 \| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
-out_of_range \| interest_required`. The line is then categorised to the
+out_of_range \| interest_required \| principal_left`. The line is then categorised to the
 accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the
 line takes it back.
 
