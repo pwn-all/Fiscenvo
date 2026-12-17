@@ -70,6 +70,18 @@ pub(crate) fn filed_with(tg: &TaxGroup) -> impl Iterator<Item = Uuid> + '_ {
         .filter(|c| !c.is_nil())
 }
 
+/// `company`, joining the group on `on`, was in it before: taken out (`left`), or named by a return filed for a period
+/// before that day.
+fn admitted_again(tg: &TaxGroup, company: Uuid, on: &str) -> bool {
+    let before = |f: &&GroupFiling| v::parse_date(&f.end).zip(v::parse_date(on)).is_some_and(|(end, on)| end < on);
+    tg.left.contains_key(&company)
+        || tg
+            .filed
+            .iter()
+            .filter(before)
+            .any(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company))
+}
+
 /// What `company` keeps of group `g` (`tax_group_records`): the Parent, which files the group's returns (Art. 40(5)), the
 /// whole group; any other company only its own part, all its own returns read ([`Membership`]): the group's dates, whether
 /// it is still in it, its own entries, and of each return filed with it its own line and pre-grouping balance, without
@@ -429,7 +441,8 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
     };
     tg.joined_on.retain(|id, _| companies.contains(id));
     tg.ownership.retain(|id, _| companies.contains(id) && *id != tg.parent);
-    tg.pre_grouping_losses.retain(|id, l| companies.contains(id) && !l.is_zero());
+    // 0 too: a company admitted again declares it (`put_tax_group`).
+    tg.pre_grouping_losses.retain(|id, _| companies.contains(id));
     let max = Decimal::from(1_000_000_000_000i64);
     for (id, o) in &tg.ownership {
         e.decimal(&format!("tax_group.ownership.{id}"), *o, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
@@ -771,6 +784,7 @@ pub fn compute(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/groups/{id}/tax-group", put(put_tax_group).delete(delete_tax_group))
+        .route("/api/groups/{id}/tax-group/pre-grouping", get(pre_grouping))
         .route("/api/groups/{id}/corporate-tax", get(report))
         .route("/api/groups/{id}/corporate-tax/filed", axum::routing::post(file_period).delete(unfile_period))
         .route("/api/groups/{id}/corporate-tax/disclosures", axum::routing::post(disclose))
@@ -784,6 +798,50 @@ struct TaxGroupIn {
     /// The `revision` of the group the form was read at; left out: whatever is stored now.
     #[serde(default)]
     revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PreGroupingQuery {
+    company: Uuid,
+    /// Its joining day; left out: today.
+    joined_on: Option<String>,
+}
+
+/// What to declare as `company`'s pre-grouping losses when it joins on `joined_on` (Art. 42(3)): whether it was in the
+/// group before (then a figure is required, `put_tax_group`), and the latest figure the app has of its unused Tax
+/// Losses before that day, with where it comes from: its own Corporate Tax return marked filed (`own_return`, what it
+/// carried forward as its last submitted disclosure left it), or the group's return of its earlier stay
+/// (`group_return`, what that stay left it, Art. 42(6)), whichever ended later. The user confirms or corrects it.
+async fn pre_grouping(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(gid): Path<Uuid>,
+    Query(q): Query<PreGroupingQuery>,
+) -> AppResult<Json<Value>> {
+    session_only(&auth)?;
+    let g = load_group(&st, &auth, gid).await?;
+    let m = member(&st, &auth, q.company).await?;
+    let on = match q.joined_on.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => v::parse_date(d).ok_or_else(|| AppError::field("joined_on", "invalid_date"))?,
+        None => filings::today(),
+    };
+    let tg = g.tax_group.clone().unwrap_or_default();
+    let group = tg
+        .filed
+        .iter()
+        .filter(|f| v::parse_date(&f.end).is_some_and(|end| end < on))
+        .filter_map(|f| Some((f, f.latest().1.get(&q.company)?)))
+        .filter_map(|(f, amount)| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?, *amount, "group_return")))
+        .next_back();
+    let own = filings::ct_losses_left(&st, &m.ctx, on).await?.map(|(p, amount)| (p.start, p.end, amount, "own_return"));
+    let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
+    Ok(Json(json!({
+        "admitted_again": !g.companies.contains(&q.company) && admitted_again(&tg, q.company, &on.to_string()),
+        "amount": latest.map(|x| round2(x.2)),
+        "source": latest.map(|x| x.3),
+        "period_start": latest.map(|x| x.0.to_string()),
+        "period_end": latest.map(|x| x.1.to_string()),
+    })))
 }
 
 async fn put_tax_group(
@@ -806,6 +864,15 @@ async fn put_tax_group(
     for id in tg.ownership.keys() {
         if !g.companies.contains(id) && !tg.joined_on.contains_key(id) {
             return Err(AppError::field(format!("tax_group.joined_on.{id}"), "required"));
+        }
+    }
+    // A company admitted again starts its new stay from its own unused Tax Losses on its new joining day (Art. 42(3)),
+    // not from what its earlier stay left (`replay`): the figure is declared, 0 when it has none, never assumed.
+    if let Some(old) = &g.tax_group {
+        for (id, on) in &tg.joined_on {
+            if admitted_again(old, *id, on) && !tg.pre_grouping_losses.contains_key(id) {
+                return Err(AppError::field(format!("tax_group.pre_grouping_losses.{id}"), "required"));
+            }
         }
     }
     let mut companies = g.companies.clone();
@@ -1099,14 +1166,17 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     let kind = |code: &str| books[l.parent].account(code).kind;
     let mut shown = None;
     let mut origins = HashMap::new();
-    for (i, p) in all.iter().enumerate().take(until).skip(from) {
+    for (i, p) in all.iter().enumerate().take(idx + 1).skip(from) {
         // A company admitted again starts its new stay from what was declared for it then, its own unused Tax Losses on
         // its joining day (Art. 42(3)), not from what its earlier stay left: it took those out (Art. 42(6)) and its own
-        // returns since used or added to them (Art. 37).
+        // returns since used or added to them (Art. 37). So does what reaches a filed `idx` (its disclosure).
         if let Some(prev) = i.checked_sub(1).map(|j| all[j].start) {
             for m in ms.iter().filter(|m| tg.active(m.id, p.start) && !tg.active(m.id, prev)) {
                 c.balances.insert(m.id, tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default());
             }
+        }
+        if i == until {
+            break;
         }
         if let Some(f) = filed(p) {
             // A filed return keeps what it used; what an earlier disclosure changed since passes through it.

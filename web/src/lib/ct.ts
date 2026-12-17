@@ -232,6 +232,16 @@ export type TaxGroupDef = {
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string }[];
 };
+/** What to declare as a joining company's pre-grouping losses (`GET /api/groups/:id/tax-group/pre-grouping`). */
+export type PreGroupingHint = {
+	/** It was in the group before: a figure is required, 0 too. */
+	admitted_again: boolean;
+	/** The latest figure the app has, and where it is from. */
+	amount: string | null;
+	source: 'own_return' | 'group_return' | null;
+	period_start: string | null;
+	period_end: string | null;
+};
 export type TaxGroupMember = {
 	company: string;
 	/** Null for a member that has left the group since (a filed return keeps its line). */

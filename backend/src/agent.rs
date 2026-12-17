@@ -618,6 +618,11 @@ fn invoice_label(inv: &invoices::Stored) -> String {
 }
 
 pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> String {
+    if name == "reconcile_bank_transaction"
+        && let Some(summary) = crate::bank::describe_gap(st, ctx, input).await
+    {
+        return summary;
+    }
     if name == "create_recurring_invoice" {
         return crate::sales::describe_recurring(st, ctx, input).await;
     }
@@ -1225,7 +1230,11 @@ async fn execute_once(
     let access = registry::effective_access(tool, &input);
     if access == Access::Critical && autonomy == "prepare" {
         return (
-            json!({ "error": "This needs a person in the app: it issues or sends invoices on its own. Create it without auto-issue/auto-send, or ask the user to switch those on in the app." }),
+            json!({ "error": if name == "reconcile_bank_transaction" {
+                "This needs a person in the app: it books what the loan's final settlement leaves of its principal against interest. Ask the user to match the line in the app."
+            } else {
+                "This needs a person in the app: it issues or sends invoices on its own. Create it without auto-issue/auto-send, or ask the user to switch those on in the app."
+            } }),
             None,
             None,
         );

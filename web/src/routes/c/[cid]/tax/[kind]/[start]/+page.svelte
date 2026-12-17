@@ -26,6 +26,7 @@
 	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
 		checkLinks,
+		PERIOD_CHECKS,
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
 		VAT_ADJUSTABLE_BOXES,
@@ -701,7 +702,7 @@
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
-								{#if c.refs.length && (!c.code.startsWith('ct_') || c.code === 'ct_filed_return_losses_changed') && c.code !== 'domestic_reverse_charge_sales'}
+								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each checkLinks(c.code, c.refs, source) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 										{#if c.code === 'deferred_input_tax_expired' && canWrite()}{#each [...new Set(c.refs)].slice(0, 10) as id, i (id)}<button class="btn sm ghost" onclick={() => markHandled(id)} disabled={!!busy}>{t('chk.mark_handled')} {i + 1}</button>{/each}{/if}

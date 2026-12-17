@@ -11,7 +11,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import { memberRow, periodLoader, type GroupDisclosureView, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, periodLoader, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -114,11 +114,37 @@
 	const added = $derived(Object.keys(draft.joined_on).filter((id) => !group?.companies.includes(id)).sort());
 	const members = $derived([...(group?.companies ?? []), ...added]);
 	const subsidiaries = $derived(members.filter((c) => c !== draft.parent));
+	/** Of each company added: whether it was in the group before, and the app's latest figure of its unused losses. */
+	let pre = $state<Record<string, PreGroupingHint>>({});
+	async function prefill(id: string) {
+		const g = group;
+		if (!g) return;
+		const on = draft.joined_on[id];
+		try {
+			const r = await get<PreGroupingHint>(`/api/groups/${g.id}/tax-group/pre-grouping?company=${id}${on ? `&joined_on=${on}` : ''}`);
+			const was = pre[id]?.amount;
+			pre[id] = r;
+			// The figure offered fills the field until the user types another.
+			const typed = draft.pre_grouping_losses[id]?.trim();
+			if (r.amount !== null && id in draft.joined_on && (!typed || typed === was)) draft.pre_grouping_losses[id] = r.amount;
+		} catch {
+			// The field stays as typed: the server still asks for a figure when it needs one.
+		}
+	}
+	function preHint(id: string): string | undefined {
+		const p = pre[id];
+		if (!p) return undefined;
+		const from = p.source && p.amount !== null
+			? t(p.source === 'own_return' ? 'tg.pre_grouping_from_own' : 'tg.pre_grouping_from_group', { amount: money(p.amount), from: date(p.period_start!), to: date(p.period_end!) })
+			: '';
+		return [p.admitted_again ? t('tg.pre_grouping_again') : '', from].filter(Boolean).join(' ') || undefined;
+	}
 	function selectMember(id: string, selected: boolean) {
 		if (selected) {
 			draft.joined_on[id] = '';
 			draft.ownership[id] = '';
 			draft.pre_grouping_losses[id] = '';
+			prefill(id);
 		} else {
 			delete draft.joined_on[id];
 			delete draft.ownership[id];
@@ -414,14 +440,14 @@
 							<p class="small muted">{t('tg.ownership_hint')}</p>
 							{#each subsidiaries as c (c)}
 								{#if !filed.length || c in draft.joined_on}
-									<Field id="tg-join-{c}" label={t('tg.joined_on', { name: companyName(c) })} type="date" bind:value={draft.joined_on[c]} optional={!added.includes(c)} min={draft.effective_from} error={errs[`tax_group.joined_on.${c}`]} />
+									<Field id="tg-join-{c}" label={t('tg.joined_on', { name: companyName(c) })} type="date" bind:value={draft.joined_on[c]} optional={!added.includes(c)} min={draft.effective_from} error={errs[`tax_group.joined_on.${c}`]} oninput={() => added.includes(c) && prefill(c)} />
 								{/if}
 								<Field id="tg-own-{c}" label={t('tg.ownership', { name: companyName(c) })} bind:value={draft.ownership[c]} inputmode="decimal" dir="ltr" error={errs[`tax_group.ownership.${c}`]} />
 							{/each}
 							<p class="small muted">{t('tg.pre_grouping_hint')}</p>
 							<div class="grid c2">
 								{#each members as c (c)}
-									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional error={errs[`tax_group.pre_grouping_losses.${c}`]} />
+									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional={!pre[c]?.admitted_again} hint={added.includes(c) ? preHint(c) : undefined} error={errs[`tax_group.pre_grouping_losses.${c}`]} />
 								{/each}
 							</div>
 						{:else}

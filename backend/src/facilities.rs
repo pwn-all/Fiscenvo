@@ -124,8 +124,8 @@ pub struct LoanTerms {
     pub day_count: String,
     /// The bank's schedule (`custom`).
     pub schedule: Vec<Instalment>,
-    /// The rate floats (EIBOR-linked): the schedule's interest is an estimate, and a repayment that differs from it
-    /// is matched with the interest from the bank's statement (`plan`).
+    /// The rate floats (EIBOR-linked): the schedule's interest is an estimate, and every repayment is matched with the
+    /// interest from the bank's statement (`plan`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub variable: bool,
 }
@@ -748,10 +748,13 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 /// The most principal the bank's final settlement may leave of the app's: the rounding of its schedule, AED 1.00.
 const SETTLEMENT_GAP: Decimal = Decimal::ONE;
+/// How many days before an instalment's due date the bank's final settlement may come and still be that instalment,
+/// with no confirmation of what it leaves: a debit brought forward over a weekend or a holiday.
+const PAYOFF_DAYS: i64 = 7;
 
 /// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts;
 /// of a loan instalment, `interest`: the interest the bank's statement shows, `payoff`: the bank's final settlement, and
-/// `book_gap`: the user confirmed what an early one leaves of the principal is the bank's figure.
+/// `book_gap`: what an early one leaves of the principal, which the user confirmed is the bank's figure.
 pub async fn plan(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -759,7 +762,7 @@ pub async fn plan(
     part: &str,
     (date, amount): (Date, Decimal),
     (currency, _code): (&str, &str),
-    (interest, payoff, book_gap): (Option<Decimal>, bool, bool),
+    (interest, payoff, book_gap): (Option<Decimal>, bool, Option<Decimal>),
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
@@ -778,8 +781,8 @@ pub async fn plan(
         _ => false,
     };
     // shortcut: a facility's money moves through dirham accounts; a margin held in dollars would need its own rate.
-    if !fits || currency != "AED" || !PARTS.contains(&part) || ((interest.is_some() || payoff) && part != "instalment")
-    {
+    let loan_only = interest.is_some() || payoff || book_gap.is_some();
+    if !fits || currency != "AED" || !PARTS.contains(&part) || (loan_only && part != "instalment") {
         return Err(invalid("facility_part"));
     }
     let mut m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
@@ -814,15 +817,17 @@ pub async fn plan(
             if outstanding.is_zero() {
                 return Err(invalid("loan_repaid"));
             }
-            // Principal and interest as the bank split them: the schedule's for exactly the instalment it asks next;
-            // anything else (a prepayment, an early payoff, less than due, a variable rate's new interest) only with
-            // the interest from the bank's statement. Guessed, principal would be expensed or interest capitalised,
-            // and principal repaid is not interest expenditure (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30).
+            // Principal and interest as the bank split them: the schedule's for exactly the instalment it asks next of
+            // a fixed rate; anything else (a prepayment, an early payoff, less than due) and every repayment of a
+            // variable rate, whose schedule only estimates the interest even when the bank keeps the instalment, only
+            // with the interest from the bank's statement. Guessed, principal would be expensed or interest
+            // capitalised, and principal repaid is not interest expenditure (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30).
+            let variable = f.data.loan.as_ref().is_some_and(|t| t.variable);
             let interest = match interest {
                 Some(i) if i.is_sign_negative() || i > x || i.scale() > 2 => return Err(invalid("out_of_range")),
                 Some(i) => i,
                 None => match next {
-                    Some((_, p, i)) if !payoff && p + i == x && p <= outstanding + CENT => i,
+                    Some((_, p, i)) if !payoff && !variable && p + i == x && p <= outstanding + CENT => i,
                     _ => return Err(invalid("interest_required")),
                 },
             };
@@ -832,17 +837,22 @@ pub async fn plan(
             }
             // What a final settlement's own split leaves of the app's principal is what earlier instalments matched at
             // the schedule's split repaid short of the bank's (a variable rate's): interest charged beyond what was due,
-            // trued up here. While the schedule has instalments after it, that much is more likely one of them marked
-            // by mistake, which would book what the bank still holds as negative interest (Decree-Law 47/2022 Art. 30):
-            // refused unless the user confirms it.
+            // trued up here. While an instalment is still due after the line, that much is more likely a prepayment or
+            // an instalment marked by mistake, which would book what the bank still holds as negative interest
+            // (Decree-Law 47/2022 Art. 30): refused unless the user confirms it. A bank debiting the last instalment a
+            // few days early is not one (`PAYOFF_DAYS`).
             let gap = outstanding - principal;
             let later = || {
+                let after = date.saturating_add(Duration::days(PAYOFF_DAYS));
                 remaining(&f.data, &m)
                     .filter(|(_, p, i)| !(p + i).is_zero())
-                    .skip(1)
-                    .any(|(r, ..)| day(&r.date).is_some_and(|d| d > date))
+                    .any(|(r, ..)| day(&r.date).is_some_and(|d| d > after))
             };
-            if payoff && gap > SETTLEMENT_GAP && !book_gap && later() {
+            // The gap confirmed is the one booked, to the fils: the loan's principal moved since the user saw it, or
+            // another figure, is asked again.
+            if book_gap.is_some_and(|g| g != round2(gap))
+                || (payoff && gap > SETTLEMENT_GAP && book_gap.is_none() && later())
+            {
                 return Err(invalid("principal_left"));
             }
             let mut parts = Vec::new();
@@ -891,6 +901,54 @@ pub async fn plan(
         "invocation" => Plan::Post(vec![post(acct::OTHER_EXPENSES, x)]),
         _ => Plan::Charge { supplier: f.data.bank.clone(), treatment: "standard".into() },
     })
+}
+
+/// The Tax Periods (their first days) before `p` in which a loan had instalments, of each loan (or only of loan `only`)
+/// whose final settlement in `p` booked principal the app still showed against interest (`plan` notes that interest
+/// line): the true-up corrects interest those instalments overstated, which those periods' own returns deducted
+/// (Decree-Law 47/2022 Art. 30), and a later return does not correct them. Each needs a voluntary disclosure if its tax
+/// changes by more than AED 10,000 (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)).
+pub(crate) async fn trued_up_before(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &crate::filings::Settings,
+    p: (Date, Date),
+    only: Option<Uuid>,
+) -> AppResult<Vec<String>> {
+    let Ok(roles) = Roles::of(&ledger::settings(st, ctx).await?.accounts) else { return Ok(Vec::new()) };
+    let lines = crate::bank::facility_lines(st, ctx).await?;
+    let instalments = || lines.iter().filter(|(r, ..)| r.part == "instalment" && only.is_none_or(|id| id == r.id));
+    let settled: Vec<Uuid> = instalments()
+        .filter(|(_, d, _, _, splits)| {
+            (p.0..=p.1).contains(d) && splits.iter().any(|x| x.account == roles.interest && x.note.is_some())
+        })
+        .map(|(r, ..)| r.id)
+        .collect();
+    let mut out: Vec<String> = instalments()
+        .filter(|(r, d, ..)| *d < p.0 && settled.contains(&r.id))
+        .map(|(_, d, ..)| crate::filings::ct_period(s, *d).start.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// What a loan line just matched trued up of earlier Tax Periods (`trued_up_before`), for the match's response.
+pub(crate) async fn match_warnings(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    r: Option<&Ref>,
+    date: Date,
+    splits: &[Split],
+) -> AppResult<Vec<Value>> {
+    // Only `plan`'s true-up gives a facility line's split a note.
+    let Some(r) = r.filter(|r| r.part == "instalment" && splits.iter().any(|x| x.note.is_some())) else {
+        return Ok(Vec::new());
+    };
+    let Some(s) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(Vec::new()) };
+    let p = crate::filings::ct_period(&s, date);
+    let periods = trued_up_before(st, ctx, &s, (p.start, p.end), Some(r.id)).await?;
+    Ok(if periods.is_empty() { Vec::new() } else { vec![json!({ "code": "interest_trued_up", "periods": periods })] })
 }
 
 /// What facilities expect to move, for the bank suggestions: a loan's drawdown and next instalment, a margin to place

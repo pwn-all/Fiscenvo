@@ -2840,7 +2840,7 @@ async fn a_member_taken_out_twice_keeps_its_first_stint() {
     ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
     ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
     let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
-                     "joined_on": { s.clone(): "2025-01-01" } });
+                     "joined_on": { s.clone(): "2025-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
     ceo.ok("PUT", &path, Some(tg)).await;
     ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
     ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
@@ -2889,6 +2889,85 @@ async fn admitted_again(ceo: &mut Browser) -> [String; 5] {
                      "joined_on": { s.clone(): "2026-01-01" }, "pre_grouping_losses": { s.clone(): "250000" } });
     ceo.ok("PUT", &path, Some(tg)).await;
     [p, s, x, gid, report]
+}
+
+/// A company admitted again declares the pre-grouping losses it brings, 0 too (CT Law Art. 42(3)): left out, the Tax Group
+/// is refused rather than starting it from nothing. The app offers its latest figure with where it is from: what the
+/// Subsidiary's first stay left it in the group's 2024 return (100,000), then, once its own 2025 return is filed, the
+/// 250,000 that return carried forward (those 100,000 and its 150,000 loss of 2025). Only an owner of the group and of
+/// the company reads it.
+#[tokio::test]
+async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
+    let Some((mut ceo, _)) = owner("ctg-again-declare").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2024-03-31", "1010", "4000", "100000", &p),
+        ("2024-03-31", "1010", "4000", "200000", &s),
+        ("2025-06-30", "6300", "1010", "150000", &s),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+
+    let hint = format!("{path}/pre-grouping?company={s}&joined_on=2026-01-01");
+    let h = ceo.ok("GET", &hint, None).await;
+    assert_eq!(
+        h,
+        json!({ "admitted_again": true, "amount": "100000.00", "source": "group_return", "period_start": "2024-01-01",
+                "period_end": "2024-12-31" })
+    );
+    let again = |declared: Option<&str>| {
+        let mut tg = json!({ "parent": p, "effective_from": "2024-01-01",
+                             "ownership": { s.clone(): "100", x.clone(): "100" }, "joined_on": { s.clone(): "2026-01-01" } });
+        if let Some(d) = declared {
+            tg["pre_grouping_losses"] = json!({ s.clone(): d });
+        }
+        tg
+    };
+    let (status, err) = ceo.call("PUT", &path, Some(again(None))).await;
+    assert_eq!(
+        (status, err["fields"][format!("tax_group.pre_grouping_losses.{s}")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
+
+    let s25 = format!("/api/companies/{s}/filings/ct/2025-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{s25}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{s25}/approve"), None).await;
+    ceo.ok("POST", &format!("{s25}/mark-filed"), Some(json!({ "reference": "CT-S-25", "filed_at": "2026-06-30" })))
+        .await;
+    let h = ceo.ok("GET", &hint, None).await;
+    assert_eq!(
+        (&h["amount"], &h["source"], &h["period_start"]),
+        (&json!("250000.00"), &json!("own_return"), &json!("2025-01-01")),
+        "{h}"
+    );
+    // A company joining for the first time with no return filed: nothing required, nothing offered.
+    let y = company(&mut ceo, "Falcon Trading LLC", "100678678600003").await;
+    let first = ceo.ok("GET", &format!("{path}/pre-grouping?company={y}"), None).await;
+    assert_eq!((&first["admitted_again"], &first["amount"]), (&json!(false), &Value::Null), "{first}");
+
+    let g = ceo.ok("PUT", &path, Some(again(Some("0")))).await;
+    assert_eq!(g["tax_group"]["pre_grouping_losses"][&s], "0", "{g}");
+
+    let mut other = Browser::new(&ceo.app);
+    other.register("Omar", &format!("ctg-other-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    assert_eq!(other.call("GET", &hint, None).await.0, StatusCode::NOT_FOUND);
+    let theirs = company(&mut other, "Oasis LLC", "100567567500003").await;
+    let (status, _) = ceo.call("GET", &format!("{path}/pre-grouping?company={theirs}"), None).await;
+    assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
 }
 
 /// Admitted again, the Subsidiary's pre-grouping losses are the 250,000 declared then, its own unused Tax Losses on its
@@ -2940,6 +3019,101 @@ async fn a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_
         (Some("250000.00"), Some("250000.00")),
         "{r}"
     );
+}
+
+/// The Falcon group with a June year end from 1 July 2023: the Subsidiary's 300,000 of pre-grouping losses, 200,000 of
+/// them used against its 200,000 in the group's first return, which is filed and then corrected by a disclosure for the
+/// Parent. Taken out after it, the Subsidiary makes `own` on its own, is admitted again from `again` with `declared`,
+/// and earns 400,000 on `income_on`; the group's returns up to its new joining period are marked filed. Returns the
+/// Subsidiary's line in the return of that period as filed and in a disclosure of it for the Parent (`pre_grouping_available`,
+/// `pre_grouping_used`).
+async fn disclosed_after_admitted_again(
+    prefix: &str,
+    own: Option<(&str, &str, &str, &str)>,
+    again: &str,
+    income_on: &str,
+    declared: &str,
+) -> Option<[(rust_decimal::Decimal, rust_decimal::Decimal); 2]> {
+    let (mut ceo, _) = owner(prefix).await?;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    let mut ids = Vec::new();
+    for (name, trn) in [
+        ("Falcon Holding LLC", "100123456700003"),
+        ("Falcon Services LLC", "100345345300003"),
+        ("Falcon Retail LLC", "100456456400003"),
+    ] {
+        let cid = company(&mut ceo, name, trn).await;
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+        ids.push(cid);
+    }
+    let [p, s, x] = [ids[0].clone(), ids[1].clone(), ids[2].clone()];
+    let mut entries = vec![("2024-03-31", "1010", "4000", "100000", &p), ("2024-03-31", "1010", "4000", "200000", &s)];
+    entries.extend(own.map(|(date, debit, credit, amount)| (date, debit, credit, amount, &s)));
+    entries.push((income_on, "1010", "4000", "400000", &s));
+    for (date, debit, credit, amount, cid) in entries {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    let vd = |start: &str, reference: &str| {
+        json!({ "start": start, "rows": [{ "company": p, "amount": "500000" }], "reason": "Sales left out",
+                "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": reference })
+    };
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd("2023-07-01", "VD-G-24"))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): again }, "pre_grouping_losses": { s.clone(): declared } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    for (start, on) in [("2024-07-01", "2025-12-31"), ("2025-07-01", "2026-09-30")] {
+        if start <= again {
+            ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": start, "filed_on": on }))).await;
+        }
+    }
+    let filed = ceo.ok("GET", &format!("{report}?start={again}"), None).await;
+    let seen = ceo.ok("POST", &format!("{report}/disclosures?preview=true"), Some(vd(again, "VD-G-AGAIN"))).await;
+    let of = |lines: &Value| {
+        let l = lines.as_array().unwrap().iter().find(|l| l["company"] == s.as_str()).cloned().unwrap_or_default();
+        let get = |k: &str| l[k].as_str().unwrap_or("-1").parse::<rust_decimal::Decimal>().unwrap();
+        (get("pre_grouping_available"), get("pre_grouping_used"))
+    };
+    Some([of(&filed["members"]), of(&seen["lines"])])
+}
+
+/// A disclosure of the first return of a re-admitted company's new stay starts it from the pre-grouping losses declared
+/// for that stay, its own unused Tax Losses on its new joining day (CT Law Art. 42(3)), as the return as filed did: not
+/// from the 100,000 its first stay left, which it took out (Art. 42(6)) and its own return since used or added to (Art.
+/// 37; MD 301/2024 Art. 7). Losing 150,000 on its own, it comes back with 250,000, all used against its 400,000; earning
+/// 200,000 on its own and using the 100,000 there, it comes back with 0, and uses none again. Admitted again straight
+/// after its first stay, it starts from what was declared then too.
+#[tokio::test]
+async fn a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay() {
+    let cases = [
+        (
+            "ctg-again-lost",
+            Some(("2025-03-31", "6300", "1010", "150000")),
+            "2025-07-01",
+            "2026-03-31",
+            "250000",
+            250_000,
+        ),
+        ("ctg-again-twice", Some(("2025-03-31", "1010", "4000", "200000")), "2025-07-01", "2026-03-31", "0", 0),
+        ("ctg-again-next", None, "2024-07-01", "2025-03-31", "60000", 60_000),
+    ];
+    for (prefix, own, again, income_on, declared, want) in cases {
+        let Some([filed, disclosed]) = disclosed_after_admitted_again(prefix, own, again, income_on, declared).await
+        else {
+            return;
+        };
+        let want = rust_decimal::Decimal::from(want);
+        assert_eq!(filed, (want, want), "{prefix}: as filed");
+        assert_eq!(disclosed, filed, "{prefix}: the disclosure");
+    }
 }
 
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:

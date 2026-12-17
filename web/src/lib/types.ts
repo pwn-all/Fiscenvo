@@ -1210,6 +1210,8 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
 /** Where a return check's references open: purchases, bank lines, earlier VAT, excise or CT periods, journals, items, else
  * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
  * across income accounts, or a document with several lines, is listed once per part. */
+/** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
+export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_loan_interest_trued_up'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
 	const to = (id: string, c = company(id)) =>
@@ -1217,7 +1219,7 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 			? `/c/${c}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports no purchase has
 			: code.startsWith('bank_income')
 				? `/c/${c}/bank?line=${id}`
-				: code.startsWith('correction_') || code === 'ct_filed_return_losses_changed'
+				: code.startsWith('correction_') || PERIOD_CHECKS.includes(code)
 					? `/c/${c}/tax/${code.startsWith('ct_') ? 'ct' : 'vat'}/${id}`
 					: code === 'excise_correction_needs_voluntary_disclosure'
 						? `/c/${c}/tax/excise/${id}`

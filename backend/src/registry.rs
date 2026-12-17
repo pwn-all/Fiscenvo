@@ -103,6 +103,12 @@ pub fn effective_access(tool: &Tool, input: &Value) -> Access {
     if tool.name == "pause_recurring" && (input["paused"] == false || input["paused"] == "false") {
         return Access::Critical;
     }
+    // Closing a loan with the principal it leaves booked against interest is the user's call on the bank's figure.
+    if tool.name == "reconcile_bank_transaction"
+        && input["links"].as_array().is_some_and(|links| links.iter().any(|l| !l["book_gap"].is_null()))
+    {
+        return Access::Critical;
+    }
     tool.access
 }
 
@@ -544,5 +550,20 @@ mod tests {
         assert_eq!(effective_access(tool, &json!({ "name": "Retainer" })), Access::Write);
         assert_eq!(effective_access(tool, &json!({ "auto_issue": true })), Access::Critical);
         assert_eq!(effective_access(tool, &json!({ "auto_send": "true" })), Access::Critical);
+    }
+
+    #[test]
+    fn a_loan_gap_booked_against_interest_is_critical() {
+        let tool = find("reconcile_bank_transaction").unwrap();
+        assert_eq!(tool.access, Access::Write);
+        let link = |extra: Value| {
+            let mut l = json!({ "kind": "facility", "id": "x", "part": "instalment", "payoff": true });
+            l.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({ "transaction_id": "t", "links": [{ "kind": "invoice", "id": "y" }, l] })
+        };
+        assert_eq!(effective_access(tool, &link(json!({}))), Access::Write);
+        for gap in [json!("40000.00"), json!(40000), json!(false), json!("")] {
+            assert_eq!(effective_access(tool, &link(json!({ "book_gap": gap }))), Access::Critical, "{gap}");
+        }
     }
 }
