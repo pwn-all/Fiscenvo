@@ -1423,7 +1423,7 @@ export type CtFigures = {
 /** A loan's final settlement that booked principal the app still showed against interest (docs/FACILITIES.md), with
  * each earlier Tax Period's share (its first day) and the status of each return: the settlement period's (`status`)
  * and each share's. */
-export type TrueUp = { loan: string; name: string; date: string; amount: string; status: FilingStatus; periods: { start: string; amount: string; status: FilingStatus }[] };
+export type TrueUp = { loan: string; name: string; date: string; amount: string; status: FilingStatus; periods: { start: string; amount: string; status: FilingStatus; group?: boolean }[] };
 /** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
  * approved return, a payroll total, for a member without payroll totals). */
 export type CtLine = { key: string; amount: string | null; aed: string | null };

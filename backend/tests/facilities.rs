@@ -1468,8 +1468,7 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
     );
 }
 
-/// The check and the match name the status of each return a true-up concerns, read live: each earlier period's (not
-/// filed yet: corrected before filing; filed: Art. 10(1) of the Executive Regulation of the Tax Procedures Law) and the
+/// The check and the match name the status of each return a true-up concerns, read live: each earlier period's and the
 /// settlement period's own. The 2026 return approved before the settlement is matched still lists the shares under its
 /// check, though the figures it approved hold none, and lists 2025 as filed once it is, without that counting as a
 /// change of what was approved.
@@ -2190,7 +2189,8 @@ async fn settling_model() -> String {
 
 /// Through the assistant, an early payoff that books the principal it leaves against interest is confirmed by the user,
 /// and what the chat keeps of it, its card, names the earlier Tax Periods it trued up with their shares: the 150 left on
-/// 1 January 2026 is all 2025's, whose instalment booked the only interest before it.
+/// 1 January 2026 is all 2025's, whose instalment booked the only interest before it. The card states the rule for a
+/// return submitted to the FTA and for one not submitted yet, whatever the app records of it.
 #[tokio::test]
 async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
     let Some((_, _, mut ceo, base, acc)) = setup_ai("payoff-chat", Some(settling_model().await)).await else { return };
@@ -2225,16 +2225,18 @@ async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
     assert!(
         said.contains(
             "AED 150.00 of principal booked against interest trues up interest these earlier Tax Periods \
-                       deducted: from 2025-01-01 AED 150.00 (return open)"
+                       deducted: from 2025-01-01 AED 150.00 (return not marked filed here)"
         ),
         "{after}"
     );
+    // Both cases, whatever the app records: the return may have been submitted outside it.
     for part in [
         "only where you add it back",
-        "A return not filed yet: correct it before you file it",
-        "neither \\\"Less: other deductions\\\" nor an add-back changes it",
+        "If an earlier return has been submitted to the FTA and correcting it raises",
+        "(Art. 10(1)(b)(2)). If it has not been submitted yet, correct it before you submit it",
+        "(Corporate Tax Law, Art. 30)",
     ] {
         assert!(said.contains(part), "{part}: {after}");
     }
-    assert!(!said.contains("A filed or submitted return"), "{after}");
+    assert!(!said.contains("Tax Group"), "{after}");
 }

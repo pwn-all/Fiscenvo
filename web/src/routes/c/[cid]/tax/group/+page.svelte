@@ -11,7 +11,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import { memberRow, periodLoader, trueUpNotes, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, periodLoader, trueUpNotes, trueUpShare, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -506,7 +506,7 @@
 					{#if report.losses_changed?.length}<div class="alert warn" role="status">{t('tg.losses_changed', { periods: report.losses_changed.map(date).join(', ') })}</div>{/if}
 					{#each report.interest_trued_up ?? [] as x (x.company + x.loan)}
 						<div class="alert warn stack tight" role="status">
-							<span>{t('tg.trued_up', { name: companyName(x.company), amount: money(x.amount), periods: x.periods.map((p) => `${date(p.start)}: ${money(p.amount)} (${tc('fstatus', p.status)})`).join(', ') })}</span>
+							<span>{t('tg.trued_up', { name: companyName(x.company), amount: money(x.amount), periods: x.periods.map((p) => `${date(p.start)}: ${money(p.amount)} (${t(trueUpShare(p))})`).join(', ') })}</span>
 							{#each trueUpNotes([x]) as k (k)}<span>{t(k)}</span>{/each}
 						</div>
 					{/each}
