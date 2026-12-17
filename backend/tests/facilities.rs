@@ -987,6 +987,29 @@ async fn repay(
     b.call("POST", &format!("{base}/bank/transactions/{tx}/match"), Some(json!({ "links": [link] }))).await
 }
 
+/// POSTs `body` to `path` with a new API token of the write scope: JSON-RPC when `path` is the MCP server's.
+async fn with_token(app: &Router, b: &mut Browser, base: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    b.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = b
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Books", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+    let status = res.status();
+    let bytes = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
 /// What a matched line posts: account → amount.
 fn splits(t: &Value) -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
     t["splits"]
@@ -1173,17 +1196,75 @@ async fn a_final_settlement_leaving_principal_is_refused() {
     }
 }
 
-/// Instalments matched at the schedule's split repay less principal than a variable-rate bank's (EIBOR fell: of the
-/// 10,200 of 1 March the bank took 10,150 of principal and 50 of interest, not 10,000 and 200), so its final settlement
-/// leaves 150 of the app's principal. From the last instalment on that is the bank's figure: 9,870 with 20 of interest
-/// on 1 April closes the 30,000 loan and books the 150 against interest, which ends at the 370 the bank charged (Decree-Law
-/// 47/2022 Art. 30). Paid off early, on 1 March with an instalment still to come, the same gap waits for the user's
-/// confirmation, which the bank screen asks with the gap from the candidate's outstanding principal.
+/// The bank's final settlement closes a loan without asking only from 7 days before the last instalment it leaves due:
+/// a bullet loan of 1,000,000 at 5% due on 31 December 2025, prepaid with 420,000 on 30 June (20,000 of it interest)
+/// and marked as the final settlement by mistake, is refused, not closed with the 600,000 the bank still holds taken off
+/// interest expense (Decree-Law 47/2022 Art. 30); so is 1,040,000 (50,000 of interest) on 23 December, 8 days early,
+/// while on 24 December it closes the loan, 7150 ending at the 40,000 the bank charged net of the 10,000 its schedule
+/// had left. An amortising loan's partial prepayment in its last period, before the last instalment is due, is refused
+/// too.
+#[tokio::test]
+async fn a_final_settlement_before_the_last_instalment_is_due_is_refused() {
+    let Some((_, _, mut ceo, base, acc)) = setup("payoff-bullet").await else { return };
+    let bullet = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(
+                json!({ "kind": "loan", "name": "Bullet loan", "bank": "ADCB", "account_id": acc, "amount": "1000000",
+                         "start": "2025-01-01", "expiry": "2025-12-31", "loan": { "rate": "5", "method": "bullet" } }),
+            ),
+        )
+        .await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "01/01/2025;LOAN DRAWDOWN;BD;;1,000,000.00\n30/06/2025;PARTIAL SETTLEMENT;BP;420,000.00;\n\
+         23/12/2025;LOAN SETTLEMENT;BE;1,040,000.00;\n24/12/2025;LOAN SETTLEMENT;BF;1,040,000.00;\n",
+    )
+    .await;
+    take(&mut ceo, &base, &lines["BD"], &bullet, "drawdown").await;
+    for (line, interest) in [("BP", "20000"), ("BE", "50000")] {
+        let (status, err) = repay(&mut ceo, &base, &lines[line], &bullet, Some(interest), true).await;
+        assert_eq!(
+            (status, field(&err, "links")),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("principal_left")),
+            "{line}"
+        );
+        assert_eq!(outstanding(&mut ceo, &base, &bullet).await, dec("1000000"), "{line}");
+    }
+    let (status, t) = repay(&mut ceo, &base, &lines["BF"], &bullet, Some("50000"), true).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(outstanding(&mut ceo, &base, &bullet).await, dec("0"));
+    for (code, want) in [("2610", "0"), ("2620", "0"), ("7150", "40000")] {
+        assert_eq!(balance(&mut ceo, &base, "2025-12-31", code).await, dec(want), "{code}");
+    }
+
+    let rows = [["2026-02-01", "10000", "150"], ["2026-03-01", "10000", "100"], ["2026-04-01", "10000", "50"]];
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, false).await;
+    let csv = "01/02/2026;LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN INSTALMENT;I2;10,100.00;\n\
+               15/03/2026;PARTIAL PREPAYMENT;Q;5,050.00;\n";
+    let lines = statement(&mut ceo, &base, &acc, csv).await;
+    take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
+    take(&mut ceo, &base, &lines["I2"], &loan, "instalment").await;
+    let (status, err) = repay(&mut ceo, &base, &lines["Q"], &loan, Some("50"), true).await;
+    assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("principal_left")), "{err}");
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("10000"));
+}
+
+/// Instalments matched at the schedule's split repay less principal than the bank took (of the 10,200 of 1 March the
+/// bank took 10,150 of principal and 50 of interest, not 10,000 and 200), so its final settlement leaves 150 of the app's
+/// principal. From the last instalment on that is the bank's figure: 9,870 with 20 of interest on 1 April closes the
+/// 30,000 loan and books the 150 against interest, which ends at the 370 the bank charged (Decree-Law 47/2022 Art. 30).
+/// Paid off early, on 1 March with an instalment still to come, the same gap waits for the user's confirmation of that
+/// gap to the fils: the bank screen shows it from the candidate's outstanding principal, and another figure, or a
+/// figure the loan no longer leaves, is asked again (`principal_left`).
 #[tokio::test]
 async fn a_final_settlement_trues_up_interest_the_schedule_split_differently() {
     let rows = [["2026-02-01", "10000", "300"], ["2026-03-01", "10000", "200"], ["2026-04-01", "10000", "100"]];
     let Some((_, _, mut ceo, base, acc)) = setup("payoff-drift").await else { return };
-    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, true).await;
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, false).await;
     let csv = "01/02/2026;LOAN INSTALMENT;I1;10,300.00;\n01/03/2026;LOAN INSTALMENT;I2;10,200.00;\n\
                01/04/2026;LOAN SETTLEMENT;F;9,870.00;\n";
     let lines = statement(&mut ceo, &base, &acc, csv).await;
@@ -1199,8 +1280,8 @@ async fn a_final_settlement_trues_up_interest_the_schedule_split_differently() {
         assert_eq!(balance(&mut ceo, &base, "2026-12-31", code).await, dec(want), "{code}");
     }
 
-    let Some((_, _, mut ceo, base, acc)) = setup("payoff-confirmed").await else { return };
-    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, true).await;
+    let Some((app, _, mut ceo, base, acc)) = setup("payoff-confirmed").await else { return };
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, false).await;
     let csv = "01/02/2026;LOAN INSTALMENT;I1;10,300.00;\n01/03/2026;LOAN SETTLEMENT;P;19,950.00;\n";
     let lines = statement(&mut ceo, &base, &acc, csv).await;
     take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
@@ -1208,12 +1289,47 @@ async fn a_final_settlement_trues_up_interest_the_schedule_split_differently() {
     let offered =
         found.as_array().unwrap().iter().find(|c| c["id"] == loan["id"] && c["part"] == "instalment").cloned();
     assert_eq!(offered.map(|c| dec(c["outstanding"].as_str().unwrap())), Some(dec("20000")), "{found}");
-    let (status, err) = repay(&mut ceo, &base, &lines["P"], &loan, Some("100"), true).await;
-    assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("principal_left")), "{err}");
-    let link = json!({ "kind": "facility", "id": loan["id"], "part": "instalment", "interest": "100", "payoff": true,
-                       "book_gap": true });
     let path = format!("{base}/bank/transactions/{}/match", lines["P"]);
-    ceo.ok("POST", &path, Some(json!({ "links": [link] }))).await;
+    let link = |gap: Value| {
+        json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment", "interest": "100",
+                            "payoff": true, "book_gap": gap }] })
+    };
+    for (gap, code) in [
+        (Value::Null, "principal_left"),
+        (json!("149.99"), "principal_left"),
+        (json!("150.01"), "principal_left"),
+        (json!(true), "invalid_decimal"),
+    ] {
+        let (status, err) = ceo.call("POST", &path, Some(link(gap.clone()))).await;
+        let refused = field(&err, "links").or(field(&err, "book_gap")).or(err["error"].as_str());
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{gap}: {err}");
+        if code == "principal_left" {
+            assert_eq!(refused, Some(code), "{gap}: {err}");
+        }
+        assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("20000"), "{gap}");
+    }
+    // The user's call: an API token needs the full scope, over REST and MCP alike (an assistant asks in the chat).
+    let (status, err) = with_token(&app, &mut ceo, &base, &path, link(json!("150.00"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")), "{err}");
+    let mut args = link(json!("150.00"));
+    args["transaction_id"] = json!(lines["P"]);
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": "reconcile_bank_transaction", "arguments": args } });
+    let (_, res) = with_token(&app, &mut ceo, &base, "/mcp", call).await;
+    assert_eq!(res["result"]["isError"], true, "{res}");
+    assert!(res["result"].to_string().contains("full scope"), "{res}");
+    // The assistant reads the loan's principal outstanding before it asks: the gap is that less the line's principal.
+    let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": { "name": "suggest_bank_matches", "arguments": { "transaction_id": lines["P"] } } });
+    let (_, res) = with_token(&app, &mut ceo, &base, "/mcp", call).await;
+    let loans = &res["result"]["structuredContent"]["loans"];
+    assert_eq!(
+        (loans[0]["id"].as_str(), loans[0]["outstanding"].as_str().map(dec)),
+        (loan["id"].as_str(), Some(dec("20000"))),
+        "{res}"
+    );
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("20000"));
+    ceo.ok("POST", &path, Some(link(json!("150.00")))).await;
     assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("0"));
     for (code, want) in [("2610", "0"), ("2620", "0"), ("7150", "250")] {
         assert_eq!(balance(&mut ceo, &base, "2026-12-31", code).await, dec(want), "{code}");

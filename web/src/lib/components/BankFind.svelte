@@ -51,8 +51,16 @@
 	/** Refused as leaving principal with an instalment still to come: the user may confirm the gap is the bank's figure. */
 	let gapAsked = $state(false);
 	let bookGap = $state(false);
-	/** What the final settlement leaves of the principal the app shows (its principal is the line less its interest). */
-	const gap = $derived(facility?.outstanding && interest.trim() ? Number(facility.outstanding) - Number(line) + Number(decimalInput(interest)) : 0);
+	const facilityId = $derived(facility?.id);
+	// A confirmation holds for the loan, interest and settlement it was given on: any change asks again.
+	$effect(() => {
+		void [facilityId, interest, payoff];
+		gapAsked = false;
+		bookGap = false;
+	});
+	/** What the final settlement leaves of the principal the app shows (its principal is the line less its interest): the
+	 * amount the confirmation shows and sends, which the server books only while it is still the gap. */
+	const gap = $derived(facility?.outstanding && interest.trim() ? sumAmounts([facility.outstanding, `-${line}`, decimalInput(interest)]) : '0.00');
 	const total = $derived(facility ? line : sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
 	// Signed as it moves the bank: less arrived (or more left) than the documents settle is negative.
 	const difference = $derived((Number(line) - Number(total)).toFixed(2));
@@ -94,7 +102,7 @@
 			amount: editable(c) ? decimalInput(amount) : undefined,
 			interest: c.kind === 'facility' && c.part === 'instalment' && interest.trim() ? decimalInput(interest) : undefined,
 			payoff: c.kind === 'facility' && c.part === 'instalment' && payoff ? true : undefined,
-			book_gap: c.kind === 'facility' && c.part === 'instalment' && payoff && gapAsked && bookGap ? true : undefined
+			book_gap: c.kind === 'facility' && c.part === 'instalment' && payoff && gapAsked && bookGap ? gap : undefined
 		}));
 		const off = Number(difference) !== 0;
 		busy = true;
@@ -104,7 +112,16 @@
 		} catch (err) {
 			// Say which allocation is wrong (`links: …`, `difference: …`) rather than only that something is.
 			const fields = fieldErrors(err);
-			if (fields.links === 'principal_left') gapAsked = true;
+			if (fields.links === 'principal_left') {
+				// The gap from the loan's principal as it is now, not as the list was read.
+				await search();
+				for (const k of Object.keys(chosen)) {
+					const now = found?.find((x) => key(x) === k);
+					if (now) chosen[k].c = now;
+				}
+				gapAsked = true;
+				bookGap = false;
+			}
 			const f = Object.values(fields);
 			if (f.length) toast(tc('v', f[0]), 'err');
 			else toastError(err);
@@ -156,8 +173,8 @@
 		{#if facility?.part === 'instalment'}
 			<Field id="bf-interest" label={t('tr.find_interest')} bind:value={interest} optional inputmode="decimal" dir="ltr" hint={t('tr.find_interest_hint')} />
 			<label class="check small"><input type="checkbox" bind:checked={payoff} /><span class="stack tight"><span>{t('tr.find_payoff')}</span><span class="muted">{t('tr.find_payoff_hint')}</span></span></label>
-			{#if payoff && gapAsked && gap > 1}
-				<label class="check small"><input type="checkbox" bind:checked={bookGap} /><span class="stack tight"><span>{t('tr.find_book_gap', { amount: money(gap.toFixed(2)) })}</span><span class="muted">{t('tr.find_book_gap_hint')}</span></span></label>
+			{#if payoff && gapAsked && Number(gap) > 1}
+				<label class="check small"><input type="checkbox" bind:checked={bookGap} /><span class="stack tight"><span>{t('tr.find_book_gap', { amount: money(gap) })}</span><span class="muted">{t('tr.find_book_gap_hint')}</span></span></label>
 			{/if}
 		{/if}
 		{#if Object.keys(chosen).length && Number(difference) !== 0}

@@ -3249,7 +3249,7 @@ impl Candidate {
             part: self.part.map(str::to_string),
             interest: None,
             payoff: false,
-            book_gap: false,
+            book_gap: None,
         };
         let set = self.links.iter().filter_map(|l| {
             Some(LinkIn {
@@ -3327,10 +3327,11 @@ struct LinkIn {
     /// A loan `instalment` that is the bank's final settlement: it repays the loan whatever the app's principal.
     #[serde(default)]
     payoff: bool,
-    /// A `payoff` before the schedule's last instalment that leaves more than AED 1.00 of the app's principal: the user
-    /// confirmed the gap is the bank's own figure, booked against interest (`principal_left` otherwise).
+    /// A `payoff` that leaves more than AED 1.00 of the app's principal while an instalment is still due: the gap the
+    /// user confirmed is the bank's own figure, booked against interest when it is the gap to the fils
+    /// (`principal_left` otherwise).
     #[serde(default)]
-    book_gap: bool,
+    book_gap: Option<Decimal>,
 }
 
 #[derive(Deserialize)]
@@ -3660,7 +3661,7 @@ async fn match_locked(
                 part: None,
                 interest: None,
                 payoff: false,
-                book_gap: false,
+                book_gap: None,
             }));
         }
     }
@@ -5140,6 +5141,10 @@ async fn match_facility(
     by: Option<&str>,
 ) -> AppResult<()> {
     require_open(t)?;
+    // Booking a loan's settlement gap against interest is critical, as in MCP (`registry::effective_access`).
+    if l.book_gap.is_some() {
+        crate::integrations::require_full_scope(&ctx.auth)?;
+    }
     let part = l.part.clone().unwrap_or_default();
     // Two lines for one instalment at once would both pay it; an edit or event of the facility meanwhile would plan on
     // what it no longer is.
@@ -5172,6 +5177,32 @@ async fn match_facility(
         t.data.facility = None;
     }
     done
+}
+
+/// What the user confirms of a match that books what a loan's final settlement leaves of its principal against interest
+/// (`registry::effective_access`): the line, the loan and the amount; `None` when no link does.
+pub(crate) async fn describe_gap(st: &AppState, ctx: &CompanyCtx, input: &Value) -> Option<String> {
+    let mut loans = Vec::new();
+    for l in input["links"].as_array()?.iter().filter(|l| !l["book_gap"].is_null()) {
+        let id = str_arg(l, "id").unwrap_or_default();
+        let name = match id.parse() {
+            Ok(id) => crate::facilities::label(st, ctx, id).await.unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let gap = decimal_arg(&l["book_gap"]).map_or_else(|| l["book_gap"].to_string(), |g| g.to_string());
+        loans.push(format!(
+            "{}: AED {gap} of principal booked against interest",
+            if name.is_empty() { &id } else { &name }
+        ));
+    }
+    if loans.is_empty() {
+        return None;
+    }
+    let line = match str_arg(input, "transaction_id").and_then(|s| s.parse().ok()) {
+        Some(id) => load_tx(st, ctx, id).await.map(|t| format!(" by bank line {} {}", t.date, t.data.amount)).ok(),
+        None => None,
+    };
+    Some(format!("Final settlement of a loan{}. {}", line.unwrap_or_default(), loans.join("; ")))
 }
 
 /// The lines linked to bank facilities (`facilities.rs`): `(facility and part, date, matched at, signed AED, splits)`.
@@ -5234,7 +5265,7 @@ async fn invoice_from_line(
         part: None,
         interest: None,
         payoff: false,
-        book_gap: false,
+        book_gap: None,
     };
     let plan = MatchIn { links: vec![link], difference: None };
     match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
@@ -6018,7 +6049,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "suggest_bank_matches",
-        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, marketplace payouts, with confidence and reasons.",
+        description: "Ranked reconciliation suggestions for one bank line: open invoices for money in, expenses for money out, marketplace payouts, with confidence and reasons. For money out, also `loans`: each open loan on the line's account with its next instalment and the principal outstanding as the app shows it (for a prepayment or a final settlement of another amount).",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "transaction_id": { "type": "string" } }), &["transaction_id"]),
@@ -6041,8 +6072,8 @@ pub const TOOLS: &[Tool] = &[
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
                         "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
                         "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; required unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due, a variable rate's new interest)" },
-                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it; what its split leaves of the principal the app shows (the candidate's outstanding) is booked against interest. Before the schedule's last instalment a gap above AED 1.00 is refused (principal_left): usually an ordinary instalment marked by mistake" },
-                        "book_gap": { "type": "boolean", "description": "with payoff, after principal_left: the user confirmed the bank's final figure, so the gap (outstanding less the line's principal) is booked against interest. Ask first, naming the gap" }
+                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it; what its split leaves of the principal the app shows (the loan's outstanding) is booked against interest. While an instalment is due more than 7 days after the line, a gap above AED 1.00 is refused (principal_left): usually a prepayment or an ordinary instalment marked by mistake" },
+                        "book_gap": { "type": "string", "description": "with payoff, after principal_left: the gap the user confirmed as the bank's final figure, booked against interest: the loan's outstanding (suggest_bank_matches loans) less the line's principal (the line less its interest), to the fils; another figure is refused (principal_left). The user confirms it in the app" }
                     }, "required": ["kind", "id"] } }
                 }),
                 &["transaction_id", "links"],
@@ -6134,7 +6165,17 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut suggestions =
                     suggest(&t.data, (t.id, t.date), (t.account_id, &a.currency, &a.ledger_code), &book);
                 suggestions.truncate(5);
-                Ok((json!({ "transaction": tx_json(&t), "suggestions": suggestions }), None))
+                let loans: Vec<Value> = book
+                    .facilities
+                    .iter()
+                    .filter(|f| t.data.amount < Decimal::ZERO && f.currency == a.currency && f.outstanding.is_some())
+                    .filter(|f| f.code.as_deref().is_none_or(|c| c == a.ledger_code))
+                    .map(|f| {
+                        json!({ "id": f.id, "label": f.label, "next_due": f.date, "next_instalment": f.amount.abs(),
+                                "outstanding": f.outstanding })
+                    })
+                    .collect();
+                Ok((json!({ "transaction": tx_json(&t), "suggestions": suggestions, "loans": loans }), None))
             }
             "reconcile_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
@@ -6158,7 +6199,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                                 }
                             },
                             payoff: l["payoff"].as_bool().unwrap_or(false),
-                            book_gap: l["book_gap"].as_bool().unwrap_or(false),
+                            book_gap: match &l["book_gap"] {
+                                Value::Null => None,
+                                v => {
+                                    Some(decimal_arg(v).ok_or_else(|| AppError::field("book_gap", "invalid_decimal"))?)
+                                }
+                            },
                         })
                     })
                     .collect::<AppResult<_>>()?;

@@ -748,10 +748,13 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 /// The most principal the bank's final settlement may leave of the app's: the rounding of its schedule, AED 1.00.
 const SETTLEMENT_GAP: Decimal = Decimal::ONE;
+/// How many days before an instalment's due date the bank's final settlement may come and still be that instalment,
+/// with no confirmation of what it leaves: a debit brought forward over a weekend or a holiday.
+const PAYOFF_DAYS: i64 = 7;
 
 /// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts;
 /// of a loan instalment, `interest`: the interest the bank's statement shows, `payoff`: the bank's final settlement, and
-/// `book_gap`: the user confirmed what an early one leaves of the principal is the bank's figure.
+/// `book_gap`: what an early one leaves of the principal, which the user confirmed is the bank's figure.
 pub async fn plan(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -759,7 +762,7 @@ pub async fn plan(
     part: &str,
     (date, amount): (Date, Decimal),
     (currency, _code): (&str, &str),
-    (interest, payoff, book_gap): (Option<Decimal>, bool, bool),
+    (interest, payoff, book_gap): (Option<Decimal>, bool, Option<Decimal>),
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
@@ -778,8 +781,8 @@ pub async fn plan(
         _ => false,
     };
     // shortcut: a facility's money moves through dirham accounts; a margin held in dollars would need its own rate.
-    if !fits || currency != "AED" || !PARTS.contains(&part) || ((interest.is_some() || payoff) && part != "instalment")
-    {
+    let loan_only = interest.is_some() || payoff || book_gap.is_some();
+    if !fits || currency != "AED" || !PARTS.contains(&part) || (loan_only && part != "instalment") {
         return Err(invalid("facility_part"));
     }
     let mut m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
@@ -832,17 +835,22 @@ pub async fn plan(
             }
             // What a final settlement's own split leaves of the app's principal is what earlier instalments matched at
             // the schedule's split repaid short of the bank's (a variable rate's): interest charged beyond what was due,
-            // trued up here. While the schedule has instalments after it, that much is more likely one of them marked
-            // by mistake, which would book what the bank still holds as negative interest (Decree-Law 47/2022 Art. 30):
-            // refused unless the user confirms it.
+            // trued up here. While an instalment is still due after the line, that much is more likely a prepayment or
+            // an instalment marked by mistake, which would book what the bank still holds as negative interest
+            // (Decree-Law 47/2022 Art. 30): refused unless the user confirms it. A bank debiting the last instalment a
+            // few days early is not one (`PAYOFF_DAYS`).
             let gap = outstanding - principal;
             let later = || {
+                let after = date.saturating_add(Duration::days(PAYOFF_DAYS));
                 remaining(&f.data, &m)
                     .filter(|(_, p, i)| !(p + i).is_zero())
-                    .skip(1)
-                    .any(|(r, ..)| day(&r.date).is_some_and(|d| d > date))
+                    .any(|(r, ..)| day(&r.date).is_some_and(|d| d > after))
             };
-            if payoff && gap > SETTLEMENT_GAP && !book_gap && later() {
+            // The gap confirmed is the one booked, to the fils: the loan's principal moved since the user saw it, or
+            // another figure, is asked again.
+            if book_gap.is_some_and(|g| g != round2(gap))
+                || (payoff && gap > SETTLEMENT_GAP && book_gap.is_none() && later())
+            {
                 return Err(invalid("principal_left"));
             }
             let mut parts = Vec::new();

@@ -67,15 +67,21 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     comes from instalments matched at the schedule's split when the bank split them otherwise (a variable rate that
     fell: more principal, less interest), so it trues up the interest those instalments overstated; beyond AED 1.00
     the 7150 line says so in its note. Nothing accrues after it.
-  - While the schedule still has an instalment due after the line, a final settlement whose own split (the line less
-    its interest) leaves more than AED 1.00 of the principal is refused (`422 links: principal_left`): it is more
-    likely an ordinary instalment marked by mistake, whose principal the bank still holds, and closing the loan would
-    book that as negative interest, understating the interest expenditure Corporate Tax reads (Decree-Law 47/2022 Art.
-    30). An early payoff whose gap is the bank's own figure is sent again with `book_gap: true`, which the user
-    confirms on the bank screen: it shows the gap from the candidate's `outstanding` (the loan's principal as the app
-    shows it) less the line's principal. From the last instalment on, the gap is booked without asking (tests
-    `a_final_settlement_leaving_principal_is_refused`, `a_final_settlement_trues_up_interest_the_schedule_split_differently`).
-    To keep the gap at zero, type the interest from the statement on each instalment of a variable-rate loan.
+  - While an instalment is due more than **7 days** after the line (`PAYOFF_DAYS`: a bank may debit the last one early,
+    over a weekend or a holiday), a final settlement whose own split (the line less its interest) leaves more than AED
+    1.00 of the principal is refused (`422 links: principal_left`). This covers a bullet loan's single repayment and an
+    amortising loan's last period. It is more likely a prepayment or an ordinary instalment marked by mistake, whose
+    principal the bank still holds, and closing the loan would book that as negative interest, understating the
+    interest expenditure Corporate Tax reads (Decree-Law 47/2022 Art. 30). An early payoff whose gap is the bank's own
+    figure is sent again with that gap, `book_gap: "<amount>"`, which the user confirms on the bank screen: it shows the
+    gap from the candidate's `outstanding` (the loan's principal as the app shows it) less the line's principal. The
+    gap is booked only while it is the gap to the fils; a loan matched or undone meanwhile, or another figure, is refused
+    again (`principal_left`), and the screen asks again with the new gap. `book_gap` is a critical action: the in-app
+    assistant shows a confirmation card naming the loan and the amount, and an API token needs the `full` scope, over
+    REST and MCP alike (`403 insufficient_scope`). From 7 days before the last instalment on, the gap is booked without
+    asking (tests `a_final_settlement_leaving_principal_is_refused`,
+    `a_final_settlement_before_the_last_instalment_is_due_is_refused`,
+    `a_final_settlement_trues_up_interest_the_schedule_split_differently`).
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     its repayments are matched the same way, with the interest the bank charged whenever it differs from the
     schedule.
@@ -185,12 +191,14 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
 interest?, payoff?, book_gap? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`;
 alone; dirham accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is
-exactly the next scheduled instalment; `payoff`: the bank's final settlement of the loan; `book_gap`: confirms the gap of
-an early one, which otherwise leaves at most AED 1.00 of its principal): `422 links: facility_part \| exceeds_facility
-\| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
-out_of_range \| interest_required \| principal_left`. The line is then categorised to the
-accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the
-line takes it back.
+exactly the next scheduled instalment; `payoff`: the bank's final settlement of the loan;
+`book_gap`: the gap of an early one the user confirmed, a decimal string equal to the gap to the fils, which needs the
+`full` scope on an API token): `422 links: facility_part \| exceeds_facility \| exceeds_margin \| exceeds_invocation
+\| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \| out_of_range \| interest_required \|
+principal_left`. The line is then categorised to the accounts above (`splits`) with `facility: { id, part }`, or (a
+charge) matched to the purchase made from it. Undoing the line takes it back. The assistant's `suggest_bank_matches` lists,
+for money out, each open loan's next instalment and `outstanding` principal (`loans`), so it can name the gap before it
+asks.
 
 ## Limits
 
