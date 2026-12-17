@@ -3094,6 +3094,91 @@ async fn a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_
     );
 }
 
+/// The losses a company's own return brings in: (origin year end, amount) of each block.
+fn brought_in(ct: &Value) -> Vec<(String, rust_decimal::Decimal)> {
+    let blocks = ct["ct"]["ct_result"]["losses_brought_in"].as_array().cloned().unwrap_or_default();
+    let amount = |b: &Value| b["amount"].as_str().and_then(|a| a.parse().ok()).unwrap_or_default();
+    blocks.iter().map(|b| (b["origin_end"].as_str().unwrap_or("-").to_string(), amount(b))).collect()
+}
+
+/// Admitted again from 2026 and still in the group, the Subsidiary's 2024, in the group's return marked filed with it,
+/// is the group's (CT Law Art. 40(4)-(5)): its own 2024 return is not approved. Its 2025 between the two stays is its
+/// own, and starts from the 100,000 of pre-grouping losses its first stay left it, dated before that stay (Art.
+/// 42(6)), not from its 2024 worked out again on its own.
+#[tokio::test]
+async fn a_member_admitted_again_and_still_in_keeps_its_first_stay_the_groups() {
+    let Some((mut ceo, _)) = owner("ctg-again-in").await else { return };
+    let [_, s, _, _, _] = admitted_again(&mut ceo).await;
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{}/confirm", own("2024")), Some(json!({ "item": item }))).await;
+    }
+    assert!(has_check(&ceo.ok("GET", &own("2024"), None).await, "ct_tax_group_member"));
+    let (status, err) = ceo.call("POST", &format!("{}/approve", own("2024")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_member")), "{err}");
+    let s25 = ceo.ok("GET", &own("2025"), None).await;
+    assert!(!has_check(&s25, "ct_tax_group_member"), "{}", s25["checks"]);
+    assert_eq!(brought_in(&s25), [("2023-12-31".to_string(), rust_decimal::Decimal::from(100_000))]);
+    assert!(has_check(&ceo.ok("GET", &own("2026"), None).await, "ct_tax_group_member"));
+}
+
+/// With a June year end: in the group's return of the year from July 2023 (filed, using 200,000 of its 300,000 of
+/// pre-grouping losses), on its own the year from July 2024 (a loss of 150,000), admitted again for the year from July
+/// 2025 (filed with it) and taken out again. The year between the stays is its own return's to approve, and it brings in
+/// the 100,000 the first stay left (CT Law Art. 40(4)-(5), 42(6)); both stays stay the group's.
+#[tokio::test]
+async fn a_member_taken_out_again_after_its_second_stay_keeps_the_year_between_its_own() {
+    let Some((mut ceo, _)) = owner("ctg-again-gap").await else { return };
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    let mut ids = Vec::new();
+    for (name, trn) in [
+        ("Falcon Holding LLC", "100123456700003"),
+        ("Falcon Services LLC", "100345345300003"),
+        ("Falcon Retail LLC", "100456456400003"),
+    ] {
+        let cid = company(&mut ceo, name, trn).await;
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+        ids.push(cid);
+    }
+    let [p, s, x] = [ids[0].clone(), ids[1].clone(), ids[2].clone()];
+    for (date, debit, credit, amount, cid) in [
+        ("2024-03-31", "1010", "4000", "100000", &p),
+        ("2024-03-31", "1010", "4000", "200000", &s),
+        ("2025-03-31", "6300", "1010", "150000", &s),
+        ("2026-03-31", "1010", "4000", "400000", &s),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let ownership = json!({ s.clone(): "100", x.clone(): "100" });
+    let filed = |start: &str, on: &str| json!({ "start": start, "filed_on": on });
+    let tg = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": ownership,
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(filed("2023-07-01", "2024-12-31"))).await;
+    let members = |list: Value| json!({ "name": "Falcon", "companies": list });
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(members(json!([p, x])))).await;
+    let again = json!({ "parent": p, "effective_from": "2023-07-01", "ownership": ownership,
+                        "joined_on": { s.clone(): "2025-07-01" }, "pre_grouping_losses": { s.clone(): "250000" } });
+    ceo.ok("PUT", &path, Some(again)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(filed("2025-07-01", "2026-09-30"))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(members(json!([p, x])))).await;
+
+    let own = |start: &str| format!("/api/companies/{s}/filings/ct/{start}");
+    assert!(has_check(&ceo.ok("GET", &own("2023-07-01"), None).await, "ct_tax_group_member"));
+    assert!(has_check(&ceo.ok("GET", &own("2025-07-01"), None).await, "ct_tax_group_member"));
+    let gap = ceo.ok("GET", &own("2024-07-01"), None).await;
+    assert!(!has_check(&gap, "ct_tax_group_member"), "{}", gap["checks"]);
+    assert_eq!(brought_in(&gap), [("2023-06-30".to_string(), rust_decimal::Decimal::from(100_000))]);
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{}/confirm", own("2024-07-01")), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{}/approve", own("2024-07-01")), None).await;
+}
+
 /// The Falcon group with a June year end from 1 July 2023: the Subsidiary's 300,000 of pre-grouping losses, 200,000 of
 /// them used against its 200,000 in the group's first return, which is filed and then corrected by a disclosure for the
 /// Parent. Taken out after it, the Subsidiary makes `own` on its own, is admitted again from `again` with `declared`,
@@ -5178,9 +5263,10 @@ async fn a_true_up_names_the_return_that_covered_each_period() {
     let check = checks.iter().find(|c| c["code"] == "ct_loan_interest_trued_up").unwrap_or_else(|| panic!("{s26}"));
     let t = &check["detail"][0];
     assert_eq!(
-        (&t["status"], &t["periods"]),
+        (&t["status"], &t["group"], &t["periods"]),
         (
             &json!("open"),
+            &json!(true),
             &json!([{ "start": "2024-01-01", "amount": "100.00", "status": "filed", "group": true },
                     { "start": "2025-01-01", "amount": "50.00", "status": "filed" }])
         ),
@@ -5232,9 +5318,10 @@ async fn each_membership_pattern_names_its_return() {
     ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(members(json!([p, x])))).await;
     let t = trued_detail(&mut ceo, &format!("/api/companies/{s}/filings/ct/2026-07-01")).await;
     assert_eq!(
-        (&t["status"], &t["periods"]),
+        (&t["status"], &t["group"], &t["periods"]),
         (
             &json!("open"),
+            &Value::Null,
             &json!([{ "start": "2023-07-01", "amount": "100.00", "status": "filed", "group": true },
                     { "start": "2024-07-01", "amount": "50.00", "status": "open" }])
         ),
@@ -5254,9 +5341,10 @@ async fn each_membership_pattern_names_its_return() {
     ceo.ok("PUT", &format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap()), Some(tg)).await;
     let t = trued_detail(&mut ceo, &format!("/api/companies/{r}/filings/ct/2026-01-01")).await;
     assert_eq!(
-        (&t["status"], &t["periods"]),
+        (&t["status"], &t["group"], &t["periods"]),
         (
             &json!("open"),
+            &json!(true),
             &json!([{ "start": "2024-01-01", "amount": "100.00", "status": "open" },
                     { "start": "2025-01-01", "amount": "50.00", "status": "open", "group": true }])
         ),
@@ -5292,6 +5380,74 @@ async fn a_members_errors_of_earlier_periods_leave_the_group_return_alone() {
     assert_eq!(line(&r, &s, "add_backs").as_deref(), Some("0.00"), "{}", r["members"]);
     let edited = ceo.ok("PUT", &s26, Some(errors(json!([row("Interest overstated in the 2025 instalment")])))).await;
     assert_eq!(edited["ct_errors"][0]["description"], "Interest overstated in the 2025 instalment", "{edited}");
+    // The row is flagged on the member's group-period return, which the group's return does not read; it may not grow.
+    let flagged =
+        |f: &Value| f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_errors_tax_group_period").cloned();
+    let check = flagged(&edited).unwrap_or_else(|| panic!("{}", edited["checks"]));
+    assert_eq!((&check["severity"], &check["refs"]), (&json!("warning"), &json!(["2025-01-01"])), "{check}");
+    let raised = json!([{ "period": "2025-01-01", "increase": "50000.01", "description": "Interest overstated" }]);
+    let (code, body) = ceo.call("PUT", &s26, Some(errors(raised))).await;
+    assert_eq!((code.as_u16(), body["error"].as_str()), (422, Some("tax_group_member")), "{body}");
+    assert!(
+        body["message"].as_str().is_some_and(|m| m.contains("Voluntary Disclosure") && m.contains("10(1)(b)(2)")),
+        "{body}"
+    );
+    let removed = ceo.ok("PUT", &s26, Some(errors(json!([])))).await;
+    assert!(flagged(&removed).is_none(), "{}", removed["checks"]);
+}
+
+/// A row saved before a Tax Group was recorded for its period stays on the company's own return, may be reduced or
+/// removed, but grows neither in amount nor in rows: the group's return covers that period, which the Parent corrects
+/// (Decree-Law 47/2022 Art. 40(4)-(5)). While the return holds it, the error check `ct_errors_tax_group_period` names it
+/// and approval is refused, as the return would tax it; once removed, the return is approved.
+#[tokio::test]
+async fn a_row_saved_before_a_group_covered_its_period_may_only_shrink() {
+    let Some((mut ceo, _)) = owner("ctg-errors-saved").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let s26 = format!("/api/companies/{s}/filings/ct/2026-01-01");
+    let rows = |rows: &[(&str, &str)]| {
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(
+                |(period, increase)| json!({ "period": period, "increase": increase, "description": "Sales left out" }),
+            )
+            .collect();
+        json!({ "adjustments": {}, "ct": {}, "ct_errors": rows })
+    };
+    ceo.ok("PUT", &s26, Some(rows(&[("2025-01-01", "1000")]))).await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg =
+        json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100", x.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let filed = json!({ "start": "2025-01-01", "filed_on": "2026-06-30" });
+    ceo.ok("POST", &format!("/api/groups/{gid}/corporate-tax/filed"), Some(filed)).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+
+    let f = ceo.ok("GET", &s26, None).await;
+    assert!(!has_check(&f, "ct_tax_group_member"), "{}", f["checks"]);
+    let check = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_errors_tax_group_period").cloned();
+    assert_eq!(
+        check.map(|c| (c["severity"].clone(), c["refs"].clone())),
+        Some((json!("error"), json!(["2025-01-01"])))
+    );
+    for grown in [rows(&[("2025-01-01", "1000.01")]), rows(&[("2025-01-01", "1000"), ("2025-01-01", "1")])] {
+        let (code, body) = ceo.call("PUT", &s26, Some(grown)).await;
+        assert_eq!((code.as_u16(), body["error"].as_str()), (422, Some("tax_group_period")), "{body}");
+    }
+    let reduced = ceo.ok("PUT", &s26, Some(rows(&[("2025-01-01", "600")]))).await;
+    let kept = reduced["ct_errors"][0]["increase"].as_str().and_then(|x| x.parse::<rust_decimal::Decimal>().ok());
+    assert_eq!(kept, Some(rust_decimal::Decimal::from(600)), "{reduced}");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{s26}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (code, body) = ceo.call("POST", &format!("{s26}/approve"), None).await;
+    assert_eq!((code.as_u16(), body["error"].as_str()), (409, Some("tax_group_period")), "{body}");
+    assert!(body["message"].as_str().is_some_and(|m| m.contains("2025-01-01") && m.contains("remove them")), "{body}");
+    ceo.ok("PUT", &s26, Some(rows(&[]))).await;
+    ceo.ok("POST", &format!("{s26}/approve"), None).await;
 }
 
 /// A company's own return takes no error of a Tax Period of a Tax Group it was in, nor any while its own period is one:

@@ -93,16 +93,18 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
       Period) gets a share of the gap in proportion to the interest its instalments of the loan booked (Dr 2620 and
       7150), of all the loan's instalments before the settlement. The share of the settlement's own period, and of
       any period before Corporate Tax, stays where it was booked.
-    - **Where it is shown.** The match answers `warnings: [{ code: "interest_trued_up", amount, status, periods: [{
-      start, amount, status, group? }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`), the
-      assistant (its card says it, as that is what a confirmed action keeps) and MCP alike. Each `status` is that of the
-      Corporate Tax return covering the period (`open` while there is none, `in_review`, `approved`, `submitted`,
+    - **Where it is shown.** The match answers `warnings: [{ code: "interest_trued_up", amount, status, group?, periods:
+      [{ start, amount, status, group? }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`),
+      the assistant (its card says it, as that is what a confirmed action keeps) and MCP alike. Each `status` is that of
+      the Corporate Tax return covering the period (`open` while there is none, `in_review`, `approved`, `submitted`,
       `filed`): beside `amount` the settlement period's, in a share its period's. A period in one of the company's stays
-      in a Tax Group is covered by the group's return (`group: true`): `filed` once it is marked filed with the company
-      in it, else `open`, whatever the company's own return of that period says (one approved before the group was
-      recorded included). Its stays are the group returns marked filed with it and its stay now (once it is out, its
-      last one). Any other period, the years between two stays included, is covered by its own return (tests
-      `a_true_up_names_the_return_that_covered_each_period`, `each_membership_pattern_names_its_return`). The Corporate Tax return of the settlement's period
+      in a Tax Group is covered by the group's return (`group: true`, beside `amount` for the settlement period): `filed`
+      once it is marked filed with the company in it, else `open`, whatever the company's own return of that period says
+      (one approved before the group was recorded included). Which return covers a period follows the one rule of
+      [CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups) (`tax_group::covering`): its stays are the group returns marked
+      filed with it and its stay now (once it is out, its last one); any other period, the years between two stays
+      included, is covered by its own return (tests `a_true_up_names_the_return_that_covered_each_period`,
+      `each_membership_pattern_names_its_return`). The Corporate Tax return of the settlement's period
       shows the warning `ct_loan_interest_trued_up` with a link to each earlier period; the check's `detail` lists each
       loan's true-up in the same shape. It is read live on every return, approved and filed ones included, and is not
       part of the figures an approval keeps, so a status changing later is no change to them. A Tax Group's return
@@ -123,21 +125,33 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
         warning says to mark it filed first.
       - Not submitted yet: it is corrected before it is submitted.
 
-      A share of a Tax Group period is in the group's return, which the Parent files, as members do not file returns of
-      their own (Decree-Law 47/2022 Art. 40(4)-(5)); a member's own return refuses the error
-      ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). The group's page has no field for errors of earlier Tax
-      Periods, so the warning says that a correction in the group's later return is made in EmaraTax, and a voluntary
-      disclosure of the group's return is submitted in EmaraTax or prepared on the group's page
-      (`POST /api/groups/:id/corporate-tax/disclosures`) once that return is marked filed here.
-      Wherever a share is added back (on the earlier return, by a voluntary disclosure, or under **Errors of earlier
-      Tax Periods** on the settlement period's return or a later one), the user takes the same amount out of the
-      settlement period's taxable income with the manual adjustment `other_deductions` (**Less: other deductions**),
-      so it is not taxed twice. A share added back nowhere stays taxed in the settlement period. For a Tax Group
-      member the adjustment goes on its own return of the period, which the group's return reads until it is marked
-      filed. When the
-      settlement period's return is approved or submitted here, the warning says to reopen it for the adjustment if it
-      has not been submitted to the FTA, and otherwise to mark it filed here and correct it by a voluntary disclosure
-      (the app discloses a return marked filed). When it is marked filed, or the group's return is, the adjustment no
+      The user takes a share out of the settlement period's taxable income with the manual adjustment `other_deductions`
+      (**Less: other deductions**) only where it is added back, so it is not taxed twice; a share added back nowhere
+      stays taxed in the settlement period. Where it is added back depends on which return covers each period:
+      - A share of the company's own earlier Tax Period, settled in a period of its own: on the earlier return, by a
+        voluntary disclosure, or under **Errors of earlier Tax Periods** on the settlement period's return or a later
+        one.
+      - A share of the company's own earlier Tax Period, settled in a Tax Group period (`group: true` beside
+        `amount`): the company files no return of its own for that period (Decree-Law 47/2022 Art. 40(5)), so neither
+        its own return of it nor the group's takes the error
+        ([CORPORATE-TAX.md](CORPORATE-TAX.md#errors-of-earlier-periods)). Unless a return of its own for an earlier Tax
+        Period that is not due yet can take it (Art. 10(1)(b)(1)), there is no return through which the error can be
+        corrected, and a voluntary disclosure of the return of the share's period is due within 20 Business Days (Art.
+        10(1)(b)(2)); the warning says so, and that the app prepares it once that return is marked filed here.
+      - A share of a Tax Group period: the Parent corrects the group's return, as members do not file returns of their
+        own (Decree-Law 47/2022 Art. 40(4)-(5)), and no return of the company's own takes it. The group's page has no
+        field for errors of earlier Tax Periods, so the app records the correction as a voluntary disclosure of the
+        group's return, prepared on the group's page (`POST /api/groups/:id/corporate-tax/disclosures`) once that return
+        is marked filed here, with the share taken out of the settlement period by **Less: other deductions** on the
+        company's own return of it (in a Tax Group period the member's own return, which the group's return reads
+        until it is marked filed). When the settlement period is one of the same group's, the Parent may instead enter
+        the share under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax and take it
+        out there as a deduction too: the two cancel out, so neither is entered in the app and the group's figures in
+        the app stay equal to the return filed.
+
+      When the settlement period's return is approved or submitted here, the warning says to reopen it for the
+      adjustment if it has not been submitted to the FTA, and otherwise to mark it filed here and correct it by a
+      voluntary disclosure (the app discloses a return marked filed). When it is marked filed, or the group's return is, the adjustment no
       longer reaches it, and the warning says to take the shares out by a voluntary disclosure of that return instead.
     - **Interest limitation.** `other_deductions` and an add-back of income leave net interest expenditure as booked.
       That is lower than the interest incurred by the share in the settlement period, and higher in the earlier one.

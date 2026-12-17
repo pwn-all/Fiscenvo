@@ -921,8 +921,8 @@ fn noted_gap(splits: &[Split], interest: &str) -> Option<Decimal> {
 }
 
 /// A loan's final settlement that booked principal the app still showed against interest (`Ref::trued_up`), with the
-/// share of that amount of each earlier Tax Period and the status of the settlement period's own return
-/// (`filings::ct_status`).
+/// share of that amount of each earlier Tax Period, the status of the return that covers the settlement period
+/// (`filings::ct_status`) and whether that return is a Tax Group's.
 #[derive(Serialize)]
 pub(crate) struct TrueUp {
     pub loan: Uuid,
@@ -930,6 +930,8 @@ pub(crate) struct TrueUp {
     pub date: String,
     pub amount: Decimal,
     pub status: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group: bool,
     pub periods: Vec<Share>,
 }
 
@@ -992,7 +994,8 @@ pub(crate) async fn trued_up(
             }
         }
         let name = label(st, ctx, r.id).await.unwrap_or_default();
-        out.push(TrueUp { loan: r.id, name, date: d.to_string(), amount, status: status(*d).await?.0, periods });
+        let (status, group) = status(*d).await?;
+        out.push(TrueUp { loan: r.id, name, date: d.to_string(), amount, status, group, periods });
     }
     Ok(out)
 }
@@ -1010,16 +1013,25 @@ pub(crate) async fn match_warnings(
         .await?
         .into_iter()
         .filter(|t| !t.periods.is_empty())
-        .map(|t| json!({ "code": "interest_trued_up", "amount": t.amount, "status": t.status, "periods": t.periods }))
+        .map(|t| {
+            let mut w =
+                json!({ "code": "interest_trued_up", "amount": t.amount, "status": t.status, "periods": t.periods });
+            if t.group {
+                w["group"] = json!(true);
+            }
+            w
+        })
         .collect())
 }
 
 /// What a match's true-up warning (`match_warnings`) asks of the user, in English for the assistant's card: each share
 /// with whether its return is marked filed here, as information only (a return may be submitted outside the app);
 /// what Art. 10(1) of the Executive Regulation of the Tax Procedures Law (Cabinet Decision 74/2023 as amended by
-/// 17/2026) asks of an earlier return submitted to the FTA, and that one not submitted yet is corrected first; who
-/// corrects a Tax Group period's share, and where (Decree-Law 47/2022 Art. 40(5)); the settlement period's own return once approved or filed here; and the
-/// interest limitation (Decree-Law 47/2022 Art. 30).
+/// 17/2026) asks of an earlier return submitted to the FTA, and that one not submitted yet is corrected first; where a
+/// share of the company's own earlier Tax Period is added back, which while the settlement period is a Tax Group's is no
+/// return of this period (Decree-Law 47/2022 Art. 40(5)), and who corrects a Tax Group period's share, as the app
+/// records it; the settlement period's return once approved or filed here; and the interest limitation (Art. 30). As
+/// `trueUpNotes` in the web app.
 pub(crate) fn advice(w: &Value) -> String {
     let shares = w["periods"].as_array().map(Vec::as_slice).unwrap_or_default();
     let group = |p: &Value| p["group"] == true;
@@ -1038,29 +1050,44 @@ pub(crate) fn advice(w: &Value) -> String {
     let mut out = format!(
         ". AED {} of principal booked against interest trues up interest these earlier Tax Periods deducted: {}. Take a \
          share out of this period's taxable income with the Corporate Tax adjustment \"Less: other deductions\" only \
-         where you add it back: on an earlier return, by a Voluntary Disclosure, or under \"Errors of earlier Tax \
-         Periods\" on this period's return or a later one. Then it is not taxed twice; a share you add back nowhere \
-         stays taxed in this period. If an earlier return has been submitted to the FTA and correcting it raises its \
-         Payable Tax by \"more than (10,000) ten thousand Dirhams\", \"submit a Voluntary Disclosure within (20) twenty \
-         Business Days from the date when the Taxable Person became aware of the error\" (Executive Regulation of the \
-         Tax Procedures Law, Art. 10(1)(a)). If by an amount \"equal to (10,000) ten thousand Dirhams or less\": \"If \
-         the Taxable Person is obligated to submit a Tax Return to the Authority, correct the error in the Tax Return \
-         that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in \
-         which the error has been discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in the event that there is \
-         no Tax Return through which the error can be corrected according to subparagraph 1 of this Clause\", \"submit \
-         a Voluntary Disclosure within (20) twenty Business Days from the date of becoming aware of the error\" (Art. \
+         where you add it back, as follows; then it is not taxed twice. A share you add back nowhere stays taxed in this \
+         period. If an earlier return has been submitted to the FTA and correcting it raises its Payable Tax by \"more \
+         than (10,000) ten thousand Dirhams\", \"submit a Voluntary Disclosure within (20) twenty Business Days from \
+         the date when the Taxable Person became aware of the error\" (Executive Regulation of the Tax Procedures Law, \
+         Art. 10(1)(a)). If by an amount \"equal to (10,000) ten thousand Dirhams or less\": \"If the Taxable Person is \
+         obligated to submit a Tax Return to the Authority, correct the error in the Tax Return that has not become due \
+         for submission for a previous Tax Period or in the Tax Return for the Tax Period in which the error has been \
+         discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in the event that there is no Tax Return through \
+         which the error can be corrected according to subparagraph 1 of this Clause\", \"submit a Voluntary \
+         Disclosure within (20) twenty Business Days from the date of becoming aware of the error\" (Art. \
          10(1)(b)(2)). To prepare a Voluntary Disclosure in the app, mark that return filed here first. If it has not \
          been submitted yet, correct it before you submit it",
         w["amount"].as_str().unwrap_or(""),
         listed.join(", ")
     );
+    if shares.iter().any(|p| !group(p)) {
+        out += if w["group"] == true {
+            ". This period is a Tax Group's, and the company files no return of its own for it (Corporate Tax Law, Art. \
+             40(5)), so neither this period's return nor the group's takes a share of one of the company's own earlier \
+             Tax Periods. Unless a return of its own for an earlier Tax Period that is not due yet can take it (Art. \
+             10(1)(b)(1)), there is no return through which the error can be corrected, and a Voluntary Disclosure of \
+             the return of the share's period is due within 20 Business Days (Art. 10(1)(b)(2)). To prepare it in the \
+             app, mark that return filed here first"
+        } else {
+            ". Add a share of one of the company's own earlier Tax Periods back on an earlier return, by a Voluntary \
+             Disclosure, or under \"Errors of earlier Tax Periods\" on this period's return or a later one, as the rules \
+             above require"
+        };
+    }
     if shares.iter().any(group) {
-        out += ". A share of a Tax Group period is in the group's return, which the Parent files, as members do not \
-                file returns of their own (Corporate Tax Law, Art. 40(5)); a member's own return does not take it. The \
-                Parent applies the rules above to the group's return: the group's page has no field for errors of \
-                earlier Tax Periods, so a correction in the group's later return is made in EmaraTax, and a Voluntary \
-                Disclosure of the group's return is submitted in EmaraTax or prepared on the group's page once that \
-                return is marked filed here";
+        out += ". A share of a Tax Group period is the group's: the Parent corrects the group's return, as members do \
+                not file returns of their own (Corporate Tax Law, Art. 40(5)), and no return of the company's own takes \
+                it. In the app that is a Voluntary Disclosure of the group's return, prepared on the group's page once \
+                that return is marked filed here, with the share taken out of this period by \"Less: other deductions\" \
+                on the company's own return of it, which in a Tax Group period the group's return reads. If this period \
+                is one of the same group's, the Parent may instead enter the share under \"Errors of earlier Tax \
+                Periods\" in the group's return of this period in EmaraTax and take it out there as a deduction too: the \
+                two cancel out, so neither is entered here and the group's figures here stay equal to that return";
     }
     match w["status"].as_str() {
         Some("filed") => {
@@ -2027,6 +2054,32 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// The card says where each share is added back, by which return covers the settlement period and the share's: a
+    /// company's own earlier period on its own return or a disclosure, or only by a disclosure (or an own return not due
+    /// yet) while the settlement period is a Tax Group's; a group period's by the Parent, which leaves the group's
+    /// figures equal to the return filed.
+    #[test]
+    fn the_card_says_where_each_share_is_added_back() {
+        let card = |group: bool, shares: &[bool]| {
+            let periods: Vec<Value> = shares
+                .iter()
+                .map(|g| json!({ "start": "2025-01-01", "amount": "100.00", "status": "filed", "group": g }))
+                .collect();
+            advice(&json!({ "amount": "100.00", "status": "open", "group": group, "periods": periods }))
+        };
+        let (own, in_group, group_share) = (
+            "on this period's return or a later one",
+            "(Art. 10(1)(b)(2)). To prepare it in the app",
+            "the two cancel out",
+        );
+        let has = |text: &str| [own, in_group, group_share].map(|x| text.contains(x));
+        assert_eq!(has(&card(false, &[false])), [true, false, false]);
+        assert_eq!(has(&card(true, &[false])), [false, true, false]);
+        assert_eq!(has(&card(true, &[false, true])), [false, true, true]);
+        assert_eq!(has(&card(false, &[true])), [false, false, true]);
+        assert!(!card(false, &[false]).contains("Tax Group"));
     }
 
     #[test]
