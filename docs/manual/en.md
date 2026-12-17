@@ -502,8 +502,11 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
    the days left after the settlement. If the month's run already paid days after the last working day, the
-   settlement takes their pay back as an overpayment deduction. Unpaid days typed on that run are counted before
-   the last day (the deduction's note says how many); edit the deduction in the draft if they fell after it. If unused leave changed since you drafted the
+   settlement takes their pay back as an overpayment deduction. Unpaid days dated by an approved timesheet before
+   the last day count before it (the deduction's note says how many). Unpaid days the run cannot date are never
+   deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
+   fallen after the last day. The settlement shows what more was overpaid if they fell before it; add it as a
+   deduction in the draft when they did. If unused leave changed since you drafted the
    settlement, recreate it.
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
@@ -1813,9 +1816,12 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   A line that is exactly the next scheduled instalment is split by the schedule. For anything else (a prepayment, an
   early payoff, less than the instalment, or a variable rate's interest above or below the schedule), type the
   interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
-  principal is left, or when you tick **The bank's final settlement of the loan** with its interest. A final
-  settlement may leave at most AED 1.00 of the principal the app shows (its rounding); if it leaves more, the bank
-  still holds that principal and the match is refused: match it as an ordinary repayment.
+  principal is left, or when you tick **The bank's final settlement of the loan** with its interest. What a final
+  settlement leaves of the principal the app shows is booked against interest: instalments matched at the schedule's
+  split repaid less principal than a variable-rate bank's. With an instalment still to come, a settlement leaving more
+  than AED 1.00 is refused, as it is usually an ordinary instalment ticked by mistake: match it as one. If it really
+  is the bank's early payoff, tick **Book the … of principal it leaves against interest**, which then shows the gap,
+  and match again. To avoid the gap, type the interest from the statement on each instalment of a variable-rate loan.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
@@ -2603,6 +2609,9 @@ What the computation includes:
   percentage and the first day of its FTA-approved membership. Include its unused pre-grouping losses.
   Save these changes together. The new subsidiary enters the calculation from that period onward. Its
   income cannot absorb the Tax Group’s earlier losses. Previously filed returns keep their original members.
+  A company taken out earlier is admitted again the same way: enter the unused losses it has on the first day of its
+  new membership (the losses it took with it when it left the group, less what its own returns have used since, plus
+  any new losses). The group starts from that amount, not from what its earlier membership left.
 
   **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,

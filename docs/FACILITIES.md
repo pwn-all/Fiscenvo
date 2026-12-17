@@ -63,12 +63,19 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   - A repayment **repays the loan** only when the principal it leaves is AED 0.01 or less, or when it is marked as the
     bank's **final settlement** (`payoff: true`, with its `interest`; `interest_required` without it). 2610 and 2620
     then clear, and what the line leaves beyond them goes to 7150: what the bank charged beyond or short of what
-    accrued and, on a final settlement, the principal the app's schedule still showed beyond the bank's, at most
-    AED 1.00, its rounding (IFRS 9 3.3.3). A final settlement whose own split (the line less its interest) leaves more
-    than AED 1.00 of the principal is refused (`422 links: principal_left`): that principal is still owed, and closing
-    the loan would book it as negative interest, understating the interest expenditure Corporate Tax reads (Decree-Law
-    47/2022 Art. 30). Nothing accrues after it. An instalment that leaves principal is never the payoff, whatever it
-    covers (test `a_final_settlement_leaving_principal_is_refused`).
+    accrued and, on a final settlement, the principal the app still showed beyond the bank's (IFRS 9 3.3.3). That gap
+    comes from instalments matched at the schedule's split when the bank split them otherwise (a variable rate that
+    fell: more principal, less interest), so it trues up the interest those instalments overstated; beyond AED 1.00
+    the 7150 line says so in its note. Nothing accrues after it.
+  - While the schedule still has an instalment due after the line, a final settlement whose own split (the line less
+    its interest) leaves more than AED 1.00 of the principal is refused (`422 links: principal_left`): it is more
+    likely an ordinary instalment marked by mistake, whose principal the bank still holds, and closing the loan would
+    book that as negative interest, understating the interest expenditure Corporate Tax reads (Decree-Law 47/2022 Art.
+    30). An early payoff whose gap is the bank's own figure is sent again with `book_gap: true`, which the user
+    confirms on the bank screen: it shows the gap from the candidate's `outstanding` (the loan's principal as the app
+    shows it) less the line's principal. From the last instalment on, the gap is booked without asking (tests
+    `a_final_settlement_leaving_principal_is_refused`, `a_final_settlement_trues_up_interest_the_schedule_split_differently`).
+    To keep the gap at zero, type the interest from the statement on each instalment of a variable-rate loan.
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     its repayments are matched the same way, with the interest the bank charged whenever it differs from the
     schedule.
@@ -176,9 +183,10 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 
 A bank line is matched to a facility with `POST /bank/transactions/:id/match { links: [{ kind: "facility", id, part,
-interest?, payoff? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`; alone; dirham
-accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is exactly the next
-scheduled instalment; `payoff`: the bank's final settlement of the loan, leaving at most AED 1.00 of its principal): `422 links: facility_part \| exceeds_facility
+interest?, payoff?, book_gap? }] }` (`part`: `drawdown`, `instalment`, `margin`, `release`, `charge`, `invocation`;
+alone; dirham accounts; `interest`: an instalment's interest from the bank's statement, required unless the line is
+exactly the next scheduled instalment; `payoff`: the bank's final settlement of the loan; `book_gap`: confirms the gap of
+an early one, which otherwise leaves at most AED 1.00 of its principal): `422 links: facility_part \| exceeds_facility
 \| exceeds_margin \| exceeds_invocation \| loan_repaid \| not_invoked \| closed \| repayment_order \| exceeds_balance \|
 out_of_range \| interest_required \| principal_left`. The line is then categorised to the
 accounts above (`splits`) with `facility: { id, part }`, or (a charge) matched to the purchase made from it. Undoing the

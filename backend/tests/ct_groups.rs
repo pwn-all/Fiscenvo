@@ -2859,6 +2859,89 @@ async fn a_member_taken_out_twice_keeps_its_first_stint() {
     assert_eq!(s26["ct"]["ct_result"]["losses_available"], "0.00", "{}", s26["ct"]["ct_result"]);
 }
 
+/// The Falcon group from 2024 with the Subsidiary's 300,000 of pre-grouping losses, its 2024 return filed (the Subsidiary
+/// using 200,000 against its 200,000 and taking out the 100,000 left, CT Law Art. 42(6)); taken out after 2024, the
+/// Subsidiary loses 150,000 on its own in 2025 and is admitted again from 2026 with the 250,000 it then has, and earns
+/// 400,000 in 2026. Returns the Parent, the Subsidiary, the other member, the consolidation group and the group report's
+/// path.
+async fn admitted_again(ceo: &mut Browser) -> [String; 5] {
+    let p = company(ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(ceo, "Falcon Retail LLC", "100456456400003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2024-03-31", "1010", "4000", "100000", &p),
+        ("2024-03-31", "1010", "4000", "200000", &s),
+        ("2025-06-30", "6300", "1010", "150000", &s),
+        ("2026-03-31", "1010", "4000", "400000", &s),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): "2026-01-01" }, "pre_grouping_losses": { s.clone(): "250000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    [p, s, x, gid, report]
+}
+
+/// Admitted again, the Subsidiary's pre-grouping losses are the 250,000 declared then, its own unused Tax Losses on its
+/// new joining day (CT Law Art. 42(3)): the group's 2026 return uses all of them against its 400,000 (MD 301/2024 Art.
+/// 7(1)), not the 100,000 its first stay left, and the filed 2024 return keeps its figures.
+#[tokio::test]
+async fn a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then() {
+    let Some((mut ceo, _)) = owner("ctg-again").await else { return };
+    let [_, s, _, _, report] = admitted_again(&mut ceo).await;
+    let r26 = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(
+        (line(&r26, &s, "pre_grouping_available"), line(&r26, &s, "pre_grouping_used")),
+        (Some("250000.00".into()), Some("250000.00".into())),
+        "{}",
+        r26["members"]
+    );
+    let r24 = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
+    assert_eq!(
+        (line(&r24, &s, "pre_grouping_available"), line(&r24, &s, "pre_grouping_used")),
+        (Some("300000.00".into()), Some("200000.00".into())),
+        "{}",
+        r24["members"]
+    );
+}
+
+/// Admitted again from 2026 and taken out again before any return of its second stay is filed, the Subsidiary's group
+/// years are 2024 only, and what it takes out is its first stay's 100,000, which arose before that stay, by 31 December
+/// 2023 (CT Law Art. 42(6)): its own 2025 return brings them in, and its own 2026 return has 250,000 against its
+/// 400,000, the 100,000 and its 2025 loss, as declared when it was admitted again. Nothing is lost or used twice.
+#[tokio::test]
+async fn a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses() {
+    let Some((mut ceo, _)) = owner("ctg-again-out").await else { return };
+    let [p, s, x, gid, _] = admitted_again(&mut ceo).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    assert!(has_check(&ceo.ok("GET", &own("2024"), None).await, "ct_tax_group_member"));
+    let s25 = ceo.ok("GET", &own("2025"), None).await;
+    assert!(!has_check(&s25, "ct_tax_group_member"));
+    let brought = &s25["ct"]["ct_result"]["losses_brought_in"];
+    let amount = brought[0]["amount"].as_str().unwrap_or("-").parse::<rust_decimal::Decimal>().ok();
+    assert_eq!(
+        (brought.as_array().map(Vec::len), brought[0]["origin_end"].as_str(), amount),
+        (Some(1), Some("2023-12-31"), Some(rust_decimal::Decimal::from(100_000))),
+        "{brought}"
+    );
+    let r = &ceo.ok("GET", &own("2026"), None).await["ct"]["ct_result"];
+    assert_eq!(
+        (r["losses_available"].as_str(), r["losses_used"].as_str()),
+        (Some("250000.00"), Some("250000.00")),
+        "{r}"
+    );
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.

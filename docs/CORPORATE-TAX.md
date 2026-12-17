@@ -667,7 +667,13 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   again and taken out again counts from the earlier of the two, so its first stay's years stay the group's (test
   `a_member_taken_out_twice_keeps_its_first_stint`); the years between its stays then count as the group's too: approve
   its own returns of them before it leaves the second time. While it is a member again, its group years start from
-  its new joining day. Every change rewrites every record in one
+  its new joining day, and so do its pre-grouping losses: those declared when it was admitted again, its own unused
+  Tax Losses on that day (Art. 42(3)), replace what its earlier stay left, which it took out (Art. 42(6)) and its own
+  returns since used or added to (Art. 37) (test
+  `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`). Taken out again before a return of its
+  later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
+  before that stay began, so its own returns between the stays use it (test
+  `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
   defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
   the group: its own returns keep its group years, and it never becomes a group to work with or writes into the
@@ -776,8 +782,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    member the return was filed with: the screen offers the members of that period's report, one removed since
    included (named from the user's companies when the group no longer names it). A member removed later keeps its pre-grouping balance through the returns filed
    with it, so a disclosure giving it back losses reaches them (test
-   `a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns`); a member that joined after a filed
-   return starts from what was declared for it. The Tax Group, and its consolidation group, is not removed while it has
+   `a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns`); a member that joined, or was admitted
+   again, after a filed return starts from what was declared for it. The Tax Group, and its consolidation group, is not removed while it has
    returns marked filed (`409 tax_group_filed`): take the marks back first; one with a disclosure stays. Nor do its
    dates leave one out: a start after a filed return or an end before one answers `409 tax_group_filed` (test
    `a_tax_groups_dates_keep_its_filed_returns`). Once the group has ended (`effective_to`) and its last return is marked
