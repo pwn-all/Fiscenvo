@@ -1139,6 +1139,43 @@ async fn a_loan_is_repaid_only_by_its_last_principal_or_the_banks_settlement() {
     assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("0"));
 }
 
+/// The bank's final settlement closes a loan only when the bank's own split leaves no more than AED 1.00 of principal
+/// beyond the app's: the 30,000 variable-rate loan (10,000 with 150, 100 and 50 of interest), its first instalment
+/// paid. The ordinary 10,100 of 1 March, its 100 of interest typed and marked as the final settlement, repays 10,000 of
+/// the 20,000 owed: refused, not closed with 10,000 taken off interest expense (Decree-Law 47/2022 Art. 30). The bank's
+/// 10,049 of 1 April with 50 of interest leaves 1.00 of the app's 10,000 and closes it; 10,048.99 leaves 1.01.
+#[tokio::test]
+async fn a_final_settlement_leaving_principal_is_refused() {
+    let Some((_, _, mut ceo, base, acc)) = setup("payoff-short").await else { return };
+    let rows = [["2026-02-01", "10000", "150"], ["2026-03-01", "10000", "100"], ["2026-04-01", "10000", "50"]];
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, true).await;
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "01/02/2026;LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN INSTALMENT;I2;10,100.00;\n\
+         01/04/2026;LOAN SETTLEMENT;OVER;10,048.99;\n01/04/2026;LOAN SETTLEMENT;F;10,049.00;\n",
+    )
+    .await;
+    take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
+    let (status, err) = repay(&mut ceo, &base, &lines["I2"], &loan, Some("100"), true).await;
+    assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("principal_left")), "{err}");
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("20000"));
+    let (status, t) = repay(&mut ceo, &base, &lines["I2"], &loan, Some("100"), false).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("10000"));
+
+    let (status, err) = repay(&mut ceo, &base, &lines["OVER"], &loan, Some("50"), true).await;
+    assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("principal_left")), "{err}");
+    let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("50"), true).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(splits(&t)["2610"], dec("10000"), "{t}");
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("0"));
+    for (code, want) in [("2610", "0"), ("2620", "0"), ("7150", "299")] {
+        assert_eq!(balance(&mut ceo, &base, "2026-12-31", code).await, dec(want), "{code}");
+    }
+}
+
 /// A loan that pays a supplier's bill draws on it like a bank line: AED 8,000 drawn of 10,000 leaves room for a 2,000
 /// bill, not a 5,000 one.
 #[tokio::test]

@@ -744,6 +744,8 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 
 /// A fils: what the app's principal of a loan may differ from the bank's and still be repaid in full.
 const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+/// The most principal the bank's final settlement may leave of the app's: the rounding of its schedule, AED 1.00.
+const SETTLEMENT_GAP: Decimal = Decimal::ONE;
 
 /// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts;
 /// of a loan instalment, `interest`: the interest the bank's statement shows, and `payoff`: the bank's final settlement.
@@ -824,6 +826,11 @@ pub async fn plan(
             let principal = x - interest;
             if principal > outstanding + CENT {
                 return Err(invalid("exceeds_balance"));
+            }
+            // A final settlement whose own split leaves principal is an instalment marked by mistake: closing the loan
+            // would book what the bank still holds as negative interest (Decree-Law 47/2022 Art. 30).
+            if payoff && outstanding - principal > SETTLEMENT_GAP {
+                return Err(invalid("principal_left"));
             }
             let mut parts = Vec::new();
             if payoff || outstanding - principal <= CENT {

@@ -6029,7 +6029,7 @@ pub const TOOLS: &[Tool] = &[
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
                         "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
                         "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; required unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due, a variable rate's new interest)" },
-                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it whatever principal the app still shows" }
+                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it when its split leaves at most AED 1.00 of the principal the app shows (principal_left otherwise)" }
                     }, "required": ["kind", "id"] } }
                 }),
                 &["transaction_id", "links"],
