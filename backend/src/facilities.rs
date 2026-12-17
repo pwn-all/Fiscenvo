@@ -873,7 +873,7 @@ pub async fn plan(
                 let mut trued = post(&roles.interest, x - outstanding - left);
                 if gap > SETTLEMENT_GAP {
                     trued.note = Some(format!(
-                        "Final settlement: AED {} of principal the bank no longer held, booked against interest",
+                        "{TRUED_NOTE}{} of principal the bank no longer held, booked against interest",
                         round2(gap)
                     ));
                     trued_up = Some(round2(gap)); // kept on the line: the 7150 split may net to nothing
@@ -911,6 +911,15 @@ pub async fn plan(
     })
 }
 
+/// `plan`'s note on a final settlement's interest split, before the amount it trued up.
+const TRUED_NOTE: &str = "Final settlement: AED ";
+
+/// What a final settlement matched before its line kept `Ref::trued_up` trued up: the amount in `plan`'s note.
+fn noted_gap(splits: &[Split], interest: &str) -> Option<Decimal> {
+    let noted = |x: &Split| x.note.as_deref()?.strip_prefix(TRUED_NOTE)?.split(' ').next()?.parse().ok();
+    splits.iter().filter(|x| x.account == interest).find_map(noted)
+}
+
 /// A loan's final settlement that booked principal the app still showed against interest (`Ref::trued_up`), with the
 /// share of that amount of each earlier Tax Period.
 #[derive(Serialize)]
@@ -945,9 +954,9 @@ pub(crate) async fn trued_up(
     let Ok(roles) = Roles::of(&ledger::settings(st, ctx).await?.accounts) else { return Ok(Vec::new()) };
     let lines = crate::bank::facility_lines(st, ctx).await?;
     let mut out = Vec::new();
-    for (r, d, ..) in &lines {
+    for (r, d, _, _, splits) in &lines {
         let mine = r.part == "instalment" && (within.0..=within.1).contains(d) && only.is_none_or(|id| id == r.id);
-        let Some(amount) = r.trued_up.filter(|_| mine) else { continue };
+        let Some(amount) = r.trued_up.or_else(|| noted_gap(splits, &roles.interest)).filter(|_| mine) else { continue };
         let own = crate::filings::ct_period(s, *d).start;
         let (mut total, mut by) = (Decimal::ZERO, BTreeMap::<Date, Decimal>::new());
         for (_, on, _, _, splits) in lines.iter().filter(|(e, on, ..)| e.id == r.id && e.part == "instalment" && on < d)
@@ -1939,6 +1948,20 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn a_settlement_matched_before_lines_kept_the_gap_reads_it_from_the_note() {
+        let split = |account: &str, note: Option<&str>| Split {
+            account: account.into(),
+            amount: d("-100"),
+            note: note.map(Into::into),
+            ..Default::default()
+        };
+        let note = format!("{TRUED_NOTE}1500.00 of principal the bank no longer held, booked against interest");
+        assert_eq!(noted_gap(&[split("2610", None), split("7150", Some(&note))], "7150"), Some(d("1500.00")));
+        assert_eq!(noted_gap(&[split("7150", None)], "7150"), None);
+        assert_eq!(noted_gap(&[split("2610", Some(&note))], "7150"), None, "only the interest split's note");
     }
 
     fn loan(
