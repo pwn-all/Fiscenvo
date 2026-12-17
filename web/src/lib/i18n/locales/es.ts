@@ -12781,9 +12781,11 @@ export const es: Record<string, string> = {
   "tr.find_interest": "Intereses de esta cuota de amortización",
   "tr.find_interest_hint": "Tal y como aparece en el extracto bancario. Es necesario a menos que la línea corresponda exactamente a la siguiente cuota programada: un pago anticipado, una amortización anticipada, un importe inferior al adeudado o los nuevos intereses de un tipo variable.",
   "tr.find_payoff": "La liquidación definitiva del préstamo por parte del banco",
-  "tr.find_payoff_hint": "Incluidos los intereses: el préstamo se cierra cuando el saldo pendiente del capital que muestra la aplicación no supera los 1,00 AED.",
+  "tr.find_payoff_hint": "Introduzca también sus intereses. De este modo se cierra el préstamo, y cualquier capital que la aplicación siga mostrando se contabiliza en la partida de intereses. Si aún queda una cuota por pagar, deberá confirmar cualquier importe superior a 1,00 AED.",
   "tr.f_variable": "Tipo de interés variable (vinculado al EIBOR)",
   "tr.f_variable_hint": "El interés del calendario es una estimación: cuando el banco cobre otro importe, introduzca el interés que figure en el extracto al cotejar el pago.",
   "v.interest_required": "No coincide con la próxima cuota programada: introduzca los intereses que figuran en el extracto bancario",
-  "v.principal_left": "Con estos intereses, queda pendiente más de 1,00 AED del capital: no se trata de la liquidación final del préstamo por parte del banco",
+  "v.principal_left": "Aún queda una cuota por pagar y esto deja más de 1,00 AED del capital: conciliela como una cuota ordinaria o confirme la cifra definitiva del banco",
+  "tr.find_book_gap": "Contabilice el {amount} del capital que queda en la cuenta de intereses",
+  "tr.find_book_gap_hint": "Solo cuando el extracto bancario muestra que el préstamo está liquidado: sus cuotas anteriores amortizaron más capital del que correspondía según el desglose del calendario de pagos.",
 };
