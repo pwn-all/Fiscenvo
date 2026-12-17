@@ -22,7 +22,7 @@ ed25519-dalek = { version = "3", default-features = false }
 # Plugins (docs/PLUGINS.md): WebAssembly sandbox without WASI or the built-in HTTP host function.
 extism = { version = "1.42", default-features = false, features = ["wasmtime-default-features"] }
 # The parser Wasmtime already uses: modules are checked before Extism links them (plugins/runtime.rs).
-wasmparser = { version = "0.261", default-features = false, features = ["std"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # Bounds what an outside PDF inflates to before the PDF reader sees it (pdf::embeddable); already in the tree.
 hkdf = "0.13"
