@@ -5188,3 +5188,31 @@ async fn a_true_up_names_the_return_that_covered_each_period() {
     );
 }
 
+/// Errors of the group's earlier Tax Periods entered on a member's own return raise the group's Taxable Income, as the
+/// member's other adjustments there do: the group filed those periods as one Taxable Person (CT Law Art. 40(4), 42(1);
+/// Executive Regulation of the Tax Procedures Law Art. 10(1)(b)(1)). The Subsidiary's 50,000 of the group's 2025 reaches
+/// the group's 2026 return; its 20,000 of 2024, before the group was formed, is its own return's and does not.
+#[tokio::test]
+async fn a_members_errors_of_the_groups_earlier_periods_reach_the_group_return() {
+    let Some((mut ceo, _)) = owner("ctg-errors").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    for (date, amount, cid) in [("2025-03-31", "500000", &p), ("2026-03-31", "300000", &s)] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, "1010", "4000", amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [
+        { "period": "2025-01-01", "increase": "50000", "description": "Interest overstated" },
+        { "period": "2024-01-01", "increase": "20000", "description": "Sales left out" }] });
+    ceo.ok("PUT", &format!("/api/companies/{s}/filings/ct/2026-01-01"), Some(errors)).await;
+    let r = ceo.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    let income = r["result"]["income_before_losses"].as_str().and_then(|x| x.parse::<rust_decimal::Decimal>().ok());
+    assert_eq!(income, Some(rust_decimal::Decimal::from(350_000)), "{}", r["result"]);
+    assert_eq!(line(&r, &s, "add_backs").as_deref(), Some("50000.00"), "{}", r["members"]);
+}
