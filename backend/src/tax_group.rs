@@ -70,16 +70,16 @@ pub(crate) fn filed_with(tg: &TaxGroup) -> impl Iterator<Item = Uuid> + '_ {
         .filter(|c| !c.is_nil())
 }
 
+/// A group return marked filed names `company` among its members, as filed or in a disclosure.
+fn named_in(f: &GroupFiling, company: Uuid) -> bool {
+    f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company)
+}
+
 /// `company`, joining the group on `on`, was in it before: taken out (`left`), or named by a return filed for a period
 /// before that day.
 fn admitted_again(tg: &TaxGroup, company: Uuid, on: &str) -> bool {
     let before = |f: &&GroupFiling| v::parse_date(&f.end).zip(v::parse_date(on)).is_some_and(|(end, on)| end < on);
-    tg.left.contains_key(&company)
-        || tg
-            .filed
-            .iter()
-            .filter(before)
-            .any(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company))
+    tg.left.contains_key(&company) || tg.filed.iter().filter(before).any(|f| named_in(f, company))
 }
 
 /// What `company` keeps of group `g` (`tax_group_records`): the Parent, which files the group's returns (Art. 40(5)), the
@@ -96,8 +96,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     tg.left.retain(|c, _| *c == company);
     tg.pre_grouping_losses.retain(|c, _| *c == company);
     (tg.realisation, tg.realisation_history) = Default::default();
-    tg.filed
-        .retain(|f| f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company));
+    tg.filed.retain(|f| named_in(f, company));
     for f in &mut tg.filed {
         (f.result, f.schedule) = Default::default();
         f.balances.retain(|c, _| *c == company);
@@ -810,8 +809,9 @@ struct PreGroupingQuery {
 /// What to declare as `company`'s pre-grouping losses when it joins on `joined_on` (Art. 42(3)): whether it was in the
 /// group before (then a figure is required, `put_tax_group`), and the latest figure the app has of its unused Tax
 /// Losses before that day, with where it comes from: its own Corporate Tax return marked filed (`own_return`, what it
-/// carried forward as its last submitted disclosure left it), or the group's return of its earlier stay
-/// (`group_return`, what that stay left it, Art. 42(6)), whichever ended later. The user confirms or corrects it.
+/// carried forward as the submitted disclosures left it), never one from before a stay in the group, or the group's
+/// return of its earlier stay (`group_return`, what that stay left it, Art. 42(6)), whichever ended later; none when
+/// that stay's return is not marked filed. The user confirms or corrects it.
 async fn pre_grouping(
     State(st): State<AppState>,
     auth: Auth,
@@ -833,10 +833,21 @@ async fn pre_grouping(
         .filter_map(|f| Some((f, f.latest().1.get(&q.company)?)))
         .filter_map(|(f, amount)| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?, *amount, "group_return")))
         .next_back();
-    let own = filings::ct_losses_left(&st, &m.ctx, on).await?.map(|(p, amount)| (p.start, p.end, amount, "own_return"));
+    // Its own return from before a stay in the group: that stay used or kept those losses (Art. 42(6)).
+    let stays: Vec<Date> = tg
+        .left
+        .get(&q.company)
+        .into_iter()
+        .chain(tg.filed.iter().filter(|f| named_in(f, q.company)).map(|f| &f.start))
+        .filter_map(|d| v::parse_date(d))
+        .collect();
+    let own = filings::ct_losses_left(&st, &m.ctx, on)
+        .await?
+        .filter(|(p, _)| !stays.iter().any(|d| *d > p.end && *d < on))
+        .map(|(p, amount)| (p.start, p.end, amount, "own_return"));
     let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
     Ok(Json(json!({
-        "admitted_again": !g.companies.contains(&q.company) && admitted_again(&tg, q.company, &on.to_string()),
+        "admitted_again": admitted_again(&tg, q.company, &on.to_string()),
         "amount": latest.map(|x| round2(x.2)),
         "source": latest.map(|x| x.3),
         "period_start": latest.map(|x| x.0.to_string()),
@@ -867,10 +878,12 @@ async fn put_tax_group(
         }
     }
     // A company admitted again starts its new stay from its own unused Tax Losses on its new joining day (Art. 42(3)),
-    // not from what its earlier stay left (`replay`): the figure is declared, 0 when it has none, never assumed.
+    // not from what its earlier stay left (`replay`): the figure is declared, 0 when it has none, never assumed. Asked
+    // when the joining day is set or moved; a member already back keeps what it was saved with (none is 0).
     if let Some(old) = &g.tax_group {
         for (id, on) in &tg.joined_on {
-            if admitted_again(old, *id, on) && !tg.pre_grouping_losses.contains_key(id) {
+            let set = old.joined_on.get(id) != Some(on);
+            if set && admitted_again(old, *id, on) && !tg.pre_grouping_losses.contains_key(id) {
                 return Err(AppError::field(format!("tax_group.pre_grouping_losses.{id}"), "required"));
             }
         }

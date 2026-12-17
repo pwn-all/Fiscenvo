@@ -2894,8 +2894,9 @@ async fn admitted_again(ceo: &mut Browser) -> [String; 5] {
 /// A company admitted again declares the pre-grouping losses it brings, 0 too (CT Law Art. 42(3)): left out, the Tax Group
 /// is refused rather than starting it from nothing. The app offers its latest figure with where it is from: what the
 /// Subsidiary's first stay left it in the group's 2024 return (100,000), then, once its own 2025 return is filed, the
-/// 250,000 that return carried forward (those 100,000 and its 150,000 loss of 2025). Only an owner of the group and of
-/// the company reads it.
+/// 250,000 that return carried forward (those 100,000 and its 150,000 loss of 2025). Back in the group, an edit keeps
+/// what it was saved with, none too, until its joining day moves. Only an owner of the group and of the company reads
+/// it.
 #[tokio::test]
 async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
     let Some((mut ceo, _)) = owner("ctg-again-declare").await else { return };
@@ -2961,6 +2962,19 @@ async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
 
     let g = ceo.ok("PUT", &path, Some(again(Some("0")))).await;
     assert_eq!(g["tax_group"]["pre_grouping_losses"][&s], "0", "{g}");
+    // Back, it is edited without a figure, as a group saved before one was asked: its joining day stays, so it keeps
+    // none (0); moving that day asks again.
+    let g = ceo.ok("PUT", &path, Some(again(None))).await;
+    assert!(g["tax_group"]["pre_grouping_losses"].get(&s).is_none(), "{g}");
+    ceo.ok("PUT", &path, Some(again(None))).await;
+    let mut moved = again(None);
+    moved["joined_on"][&s] = json!("2026-02-01");
+    let (status, err) = ceo.call("PUT", &path, Some(moved)).await;
+    assert_eq!(
+        (status, err["fields"][format!("tax_group.pre_grouping_losses.{s}")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
 
     let mut other = Browser::new(&ceo.app);
     other.register("Omar", &format!("ctg-other-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2968,6 +2982,65 @@ async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
     let theirs = company(&mut other, "Oasis LLC", "100567567500003").await;
     let (status, _) = ceo.call("GET", &format!("{path}/pre-grouping?company={theirs}"), None).await;
     assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
+}
+
+/// Files the company's own Corporate Tax return at `ct` on `on`.
+async fn file_own(b: &mut Browser, ct: &str, on: &str) {
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{ct}/approve"), None).await;
+    b.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": format!("CT-{on}"), "filed_at": on }))).await;
+}
+
+/// The pre-grouping figure offered is the company's unused Tax Losses as they stand (CT Law Art. 37, 42(3), 42(6)):
+/// - its own 2024 return, filed with a loss of 300,000, is not offered once it was in the group in 2025 (that stay used
+///   or kept them), while the group's 2025 return is not marked filed: nothing is offered, and a figure is required;
+/// - a company whose own 2024 loss of 100,000 a disclosure raised to 200,000 after its 2025 return (100,000 of income,
+///   75,000 of the loss used) was filed has 125,000 left, not the 25,000 that return carried forward.
+#[tokio::test]
+async fn the_pre_grouping_figure_offered_is_the_one_left_on_joining() {
+    let Some((mut ceo, _)) = owner("ctg-again-offer").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let y = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let x = company(&mut ceo, "Falcon Logistics LLC", "100567567500003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2024-06-30", "6300", "1010", "300000", &s),
+        ("2024-06-30", "6300", "1010", "100000", &y),
+        ("2025-06-30", "1010", "4000", "100000", &y),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    file_own(&mut ceo, &format!("/api/companies/{s}/filings/ct/2024-01-01"), "2025-03-31").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let path = format!("/api/groups/{gid}/tax-group");
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let h = ceo.ok("GET", &format!("{path}/pre-grouping?company={s}&joined_on=2026-01-01"), None).await;
+    assert_eq!((&h["admitted_again"], &h["amount"], &h["source"]), (&json!(true), &Value::Null, &Value::Null), "{h}");
+
+    let (y24, y25) =
+        (format!("/api/companies/{y}/filings/ct/2024-01-01"), format!("/api/companies/{y}/filings/ct/2025-01-01"));
+    file_own(&mut ceo, &y24, "2025-03-31").await;
+    file_own(&mut ceo, &y25, "2026-03-31").await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-100000" }], "reason": "Costs left out",
+                       "aware_on": "2026-04-01" });
+    let vd = ceo.ok("POST", &format!("{y24}/disclosures"), Some(body)).await;
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("/api/companies/{y}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-Y-24", "submitted_on": "2026-04-01" });
+    ceo.ok("POST", &format!("/api/companies/{y}/disclosures/{vid}/submit"), Some(submit)).await;
+    let h = ceo.ok("GET", &format!("{path}/pre-grouping?company={y}&joined_on=2026-01-01"), None).await;
+    assert_eq!(
+        (&h["admitted_again"], &h["amount"], &h["source"], &h["period_start"]),
+        (&json!(false), &json!("125000.00"), &json!("own_return"), &json!("2025-01-01")),
+        "{h}"
+    );
 }
 
 /// Admitted again, the Subsidiary's pre-grouping losses are the 250,000 declared then, its own unused Tax Losses on its

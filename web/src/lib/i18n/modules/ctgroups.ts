@@ -157,7 +157,7 @@ export const en = {
 	'tg.realisation_accounts_hint': 'Separate account codes with commas. Check that they cover the same gains or losses in every member’s accounts.',
 	'tg.pre_grouping_hint': 'Usable only against its own income, before the group’s losses (Ministerial Decision 301/2024).',
 	'tg.pre_grouping_again': 'It was in this Tax Group before: enter its unused Tax Losses on its new joining day, 0 if it has none (Art. 42(3)).',
-	'tg.pre_grouping_from_own': 'Tax Losses carried forward by its own Corporate Tax return as filed ({from} – {to}): {amount}.',
+	'tg.pre_grouping_from_own': 'Tax Losses carried forward by its own Corporate Tax return ({from} – {to}), as filed and any voluntary disclosure corrected them: {amount}.',
 	'tg.pre_grouping_from_group': 'Pre-grouping losses left to it by this Tax Group’s return ({from} – {to}): {amount}.',
 	'tg.add_members': 'Add subsidiaries',
 	'tg.join_hint': 'Select an owned company to add it to this group. Enter the first day of its FTA-approved Tax Period.',

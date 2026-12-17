@@ -2479,8 +2479,9 @@ pub(crate) async fn ct_carried_in(
 }
 
 /// The Tax Losses the company's own latest Corporate Tax return marked filed for a period ending before `before`
-/// carries forward, as its last submitted disclosure left them, with its period: what it would declare as pre-grouping
-/// losses on joining a Tax Group that day (CT Law Art. 42(3)).
+/// carries forward, as the submitted disclosures of it or of an earlier return left them (`ct_carried_with`, as
+/// `ct_carried_in` reads them), with its period: what it would declare as pre-grouping losses on joining a Tax Group
+/// that day (CT Law Art. 37, 42(3)).
 pub(crate) async fn ct_losses_left(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2496,9 +2497,14 @@ pub(crate) async fn ct_losses_left(
     .await?;
     let Some((start, end, due)) = row else { return Ok(None) };
     let p = Period { start, end, due };
-    let filed = load(st, ctx, "ct", p).await?;
     let disclosed = ct_disclosed(st, ctx, None).await?;
-    let figures = disclosed.get(&start).or(filed.data.approved.as_ref().map(|a| &a.figures));
+    if let Some(after) = end.next_day()
+        && let Some(carried) = ct_carried_with(st, ctx, &disclosed, after).await?
+    {
+        return Ok(Some((p, round2(carried.losses.iter().map(|b| b.amount).sum()))));
+    }
+    let filed = load(st, ctx, "ct", p).await?;
+    let figures = filed.data.approved.as_ref().map(|a| &a.figures);
     Ok(figures.and_then(ct_result).map(|r| (p, round2(r.losses_after.iter().map(|b| b.amount).sum()))))
 }
 

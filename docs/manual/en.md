@@ -2615,7 +2615,9 @@ What the computation includes:
   A company taken out earlier is admitted again the same way, and its unused losses on the first day of its new
   membership are required (0 if it has none): the losses it took with it when it left the group, less what its own
   returns have used since, plus any new losses. The app fills in the latest figure it has and says where it is from:
-  its own last Corporate Tax return marked filed, or the group's return of its earlier stay. Check it before saving.
+  its own last Corporate Tax return marked filed, as any voluntary disclosure left it, or the group's return of its
+  earlier stay. While that stay's group return is not marked filed it offers nothing, and you enter the figure. When
+  you change the joining day the figure is filled in again for the new day. Check it before saving.
   The group starts from that amount, not from what its earlier membership left, and so does a voluntary disclosure of
   a return of its new stay.
 
