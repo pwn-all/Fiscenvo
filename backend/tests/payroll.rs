@@ -1850,6 +1850,69 @@ async fn undated_unpaid_days_are_never_deducted_from_a_leaver() {
     assert_eq!(total, Decimal::from(2000), "{ss}");
 }
 
+/// Unpaid days typed on a run beside its approved timesheet have no date either: April's run pays Maya and Omar (6,000
+/// a month) 25 of 30 days, Maya's 5 unpaid days all typed (her timesheet has none), Omar's 2 dated in his timesheet (6–7
+/// April) and 3 typed. Both leave on 20 April. Maya: only the 5 days paid beyond 20 earned come off, 1,000, and the
+/// 1,000 more if her days fell before it is shown. Omar: 18 days earned (20 less his 2 dated), 7 overpaid, 1,400; his 3
+/// typed days, 600 more, are shown (Art. 25(1)(b): a deduction from a leaver's pay needs its basis).
+#[tokio::test]
+async fn undated_unpaid_days_beside_a_timesheet_are_never_deducted_from_a_leaver() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("sheet-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let maya =
+        ceo.ok("POST", &p("employees"), Some(person("Maya", "305", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let omar =
+        ceo.ok("POST", &p("employees"), Some(person("Omar", "306", "IN", "2024-01-01", "4000", "2000", None))).await;
+    let leave = json!({ "employee_id": omar["id"], "kind": "unpaid", "from": "2026-04-06", "to": "2026-04-07" });
+    ceo.ok("POST", &p("attendance/leave"), Some(leave)).await;
+    for e in [&maya, &omar] {
+        let id = e["id"].as_str().unwrap();
+        ceo.ok("POST", &p(&format!("attendance/timesheets/{id}/approve")), Some(json!({ "month": "2026-04" }))).await;
+    }
+    let april = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-04" }))).await;
+    let rid = april["id"].as_str().unwrap();
+    let lines = json!({ "lines": [{ "employee_id": maya["id"], "leave_days": 5 }, { "employee_id": omar["id"], "leave_days": 3 }] });
+    ceo.ok("PUT", &p(&format!("payroll/runs/{rid}")), Some(lines)).await;
+    let april = ceo
+        .ok(
+            "POST",
+            &p(&format!("payroll/runs/{rid}/attendance")),
+            Some(json!({ "employee_ids": [maya["id"], omar["id"]] })),
+        )
+        .await;
+    for e in [&maya, &omar] {
+        let l = line_of(&april, e).1;
+        assert_eq!((l["leave_days"].as_u64(), dec(&l["fixed_paid"])), (Some(5), Decimal::from(5000)), "{l}");
+        assert!(l["attendance"].is_object(), "{l}");
+    }
+    ceo.approve_payroll(&p(&format!("payroll/runs/{rid}"))).await;
+
+    for (e, deducted, days, shown) in [(&maya, 1000, 5, 1000), (&omar, 1400, 7, 600)] {
+        let settle =
+            json!({ "employee_id": e["id"], "last_day": "2026-04-20", "reason": "resignation", "leave_days": "0" });
+        let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
+        let items = ss["lines"][0]["deduction_items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{ss}");
+        assert_eq!(
+            (items[0]["kind"].as_str(), dec(&items[0]["amount"])),
+            (Some("overpayment"), Decimal::from(deducted))
+        );
+        assert_eq!(ss["settlement"]["overpaid_days"], days, "{ss}");
+        assert_eq!(dec(&ss["settlement"]["undated_overpayment"]), Decimal::from(shown), "{ss}");
+    }
+}
+
 /// A temporary contract ending six months in that the worker was kept on past is judged by the service actually given
 /// (Art. 51(1)): joined 1 January 2025, contract end 30 June 2025, last day 31 March 2026, basic 10,000: 455 days,
 /// 10,000 / 30 × 21 × 455 / 365 = 8,726.03; and the months run since accrue the provision.

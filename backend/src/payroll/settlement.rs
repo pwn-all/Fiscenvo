@@ -212,13 +212,14 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
                 let unpaid = |d: &crate::attendance::calc::DayLine| {
                     d.absent || d.leave_pay == Some(crate::attendance::calc::Pay::Unpaid)
                 };
-                let after = sheets
+                let dated = sheets
                     .iter()
                     .filter(|x| a.timesheets.contains(&x.id))
                     .flat_map(|x| &x.data.days)
-                    .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d > last))
+                    .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d <= last))
                     .count();
-                (l.leave_days - u32::try_from(after).unwrap_or(u32::MAX).min(l.leave_days), 0)
+                // Days typed beyond the timesheets' have no date either.
+                (u32::try_from(dated).unwrap_or(u32::MAX).min(l.leave_days), l.leave_days.saturating_sub(a.unpaid_days))
             }
             _ => (0, l.leave_days),
         };

@@ -230,11 +230,14 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   settlement pays; `settlement.overpaid_days` keeps their number. AED 6,000 paid for April, last day 15 April:
   6,000 × 15 / 30 = 3,000 comes off the gratuity. Whatever the settlement cannot cover is a debt to claim otherwise.
   The days earned are those to the last day less the run's unpaid days before it. Approved timesheets date theirs.
-  Unpaid days typed on the run have no date, so only what is overpaid wherever they fell comes off: a deduction from
-  a leaver's pay needs its basis (Art. 25). What more was overpaid had they fallen before the last day is shown on the
-  settlement (`settlement.undated_overpayment`); add it as an `overpayment` deduction when they did. The run paid 25
-  of April's 30 days (5 unpaid days typed on it), last day 20 April: 5 days overpaid either way, 5,000 × 5 / 25 =
-  1,000 comes off, and another 1,000 is shown (unpaid 1–5 April: 15 days earned, 10 overpaid, 2,000 in all).
+  Unpaid days typed on the run, alone or beyond those of the timesheets applied to it, have no date, so only what is
+  overpaid wherever they fell comes off: a deduction from a leaver's pay needs its basis (Art. 25). What more was
+  overpaid had they fallen before the last day is shown on the settlement (`settlement.undated_overpayment`); add it
+  as an `overpayment` deduction when they did. The run paid 25 of April's 30 days (5 unpaid days typed on it), last
+  day 20 April: 5 days overpaid either way, 5,000 × 5 / 25 = 1,000 comes off, and another 1,000 is shown (unpaid 1–5
+  April: 15 days earned, 10 overpaid, 2,000 in all). With 2 of the 5 dated 6–7 April by the timesheet and 3 typed:
+  18 days earned, 7 overpaid, 1,400 comes off and 600 is shown (test
+  `undated_unpaid_days_beside_a_timesheet_are_never_deducted_from_a_leaver`).
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans
