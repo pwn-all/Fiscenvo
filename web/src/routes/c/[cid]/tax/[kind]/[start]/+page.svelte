@@ -24,7 +24,6 @@
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
 	import CtErrors from '#lib/components/CtErrors.svelte';
-	import CtTrueUp from '#lib/components/CtTrueUp.svelte';
 	import {
 		checkLinks,
 		PERIOD_CHECKS,
@@ -683,9 +682,6 @@
 						onanswer={save}
 					/>
 				{/if}
-				{#if f.ct.interest_trued_up}
-					<CtTrueUp {cid} trued={f.ct.interest_trued_up} />
-				{/if}
 				{#if editable || ctErrors.length}
 					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
@@ -706,6 +702,7 @@
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
+								{#if c.code === 'ct_loan_interest_trued_up'}{#each f.ct?.interest_trued_up ?? [] as l (l.loan)}<span class="small">{t('ctx.trued_loan', { name: l.name, date: date(l.date), amount: money(l.amount) })}{' · '}{l.periods.map((p) => `${t('ctx.trued_period', { date: date(p.start) })}: ${money(p.amount)}`).join(', ')}</span>{/each}{/if}
 								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each checkLinks(c.code, c.refs, source) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}

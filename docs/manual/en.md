@@ -1824,12 +1824,13 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   match it as one. If it really is the bank's early payoff, tick **Book the … of principal it leaves against
   interest**, which shows the amount it will book, and match again. Changing the loan, the interest or the tick asks
   again. If the loan had instalments in earlier Tax Periods, the app shows each period's share of that amount, in
-  proportion to the interest its instalments booked: their Corporate Tax returns deducted it. Where correcting a filed
-  return changes its tax by more than AED 10,000, file a voluntary disclosure within 20 business days: on the Corporate
-  Tax return of the settlement's period, under **Loan interest trued up from earlier Tax Periods**, **Prepare a
-  voluntary disclosure** fills in the row with the share and the loan. Once the disclosure is submitted, the settlement period's
-  return takes that amount out of its taxable income and back into interest expenditure, so it is not taxed twice.
-  Anything you do not disclose stays in the settlement's period. A Tax Group's return names a member's true-ups too.
+  proportion to the interest its instalments booked: their Corporate Tax returns deducted it. Where correcting an
+  earlier return raises its tax by more than AED 10,000, submit a voluntary disclosure within 20 business days; up to
+  that, correct it in the return of an earlier Tax Period that is not yet due or in the return of the period you found
+  it in, whichever is earlier. The app changes no tax figure for this: if you correct an earlier period, take the same
+  amount out of the settlement period's taxable income with the adjustment **Less: other deductions**, so it is not
+  taxed twice. The settlement period's Corporate Tax return shows the same warning with each share, and a Tax Group's
+  return names a member's true-ups too.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.

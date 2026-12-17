@@ -122,7 +122,7 @@ export const en = {
 	'vd.ct_interest': 'Interest carried forward',
 	'vd.qfzp': 'Review the income allocation and Free Zone status with your adviser and correct this return in EmaraTax.',
 	'chk.ct_filed_return_interest_changed': 'These returns deducted more interest than an earlier correction leaves available. Check whether each needs a disclosure.',
-	'chk.ct_loan_interest_trued_up': 'A loan’s final settlement in this period corrected interest that its instalments in these earlier Tax Periods overstated (Art. 30). For a filed return whose tax changes by more than AED 10,000, a voluntary disclosure naming the loan is due (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)); this return then takes that share back out.',
+	'chk.ct_loan_interest_trued_up': 'A loan’s final settlement in this period corrected interest that its instalments in these earlier Tax Periods overstated, which their returns deducted (Art. 30). Each period’s share is listed below. If correcting an earlier return raises its Payable Tax by more than AED 10,000, submit a Voluntary Disclosure within 20 Business Days of becoming aware of the error (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)). If by AED 10,000 or less, correct it “in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier” (Art. 10(1)(b)(1)). If you correct an earlier period, take the same amount out of this period’s taxable income with the adjustment “Less: other deductions”, so it is not taxed twice.',
 	'vd.rows_hint': 'What each box changes by: the net amount (Excise: value; Corporate Tax: taxable income) and its tax.',
 	'vd.box': 'Box',
 	'vd.amount': 'Amount',
@@ -273,8 +273,6 @@ export const en = {
 	'vd.assessment_record': 'Record the assessment',
 	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
 	'vd.penalty_on': 'Penalty for a submission on {date}',
-	'vd.trued_row': 'This row adds back interest that a later final settlement of this loan corrected. The return of that settlement’s period takes the same amount back out.',
-	'err.true_up_filed': 'The Corporate Tax return of the period the loan was settled in is already approved or filed, so it cannot take this amount out. Correct that return by a disclosure as well, or remove the loan from the row.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -397,7 +395,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.ct_interest': 'الفائدة المرحّلة',
 	'vd.qfzp': 'راجع توزيع الدخل وحالة المنطقة الحرة مع مستشارك وقم بتصحيح هذه الإقرار الضريبي في EmaraTax.',
 	'chk.ct_filed_return_interest_changed': 'هذه الإقرارات خصمت فوائد أكثر مما هو متاح بعد التصحيح السابق. تحقق مما إذا كان كل منها يحتاج إلى إفصاح.',
-	'chk.ct_loan_interest_trued_up': 'أدت التسوية النهائية للقرض في هذه الفترة إلى تصحيح الفائدة التي كانت أقساطه في الفترات الضريبية السابقة قد بالغت في تقديرها (المادة 30). بالنسبة للإقرار المقدم الذي تتغير قيمة الضريبة فيه بأكثر من 10,000 درهم إماراتي، يجب تقديم إفصاح طوعي يحدد القرض المعني (اللائحة التنفيذية لقانون الإجراءات الضريبية، المادة 10(1)(أ))؛ ثم يقوم هذا الإقرار باستبعاد تلك الحصة.',
+	'chk.ct_loan_interest_trued_up': 'A loan’s final settlement in this period corrected interest that its instalments in these earlier Tax Periods overstated, which their returns deducted (Art. 30). Each period’s share is listed below. If correcting an earlier return raises its Payable Tax by more than AED 10,000, submit a Voluntary Disclosure within 20 Business Days of becoming aware of the error (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)). If by AED 10,000 or less, correct it “in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier” (Art. 10(1)(b)(1)). If you correct an earlier period, take the same amount out of this period’s taxable income with the adjustment “Less: other deductions”, so it is not taxed twice.',
 	'vd.rows_hint': 'ما الذي يتغير عند تحديد كل خانة: المبلغ الصافي (الضريبة الانتقائية: القيمة؛ ضريبة الشركات: الدخل الخاضع للضريبة) والضريبة المطبقة عليه.',
 	'vd.box': 'مربع',
 	'vd.amount': 'المبلغ',
@@ -548,6 +546,4 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.assessment_record': 'تسجيل التقييم',
 	'vd.assessment_record_hint': 'تم تقدير الغرامة عند تقديم الطلب. بمجرد استلام التقييم الضريبي من هيئة الضرائب (FTA)، قم بتسجيل تاريخه: يتم قيد باقي مبلغ الغرامة اليوم.',
 	'vd.penalty_on': 'عقوبة الإرسال على {date}',
-	'vd.trued_row': 'يُعيد هذا الصف إضافة الفائدة التي تم تصحيحها في التسوية النهائية اللاحقة لهذا القرض. ويُخصم المبلغ نفسه مرة أخرى في الإقرار الضريبي الخاص بفترة تلك التسوية.',
-	'err.true_up_filed': 'لقد تمت الموافقة على الإقرار الضريبي للشركات الخاص بالفترة التي تم فيها سداد القرض أو تم تقديمه بالفعل، لذا لا يمكن خصم هذا المبلغ منه. قم بتصحيح هذا الإقرار عن طريق الإفصاح أيضًا، أو احذف القرض من الصف.'
 };

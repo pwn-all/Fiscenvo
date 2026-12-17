@@ -1422,12 +1422,8 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
         check.map(|c| (c["severity"].clone(), c["refs"].clone())),
         Some((json!("warning"), json!(["2025-01-01"])))
     );
-    let shares = &ct["ct"]["interest_trued_up"]["loans"][0];
-    assert_eq!(
-        (&shares["amount"], &shares["periods"][0]["amount"], &shares["periods"][0]["status"]),
-        (&json!("150.00"), &json!("100.00"), &json!("open")),
-        "{shares}"
-    );
+    let shares = &ct["ct"]["interest_trued_up"][0];
+    assert_eq!((&shares["amount"], &shares["periods"]), (&warned[0]["amount"], &warned[0]["periods"]), "{shares}");
     let ct = ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
     assert!(!ct["checks"].as_array().unwrap().iter().any(|c| c["code"] == "ct_loan_interest_trued_up"), "{ct}");
 
@@ -1467,55 +1463,20 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
     assert_eq!(t["warnings"][0]["periods"], json!([{ "start": "2024-01-01", "amount": "50.00" }]), "{t}");
 }
 
-/// What a disclosure moves back is taken out of the settlement's period, and only that (Decree-Law 47/2022 Art. 20, 30):
-/// undisclosed, the 2026 return keeps the whole true-up of the loan above (Executive Regulation of the Tax Procedures
-/// Law, Art. 10(1)(b)); once a voluntary disclosure of the filed 2025 return adds the 100 on a row naming the loan
-/// (Art. 10(1)(a)), the 2026 return takes 100 out of its taxable income and adds it back to interest expenditure, so the
-/// same interest is not taxed twice. Such a row raises taxable income, in a period the true-up has a share of; once the
-/// 2026 return is approved, it can no longer take the amount out, and the row is refused.
+/// The true-up is a warning: the app changes no Corporate Tax figure for it. The 2026 return's own computation (income,
+/// interest, other deductions) is the same before and after a voluntary disclosure of the filed 2025 return adds that
+/// year's share back (a row naming the loan is just a row); taking the share out of 2026 is the user's own adjustment.
 #[tokio::test]
-async fn a_disclosed_true_up_comes_out_of_the_settlement_period() {
-    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-disclosed", true).await else { return };
+async fn a_true_up_warning_leaves_the_ct_computation_alone() {
+    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-alone", true).await else { return };
     let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("30"), true).await;
     assert_eq!(status, StatusCode::OK, "{t}");
     let (ct25, ct26) = (format!("{base}/filings/ct/2025-01-01"), format!("{base}/filings/ct/2026-01-01"));
-    let figures = |f: &Value| {
-        let d = |v: &Value| dec(v.as_str().unwrap_or("0"));
-        (
-            d(&f["ct"]["income_before_losses"]),
-            d(&f["ct"]["interest"]["expense"]),
-            d(&f["ct"]["interest_trued_up"]["excluded"]),
-        )
-    };
     let before = ceo.ok("GET", &ct26, None).await;
-    assert_eq!(
-        before["ct"]["interest_trued_up"]["loans"][0]["periods"][0],
-        json!({ "start": "2025-01-01", "amount": "100.00", "status": "filed", "tax_impact": "0.00", "disclosed": "0.00" })
-    );
-    let (income, interest, excluded) = figures(&before);
-    assert_eq!(excluded, dec("0"));
-
-    let row = |r: Value| json!({ "rows": [r], "reason": "The bank charged less interest", "aware_on": "2026-02-02" });
-    let other = uuid::Uuid::now_v7().to_string();
-    for (r, why) in [
-        (json!({ "box": "taxable_income", "amount": "-100", "loan": loan["id"] }), "lowers income"),
-        (json!({ "box": "revenue", "amount": "100", "loan": loan["id"] }), "revenue"),
-        (json!({ "box": "taxable_income", "amount": "100", "loan": other }), "no such true-up"),
-    ] {
-        let (status, err) = ceo.call("POST", &format!("{ct25}/disclosures"), Some(row(r))).await;
-        assert_eq!(
-            (status, field(&err, "rows.0.loan")),
-            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
-            "{why}: {err}"
-        );
-    }
-    let vd = ceo
-        .ok(
-            "POST",
-            &format!("{ct25}/disclosures"),
-            Some(row(json!({ "box": "taxable_income", "amount": "100", "loan": loan["id"] }))),
-        )
-        .await;
+    assert_eq!(dec(before["ct"]["other_deductions"].as_str().unwrap_or("0")), dec("0"), "{}", before["ct"]);
+    let row = json!({ "box": "taxable_income", "amount": "100", "loan": loan["id"] });
+    let vd = json!({ "rows": [row], "reason": "The bank charged less interest", "aware_on": "2026-02-02" });
+    let vd = ceo.ok("POST", &format!("{ct25}/disclosures"), Some(vd)).await;
     let vid = vd["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
     ceo.ok(
@@ -1524,22 +1485,20 @@ async fn a_disclosed_true_up_comes_out_of_the_settlement_period() {
         Some(json!({ "reference": "VD-25", "submitted_on": "2026-02-03" })),
     )
     .await;
+    // The disclosure only lowers the 2025 loss 2026 brings in, as any disclosure would.
+    let own = |f: &Value| {
+        let keys = ["accounting_profit", "other_deductions", "interest", "income_before_losses"];
+        keys.map(|k| f["ct"][k].clone())
+    };
     let after = ceo.ok("GET", &ct26, None).await;
-    assert_eq!(
-        figures(&after),
-        (income - dec("100"), interest + dec("100"), dec("100")),
+    assert_eq!(own(&after), own(&before));
+    assert!(
+        before["ct"]["interest"].is_object() && before["ct"]["income_before_losses"].is_string(),
         "{}",
-        after["ct"]["interest_trued_up"]
+        before["ct"]
     );
-    assert_eq!(after["ct"]["interest_trued_up"]["loans"][0]["periods"][0]["disclosed"], "100.00");
-
-    for item in fiscenvo::filings::CT_CHECKLIST {
-        ceo.ok("POST", &format!("{ct26}/confirm"), Some(json!({ "item": item }))).await;
-    }
-    ceo.ok("POST", &format!("{ct26}/approve"), None).await;
-    let r = json!({ "box": "taxable_income", "amount": "1", "loan": loan["id"] });
-    let (status, err) = ceo.call("POST", &format!("{ct25}/disclosures"), Some(row(r))).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("true_up_filed")), "{err}");
+    assert_eq!(after["ct"]["interest_trued_up"][0]["periods"], json!([{ "start": "2025-01-01", "amount": "100.00" }]));
+    assert_eq!(vd["rows"][0].get("loan"), None, "{vd}");
 }
 
 /// A loan that pays a supplier's bill draws on it like a bank line: AED 8,000 drawn of 10,000 leaves room for a 2,000
@@ -2217,4 +2176,5 @@ async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
         ),
         "{after}"
     );
+    assert!(said.contains("take the same amount out of this period's taxable income"), "{after}");
 }

@@ -2386,90 +2386,6 @@ pub(crate) fn ct_applies(s: &Settings, start: Date) -> bool {
     start >= corporate_tax::sbr_window().0 && s.ct_started(start)
 }
 
-/// What submitted Corporate Tax disclosures of each period added on rows naming a loan (`disclosures::Row::loan`): the
-/// share of its final settlement's true-up they moved back to that period. Loan → period → amount.
-async fn trued_up_disclosed(st: &AppState, ctx: &CompanyCtx) -> AppResult<BTreeMap<Uuid, BTreeMap<Date, Decimal>>> {
-    let mut out: BTreeMap<Uuid, BTreeMap<Date, Decimal>> = BTreeMap::new();
-    for d in
-        crate::disclosures::load_all(st, ctx).await?.into_iter().filter(|d| d.kind == "ct" && d.status == "submitted")
-    {
-        for r in &d.data.rows {
-            if let Some(loan) = r.loan {
-                *out.entry(loan).or_default().entry(d.period_start).or_default() += r.amount;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// What the return of a period takes out of its taxable income for the loans whose final settlement in it trued up
-/// interest (`facilities::trued_up`): what submitted disclosures of earlier returns added for each (`disclosed`), at most
-/// its true-up. Those disclosures put the interest back where it was overstated; left here too, it would be taxed twice
-/// (Decree-Law 47/2022 Art. 20, 30). Undisclosed, the true-up stays in this period.
-fn trued_up_excluded(
-    trued: &[crate::facilities::TrueUp],
-    disclosed: &BTreeMap<Uuid, BTreeMap<Date, Decimal>>,
-) -> Decimal {
-    trued
-        .iter()
-        .map(|t| t.amount.min(disclosed.get(&t.loan).map_or(Decimal::ZERO, |by| by.values().copied().sum())))
-        .sum()
-}
-
-/// `trued_up_excluded` of the period `within`, read from the books and the disclosures: the `interest_trued_up`
-/// adjustment its computation applies (`corporate_tax::basis_figures`).
-pub(crate) async fn trued_up_exclusion(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    s: &Settings,
-    within: (Date, Date),
-) -> AppResult<Decimal> {
-    let disclosed = trued_up_disclosed(st, ctx).await?;
-    if disclosed.is_empty() {
-        return Ok(Decimal::ZERO);
-    }
-    Ok(trued_up_excluded(&crate::facilities::trued_up(st, ctx, s, within, None).await?, &disclosed))
-}
-
-/// The true-ups of a return's period as it shows them: of each earlier period's share, that period's return status,
-/// the tax the share adds to it while filed and not disclosed (`ct_error_impact`, the test of Executive Regulation of
-/// the Tax Procedures Law Art. 10(1)), and what disclosures naming the loan added there.
-// shortcut: a share of an earlier period whose return is not filed yet stays in the settlement's period; moving it into
-// that return needs it to add the share back and record it, when asked for.
-async fn trued_up_view(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    s: &Settings,
-    trued: &[crate::facilities::TrueUp],
-    disclosed: &BTreeMap<Uuid, BTreeMap<Date, Decimal>>,
-    corrected: &BTreeMap<Date, Value>,
-) -> AppResult<Value> {
-    let mut loans = Vec::new();
-    for t in trued.iter().filter(|t| !t.periods.is_empty()) {
-        let by = disclosed.get(&t.loan);
-        let mut periods = Vec::new();
-        for p in &t.periods {
-            let Some(start) = v::parse_date(&p.start) else { continue };
-            let q = ct_period(s, start);
-            let past = load(st, ctx, "ct", q).await?;
-            let done = by.and_then(|b| b.get(&start)).copied().unwrap_or_default();
-            let figures = corrected.get(&start).cloned().or_else(|| ct_working_copy("ct", &past.data));
-            let impact = match figures {
-                Some(f) if past.status == "filed" && done.is_zero() => {
-                    Some(ct_error_impact(st, ctx, q, &f, p.amount).await?)
-                }
-                _ => None,
-            };
-            periods.push(json!({ "start": p.start, "amount": p.amount, "status": past.status, "tax_impact": impact,
-                                 "disclosed": round2(done) }));
-        }
-        let all: Decimal = by.map_or(Decimal::ZERO, |b| b.values().copied().sum());
-        loans.push(json!({ "loan": t.loan, "name": t.name, "date": t.date, "amount": t.amount,
-                           "excluded": round2(t.amount.min(all)), "periods": periods }));
-    }
-    Ok(json!({ "loans": loans }))
-}
-
 /// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular
 /// year holding the day before a short first period overlaps it and is not one; a natural person's are calendar years).
 fn earlier_periods(s: &Settings, profile: &corporate_tax::Profile, before: Date) -> Vec<Period> {
@@ -2836,10 +2752,6 @@ async fn ct_replay(
                 if !errors.is_zero() {
                     adj.insert("prior_period_errors".into(), errors);
                 }
-                let trued = trued_up_exclusion(st, ctx, s, (q.start, q.end)).await?;
-                if !trued.is_zero() {
-                    adj.insert("interest_trued_up".into(), trued);
-                }
                 let documents = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
                 transfer_pricing_of(profile, &documents, &past.data, &mut adj);
                 let (mut input, _) = corporate_tax::period_input(
@@ -2980,14 +2892,6 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         adjustments.insert("prior_period_errors".into(), errors_total);
     }
 
-    // Loans whose final settlement here trued up interest of earlier periods: what disclosures moved back there comes out.
-    let trued = crate::facilities::trued_up(st, ctx, &s, (f.period.start, f.period.end), None).await?;
-    let disclosed = trued_up_disclosed(st, ctx).await?;
-    let excluded = trued_up_excluded(&trued, &disclosed);
-    if !excluded.is_zero() {
-        adjustments.insert("interest_trued_up".into(), excluded);
-    }
-
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
     // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its downward ones once the FTA approved them.
     let (tp, connected_excess_dropped, ambiguous) = transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
@@ -3066,6 +2970,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
+    // Loans whose final settlement here trued up interest of earlier periods: shown, never adjusted by the app.
+    let trued: Vec<_> = crate::facilities::trued_up(st, ctx, &s, (f.period.start, f.period.end), None)
+        .await?
+        .into_iter()
+        .filter(|t| !t.periods.is_empty())
+        .collect();
     let mut earlier: Vec<String> = trued.iter().flat_map(|t| t.periods.iter().map(|p| p.start.clone())).collect();
     earlier.sort();
     earlier.dedup();
@@ -3274,9 +3184,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if !errors.is_empty() {
         figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
     }
-    if trued.iter().any(|t| !t.periods.is_empty()) {
-        figures["interest_trued_up"] = trued_up_view(st, ctx, &s, &trued, &disclosed, &corrected).await?;
-        figures["interest_trued_up"]["excluded"] = json!(round2(excluded));
+    if !trued.is_empty() {
+        figures["interest_trued_up"] = json!(trued);
     }
     for (key, amount) in [("transfer_pricing", ab.transfer_pricing), ("exempt_income_costs", ab.exempt_income_costs)] {
         if !amount.is_zero() {
@@ -3598,17 +3507,7 @@ pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) ->
     Ok(out)
 }
 
-/// The status of the return of `kind` starting `start`; `None` while it has none stored (open).
-pub(crate) async fn status_of(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Date) -> AppResult<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT status FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
-        .bind(ctx.id)
-        .bind(kind)
-        .bind(start)
-        .fetch_optional(&st.db)
-        .await?)
-}
-
-pub(crate) async fn require_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+async fn require_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
     settings(&st.db, ctx.id)
         .await?
         .ok_or_else(|| AppError::conflict("tax_settings_missing", "Set up the tax calendar first"))
