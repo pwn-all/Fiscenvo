@@ -2914,6 +2914,34 @@ async fn a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_th
     );
 }
 
+/// Admitted again from 2026 and taken out again before any return of its second stay is filed, the Subsidiary's group
+/// years are 2024 only, and what it takes out is its first stay's 100,000, which arose before that stay, by 31 December
+/// 2023 (CT Law Art. 42(6)): its own 2025 return brings them in, and its own 2026 return has 250,000 against its
+/// 400,000, the 100,000 and its 2025 loss, as declared when it was admitted again. Nothing is lost or used twice.
+#[tokio::test]
+async fn a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses() {
+    let Some((mut ceo, _)) = owner("ctg-again-out").await else { return };
+    let [p, s, x, gid, _] = admitted_again(&mut ceo).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    assert!(has_check(&ceo.ok("GET", &own("2024"), None).await, "ct_tax_group_member"));
+    let s25 = ceo.ok("GET", &own("2025"), None).await;
+    assert!(!has_check(&s25, "ct_tax_group_member"));
+    let brought = &s25["ct"]["ct_result"]["losses_brought_in"];
+    let amount = brought[0]["amount"].as_str().unwrap_or("-").parse::<rust_decimal::Decimal>().ok();
+    assert_eq!(
+        (brought.as_array().map(Vec::len), brought[0]["origin_end"].as_str(), amount),
+        (Some(1), Some("2023-12-31"), Some(rust_decimal::Decimal::from(100_000))),
+        "{brought}"
+    );
+    let r = &ceo.ok("GET", &own("2026"), None).await["ct"]["ct_result"];
+    assert_eq!(
+        (r["losses_available"].as_str(), r["losses_used"].as_str()),
+        (Some("250000.00"), Some("250000.00")),
+        "{r}"
+    );
+}
+
 /// A Tax Group and what it marked filed live with its companies, each copy sealed with that company's key (CT Law Art. 56:
 /// tax records are kept 7 years): the other owner of both works with it, and a password reset by email, which gives the
 /// creator a new key, loses neither the 2025 return as filed nor the 2024 disclosure once the memberships are given back.

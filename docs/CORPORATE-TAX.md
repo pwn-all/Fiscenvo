@@ -670,7 +670,10 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   its new joining day, and so do its pre-grouping losses: those declared when it was admitted again, its own unused
   Tax Losses on that day (Art. 42(3)), replace what its earlier stay left, which it took out (Art. 42(6)) and its own
   returns since used or added to (Art. 37) (test
-  `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`). Every change rewrites every record in one
+  `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`). Taken out again before a return of its
+  later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
+  before that stay began, so its own returns between the stays use it (test
+  `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
   defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
   the group: its own returns keep its group years, and it never becomes a group to work with or writes into the

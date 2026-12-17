@@ -135,7 +135,7 @@ impl Membership {
             None if self.company == self.tg.parent || self.tg.ownership.contains_key(&self.company) => {
                 self.tg.since(self.company)?
             }
-            None => self.filed().filter_map(|f| v::parse_date(&f.start)).min()?,
+            None => self.first_filed()?,
         };
         Some((since, Some(until)))
     }
@@ -148,10 +148,15 @@ impl Membership {
     // companies leave and rejoin the same group often.
     pub(crate) fn covers(&self, start: Date, end: Date) -> bool {
         let out = !self.companies.contains(&self.company);
-        let first = self.filed().filter_map(|f| v::parse_date(&f.start)).min().filter(|_| out);
+        let first = self.first_filed().filter(|_| out);
         self.span().is_some_and(|(since, until)| {
             first.map_or(since, |f| f.min(since)) <= start && until.is_none_or(|u| end <= u)
         })
+    }
+
+    /// The first day of the first group return filed with the company.
+    fn first_filed(&self) -> Option<Date> {
+        self.filed().filter_map(|f| v::parse_date(&f.start)).min()
     }
 
     /// The company's last group period ends on `end`.
@@ -178,6 +183,9 @@ impl Membership {
     /// 42(7)(a)). The group's own stay with it when a Subsidiary leaves (Art. 42(6)).
     pub(crate) fn carry_out(&self) -> (Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry) {
         let Some((since, Some(until))) = self.span() else { return Default::default() };
+        // Taken out again before a return of its later stay was filed: what it takes out is its earlier stay's, from
+        // before that stay began (as `covers` counts it), not from before its later joining day.
+        let since = if since > until { self.first_filed().unwrap_or(since) } else { since };
         let last = self.last_filed(until).map(GroupFiling::latest);
         let own = match last {
             Some((_, balances, _)) => balances.get(&self.company),
