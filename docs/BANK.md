@@ -166,7 +166,7 @@ movements either way. `q` searches the number, name and amount, `kind` keeps one
 first, then the nearest dates; at most 50, of the areas the member reaches. Several can be chosen, each with what it
 takes of the line (an invoice or a bill may take part of its balance).
 
-**A difference** (`difference: { account, amount }` on `/match`, B077): when the documents do not add up to the line,
+**A difference** (`difference: { account, amount }` on `/match`): when the documents do not add up to the line,
 what they leave is posted to an account with no VAT effect: bank charges a customer's bank took from a transfer
 (2,985 received for invoices of 1,000 and 2,000: both paid, 15 to 7100 Bank charges, 2100 unchanged), a discount, or a
 margin the bank applied to a payment (to 1190). `amount` is the difference the member saw, unsigned; it must be the
@@ -185,7 +185,7 @@ undoing the line takes back the payments and the difference.
 ## Split lines
 
 A line can be posted to several accounts at once (`POST /transactions/:id/categorise { lines: [{ account, amount, vat?,
-note? }] }`, B077): a loan's principal and interest, a settlement's sales and fees, salary and a bank fee. The amounts
+note? }] }`): a loan's principal and interest, a settlement's sales and fees, salary and a bank fee. The amounts
 are in the line's currency, positive, and must add up to it (`422 lines: allocations_must_equal_amount`); each income
 part has its own VAT treatment (exempt, zero-rated, out of scope) and reaches the VAT return and the FTA Audit File on
 its own (`part` numbers the lines). Transfers and marketplace payouts stay whole-line (`422 lines.N.account:
@@ -196,7 +196,7 @@ split in an open period by undoing it and posting the allocation again.
 
 ## Cash floats and entries by hand
 
-A **cash float** (Add account → **Cash float**, kind `cash`, B080) is petty cash kept by a person (`custodian`) or a
+A **cash float** (Add account → **Cash float**, kind `cash`) is petty cash kept by a person (`custodian`) or a
 branch, with its own ledger code from **1001–1009** (allocated like bank codes, skipping the company's own accounts), in
 dirhams (`422 currency: invalid` otherwise). It has no statement and no bank feed: its balance is the **ledger
 balance** of its code, so it includes purchases paid from it in Purchases. An existing float's cash goes in the opening
@@ -224,7 +224,7 @@ journal, or comes as a top-up.
 
 ## Reconciliation statements
 
-**Reconciliation statement** (an AED bank, card or provider account, B078): the bank's balance on a statement date
+**Reconciliation statement** (an AED bank, card or provider account): the bank's balance on a statement date
 against the **ledger balance** of the account's code, with what lies between:
 
 - **book entries not on the statement yet** (unpresented payments, outstanding receipts): entries on the code up to the
@@ -275,7 +275,7 @@ guard) in the check `bank_income_zero_rated` (warning); all bank income stays in
 
 ## Recorded receipts
 
-A cheque or transfer typed on its invoice ([API.md](API.md#payments)) is reconciled with its statement line without
+A cheque or transfer typed on its invoice ([API.md](API.md#invoices-and-credit-notes)) is reconciled with its statement line without
 recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
 a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
 Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts
@@ -461,7 +461,7 @@ invoice.
 Runs after every import and whenever an accountant opens the app (the server never holds company keys,
 so it cannot run on its own):
 
-1. **Rules** (B079): a rule tests a line by its text ("contains X") and up to ten **conditions** on the text,
+1. **Rules**: a rule tests a line by its text ("contains X") and up to ten **conditions** on the text,
    description, reference, counterparty (contains, is, starts with, ends with) or the amount without its sign (is,
    between, bounds included), all of them or any (`any`), for the accounts it names (`account_ids`, none: every one)
    and a direction. Then it posts the line to an account (with the VAT treatment of an income account and the
@@ -473,7 +473,7 @@ so it cannot run on its own):
    a direction), then the older; the first that fits applies. Rules marked automatic apply without asking; "Always post
    lines containing this text the same way" in the reconcile panel creates one. Rules are edited (`PUT /rules/:id`,
    history kept) and **tried** on the lines of the last 90 days before saving (`POST /rules/test`: how many fit and what
-   each would post; nothing is written). Rules saved before conditions existed behave as before.
+   each would post; nothing is written). Rules saved before conditions existed keep working as saved.
 2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.

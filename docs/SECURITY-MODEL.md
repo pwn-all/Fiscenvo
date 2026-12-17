@@ -100,7 +100,7 @@ not hold it.
 Any member linked to an employee record (any role) clocks in and out and sees only their own time: the
 `attendance/me` routes find the record from the member, never from the request (`employees.user_id`).
 
-**Members for a time, and auditors** (B161; FTA Requirements Document 3.1: auditors retrieve the records; 3.2.1 and
+**Members for a time, and auditors** (FTA Requirements Document 3.1: auditors retrieve the records; 3.2.1 and
 3.2.3: documentation and audit trails for internal and government auditors). An invitation may carry an end date
 (`valid_until`, the last UAE day; up to five years ahead), copied to the membership. The first request after it
 finds the membership ended (`403 membership_expired`) and ends it as a revocation does: the membership row, the
@@ -272,7 +272,7 @@ A session must pass **all** of these checks on every request:
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
    (`SESSION_IDLE_MINUTES`, default 60).
-6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first). **Off by
+6. **Device-bound sessions** (W3C Device Bound Session Credentials, Chrome 146 on Windows first). **Off by
    default** (`DBSC=on` turns them on) until they are verified with a real Chrome's refreshes: off, the server offers no
    registration and asks no session for the bound cookie, so sessions bound while it was on go on without it. On, the
    response that makes a session full (a sign-in with a second factor, a passkey sign-in, a first factor
@@ -292,7 +292,7 @@ A session must pass **all** of these checks on every request:
    whose cookie lapsed is never let go on the WebCrypto device signature alone (a profile copy carries that key's
    records too): it keeps answering `401 dbsc_refresh_required` until the browser renews the cookie or the person
    signs in again. Browsers without
-   DBSC, and local http mode, work as before. Tested with simulated requests only (`tests/dbsc.rs`): the Chromium
+   DBSC, and local http mode, are unaffected. Tested with simulated requests only (`tests/dbsc.rs`): the Chromium
    that tests the UI (Chrome for Testing 160 on Linux) registers no session, with or without
    `--enable-features=DeviceBoundSessions` (15 December 2026, a local server asking with both header names); a check
    in a real browser needs Chrome on Windows with a TPM.
@@ -383,7 +383,7 @@ data or keys.
   same `UPDATE`. A reset or a recovery clears it as well (the user chose a new password).
 - **Length and guessability** (NIST SP 800-63B rev. 4 §3.1.1.2: a minimum length, no composition rules, a
   blocklist instead): 12 to 256 characters, and not `too_common`: fewer than five different characters,
-  part of a keyboard, alphabet or digit sequence, a password of the breach corpus (B160: the 100,000 passwords
+  part of a keyboard, alphabet or digit sequence, a password of the breach corpus (the 100,000 passwords
   the UK NCSC found most often in the Have I Been Pwned data, as a sorted list of 32,000 entries the check can
   match in `backend/assets/passwords/`, about 270 KB in the program, checked offline by binary search), one of the
   most used base words or a breached word of four letters or more (`password`, `qwerty`, `welcome`, `summer`,
@@ -413,7 +413,7 @@ data or keys.
 - **Uploads:** logos are limited to 512 KiB, the type is sniffed from magic bytes (PNG/JPEG/WebP only;
   SVG is refused), and they are encrypted like any other data. The client re-encodes images through a
   canvas, which also strips metadata.
-- **Files from outside: malware scan** (B164). When the operator sets `CLAMD_URL` (a ClamAV daemon,
+- **Files from outside: malware scan**. When the operator sets `CLAMD_URL` (a ClamAV daemon,
   `tcp://host:3310` or `unix:/run/clamav/clamd.ctl`), every file that arrives from outside is scanned before
   anything of it is stored (`files::scan`, the clamd `INSTREAM` command): CVs of the careers form and those HR
   adds, invoices from supplier portals, employees' own documents, attachments of the mailbox for bills, and files
@@ -443,7 +443,7 @@ data or keys.
 - **Audit log:** logins, failed logins, suspicious-session revocations, company/profile changes,
   invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
   e-invoice submissions. Each entry records the actor, IP and time; owners, admins and auditors can read it.
-- **Integrity chain** (B159; FTA Requirements Document 3.2.4 minimum requirements 4 and 7, 3.2.3; checklist 2.26).
+- **Integrity chain** (FTA Requirements Document 3.2.4 minimum requirements 4 and 7, 3.2.3; checklist 2.26).
   A company's audit log entries, and every write of its posted documents (issued invoices and credit notes,
   journals, purchases, filed returns: `posting_chain`, an entry with the SHA-256 of the record's plaintext exactly
   as sealed, written by the application in the transaction of the write), are linked when their transaction
@@ -788,7 +788,7 @@ in by the host, not trusted:
   data, and are then purged automatically. There is no immediate hard delete, so an attacker with a
   stolen session cannot silently destroy data. Issued invoices can never be deleted.
 
-## Feature modules (December 2026)
+## Feature modules
 
 None of these gives the server a way to read company data on its own:
 
@@ -976,7 +976,7 @@ its default), and a failure prints the input and reproduces from the fixed seed.
 | Import endpoints with hostile JSON (bank preview, payroll register, marketplace preview, CRM dry run, Tally upload, inbound upload, EmaraTax template): only `2xx`/`4xx` | `fuzz_api_imports` (`backend/tests/fuzz_api.rs`, needs `DATABASE_URL_TEST`) | 60 per endpoint |
 | Web: CSV, XLSX and zip reading (zip bombs capped at 64 MB, encrypted entries skipped), XML attacks, HTML-as-xls tables, CRM files, receipt OCR text, import value normalisers, `safeUrl` | `fuzz_csv_parser`, `fuzz_xlsx_reader`, `fuzz_zip_archive_tricks`, `fuzz_xml_attacks`, `fuzz_html_table_reader`, `fuzz_crm_read_file`, `fuzz_receipt_parser`, `fuzz_import_values`, `fuzz_safe_url` (`web/src/lib/selfcheck.test.ts`) | 300 to 5,000 |
 
-What the tests established and the code now enforces:
+What the tests check and the code enforces:
 
 - **No entity is ever expanded or fetched.** The XML parser (roxmltree) refuses any DTD, so XXE, parameter
   entities and billion laughs end in a parse error; the tests prove it for each XML reader.
@@ -1009,7 +1009,7 @@ What the tests established and the code now enforces:
   invoices in a bundle skip both checks. On Windows (the desktop build) the child puts itself in a Job Object
   of its own with the same limits (1 GiB of memory for the process, 20 s of user CPU time;
   `pdf::windows_limits`): an allocation past the cap fails and ends the child, never the server, and a child
-  that cannot set the job up refuses the file without reading it (B165). The Windows build is cross-checked
+  that cannot set the job up refuses the file without reading it. The Windows build is cross-checked
   (`cargo clippy --target x86_64-pc-windows-gnu`) and the job's figures are unit-tested on every platform; it has
   not been run on Windows.
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
@@ -1020,7 +1020,7 @@ What the tests established and the code now enforces:
 - **XML we write** (PINT AE, pain.001, XLSX) drops the characters XML 1.0 forbids (controls, U+FFFE,
   U+FFFF), and every value in a pain.001 file is escaped, validated or not.
 - **Debug builds** compile `rust_decimal` optimised: its parser recurses once per digit, and an amount
-  with 100,000 leading zeros overflowed the stack of a debug server (release builds were never affected).
+  with 100,000 leading zeros would overflow the stack of an unoptimised build (release builds are unaffected).
 
 Not covered: image decoding inside PDF generation (a member's own logo), the API responses of connected
 apps (Zoho, QuickBooks, Xero, CRM APIs; authenticated providers) and browser-only code (OCR, the browser's

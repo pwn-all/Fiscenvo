@@ -58,7 +58,7 @@ show how far an order is. Credit notes and returns are handled on the invoice; t
 A delivered note is a stock movement (`delivery`) valued like a sale at the weighted average of its date
 ([ITEMS.md](ITEMS.md#valuation)), posted Dr 5000 Cost of sales / Cr 1200 Inventory on the delivery date. An
 invoice line that bills an order line or a standalone note (`order_line`) moves no stock, so goods never leave
-twice; it must bill the item that left (`422 lines.N.item_id: invalid` on issue). Invoices made without an order keep moving stock when issued, as before; the point of sale and
+twice; it must bill the item that left (`422 lines.N.item_id: invalid` on issue). Invoices made without an order move stock when issued; the point of sale and
 marketplace orders are invoices without an order, so nothing changes for them. A credit note for returned
 goods (reasons A and D) brings them back as usual.
 
@@ -181,7 +181,7 @@ as delivered).
   certified, this certificate).
 - **Advance recovery.** With `advance_recovery` on the order (a percent), each invoice deducts that share of its
   net from the order's deposits instead of all that is left of them: a 10% advance recovered 10% a certificate is
-  30,000 of a 300,000 certificate. Without it, as before.
+  30,000 of a 300,000 certificate. Without it, each invoice deducts all that is left of the deposits.
 - **Variations.** An approved variation adds lines to a confirmed order (`POST /sales-orders/:id/variation`): the
   order's own lines, deliveries and invoices stay; the contract value grows and later certificates bill the new
   lines.

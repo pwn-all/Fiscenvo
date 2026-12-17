@@ -1,8 +1,5 @@
 # Email verification and passkeys
 
-Merge notes: the "Security model" sections below belong in `docs/SECURITY-MODEL.md` (after
-*Session protection*), the endpoint table in `docs/API.md` (Authentication).
-
 ## Security model
 
 ### Email verification

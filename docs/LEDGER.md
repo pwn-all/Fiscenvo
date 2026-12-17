@@ -33,7 +33,7 @@ session closes), 8000 Corporate Tax. Each bank account of the bank module has it
 …, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (on a
 code the chart does not show, a bank account's included); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 A purchase (or each of its lines) can book its cost on a custom expense account instead of its category's
-([PURCHASING.md](PURCHASING.md#lines)), and each invoice line its revenue on an income account of its own (B116: the
+([PURCHASING.md](PURCHASING.md#lines)), and each invoice line its revenue on an income account of its own (the
 item's sales account by default, else 4000). Income and expense lines carry the tracking dimension values of their
 document line (branch, cost centre, department), and every report can be filtered or split into columns by them
 ([DIMENSIONS.md](DIMENSIONS.md)).
@@ -231,7 +231,7 @@ applied (its receivable at its rate against the credit at the credit note's), so
 settled; a supplier credit note applied to a bill (by hand or set off in a payment batch) the same on the bill's side
 (2000), and an advance applied leaves 1450 at the advance's rate, the difference in the bill's entry. On the cash basis
 applied credit books nothing. Payments recorded before rates were kept have none and post at
-the document's rate as before.
+the document's rate.
 
 The payment or credit application that clears the balance takes the remaining fils. A later
 overpayment leaves that allocation in place. For imported invoices the balance starts at its
@@ -369,7 +369,7 @@ Accounting access ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 
 ### Retention
 
-Retention ([SALES-ORDERS.md](SALES-ORDERS.md#retention), B151) waits in 1105 Retention receivable, accrual basis,
+Retention ([SALES-ORDERS.md](SALES-ORDERS.md#retention)) waits in 1105 Retention receivable, accrual basis,
 source `invoice` and `retention`; the code is frozen on the document when it is issued (`InvoiceDoc::retention_account`).
 
 | Event | Entry |
@@ -520,7 +520,7 @@ posts and is not reversed (`409 not_posted`).
 ### Recurring journals
 
 Accruals, allocations and other entries that repeat (Accounting → Journal → **Recurring journals**,
-`/ledger/recurring-journals`; B090): a schedule holds the entry (memo, lines; no VAT accounts) and its cadence as
+`/ledger/recurring-journals`): a schedule holds the entry (memo, lines; no VAT accounts) and its cadence as
 recurring invoices do; each run of the automation posts it dated on the run (a monthly accrual: start on a month's last
 day). With `reverse` the entry is reversed on the first day of the next month in the same run (`auto_reversal` on the
 reversal, which posts with its journal and waits for approval with it). Each date is made once, also by two runs at the
@@ -578,8 +578,8 @@ which the lock enforces.
 
 FTA checklist 2.23 asks that amendments to recorded entries are made only through adjusting entries. An
 owner or admin can make Fiscenvo work that way: **Accounting → Settings → Corrections by adjusting entries
-only** (`PUT /ledger/settings { adjusting_entries_only }`). It is off by default, so existing companies
-work as before; **switch it on for FTA-accredited use**. A company created in the web app's onboarding as
+only** (`PUT /ledger/settings { adjusting_entries_only }`). It is off by default;
+**switch it on for FTA-accredited use**. A company created in the web app's onboarding as
 VAT-registered starts with it on (`adjusting_entries_only: true` on `POST /companies`), and the *Corrections by
 adjusting entries* step of Set up services shows it; Tax → Archive → *Certification readiness* shows a configuration
 with it off as not conforming. Each switch is kept in the accounting settings' History and in the audit log
@@ -603,7 +603,7 @@ While it is on:
   not the purchase: they can still be set or changed in the form, by a bank match (and its undo), by a
   supplier payment batch and by an expense claim's reimbursement, each with history. They move only the
   payment entry (and, on the cash basis, the cost) and never the VAT return, which follows the tax date.
-  Invoice payments and applied credit are recorded and removed as before.
+  Invoice payments and applied credit are recorded and removed as with the setting off.
 - **Drafts** stay editable and deletable: purchases waiting for approval or rejected are not in the books.
 - **A fixed asset** keeps its acquisition (date, cost, account paid from) and depreciation (residual value,
   useful life, tracking dimensions) and its name; a disposal is recorded once and then kept; notes stay editable. Under the VAT
@@ -636,7 +636,7 @@ A purchase matched to a bank line is reversed and entered again in one step with
 asks): the line's match moves to the corrected copy in the same transaction, so the line stays reconciled. The copy must
 keep the amount paid to the supplier, the currency and the supplier, and must not wait for approval (`422
 replacement: rematch_mismatch`, `409 approval_pending`); a bill whose payments are recorded on it is corrected after its
-payments are removed, as before. Moving the match writes the bank line, so a line inside a signed-off bank
+payments are removed. Moving the match writes the bank line, so a line inside a signed-off bank
 reconciliation keeps its match: `409 reconciliation_locked` until an owner reopens that reconciliation
 ([BANK.md](BANK.md#reconciliation-statements)), as for every change of a line it covers. This is intended: what a
 signed-off statement shows does not change under it.
@@ -711,7 +711,7 @@ sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.
 ## Financial statements
 
 **Accounting → Reports** shows, besides the general ledger, exchange differences and the ageing, five statements built
-from the same derived postings (`backend/src/ledger/statements.rs`; B113, B114). They meet what Ministerial Decision
+from the same derived postings (`backend/src/ledger/statements.rs`). They meet what Ministerial Decision
 114/2023 Art. 1 counts as financial statements (with the statement of changes in equity and of cash flows) under IFRS or
 IFRS for SMEs (Art. 4).
 

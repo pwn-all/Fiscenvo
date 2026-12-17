@@ -54,7 +54,11 @@ Checklist:
 - [ ] Tests cover new logic (calculations, validation, crypto, PINT AE output).
 - [ ] New UI text exists in English **and** Arabic, and the layout works in RTL and on a phone.
 - [ ] New stored business data is encrypted with the company key (`seal_doc`), never as a plaintext column.
-- [ ] Docs updated (`docs/API.md` for API changes).
+- [ ] Docs updated (`docs/API.md` for API changes, a line in `docs/FEATURES.md` for a new feature).
+
+The end-to-end tests drive the real API with signed requests through the whole lifecycle: register, create a
+company, issue, credit and pay; invite, revoke with key rotation; a stolen cookie, a copied fingerprint, replay,
+brute force; recovery, TOTP.
 
 `cargo test --test scenarios` runs whole business scenarios (a trading month, a services company, a shop,
 HR and payroll, special VAT schemes, a backup round trip, concurrent edits) and checks the accounting
@@ -86,4 +90,4 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `f
 
 - An adapter for your ASP in `backend/src/asp.rs` (see [docs/E-INVOICING.md](docs/E-INVOICING.md#connecting-an-asp)).
 - Better Arabic wording in `web/src/lib/i18n/ar.ts`.
-- Items from the [roadmap](README.md#roadmap).
+- Items from the [roadmap](docs/ROADMAP.md).

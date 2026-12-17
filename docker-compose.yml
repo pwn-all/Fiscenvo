@@ -1,5 +1,5 @@
 # Local / single-server deployment. For production, put a TLS reverse proxy in front
-# (see README → Deployment) and set COOKIE_SECURE=true and TRUST_PROXY=true.
+# (see docs/GETTING-STARTED.md "Deployment") and set COOKIE_SECURE=true and TRUST_PROXY=true.
 services:
   db:
     image: postgres:18
@@ -34,9 +34,10 @@ services:
       retries: 10
 
   app:
-    # A loaded official release image (docs/RELEASES.md), e.g. FISCENVO_IMAGE=fiscenvo:v0.1.0 in .env;
-    # without it Compose builds a community build from this checkout.
-    image: ${FISCENVO_IMAGE:-fiscenvo:local}
+    # The signed release image (docs/RELEASES.md), pulled by `docker compose up -d`. FISCENVO_IMAGE in .env picks
+    # another one: a version (ghcr.io/pwn-all/fiscenvo:1.0.1-beta) or a loaded image (fiscenvo:v1.0.1-beta).
+    # In a checkout, `docker compose up -d --build` builds a community build from source instead.
+    image: ${FISCENVO_IMAGE:-ghcr.io/pwn-all/fiscenvo:latest}
     build: .
     restart: unless-stopped
     depends_on:

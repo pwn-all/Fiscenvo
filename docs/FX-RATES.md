@@ -154,7 +154,7 @@ uses a new rate.
   invoice shows it next to the rate ("1 USD = 3.6725 AED · CBUAE 14/03/2019"), and a credit or debit note
   made from an invoice copies it.
 - **No rate given** (the API, the assistant, imports through the API): an invoice or expense in another
-  currency takes the CBUAE rate of its date of supply. When none can be had, validation asks for it as before
+  currency takes the CBUAE rate of its date of supply. When none can be had, validation asks for it
   (`exchange_rate: required`).
 - **Project figures**: billable time is valued in the project currency, but costs and
   expenses are AED. The amount used now converts the time at the company provider's rate of the day before

@@ -134,6 +134,13 @@ image from the `Dockerfile`. It attaches to the GitHub release (a pre-release fo
 | `SHA256SUMS` | SHA-256 of every file above |
 | `SHA256SUMS.sigstore.json` | The signature of `SHA256SUMS` (Sigstore bundle) |
 
+It also publishes the container image on the GitHub Container Registry as `ghcr.io/pwn-all/fiscenvo:<version>`
+(for example `1.0.1-beta`, without the `v`) and `ghcr.io/pwn-all/fiscenvo:latest`, for linux/amd64 and
+linux/arm64, signed the same way (`cosign sign`). The amd64 image is `fiscenvo-v<version>-image.tar.gz` above with
+OCI labels added and the same layers, so its program is the `server-linux-x86_64` line of `SHA256SUMS`; the arm64
+image is built from the same commit on GitHub's arm64 machines. `docker-compose.yml` runs `latest` by default
+([GETTING-STARTED.md](GETTING-STARTED.md#docker-compose)).
+
 **The PostgreSQL inside the downloads** comes from [theseus-rs/postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries)
 through the [postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded) crate (Apache-2.0 or
 MIT; PostgreSQL itself is under the PostgreSQL License). Its version is pinned in `backend/.cargo/config.toml`
@@ -159,7 +166,9 @@ that every system builds before tagging.
 1. Set the version in `backend/Cargo.toml` and `web/package.json` (then `cargo update -w`), merge to `main`,
    and wait for CI (its security job fuzzes every API endpoint and every parser with 100 payloads each).
 2. Run the workflow by hand on `main` and check its artifacts (above).
-3. Tag that commit `v<version>` and push the tag. The workflow publishes the release.
+3. Tag that commit `v<version>` and push the tag. The workflow publishes the release and the image on GHCR.
+   The first time, check that the package `ghcr.io/pwn-all/fiscenvo` is public (its page on GitHub → Package
+   settings → Danger Zone → Change visibility); its source label links it to the repository.
 4. Deploy the hosted service from the release image ([HOSTING.md](HOSTING.md)).
 
 ## Verifying a release (users and auditors)
@@ -201,6 +210,23 @@ Then check the server you use runs that program:
 For the vendor's hosted service, the vendor keeps the deployment record (release, image ID, date) as
 evidence ([HOSTING.md](HOSTING.md#evidence-for-the-fta-and-auditors)).
 
-To run a release yourself: `gunzip -c fiscenvo-$V-image.tar.gz | docker load`, then set
+### The container image
+
+The image on GHCR carries a keyless signature from the same release workflow. Check it before you run it:
+
+```bash
+V=v1.0.1-beta     # the release you check
+
+cosign verify "ghcr.io/pwn-all/fiscenvo:${V#v}" \
+  --certificate-identity "https://github.com/pwn-all/Fiscenvo/.github/workflows/release.yml@refs/tags/$V" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+It must exit 0 and print the verified signature as JSON; `critical.image.docker-manifest-digest` in it is the
+image's digest. To run exactly the image you checked, pin that digest in `.env`:
+`FISCENVO_IMAGE=ghcr.io/pwn-all/fiscenvo@sha256:<digest>`. `latest` is signed too, but it moves to each new
+release, so check the version you pin rather than `latest`.
+
+To run a release without the registry: `gunzip -c fiscenvo-$V-image.tar.gz | docker load`, then set
 `FISCENVO_IMAGE=fiscenvo:$V` in `.env` and `docker compose up -d` (Compose uses the loaded image instead of
-building one).
+pulling one).

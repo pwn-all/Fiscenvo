@@ -135,7 +135,7 @@ the unit price in the document currency.
 
 ## Price lists
 
-Named **price lists** (B153, *Items → Price lists*, `pricing.rs`, sealed like the catalogue) give trade, wholesale,
+Named **price lists** (*Items → Price lists*, `pricing.rs`, sealed like the catalogue) give trade, wholesale,
 branch or negotiated prices: a markup or markdown of the catalogue price in percent (for items priced in the list's
 currency: -10 is 10% off, rounded to the four decimals of a unit price) and prices of single items from a quantity
 (the largest quantity break reached wins over the percent), valid between dates (from and to included) and

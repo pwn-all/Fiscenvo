@@ -8,7 +8,7 @@ filed.
 
 > Facts were checked against FTA guides and Ministry of Finance decisions on 9 December 2026. This is
 > software, not tax advice: a qualified accountant or tax adviser must review every return before it
-> is filed. See the [disclaimer](../README.md#disclaimer).
+> is filed. See the [disclaimer](DISCLAIMER.md).
 
 ## Can it file on EmaraTax automatically?
 
@@ -71,7 +71,7 @@ browser and is not in company backups. Whoever can write to that database can ch
 so the key adds no new party to trust; on a self-hosted or local install the operator holds it. The key id tells a
 file of another server apart from a changed one.
 
-The second part (B162) is an **Ed25519 signature** of the same content under this installation's own key
+The second part is an **Ed25519 signature** of the same content under this installation's own key
 (`server_keys.seal_ed25519`, made at the first export like the HMAC key), whose public half anyone may have:
 *Settings → Preferences → Signing key for return files* and the public `GET /api/seal-key` (`{algorithm, key_id,
 public_key}`, base64). With it a file is checked **offline**, without access to the server, by the program itself:
@@ -173,7 +173,7 @@ seen, so it is refused (`409 template_ecommerce`); enter that return on EmaraTax
 | Email reminders | On by default; sent to owners, admins and accountants |
 | In the Tax Refunds for Tourists Scheme | Retailers registered with the scheme's operator (Cabinet Decision 41/2018): box 2 of the VAT return takes the refunds |
 
-Without an assigned first period, the first day only fixes the stagger, as before: periods before it exist too. A
+Without an assigned first period, the first day only fixes the stagger: periods before it exist too. A
 change of the period length, the first day or the first period's end is refused once a VAT period is filed or the
 books are closed, and while the company is in a VAT group (`409`/`422 period_locked`, `vat_group_history`); so is a
 last day of registration inside a closed period.
@@ -434,7 +434,7 @@ Art. 72(2), whose records must prove it). Each invoice records that emirate (`em
   one emirate (for example a trader with an online shop in Dubai and branches in Abu Dhabi);
 - a credit or debit note takes its invoice's, so it reduces (or adds to) the same box;
 - it is frozen on issue: moving a location to another emirate later leaves what it sold where it was;
-- invoices issued before 13 December 2026 have none and count in the company's emirate, as before.
+- invoices issued before 13 December 2026 have none and count in the company's emirate.
 
 The VAT summary report applies the same destination rule as box 1 for each supply’s VAT period. The FTA Audit File has no column for it (its `Country`
 column is the destination of exported goods), so it does not carry the emirate; its totals still reconcile
@@ -650,7 +650,7 @@ A supply of gold and other precious metals and stones (Cabinet Decision 127/2024
 to resell or to use in production is reverse charged: the supplier "shall not report such Tax in his Tax Return" (CD
 127/2024 and 153/2025 Art. 2(1)(a); FTA VATP034, VATP047). An `AE` line is therefore in no box; the return shows its net
 as information (`reverse_charge_sales`, check `domestic_reverse_charge_sales`) and the FTA Audit File lists it as `RC`
-with no VAT. The finding D3 of the FTA pack is closed with that ([fta/requirements.md](fta/requirements.md#findings)).
+with no VAT. This is point D3 of the FTA pack ([fta/requirements.md](fta/requirements.md#detailed-points)).
 
 It applies only when, **before the date of supply**, the buyer gave its written declarations that it is registered and
 buys for those purposes, and the supplier verified the registration with the FTA's TRN verification tool (Art. 2(3));
@@ -758,7 +758,7 @@ goods excluding VAT (Cabinet Decision 41/2018; FTA): `422 tax_free_tag: below_mi
 *outside the scheme* (`tourist_refund_excluded`, a motor vehicle for example) does not count; a company not in the scheme
 cannot tag (`not_in_scheme`). Box 2 takes the refunds as EmaraTax shows them (above); the register `tax_free` lists the
 tagged sales and their VAT to reconcile with the operator's statement. The refunds the operator is reimbursed are a
-bank line categorised as a VAT payment, as before.
+bank line categorised as a VAT payment.
 
 ### Registers
 
@@ -1254,12 +1254,12 @@ stateDiagram-v2
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
-  and does not run on a filed return. A large period is sampled (B168): at most 300 sales documents and 300
+  and does not run on a filed return. A large period is sampled: at most 300 sales documents and 300
   purchases, those the automatic checks flagged first whatever their amount, then the largest by net amount. The
   review states its **coverage** (`ai_review.coverage`: per kind `total`, `reviewed`, `flagged`, `left_out` and
   the net value left out), the model is told it sees a sample, and the return page says "The AI saw 300 of 812
   purchases…". The return's figures, its checks and the export always use every document.
-- **A filing plugin's answer is confirmed, never applied on its own** (B167). Opening a return submitted through a
+- **A filing plugin's answer is confirmed, never applied on its own**. Opening a return submitted through a
   filing plugin asks the plugin (`filing_status`) and shows its answer (`integrator_answer: {status, reference,
   message}`) without writing anything: a plugin's `filed` (at *Submit* too) leaves the return `submitted` until an
   owner or admin confirms it with *Confirm filed*, which is *Mark as filed* with the plugin's reference filled in,

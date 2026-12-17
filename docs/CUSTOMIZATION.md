@@ -289,7 +289,7 @@ members | member | days | field | endpoint`. Run error codes: `loop`, `rate_limi
 | Table | Plaintext | Sealed with the company key |
 | --- | --- | --- |
 | `custom_fields` | company, updated at | the definitions (AAD `custom_fields:<company>`) |
-| record tables | as before | the values, in each record's document |
+| record tables | unchanged | the values, in each record's document |
 | `automation_rules` | id, saver, object, event, active, next run day | name, conditions, actions (AAD `automation_rules:id`) |
 | `automation_events` | object, record id, event, changed field keys, rule chain (deleted once run) | – |
 | `automation_runs` | rule, record id, event, outcome, error code, actions done | – |

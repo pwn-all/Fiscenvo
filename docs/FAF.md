@@ -22,7 +22,7 @@ the previous check and seal. A pending response for the old selection will not s
 | GitHub `wahni-green/uae_compliance`, pull request #4 (FAF report for ERPNext) | read 10 December 2026 | How an open-source implementation reads the spec |
 | FTA, *Certification Guidelines for Tax Accounting Software Providers*, Appendix 2 (self-review checklist) and Appendix 6 (test cases) | read 11 December 2026 | The test cases the FAF test follows, "notify users when the FAF is not generated correctly" |
 
-We found no newer FAF specification from the FTA, so the 2017 document is the reference. Where the
+No newer FAF specification from the FTA was found, so the 2017 document is the reference. Where the
 other sources differ from it, Fiscenvo follows the FTA document. See the open points.
 
 ## Format
@@ -267,9 +267,8 @@ items 2, 4 and 12) have no UAE treatment until another GCC state applies VAT, an
 (test cases 7, 10 and 11) is out of scope (point 9). When the FTA's own data arrives, book it the same
 way and put its expected file next to this one.
 
-What the comparison changed: credit notes, payments of expenses, assets and spread revenue and costs
-had internal source names (such as `credit_note` or `expense_payment`) instead of FTA source types,
-supplier credit notes showed as plain `AP`, and purchases of the same day had no fixed order.
+The comparison also pins every GL line to an FTA source type (the SourceType table above), supplier credit
+notes to `AP Credit Note`, and purchases of the same day to a fixed order.
 
 ## Open points
 
@@ -286,9 +285,9 @@ Checked against the sources above on 10–11 December 2026.
    our code for out-of-scope supplies and purchases, which have no code in the document.
 4. **Domestic reverse charge** (gold, electronic devices, hydrocarbons) is reported as `RC`, like
    imports. The document does not separate them.
-5. **PermitNo**: resolved on 11 December 2026. The purchase form records the customs declaration
+5. **PermitNo.** The purchase form records the customs declaration
    number of imported goods (`permit_no`), and the FAF prints it.
-6. **Tax agency and agent**: resolved on 11 December 2026. The company profile records the tax agency
+6. **Tax agency and agent.** The company profile records the tax agency
    (name and TAN) and tax agent (name and TAAN), and the FAF prints them.
 7. **GL sort order.** The document says the GL table is "sorted by InvoiceDate", which looks like a
    copy-paste from the other tables. Fiscenvo sorts by transaction date, then account.

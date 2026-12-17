@@ -62,8 +62,8 @@ PDFs by hand is neither cheap nor safe. A description written on the file is sea
 ### Links to records
 
 A file can be linked to customers and suppliers kept as contacts, invoices, sales orders, delivery notes,
-expenses, supplier profiles, employees, applicants, projects, deals and contracts, and to the evidence of entries
-(B081): manual journals, fixed assets, bank lines, bank facilities, purchase orders, pay runs and payment batches. The
+expenses, supplier profiles, employees, applicants, projects, deals and contracts, and to the evidence of entries:
+manual journals, fixed assets, bank lines, bank facilities, purchase orders, pay runs and payment batches. The
 record's page shows its files (customer, invoice, sales order, delivery note, supplier, project, deal, contract,
 expense, employee in People and Payroll, applicant, a journal entry's folder button, a fixed asset, a bank line in
 the reconcile panel, a facility, a purchase order, a pay run, a payment batch) and can add one, uploaded to the top

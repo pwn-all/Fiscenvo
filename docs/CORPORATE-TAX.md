@@ -7,7 +7,7 @@ researched on 10 December 2026 from primary sources:
   Relief guide still shows the old 2026 end date.
 
 Anything we could not confirm is listed under [Open points](#open-points). **The pack prepares figures
-for your accountant to review; it is not tax advice.** See the [disclaimer](../README.md#disclaimer).
+for your accountant to review; it is not tax advice.** See the [disclaimer](DISCLAIMER.md).
 
 ## Sources
 
@@ -248,7 +248,7 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
 ## The return as EmaraTax shows it
 
 Each Tax Period's return (`GET /filings/ct/:start`) carries the Corporate Tax return as EmaraTax lays it out
-(`ct_schedule.rs`; B117; FTA CT return user manual pp. 43-57; CTGTXR1 §6, §9-11), every amount beside the **whole
+(`ct_schedule.rs`; FTA CT return user manual pp. 43-57; CTGTXR1 §6, §9-11), every amount beside the **whole
 dirhams** EmaraTax shows and you type in (a filed return shows even the tax line so: 9% × (taxable income − 375,000)
 = x.24 as x; half a dirham is shown away from zero, EmaraTax's own rule for .5 is not confirmed):
 
@@ -1084,7 +1084,7 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // an amount are dropped */ }. Projects: rd?: { council_ref /* 1-50 */, approved_on /* not in the future */ }.
 ```
 
-The CT return (`GET /filings/ct/:start`) now also carries `ct.accounting_schedule` and `ct.tax_summary` (a taxable
+The CT return (`GET /filings/ct/:start`) also carries `ct.accounting_schedule` and `ct.tax_summary` (a taxable
 person's; [The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)), `ct.transfer_pricing` (the schedule, with what was
 recorded per row and `upward`, `downward`, `downward_pending`, `related_total_market`), `ct.qfzp` (the split, the de
 minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip_revenue`, `ip_qualifying`,
