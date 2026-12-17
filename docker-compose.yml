@@ -1,5 +1,5 @@
 # Local / single-server deployment. For production, put a TLS reverse proxy in front
-# (see README → Deployment) and set COOKIE_SECURE=true and TRUST_PROXY=true.
+# (see docs/GETTING-STARTED.md "Deployment") and set COOKIE_SECURE=true and TRUST_PROXY=true.
 services:
   db:
     image: postgres:18
