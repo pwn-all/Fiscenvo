@@ -273,7 +273,12 @@ export const en = {
 	'chk.ct_qfzp_aup_due': 'A Designated Zone distributor files an agreed-upon procedures report 30 days after this return (FTA Decision 6/2026)',
 	'ctx.listed_continuity': 'Listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3); Ministerial Decision 24/2026 Art. 5(2)).',
 	'ctx.trued_loan': '{name}: final settlement on {date}, {amount} booked against interest',
-	'ctx.trued_period': 'Tax Period from {date}'
+	'ctx.trued_period': 'Tax Period from {date}',
+	'ctx.trued_open': 'A return not filed yet: correct it before you file it. No Voluntary Disclosure applies, as Art. 10(1) of the Executive Regulation of the Tax Procedures Law is about “a Tax Return submitted to the Authority”.',
+	'ctx.trued_filed': 'A filed or submitted return: if correcting it raises its Payable Tax by “more than (10,000) ten thousand Dirhams”, “submit a Voluntary Disclosure within (20) twenty Business Days from the date when the Taxable Person became aware of the error” (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)). If by an amount “equal to (10,000) ten thousand Dirhams or less”, “correct the error in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier” (Art. 10(1)(b)(1)); “in the event that there is no Tax Return through which the error can be corrected according to subparagraph 1 of this Clause”, “submit a Voluntary Disclosure within (20) twenty Business Days from the date of becoming aware of the error” (Art. 10(1)(b)(2)).',
+	'ctx.trued_approved': 'This return is already approved or submitted: reopen it to make that adjustment, or, once it is filed, correct it by a Voluntary Disclosure of this return too.',
+	'ctx.trued_closed': 'This period’s return is already filed (for a Tax Group, the group’s return is marked filed), so “Less: other deductions” on it, or on a member’s own return, no longer reaches it: take the shares you add back elsewhere out of it by a Voluntary Disclosure of that return instead.',
+	'ctx.trued_interest': 'Where net interest expenditure exceeds AED 12 million, neither “Less: other deductions” nor an add-back changes it, so the share does not go through the interest limitation (Art. 30): ask your tax adviser to adjust net interest expenditure instead, in this period and in the earlier one.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -548,5 +553,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_qfzp_aup_due': 'يقوم الموزع المعتمد في المنطقة المحددة بتقديم تقرير الإجراءات المتفق عليها بعد 30 يومًا من تقديم هذا الإقرار (قرار هيئة التجارة الحرة رقم 6/2026)',
 	'ctx.listed_continuity': 'المدرجة في بورصة معترف بها: يتم ترحيل الخسائر وائتمانات البحث والتطوير بغض النظر عن تغيير الملكية (المادة 39(3)؛ القرار الوزاري رقم 24/2026، المادة 5(2)).',
 	'ctx.trued_loan': '{name}: التسوية النهائية لـ {date}، {amount} تم قيدها مقابل الفائدة',
-	'ctx.trued_period': 'الفترة الضريبية من {date}'
+	'ctx.trued_period': 'الفترة الضريبية من {date}',
+	'ctx.trued_open': 'A return not filed yet: correct it before you file it. No Voluntary Disclosure applies, as Art. 10(1) of the Executive Regulation of the Tax Procedures Law is about “a Tax Return submitted to the Authority”.',
+	'ctx.trued_filed': 'A filed or submitted return: if correcting it raises its Payable Tax by “more than (10,000) ten thousand Dirhams”, “submit a Voluntary Disclosure within (20) twenty Business Days from the date when the Taxable Person became aware of the error” (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)). If by an amount “equal to (10,000) ten thousand Dirhams or less”, “correct the error in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier” (Art. 10(1)(b)(1)); “in the event that there is no Tax Return through which the error can be corrected according to subparagraph 1 of this Clause”, “submit a Voluntary Disclosure within (20) twenty Business Days from the date of becoming aware of the error” (Art. 10(1)(b)(2)).',
+	'ctx.trued_approved': 'This return is already approved or submitted: reopen it to make that adjustment, or, once it is filed, correct it by a Voluntary Disclosure of this return too.',
+	'ctx.trued_closed': 'This period’s return is already filed (for a Tax Group, the group’s return is marked filed), so “Less: other deductions” on it, or on a member’s own return, no longer reaches it: take the shares you add back elsewhere out of it by a Voluntary Disclosure of that return instead.',
+	'ctx.trued_interest': 'Where net interest expenditure exceeds AED 12 million, neither “Less: other deductions” nor an add-back changes it, so the share does not go through the interest limitation (Art. 30): ask your tax adviser to adjust net interest expenditure instead, in this period and in the earlier one.'
 };

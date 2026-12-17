@@ -418,3 +418,18 @@ export function rdErrors(c: RdClaim | null | undefined, ok: (v: string) => boole
 	c.projects.forEach((p, i) => [...RD_CATEGORIES, 'arrangement_staff' as const].forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
 	return out;
 }
+
+/** What a loan's true-ups ask of the returns concerned, as i18n keys (docs/FACILITIES.md "Loans"): a share's return not
+ * filed yet is corrected before filing, a filed or submitted one by Art. 10(1) of the Executive Regulation of the Tax
+ * Procedures Law; the settlement period's own return when already approved or filed; the interest limitation. */
+export function trueUpNotes(list: Pick<import('./types.ts').TrueUp, 'status' | 'periods'>[]) {
+	const filed = (s: string) => s === 'submitted' || s === 'filed';
+	const shares = list.flatMap((x) => x.periods);
+	const own = list.map((x) => x.status);
+	return [
+		shares.some((p) => !filed(p.status)) && 'ctx.trued_open',
+		shares.some((p) => filed(p.status)) && 'ctx.trued_filed',
+		own.includes('filed') ? 'ctx.trued_closed' : own.some((s) => s === 'approved' || s === 'submitted') && 'ctx.trued_approved',
+		list.length > 0 && 'ctx.trued_interest'
+	].filter((k) => k !== false) as ('ctx.trued_open' | 'ctx.trued_filed' | 'ctx.trued_closed' | 'ctx.trued_approved' | 'ctx.trued_interest')[];
+}

@@ -1269,7 +1269,8 @@ export type Filing = {
 	due_date: string;
 	status: FilingStatus;
 	checklist: ChecklistItem[];
-	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[] }[];
+	/** `detail`: what a check lists beyond its references, read live (`ct_loan_interest_trued_up`: the loans' true-ups). */
+	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[]; detail?: TrueUp[] }[];
 	adjustments: Record<string, string>;
 	/** VAT: corrections of earlier returns reported in this one. */
 	corrections?: VatCorrection[];
@@ -1418,13 +1419,11 @@ export type CtFigures = {
 	/** The return as EmaraTax shows it (docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): a taxable person's. */
 	accounting_schedule?: CtSchedule;
 	tax_summary?: CtSummaryLine[];
-	/** Loans whose final settlement in this period trued up interest of earlier periods: the check
-	 * `ct_loan_interest_trued_up` shows them. */
-	interest_trued_up?: TrueUp[];
 };
 /** A loan's final settlement that booked principal the app still showed against interest (docs/FACILITIES.md), with
- * each earlier Tax Period's share (its first day). */
-export type TrueUp = { loan: string; name: string; date: string; amount: string; periods: { start: string; amount: string }[] };
+ * each earlier Tax Period's share (its first day) and the status of each return: the settlement period's (`status`)
+ * and each share's. */
+export type TrueUp = { loan: string; name: string; date: string; amount: string; status: FilingStatus; periods: { start: string; amount: string; status: FilingStatus }[] };
 /** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
  * approved return, a payroll total, for a member without payroll totals). */
 export type CtLine = { key: string; amount: string | null; aed: string | null };

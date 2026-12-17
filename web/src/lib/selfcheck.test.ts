@@ -42,7 +42,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
-import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
+import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -2862,4 +2862,12 @@ test('code boxes in Arabic: the digits read left to right and an Arabic keypad t
 	assert.equal(press(Array<string>(CODE_LENGTH).fill(''), 3, 'ArrowLeft')!.focus, 2);
 	assert.deepEqual(codeDigits('١٢٣ ٤٥٦'), [...'123456'], 'Arabic-Indic digits become the code the server checks');
 	assert.deepEqual(enter(Array<string>(CODE_LENGTH).fill(''), 0, '٧').boxes[0], '7');
+});
+
+test('a loan’s true-up: each share’s return decides the rule shown, and the settlement period’s own return once approved or filed', () => {
+	const share = (status: 'open' | 'approved' | 'submitted' | 'filed') => ({ start: '2025-01-01', amount: '100.00', status });
+	assert.deepEqual(trueUpNotes([]), []);
+	assert.deepEqual(trueUpNotes([{ status: 'open', periods: [share('approved')] }]), ['ctx.trued_open', 'ctx.trued_interest']);
+	assert.deepEqual(trueUpNotes([{ status: 'approved', periods: [share('submitted')] }]), ['ctx.trued_filed', 'ctx.trued_approved', 'ctx.trued_interest']);
+	assert.deepEqual(trueUpNotes([{ status: 'filed', periods: [share('open'), share('filed')] }]), ['ctx.trued_open', 'ctx.trued_filed', 'ctx.trued_closed', 'ctx.trued_interest']);
 });

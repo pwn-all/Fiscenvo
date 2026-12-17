@@ -1918,7 +1918,7 @@ e-commerce invoice without a UAE delivery emirate in a reporting window); excise
 Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), `ct_loan_interest_trued_up` (a
 loan's final settlement in the period booked principal against interest that instalments of the earlier periods in
-`refs` overstated; the figures' `interest_trued_up` gives each loan's share of each of them:
+`refs` overstated; its `detail`, read live, gives each loan's share of each of them with the status of each return:
 [FACILITIES.md](FACILITIES.md#loans)), `ct_tax_group_member` (a period of a Tax
 Group the company is in: the Parent files the group's return), `ct_tax_group_not_filed` (the last return of a Tax Group
 the company was in is not marked filed: what it took out of the group is from an earlier one), and for the R&D tax credit

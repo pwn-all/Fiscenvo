@@ -93,25 +93,47 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
       Period) gets a share of the gap in proportion to the interest its instalments of the loan booked (Dr 2620 and
       7150), of all the loan's instalments before the settlement. The share of the settlement's own period, and of
       any period before Corporate Tax, stays where it was booked.
-    - **Where it is shown.** The match answers `warnings: [{ code: "interest_trued_up", amount, periods: [{ start,
-      amount }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`), the assistant (its
-      card says it, as that is what a confirmed action keeps) and MCP alike. The Corporate Tax return of the
-      settlement's period shows the warning `ct_loan_interest_trued_up` with each loan's shares (`interest_trued_up` in
-      its figures) and a link to each earlier period. A Tax Group's return names a member's true-ups
-      (`interest_trued_up` in `GET /api/groups/:id/corporate-tax`).
+    - **Where it is shown.** The match answers `warnings: [{ code: "interest_trued_up", amount, status, periods: [{
+      start, amount, status }] }]`, from the statement, a hand-made entry (`POST /bank/accounts/:id/entries`), the
+      assistant (its card says it, as that is what a confirmed action keeps) and MCP alike. Each `status` is a
+      Corporate Tax return's (`open` while there is none, `in_review`, `approved`, `submitted`, `filed`): beside
+      `amount` the settlement period's, in a share its period's. For a Tax Group period it is the group return's:
+      `filed` once the Parent marked it filed, otherwise `open`. The Corporate Tax return of the settlement's period
+      shows the warning `ct_loan_interest_trued_up` with a link to each earlier period; the check's `detail` lists each
+      loan's true-up in the same shape. It is read live on every return, approved and filed ones included, and is not
+      part of the figures an approval keeps, so a status changing later is no change to them. A Tax Group's return
+      names a member's true-ups (`interest_trued_up` in `GET /api/groups/:id/corporate-tax`).
     - **What to do.** The app changes no tax figure for a true-up: it stays in the period the settlement booked it in.
-      Where correcting an earlier return raises its Payable Tax by more than AED 10,000, a voluntary disclosure is due
-      within 20 business days of becoming aware of the error (Executive Regulation of the Tax Procedures Law, Cabinet
-      Decision 74/2023 as amended by 17/2026, Art. 10(1)(a)). Up to that, the error is corrected "in the Tax Return
-      that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period in which
-      the error has been discovered, whichever is earlier" (Art. 10(1)(b)(1)), or by a voluntary disclosure where there
-      is no such return (Art. 10(1)(b)(2)). When an earlier period is corrected, the user takes the same amount out of
-      the settlement period's taxable income with the manual adjustment `other_deductions` (**Less: other deductions**;
-      for a Tax Group member, on its own return of the period, which the group's return reads), so it is not taxed
-      twice. That adjustment leaves net interest expenditure as booked, so where the general interest limitation
-      applies (Art. 30) adjusted EBITDA is lower by the same amount.
-    - Tests `a_true_up_of_earlier_tax_periods_interest_is_flagged`, `a_true_up_warning_leaves_the_ct_computation_alone`,
-      `the_assistant_says_what_a_confirmed_settlement_trued_up`, `a_members_loan_true_up_is_named_on_the_group_return`,
+      What the warning asks depends on each share's return:
+      - Not filed yet (`open`, `in_review`, `approved`): correct that return before filing it. No voluntary disclosure
+        applies, as Art. 10(1) of the Executive Regulation of the Tax Procedures Law (Cabinet Decision 74/2023 as
+        amended by 17/2026) is about "a Tax Return submitted to the Authority".
+      - Filed or submitted: where correcting it raises its Payable Tax by "more than (10,000) ten thousand Dirhams", a
+        voluntary disclosure is due "within (20) twenty Business Days from the date when the Taxable Person became
+        aware of the error" (Art. 10(1)(a)). Where the amount is "equal to (10,000) ten thousand Dirhams or less", the
+        error is corrected "in the Tax Return that has not become due for submission for a previous Tax Period or in
+        the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier" (Art.
+        10(1)(b)(1)), or by a voluntary disclosure "in the event that there is no Tax Return through which the error
+        can be corrected according to subparagraph 1" (Art. 10(1)(b)(2)).
+
+      Wherever a share is added back (on the earlier return, by a voluntary disclosure, or under **Errors of earlier
+      Tax Periods** on the settlement period's return or a later one), the user takes the same amount out of the
+      settlement period's taxable income with the manual adjustment `other_deductions` (**Less: other deductions**),
+      so it is not taxed twice. A share added back nowhere stays taxed in the settlement period. For a Tax Group
+      member the adjustment goes on its own return of the period, which the group's return reads until it is marked
+      filed. When the settlement period's return is approved or submitted, the warning says to reopen it for the
+      adjustment, or to correct it by a voluntary disclosure once it is filed. When it is filed, or the group's
+      return is marked filed, the adjustment no longer reaches it, and the warning says to take the shares out by a
+      voluntary disclosure of that return instead.
+    - **Interest limitation.** `other_deductions` and an add-back of income leave net interest expenditure as booked.
+      That is lower than the interest incurred by the share in the settlement period, and higher in the earlier one.
+      Where net interest expenditure exceeds AED 12 million and the general interest limitation applies (Decree-Law
+      47/2022 Art. 30), the share is deducted outside the limitation in the settlement period, so the limitation
+      disallows less than it should there, and more than it should in the earlier period. The warning says so and
+      asks the user's tax adviser to adjust net interest expenditure instead; the app has no adjustment for it.
+    - Tests `a_true_up_of_earlier_tax_periods_interest_is_flagged`, `a_true_up_names_the_status_of_each_return`,
+      `a_true_up_warning_leaves_the_ct_computation_alone`, `the_assistant_says_what_a_confirmed_settlement_trued_up`,
+      `a_members_loan_true_up_is_named_on_the_group_return`,
       `a_settlement_matched_before_lines_kept_the_gap_reads_it_from_the_note`.
   - **Variable rate** (`loan.variable`, e.g. EIBOR-linked) marks a loan whose schedule's interest is only an estimate:
     each of its repayments is matched with the interest the bank charged, so its principal never drifts from the
