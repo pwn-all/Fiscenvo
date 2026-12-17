@@ -2390,17 +2390,16 @@ pub(crate) fn ct_applies(s: &Settings, start: Date) -> bool {
 }
 
 /// The status of the Corporate Tax return that covers `p` (`open` while there is none), and whether it is a Tax Group's,
-/// which the Parent files for the group (Art. 40(4)-(5)): in one of the company's stays in a group (`in_stay`), the
-/// group's (`filed` once marked filed with the company in it), whatever its own return of that period says; else its own.
+/// which the Parent files for the group (Art. 40(4)-(5)): the group's that covers it (`tax_group::covering`; `filed`
+/// once marked filed with the company in it), whatever its own return of that period says; else its own.
 pub(crate) async fn ct_status(
     st: &AppState,
     ctx: &CompanyCtx,
     groups: &[crate::tax_group::Membership],
     p: Period,
 ) -> AppResult<(String, bool)> {
-    if groups.iter().any(|g| g.in_stay(p.start, p.end)) {
-        let filed = groups.iter().any(|g| g.filed_for(p.start));
-        return Ok((if filed { "filed" } else { "open" }.into(), true));
+    if let Some(g) = crate::tax_group::covering(groups, p.start, p.end) {
+        return Ok((if g.filed_for(p.start) { "filed" } else { "open" }.into(), true));
     }
     let own: Option<String> =
         sqlx::query_scalar("SELECT status FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_start = $2")
@@ -2726,9 +2725,9 @@ struct Replay {
 /// claim was not sent by its due date); the others are worked out again
 /// as their own return works them out (`ct_figures`): from the books (`derived`: a Qualifying Free Zone Person's
 /// postings by basis), with their errors of earlier periods, their transfer pricing adjustments from their documents and
-/// a Qualifying Free Zone Person's 0%/9% tax. A period of a Tax Group the company was in is the group's (CT Law Art.
-/// 40(4)): its losses stay with the group, and after its last one the company carries on with what it takes out of the
-/// group (`tax_group::Membership::carry_out`, Art. 42(6)-(7)).
+/// a Qualifying Free Zone Person's 0%/9% tax. A period a Tax Group's return covers (`tax_group::covering`) is the
+/// group's (CT Law Art. 40(4)): its losses stay with the group, and after each stay the company carries on with what it
+/// takes out of the group (`tax_group::Membership::carry_out`, Art. 42(6)-(7)).
 async fn ct_replay(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2748,15 +2747,21 @@ async fn ct_replay(
     let mut rd = corporate_tax::RdCarry::default();
     let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
     let mut interest_changed = Vec::new();
+    // The group of the period before and that period's last day: a stay ends where the next period is not that group's.
+    let mut stay: Option<(&crate::tax_group::Membership, Date)> = None;
+    let left = |g: &crate::tax_group::Membership, q: &Period| {
+        !crate::tax_group::covering(&groups, q.start, q.end).is_some_and(|n| std::ptr::eq(n, g))
+    };
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
-        if let Some(g) = groups.iter().find(|g| g.covers(q.start, q.end)) {
+        if let Some((g, until)) = stay.filter(|(g, _)| left(g, &q)) {
+            (losses, interest, rd) = g.carry_out(until);
+        }
+        stay = crate::tax_group::covering(&groups, q.start, q.end).map(|g| (g, q.end));
+        if stay.is_some() {
             previous = Some(q.start);
             if profile.qualifying_free_zone {
                 failed.push(None); // kept in step with `earlier` (`qfzp::lost`)
-            }
-            if g.ends(q.end) {
-                (losses, interest, rd) = g.carry_out();
             }
             continue;
         }
@@ -2854,6 +2859,9 @@ async fn ct_replay(
                 prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
             }
         }
+    }
+    if let Some((g, until)) = stay.filter(|(g, _)| left(g, &ct_period(s, before))) {
+        (losses, interest, rd) = g.carry_out(until);
     }
     bring_losses_forward(&mut losses, profile, previous, before);
     Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed, groups })
@@ -3010,13 +3018,23 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         c.detail = Some(json!(trued));
     }
     // The Parent files the group's return (Art. 40(4)-(5)): approving this one is refused (`approve`).
-    let grouped = groups.iter().any(|g| g.covers(f.period.start, f.period.end));
+    let grouped = crate::tax_group::covering(&groups, f.period.start, f.period.end).is_some();
     check(
         &mut checks,
         "ct_tax_group_member",
         "error",
         grouped.then(|| f.period.start.to_string()).into_iter().collect(),
     );
+    // Errors of earlier Tax Periods saved before a Tax Group covered them (`update` takes no new one): the group's return
+    // does not read a group period's; one naming a group's period is taxed here, so this return is not approved with it.
+    let of_group = |p: &str| {
+        v::parse_date(p).is_some_and(|d| crate::tax_group::covering(&groups, d, ct_period(&s, d).end).is_some())
+    };
+    let mut group_errors: Vec<String> =
+        f.data.ct_errors.iter().map(|x| x.period.clone()).filter(|p| grouped || of_group(p)).collect();
+    group_errors.sort();
+    group_errors.dedup();
+    check(&mut checks, "ct_errors_tax_group_period", if grouped { "warning" } else { "error" }, group_errors);
     let unfiled = groups.iter().filter_map(|g| g.unfiled_before(f.period.start)).collect();
     check(&mut checks, "ct_tax_group_not_filed", "warning", unfiled);
     if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
@@ -5854,30 +5872,44 @@ async fn update(
     }
     e.finish()?;
     // A Tax Group's periods are the group's, whose return the Parent files (Art. 40(4)-(5)): a company's own return
-    // takes no error of one, nor any error while it is one. Rows saved before keep their periods.
-    let new: Vec<&CtError> =
-        ct_errors.iter().filter(|x| !f.data.ct_errors.iter().any(|o| o.period == x.period)).collect();
-    if let Some(cal) = calendar.as_ref().filter(|_| !new.is_empty()) {
+    // takes no error of one, nor any while it is one (`tax_group::covering`). Rows saved before may stay, be reduced or
+    // be removed (`ct_errors_tax_group_period` lists them): a period whose rows grow in number or amount is checked.
+    let tally = |rows: &[CtError], p: &str| {
+        rows.iter().filter(|x| x.period == p).fold((0, Decimal::ZERO), |(n, total), x| (n + 1, total + x.increase))
+    };
+    let grown: Vec<&str> = ct_errors
+        .iter()
+        .map(|x| x.period.as_str())
+        .filter(|p| {
+            let ((n, total), (was_n, was_total)) = (tally(&ct_errors, p), tally(&f.data.ct_errors, p));
+            n > was_n || total > was_total
+        })
+        .collect();
+    if let Some(cal) = calendar.as_ref().filter(|_| !grown.is_empty()) {
         let groups = crate::tax_group::memberships(&st, &ctx).await?;
-        if groups.iter().any(|g| g.in_stay(f.period.start, f.period.end)) {
+        if crate::tax_group::covering(&groups, f.period.start, f.period.end).is_some() {
             return Err(AppError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "tax_group_member",
                 "This Tax Period is one of a Tax Group's: the Parent files the group's return, as members do not file \
                  returns of their own (Corporate Tax Law, Art. 40(5)), so this company's own return of it takes no errors \
-                 of earlier Tax Periods",
+                 of earlier Tax Periods. An error of one of the company's own earlier Tax Periods raising its Payable Tax \
+                 by AED 10,000 or less goes in a return of its own for an earlier Tax Period that is not due yet, if there \
+                 is one (Executive Regulation of the Tax Procedures Law, Art. 10(1)(b)(1)); otherwise it is corrected by a \
+                 Voluntary Disclosure of that period's return within 20 Business Days (Art. 10(1)(a), 10(1)(b)(2))",
             ));
         }
-        let grouped = |d: Date| groups.iter().any(|g| g.in_stay(d, ct_period(cal, d).end));
-        if let Some(d) = new.iter().find_map(|x| v::parse_date(&x.period).filter(|d| grouped(*d))) {
+        let grouped = |d: Date| crate::tax_group::covering(&groups, d, ct_period(cal, d).end).is_some();
+        if let Some(d) = grown.iter().find_map(|p| v::parse_date(p).filter(|d| grouped(*d))) {
             return Err(AppError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "tax_group_period",
                 format!(
-                    "The Tax Period from {d} is one of a Tax Group's, so it is corrected through the group's return, which \
-                     the Parent files: members do not file returns of their own (Corporate Tax Law, Art. 40(5)). The \
-                     Parent corrects it in the group's later return in EmaraTax, or by a Voluntary Disclosure of the \
-                     group's return, in EmaraTax or on the group's page once that return is marked filed here"
+                    "The Tax Period from {d} is one of a Tax Group's: the group's return covers it, and the Parent \
+                     files that return, as members do not file returns of their own (Corporate Tax Law, Art. 40(5)), so \
+                     this company's own return does not take an error of it. The Parent corrects the group's return: in \
+                     the app, by a Voluntary Disclosure prepared on the group's page once that return is marked filed \
+                     here"
                 ),
             ));
         }
@@ -6083,6 +6115,17 @@ pub async fn approve(
         return Err(AppError::conflict(
             "tax_group_member",
             "This Tax Period is one of a Tax Group's: the Parent files the group's return (Tax → Tax group), not this company",
+        ));
+    }
+    if let Some(c) = checks.iter().find(|c| c.code == "ct_errors_tax_group_period") {
+        return Err(AppError::conflict(
+            "tax_group_period",
+            format!(
+                "The errors of earlier Tax Periods from {} are of Tax Group periods, which the group's return covers \
+                 and the Parent corrects (Corporate Tax Law, Art. 40(5)): this company's own return does not take them, \
+                 so remove them first",
+                c.refs.join(", ")
+            ),
         ));
     }
     if !transfers.is_empty() && !enough_to_give(&f, &live) {

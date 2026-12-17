@@ -1830,16 +1830,25 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   submit a voluntary disclosure within 20 business days; up to that, if you must submit a tax return, correct it in
   the return of an earlier Tax Period that is not yet due or in the return of the period you found it in, whichever is
   earlier, or by a voluntary disclosure if there is no such return. To prepare a voluntary disclosure in the app, mark
-  that return filed here first. If it has not been submitted yet, correct it before you submit it. A share of a Tax
-  Group period is in the group's return, which the Parent files: members do not file returns of their own, and a
-  member's own return does not take the error. The group's page has no field for errors of earlier Tax Periods, so the
-  Parent makes a correction in the group's later return in EmaraTax, or submits a voluntary disclosure of the group's
-  return in EmaraTax or prepares it on the group's page once that return is marked filed here.
-  The app changes no tax figure for this. Wherever you add a share back (on the earlier return, by a disclosure, or
-  under **Errors of earlier Tax Periods**), take the same amount out of the settlement period's taxable income with the
-  adjustment **Less: other deductions**, so it is not taxed twice; a share you add back nowhere stays taxed in the
-  settlement period. A Tax Group member enters the adjustment on its own return of the period, which the group's return
-  reads.
+  that return filed here first. If it has not been submitted yet, correct it before you submit it.
+  The app changes no tax figure for this. Take a share out of the settlement period's taxable income with the
+  adjustment **Less: other deductions** only where you add it back, so it is not taxed twice; a share you add back
+  nowhere stays taxed in the settlement period. Where you add it back depends on which return covers each period:
+  - A share of your own earlier Tax Period, settled in a period of your own: on the earlier return, by a disclosure, or
+    under **Errors of earlier Tax Periods** on the settlement period's return or a later one.
+  - A share of your own earlier Tax Period, settled in a Tax Group period: you file no return of your own for that
+    period, so neither your return of it nor the group's takes the error. Unless a return of your own for an earlier
+    Tax Period that is not due yet can take it, submit a voluntary disclosure of the share's return within 20 business
+    days; to prepare it in the app, mark that return filed here first.
+  - A share of a Tax Group period: the Parent corrects the group's return, as members do not file returns of their
+    own, and no return of your own takes the error. In the app that is a voluntary disclosure of the group's return,
+    prepared on the group's page once that return is marked filed here, with the share taken out by **Less: other
+    deductions** on your own return of the settlement period (a member's own return of a group period, which the
+    group's return reads). If the settlement period is one of the same group's, the Parent may instead enter the share
+    under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax and take it out there as a
+    deduction too: the two cancel out, so enter neither here, and the group's figures here stay equal to the return
+    filed.
+
   If the settlement period's return is already approved or submitted here, reopen it for that if it has not been
   submitted to the FTA; if it has, mark it filed here and correct it by a voluntary disclosure. If it is marked filed
   (for a Tax Group, if the group's return is marked filed), take the amount out by a voluntary disclosure of that
@@ -2701,8 +2710,11 @@ Set the group's realisation election in the last step of Tax Group setup. It app
 that each account code has the same purpose in every member. The member rows show the income available for
 pre-grouping losses after the interest limit. Confirm loss continuity in each member's own return. A company's own
 return does not take **Errors of earlier Tax Periods** of a group period, nor any while its own period is one: the
-Parent corrects the group's return, in the group's later return in EmaraTax or by a voluntary disclosure of the group's
-return. Where several members make R&D cost contributions,
+Parent corrects the group's return (in the app, by a voluntary disclosure on the group's page once that return is
+marked filed), and an error of the company's own earlier period goes in a return of its own that is not due yet, if
+one can take it, or else in a voluntary disclosure of that period's return. A row saved before a group was recorded for
+its period can only be reduced or removed, and is flagged until it is: a return of the company's own is not approved
+with it. A company's years before its first stay in a group, between two stays and after its last one are its own. Where several members make R&D cost contributions,
 give each arrangement the same reference and full staff count on each participating claim. Include the
 shared staff in each member's total. The group counts them once.
 
