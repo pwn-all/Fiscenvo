@@ -1067,7 +1067,8 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
             }
         }
         let (r, b, _) = filed(&all[s]).expect("filed").latest();
-        // A member that joined after it starts from what was declared for it.
+        // A member that joined after it starts from what was declared for it; one admitted again after it, from what was
+        // declared then (below).
         c.balances.extend(b.iter().map(|(id, x)| (*id, *x)));
         (c.pool, c.interest, c.rd, from) =
             (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone(), s + 1);
@@ -1090,7 +1091,15 @@ async fn replay(st: &AppState, l: &Loaded, tg: &TaxGroup, idx: usize) -> AppResu
     let kind = |code: &str| books[l.parent].account(code).kind;
     let mut shown = None;
     let mut origins = HashMap::new();
-    for p in &all[from..until] {
+    for (i, p) in all.iter().enumerate().take(until).skip(from) {
+        // A company admitted again starts its new stay from what was declared for it then, its own unused Tax Losses on
+        // its joining day (Art. 42(3)), not from what its earlier stay left: it took those out (Art. 42(6)) and its own
+        // returns since used or added to them (Art. 37).
+        if let Some(prev) = i.checked_sub(1).map(|j| all[j].start) {
+            for m in ms.iter().filter(|m| tg.active(m.id, p.start) && !tg.active(m.id, prev)) {
+                c.balances.insert(m.id, tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default());
+            }
+        }
         if let Some(f) = filed(p) {
             // A filed return keeps what it used; what an earlier disclosure changed since passes through it.
             let (r, _, lines) = f.latest();
