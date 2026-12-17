@@ -2356,15 +2356,18 @@ pub fn basis_figures(
         .sum();
     let claimed: Decimal =
         participation.iter().filter(|l| l.exempt && l.amount > Decimal::ZERO).map(|l| l.amount).sum();
+    // Interest a loan's final settlement here trued up that disclosures of the earlier returns put back there
+    // (`filings::trued_up_exclusion`): out of taxable income and back into interest expenditure (Art. 30).
+    let trued = adj.get("interest_trued_up").copied().unwrap_or_default();
     BasisFigures {
         revenue,
         accounting_income: pl.profit_before_tax,
         participation: participations::exempt(participation),
         exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min((income - claimed).max(Decimal::ZERO)),
-        other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
-        interest_expense: interest.0,
+        other_deductions: adj.get("other_deductions").copied().unwrap_or_default() + trued,
+        interest_expense: interest.0 + trued,
         interest_income: interest.1,
-        net_interest: interest.0 - add_backs.interest_specific - interest.1,
+        net_interest: interest.0 + trued - add_backs.interest_specific - interest.1,
         depreciation,
         tp_downward: adj.get("tp_downward").copied().unwrap_or_default(),
         add_backs,

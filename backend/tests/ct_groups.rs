@@ -2894,8 +2894,9 @@ async fn admitted_again(ceo: &mut Browser) -> [String; 5] {
 /// A company admitted again declares the pre-grouping losses it brings, 0 too (CT Law Art. 42(3)): left out, the Tax Group
 /// is refused rather than starting it from nothing. The app offers its latest figure with where it is from: what the
 /// Subsidiary's first stay left it in the group's 2024 return (100,000), then, once its own 2025 return is filed, the
-/// 250,000 that return carried forward (those 100,000 and its 150,000 loss of 2025). Only an owner of the group and of
-/// the company reads it.
+/// 250,000 that return carried forward (those 100,000 and its 150,000 loss of 2025). Back in the group, an edit keeps
+/// what it was saved with, none too, until its joining day moves. Only an owner of the group and of the company reads
+/// it.
 #[tokio::test]
 async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
     let Some((mut ceo, _)) = owner("ctg-again-declare").await else { return };
@@ -2961,6 +2962,19 @@ async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
 
     let g = ceo.ok("PUT", &path, Some(again(Some("0")))).await;
     assert_eq!(g["tax_group"]["pre_grouping_losses"][&s], "0", "{g}");
+    // Back, it is edited without a figure, as a group saved before one was asked: its joining day stays, so it keeps
+    // none (0); moving that day asks again.
+    let g = ceo.ok("PUT", &path, Some(again(None))).await;
+    assert!(g["tax_group"]["pre_grouping_losses"].get(&s).is_none(), "{g}");
+    ceo.ok("PUT", &path, Some(again(None))).await;
+    let mut moved = again(None);
+    moved["joined_on"][&s] = json!("2026-02-01");
+    let (status, err) = ceo.call("PUT", &path, Some(moved)).await;
+    assert_eq!(
+        (status, err["fields"][format!("tax_group.pre_grouping_losses.{s}")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
 
     let mut other = Browser::new(&ceo.app);
     other.register("Omar", &format!("ctg-other-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2968,6 +2982,65 @@ async fn a_company_admitted_again_declares_its_pre_grouping_losses() {
     let theirs = company(&mut other, "Oasis LLC", "100567567500003").await;
     let (status, _) = ceo.call("GET", &format!("{path}/pre-grouping?company={theirs}"), None).await;
     assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
+}
+
+/// Files the company's own Corporate Tax return at `ct` on `on`.
+async fn file_own(b: &mut Browser, ct: &str, on: &str) {
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{ct}/approve"), None).await;
+    b.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": format!("CT-{on}"), "filed_at": on }))).await;
+}
+
+/// The pre-grouping figure offered is the company's unused Tax Losses as they stand (CT Law Art. 37, 42(3), 42(6)):
+/// - its own 2024 return, filed with a loss of 300,000, is not offered once it was in the group in 2025 (that stay used
+///   or kept them), while the group's 2025 return is not marked filed: nothing is offered, and a figure is required;
+/// - a company whose own 2024 loss of 100,000 a disclosure raised to 200,000 after its 2025 return (100,000 of income,
+///   75,000 of the loss used) was filed has 125,000 left, not the 25,000 that return carried forward.
+#[tokio::test]
+async fn the_pre_grouping_figure_offered_is_the_one_left_on_joining() {
+    let Some((mut ceo, _)) = owner("ctg-again-offer").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let y = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let x = company(&mut ceo, "Falcon Logistics LLC", "100567567500003").await;
+    for (date, debit, credit, amount, cid) in [
+        ("2024-06-30", "6300", "1010", "300000", &s),
+        ("2024-06-30", "6300", "1010", "100000", &y),
+        ("2025-06-30", "1010", "4000", "100000", &y),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, debit, credit, amount)))
+            .await;
+    }
+    file_own(&mut ceo, &format!("/api/companies/{s}/filings/ct/2024-01-01"), "2025-03-31").await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let path = format!("/api/groups/{gid}/tax-group");
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let h = ceo.ok("GET", &format!("{path}/pre-grouping?company={s}&joined_on=2026-01-01"), None).await;
+    assert_eq!((&h["admitted_again"], &h["amount"], &h["source"]), (&json!(true), &Value::Null, &Value::Null), "{h}");
+
+    let (y24, y25) =
+        (format!("/api/companies/{y}/filings/ct/2024-01-01"), format!("/api/companies/{y}/filings/ct/2025-01-01"));
+    file_own(&mut ceo, &y24, "2025-03-31").await;
+    file_own(&mut ceo, &y25, "2026-03-31").await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "-100000" }], "reason": "Costs left out",
+                       "aware_on": "2026-04-01" });
+    let vd = ceo.ok("POST", &format!("{y24}/disclosures"), Some(body)).await;
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("/api/companies/{y}/disclosures/{vid}/approve"), None).await;
+    let submit = json!({ "reference": "VD-Y-24", "submitted_on": "2026-04-01" });
+    ceo.ok("POST", &format!("/api/companies/{y}/disclosures/{vid}/submit"), Some(submit)).await;
+    let h = ceo.ok("GET", &format!("{path}/pre-grouping?company={y}&joined_on=2026-01-01"), None).await;
+    assert_eq!(
+        (&h["admitted_again"], &h["amount"], &h["source"], &h["period_start"]),
+        (&json!(false), &json!("125000.00"), &json!("own_return"), &json!("2025-01-01")),
+        "{h}"
+    );
 }
 
 /// Admitted again, the Subsidiary's pre-grouping losses are the 250,000 declared then, its own unused Tax Losses on its
@@ -4980,4 +5053,72 @@ async fn a_tax_group_definition_cannot_supply_filed_returns() {
     });
     let group = ceo.ok("PUT", &path, Some(definition)).await;
     assert!(group["tax_group"]["filed"].is_null());
+}
+
+/// A member's loan settled in a group year that trued up interest its instalments of an earlier year overstated is
+/// named on the group's return (Decree-Law 47/2022 Art. 30, 40(5)): the Subsidiary's loan of 20,000, 200 of interest
+/// in its 2025 instalment and 100 in its 2026 one, both at the schedule's split, settled on 1 February 2026 leaving 150,
+/// of which 100 is 2025's.
+#[tokio::test]
+async fn a_members_loan_true_up_is_named_on_the_group_return() {
+    let Some((mut ceo, _)) = owner("ctg-trued").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let base = format!("/api/companies/{s}");
+    let acc = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE070331234567890123456" })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let schedule = json!([{ "date": "2025-12-01", "principal": "10000", "interest": "200" },
+                          { "date": "2026-01-01", "principal": "5000", "interest": "100" },
+                          { "date": "2026-02-01", "principal": "5000", "interest": "50" }]);
+    let loan = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "Term loan", "bank": "ADCB", "account_id": acc, "amount": "20000",
+                         "start": "2025-11-01", "expiry": "2026-02-01",
+                         "loan": { "rate": "6", "method": "custom", "schedule": schedule } })),
+        )
+        .await;
+    let content = "Date;Description;Reference;Debit;Credit\n01/11/2025;LOAN DRAWDOWN;D;;20,000.00\n\
+                   01/12/2025;LOAN INSTALMENT;I1;10,200.00;\n01/01/2026;LOAN INSTALMENT;I2;5,100.00;\n\
+                   01/02/2026;LOAN SETTLEMENT;F;4,880.00;\n";
+    ceo.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({ "content": content }))).await;
+    let list = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={acc}&limit=50"), None).await;
+    let line = |r: &str| {
+        list["items"].as_array().unwrap().iter().find(|t| t["reference"] == r).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for (r, part, interest, payoff) in [
+        ("D", "drawdown", Value::Null, false),
+        ("I1", "instalment", Value::Null, false),
+        ("I2", "instalment", Value::Null, false),
+        ("F", "instalment", json!("30"), true),
+    ] {
+        let link =
+            json!({ "kind": "facility", "id": loan["id"], "part": part, "interest": interest, "payoff": payoff });
+        ceo.ok("POST", &format!("{base}/bank/transactions/{}/match", line(r)), Some(json!({ "links": [link] }))).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
+    let t = &r["interest_trued_up"];
+    assert_eq!(
+        (&t[0]["company"], &t[0]["amount"], &t[0]["periods"]),
+        (&json!(s), &json!("150.00"), &json!([{ "start": "2025-01-01", "amount": "100.00" }])),
+        "{t}"
+    );
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
+    assert_eq!(r["interest_trued_up"], json!([]), "{}", r["interest_trued_up"]);
 }

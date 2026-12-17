@@ -321,6 +321,14 @@ P&L of the period, on the basis the return uses:
   persons are outside the rule (Art. 30(6)).
 - **Tax Groups** add the members' net interest (interest between members nets out), leaving out a member that is
   a bank or insurer, its depreciation too (MD126 Art. 12(5)).
+- **A loan's interest trued up from earlier periods.** A loan's final settlement that books principal the app still
+  showed against interest corrects interest its earlier instalments overstated
+  ([FACILITIES.md](FACILITIES.md#loans)). What submitted voluntary disclosures of the earlier returns added back for
+  it, on rows naming the loan, at most the gap, comes out of the settlement period's taxable income (with the other
+  deductions) and back into its interest expenditure, so the same interest is neither deducted twice nor taxed twice
+  (Art. 20, 30). It is not a manual adjustment: the return works it out (`interest_trued_up` in the figures, with each
+  earlier period's share, its return's status, the tax the share adds while that return is filed and not disclosed,
+  and what was disclosed). Nothing disclosed, nothing is taken out.
 - **The limitation (Schedule 19; Art. 30(1)-(4); MD126 Art. 8-9; CTGIDL1 §6).** When the period's net interest
   with the disallowed interest brought forward (19.2.4) exceeds the de minimis, net interest is deductible up to the
   higher of the de minimis and 30% of adjusted EBITDA (19.2.6): taxable income before this rule and before losses,
@@ -673,12 +681,17 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   of the new stay all start from them, so they are neither lost nor used twice (`replay`; tests
   `a_member_admitted_again_starts_from_the_pre_grouping_losses_declared_then`,
   `a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_declared_for_its_new_stay`). The figure is
-  required when it is admitted again, 0 too (`422 tax_group.pre_grouping_losses.<id>: required`): a company admitted
-  again is one taken out of the group (`left`) or named by a return filed for a period before its new joining day. The
-  setup fills in the latest figure the app has and says where it is from (`GET
-  /api/groups/:id/tax-group/pre-grouping?company&joined_on`): the losses its own last Corporate Tax return marked
-  filed carried forward, as its last submitted disclosure left them, or what the group's return of its earlier stay
-  left it, whichever period ended later (test `a_company_admitted_again_declares_its_pre_grouping_losses`). Taken out again before a return of its
+  required when its joining day is set or moved for a company admitted again, 0 too (`422
+  tax_group.pre_grouping_losses.<id>: required`): a company admitted again is one taken out of the group (`left`) or
+  named by a return filed for a period before its new joining day. A member already back whose joining day stays as it
+  is keeps what it was saved with, none counting as 0. The setup fills in the latest figure the app has and says where
+  it is from (`GET /api/groups/:id/tax-group/pre-grouping?company&joined_on`, for a member too): the losses its own
+  last Corporate Tax return marked filed carried forward, as the submitted disclosures of it or of an earlier return
+  left them (`ct_carried_in`), or what the group's return of its earlier stay left it, whichever period ended later.
+  Its own return from before a stay in the group is never offered, since that stay used or kept those losses: with
+  that stay's return not marked filed nothing is offered (tests
+  `a_company_admitted_again_declares_its_pre_grouping_losses`,
+  `the_pre_grouping_figure_offered_is_the_one_left_on_joining`). Taken out again before a return of its
   later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
   before that stay began, so its own returns between the stays use it (test
   `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one

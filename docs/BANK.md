@@ -123,7 +123,8 @@ the bank text, customer or supplier name, the customer's virtual account named i
 itself when the line is its exact amount and names its number, or its customer's virtual account. Confidence is high,
 medium or low. "Accept clear matches" accepts every line whose best suggestion is high and at least 20
 points ahead of the next one. Both checks consider all candidates, including those outside the five
-shown. A line naming several documents needs manual allocation. The keyboard works in the reconcile panel: Enter accepts the first
+shown, except a variable-rate loan's instalment (`interest_required`), which is matched only with the interest of the
+bank's statement typed beside it ([FACILITIES.md](FACILITIES.md#loans)). A line naming several documents needs manual allocation. The keyboard works in the reconcile panel: Enter accepts the first
 suggestion, I ignores, J moves to the next line.
 
 **Ask AI** sends the line's text, date and amount (never other data) to the company's AI provider and

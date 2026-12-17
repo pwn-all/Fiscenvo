@@ -107,6 +107,7 @@
 			pre_grouping_losses: Object.fromEntries(g.companies.map((c) => [c, tg?.pre_grouping_losses[c] ?? '']))
 		};
 		errs = {};
+		pre = {};
 		step = 0;
 		setup = true;
 	}
@@ -114,23 +115,30 @@
 	const added = $derived(Object.keys(draft.joined_on).filter((id) => !group?.companies.includes(id)).sort());
 	const members = $derived([...(group?.companies ?? []), ...added]);
 	const subsidiaries = $derived(members.filter((c) => c !== draft.parent));
-	/** Of each company added: whether it was in the group before, and the app's latest figure of its unused losses. */
+	/** Of each company whose joining day is set here: whether it was in the group before, and the app's latest figure of
+	 * its unused losses on that day. */
 	let pre = $state<Record<string, PreGroupingHint>>({});
+	/** The latest request of each company: an earlier answer arriving later is not the one for its date now. */
+	const asked: Record<string, number> = {};
 	async function prefill(id: string) {
 		const g = group;
 		if (!g) return;
 		const on = draft.joined_on[id];
+		const n = (asked[id] = (asked[id] ?? 0) + 1);
 		try {
 			const r = await get<PreGroupingHint>(`/api/groups/${g.id}/tax-group/pre-grouping?company=${id}${on ? `&joined_on=${on}` : ''}`);
+			if (asked[id] !== n || !setup || g !== group || !(id in draft.joined_on)) return;
 			const was = pre[id]?.amount;
 			pre[id] = r;
-			// The figure offered fills the field until the user types another.
+			// The figure offered fills the field until the user types another; a day with none offered empties it again.
 			const typed = draft.pre_grouping_losses[id]?.trim();
-			if (r.amount !== null && id in draft.joined_on && (!typed || typed === was)) draft.pre_grouping_losses[id] = r.amount;
+			if (!typed || typed === was) draft.pre_grouping_losses[id] = r.amount ?? '';
 		} catch {
 			// The field stays as typed: the server still asks for a figure when it needs one.
 		}
 	}
+	/** A figure is declared for a company admitted again whose joining day is set or moved here (`put_tax_group`). */
+	const needsFigure = (id: string) => !!pre[id]?.admitted_again && (added.includes(id) || draft.joined_on[id] !== group?.tax_group?.joined_on?.[id]);
 	function preHint(id: string): string | undefined {
 		const p = pre[id];
 		if (!p) return undefined;
@@ -149,6 +157,7 @@
 			delete draft.joined_on[id];
 			delete draft.ownership[id];
 			delete draft.pre_grouping_losses[id];
+			delete pre[id];
 		}
 	}
 	const conditionErrors = $derived(
@@ -188,6 +197,8 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
+			// Why a figure is asked for, under its field.
+			for (const k of keys) if (k.startsWith('tax_group.pre_grouping_losses.')) prefill(k.split('.')[2]);
 			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping') || k.includes('joined_on') || k.startsWith('companies')) ? 1 : keys.some((k) => k.includes('effective') || k.startsWith('realisation.')) ? 2 : 0;
 			if (e instanceof ApiError && e.error === 'group_changed') setup = false;
 			refused(e);
@@ -440,14 +451,14 @@
 							<p class="small muted">{t('tg.ownership_hint')}</p>
 							{#each subsidiaries as c (c)}
 								{#if !filed.length || c in draft.joined_on}
-									<Field id="tg-join-{c}" label={t('tg.joined_on', { name: companyName(c) })} type="date" bind:value={draft.joined_on[c]} optional={!added.includes(c)} min={draft.effective_from} error={errs[`tax_group.joined_on.${c}`]} oninput={() => added.includes(c) && prefill(c)} />
+									<Field id="tg-join-{c}" label={t('tg.joined_on', { name: companyName(c) })} type="date" bind:value={draft.joined_on[c]} optional={!added.includes(c)} min={draft.effective_from} error={errs[`tax_group.joined_on.${c}`]} oninput={() => prefill(c)} />
 								{/if}
 								<Field id="tg-own-{c}" label={t('tg.ownership', { name: companyName(c) })} bind:value={draft.ownership[c]} inputmode="decimal" dir="ltr" error={errs[`tax_group.ownership.${c}`]} />
 							{/each}
 							<p class="small muted">{t('tg.pre_grouping_hint')}</p>
 							<div class="grid c2">
 								{#each members as c (c)}
-									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional={!pre[c]?.admitted_again} hint={added.includes(c) ? preHint(c) : undefined} error={errs[`tax_group.pre_grouping_losses.${c}`]} />
+									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional={!needsFigure(c)} hint={preHint(c)} error={errs[`tax_group.pre_grouping_losses.${c}`]} />
 								{/each}
 							</div>
 						{:else}
@@ -493,6 +504,9 @@
 					{/each}
 					{#if report.result.warnings.includes('sbr_available')}<div class="alert">{t('tg.sbr_available')}</div>{/if}
 					{#if report.losses_changed?.length}<div class="alert warn" role="status">{t('tg.losses_changed', { periods: report.losses_changed.map(date).join(', ') })}</div>{/if}
+					{#each report.interest_trued_up ?? [] as x (x.company + x.loan)}
+						<div class="alert warn" role="status">{t('tg.trued_up', { name: companyName(x.company), amount: money(x.amount), periods: x.periods.map((p) => `${date(p.start)}: ${money(p.amount)}`).join(', ') })}</div>
+					{/each}
 					{#each report.pre_grouping_changed ?? [] as x (x.company)}
 						<div class="alert warn" role="status">{t('tg.pre_grouping_changed', { name: companyName(x.company), amount: money(x.corrected), declared: money(x.declared) })}</div>
 					{/each}

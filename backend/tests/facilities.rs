@@ -14,13 +14,22 @@ use serde_json::{Value, json};
 const PW: &str = "correct horse battery staple";
 
 async fn setup(who: &str) -> Option<(Router, sqlx::PgPool, Browser, String, String)> {
+    setup_ai(who, None).await
+}
+
+/// `setup`, with the assistant's model at `ai` when given.
+async fn setup_ai(who: &str, ai: Option<String>) -> Option<(Router, sqlx::PgPool, Browser, String, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url);
+    if let Some(ai) = ai {
+        cfg.ai_anthropic_url = ai;
+    }
+    let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("{who}-{run}@falcon.ae"), PW).await;
@@ -1028,7 +1037,8 @@ async fn outstanding(b: &mut Browser, base: &str, loan: &Value) -> rust_decimal:
 /// A variable-rate loan of 30,000 (10,000 with 150, 100 and 50 of scheduled interest) paid off on 1 March with 20,090:
 /// EIBOR fell, so 90 of it is interest, not the schedule's 100, and not the 9,990 that guessing the rest as interest
 /// would book. Every repayment of a variable rate needs the statement's interest, even one of exactly the scheduled
-/// instalment, whose split is only an estimate. Refused until the statement's interest is typed, it then clears 2610
+/// instalment, whose split is only an estimate: suggested at medium confidence as needing it, never accepted by "accept
+/// clear matches". Refused until the statement's interest is typed, it then clears 2610
 /// and 2620, and the year's interest expense, on the books and in the Corporate Tax return's net interest (Decree-Law
 /// 47/2022 Art. 30), is the 240 the bank charged.
 #[tokio::test]
@@ -1042,10 +1052,16 @@ async fn a_variable_rate_early_payoff_takes_the_banks_interest() {
         &mut ceo,
         &base,
         &acc,
-        "01/02/2026;LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN SETTLEMENT;P;20,090.00;\n",
+        "01/02/2026;ADCB LOAN INSTALMENT;I1;10,150.00;\n01/03/2026;LOAN SETTLEMENT;P;20,090.00;\n",
     )
     .await;
-    // Exactly the instalment the schedule asks, but at a variable rate: with the interest from the statement.
+    // Exactly the instalment the schedule asks, on its day with the bank's name, but at a variable rate: suggested as
+    // the schedule's estimate that needs the statement's interest, and never accepted by itself.
+    let s = ceo.ok("GET", &format!("{base}/bank/transactions/{}/suggestions", lines["I1"]), None).await;
+    let c = s.as_array().unwrap().iter().find(|c| c["kind"] == "facility").cloned().unwrap_or_default();
+    assert_eq!((&c["confidence"], &c["interest_required"]), (&json!("medium"), &json!(true)), "{s}");
+    let accepted = ceo.ok("POST", &format!("{base}/bank/accept-suggestions"), Some(json!({}))).await;
+    assert_eq!(accepted["matched"], 0, "{accepted}");
     let (status, err) = repay(&mut ceo, &base, &lines["I1"], &loan, None, false).await;
     assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("interest_required")), "{err}");
     let (status, t) = repay(&mut ceo, &base, &lines["I1"], &loan, Some("150"), false).await;
@@ -1341,15 +1357,15 @@ async fn a_final_settlement_trues_up_interest_the_schedule_split_differently() {
     }
 }
 
-/// A final settlement's true-up of interest that instalments of earlier Tax Periods overstated lands in its own period,
-/// while those periods' returns deducted it (Decree-Law 47/2022 Art. 30): the match says which periods, and so does the
-/// Corporate Tax return of the settlement's period, a warning with a link to each, since a return whose tax changes by
-/// more than AED 10,000 needs a voluntary disclosure (Executive Regulation of the Tax Procedures Law, Art. 10(1)(a)).
-/// The loan of 20,000 from 1 November 2025, its 1 December 2025 and 1 January 2026 instalments matched at the
-/// schedule's split, is settled on 1 February 2026 leaving 150.
-#[tokio::test]
-async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
-    let Some((_, _, mut ceo, base, acc)) = setup("payoff-periods").await else { return };
+/// The loan of 20,000 from 1 November 2025: 10,000 with 200 of interest on 1 December 2025, 5,000 with 100 on 1 January
+/// 2026 and 5,000 with 50 on 1 February 2026, its drawdown and first instalment matched (and, with `file_2025`, the
+/// 2025 Corporate Tax return filed), then its second instalment at the schedule's split: the 1 February settlement is
+/// left to match. Returns the company's base path, the loan and the lines.
+async fn earlier_loan(
+    who: &str,
+    file_2025: bool,
+) -> Option<(Router, Browser, String, Value, std::collections::HashMap<String, String>)> {
+    let (app, _, mut ceo, base, acc) = setup(who).await?;
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
     let schedule = json!([{ "date": "2025-12-01", "principal": "10000", "interest": "200" },
@@ -1365,22 +1381,165 @@ async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
         )
         .await;
     let csv = "01/11/2025;LOAN DRAWDOWN;D;;20,000.00\n01/12/2025;LOAN INSTALMENT;I1;10,200.00;\n\
-               01/01/2026;LOAN INSTALMENT;I2;5,100.00;\n01/02/2026;LOAN SETTLEMENT;F;4,880.00;\n";
-    let lines = statement(&mut ceo, &base, &acc, csv).await;
+               01/01/2026;LOAN INSTALMENT;I2;5,100.00;\n01/02/2026;LOAN SETTLEMENT;F;4,880.00;\n\
+               01/02/2026;LOAN SETTLEMENT;Z;5,050.00;\n";
+    let mut lines = statement(&mut ceo, &base, &acc, csv).await;
+    lines.insert("account".into(), acc);
     take(&mut ceo, &base, &lines["D"], &loan, "drawdown").await;
     take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
+    if file_2025 {
+        let ct = format!("{base}/filings/ct/2025-01-01");
+        for item in fiscenvo::filings::CT_CHECKLIST {
+            ceo.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+        }
+        ceo.ok("POST", &format!("{ct}/approve"), None).await;
+        ceo.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-01-15" })))
+            .await;
+    }
     take(&mut ceo, &base, &lines["I2"], &loan, "instalment").await;
-    let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("30"), true).await;
+    Some((app, ceo, base, loan, lines))
+}
+
+/// A final settlement's true-up of interest that instalments of earlier Tax Periods overstated lands in its own period,
+/// while those periods' returns deducted it (Decree-Law 47/2022 Art. 30). Its share of each earlier period is in
+/// proportion to the interest that period's instalments booked: of the 150 the 1 February 2026 settlement leaves, 100
+/// is 2025's (200 of the 300) and 50 stays with 2026. The match says so, however the line is matched: from the
+/// statement, by hand, or netting the 7150 line to nothing (200 of interest of which the 50 accrued, so the 150 true-up
+/// and the 150 beyond what accrued cancel out). The Corporate Tax return of 2026 warns with a link to 2025, that of 2025
+/// does not; an instalment from before Corporate Tax (a period starting before 1 June 2023) is never named.
+#[tokio::test]
+async fn a_true_up_of_earlier_tax_periods_interest_is_flagged() {
+    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-periods", false).await else { return };
+    let warned = json!([{ "code": "interest_trued_up", "amount": "150.00",
+                          "periods": [{ "start": "2025-01-01", "amount": "100.00" }] }]);
+    let (status, t) = repay(&mut ceo, &base, &lines["Z"], &loan, Some("200"), true).await;
     assert_eq!(status, StatusCode::OK, "{t}");
-    assert_eq!(t["warnings"], json!([{ "code": "interest_trued_up", "periods": ["2025-01-01"] }]), "{t}");
+    assert_eq!(splits(&t), [("2610".into(), dec("5000")), ("2620".into(), dec("50"))].into(), "{t}");
+    assert_eq!(t["warnings"], warned, "{t}");
     let ct = ceo.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
     let check = ct["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_loan_interest_trued_up").cloned();
     assert_eq!(
         check.map(|c| (c["severity"].clone(), c["refs"].clone())),
         Some((json!("warning"), json!(["2025-01-01"])))
     );
+    let shares = &ct["ct"]["interest_trued_up"]["loans"][0];
+    assert_eq!(
+        (&shares["amount"], &shares["periods"][0]["amount"], &shares["periods"][0]["status"]),
+        (&json!("150.00"), &json!("100.00"), &json!("open")),
+        "{shares}"
+    );
     let ct = ceo.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
     assert!(!ct["checks"].as_array().unwrap().iter().any(|c| c["code"] == "ct_loan_interest_trued_up"), "{ct}");
+
+    // By hand: an entry on the account matched to the loan answers the same.
+    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-entry", false).await else { return };
+    let entry = json!({ "date": "2026-02-01", "amount": "-4880", "description": "Loan settlement",
+                        "facility": { "kind": "facility", "id": loan["id"], "part": "instalment", "interest": "30",
+                                      "payoff": true } });
+    let t = ceo.ok("POST", &format!("{base}/bank/accounts/{}/entries", lines["account"]), Some(entry)).await;
+    assert_eq!(t["warnings"], warned, "{t}");
+
+    // Before Corporate Tax: drawn 1 April 2023, an instalment on 1 May 2023 and one on 1 May 2024, settled on 1 May 2025
+    // leaving 150: only 2024 is named, with its share of the 150 (100 of the 300 of interest: 50).
+    let Some((_, _, mut ceo, base, acc)) = setup("payoff-pre-ct").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let schedule = json!([{ "date": "2023-05-01", "principal": "10000", "interest": "200" },
+                          { "date": "2024-05-01", "principal": "5000", "interest": "100" },
+                          { "date": "2025-05-01", "principal": "5000", "interest": "50" }]);
+    let loan = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "Term loan", "bank": "ADCB", "account_id": acc, "amount": "20000",
+                         "start": "2023-04-01", "expiry": "2025-05-01",
+                         "loan": { "rate": "6", "method": "custom", "schedule": schedule } })),
+        )
+        .await;
+    let csv = "01/04/2023;LOAN DRAWDOWN;D;;20,000.00\n01/05/2023;LOAN INSTALMENT;I1;10,200.00;\n\
+               01/05/2024;LOAN INSTALMENT;I2;5,100.00;\n01/05/2025;LOAN SETTLEMENT;F;4,880.00;\n";
+    let lines = statement(&mut ceo, &base, &acc, csv).await;
+    take(&mut ceo, &base, &lines["D"], &loan, "drawdown").await;
+    take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
+    take(&mut ceo, &base, &lines["I2"], &loan, "instalment").await;
+    let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("30"), true).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["warnings"][0]["periods"], json!([{ "start": "2024-01-01", "amount": "50.00" }]), "{t}");
+}
+
+/// What a disclosure moves back is taken out of the settlement's period, and only that (Decree-Law 47/2022 Art. 20, 30):
+/// undisclosed, the 2026 return keeps the whole true-up of the loan above (Executive Regulation of the Tax Procedures
+/// Law, Art. 10(1)(b)); once a voluntary disclosure of the filed 2025 return adds the 100 on a row naming the loan
+/// (Art. 10(1)(a)), the 2026 return takes 100 out of its taxable income and adds it back to interest expenditure, so the
+/// same interest is not taxed twice. Such a row raises taxable income, in a period the true-up has a share of; once the
+/// 2026 return is approved, it can no longer take the amount out, and the row is refused.
+#[tokio::test]
+async fn a_disclosed_true_up_comes_out_of_the_settlement_period() {
+    let Some((_, mut ceo, base, loan, lines)) = earlier_loan("payoff-disclosed", true).await else { return };
+    let (status, t) = repay(&mut ceo, &base, &lines["F"], &loan, Some("30"), true).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let (ct25, ct26) = (format!("{base}/filings/ct/2025-01-01"), format!("{base}/filings/ct/2026-01-01"));
+    let figures = |f: &Value| {
+        let d = |v: &Value| dec(v.as_str().unwrap_or("0"));
+        (
+            d(&f["ct"]["income_before_losses"]),
+            d(&f["ct"]["interest"]["expense"]),
+            d(&f["ct"]["interest_trued_up"]["excluded"]),
+        )
+    };
+    let before = ceo.ok("GET", &ct26, None).await;
+    assert_eq!(
+        before["ct"]["interest_trued_up"]["loans"][0]["periods"][0],
+        json!({ "start": "2025-01-01", "amount": "100.00", "status": "filed", "tax_impact": "0.00", "disclosed": "0.00" })
+    );
+    let (income, interest, excluded) = figures(&before);
+    assert_eq!(excluded, dec("0"));
+
+    let row = |r: Value| json!({ "rows": [r], "reason": "The bank charged less interest", "aware_on": "2026-02-02" });
+    let other = uuid::Uuid::now_v7().to_string();
+    for (r, why) in [
+        (json!({ "box": "taxable_income", "amount": "-100", "loan": loan["id"] }), "lowers income"),
+        (json!({ "box": "revenue", "amount": "100", "loan": loan["id"] }), "revenue"),
+        (json!({ "box": "taxable_income", "amount": "100", "loan": other }), "no such true-up"),
+    ] {
+        let (status, err) = ceo.call("POST", &format!("{ct25}/disclosures"), Some(row(r))).await;
+        assert_eq!(
+            (status, field(&err, "rows.0.loan")),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+            "{why}: {err}"
+        );
+    }
+    let vd = ceo
+        .ok(
+            "POST",
+            &format!("{ct25}/disclosures"),
+            Some(row(json!({ "box": "taxable_income", "amount": "100", "loan": loan["id"] }))),
+        )
+        .await;
+    let vid = vd["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/disclosures/{vid}/submit"),
+        Some(json!({ "reference": "VD-25", "submitted_on": "2026-02-03" })),
+    )
+    .await;
+    let after = ceo.ok("GET", &ct26, None).await;
+    assert_eq!(
+        figures(&after),
+        (income - dec("100"), interest + dec("100"), dec("100")),
+        "{}",
+        after["ct"]["interest_trued_up"]
+    );
+    assert_eq!(after["ct"]["interest_trued_up"]["loans"][0]["periods"][0]["disclosed"], "100.00");
+
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ct26}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{ct26}/approve"), None).await;
+    let r = json!({ "box": "taxable_income", "amount": "1", "loan": loan["id"] });
+    let (status, err) = ceo.call("POST", &format!("{ct25}/disclosures"), Some(row(r))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("true_up_filed")), "{err}");
 }
 
 /// A loan that pays a supplier's bill draws on it like a bank line: AED 8,000 drawn of 10,000 leaves room for a 2,000
@@ -1990,4 +2149,72 @@ async fn facility_edits_and_deletes_respect_use_and_closed_books() {
     let (status, err) = ceo.call("DELETE", &url(&loan), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
     assert_eq!(ceo.ok("GET", &url(&loan), None).await["schedule"][0]["interest"], "120.00");
+}
+
+/// A model that, asked "settle <line> <loan>", books the loan's early payoff of 9,880 with 30 of interest and the 150 of
+/// principal it leaves against interest; anything else it answers in words.
+async fn settling_model() -> String {
+    let router = Router::new().route(
+        "/v1/messages",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            if let Some(rest) = text.strip_prefix("settle ") {
+                let (tx, loan) = rest.split_once(' ').unwrap();
+                let link = json!({ "kind": "facility", "id": loan, "part": "instalment", "interest": "30",
+                                   "payoff": true, "book_gap": "150.00" });
+                let call = json!({ "type": "tool_use", "id": "s1", "name": "reconcile_bank_transaction",
+                                   "input": { "transaction_id": tx, "links": [link] } });
+                return axum::Json(json!({ "stop_reason": "tool_use", "content": [call] }));
+            }
+            axum::Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Done." }] }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// Through the assistant, an early payoff that books the principal it leaves against interest is confirmed by the user,
+/// and what the chat keeps of it, its card, names the earlier Tax Periods it trued up with their shares: the 150 left on
+/// 1 January 2026 is all 2025's, whose instalment booked the only interest before it.
+#[tokio::test]
+async fn the_assistant_says_what_a_confirmed_settlement_trued_up() {
+    let Some((_, _, mut ceo, base, acc)) = setup_ai("payoff-chat", Some(settling_model().await)).await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let schedule = json!([{ "date": "2025-12-01", "principal": "10000", "interest": "200" },
+                          { "date": "2026-02-01", "principal": "10000", "interest": "100" }]);
+    let loan = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "Term loan", "bank": "ADCB", "account_id": acc, "amount": "20000",
+                         "start": "2025-11-01", "expiry": "2026-02-01",
+                         "loan": { "rate": "6", "method": "custom", "schedule": schedule } })),
+        )
+        .await;
+    let csv = "01/11/2025;LOAN DRAWDOWN;D;;20,000.00\n01/12/2025;LOAN INSTALMENT;I1;10,200.00;\n\
+               01/01/2026;LOAN SETTLEMENT;P;9,880.00;\n";
+    let lines = statement(&mut ceo, &base, &acc, csv).await;
+    take(&mut ceo, &base, &lines["D"], &loan, "drawdown").await;
+    take(&mut ceo, &base, &lines["I1"], &loan, "instalment").await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let key = json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true });
+    ceo.ok("PUT", &format!("{base}/ai"), Some(key)).await;
+    let ask = json!({ "message": format!("settle {} {}", lines["P"], loan["id"].as_str().unwrap()) });
+    let chat = ceo.ok("POST", &format!("{base}/chats"), Some(ask)).await;
+    let action = chat["messages"][1]["pending"][0]["id"].as_str().unwrap_or_else(|| panic!("{chat}")).to_string();
+    let decide = format!("{base}/chats/{}/actions/{action}", chat["id"].as_str().unwrap());
+    let after = ceo.ok("POST", &decide, Some(json!({ "confirm": true }))).await;
+    assert_eq!(outstanding(&mut ceo, &base, &loan).await, dec("0"));
+    let said = after.to_string();
+    assert!(
+        said.contains(
+            "AED 150.00 of principal booked against interest trues up interest these earlier Tax Periods \
+                       deducted: from 2025-01-01 AED 150.00"
+        ),
+        "{after}"
+    );
 }

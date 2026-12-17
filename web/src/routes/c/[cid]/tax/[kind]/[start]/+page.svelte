@@ -24,6 +24,7 @@
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
 	import CtErrors from '#lib/components/CtErrors.svelte';
+	import CtTrueUp from '#lib/components/CtTrueUp.svelte';
 	import {
 		checkLinks,
 		PERIOD_CHECKS,
@@ -681,6 +682,9 @@
 						bind:inputs={ctIn}
 						onanswer={save}
 					/>
+				{/if}
+				{#if f.ct.interest_trued_up}
+					<CtTrueUp {cid} trued={f.ct.interest_trued_up} />
 				{/if}
 				{#if editable || ctErrors.length}
 					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />

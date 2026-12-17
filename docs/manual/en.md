@@ -1802,7 +1802,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
   repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
-  type the **Interest in this repayment** from the bank statement), letters of credit with their margin, documents and settlement by
+  type the **Interest in this repayment** from the bank statement; a variable-rate instalment suggested on the line
+  has the same field beside **Accept**, and **Accept clear matches** leaves it to you), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
@@ -1822,9 +1823,13 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   leaving more than AED 1.00 is refused, as it is usually a prepayment or an ordinary instalment ticked by mistake:
   match it as one. If it really is the bank's early payoff, tick **Book the … of principal it leaves against
   interest**, which shows the amount it will book, and match again. Changing the loan, the interest or the tick asks
-  again. If the loan had instalments in earlier Tax Periods, the app says which: their Corporate Tax returns deducted
-  that interest, so check whether each needs a voluntary disclosure (required when its tax changes by more than AED
-  10,000). The return of the settlement's period shows the same warning with links to them.
+  again. If the loan had instalments in earlier Tax Periods, the app shows each period's share of that amount, in
+  proportion to the interest its instalments booked: their Corporate Tax returns deducted it. Where correcting a filed
+  return changes its tax by more than AED 10,000, file a voluntary disclosure within 20 business days: on the Corporate
+  Tax return of the settlement's period, under **Loan interest trued up from earlier Tax Periods**, **Prepare a
+  voluntary disclosure** fills in the row with the share and the loan. Once the disclosure is submitted, the settlement period's
+  return takes that amount out of its taxable income and back into interest expenditure, so it is not taxed twice.
+  Anything you do not disclose stays in the settlement's period. A Tax Group's return names a member's true-ups too.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.
@@ -2615,7 +2620,9 @@ What the computation includes:
   A company taken out earlier is admitted again the same way, and its unused losses on the first day of its new
   membership are required (0 if it has none): the losses it took with it when it left the group, less what its own
   returns have used since, plus any new losses. The app fills in the latest figure it has and says where it is from:
-  its own last Corporate Tax return marked filed, or the group's return of its earlier stay. Check it before saving.
+  its own last Corporate Tax return marked filed, as any voluntary disclosure left it, or the group's return of its
+  earlier stay. While that stay's group return is not marked filed it offers nothing, and you enter the figure. When
+  you change the joining day the figure is filled in again for the new day. Check it before saving.
   The group starts from that amount, not from what its earlier membership left, and so does a voluntary disclosure of
   a return of its new stay.
 
