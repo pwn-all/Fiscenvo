@@ -583,7 +583,7 @@
 					<button type="button" role="tab" aria-selected={dp.by === 'amount'} onclick={() => (dp = { by: 'amount', value: '' })}>{t('dep.by_amount')}</button>
 				</div>
 				<Field
-					id="dp-value" field="percent"
+					id="dp-value" field={dp.by}
 					label={dp.by === 'percent' ? t('dep.percent') : t('dep.amount', { currency: order.currency })}
 					bind:value={dp.value}
 					inputmode="decimal"

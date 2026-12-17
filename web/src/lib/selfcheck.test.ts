@@ -2770,6 +2770,33 @@ test('a refused field no control shows (a hidden section) is listed by its name 
 	assert.deepEqual(problemsIn(root), [{ id: 'emp-eid', label: 'Emirates ID', message: 'Required', field: 'emirates_id' }], 'read from the control');
 });
 
+// A control that shows one of two refused fields by mode (`error={errors.a ?? errors.b}`) must name the one it shows:
+// a fixed `field` names the other in the other mode, and the refusal summary then matches by likeness.
+test('refusal: a control reading two refused fields names the one it shows', () => {
+	const value = (tag: string, name: string) => {
+		const at = tag.search(new RegExp(`\\s${name}=`));
+		if (at < 0) return null;
+		const i = tag.indexOf('=', at) + 1;
+		if (tag[i] === '"') return tag.slice(i + 1, tag.indexOf('"', i + 1));
+		for (let j = i, depth = 0; j < tag.length; j++) {
+			if (tag[j] === '{') depth++;
+			else if (tag[j] === '}' && --depth === 0) return tag.slice(i + 1, j);
+		}
+		return null;
+	};
+	const src = new URL('../../src/', import.meta.url);
+	const fixed: string[] = [];
+	for (const file of (readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.svelte')).sort()) {
+		for (const [tag] of readFileSync(new URL(file, src), 'utf8').matchAll(/<(?:Field|Picker|CountrySelect|DimsPicker)\b[\s\S]*?\/>/g)) {
+			const [error, field] = [value(tag, 'error'), value(tag, 'field')];
+			if (!error || !field || !/\?\?|\|\|/.test(error)) continue;
+			const keys = [...error.matchAll(/\w+(?:\.(\w+)|\[(['"`])(.*?)\2\])/g)].map((k) => k[1] ?? k[3]);
+			if (keys.includes(field.replace(/^[`'"]|[`'"]$/g, ''))) fixed.push(`${file}: ${field}`);
+		}
+	}
+	assert.deepEqual(fixed, []);
+});
+
 import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';
 
 test('theme: the device decides until this browser chooses light or dark, and a switch of the device follows live', () => {
