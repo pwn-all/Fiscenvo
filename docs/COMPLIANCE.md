@@ -6,7 +6,7 @@ what the organization operating it must do, and where an auditor finds the evide
 > [!IMPORTANT]
 > Software alone cannot be certified. ISO/IEC 27001 and ISO 22301 certify the **organization** that
 > operates the service, with a scope covering this product. Fiscenvo provides the technical controls
-> and the evidence those certifications rely on. Read the [disclaimer](../README.md#disclaimer).
+> and the evidence those certifications rely on. Read the [disclaimer](DISCLAIMER.md).
 
 ## Summary
 

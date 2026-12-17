@@ -7,7 +7,7 @@ researched on 10 December 2026 from primary sources:
   Relief guide still shows the old 2026 end date.
 
 Anything we could not confirm is listed under [Open points](#open-points). **The pack prepares figures
-for your accountant to review; it is not tax advice.** See the [disclaimer](../README.md#disclaimer).
+for your accountant to review; it is not tax advice.** See the [disclaimer](DISCLAIMER.md).
 
 ## Sources
 

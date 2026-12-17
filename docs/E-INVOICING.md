@@ -7,7 +7,7 @@ for exchange and tax reporting.
 
 > Facts below were checked against primary sources on 9 December 2026. Regulations change, so re-check
 > the [MoF e-invoicing page](https://mof.gov.ae/en/about-us/initiatives/einvoicing/) before relying on
-> dates or penalties. This document is not tax advice; see the [disclaimer](../README.md#disclaimer).
+> dates or penalties. This document is not tax advice; see the [disclaimer](DISCLAIMER.md).
 
 ## The mandate in one table
 

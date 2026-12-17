@@ -8,7 +8,7 @@ filed.
 
 > Facts were checked against FTA guides and Ministry of Finance decisions on 9 December 2026. This is
 > software, not tax advice: a qualified accountant or tax adviser must review every return before it
-> is filed. See the [disclaimer](../README.md#disclaimer).
+> is filed. See the [disclaimer](DISCLAIMER.md).
 
 ## Can it file on EmaraTax automatically?
 
