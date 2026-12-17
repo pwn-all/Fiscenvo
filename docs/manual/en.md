@@ -1816,9 +1816,12 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   A line that is exactly the next scheduled instalment is split by the schedule. For anything else (a prepayment, an
   early payoff, less than the instalment, or a variable rate's interest above or below the schedule), type the
   interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
-  principal is left, or when you tick **The bank's final settlement of the loan** with its interest. A final
-  settlement may leave at most AED 1.00 of the principal the app shows (its rounding); if it leaves more, the bank
-  still holds that principal and the match is refused: match it as an ordinary repayment.
+  principal is left, or when you tick **The bank's final settlement of the loan** with its interest. What a final
+  settlement leaves of the principal the app shows is booked against interest: instalments matched at the schedule's
+  split repaid less principal than a variable-rate bank's. With an instalment still to come, a settlement leaving more
+  than AED 1.00 is refused, as it is usually an ordinary instalment ticked by mistake: match it as one. If it really
+  is the bank's early payoff, tick **Book the … of principal it leaves against interest**, which then shows the gap,
+  and match again. To avoid the gap, type the interest from the statement on each instalment of a variable-rate loan.
   To undo a drawdown or direct bill payment, undo repayments from the last to the first, then remove the draw.
 - **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
   keep their supporting documents.

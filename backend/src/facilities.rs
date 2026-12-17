@@ -177,6 +177,8 @@ pub struct Expected {
     pub date: Date,
     /// Words the bank text may carry: the bank and the facility's reference.
     pub words: Vec<String>,
+    /// A loan instalment's principal outstanding.
+    pub outstanding: Option<Decimal>,
 }
 
 /// A term loan's repayments never replenish the draw limit.
@@ -748,7 +750,8 @@ const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 const SETTLEMENT_GAP: Decimal = Decimal::ONE;
 
 /// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts;
-/// of a loan instalment, `interest`: the interest the bank's statement shows, and `payoff`: the bank's final settlement.
+/// of a loan instalment, `interest`: the interest the bank's statement shows, `payoff`: the bank's final settlement, and
+/// `book_gap`: the user confirmed what an early one leaves of the principal is the bank's figure.
 pub async fn plan(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -756,7 +759,7 @@ pub async fn plan(
     part: &str,
     (date, amount): (Date, Decimal),
     (currency, _code): (&str, &str),
-    (interest, payoff): (Option<Decimal>, bool),
+    (interest, payoff, book_gap): (Option<Decimal>, bool, bool),
 ) -> AppResult<Plan> {
     let invalid = |code: &'static str| AppError::field("links", code);
     let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
@@ -827,9 +830,19 @@ pub async fn plan(
             if principal > outstanding + CENT {
                 return Err(invalid("exceeds_balance"));
             }
-            // A final settlement whose own split leaves principal is an instalment marked by mistake: closing the loan
-            // would book what the bank still holds as negative interest (Decree-Law 47/2022 Art. 30).
-            if payoff && outstanding - principal > SETTLEMENT_GAP {
+            // What a final settlement's own split leaves of the app's principal is what earlier instalments matched at
+            // the schedule's split repaid short of the bank's (a variable rate's): interest charged beyond what was due,
+            // trued up here. While the schedule has instalments after it, that much is more likely one of them marked
+            // by mistake, which would book what the bank still holds as negative interest (Decree-Law 47/2022 Art. 30):
+            // refused unless the user confirms it.
+            let gap = outstanding - principal;
+            let later = || {
+                remaining(&f.data, &m)
+                    .filter(|(_, p, i)| !(p + i).is_zero())
+                    .skip(1)
+                    .any(|(r, ..)| day(&r.date).is_some_and(|d| d > date))
+            };
+            if payoff && gap > SETTLEMENT_GAP && !book_gap && later() {
                 return Err(invalid("principal_left"));
             }
             let mut parts = Vec::new();
@@ -840,7 +853,14 @@ pub async fn plan(
                 let left = accruals(&f.data, Some(date)).iter().map(|x| x.1).sum::<Decimal>() - m.interest;
                 parts.push(post(&roles.borrowings, outstanding));
                 parts.push(post(&roles.accrued, left));
-                parts.push(post(&roles.interest, x - outstanding - left));
+                let mut trued = post(&roles.interest, x - outstanding - left);
+                if gap > SETTLEMENT_GAP {
+                    trued.note = Some(format!(
+                        "Final settlement: AED {} of principal the bank no longer held, booked against interest",
+                        round2(gap)
+                    ));
+                }
+                parts.push(trued);
             } else {
                 // Out of what accrued unpaid by this day, or by the due date of the instalment it pays (paid early);
                 // beyond it the period's interest expense.
@@ -900,6 +920,7 @@ pub async fn expected(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Expected
                     code: code.clone(),
                     date,
                     words: words.clone(),
+                    outstanding: (part == "instalment").then_some((m.drawn - m.repaid).max(Decimal::ZERO)),
                 });
             }
         };

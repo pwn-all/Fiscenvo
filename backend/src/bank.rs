@@ -2804,6 +2804,10 @@ struct Candidate {
     /// A `facility` candidate's movement (`facilities::PARTS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     part: Option<&'static str>,
+    /// A loan `instalment`'s principal outstanding as the app shows it: what a final settlement's principal leaves of
+    /// it is booked against interest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outstanding: Option<Decimal>,
 }
 
 /// Ranks open documents for one line (`id`, on the account with ledger code `code`): amount, document number and name
@@ -3064,7 +3068,7 @@ fn suggest(
         if score >= 50 {
             let mut c =
                 candidate("facility", f.id, f.label.clone(), f.date.to_string(), d.amount.abs(), score, reasons);
-            c.part = Some(f.part);
+            (c.part, c.outstanding) = (Some(f.part), f.outstanding);
             out.push(c);
         }
     }
@@ -3156,7 +3160,7 @@ fn browse(d: &TxData, date: Date, currency: &str, book: &Book, q: &str, kind: Op
     }
     for f in book.facilities.iter().filter(|f| f.currency == currency && (f.amount > Decimal::ZERO) == incoming) {
         let mut c = candidate("facility", f.id, f.label.clone(), f.date.to_string(), f.amount.abs(), 0, vec![]);
-        c.part = Some(f.part);
+        (c.part, c.outstanding) = (Some(f.part), f.outstanding);
         add(f.date, c);
     }
     let q = q.trim().to_uppercase();
@@ -3229,6 +3233,7 @@ fn candidate(
         payment_id: None,
         links: Vec::new(),
         part: None,
+        outstanding: None,
     }
 }
 
@@ -3244,6 +3249,7 @@ impl Candidate {
             part: self.part.map(str::to_string),
             interest: None,
             payoff: false,
+            book_gap: false,
         };
         let set = self.links.iter().filter_map(|l| {
             Some(LinkIn {
@@ -3321,6 +3327,10 @@ struct LinkIn {
     /// A loan `instalment` that is the bank's final settlement: it repays the loan whatever the app's principal.
     #[serde(default)]
     payoff: bool,
+    /// A `payoff` before the schedule's last instalment that leaves more than AED 1.00 of the app's principal: the user
+    /// confirmed the gap is the bank's own figure, booked against interest (`principal_left` otherwise).
+    #[serde(default)]
+    book_gap: bool,
 }
 
 #[derive(Deserialize)]
@@ -3650,6 +3660,7 @@ async fn match_locked(
                 part: None,
                 interest: None,
                 payoff: false,
+                book_gap: false,
             }));
         }
     }
@@ -5141,7 +5152,7 @@ async fn match_facility(
             &part,
             (t.date, t.data.amount),
             (&a.currency, &a.ledger_code),
-            (l.interest, l.payoff),
+            (l.interest, l.payoff, l.book_gap),
         )
         .await?;
         t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
@@ -5223,6 +5234,7 @@ async fn invoice_from_line(
         part: None,
         interest: None,
         payoff: false,
+        book_gap: false,
     };
     let plan = MatchIn { links: vec![link], difference: None };
     match_documents(&st, &ctx, &mut t, &a, plan, None, lease).await?;
@@ -6029,7 +6041,8 @@ pub const TOOLS: &[Tool] = &[
                         "part": { "type": "string", "enum": crate::facilities::PARTS, "description": "kind facility (a loan, letter of credit or guarantee, from the suggestions): what the line moves" },
                         "amount": { "type": "string", "description": "invoice allocation (in the invoice's currency); default: the open balance" },
                         "interest": { "type": "string", "description": "kind facility, part instalment: the interest of this repayment as the bank's statement shows it; required unless the line is exactly the next scheduled instalment (a prepayment, an early payoff, less than due, a variable rate's new interest)" },
-                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it when its split leaves at most AED 1.00 of the principal the app shows (principal_left otherwise)" }
+                        "payoff": { "type": "boolean", "description": "kind facility, part instalment, with interest: the bank's final settlement of the loan, closing it; what its split leaves of the principal the app shows (the candidate's outstanding) is booked against interest. Before the schedule's last instalment a gap above AED 1.00 is refused (principal_left): usually an ordinary instalment marked by mistake" },
+                        "book_gap": { "type": "boolean", "description": "with payoff, after principal_left: the user confirmed the bank's final figure, so the gap (outstanding less the line's principal) is booked against interest. Ask first, naming the gap" }
                     }, "required": ["kind", "id"] } }
                 }),
                 &["transaction_id", "links"],
@@ -6145,6 +6158,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                                 }
                             },
                             payoff: l["payoff"].as_bool().unwrap_or(false),
+                            book_gap: l["book_gap"].as_bool().unwrap_or(false),
                         })
                     })
                     .collect::<AppResult<_>>()?;
@@ -6359,6 +6373,7 @@ mod tests {
                 code: Some("1010".into()),
                 date: day("2027-02-01"),
                 words: vec!["Emirates NBD".into(), "TL-4471".into()],
+                outstanding: None,
             }],
             cheques: Vec::new(),
         }
