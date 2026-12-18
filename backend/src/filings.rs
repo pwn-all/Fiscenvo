@@ -2581,13 +2581,14 @@ pub(crate) async fn ct_carried_with(
     corrected: &BTreeMap<Date, Value>,
     start: Date,
 ) -> AppResult<Option<crate::disclosures::Carried>> {
-    let Some((first, r)) = corrected.range(..start).next().and_then(|(p, f)| Some((*p, ct_result(f)?))) else {
-        return Ok(None);
-    };
-    let s = require_settings(st, ctx).await?;
-    let mut q = ct_period(&s, first);
-    let profile = corporate_tax::load_profile(st, ctx).await?;
     let groups = crate::tax_group::memberships(st, ctx).await?;
+    let group_disclosed = groups.iter().any(|g| g.has_disclosure_before(start));
+    let first_own = corrected.range(..start).next().and_then(|(p, f)| Some((*p, ct_result(f)?)));
+    if first_own.is_none() && !group_disclosed {
+        return Ok(None);
+    }
+    let s = require_settings(st, ctx).await?;
+    let profile = corporate_tax::load_profile(st, ctx).await?;
     let prior_high = corrected
         .range(..start)
         .filter_map(|(_, f)| ct_result(f))
@@ -2605,6 +2606,11 @@ pub(crate) async fn ct_carried_with(
         let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
         Ok(Some(crate::disclosures::Carried { losses: r.losses, rd: r.rd, interest: r.interest, prior_high }))
     };
+    if group_disclosed {
+        return replay().await;
+    }
+    let (first, r) = first_own.expect("checked");
+    let mut q = ct_period(&s, first);
     if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
         return replay().await;
     }
@@ -2760,7 +2766,10 @@ async fn ct_replay(
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
         if let Some((g, until)) = stay.filter(|(g, _)| left(g, &q)) {
-            (losses, interest, rd) = g.carry_out(until);
+            let (l, int, r, lc, ic) = g.carry_out_checked(until);
+            (losses, interest, rd) = (l, int, r);
+            losses_changed.extend(lc);
+            interest_changed.extend(ic);
         }
         stay = crate::tax_group::covering(&groups, q.start, q.end).map(|g| (g, q.end));
         if stay.is_some() {
@@ -2848,7 +2857,9 @@ async fn ct_replay(
             } else {
                 result.losses_after.clone()
             };
-            interest = if filed && corrected.range(..q.start).next().is_some() {
+            let earlier_disclosed =
+                corrected.range(..q.start).next().is_some() || groups.iter().any(|g| g.has_disclosure_before(q.start));
+            interest = if filed && earlier_disclosed {
                 let (through, fits) = corporate_tax::interest_through(&result, &interest, q.end);
                 if !fits {
                     interest_changed.push(q.start.to_string());
@@ -2866,7 +2877,10 @@ async fn ct_replay(
         }
     }
     if let Some((g, until)) = stay.filter(|(g, _)| left(g, &ct_period(s, before))) {
-        (losses, interest, rd) = g.carry_out(until);
+        let (l, int, r, lc, ic) = g.carry_out_checked(until);
+        (losses, interest, rd) = (l, int, r);
+        losses_changed.extend(lc);
+        interest_changed.extend(ic);
     }
     bring_losses_forward(&mut losses, profile, previous, before);
     Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed, groups })

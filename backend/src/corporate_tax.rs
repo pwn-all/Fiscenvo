@@ -308,7 +308,7 @@ pub struct InterestInputs {
     pub(crate) excluded_income: Decimal,
     depreciation: Decimal,
     de_minimis: Decimal,
-    brought_in: Vec<InterestBlock>,
+    pub(crate) brought_in: Vec<InterestBlock>,
     /// Older schedules recorded the total used without its origin dates. Never invent dates for it.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     undated_used: Decimal,
@@ -1522,6 +1522,34 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
     }
     short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
     let too_little = !r.sbr_applied && used < allowed;
+    (pool, short.is_zero() && !too_little)
+}
+
+/// Like [`losses_through`], for what a Parent takes out when a Tax Group ends (Art. 42(7)(a)): when an earlier
+/// disclosure restores group losses that a later filed period was required to absorb under Art. 37(2), consume at
+/// least the required amount so the restored losses cannot be carried out while also remaining claimable in that
+/// period.
+pub(crate) fn losses_through_exit(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
+    if r.lost_all() {
+        return (r.losses_after.clone(), true);
+    }
+    let mut pool: Vec<LossBlock> = carried.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
+    pool.sort_by_key(|b| b.origin_end);
+    let used = r.losses_used - r.pre_grouping_used;
+    let room = round2(r.income_before_losses * Decimal::new(75, 2)) - r.pre_grouping_used;
+    let after_pre = r.income_before_losses - r.pre_grouping_used;
+    let allowed = take_losses(&mut pool.clone(), room, after_pre, &r.joined_income);
+    let too_little = !r.sbr_applied && used < allowed;
+    let mut short = if too_little {
+        take_losses(&mut pool, allowed, after_pre, &r.joined_income);
+        Decimal::ZERO
+    } else {
+        used - take_losses(&mut pool, used, after_pre, &r.joined_income)
+    };
+    if r.loss_created > Decimal::ZERO {
+        pool.push(LossBlock { origin_end: end, amount: r.loss_created });
+    }
+    short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
     (pool, short.is_zero() && !too_little)
 }
 
