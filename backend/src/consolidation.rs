@@ -414,9 +414,7 @@ async fn update(
         protect_members(&st, &auth, id, &old.companies).await?;
     }
     let backfilled_snapshots = match &old.tax_group {
-        Some(tg) if tg.exit_snapshots.is_empty() && tg.filed.iter().any(|f| !f.disclosures.is_empty()) => {
-            tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await
-        }
+        Some(tg) if tg.needs_snapshot_backfill() => tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await,
         _ => Default::default(),
     };
     // Written only over the group as read: the validated definition must not overwrite an election or filing saved
@@ -425,7 +423,7 @@ async fn update(
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
-            if tg.exit_snapshots.is_empty() && !backfilled_snapshots.is_empty() {
+            if tg.needs_snapshot_backfill() && !backfilled_snapshots.is_empty() {
                 tg.exit_snapshots = backfilled_snapshots.clone();
                 tg.exit_snapshots.retain(|s, _| tg.filed.iter().any(|f| f.start == *s));
             }
