@@ -186,10 +186,18 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     (tg.realisation, tg.realisation_history) = Default::default();
     tg.filed.retain(|f| named_in(f, company));
     for f in &mut tg.filed {
+        let lost = f.result.lost_all();
+        for l in &mut f.lines {
+            l.pre_grouping_continuity.get_or_insert(!lost);
+        }
         (f.result, f.schedule) = Default::default();
         f.balances.retain(|c, _| *c == company);
         f.lines.retain(|l| l.company == company);
         for d in &mut f.disclosures {
+            let dlost = d.result.lost_all();
+            for l in &mut d.lines {
+                l.pre_grouping_continuity.get_or_insert(!dlost);
+            }
             d.result = Default::default();
             d.balances.retain(|c, _| *c == company);
             d.lines.retain(|l| l.company == company);
@@ -320,18 +328,17 @@ impl Membership {
     /// when a Subsidiary leaves (Art. 42(6)).
     pub(crate) fn carry_out(&self, until: Date) -> (Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry) {
         let Some(since) = self.stay_start(until) else { return Default::default() };
-        let last = self.last_filed(since, until).map(GroupFiling::latest);
-        let own = match last {
-            Some((_, balances, _)) => balances.get(&self.company),
-            None => self.tg.pre_grouping_losses.get(&self.company),
+        let own = match self.tg.effective_pre_grouping(self.company, &self.companies, since, until) {
+            Some(amount) => Some(amount),
+            None => self.tg.pre_grouping_losses.get(&self.company).copied(),
         };
         let (mut losses, mut interest, mut rd) = Default::default();
         if self.company == self.tg.parent
-            && let Some((r, _, _)) = last
+            && let Some(carry) = self.tg.effective_group_carry(&self.companies, since, until)
         {
-            (losses, interest, rd) = (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone());
+            (losses, interest, rd) = carry;
         }
-        if let (Some(&amount), Some(origin_end)) = (own, since.previous_day())
+        if let (Some(amount), Some(origin_end)) = (own, since.previous_day())
             && amount > Decimal::ZERO
         {
             // They arose before it joined.
@@ -355,21 +362,11 @@ impl Membership {
         }
         let sub_left = |c: Uuid| -> bool {
             let Some(since) = self.tg.since(c).filter(|s| *s <= until) else { return false };
-            let last = self
-                .tg
-                .filed
-                .iter()
-                .rfind(|f| {
-                    named(f.latest().2, self.companies.iter().copied()).iter().any(|l| l.company == c)
-                        && v::parse_date(&f.start).is_some_and(|s| s >= since)
-                        && v::parse_date(&f.end).is_some_and(|e| e <= until)
-                })
-                .map(GroupFiling::latest);
-            let own = match last {
-                Some((_, balances, _)) => balances.get(&c),
-                None => self.tg.pre_grouping_losses.get(&c),
+            let own = match self.tg.effective_pre_grouping(c, &self.companies, since, until) {
+                Some(amount) => Some(amount),
+                None => self.tg.pre_grouping_losses.get(&c).copied(),
             };
-            own.is_some_and(|a| *a > Decimal::ZERO)
+            own.is_some_and(|a| a > Decimal::ZERO)
         };
         let affected = if self.company == self.tg.parent {
             self.companies.iter().copied().any(|c| c != self.tg.parent && sub_left(c))
@@ -541,6 +538,68 @@ impl TaxGroup {
             return Some(self.pre_grouping_losses.get(&id).copied().unwrap_or_default());
         }
         self.stay_pre_grouping.get(&id).and_then(|m| m.get(&stay_start.to_string())).copied()
+    }
+
+    /// Filed returns naming `company` within `since..=until`, oldest first.
+    fn stay_filings(&self, company: Uuid, companies: &[Uuid], since: Date, until: Date) -> Vec<&GroupFiling> {
+        self.filed
+            .iter()
+            .filter(|f| {
+                named(f.latest().2, companies.iter().copied()).iter().any(|l| l.company == company)
+                    && v::parse_date(&f.start).is_some_and(|s| s >= since)
+                    && v::parse_date(&f.end).is_some_and(|e| e <= until)
+            })
+            .collect()
+    }
+
+    /// Effective unused pre-grouping Tax Losses of `company` at the end of its stay `since..=until`, propagating any
+    /// voluntary disclosure on an earlier filed return of that stay through subsequent filed returns' usage and
+    /// continuity answers (CT Law Arts. 37, 42; MD 301/2024 Arts. 7-8). `None` when no return in the stay is filed.
+    fn effective_pre_grouping(&self, company: Uuid, companies: &[Uuid], since: Date, until: Date) -> Option<Decimal> {
+        let filings = self.stay_filings(company, companies, since, until);
+        if filings.is_empty() {
+            return None;
+        }
+        let s_idx = filings.iter().position(|f| !f.disclosures.is_empty()).unwrap_or(filings.len() - 1);
+        let mut bal = filings[s_idx].latest().1.get(&company).copied().unwrap_or_default();
+        for f in &filings[s_idx + 1..] {
+            let (r, _, lines) = f.latest();
+            let legacy_lost = r.lost_all();
+            if let Some(line) = named(lines, companies.iter().copied()).into_iter().find(|l| l.company == company) {
+                if line.pre_grouping_continuity.unwrap_or(!legacy_lost) {
+                    bal = round2((bal - line.pre_grouping_used).max(Decimal::ZERO));
+                } else {
+                    bal = Decimal::ZERO;
+                }
+            }
+        }
+        Some(bal)
+    }
+
+    /// Effective group-level Tax Losses, disallowed interest and R&D credits at the end of `since..=until` (for the
+    /// Parent on cessation, Art. 42(7)(a)), propagating any voluntary disclosure on an earlier filed return through
+    /// subsequent filed returns.
+    fn effective_group_carry(
+        &self,
+        companies: &[Uuid],
+        since: Date,
+        until: Date,
+    ) -> Option<(Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry)> {
+        let filings = self.stay_filings(self.parent, companies, since, until);
+        if filings.is_empty() {
+            return None;
+        }
+        let s_idx = filings.iter().position(|f| !f.disclosures.is_empty()).unwrap_or(filings.len() - 1);
+        let (r, _, _) = filings[s_idx].latest();
+        let (mut pool, mut interest, mut rd) = (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone());
+        for f in &filings[s_idx + 1..] {
+            let (r, _, _) = f.latest();
+            let Some(end) = v::parse_date(&f.end) else { continue };
+            pool = corporate_tax::losses_through(r, &pool, end).0;
+            interest = corporate_tax::interest_through(r, &interest, end).0;
+            rd = corporate_tax::rd_through(r, &rd, end);
+        }
+        Some((pool, interest, rd))
     }
 
     /// Companies not currently in `companies` whose recorded stay covers at least one period in `periods`.
@@ -1110,10 +1169,15 @@ async fn pre_grouping(
     let group = tg
         .filed
         .iter()
-        .filter(|f| v::parse_date(&f.end).is_some_and(|end| end < on))
-        .filter_map(|f| Some((f, f.latest().1.get(&q.company)?)))
-        .filter_map(|(f, amount)| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?, *amount, "group_return")))
-        .next_back();
+        .filter(|f| v::parse_date(&f.end).is_some_and(|end| end < on) && f.latest().1.contains_key(&q.company))
+        .next_back()
+        .and_then(|f| {
+            let (start, end) = (v::parse_date(&f.start)?, v::parse_date(&f.end)?);
+            let m_view = Membership { company: q.company, companies: g.companies.clone(), tg: tg.clone() };
+            let since = m_view.stay_start(end).unwrap_or(start);
+            let amount = tg.effective_pre_grouping(q.company, &g.companies, since, end)?;
+            Some((start, end, amount, "group_return"))
+        });
     // Its own return from before a stay in the group: that stay used or kept those losses (Art. 42(6)).
     let from_bound = v::parse_date(&tg.effective_from);
     let stays: Vec<Date> = tg
@@ -2769,6 +2833,64 @@ mod tests {
         assert_eq!(again.ceased_pre_grouping(date!(2029 - 01 - 01)), None);
         let parent_view = Membership { company: p, companies: vec![p, s], tg: again.tg.clone() };
         assert_eq!(parent_view.ceased_pre_grouping(date!(2028 - 01 - 01)).as_deref(), Some("2027-12-31"));
+
+        // A disclosure on 2024 propagates through filed 2025 for carry_out and ceased_pre_grouping (both directions,
+        // and Parent group losses too).
+        let f24 = GroupFiling {
+            start: "2024-01-01".into(),
+            end: "2024-12-31".into(),
+            result: corporate_tax::Result {
+                losses_after: vec![LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("200") }],
+                ..Default::default()
+            },
+            balances: BTreeMap::from([(s, d("100"))]),
+            lines: vec![line(p), line(s)],
+            disclosures: vec![GroupDisclosure {
+                result: corporate_tax::Result {
+                    losses_after: vec![LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("500") }],
+                    ..Default::default()
+                },
+                balances: BTreeMap::from([(s, d("0"))]),
+                lines: vec![line(p), line(s)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let f25 = GroupFiling {
+            start: "2025-01-01".into(),
+            end: "2025-12-31".into(),
+            result: corporate_tax::Result {
+                losses_after: vec![LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("200") }],
+                ..Default::default()
+            },
+            balances: BTreeMap::from([(s, d("100"))]),
+            lines: vec![line(p), line(s)],
+            ..Default::default()
+        };
+        let mut prop_tg = TaxGroup {
+            parent: p,
+            effective_from: "2024-01-01".into(),
+            effective_to: Some("2025-12-31".into()),
+            pre_grouping_losses: BTreeMap::from([(s, d("100"))]),
+            filed: vec![f24, f25],
+            ..Default::default()
+        };
+        let sub_prop = Membership { company: s, companies: vec![p, s], tg: prop_tg.clone() };
+        assert!(sub_prop.carry_out(y25.1).0.is_empty());
+        assert_eq!(sub_prop.ceased_pre_grouping(y26.0), None);
+        let par_prop = Membership { company: p, companies: vec![p, s], tg: prop_tg.clone() };
+        assert_eq!(par_prop.carry_out(y25.1).0, [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("500") }]);
+        // Reversed: disclosure restores 100 while stored 2025 filing has 0.
+        prop_tg.filed[0].disclosures[0].balances.insert(s, d("100"));
+        prop_tg.filed[1].balances.insert(s, d("0"));
+        let sub_restored = Membership { company: s, companies: vec![p, s], tg: prop_tg.clone() };
+        assert_eq!(sub_restored.carry_out(y25.1).0, [LossBlock { origin_end: date!(2023 - 12 - 31), amount: d("100") }]);
+        assert_eq!(sub_restored.ceased_pre_grouping(y26.0).as_deref(), Some("2025-12-31"));
+        // If 2025 failed continuity for S, restored losses from 2024 are forfeited in 2025.
+        prop_tg.filed[1].lines[1].pre_grouping_continuity = Some(false);
+        let sub_lost = Membership { company: s, companies: vec![p, s], tg: prop_tg };
+        assert!(sub_lost.carry_out(y25.1).0.is_empty());
+        assert_eq!(sub_lost.ceased_pre_grouping(y26.0), None);
     }
 
     /// The periods the group's return covers for each kind of member (Art. 40(4)-(5)): its stay now, or once it is out
