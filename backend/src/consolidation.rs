@@ -413,9 +413,11 @@ async fn update(
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
-    let backfilled_snapshots = match &old.tax_group {
-        Some(tg) if tg.needs_snapshot_backfill() => tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await,
-        _ => Default::default(),
+    let refreshed_snapshots = match &old.tax_group {
+        Some(tg) if tg.needs_snapshot_refresh() => {
+            Some(tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await)
+        }
+        _ => None,
     };
     // Written only over the group as read: the validated definition must not overwrite an election or filing saved
     // meanwhile.
@@ -423,8 +425,8 @@ async fn update(
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
-            if tg.needs_snapshot_backfill() && !backfilled_snapshots.is_empty() {
-                tg.exit_snapshots = backfilled_snapshots.clone();
+            if let Some(snaps) = &refreshed_snapshots {
+                tg.exit_snapshots = snaps.clone();
                 tg.exit_snapshots.retain(|s, _| tg.filed.iter().any(|f| f.start == *s));
             }
             (
