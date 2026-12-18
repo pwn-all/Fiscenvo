@@ -1080,14 +1080,21 @@ pub(crate) fn advice(w: &Value) -> String {
         };
     }
     if shares.iter().any(group) {
-        out += ". A share of a Tax Group period is the group's: the Parent corrects the group's return, as members do \
-                not file returns of their own (Corporate Tax Law, Art. 40(5)), and no return of the company's own takes \
-                it. In the app that is a Voluntary Disclosure of the group's return, prepared on the group's page once \
-                that return is marked filed here, with the share taken out of this period by \"Less: other deductions\" \
-                on the company's own return of it, which in a Tax Group period the group's return reads. If this period \
-                is one of the same group's, the Parent may instead enter the share under \"Errors of earlier Tax \
-                Periods\" in the group's return of this period in EmaraTax and take it out there as a deduction too: the \
-                two cancel out, so neither is entered here and the group's figures here stay equal to that return";
+        out += ". A share of a Tax Group period is the group's: the Parent corrects the group's returns as the rules \
+                above require, as members do not file returns of their own (Corporate Tax Law, Art. 40(5)), and no \
+                return of the company's own takes it. In the app a Voluntary Disclosure of the group's return is \
+                prepared on the group's page once that return is marked filed here, with the share taken out of this \
+                period by \"Less: other deductions\" on the company's own return of it, which in a Tax Group period \
+                the group's return reads. If this period is one of the same group's, correcting the group's return of \
+                the share's period raises its Payable Tax by an amount \"equal to (10,000) ten thousand Dirhams or \
+                less\", and the group's return of this period is the one Art. 10(1)(b)(1) names (\"correct the error \
+                in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax \
+                Return for the Tax Period in which the error has been discovered, whichever is earlier\"), the Parent \
+                enters the share under \"Errors of earlier Tax Periods\" in that return in EmaraTax instead and takes \
+                it out there as a deduction too: the two cancel out, so neither is entered here and the group's \
+                figures here stay equal to that return. By \"more than (10,000) ten thousand Dirhams\" it is the \
+                Voluntary Disclosure, \"within (20) twenty Business Days from the date when the Taxable Person became \
+                aware of the error\" (Art. 10(1)(a))";
     }
     match w["status"].as_str() {
         Some("filed") => {
@@ -2080,6 +2087,9 @@ mod tests {
         assert_eq!(has(&card(true, &[false, true])), [false, true, true]);
         assert_eq!(has(&card(false, &[true])), [false, false, true]);
         assert!(!card(false, &[false]).contains("Tax Group"));
+        let g = card(true, &[true]);
+        assert!(g.contains("equal to (10,000) ten thousand Dirhams or less") && g.contains("whichever is earlier"));
+        assert!(g.contains("Art. 10(1)(b)(1)") && g.contains("Art. 10(1)(a)") && !g.contains("may instead"));
     }
 
     #[test]

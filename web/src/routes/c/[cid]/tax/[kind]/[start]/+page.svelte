@@ -682,9 +682,11 @@
 						onanswer={save}
 					/>
 				{/if}
-				<!-- A Tax Group period's own return takes no errors of earlier Tax Periods: the Parent files the group's. -->
-				{#if (editable && !f.checks.some((c) => c.code === 'ct_tax_group_member')) || ctErrors.length}
-					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
+				<!-- A Tax Group period's own return takes no errors of earlier Tax Periods: the Parent files the group's. Rows saved
+				     before may only be reduced or removed. -->
+				{@const grouped = f.checks.some((c) => c.code === 'ct_tax_group_member')}
+				{#if (editable && !grouped) || ctErrors.length}
+					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} addable={!grouped} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
 			{/if}
 
@@ -707,6 +709,7 @@
 									{#each c.detail ?? [] as l (l.loan)}<span class="small">{t('ctx.trued_loan', { name: l.name, date: date(l.date), amount: money(l.amount) })}{' · '}{l.periods.map((p) => `${t('ctx.trued_period', { date: date(p.start) })}: ${money(p.amount)} (${t(trueUpShare(p))})`).join(', ')}</span>{/each}
 									{#each trueUpNotes(c.detail ?? []) as k (k)}<span class="small">{t(k)}</span>{/each}
 								{/if}
+								{#if c.code === 'ct_errors_tax_group_period'}<span class="small">{c.refs.map((p) => t('ctx.trued_period', { date: date(p) })).join(', ')}</span>{/if}
 								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each checkLinks(c.code, c.refs, source) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}

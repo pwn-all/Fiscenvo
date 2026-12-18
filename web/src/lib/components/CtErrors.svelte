@@ -10,8 +10,9 @@
 		rows = $bindable(),
 		errors,
 		editable,
+		addable = true,
 		impacts
-	}: { rows: Row[]; errors: Record<string, string>; editable: boolean; impacts: { period: string; tax_impact: string }[] } = $props();
+	}: { rows: Row[]; errors: Record<string, string>; editable: boolean; addable?: boolean; impacts: { period: string; tax_impact: string }[] } = $props();
 	const err = (i: number, f: string) => errors[`ct_errors.${i}.${f}`];
 	const impact = (p: string) => impacts.find((x) => x.period === p)?.tax_impact;
 </script>
@@ -34,7 +35,7 @@
 			{/if}
 		</div>
 	{/each}
-	{#if editable}
+	{#if editable && addable}
 		<div><button type="button" class="btn" onclick={() => (rows = [...rows, { period: '', increase: '', description: '' }])}>{t('cte.add')}</button></div>
 	{/if}
 </section>

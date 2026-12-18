@@ -2587,34 +2587,39 @@ pub(crate) async fn ct_carried_with(
     let s = require_settings(st, ctx).await?;
     let mut q = ct_period(&s, first);
     let profile = corporate_tax::load_profile(st, ctx).await?;
+    let groups = crate::tax_group::memberships(st, ctx).await?;
     let prior_high = corrected
         .range(..start)
         .filter_map(|(_, f)| ct_result(f))
         .any(|r| r.revenue > Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT));
+    let replay = async || -> AppResult<Option<crate::disclosures::Carried>> {
+        let books = ledger::Books::load(st, ctx).await?;
+        let rd_projects: Vec<Uuid> = crate::projects::load_projects(st, ctx)
+            .await?
+            .into_iter()
+            .filter(|p| p.data.rd.is_some())
+            .map(|p| p.id)
+            .collect();
+        let derived = qfzp_postings(&profile, &books);
+        let all = (&s, &profile, &books, &derived);
+        let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
+        Ok(Some(crate::disclosures::Carried { losses: r.losses, rd: r.rd, interest: r.interest, prior_high }))
+    };
+    if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
+        return replay().await;
+    }
     let mut carried =
         crate::disclosures::Carried { losses: r.losses_after, rd: r.rd_after, interest: r.interest_after, prior_high };
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
         bring_losses_forward(&mut carried.losses, &profile, Some(q.start), next);
         q = ct_period(&s, next);
+        if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
+            return replay().await;
+        }
         let past = load(st, ctx, "ct", q).await?;
         let figures = corrected.get(&q.start).or(carried_from(&past));
         let Some(r) = figures.and_then(ct_result) else {
-            let books = ledger::Books::load(st, ctx).await?;
-            let rd_projects: Vec<Uuid> = crate::projects::load_projects(st, ctx)
-                .await?
-                .into_iter()
-                .filter(|p| p.data.rd.is_some())
-                .map(|p| p.id)
-                .collect();
-            let derived = qfzp_postings(&profile, &books);
-            let all = (&s, &profile, &books, &derived);
-            let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
-            return Ok(Some(crate::disclosures::Carried {
-                losses: r.losses,
-                rd: r.rd,
-                interest: r.interest,
-                prior_high,
-            }));
+            return replay().await;
         };
         carried.losses = corporate_tax::losses_through(&r, &carried.losses, q.end).0;
         carried.rd = corporate_tax::rd_through(&r, &carried.rd, q.end);
@@ -3037,6 +3042,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_errors_tax_group_period", if grouped { "warning" } else { "error" }, group_errors);
     let unfiled = groups.iter().filter_map(|g| g.unfiled_before(f.period.start)).collect();
     check(&mut checks, "ct_tax_group_not_filed", "warning", unfiled);
+    let ceased = if grouped {
+        Vec::new()
+    } else {
+        groups.iter().filter_map(|g| g.ceased_pre_grouping(f.period.start)).collect()
+    };
+    check(&mut checks, "ct_tax_group_ceased_pre_grouping", "warning", ceased);
     if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
         check(&mut checks, "ct_basis_approval_required", "error", vec!["basis_change_approved".into()]);
     }

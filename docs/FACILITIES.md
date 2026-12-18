@@ -138,16 +138,21 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
         Period that is not due yet can take it (Art. 10(1)(b)(1)), there is no return through which the error can be
         corrected, and a voluntary disclosure of the return of the share's period is due within 20 Business Days (Art.
         10(1)(b)(2)); the warning says so, and that the app prepares it once that return is marked filed here.
-      - A share of a Tax Group period: the Parent corrects the group's return, as members do not file returns of their
-        own (Decree-Law 47/2022 Art. 40(4)-(5)), and no return of the company's own takes it. The group's page has no
+      - A share of a Tax Group period: the Parent corrects the group's returns as the rules above require, as members do
+        not file returns of their own (Decree-Law 47/2022 Art. 40(4)-(5)), and no return of the company's own takes it. The group's page has no
         field for errors of earlier Tax Periods, so the app records the correction as a voluntary disclosure of the
         group's return, prepared on the group's page (`POST /api/groups/:id/corporate-tax/disclosures`) once that return
         is marked filed here, with the share taken out of the settlement period by **Less: other deductions** on the
         company's own return of it (in a Tax Group period the member's own return, which the group's return reads
-        until it is marked filed). When the settlement period is one of the same group's, the Parent may instead enter
-        the share under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax and take it
-        out there as a deduction too: the two cancel out, so neither is entered in the app and the group's figures in
-        the app stay equal to the return filed.
+        until it is marked filed). When the settlement period is one of the same group's, correcting the group's return
+        of the share's period raises its Payable Tax by an amount "equal to (10,000) ten thousand Dirhams or less", and
+        the group's return of the settlement period is the one Art. 10(1)(b)(1) names ("correct the error in the Tax
+        Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period
+        in which the error has been discovered, whichever is earlier"), the Parent enters the share under **Errors of
+        earlier Tax Periods** in that return in EmaraTax instead and takes it out there as a deduction too: the two
+        cancel out, so neither is entered in the app and the group's figures in the app stay equal to the return filed.
+        By "more than (10,000) ten thousand Dirhams" it is the voluntary disclosure, "within (20) twenty Business Days
+        from the date when the Taxable Person became aware of the error" (Art. 10(1)(a)).
 
       When the settlement period's return is approved or submitted here, the warning says to reopen it for the
       adjustment if it has not been submitted to the FTA, and otherwise to mark it filed here and correct it by a

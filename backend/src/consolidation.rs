@@ -418,11 +418,11 @@ async fn update(
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
-            (tg.filed, tg.left)
+            (tg.filed, tg.left, tg.stays)
         });
         *cur = g;
-        if let (Some(tg), Some((filed, left))) = (cur.tax_group.as_mut(), kept) {
-            (tg.filed, tg.left) = (filed, left);
+        if let (Some(tg), Some((filed, left, stays))) = (cur.tax_group.as_mut(), kept) {
+            (tg.filed, tg.left, tg.stays) = (filed, left, stays);
         }
         Ok(())
     })
