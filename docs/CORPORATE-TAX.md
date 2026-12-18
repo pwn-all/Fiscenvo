@@ -695,14 +695,16 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   required when its joining day is set or moved for a company admitted again, 0 too (`422
   tax_group.pre_grouping_losses.<id>: required`): a company admitted again is one taken out of the group (`left`) or
   named by a return filed for a period before its new joining day. A member already back whose joining day stays as it
-  is keeps what it was saved with, none counting as 0. The setup fills in the latest figure the app has and says where
-  it is from (`GET /api/groups/:id/tax-group/pre-grouping?company&joined_on`, for a member too): the losses its own
-  last Corporate Tax return marked filed carried forward, as the submitted disclosures of it or of an earlier return
-  left them (`ct_carried_in`), or what the group's return of its earlier stay left it, whichever period ended later.
-  Its own return from before a stay in the group is never offered, since that stay used or kept those losses: with
-  that stay's return not marked filed nothing is offered (tests
-  `a_company_admitted_again_declares_its_pre_grouping_losses`,
-  `the_pre_grouping_figure_offered_is_the_one_left_on_joining`). Taken out again before a return of its
+  is keeps what it was saved with, none counting as 0. The setup requests pre-grouping and cessation hints for every
+  member — founding members on `effective_from` and later joiners on `joined_on` — via
+  `GET /api/groups/:id/tax-group/pre-grouping?company&joined_on`, inspecting all of the company's Tax Group
+  memberships: the losses its own last Corporate Tax return marked filed carried forward, as the submitted disclosures
+  of it or of an earlier return (including earlier Tax Group disclosures) left them (`ct_carried_in`), or what a prior
+  Tax Group stay's filed return left it, whichever period ended later. Its own return from before a stay in any Tax
+  Group is never offered, since that stay used or kept those losses: with that stay's return not marked filed nothing
+  is offered (tests `a_company_admitted_again_declares_its_pre_grouping_losses`,
+  `the_pre_grouping_figure_offered_is_the_one_left_on_joining`,
+  `pre_grouping_suggestion_excludes_losses_consumed_by_another_group`). Taken out again before a return of its
   later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
   before that stay began, so its own returns between the stays use it (test
   `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
@@ -710,9 +712,10 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   defined the group loses nothing. A record restored from a backup is a closed copy, the restored company taken out of
   the group: its own returns keep its group years, and it never becomes a group to work with or writes into the
   live members ([BACKUP.md](BACKUP.md)).
-- Defining it and computing its tax need the **Owner** role in every member. Each computation writes
-  `tax_group.computed` to every member's audit log (`tax_group.updated` / `tax_group.removed` when
-  it changes).
+- Defining it and computing its tax need the **Owner** role in every member. Each computation and filing writes
+  `tax_group.computed` / `tax_group.filed` to the audit log of the companies participating in that Tax Period, including
+  historical members opened for an earlier period (`tax_group.updated` / `tax_group.removed` when the definition
+  changes).
 - **Which return covers a company's Tax Period** is one rule (`tax_group::covering`), followed by the return's check
   and approval, its errors of earlier Tax Periods, the losses its later returns and voluntary disclosures carry, and
   the true-up warnings: a group period is one of a group return marked filed with the company in it, one of an earlier
@@ -756,22 +759,28 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
       Subsidiary keeps its own unused pre-grouping Tax Losses, while the Tax Group's own Tax Losses and the Parent's
       pre-grouping Tax Losses are forfeited (CTGTGR1 §10.2.3, §10.7).
     Where a Subsidiary in an ended group at cessation (from the final filed return ending on `effective_to`, or current
-    membership when that period is not yet marked filed, excluding Subsidiaries that left before cessation under Art.
-    42(6)) has unused pre-grouping Tax Losses, the warning check `ct_tax_group_ceased_pre_grouping` appears on that
-    Subsidiary's and the Parent's returns for the Tax Period immediately following cessation — including when the
-    Subsidiary immediately joins another Tax Group or is removed from the consolidation group after cessation — and is
-    surfaced on `GET /api/groups/:id/tax-group/pre-grouping` (tests
-    `a_ceased_group_with_subsidiary_pre_grouping_losses_warns_the_affected_returns`,
-    `ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_cessation`).
+    membership and recorded stays running through `effective_to` when that period is not yet marked filed, excluding
+    Subsidiaries that left before cessation under Art. 42(6)) has unused pre-grouping Tax Losses, the warning check
+    `ct_tax_group_ceased_pre_grouping` appears on that Subsidiary's and the Parent's returns for the Tax Period
+    immediately following cessation — including when the Subsidiary immediately joins another Tax Group or is removed
+    from the consolidation group after cessation — and is surfaced on `GET /api/groups/:id/tax-group/pre-grouping`
+    (tests `a_ceased_group_with_subsidiary_pre_grouping_losses_warns_the_affected_returns`,
+    `ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_cessation`,
+    `unfiled_final_period_keeps_cessation_warning_after_member_removal`).
   A Subsidiary taken out of the group keeps as the group's every period of a return filed with it, every earlier
   completed stay (`stays`), and its last stay up to its last return filed with the group, bounded by the group's
-  `effective_from..=effective_to` dates; unfiled historical Tax Periods of the group use period-specific membership and
-  each stay's recorded pre-grouping loss declaration (`stay_pre_grouping`), refusing to compute or file an unfiled
-  historical period if an earlier stay's declaration or former member is unavailable (`409 tax_group_incomplete` /
-  `historical_member_unavailable`; tests `a_later_subsidiary_taken_out_keeps_its_years_before_it_joined`,
-  `a_member_removed_with_only_left_keeps_its_earlier_stay_when_re_admitted`,
-  `moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates`,
-  `historical_group_returns_include_members_from_earlier_stays`).
+  `effective_from..=effective_to` dates; unfiled historical Tax Periods of the group use period-specific membership,
+  inventory and P&L eliminations restricted to that period's participants, the preserved historical member allocation
+  order (`member_order`, MD 301/2024 Art. 7(3)), stay-specific ownership (`stay_ownership`), and each stay's recorded
+  pre-grouping loss declaration (`stay_pre_grouping`), refusing to compute or file an unfiled historical period if an
+  earlier stay's declaration, opening balance provenance, or former member is unavailable (`409 tax_group_incomplete` /
+  `historical_member_unavailable`). Group returns with zero opening pre-grouping balance still record substantive
+  ownership continuity (Art. 39, 42(5)) whenever the member brought pre-grouping losses into that stay, and exit
+  carry-out respects intervening unfiled consumption and required loss absorption under Art. 37(2) and MD 301/2024
+  Art. 7 while raising `ct_filed_return_losses_changed` when a later filed period must be revisited. Disclosing a filed
+  group return with no earlier group disclosure reads its filed snapshot directly without replaying unrelated open
+  historical periods. Removing an obsolete Art. 38 loss transfer with amount `0` remains permitted on two editable
+  returns even after a Tax Group retroactively covers that period.
   Test `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the
   Subsidiary loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the
   Subsidiary earns 3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again,
