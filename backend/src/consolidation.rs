@@ -288,7 +288,8 @@ async fn save(
     }
     let tg = g.tax_group.as_ref().expect("checked");
     // A company taken out of the group before its members kept it gets its record too.
-    let filed: Vec<Uuid> = tax_group::filed_with(tg).chain(tg.stays.keys().copied()).collect();
+    let filed: Vec<Uuid> =
+        tax_group::filed_with(tg).chain(tg.stays.keys().copied()).chain(tg.ceased_members.keys().copied()).collect();
     let mut companies: Vec<Uuid> = g.companies.iter().chain(kept.iter().map(|k| &k.1)).chain(&filed).copied().collect();
     companies.sort();
     companies.dedup();
@@ -418,14 +419,14 @@ async fn update(
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
-            (tg.filed, tg.left, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order)
+            (tg.filed, tg.left, tg.ceased_members, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order)
         });
         *cur = g;
-        if let (Some(tg), Some((filed, left, stays, stay_pre_grouping, stay_ownership, member_order))) =
+        if let (Some(tg), Some((filed, left, ceased_members, stays, stay_pre_grouping, stay_ownership, member_order))) =
             (cur.tax_group.as_mut(), kept)
         {
-            (tg.filed, tg.left, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order) =
-                (filed, left, stays, stay_pre_grouping, stay_ownership, member_order);
+            (tg.filed, tg.left, tg.ceased_members, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order) =
+                (filed, left, ceased_members, stays, stay_pre_grouping, stay_ownership, member_order);
         }
         Ok(())
     })

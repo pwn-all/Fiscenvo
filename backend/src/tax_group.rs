@@ -132,6 +132,18 @@ fn trim_history(tg: &mut TaxGroup) {
         *on = d.to_string();
         true
     });
+    tg.ceased_members.retain(|_, on| {
+        let Some(t) = to.filter(|t| filings::today() > *t) else { return false };
+        let Some(mut d) = v::parse_date(on) else { return false };
+        if let Some(f) = from {
+            d = d.max(f);
+        }
+        if d > t {
+            return false;
+        }
+        *on = d.to_string();
+        true
+    });
     for (cid, list) in &mut tg.stays {
         let mut next = Vec::with_capacity(list.len());
         let pre = tg.stay_pre_grouping.get_mut(cid);
@@ -159,6 +171,11 @@ fn trim_history(tg: &mut TaxGroup) {
                 }
             }
         }
+        if let Some(cs) = tg.ceased_members.get(cid)
+            && let Some(val) = pre.as_ref().and_then(|m| m.get(cs).copied())
+        {
+            next_pre.insert(cs.clone(), val);
+        }
         *list = next;
         if let Some(m) = pre {
             *m = next_pre;
@@ -168,15 +185,25 @@ fn trim_history(tg: &mut TaxGroup) {
         }
     }
     tg.stays.retain(|_, list| !list.is_empty());
-    tg.stay_pre_grouping.retain(|cid, m| tg.stays.contains_key(cid) && !m.is_empty());
+    tg.stay_pre_grouping.retain(|cid, m| {
+        if tg.stays.contains_key(cid) {
+            return !m.is_empty();
+        }
+        if let Some(cs) = tg.ceased_members.get(cid) {
+            m.retain(|k, _| k == cs);
+            return !m.is_empty();
+        }
+        false
+    });
     tg.stay_ownership.retain(|cid, m| tg.stays.contains_key(cid) && !m.is_empty());
 }
 
 /// Keeps the first day in the group of each company of `before` that `after` no longer has: its own returns of the
 /// group's years stay the group's, whichever of them were marked filed. Where that stay had a return marked filed with
-/// the company (or ran through `effective_to` after the group ceased), the completed stay `(since, until)`, its
-/// declared pre-grouping losses and its ownership percentage are also kept in `stays` / `stay_pre_grouping` /
-/// `stay_ownership`, and the historical allocation order is preserved in `member_order`.
+/// the company, the completed stay `(since, until)`, its declared pre-grouping losses and its ownership percentage are
+/// also kept in `stays` / `stay_pre_grouping` / `stay_ownership`, and the historical allocation order is preserved in
+/// `member_order`. Where a member is removed after `effective_to` has already passed, its cessation membership is kept
+/// separately in `ceased_members` for [`Membership::ceased_pre_grouping`] without extending `stays`.
 pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
     if tg.member_order.is_empty() {
         tg.member_order = before.to_vec();
@@ -194,24 +221,23 @@ pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
     let ended = tg.effective_to.as_deref().and_then(v::parse_date);
     for c in before.iter().filter(|c| !after.contains(c)) {
         if let Some(on) = tg.since(*c) {
-            let mut recorded = record_stay(tg, *c, on).is_some();
-            if let Some(to) = ended
-                && on <= to
-            {
-                push_stay(tg, *c, on, to);
-                recorded = true;
-            }
-            if recorded {
+            let recorded = record_stay(tg, *c, on).is_some();
+            let ceased = ended.is_some_and(|to| filings::today() > to && on <= to);
+            if recorded || ceased {
                 let declared = tg.pre_grouping_losses.get(c).copied().unwrap_or_default();
                 tg.stay_pre_grouping.entry(*c).or_default().insert(on.to_string(), declared);
-                if let Some(&pct) = tg.ownership.get(c) {
-                    tg.stay_ownership.entry(*c).or_default().insert(on.to_string(), pct);
-                }
+            }
+            if recorded && let Some(&pct) = tg.ownership.get(c) {
+                tg.stay_ownership.entry(*c).or_default().insert(on.to_string(), pct);
+            }
+            if ceased {
+                tg.ceased_members.insert(*c, on.to_string());
             }
             tg.left.insert(*c, on.to_string());
         }
     }
     tg.left.retain(|c, _| !after.contains(c));
+    tg.ceased_members.retain(|c, _| !after.contains(c));
 }
 
 /// The companies the group returns marked filed name among their members, as filed or in a disclosure.
@@ -249,6 +275,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     tg.ownership.retain(|c, _| *c == company);
     tg.joined_on.retain(|c, _| *c == company);
     tg.left.retain(|c, _| *c == company);
+    tg.ceased_members.retain(|c, _| *c == company);
     tg.stays.retain(|c, _| *c == company);
     tg.stay_pre_grouping.retain(|c, _| *c == company);
     tg.stay_ownership.retain(|c, _| *c == company);
@@ -430,10 +457,10 @@ impl Membership {
                     .copied()
                     .filter(|c| *c != self.tg.parent && self.tg.since(*c).is_some_and(|s| s <= until))
                     .collect();
-                for &c in self.tg.stays.keys() {
+                for (&c, on_str) in &self.tg.ceased_members {
                     if c != self.tg.parent
                         && !out.contains(&c)
-                        && self.tg.recorded_stays(c).iter().any(|&(s, e)| s <= until && e == until)
+                        && v::parse_date(on_str).is_some_and(|s| s <= until)
                     {
                         out.push(c);
                     }
@@ -443,7 +470,11 @@ impl Membership {
         };
         let sub_left = |c: Uuid| -> bool {
             let view = Membership { company: c, companies: self.companies.clone(), tg: self.tg.clone() };
-            let Some(since) = view.stay_start(until).or_else(|| self.tg.since(c).filter(|s| *s <= until)) else {
+            let Some(since) = view
+                .stay_start(until)
+                .or_else(|| self.tg.ceased_members.get(&c).and_then(|s| v::parse_date(s)).filter(|s| *s <= until))
+                .or_else(|| self.tg.since(c).filter(|s| *s <= until))
+            else {
                 return false;
             };
             let own = match self.tg.effective_pre_grouping(c, &self.companies, since, until) {
@@ -508,6 +539,10 @@ pub struct TaxGroup {
     /// A company taken out of the group → its first day in it, kept as it left ([`keep_left`]; set by the app only).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub left: BTreeMap<Uuid, String>,
+    /// Subsidiaries removed after `effective_to` passed while the final period was unfiled: member → stay start date
+    /// ([`keep_left`]; set by the app only). Consulted only by [`Membership::ceased_pre_grouping`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ceased_members: BTreeMap<Uuid, String>,
     /// Completed stays of companies taken out of the group: member → `[(start, end), …]` ([`keep_left`]; set by the
     /// app only).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1619,6 +1654,7 @@ async fn put_tax_group(
         // Kept by the app as companies are taken out; one admitted again starts from its new joining day, keeping
         // earlier completed stays (including any held only in `left` from older records), bounded by the group's dates.
         tg.left = old.left;
+        tg.ceased_members = if tg.effective_to == old.effective_to { old.ceased_members } else { BTreeMap::new() };
         tg.stays = old.stays;
         tg.stay_pre_grouping = old.stay_pre_grouping;
         tg.stay_ownership = old.stay_ownership;
@@ -1633,6 +1669,7 @@ async fn put_tax_group(
         }
         preserve_left_stays(&mut tg, &old.pre_grouping_losses, &old.ownership, &g.companies);
         tg.left.retain(|c, _| !companies.contains(c));
+        tg.ceased_members.retain(|c, _| !companies.contains(c));
         trim_history(&mut tg);
         let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
         let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
@@ -2819,13 +2856,9 @@ async fn unfile_period(
         if tg.filed.len() == before {
             return Err(AppError::not_found());
         }
-        let ended = tg.effective_to.as_deref().and_then(v::parse_date);
         for (c, list) in &mut tg.stays {
             list.retain_mut(|(s, e)| {
                 let Some((since, old_end)) = v::parse_date(s).zip(v::parse_date(e)) else { return false };
-                if ended == Some(old_end) && since <= old_end {
-                    return true;
-                }
                 let Some(until) = tg
                     .filed
                     .iter()
@@ -2843,8 +2876,11 @@ async fn unfile_period(
         }
         tg.stays.retain(|_, list| !list.is_empty());
         tg.stay_pre_grouping.retain(|c, map| {
-            let Some(list) = tg.stays.get(c) else { return false };
-            map.retain(|s, _| list.iter().any(|(start, _)| start == s));
+            let list = tg.stays.get(c);
+            let ceased = tg.ceased_members.get(c);
+            map.retain(|s, _| {
+                list.is_some_and(|l| l.iter().any(|(start, _)| start == s)) || ceased == Some(s)
+            });
             !map.is_empty()
         });
         tg.stay_ownership.retain(|c, map| {

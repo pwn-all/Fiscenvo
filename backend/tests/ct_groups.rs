@@ -7242,3 +7242,45 @@ async fn historical_checks_audit_and_zero_transfer_removal() {
     let l_aud = actions(&l).await;
     assert!(l_aud.is_empty(), "L was not a member in 2024-07-01 and must not be audited: {l_aud:?}");
 }
+
+/// Removing a Subsidiary while a future `effective_to` is already set must keep the departing company's stay on the
+/// filed-return rule rather than extending it through the scheduled cessation date (CT Law Art. 40(4), 42(6)).
+#[tokio::test]
+async fn removing_member_with_future_effective_to_does_not_extend_stay() {
+    let Some((mut ceo, _)) = owner("ctg-future-cease").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    ceo.ok("POST", &format!("/api/companies/{p}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "100000")))
+        .await;
+    ceo.ok("POST", &format!("/api/companies/{s}/ledger/journals"), Some(journal("2026-03-31", "1010", "4000", "200000")))
+        .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Future", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    // Schedule cessation for 2027-12-31 in advance, file 2024 and 2025, then remove S in 2026.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2027-12-31",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "50000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Future", "companies": [p, x] }))).await;
+
+    // S's 2026 standalone return must NOT be blocked by the group, and G's 2026 computation must NOT include S.
+    let s26 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2026-01-01"), None).await;
+    assert!(!has_check(&s26, "ct_tax_group_member"), "S 2026 must be standalone: {}", s26["checks"]);
+    let g26 = ceo.ok("GET", &format!("{rep}?start=2026-01-01"), None).await;
+    let g26_ids: Vec<&str> =
+        g26["members"].as_array().unwrap().iter().filter_map(|m| m["company"].as_str()).collect();
+    assert!(!g26_ids.contains(&s.as_str()), "G 2026 must not include departed S: {g26_ids:?}");
+
+    // Unfiling 2025 shrinks S's stay back to 2024 so S's 2025 return is standalone too.
+    ceo.ok("DELETE", &format!("{rep}/filed?start=2025-01-01"), None).await;
+    let s25 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2025-01-01"), None).await;
+    assert!(!has_check(&s25, "ct_tax_group_member"), "S 2025 must be standalone after unfile: {}", s25["checks"]);
+}
