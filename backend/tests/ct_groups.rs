@@ -5686,15 +5686,8 @@ async fn a_member_removed_with_only_left_keeps_its_earlier_stay_when_re_admitted
 
     // Rewrite the stored record as a pre-stays record: `left` has S -> 2024-01-01, `stays` is absent.
     let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
-    let cur = ceo
-        .ok("GET", "/api/groups", None)
-        .await
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["id"] == gid)
-        .unwrap()
-        .clone();
+    let cur =
+        ceo.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
     let mut legacy_tg = cur["tax_group"].clone();
     legacy_tg.as_object_mut().unwrap().remove("stays");
     legacy_tg.as_object_mut().unwrap().remove("stay_pre_grouping");
@@ -5767,7 +5760,11 @@ async fn moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates
                          "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
     ceo.ok("PUT", &path2, Some(moved2)).await;
     let s24_after = ceo.ok("GET", &own("2024"), None).await;
-    assert!(!has_check(&s24_after, "ct_tax_group_member"), "2024 must be standalone after rejoin+move: {}", s24_after["checks"]);
+    assert!(
+        !has_check(&s24_after, "ct_tax_group_member"),
+        "2024 must be standalone after rejoin+move: {}",
+        s24_after["checks"]
+    );
 }
 
 /// An unfiled historical Tax Period of a Tax Group includes every member whose earlier stay covers that period (CT Law
@@ -5783,10 +5780,18 @@ async fn historical_group_returns_include_members_from_earlier_stays() {
 
     // 2024 books: P earns 100k outside + 50k invoice to S; S earns 500k outside + 50k bill from P.
     // Group 2024 income before losses = 100k + 500k = 600k; S's 2024 pre-grouping = 100k -> taxable 500k -> tax 11,250.
-    ceo.ok("POST", &format!("/api/companies/{p}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "100000")))
-        .await;
-    ceo.ok("POST", &format!("/api/companies/{s}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "500000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "500000")),
+    )
+    .await;
     let cust_s = customer(&mut ceo, &p, "Falcon Services LLC", "100345345300003").await;
     sell(&mut ceo, &p, &cust_s, "2024-06-15", &[("S", "50000")]).await;
     spend(&mut ceo, &s, "2024-06-15", "50000", "Falcon Holding LLC", Some("100123456700003")).await;
@@ -5815,7 +5820,10 @@ async fn historical_group_returns_include_members_from_earlier_stays() {
     let assert_2024 = |r: &Value, label: &str| {
         let lines = r["members"].as_array().unwrap();
         let p_line = lines.iter().find(|l| l["company"] == p.as_str()).expect(label);
-        let s_line = lines.iter().find(|l| l["company"] == s.as_str()).unwrap_or_else(|| panic!("{label}: S omitted: {lines:?}"));
+        let s_line = lines
+            .iter()
+            .find(|l| l["company"] == s.as_str())
+            .unwrap_or_else(|| panic!("{label}: S omitted: {lines:?}"));
         assert_eq!(p_line["eliminated_income"], "50000.00", "{label}: {p_line}");
         assert_eq!(s_line["eliminated_costs"], "50000.00", "{label}: {s_line}");
         assert_eq!(s_line["pre_grouping_used"], "100000.00", "{label}: {s_line}");
@@ -5853,15 +5861,8 @@ async fn historical_group_returns_include_members_from_earlier_stays() {
     ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon Legacy", "companies": [p, x] }))).await;
     ceo.ok("PUT", &path2, Some(again)).await;
     let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
-    let cur2 = ceo
-        .ok("GET", "/api/groups", None)
-        .await
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["id"] == gid2)
-        .unwrap()
-        .clone();
+    let cur2 =
+        ceo.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().find(|g| g["id"] == gid2).unwrap().clone();
     let mut legacy_tg2 = cur2["tax_group"].clone();
     legacy_tg2.as_object_mut().unwrap().remove("stay_pre_grouping");
     let legacy2 = json!({ "name": cur2["name"], "companies": cur2["companies"], "year_end_month": cur2["year_end_month"],
@@ -5899,16 +5900,28 @@ async fn a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit(
         ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
     }
     // S1 incurs a 100,000 loss in its own 2023-07-01..2024-06-30 period (filed standalone).
-    ceo.ok("POST", &format!("/api/companies/{s1}/ledger/journals"), Some(journal("2023-09-30", "6300", "1010", "100000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s1}/ledger/journals"),
+        Some(journal("2023-09-30", "6300", "1010", "100000")),
+    )
+    .await;
     let s1_base = format!("/api/companies/{s1}");
     let s1_own = |start: &str| format!("{s1_base}/filings/ct/{start}");
     file_own(&mut ceo, &s1_own("2023-07-01"), "2024-12-31").await;
     // P1 earns 100k in 2024-07-01 and 2025-07-01; S1 earns 0 in both.
-    ceo.ok("POST", &format!("/api/companies/{p1}/ledger/journals"), Some(journal("2024-09-30", "1010", "4000", "100000")))
-        .await;
-    ceo.ok("POST", &format!("/api/companies/{p1}/ledger/journals"), Some(journal("2025-09-30", "1010", "4000", "100000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p1}/ledger/journals"),
+        Some(journal("2024-09-30", "1010", "4000", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p1}/ledger/journals"),
+        Some(journal("2025-09-30", "1010", "4000", "100000")),
+    )
+    .await;
     let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon A", "companies": [p1, s1] }))).await;
     let gid1 = g1["id"].as_str().unwrap();
     let (path1, rep1) = (format!("/api/groups/{gid1}/tax-group"), format!("/api/groups/{gid1}/corporate-tax"));
@@ -5926,7 +5939,11 @@ async fn a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit(
     assert_eq!(brought_in(&s1_26), [], "consumed pre-grouping losses must not carry out: {s1_26}");
     assert!(check_of(&s1_26).is_none(), "no cessation warning once losses are consumed: {}", s1_26["checks"]);
     let p1_26 = ceo.ok("GET", &format!("/api/companies/{p1}/filings/ct/2026-07-01"), None).await;
-    assert!(check_of(&p1_26).is_none(), "no cessation warning for parent once losses are consumed: {}", p1_26["checks"]);
+    assert!(
+        check_of(&p1_26).is_none(),
+        "no cessation warning for parent once losses are consumed: {}",
+        p1_26["checks"]
+    );
     let hint1 = ceo.ok("GET", &format!("{path1}/pre-grouping?company={s1}&joined_on=2026-07-01"), None).await;
     assert_eq!(hint1["amount"], "0.00", "pre-grouping suggestion must reflect 2024 disclosure: {hint1}");
 
@@ -5940,18 +5957,30 @@ async fn a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit(
         .await;
     let vd_id = vd_s23["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{s1_base}/disclosures/{vd_id}/approve"), None).await;
-    ceo.ok("POST", &format!("{s1_base}/disclosures/{vd_id}/submit"), Some(json!({ "reference": "VD-S1-23", "submitted_on": "2026-10-04" })))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("{s1_base}/disclosures/{vd_id}/submit"),
+        Some(json!({ "reference": "VD-S1-23", "submitted_on": "2026-10-04" })),
+    )
+    .await;
     let s1_26_after = ceo.ok("GET", &s1_own("2026-07-01"), None).await;
     assert_eq!(brought_in(&s1_26_after), [], "ct_replay after standalone disclosure still sees 0: {s1_26_after}");
 
     // Direction B: 2024 disclosure restores S2's 100,000 pre-grouping losses while stored 2025 filing still holds 0.
     let p2 = company(&mut ceo, "Falcon Holding B LLC", "100223456700003").await;
     let s2 = company(&mut ceo, "Falcon Services B LLC", "100445345300003").await;
-    ceo.ok("POST", &format!("/api/companies/{s2}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "200000")))
-        .await;
-    ceo.ok("POST", &format!("/api/companies/{p2}/ledger/journals"), Some(journal("2025-03-31", "1010", "4000", "100000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s2}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p2}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
     let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon B", "companies": [p2, s2] }))).await;
     let gid2 = g2["id"].as_str().unwrap();
     let (path2, rep2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
@@ -5966,10 +5995,22 @@ async fn a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit(
     ceo.ok("POST", &format!("{rep2}/disclosures"), Some(vd2)).await;
 
     let s2_26 = ceo.ok("GET", &format!("/api/companies/{s2}/filings/ct/2026-01-01"), None).await;
-    assert_eq!(brought_in(&s2_26), [("2023-12-31".to_string(), aed(100_000))], "restored pre-grouping losses must carry out: {s2_26}");
-    assert!(check_of(&s2_26).is_some(), "cessation warning must fire for S2 when disclosure restores losses: {}", s2_26["checks"]);
+    assert_eq!(
+        brought_in(&s2_26),
+        [("2023-12-31".to_string(), aed(100_000))],
+        "restored pre-grouping losses must carry out: {s2_26}"
+    );
+    assert!(
+        check_of(&s2_26).is_some(),
+        "cessation warning must fire for S2 when disclosure restores losses: {}",
+        s2_26["checks"]
+    );
     let p2_26 = ceo.ok("GET", &format!("/api/companies/{p2}/filings/ct/2026-01-01"), None).await;
-    assert!(check_of(&p2_26).is_some(), "cessation warning must fire for P2 when disclosure restores losses: {}", p2_26["checks"]);
+    assert!(
+        check_of(&p2_26).is_some(),
+        "cessation warning must fire for P2 when disclosure restores losses: {}",
+        p2_26["checks"]
+    );
     let hint2 = ceo.ok("GET", &format!("{path2}/pre-grouping?company={s2}&joined_on=2026-01-01"), None).await;
     assert_eq!(hint2["amount"], "100000.00", "pre-grouping suggestion must reflect restored losses: {hint2}");
 }
@@ -5989,8 +6030,12 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     let p1 = company(&mut ceo, "Falcon Holding 1 LLC", "100123456700003").await;
     let s1 = company(&mut ceo, "Falcon Services 1 LLC", "100345345300003").await;
     let p2 = company(&mut ceo, "Orchid Holding 2 LLC", "100556456400003").await;
-    ceo.ok("POST", &format!("/api/companies/{p1}/ledger/journals"), Some(journal("2025-03-31", "1010", "4000", "100000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p1}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
     let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon 1", "companies": [p1, s1] }))).await;
     let gid1 = g1["id"].as_str().unwrap();
     ceo.ok(
@@ -6023,7 +6068,8 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     .await;
     let s1_26 = ceo.ok("GET", &own(&s1, "2026"), None).await;
     assert!(has_check(&s1_26, "ct_tax_group_member"), "{}", s1_26["checks"]);
-    let w_s1 = check_of(&s1_26).unwrap_or_else(|| panic!("warning must remain visible on G2 return: {}", s1_26["checks"]));
+    let w_s1 =
+        check_of(&s1_26).unwrap_or_else(|| panic!("warning must remain visible on G2 return: {}", s1_26["checks"]));
     assert_eq!(w_s1["refs"], json!(["2025-12-31"]));
 
     // Scenario B: G3 ends 2025-12-31; S0 left after 2024 (before cessation); S3 stayed until cessation and is later
@@ -6032,10 +6078,18 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     let s0 = company(&mut ceo, "Cedar Early 3 LLC", "100756456400003").await;
     let s3 = company(&mut ceo, "Cedar Core 3 LLC", "100856456400003").await;
     let s4 = company(&mut ceo, "Cedar Zero 3 LLC", "100956456400003").await;
-    ceo.ok("POST", &format!("/api/companies/{p3}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "100000")))
-        .await;
-    ceo.ok("POST", &format!("/api/companies/{p3}/ledger/journals"), Some(journal("2025-03-31", "1010", "4000", "100000")))
-        .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p3}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p3}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
     let g3 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Cedar 3", "companies": [p3, s0, s3, s4] }))).await;
     let gid3 = g3["id"].as_str().unwrap();
     let (path3, rep3) = (format!("/api/groups/{gid3}/tax-group"), format!("/api/groups/{gid3}/corporate-tax"));
@@ -6066,7 +6120,8 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     let w_s3 = check_of(&s3_26).unwrap_or_else(|| panic!("S3 must still be warned after removal: {}", s3_26["checks"]));
     assert_eq!(w_s3["refs"], json!(["2025-12-31"]));
     let p3_26 = ceo.ok("GET", &own(&p3, "2026"), None).await;
-    let w_p3 = check_of(&p3_26).unwrap_or_else(|| panic!("P3 must still be warned after S3 removal: {}", p3_26["checks"]));
+    let w_p3 =
+        check_of(&p3_26).unwrap_or_else(|| panic!("P3 must still be warned after S3 removal: {}", p3_26["checks"]));
     assert_eq!(w_p3["refs"], json!(["2025-12-31"]));
     assert!(check_of(&ceo.ok("GET", &own(&s0, "2026"), None).await).is_none(), "S0 left before cessation");
     assert!(check_of(&ceo.ok("GET", &own(&s4, "2026"), None).await).is_none(), "S4 had no pre-grouping losses");

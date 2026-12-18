@@ -517,9 +517,8 @@ impl TaxGroup {
         if let Some((since, _)) = self.recorded_stays(id).into_iter().find(|(s, e)| *s <= start && end <= *e) {
             return Some(since);
         }
-        let filed_with_id = |f: &&GroupFiling| {
-            named(f.latest().2, companies.iter().copied()).iter().any(|l| l.company == id)
-        };
+        let filed_with_id =
+            |f: &&GroupFiling| named(f.latest().2, companies.iter().copied()).iter().any(|l| l.company == id);
         if !companies.contains(&id)
             && let Some(on) = self.left.get(&id).and_then(|d| v::parse_date(d)).map(|d| d.max(from))
             && let Some(until) = self
@@ -534,11 +533,12 @@ impl TaxGroup {
         {
             return Some(on);
         }
-        let mut first =
-            self.filed.iter().find(|f| v::parse_date(&f.start) == Some(start) && filed_with_id(f))?;
-        while let Some(prev) = self.filed.iter().find(|f| {
-            v::parse_date(&f.end).and_then(Date::next_day) == v::parse_date(&first.start) && filed_with_id(f)
-        }) {
+        let mut first = self.filed.iter().find(|f| v::parse_date(&f.start) == Some(start) && filed_with_id(f))?;
+        while let Some(prev) = self
+            .filed
+            .iter()
+            .find(|f| v::parse_date(&f.end).and_then(Date::next_day) == v::parse_date(&first.start) && filed_with_id(f))
+        {
             first = prev;
         }
         v::parse_date(&first.start).map(|d| d.max(from))
@@ -549,11 +549,8 @@ impl TaxGroup {
     /// saved before `stay_pre_grouping` existed did not keep that earlier stay's declaration).
     fn stay_declared(&self, id: Uuid, companies: &[Uuid], stay_start: Date) -> Option<Decimal> {
         let from = v::parse_date(&self.effective_from);
-        let current_start = companies
-            .contains(&id)
-            .then(|| self.since(id))
-            .flatten()
-            .map(|d| from.map_or(d, |f| d.max(f)));
+        let current_start =
+            companies.contains(&id).then(|| self.since(id)).flatten().map(|d| from.map_or(d, |f| d.max(f)));
         if current_start == Some(stay_start) {
             return Some(self.pre_grouping_losses.get(&id).copied().unwrap_or_default());
         }
@@ -1189,8 +1186,7 @@ async fn pre_grouping(
     let group = tg
         .filed
         .iter()
-        .filter(|f| v::parse_date(&f.end).is_some_and(|end| end < on) && f.latest().1.contains_key(&q.company))
-        .next_back()
+        .rfind(|f| v::parse_date(&f.end).is_some_and(|end| end < on) && f.latest().1.contains_key(&q.company))
         .and_then(|f| {
             let (start, end) = (v::parse_date(&f.start)?, v::parse_date(&f.end)?);
             let m_view = Membership { company: q.company, companies: g.companies.clone(), tg: tg.clone() };
@@ -1955,12 +1951,11 @@ fn kept(c: &Computed, schedule: &Value) -> Value {
 /// out as the consolidation eliminates them (Art. 3(4)(a)); investments and the equity they mirror stay (Art. 3(3)(d)).
 async fn group_schedule(st: &AppState, auth: &Auth, l: &Loaded, p: &Period) -> AppResult<Value> {
     let extra = load_historical(st, auth, &l.tg.historical_members(&l.g.companies, &[*p])).await?;
-    let active_ms: Vec<(&Member, Date)> = l
-        .ms
-        .iter()
-        .chain(&extra)
-        .filter_map(|m| l.tg.stay_of(m.id, &l.g.companies, p.start, p.end).map(|s| (m, s)))
-        .collect();
+    let active_ms: Vec<(&Member, Date)> =
+        l.ms.iter()
+            .chain(&extra)
+            .filter_map(|m| l.tg.stay_of(m.id, &l.g.companies, p.start, p.end).map(|s| (m, s)))
+            .collect();
     let ms: Vec<&Member> = active_ms.iter().map(|(m, _)| *m).collect();
     let since: Vec<Option<Date>> = active_ms.iter().map(|(_, s)| Some(*s)).collect();
     let mut books = Vec::with_capacity(ms.len());
@@ -2550,10 +2545,7 @@ async fn put_loss_transfer(
         && tg.stay_of(req.from, &g.companies, pb.start, pb.end).is_some()
         && tg.stay_of(req.to, &g.companies, pb.start, pb.end).is_some()
     {
-        return Err(AppError::conflict(
-            "tax_group_members",
-            "These companies file as one Tax Group for this period",
-        ));
+        return Err(AppError::conflict("tax_group_members", "These companies file as one Tax Group for this period"));
     }
     let side = |direction: &str, other: &Member| corporate_tax::LossTransfer {
         direction: direction.into(),
@@ -2906,7 +2898,10 @@ mod tests {
         prop_tg.filed[0].disclosures[0].balances.insert(s, d("100"));
         prop_tg.filed[1].balances.insert(s, d("0"));
         let sub_restored = Membership { company: s, companies: vec![p, s], tg: prop_tg.clone() };
-        assert_eq!(sub_restored.carry_out(y25.1).0, [LossBlock { origin_end: date!(2023 - 12 - 31), amount: d("100") }]);
+        assert_eq!(
+            sub_restored.carry_out(y25.1).0,
+            [LossBlock { origin_end: date!(2023 - 12 - 31), amount: d("100") }]
+        );
         assert_eq!(sub_restored.ceased_pre_grouping(y26.0).as_deref(), Some("2025-12-31"));
         // If 2025 failed continuity for S, restored losses from 2024 are forfeited in 2025.
         prop_tg.filed[1].lines[1].pre_grouping_continuity = Some(false);
@@ -3018,7 +3013,10 @@ mod tests {
         trimmed.filed[0].balances = BTreeMap::from([(s, d("100"))]);
         let m_out = at(s, &[p, x], &trimmed);
         assert_eq!(years(&m_out), [2025]);
-        assert_eq!(m_out.carry_out(year(2025).1).0, [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("100") }]);
+        assert_eq!(
+            m_out.carry_out(year(2025).1).0,
+            [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("100") }]
+        );
         // Legacy `left`-only record re-admitted via `preserve_left_stays` keeps its earlier stay.
         let mut legacy = TaxGroup {
             left: BTreeMap::from([(s, "2024-01-01".into())]),
