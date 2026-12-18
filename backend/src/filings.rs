@@ -2771,7 +2771,7 @@ async fn ct_replay(
             losses_changed.extend(lc);
             interest_changed.extend(ic);
         }
-        stay = crate::tax_group::covering(&groups, q.start, q.end).map(|g| (g, q.end));
+        stay = crate::tax_group::covering(&groups, q.start, q.end).map(|g| (g, g.stay_end_for(q.start, q.end)));
         if stay.is_some() {
             previous = Some(q.start);
             if profile.qualifying_free_zone {
@@ -4662,33 +4662,41 @@ async fn put_settings(
         first_start.zip(first_end)
     };
     let mut changes = old.as_ref().map(|o| o.ct_transitions.clone()).unwrap_or_default();
-    let mut saved: Vec<(Date, Date)> = sqlx::query_as(
+    let standalone_saved: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start,period_end FROM filings WHERE company_id=$1 AND kind='ct' ORDER BY period_start",
     )
     .bind(ctx.id)
     .fetch_all(&mut *tx)
     .await?;
+    let mut group_saved: Vec<(Date, Date)> = Vec::new();
     for g in crate::tax_group::memberships(&st, &ctx).await? {
-        saved.extend(g.filed_intervals());
+        group_saved.extend(g.filed_intervals());
     }
-    saved.sort();
-    saved.dedup();
+    group_saved.sort();
+    group_saved.dedup();
+    let mut all_saved = standalone_saved.clone();
+    all_saved.extend_from_slice(&group_saved);
+    all_saved.sort();
+    all_saved.dedup();
+    let ct_changed = old
+        .as_ref()
+        .is_none_or(|o| o.ct_year_end_month != req.ct_year_end_month || o.ct_first != first || change_start.is_some());
     let shifted = old.as_ref().is_some_and(|o| o.ct_year_end_month != req.ct_year_end_month);
     if let Some((start, end)) = change_start.zip(change_end) {
         if !shifted
             || old.as_ref().is_none_or(|o| ct_period(o, start).start != start)
-            || saved.last().is_some_and(|(_, b)| start <= *b)
+            || all_saved.last().is_some_and(|(_, b)| start <= *b)
         {
             return Err(AppError::field("ct_transition_period_start", "not_period_start"));
         }
         changes.push(CtTransition { start, end });
     } else if shifted
-        && (!saved.is_empty()
+        && (!all_saved.is_empty()
             || !changes.is_empty()
             || old.as_ref().is_some_and(|o| o.ct_first.is_some() && o.ct_first == first))
         // Legacy settings may already have moved a saved return. Allow restoring the
         // old calendar. Every saved boundary must still match the new settings below.
-        && !old.as_ref().is_some_and(|o| saved.iter().any(|&(a, b)| {
+        && !old.as_ref().is_some_and(|o| standalone_saved.iter().any(|&(a, b)| {
             let p = ct_period(o, a);
             (p.start, p.end) != (a, b)
         }))
@@ -4703,10 +4711,31 @@ async fn put_settings(
         let field = if change_end.is_some() { "ct_transition_period_end" } else { "ct_first_period_end" };
         return Err(AppError::field(field, "not_year_end"));
     }
-    if saved.iter().any(|&(a, b)| {
-        first.is_some_and(|(start, _)| a < start) || ct_bounds(req.ct_year_end_month, first, &changes, a) != (a, b)
-    }) {
-        return Err(AppError::field("ct_year_end_month", "ct_period_locked"));
+    if ct_changed {
+        let standalone_broken = standalone_saved.iter().any(|&(a, b)| {
+            first.is_some_and(|(start, _)| a < start) || ct_bounds(req.ct_year_end_month, first, &changes, a) != (a, b)
+        });
+        let group_broken = group_saved.iter().any(|&(a, b)| {
+            if first.is_some_and(|(start, _)| a < start) {
+                return true;
+            }
+            let new_a = ct_bounds(req.ct_year_end_month, first, &changes, a);
+            if new_a == (a, b) {
+                return false;
+            }
+            // A short first period on the Parent can already differ from a member's regular calendar; reject any CT
+            // calendar change that alters the period containing a filed group interval.
+            let unchanged_legacy = old.as_ref().is_some_and(|o| {
+                let old_a = ct_bounds(o.ct_year_end_month, o.ct_first, &o.ct_transitions, a);
+                let old_b = ct_bounds(o.ct_year_end_month, o.ct_first, &o.ct_transitions, b);
+                let new_b = ct_bounds(req.ct_year_end_month, first, &changes, b);
+                old_a != (a, b) && new_a == old_a && new_b == old_b
+            });
+            !unchanged_legacy
+        });
+        if standalone_broken || group_broken {
+            return Err(AppError::field("ct_year_end_month", "ct_period_locked"));
+        }
     }
     let tourist_refunds = req.tourist_refund_scheme.unwrap_or_else(|| old.as_ref().is_some_and(|s| s.tourist_refunds));
     let rc_declarations = match (req.rc_declarations, &old) {
