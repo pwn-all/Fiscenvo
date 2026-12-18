@@ -108,35 +108,51 @@
 		};
 		errs = {};
 		pre = {};
+		for (const k of Object.keys(autoFilled)) delete autoFilled[k];
 		step = 0;
 		setup = true;
+		for (const id of g.companies) prefill(id, !tg);
 	}
 	const candidates = $derived(app.me?.companies.filter((c) => c.role === 'owner' && !group?.companies.includes(c.id)) ?? []);
 	const added = $derived(Object.keys(draft.joined_on).filter((id) => !group?.companies.includes(id)).sort());
 	const members = $derived([...(group?.companies ?? []), ...added]);
 	const subsidiaries = $derived(members.filter((c) => c !== draft.parent));
-	/** Of each company whose joining day is set here: whether it was in the group before, and the app's latest figure of
-	 * its unused losses on that day. */
+	/** Of each member: whether it was in the group before, the app's latest figure of its unused losses on its joining
+	 * or effective date, and any cessation pre-grouping warning. */
 	let pre = $state<Record<string, PreGroupingHint>>({});
 	/** The latest request of each company: an earlier answer arriving later is not the one for its date now. */
 	const asked: Record<string, number> = {};
-	async function prefill(id: string) {
+	/** The last value `prefill` itself wrote into `draft.pre_grouping_losses[id]` so manually entered or saved amounts stay untouched. */
+	const autoFilled: Record<string, string> = {};
+	async function prefill(id: string, fill = true) {
 		const g = group;
 		if (!g) return;
-		const on = draft.joined_on[id];
+		const on = draft.joined_on[id] || draft.effective_from;
+		if (on && !/^\d{4}-\d{2}-\d{2}$/.test(on)) return;
 		const n = (asked[id] = (asked[id] ?? 0) + 1);
 		try {
 			const r = await get<PreGroupingHint>(`/api/groups/${g.id}/tax-group/pre-grouping?company=${id}${on ? `&joined_on=${on}` : ''}`);
-			if (asked[id] !== n || !setup || g !== group || !(id in draft.joined_on)) return;
-			const was = pre[id]?.amount;
+			if (asked[id] !== n || !setup || g !== group || !members.includes(id)) return;
 			pre[id] = r;
+			if (!fill) return;
 			// The figure offered fills the field until the user types another; a day with none offered empties it again.
-			const typed = draft.pre_grouping_losses[id]?.trim();
-			if (!typed || typed === was) draft.pre_grouping_losses[id] = r.amount ?? '';
+			const typed = draft.pre_grouping_losses[id]?.trim() ?? '';
+			if (!typed || (id in autoFilled && typed === autoFilled[id])) {
+				const next = r.amount ?? '';
+				draft.pre_grouping_losses[id] = next;
+				autoFilled[id] = next;
+			}
 		} catch {
 			// The field stays as typed: the server still asks for a figure when it needs one.
 		}
 	}
+	function refreshFounding() {
+		if (draft.effective_from && !/^\d{4}-\d{2}-\d{2}$/.test(draft.effective_from)) return;
+		for (const id of members) {
+			if (!draft.joined_on[id]) prefill(id, !group?.tax_group);
+		}
+	}
+	const foundingCeased = $derived(members.some((c) => !!pre[c]?.ceased_pre_grouping));
 	/** A figure is declared for a company admitted again whose joining day is set or moved here (`put_tax_group`). */
 	const needsFigure = (id: string) => !!pre[id]?.admitted_again && (added.includes(id) || draft.joined_on[id] !== group?.tax_group?.joined_on?.[id]);
 	function preHint(id: string): string | undefined {
@@ -162,6 +178,7 @@
 			delete draft.ownership[id];
 			delete draft.pre_grouping_losses[id];
 			delete pre[id];
+			delete autoFilled[id];
 		}
 	}
 	const conditionErrors = $derived(
@@ -467,9 +484,12 @@
 							</div>
 						{:else}
 							<div class="grid c2">
-								<Field id="tg-from" label={t('tg.effective_from')} type="date" bind:value={draft.effective_from} max={filed[0]?.start} error={errs['tax_group.effective_from']} />
+								<Field id="tg-from" label={t('tg.effective_from')} type="date" bind:value={draft.effective_from} max={filed[0]?.start} error={errs['tax_group.effective_from']} oninput={refreshFounding} />
 								<Field id="tg-to" label={t('tg.effective_to')} type="date" bind:value={draft.effective_to} optional min={filed.at(-1)?.end} error={errs['tax_group.effective_to']} />
 							</div>
+							{#if foundingCeased}
+								<div class="alert warn" role="status">{t('chk.ct_tax_group_ceased_pre_grouping')}</div>
+							{/if}
 							<Field id="tg-election" label={t('ctx.realisation_option')} bind:value={election.option}
 								hint={t('tg.realisation_hint')} error={errs['realisation.option']}
 								options={[{ value: '', label: t('ctx.realisation.none') }, ...['fair_value', 'capital_account', ...(group.tax_group?.realisation ? ['withdrawn'] : [])].map((o) => ({ value: o, label: tc('ctx.realisation', o) }))]} />
