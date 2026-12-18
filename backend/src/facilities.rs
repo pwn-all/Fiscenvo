@@ -1060,8 +1060,9 @@ pub(crate) fn advice(w: &Value) -> String {
          discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in the event that there is no Tax Return through \
          which the error can be corrected according to subparagraph 1 of this Clause\", \"submit a Voluntary \
          Disclosure within (20) twenty Business Days from the date of becoming aware of the error\" (Art. \
-         10(1)(b)(2)). To prepare a Voluntary Disclosure in the app, mark that return filed here first. If it has not \
-         been submitted yet, correct it before you submit it",
+         10(1)(b)(2)). The AED 10,000 threshold applies to the combined Payable Tax impact of all errors affecting \
+         the same prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1). To prepare a Voluntary Disclosure in the \
+         app, mark that return filed here first. If it has not been submitted yet, correct it before you submit it",
         w["amount"].as_str().unwrap_or(""),
         listed.join(", ")
     );
@@ -1087,7 +1088,8 @@ pub(crate) fn advice(w: &Value) -> String {
                 period by \"Less: other deductions\" on the company's own return of it, which in a Tax Group period \
                 the group's return reads. If this period is one of the same group's, correcting the group's return of \
                 the share's period raises its Payable Tax by an amount \"equal to (10,000) ten thousand Dirhams or \
-                less\", and the group's return of this period is the one Art. 10(1)(b)(1) names (\"correct the error \
+                less\" across all errors affecting that prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1), and \
+                the group's return of this period is the one Art. 10(1)(b)(1) names (\"correct the error \
                 in the Tax Return that has not become due for submission for a previous Tax Period or in the Tax \
                 Return for the Tax Period in which the error has been discovered, whichever is earlier\"), the Parent \
                 enters the share under \"Errors of earlier Tax Periods\" in that return in EmaraTax instead and takes \
@@ -2090,6 +2092,7 @@ mod tests {
         let g = card(true, &[true]);
         assert!(g.contains("equal to (10,000) ten thousand Dirhams or less") && g.contains("whichever is earlier"));
         assert!(g.contains("Art. 10(1)(b)(1)") && g.contains("Art. 10(1)(a)") && !g.contains("may instead"));
+        assert!(g.contains("all errors affecting") && g.contains("§9.5.1"));
     }
 
     #[test]

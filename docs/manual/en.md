@@ -1829,7 +1829,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   the app. If that return has been submitted to the FTA: where correcting it raises its tax by more than AED 10,000,
   submit a voluntary disclosure within 20 business days; up to that, if you must submit a tax return, correct it in
   the return of an earlier Tax Period that is not yet due or in the return of the period you found it in, whichever is
-  earlier, or by a voluntary disclosure if there is no such return. To prepare a voluntary disclosure in the app, mark
+  earlier, or by a voluntary disclosure if there is no such return. The AED 10,000 threshold applies to the combined
+  Payable Tax impact of all errors affecting the same prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1). To
+  prepare a voluntary disclosure in the app, mark
   that return filed here first. If it has not been submitted yet, correct it before you submit it.
   The app changes no tax figure for this. Take a share out of the settlement period's taxable income with the
   adjustment **Less: other deductions** only where you add it back, so it is not taxed twice; a share you add back
@@ -1845,7 +1847,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
     prepared on the group's page once that return is marked filed here, with the share taken out by **Less: other
     deductions** on your own return of the settlement period (a member's own return of a group period, which the
     group's return reads). Only if the settlement period is one of the same group's, correcting the group's return of
-    the share's period raises its tax by AED 10,000 or less, and no group return of an earlier period is still not due
+    the share's period raises its tax by AED 10,000 or less across all errors affecting that prior Tax Period (FTA
+    Corporate Tax Returns Guide §9.5.1), and no group return of an earlier period is still not due
     (the law corrects such an error in "the Tax Return that has not become due for submission for a previous Tax
     Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier"), the
     Parent enters the share under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax

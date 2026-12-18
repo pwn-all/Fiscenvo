@@ -121,8 +121,9 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
         Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period
         in which the error has been discovered, whichever is earlier" (Art. 10(1)(b)(1)), or by a voluntary disclosure
         "in the event that there is no Tax Return through which the error can be corrected according to subparagraph
-        1" (Art. 10(1)(b)(2)). A voluntary disclosure is prepared in the app on a return marked filed here, so the
-        warning says to mark it filed first.
+        1" (Art. 10(1)(b)(2)). The AED 10,000 threshold applies to the combined Payable Tax impact of all errors
+        affecting the same prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1). A voluntary disclosure is
+        prepared in the app on a return marked filed here, so the warning says to mark it filed first.
       - Not submitted yet: it is corrected before it is submitted.
 
       The user takes a share out of the settlement period's taxable income with the manual adjustment `other_deductions`
@@ -145,7 +146,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
         is marked filed here, with the share taken out of the settlement period by **Less: other deductions** on the
         company's own return of it (in a Tax Group period the member's own return, which the group's return reads
         until it is marked filed). When the settlement period is one of the same group's, correcting the group's return
-        of the share's period raises its Payable Tax by an amount "equal to (10,000) ten thousand Dirhams or less", and
+        of the share's period raises its Payable Tax by an amount "equal to (10,000) ten thousand Dirhams or less" across
+        all errors affecting that prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1), and
         the group's return of the settlement period is the one Art. 10(1)(b)(1) names ("correct the error in the Tax
         Return that has not become due for submission for a previous Tax Period or in the Tax Return for the Tax Period
         in which the error has been discovered, whichever is earlier"), the Parent enters the share under **Errors of
