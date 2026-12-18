@@ -51,10 +51,27 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
 }];
 
 /// Keeps the first day in the group of each company of `before` that `after` no longer has: its own returns of the
-/// group's years stay the group's ([`Membership::span`]), whichever of them were marked filed.
+/// group's years stay the group's ([`Membership::span`]), whichever of them were marked filed. Where that stay had a
+/// return marked filed with the company, the completed stay `(since, until)` is also kept in `stays`, so admitting the
+/// company again never drops unmarked earlier years of that stay or shifts its start (`in_stay`, `stay_start`).
 pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
     for c in before.iter().filter(|c| !after.contains(c)) {
         if let Some(on) = tg.since(*c) {
+            if let Some(until) = tg
+                .filed
+                .iter()
+                .filter(|f| named_in(f, *c))
+                .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
+                .filter(|(s, _)| *s >= on)
+                .map(|(_, e)| e)
+                .max()
+            {
+                let span = (on.to_string(), until.to_string());
+                let list = tg.stays.entry(*c).or_default();
+                if !list.contains(&span) {
+                    list.push(span);
+                }
+            }
             tg.left.insert(*c, on.to_string());
         }
     }
@@ -75,11 +92,13 @@ fn named_in(f: &GroupFiling, company: Uuid) -> bool {
     f.lines.iter().chain(f.disclosures.iter().flat_map(|d| &d.lines)).any(|l| l.company == company)
 }
 
-/// `company`, joining the group on `on`, was in it before: taken out (`left`), or named by a return filed for a period
-/// before that day.
+/// `company`, joining the group on `on`, was in it before: taken out (`left`), had an earlier completed stay (`stays`),
+/// or named by a return filed for a period before that day.
 fn admitted_again(tg: &TaxGroup, company: Uuid, on: &str) -> bool {
-    let before = |f: &&GroupFiling| v::parse_date(&f.end).zip(v::parse_date(on)).is_some_and(|(end, on)| end < on);
-    tg.left.contains_key(&company) || tg.filed.iter().filter(before).any(|f| named_in(f, company))
+    let before = |end: &str| v::parse_date(end).zip(v::parse_date(on)).is_some_and(|(end, on)| end < on);
+    tg.left.contains_key(&company)
+        || tg.stays.get(&company).is_some_and(|s| s.iter().any(|(_, end)| before(end)))
+        || tg.filed.iter().filter(|f| before(&f.end)).any(|f| named_in(f, company))
 }
 
 /// What `company` keeps of group `g` (`tax_group_records`): the Parent, which files the group's returns (Art. 40(5)), the
@@ -94,6 +113,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     tg.ownership.retain(|c, _| *c == company);
     tg.joined_on.retain(|c, _| *c == company);
     tg.left.retain(|c, _| *c == company);
+    tg.stays.retain(|c, _| *c == company);
     tg.pre_grouping_losses.retain(|c, _| *c == company);
     (tg.realisation, tg.realisation_history) = Default::default();
     tg.filed.retain(|f| named_in(f, company));
@@ -151,10 +171,23 @@ impl Membership {
         Some((since, Some(until)))
     }
 
+    /// Completed stays kept when the company left (`stays`).
+    fn recorded_stays(&self) -> impl Iterator<Item = (Date, Date)> + '_ {
+        self.tg
+            .stays
+            .get(&self.company)
+            .into_iter()
+            .flatten()
+            .filter_map(|(s, e)| Some((v::parse_date(s)?, v::parse_date(e)?)))
+            .filter(|(s, e)| s <= e)
+    }
+
     /// The company's Tax Period `start`..`end` is in one of its stays in the group ([`covering`]): a group return marked
-    /// filed with the company, or its stay now (once out, its last one up to its last return filed with the group).
+    /// filed with the company, a completed stay kept when it left, or its stay now (once out, its last one up to its
+    /// last return filed with the group).
     fn in_stay(&self, start: Date, end: Date) -> bool {
         self.filed_for(start)
+            || self.recorded_stays().any(|(since, until)| since <= start && end <= until)
             || self.span().is_some_and(|(since, until)| since <= start && until.is_none_or(|u| end <= u))
     }
 
@@ -168,13 +201,17 @@ impl Membership {
         self.filed().filter_map(|f| v::parse_date(&f.start)).min()
     }
 
-    /// The first day of the company's stay in the group that ends on `until`: its stay now (once out, its last one), or
-    /// else the first of the group returns filed with it back to the first after a period not filed with it.
+    /// The first day of the company's stay in the group that ends on `until`: its stay now (once out, its last one),
+    /// an earlier completed stay kept when it left, or else the first of the group returns filed with it back to the
+    /// first after a period not filed with it.
     fn stay_start(&self, until: Date) -> Option<Date> {
         if let Some((since, Some(u))) = self.span()
             && u == until
             && since <= until
         {
+            return Some(since);
+        }
+        if let Some((since, _)) = self.recorded_stays().find(|(_, u)| *u == until) {
             return Some(since);
         }
         let mut first = self.filed().find(|f| v::parse_date(&f.end) == Some(until))?;
@@ -186,27 +223,34 @@ impl Membership {
         v::parse_date(&first.start)
     }
 
-    /// The last return of the company's group periods (ending by `until`) marked filed.
-    fn last_filed(&self, until: Date) -> Option<&GroupFiling> {
-        self.filed().filter(|f| v::parse_date(&f.end).is_some_and(|e| e <= until)).last()
+    /// The last return of the company's stay `since..=until` marked filed.
+    fn last_filed(&self, since: Date, until: Date) -> Option<&GroupFiling> {
+        self.filed()
+            .filter(|f| {
+                v::parse_date(&f.start).is_some_and(|s| s >= since) && v::parse_date(&f.end).is_some_and(|e| e <= until)
+            })
+            .last()
     }
 
     /// The last day of the company's group periods when it ended before `start` and its last return is not marked filed:
-    /// what the company took out of the group ([`Membership::carry_out`]) is then from an earlier one.
+    /// what the company took out of the group ([`Membership::carry_out`]) is then from an earlier one, or as declared.
     pub(crate) fn unfiled_before(&self, start: Date) -> Option<String> {
-        let (_, Some(until)) = self.span()? else { return None };
-        let filed_to = self.last_filed(until).and_then(|f| v::parse_date(&f.end));
-        (until < start && filed_to != Some(until)).then(|| until.to_string())
+        let (since, Some(until)) = self.span()? else { return None };
+        if since > until || until >= start {
+            return None;
+        }
+        let filed_to = self.last_filed(since, until).and_then(|f| v::parse_date(&f.end));
+        (filed_to != Some(until)).then(|| until.to_string())
     }
 
     /// What the company takes out of the group after its stay ending on `until`, from the last group return marked filed
-    /// with it by then as its last disclosure left it (none filed: as declared): its own unused pre-grouping losses,
-    /// dated before that stay began (Art. 42(6), 42(7)(b)); the Parent, when the group ends, also the group's losses,
-    /// disallowed interest and R&D credits (Art. 42(7)(a)). The group's own stay with it when a Subsidiary leaves (Art.
-    /// 42(6)).
+    /// with it in that stay as its last disclosure left it (none filed: as declared): its own unused pre-grouping
+    /// losses, dated before that stay began (Art. 42(6), 42(7)(b), CTGTGR1 §10.2.3, §10.7); the Parent, when the group
+    /// ends, also the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)). The group's own stay with it
+    /// when a Subsidiary leaves (Art. 42(6)).
     pub(crate) fn carry_out(&self, until: Date) -> (Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry) {
         let Some(since) = self.stay_start(until) else { return Default::default() };
-        let last = self.last_filed(until).map(GroupFiling::latest);
+        let last = self.last_filed(since, until).map(GroupFiling::latest);
         let own = match last {
             Some((_, balances, _)) => balances.get(&self.company),
             None => self.tg.pre_grouping_losses.get(&self.company),
@@ -225,6 +269,44 @@ impl Membership {
             losses.sort_by_key(|b| b.origin_end);
         }
         (losses, interest, rd)
+    }
+
+    /// The last day of a Tax Group that ended immediately before `start` (`effective_to + 1 == start`) while a
+    /// Subsidiary still in it had unused pre-grouping Tax Losses: the app leaves those with each Subsidiary (FTA guide
+    /// CTGTGR1 §10.2.3, §10.7), while CT Law Art. 42(7)(a) can also be read to leave all Tax Losses with a continuing
+    /// Parent. Raised on the affected Subsidiary's and the Parent's own returns right after cessation.
+    pub(crate) fn ceased_pre_grouping(&self, start: Date) -> Option<String> {
+        if !self.companies.contains(&self.company) {
+            return None;
+        }
+        let until = self.tg.effective_to.as_deref().and_then(v::parse_date)?;
+        if until.next_day() != Some(start) {
+            return None;
+        }
+        let sub_left = |c: Uuid| -> bool {
+            let Some(since) = self.tg.since(c).filter(|s| *s <= until) else { return false };
+            let last = self
+                .tg
+                .filed
+                .iter()
+                .rfind(|f| {
+                    named(f.latest().2, self.companies.iter().copied()).iter().any(|l| l.company == c)
+                        && v::parse_date(&f.start).is_some_and(|s| s >= since)
+                        && v::parse_date(&f.end).is_some_and(|e| e <= until)
+                })
+                .map(GroupFiling::latest);
+            let own = match last {
+                Some((_, balances, _)) => balances.get(&c),
+                None => self.tg.pre_grouping_losses.get(&c),
+            };
+            own.is_some_and(|a| *a > Decimal::ZERO)
+        };
+        let affected = if self.company == self.tg.parent {
+            self.companies.iter().copied().any(|c| c != self.tg.parent && sub_left(c))
+        } else {
+            sub_left(self.company)
+        };
+        affected.then(|| until.to_string())
     }
 }
 
@@ -275,6 +357,10 @@ pub struct TaxGroup {
     /// A company taken out of the group → its first day in it, kept as it left ([`keep_left`]; set by the app only).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub left: BTreeMap<Uuid, String>,
+    /// Completed stays of companies taken out of the group: member → `[(start, end), …]` ([`keep_left`]; set by the
+    /// app only).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stays: BTreeMap<Uuid, Vec<(String, String)>>,
     /// Member → its unused Tax Losses from before it joined, as declared (Art. 42(3)).
     pub pre_grouping_losses: BTreeMap<Uuid, Decimal>,
     /// The Tax Group's own Art. 20(3) election, distinct from every member's prior decision.
@@ -859,6 +945,7 @@ async fn pre_grouping(
         .left
         .get(&q.company)
         .into_iter()
+        .chain(tg.stays.get(&q.company).into_iter().flatten().map(|(s, _)| s))
         .chain(tg.filed.iter().filter(|f| named_in(f, q.company)).map(|f| &f.start))
         .filter_map(|d| v::parse_date(d))
         .collect();
@@ -956,8 +1043,10 @@ async fn put_tax_group(
         }
         let old = g.tax_group.take().unwrap_or_default();
         tg.filed = old.filed;
-        // Kept by the app as companies are taken out; one admitted again starts from its new joining day.
+        // Kept by the app as companies are taken out; one admitted again starts from its new joining day, keeping
+        // earlier completed stays.
         tg.left = old.left.into_iter().filter(|(c, _)| !companies.contains(c)).collect();
+        tg.stays = old.stays;
         let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
         let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
         corporate_tax::record_election(
@@ -1982,7 +2071,29 @@ async fn unfile_period(
         }
         let before = tg.filed.len();
         tg.filed.retain(|f| v::parse_date(&f.start) != Some(day));
-        if tg.filed.len() == before { Err(AppError::not_found()) } else { Ok(()) }
+        if tg.filed.len() == before {
+            return Err(AppError::not_found());
+        }
+        for (c, list) in &mut tg.stays {
+            list.retain_mut(|(s, e)| {
+                let Some((since, old_end)) = v::parse_date(s).zip(v::parse_date(e)) else { return false };
+                let Some(until) = tg
+                    .filed
+                    .iter()
+                    .filter(|f| named_in(f, *c))
+                    .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
+                    .filter(|(fs, fe)| *fs >= since && *fe <= old_end)
+                    .map(|(_, fe)| fe)
+                    .max()
+                else {
+                    return false;
+                };
+                *e = until.to_string();
+                true
+            });
+        }
+        tg.stays.retain(|_, list| !list.is_empty());
+        Ok(())
     })
     .await?;
     for m in &l.ms {
@@ -2385,6 +2496,22 @@ mod tests {
         again.tg.pre_grouping_losses = BTreeMap::from([(s, d("900"))]);
         assert!(covered(&again, y25) && !covered(&again, y26));
         assert_eq!(again.carry_out(y25.1).0, [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("300") }]);
+        // The group ends with 2027, the return of that stay not marked filed: it takes out what it declared for that
+        // stay, not what its first stay left, which it took out after 2025 (neither lost nor used twice).
+        again.tg.effective_to = Some("2027-12-31".into());
+        let y27 = date!(2027 - 12 - 31);
+        assert_eq!(again.carry_out(y27).0, [LossBlock { origin_end: date!(2026 - 12 - 31), amount: d("900") }]);
+        again.tg.pre_grouping_losses = BTreeMap::from([(s, d("0"))]);
+        assert!(again.carry_out(y27).0.is_empty());
+        assert_eq!(again.unfiled_before(date!(2028 - 01 - 01)).as_deref(), Some("2027-12-31"));
+        // Cessation warning (Art. 42(7)(a) vs CTGTGR1 §10.2.3): fires right after cessation only when a Subsidiary
+        // still in the group has unused pre-grouping losses.
+        assert_eq!(again.ceased_pre_grouping(date!(2028 - 01 - 01)), None);
+        again.tg.pre_grouping_losses = BTreeMap::from([(s, d("900"))]);
+        assert_eq!(again.ceased_pre_grouping(date!(2028 - 01 - 01)).as_deref(), Some("2027-12-31"));
+        assert_eq!(again.ceased_pre_grouping(date!(2029 - 01 - 01)), None);
+        let parent_view = Membership { company: p, companies: vec![p, s], tg: again.tg.clone() };
+        assert_eq!(parent_view.ceased_pre_grouping(date!(2028 - 01 - 01)).as_deref(), Some("2027-12-31"));
     }
 
     /// The periods the group's return covers for each kind of member (Art. 40(4)-(5)): its stay now, or once it is out
@@ -2457,9 +2584,22 @@ mod tests {
             [at(s, &[p], &kept), at(s, &[x, s], &TaxGroup { ownership: BTreeMap::from([(s, d("100"))]), ..other })];
         let named = |y: i32| covering(&both, year(y).0, year(y).1).map(|g| g.tg.parent);
         assert_eq!((2024..=2027).map(named).collect::<Vec<_>>(), [Some(p), None, Some(p), Some(x)]);
-        // Taken out again before its later stay was marked filed: that stay is its own.
+        // Taken out again before its later stay was marked filed: that stay is its own, and unfiled_before stays none.
         let early = TaxGroup { filed: vec![filed(2024, &[p, s]), filed(2025, &[p])], ..out.clone() };
-        assert_eq!(years(&at(s, &[p], &early)), [2024]);
+        let early_m = at(s, &[p], &early);
+        assert_eq!(years(&early_m), [2024]);
+        assert_eq!(early_m.unfiled_before(date!(2026 - 01 - 01)), None);
+        // In from 2024, which is not marked filed, and 2025, marked filed with it; taken out for 2026 and admitted again
+        // from 2027: 2024 stays the group's, and after 2025 it takes out what 2025 left, dated before 2024.
+        let mut back = TaxGroup { filed: vec![filed(2025, &[p, s])], ..tg.clone() };
+        back.filed[0].balances = BTreeMap::from([(s, d("100"))]);
+        keep_left(&mut back, &[p, s, x], &[p, x]);
+        assert_eq!(years(&at(s, &[p, x], &back)), [2024, 2025]);
+        back.joined_on.insert(s, "2027-01-01".into());
+        keep_left(&mut back, &[p, x], &[p, s, x]);
+        let back = at(s, &[p, s, x], &back);
+        assert_eq!(years(&back), [2024, 2025, 2027, 2028]);
+        assert_eq!(back.carry_out(year(2025).1).0, [LossBlock { origin_end: date!(2023 - 12 - 31), amount: d("100") }]);
         // Never in it: nothing.
         assert!(years(&at(Uuid::now_v7(), &[p, s], &tg)).is_empty());
     }
