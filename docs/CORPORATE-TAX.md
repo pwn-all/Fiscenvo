@@ -675,11 +675,11 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   other company, a member or one taken out with returns filed with it, keeps only its own part
   (`tax_group::kept_by`): the group's dates, whether it is still in it, its own ownership, joining day and
   pre-grouping losses, and of each return filed with it its own line, pre-grouping balance, disclosure rows, and its own
-  projected effective exit balance and revisit warnings (`exit_snapshots`, with no group totals, ceilings or other
-  members' figures); of a disclosure that corrects nothing of its own, only its own line as corrected (not the reason,
-  the tax audit, the dates or the reference). That is all its own returns need (`Membership`: its group periods,
-  Art. 40(4); what it takes out, Art. 42(6)), and its admins, who read its backups, see nothing of the Parent's or the
-  other members' figures. A
+  projected effective exit balance and revisit warnings (`exit_snapshots`, with no group totals, ceilings, prior-period
+  provenance or other members' figures); of a disclosure that corrects nothing of its own, only its own line as
+  corrected (not the reason, the tax audit, the dates or the reference). That is all its own returns need (`Membership`:
+  its group periods, Art. 40(4); what it takes out, Art. 42(6)), and its admins, who read its backups, see nothing of
+  the Parent's or the other members' figures. A
   company taken out of the group was in it from its first day in the group (the group's start or its joining day, kept
   as `left` when it is taken out) to the last return filed with it; where that stay had a return marked filed with it,
   the completed stay `(start, end)` is also kept in `stays`: a group year is the group's whether or not its return was
@@ -723,8 +723,10 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   the true-up warnings: a group period is one of a group return marked filed with the company in it (including any
   standalone transition period that overlaps a filed group return), one of an earlier completed stay kept when it left
   (`stays`), or one of its stay now, from its first day in the group (a later joiner's joining day) to the group's end;
-  once it is taken out, its last stay runs to its last return filed with the group. Calendar changes are likewise
-  checked against filed group return intervals so a standalone transition period cannot overlap a filed group period.
+  once it is taken out, its last stay runs to its last return filed with the group. Corporate Tax calendar changes are
+  likewise checked against filed group return intervals so a standalone transition period cannot overlap a filed group
+  period, without blocking unrelated tax-settings updates; a pre-existing transition period that partially overlaps an
+  ended group remains blocked for standalone approval while resolving the group's actual stay end for carry-in.
   Its years before its first stay, between two stays and after its last one are its own. A group recorded later
   (retroactively) covers its periods whatever the company's own returns of them say, so a voluntary disclosure of an
   earlier standalone return skips the group's periods when carrying losses forward (tests
@@ -782,13 +784,15 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   (`409 tax_group_incomplete` / `historical_member_unavailable`). Group returns with zero opening pre-grouping balance
   still record substantive ownership continuity (Art. 39, 42(5)) whenever the member brought pre-grouping losses into
   that stay. Exit carry-out is computed chronologically once per period across all participating members in allocation
-  order in the Parent's complete record (`exit_snapshots`), incorporating disclosure provenance (`prior_disclosures`),
-  computing unfiled intervening periods between a disclosure and a later filed period from the books, and sharing one
-  75% ceiling per period (pre-grouping losses first in allocation order, then group-level losses against the remaining
-  room under Art. 37(2) and MD 301/2024 Art. 7) while raising `ct_filed_return_losses_changed` when a later filed period
-  must be revisited. Disclosing a filed group return with no earlier group disclosure reads its filed snapshot directly
-  without replaying unrelated open historical periods. Removing an obsolete Art. 38 loss transfer with amount `0`
-  remains permitted on two editable returns even after a Tax Group retroactively covers that period.
+  order in the Parent's complete record (`exit_snapshots`), incorporating disclosure and prior-filing provenance
+  (`prior_disclosures`, `prior_filings`), computing unfiled intervening periods between a disclosure and a later filed
+  period from the books, preserving unaffected earlier snapshot prefixes when later periods are filed or unfiled, and
+  sharing one 75% ceiling per period (pre-grouping losses first in allocation order, capped to remaining room, then
+  group-level losses against the remaining room under Art. 37(2) and MD 301/2024 Art. 7) while raising
+  `ct_filed_return_losses_changed` when a later filed period must be revisited. Disclosing a filed group return with no
+  earlier group disclosure or stale prior-filing provenance reads its filed snapshot directly without replaying
+  unrelated open historical periods. Removing an obsolete Art. 38 loss transfer with amount `0` remains permitted on two
+  editable returns even after a Tax Group retroactively covers that period.
   Test `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the
   Subsidiary loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the
   Subsidiary earns 3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again,
