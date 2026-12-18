@@ -1923,7 +1923,7 @@ covering it, `group: true` when that is a Tax Group's, as beside `amount` for th
 [FACILITIES.md](FACILITIES.md#loans)), `ct_tax_group_member` (a period of a Tax Group the company is in: the Parent files
 the group's return), `ct_errors_tax_group_period` (errors of earlier Tax Periods saved before a Tax Group covered their
 period or this one: an error on a return of the company's own, a warning on a group period's), `ct_tax_group_not_filed` (the last return of a Tax Group
-the company was in is not marked filed: what it took out of the group is from an earlier one), `ct_tax_group_ceased_pre_grouping` (a Tax Group ended immediately before this period while a Subsidiary still in it had unused pre-grouping Tax Losses: confirm the Art. 42(7)(a) reading with a tax adviser), and for the R&D tax credit
+the company was in is not marked filed: what it took out of the group is from an earlier one), `ct_tax_group_ceased_pre_grouping` (a Tax Group ended immediately before this period while a Subsidiary in it at cessation had unused pre-grouping Tax Losses: confirm the Art. 42(7)(a)-(b) treatment with a tax adviser), and for the R&D tax credit
 `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`, `ct_rd_forfeited_continuity`,
 `ct_rd_audit_required`, `ct_rd_claim_documents`.
 

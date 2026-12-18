@@ -732,29 +732,46 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   check `ct_tax_group_member` and is not approved (`409 tax_group_member`): the Parent files the group's return. The member's
   later returns skip its group periods: its losses of those years stay with the group. After each stay a
   Subsidiary carries on with only its own unused pre-grouping losses, dated the day before that stay began (Art. 42(6),
-  42(7)(b), CTGTGR1 §10.2.3, §10.7), so a year between two stays starts from what the first stay left; the Parent, when the
-  group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from that stay's own
-  last group return marked filed with the member in it, as its last disclosure left it (none filed in that stay: the
-  pre-grouping losses declared for that stay, never an earlier stay's balance; test
-  `a_group_ended_before_a_re_admitted_members_stay_is_filed_hands_on_that_stays_losses`). The group's last return not
-  marked filed yet gives the warning `ct_tax_group_not_filed`.
-  - **Point to confirm with a tax adviser on cessation (Art. 42(7)(a)).** When a Tax Group ends (`effective_to`) and the
-    Parent continues as a Taxable Person while a Subsidiary still in the group has unused pre-grouping Tax Losses, the
-    app leaves each Subsidiary's unused pre-grouping Tax Losses with that Subsidiary and leaves the group's losses and
-    the Parent's own pre-grouping losses with the Parent, following FTA guide CTGTGR1 §10.2.3 (citing Art. 42(6) and
-    42(7)(a): "any unutilised Tax Loss of the Tax Group and any pre-Grouping Tax Losses of the Parent Company shall
-    remain with the Parent Company") and §10.7 ("Any pre-Grouping Tax Losses will be Tax Losses of the relevant
-    Subsidiary and will be available for future utilisation, if the Subsidiary continues to exist"). Decree-Law 47/2022
-    Art. 42(7)(a) ("Where the Parent Company continues to be a Taxable Person, all Tax Losses shall remain with the
-    Parent Company"), read literally with Art. 42(3) and without the explicit Subsidiary pre-grouping exception written
-    in Art. 42(6) and Art. 42(7)(b), can also be read to leave those pre-grouping losses with the Parent; MD 301/2024
-    does not address cessation loss allocation. Where a Subsidiary still in an ended group has unused pre-grouping Tax
-    Losses, the warning check `ct_tax_group_ceased_pre_grouping` appears on that Subsidiary's and the Parent's
-    standalone returns for the Tax Period immediately following cessation (test
-    `a_ceased_group_with_subsidiary_pre_grouping_losses_warns_the_affected_returns`).
+  42(7)(b), CTGTGR1 §10.2.3), so a year between two stays starts from what the first stay left; the Parent, when the
+  group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from that stay's filed
+  group returns with the member in them, propagating any voluntary disclosure on an earlier filed return of that stay
+  through subsequent filed returns (none filed in that stay: the pre-grouping losses declared for that stay, never an
+  earlier stay's balance; tests
+  `a_group_ended_before_a_re_admitted_members_stay_is_filed_hands_on_that_stays_losses`,
+  `a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit`). The group's last return not marked filed
+  yet gives the warning `ct_tax_group_not_filed`.
+  - **Point to confirm with a tax adviser on cessation (Art. 42(7)).** When a Tax Group ends (`effective_to`) while a
+    Subsidiary in the group at cessation has unused pre-grouping Tax Losses, the app leaves each Subsidiary's unused
+    pre-grouping Tax Losses with that Subsidiary and leaves the group's losses and the Parent's own pre-grouping losses
+    with the Parent:
+    - Where the Parent **continues to be a Taxable Person** (Art. 42(7)(a)): FTA guide CTGTGR1 §10.2.3 (citing Art.
+      42(6) and 42(7)(a)) states that "any unutilised Tax Loss of the Tax Group and any pre-Grouping Tax Losses of the
+      Parent Company shall remain with the Parent Company". Decree-Law 47/2022 Art. 42(7)(a) ("Where the Parent Company
+      continues to be a Taxable Person, all Tax Losses shall remain with the Parent Company") and CTGTGR1 §10.7's
+      cessation paragraph ("Where a Tax Group ceases to exist and the Parent Company continues to be a Taxable Person,
+      any Tax Losses of a Tax Group will become Tax Losses of the Parent Company") can also be read with Art. 42(3) and
+      without the explicit Subsidiary pre-grouping exception written in Art. 42(6) and Art. 42(7)(b) to leave unused
+      Subsidiary pre-grouping losses with the continuing Parent; MD 301/2024 does not address cessation loss allocation.
+    - Where the Parent **ceases to be a Taxable Person** without a continuation under Art. 40(12) (Art. 42(7)(b)): each
+      Subsidiary keeps its own unused pre-grouping Tax Losses, while the Tax Group's own Tax Losses and the Parent's
+      pre-grouping Tax Losses are forfeited (CTGTGR1 §10.2.3, §10.7).
+    Where a Subsidiary in an ended group at cessation (from the final filed return ending on `effective_to`, or current
+    membership when that period is not yet marked filed, excluding Subsidiaries that left before cessation under Art.
+    42(6)) has unused pre-grouping Tax Losses, the warning check `ct_tax_group_ceased_pre_grouping` appears on that
+    Subsidiary's and the Parent's returns for the Tax Period immediately following cessation — including when the
+    Subsidiary immediately joins another Tax Group or is removed from the consolidation group after cessation — and is
+    surfaced on `GET /api/groups/:id/tax-group/pre-grouping` (tests
+    `a_ceased_group_with_subsidiary_pre_grouping_losses_warns_the_affected_returns`,
+    `ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_cessation`).
   A Subsidiary taken out of the group keeps as the group's every period of a return filed with it, every earlier
-  completed stay (`stays`), and its last stay up to its last return filed with the group: one that joined later keeps
-  its own returns of the years before it joined (test `a_later_subsidiary_taken_out_keeps_its_years_before_it_joined`).
+  completed stay (`stays`), and its last stay up to its last return filed with the group, bounded by the group's
+  `effective_from..=effective_to` dates; unfiled historical Tax Periods of the group use period-specific membership and
+  each stay's recorded pre-grouping loss declaration (`stay_pre_grouping`), refusing to compute or file an unfiled
+  historical period if an earlier stay's declaration or former member is unavailable (`409 tax_group_incomplete` /
+  `historical_member_unavailable`; tests `a_later_subsidiary_taken_out_keeps_its_years_before_it_joined`,
+  `a_member_removed_with_only_left_keeps_its_earlier_stay_when_re_admitted`,
+  `moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates`,
+  `historical_group_returns_include_members_from_earlier_stays`).
   Test `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the
   Subsidiary loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the
   Subsidiary earns 3,000,000 and pays 236,250, (3,000,000 − 375,000) × 9%, not 56,250 with its 2025 loss used again,

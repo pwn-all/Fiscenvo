@@ -241,6 +241,8 @@ export type PreGroupingHint = {
 	source: 'own_return' | 'group_return' | null;
 	period_start: string | null;
 	period_end: string | null;
+	/** Last day of a Tax Group that ended right before joining while this company still had unused pre-grouping losses. */
+	ceased_pre_grouping?: string | null;
 };
 export type TaxGroupMember = {
 	company: string;

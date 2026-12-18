@@ -145,7 +145,11 @@
 		const from = p.source && p.amount !== null
 			? t(p.source === 'own_return' ? 'tg.pre_grouping_from_own' : 'tg.pre_grouping_from_group', { amount: money(p.amount), from: date(p.period_start!), to: date(p.period_end!) })
 			: '';
-		return [p.admitted_again ? t('tg.pre_grouping_again') : '', from].filter(Boolean).join(' ') || undefined;
+		return [
+			p.admitted_again ? t('tg.pre_grouping_again') : '',
+			from,
+			p.ceased_pre_grouping ? t('chk.ct_tax_group_ceased_pre_grouping') : ''
+		].filter(Boolean).join(' ') || undefined;
 	}
 	function selectMember(id: string, selected: boolean) {
 		if (selected) {
