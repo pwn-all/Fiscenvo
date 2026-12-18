@@ -6126,3 +6126,1119 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     assert!(check_of(&ceo.ok("GET", &own(&s0, "2026"), None).await).is_none(), "S0 left before cessation");
     assert!(check_of(&ceo.ok("GET", &own(&s4, "2026"), None).await).is_none(), "S4 had no pre-grouping losses");
 }
+
+/// Inventory sold to a company that has no stay in that Tax Period (either before joining or between two stays) is
+/// third-party trade (CT Law Art. 42(1); MD 301/2024 Art. 6(2)): no internal margin is deferred or released on resale,
+/// and the tax computation agrees with the aggregated accounting schedule.
+#[tokio::test]
+async fn stock_sold_to_non_participating_member_is_not_eliminated() {
+    let Some((mut ceo, _)) = owner("ctg-stock-stay").await else { return };
+    let sched_profit = |r: &Value| {
+        r["schedule"]["profit_or_loss"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "net_profit")
+            .and_then(|l| l["amount"].as_str())
+            .unwrap_or("-")
+            .to_string()
+    };
+    let sell_and_resell_stock =
+        async |ceo: &mut Browser, seller: &str, seller_trn: &str, buyer: &str, buyer_trn: &str, year: &str| {
+            let item_body = json!({
+                "name": format!("Scanner {year}"), "sku": format!("SCAN-{year}"), "item_type": "G",
+                "unit_code": "H87", "hs_code": "847130", "price": "100000", "track_stock": true
+            });
+            let s_item = ceo.ok("POST", &format!("/api/companies/{seller}/items"), Some(item_body.clone())).await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let b_item = ceo.ok("POST", &format!("/api/companies/{buyer}/items"), Some(item_body)).await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ceo.ok(
+            "POST",
+            &format!("/api/companies/{seller}/items/{s_item}/movements"),
+            Some(json!({ "date": format!("{year}-02-01"), "kind": "opening", "quantity": "1", "unit_cost": "80000" })),
+        )
+        .await;
+            let cust_b = customer(ceo, seller, "Buyer Sub LLC", buyer_trn).await;
+            let outside = customer(ceo, buyer, "Outside Client LLC", "100999888700003").await;
+            let inv = ceo
+                .ok(
+                    "POST",
+                    &format!("/api/companies/{seller}/invoices"),
+                    Some(json!({
+                        "kind": "invoice", "customer_id": cust_b, "issue_date": format!("{year}-03-01"),
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "item_id": s_item, "description": "Scanner", "item_type": "G",
+                                    "hs_code": "847130", "quantity": "1", "unit_code": "H87",
+                                    "unit_price": "100000", "tax_category": "S" }]
+                    })),
+                )
+                .await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let issued = ceo.ok("POST", &format!("/api/companies/{seller}/invoices/{inv}/issue"), None).await;
+            let bill = ceo
+                .ok(
+                    "POST",
+                    &format!("/api/companies/{buyer}/expenses"),
+                    Some(json!({
+                        "date": format!("{year}-03-01"), "supplier_name": "Seller Parent LLC",
+                        "supplier_trn": seller_trn, "supplier_country": "AE",
+                        "document_number": issued["number"], "description": "Scanner",
+                        "category": "cost_of_sales", "currency": "AED", "net_amount": "100000",
+                        "vat_amount": "5000", "treatment": "standard", "recoverable_percent": "100",
+                        "due_date": format!("{year}-04-30")
+                    })),
+                )
+                .await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ceo.ok(
+                "POST",
+                &format!("/api/companies/{buyer}/items/{b_item}/movements"),
+                Some(json!({
+                    "date": format!("{year}-03-01"), "kind": "receipt", "quantity": "1",
+                    "unit_cost": "100000", "expense_id": bill
+                })),
+            )
+            .await;
+            let resale = ceo
+                .ok(
+                    "POST",
+                    &format!("/api/companies/{buyer}/invoices"),
+                    Some(json!({
+                        "kind": "invoice", "customer_id": outside, "issue_date": format!("{year}-06-01"),
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "item_id": b_item, "description": "Scanner", "item_type": "G",
+                                    "hs_code": "847130", "quantity": "1", "unit_code": "H87",
+                                    "unit_price": "120000", "tax_category": "S" }]
+                    })),
+                )
+                .await["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            ceo.ok("POST", &format!("/api/companies/{buyer}/invoices/{resale}/issue"), None).await;
+        };
+
+    // Case 1: Stock sold and externally resold in 2025 before S joins in 2026.
+    let (p_trn, s_trn, x_trn) = ("100123456700003", "100345345300003", "100456456400003");
+    let p = company(&mut ceo, "Falcon Holding LLC", p_trn).await;
+    let x = company(&mut ceo, "Falcon Retail LLC", x_trn).await;
+    let s = company(&mut ceo, "Falcon Services LLC", s_trn).await;
+    sell_and_resell_stock(&mut ceo, &p, p_trn, &s, s_trn, "2025").await;
+
+    let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Before", "companies": [p, x, s] }))).await;
+    let gid1 = g1["id"].as_str().unwrap();
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{gid1}/tax-group"),
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { x.clone(): "100", s.clone(): "100" },
+                     "joined_on": { s.clone(): "2026-01-01" } })),
+    )
+    .await;
+    let r25 = ceo.ok("GET", &format!("/api/groups/{gid1}/corporate-tax?start=2025-01-01"), None).await;
+    assert_eq!(line(&r25, &p, "eliminated_costs").as_deref(), Some("0.00"), "before joining: {}", r25["members"]);
+    assert_eq!(r25["result"]["accounting_income"], "20000.00", "before joining: {}", r25["result"]);
+    assert_eq!(sched_profit(&r25), "20000.00", "schedule agrees: {}", r25["schedule"]);
+
+    // Case 2: Stock sold and externally resold in 2025 between S2's 2024 and 2026 stays.
+    let (p2_trn, s2_trn, x2_trn) = ("100223456700003", "100545345300003", "100656456400003");
+    let p2 = company(&mut ceo, "Orchid Holding LLC", p2_trn).await;
+    let x2 = company(&mut ceo, "Orchid Retail LLC", x2_trn).await;
+    let s2 = company(&mut ceo, "Orchid Services LLC", s2_trn).await;
+    sell_and_resell_stock(&mut ceo, &p2, p2_trn, &s2, s2_trn, "2025").await;
+
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Orchid Gap", "companies": [p2, x2, s2] }))).await;
+    let gid2 = g2["id"].as_str().unwrap();
+    let (path2, rep2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path2,
+        Some(json!({ "parent": p2, "effective_from": "2024-01-01",
+                     "ownership": { x2.clone(): "100", s2.clone(): "100" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep2}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    // S2 leaves after 2024, then rejoins for 2026.
+    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Orchid Gap", "companies": [p2, x2] }))).await;
+    ceo.ok(
+        "PUT",
+        &path2,
+        Some(json!({ "parent": p2, "effective_from": "2024-01-01",
+                     "ownership": { x2.clone(): "100", s2.clone(): "100" },
+                     "joined_on": { s2.clone(): "2026-01-01" },
+                     "pre_grouping_losses": { s2.clone(): "0" } })),
+    )
+    .await;
+    let r25_gap = ceo.ok("GET", &format!("{rep2}?start=2025-01-01"), None).await;
+    assert_eq!(
+        line(&r25_gap, &p2, "eliminated_costs").as_deref(),
+        Some("0.00"),
+        "between stays: {}",
+        r25_gap["members"]
+    );
+    assert_eq!(r25_gap["result"]["accounting_income"], "20000.00", "between stays: {}", r25_gap["result"]);
+    assert_eq!(sched_profit(&r25_gap), "20000.00", "schedule agrees between stays: {}", r25_gap["schedule"]);
+    let r26 = ceo.ok("GET", &format!("{rep2}?start=2026-01-01"), None).await;
+    assert_eq!(line(&r26, &p2, "eliminated_costs").as_deref(), Some("0.00"), "2026 after gap: {}", r26["members"]);
+    assert_eq!(r26["result"]["accounting_income"], "0.00", "2026 after gap: {}", r26["result"]);
+}
+
+/// A pre-`stay_pre_grouping` record that still holds a former member's declaration in `pre_grouping_losses` with a
+/// `left` entry remains computable and fileable directly, survives saving the Tax Group while the member is out, and
+/// preserves the earlier stay's declaration when the member is re-admitted with a new figure (CT Law Arts. 37, 42(3)).
+#[tokio::test]
+async fn legacy_left_stay_preserves_declaration_across_read_save_and_rejoin() {
+    let Some((mut ceo, db)) = owner("ctg-legacy-left").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "500000")),
+    )
+    .await;
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+
+    let make_legacy_group = async |ceo: &mut Browser, name: &str| -> (String, String, String) {
+        let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": name, "companies": [p, s, x] }))).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+        ceo.ok(
+            "PUT",
+            &path,
+            Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                         "ownership": { s.clone(): "100", x.clone(): "100" },
+                         "pre_grouping_losses": { s.clone(): "100000" } })),
+        )
+        .await;
+        ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+        ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": name, "companies": [p, x] }))).await;
+        let cur = ceo
+            .ok("GET", "/api/groups", None)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == gid.as_str())
+            .unwrap()
+            .clone();
+        let mut legacy_tg = cur["tax_group"].clone();
+        legacy_tg.as_object_mut().unwrap().remove("stays");
+        legacy_tg.as_object_mut().unwrap().remove("stay_pre_grouping");
+        legacy_tg["pre_grouping_losses"] = json!({ s.clone(): "100000" });
+        let legacy = json!({
+            "name": cur["name"], "companies": cur["companies"],
+            "year_end_month": cur["year_end_month"], "tax_group": legacy_tg
+        });
+        kept_before(&db, &uid, PW, &gid, &legacy).await;
+        ceo.ok("GET", "/api/groups", None).await;
+        (gid, path, rep)
+    };
+
+    // Case A: Direct read + save while S is still out preserves 100k for unfiled 2024.
+    let (_, path1, rep1) = make_legacy_group(&mut ceo, "Falcon Legacy A").await;
+    let r24 = ceo.ok("GET", &format!("{rep1}?start=2024-01-01"), None).await;
+    assert_eq!(line(&r24, &s, "pre_grouping_used").as_deref(), Some("100000.00"), "direct read: {}", r24["members"]);
+    // Save Tax Group while S is still out (form only sends current companies).
+    ceo.ok(
+        "PUT",
+        &path1,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { x.clone(): "100" },
+                     "pre_grouping_losses": {} })),
+    )
+    .await;
+    let r24_after_save = ceo.ok("GET", &format!("{rep1}?start=2024-01-01"), None).await;
+    assert_eq!(
+        line(&r24_after_save, &s, "pre_grouping_used").as_deref(),
+        Some("100000.00"),
+        "after save while out: {}",
+        r24_after_save["members"]
+    );
+
+    // Case B: Re-admitting S from 2027 with 0 preserves the legacy 2024 declaration of 100k.
+    let (_, path2, rep2) = make_legacy_group(&mut ceo, "Falcon Legacy B").await;
+    ceo.ok(
+        "PUT",
+        &path2,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): "2027-01-01" },
+                     "pre_grouping_losses": { s.clone(): "0" } })),
+    )
+    .await;
+    let r24_rejoin = ceo.ok("GET", &format!("{rep2}?start=2024-01-01"), None).await;
+    assert_eq!(
+        line(&r24_rejoin, &s, "pre_grouping_used").as_deref(),
+        Some("100000.00"),
+        "after rejoin: {}",
+        r24_rejoin["members"]
+    );
+    ceo.ok("POST", &format!("{rep2}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+}
+
+/// Removing or re-admitting a Subsidiary must not change the historical pre-grouping loss allocation order among
+/// members of an earlier Tax Period (MD 301/2024 Art. 7(3)).
+#[tokio::test]
+async fn historical_member_departure_preserves_pre_grouping_allocation_order() {
+    let Some((mut ceo, _)) = owner("ctg-alloc-order").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon First Sub LLC", "100345345300003").await;
+    let t = company(&mut ceo, "Falcon Second Sub LLC", "100456456400003").await;
+    for cid in [&s, &t] {
+        ceo.ok(
+            "POST",
+            &format!("/api/companies/{cid}/ledger/journals"),
+            Some(journal("2024-03-31", "1010", "4000", "100000")),
+        )
+        .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Order", "companies": [p, s, t] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s.clone(): "100", t.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000", t.clone(): "100000" } })),
+    )
+    .await;
+    // Before departure: 75% of 200,000 = 150,000 -> S uses 100,000, T uses 50,000.
+    let before = ceo.ok("GET", &format!("{rep}?start=2024-01-01"), None).await;
+    assert_eq!(
+        (line(&before, &s, "pre_grouping_used").as_deref(), line(&before, &t, "pre_grouping_used").as_deref()),
+        (Some("100000.00"), Some("50000.00")),
+        "before departure: {}",
+        before["members"]
+    );
+    // Mark 2025 filed (leaving 2024 unfiled), then remove S.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Order", "companies": [p, t] }))).await;
+    let after = ceo.ok("GET", &format!("{rep}?start=2024-01-01"), None).await;
+    assert_eq!(
+        (line(&after, &s, "pre_grouping_used").as_deref(), line(&after, &t, "pre_grouping_used").as_deref()),
+        (Some("100000.00"), Some("50000.00")),
+        "after S leaves: {}",
+        after["members"]
+    );
+    // Re-admit S for 2027 (companies is now [p, t, s]): 2024 must still preserve [p, s, t] allocation.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s.clone(): "100", t.clone(): "100" },
+                     "joined_on": { s.clone(): "2027-01-01" },
+                     "pre_grouping_losses": { s.clone(): "0", t.clone(): "100000" } })),
+    )
+    .await;
+    let rejoined = ceo.ok("GET", &format!("{rep}?start=2024-01-01"), None).await;
+    assert_eq!(
+        (line(&rejoined, &s, "pre_grouping_used").as_deref(), line(&rejoined, &t, "pre_grouping_used").as_deref()),
+        (Some("100000.00"), Some("50000.00")),
+        "after S rejoins: {}",
+        rejoined["members"]
+    );
+}
+
+/// Deleting an unfiled final `left` entry via `effective_to` trimming must not collapse earlier disjoint completed stays
+/// across an intervening standalone year (CT Law Art. 40(4), 42(6)).
+#[tokio::test]
+async fn trimming_unfiled_final_stay_does_not_merge_earlier_disjoint_stays() {
+    let Some((mut ceo, _)) = owner("ctg-trim-merge").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    for cid in [&p, &s, &x] {
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Trim", "companies": [p, x, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    // Stay 1: 2023-07-01..2024-06-30 filed with S (100k pre-grouping).
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { x.clone(): "100", s.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    // S leaves for standalone 2024-07-01..2025-06-30; group files 2024-07-01 without S.
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Trim", "companies": [p, x] }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-12-31" }))).await;
+    // Stay 2: S rejoins for 2025-07-01..2026-06-30 (40k pre-grouping), filed with S, then leaves again.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { x.clone(): "100", s.clone(): "100" },
+                     "joined_on": { s.clone(): "2025-07-01" },
+                     "pre_grouping_losses": { s.clone(): "40000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-07-01", "filed_on": "2026-10-01" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Trim", "companies": [p, x] }))).await;
+    // Stay 3 (unfiled): S is admitted for 2027-07-01 and removed before any filing of that stay.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { x.clone(): "100", s.clone(): "100" },
+                     "joined_on": { s.clone(): "2027-07-01" },
+                     "pre_grouping_losses": { s.clone(): "0" } })),
+    )
+    .await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Trim", "companies": [p, x] }))).await;
+    // Parent ends the group at 2026-06-30 (`trim_history` deletes the unfiled 2027-07-01 `left` entry).
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01", "effective_to": "2026-06-30",
+                     "ownership": { x.clone(): "100" }, "pre_grouping_losses": {} })),
+    )
+    .await;
+    // S's standalone 2024-07-01 return between Stay 1 and Stay 2 must NOT be blocked as a group period.
+    let s24 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2024-07-01"), None).await;
+    assert!(!has_check(&s24, "ct_tax_group_member"), "2024-07-01 must remain standalone: {}", s24["checks"]);
+    // S's 2026-07-01 return must carry out Stay 2's 40,000 dated 2025-06-30 (Stay 2 began 2025-07-01, NOT 2023-07-01).
+    let s26 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2026-07-01"), None).await;
+    assert_eq!(
+        brought_in(&s26),
+        [("2025-06-30".to_string(), rust_decimal::Decimal::from(40_000))],
+        "Stay 2 origin must stay 2025-06-30: {s26}"
+    );
+}
+
+/// An open Tax Period must refuse to compute or file (`409 tax_group_incomplete`) when an earlier filed period in the
+/// same stay omitted an active member and therefore left that member with no known opening balance provenance.
+#[tokio::test]
+async fn incomplete_historical_filing_refuses_open_period_without_member_balance() {
+    let Some((mut ceo, db)) = owner("ctg-incomplete-prov").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    for cid in [&p, &s, &x] {
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Prov", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    // File 2023-07-01 and 2025-07-01 (leaving 2024-07-01 open), then remove S.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-07-01", "filed_on": "2026-10-01" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Prov", "companies": [p, x] }))).await;
+
+    // Simulate a pre-upgrade record where 2023-07-01 was filed WITHOUT S and `stay_pre_grouping` is absent.
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let cur = ceo
+        .ok("GET", "/api/groups", None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == gid)
+        .unwrap()
+        .clone();
+    let mut tg = cur["tax_group"].clone();
+    tg.as_object_mut().unwrap().remove("stay_pre_grouping");
+    tg["filed"][0]["lines"] = json!(
+        tg["filed"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["company"] != s.as_str())
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    tg["filed"][0]["balances"].as_object_mut().unwrap().remove(&s);
+    let legacy = json!({
+        "name": cur["name"], "companies": cur["companies"],
+        "year_end_month": cur["year_end_month"], "tax_group": tg
+    });
+    kept_before(&db, &uid, PW, gid, &legacy).await;
+    ceo.ok("GET", "/api/groups", None).await;
+
+    let (st, body) = ceo.call("GET", &format!("{rep}?start=2024-07-01"), None).await;
+    assert_eq!((st, body["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_incomplete")), "{body}");
+    let (st_f, body_f) = ceo
+        .call("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-12-31" })))
+        .await;
+    assert_eq!((st_f, body_f["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_incomplete")), "{body_f}");
+}
+
+/// Disclosing a filed group return when no earlier return has a disclosure uses the filed snapshot directly without
+/// failing on an unrelated unfiled historical period whose declaration is unavailable.
+#[tokio::test]
+async fn disclosing_filed_return_skips_unneeded_historical_replay() {
+    let Some((mut ceo, db)) = owner("ctg-vd-skip").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "500000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon VD Skip", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    // Mark 2025 filed (leaving 2024 unfiled), remove S, re-admit S for 2027 with 0, strip `stay_pre_grouping`.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon VD Skip", "companies": [p, x] }))).await;
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): "2027-01-01" },
+                     "pre_grouping_losses": { s.clone(): "0" } })),
+    )
+    .await;
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let cur = ceo
+        .ok("GET", "/api/groups", None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == gid)
+        .unwrap()
+        .clone();
+    let mut tg = cur["tax_group"].clone();
+    tg.as_object_mut().unwrap().remove("stay_pre_grouping");
+    let legacy = json!({
+        "name": cur["name"], "companies": cur["companies"],
+        "year_end_month": cur["year_end_month"], "tax_group": tg
+    });
+    kept_before(&db, &uid, PW, gid, &legacy).await;
+    ceo.ok("GET", "/api/groups", None).await;
+
+    // 2024 cannot be computed, but disclosing filed 2025 (with no earlier disclosure) must succeed.
+    assert_eq!(ceo.call("GET", &format!("{rep}?start=2024-01-01"), None).await.0, StatusCode::CONFLICT);
+    let vd = json!({
+        "start": "2025-01-01", "rows": [{ "company": p, "amount": "100000", "note": "Omitted fee" }],
+        "reason": "Omitted fee", "aware_on": "2026-10-01", "submitted_on": "2026-10-02", "reference": "VD-25"
+    });
+    let prev = ceo.ok("POST", &format!("{rep}/disclosures?preview=true"), Some(vd.clone())).await;
+    assert_eq!(prev["after"]["taxable_income"], "600000.00", "{prev}");
+    let rec = ceo.ok("POST", &format!("{rep}/disclosures"), Some(vd)).await;
+    assert_eq!(rec["after"]["taxable_income"], "600000.00", "{rec}");
+}
+
+/// Disclosing a former member's second stay when all intervening periods are filed must apply the second stay's
+/// declaration and never reuse the first stay's balance (CT Law Arts. 42(3), 42(6)).
+#[tokio::test]
+async fn disclosing_former_members_second_stay_does_not_reuse_first_stay_balance() {
+    let Some((mut ceo, _)) = owner("ctg-2nd-stay-vd").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    for cid in [&p, &s, &x] {
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+    }
+    for (date, cid, amount) in [
+        ("2023-09-30", &p, "400000"),
+        ("2024-09-30", &p, "100000"),
+        ("2025-09-30", &p, "100000"),
+        ("2025-09-30", &s, "100000"),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, "1010", "4000", amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Stay2", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    // Stay 1 (2023-07-01): S brings 100k, retains all 100k.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    // S leaves for 2024-07-01; group files 2024-07-01 without S.
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Stay2", "companies": [p, x] }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-12-31" }))).await;
+    // Stay 2 (2025-07-01): S rejoins with 0 pre-grouping losses, 2025-07-01 filed, then S leaves again.
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01",
+                     "ownership": { s.clone(): "100", x.clone(): "100" },
+                     "joined_on": { s.clone(): "2025-07-01" },
+                     "pre_grouping_losses": { s.clone(): "0" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-07-01", "filed_on": "2026-10-01" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Stay2", "companies": [p, x] }))).await;
+    // Disclose Stay 1 (2023-07-01) so `earlier_disclosed` is true when disclosing Stay 2.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2023-07-01", "rows": [{ "company": p, "amount": "50000" }],
+                     "reason": "Parent fee", "aware_on": "2026-10-02", "submitted_on": "2026-10-03", "reference": "VD-1" })),
+    )
+    .await;
+    // Preview disclosure on Stay 2 (2025-07-01): S must have 0 pre-grouping losses, NOT 100k from Stay 1.
+    let prev = ceo
+        .ok(
+            "POST",
+            &format!("{rep}/disclosures?preview=true"),
+            Some(json!({ "start": "2025-07-01", "rows": [{ "company": s, "amount": "50000" }],
+                         "reason": "Sub fee", "aware_on": "2026-10-04", "submitted_on": "2026-10-05", "reference": "VD-2" })),
+        )
+        .await;
+    let s_line = prev["lines"].as_array().unwrap().iter().find(|l| l["company"] == s.as_str()).unwrap();
+    assert_eq!(s_line["pre_grouping_available"], "0.00", "must not reuse Stay 1 balance: {s_line}");
+    assert_eq!(s_line["pre_grouping_used"], "0.00", "must not use Stay 1 balance: {s_line}");
+    assert_eq!(prev["after"]["taxable_income"], "250000.00", "{prev}");
+}
+
+/// A voluntary disclosure on a Tax Group return triggers carry recalculation when a former member later discloses its
+/// own standalone return, even when the company has no earlier standalone disclosures (CT Law Arts. 37, 42).
+#[tokio::test]
+async fn group_disclosure_triggers_carry_recalculation_on_later_standalone_disclosure() {
+    let Some((mut ceo, _)) = owner("ctg-grp-to-own-vd").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Exit", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2024-12-31",
+                     "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    // S files standalone 2025 using the 100k carried out from G (taxable income 100k); no standalone disclosures exist.
+    let s25 = format!("/api/companies/{s}/filings/ct/2025-01-01");
+    let f25 = ceo.ok("GET", &s25, None).await;
+    assert_eq!(f25["ct"]["losses"]["used"], "100000.00", "{f25}");
+    file_own(&mut ceo, &s25, "2026-06-30").await;
+    // Now G discloses 2024: +200k to S consumes all 100k in 2024, leaving S with 0 carry-out.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "200000" }],
+                     "reason": "Omitted sales", "aware_on": "2026-10-01", "submitted_on": "2026-10-02", "reference": "VD-G24" })),
+    )
+    .await;
+    // S creates a voluntary disclosure on standalone 2025 (+10k): must recalculate with 0 carried-in losses.
+    let d = ceo
+        .ok(
+            "POST",
+            &format!("{s25}/disclosures"),
+            Some(json!({ "rows": [{ "box": "taxable_income", "amount": "10000" }],
+                         "reason": "Adjust", "aware_on": "2026-10-03" })),
+        )
+        .await;
+    assert_eq!(d["after"]["losses"]["used"], "0.00", "must drop consumed group carry: {d}");
+    assert_eq!(d["after"]["taxable_income"], "210000.00", "taxable income without 100k loss: {d}");
+}
+
+/// The pre-grouping suggestion for joining a second Tax Group considers all memberships so losses already consumed by
+/// an earlier Tax Group are not offered again from an older standalone return (CT Law Arts. 37, 42(3), 42(6)).
+#[tokio::test]
+async fn pre_grouping_suggestion_excludes_losses_consumed_by_another_group() {
+    let Some((mut ceo, _)) = owner("ctg-pre-multi-grp").await else { return };
+    let p1 = company(&mut ceo, "Falcon Holding 1 LLC", "100123456700003").await;
+    let p2 = company(&mut ceo, "Orchid Holding 2 LLC", "100223456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    // S incurs 100k standalone loss in 2024 and files standalone 2024.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-03-31", "6300", "1010", "100000")),
+    )
+    .await;
+    file_own(&mut ceo, &format!("/api/companies/{s}/filings/ct/2024-01-01"), "2025-06-30").await;
+    // In 2025, S is in G1 (P1 + S) and earns 200k, consuming all 100k of its pre-grouping losses.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon G1", "companies": [p1, s] }))).await;
+    let gid1 = g1["id"].as_str().unwrap();
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{gid1}/tax-group"),
+        Some(json!({ "parent": p1, "effective_from": "2025-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/groups/{gid1}/corporate-tax/filed"),
+        Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" })),
+    )
+    .await;
+    // G2 (P2 + S) requests pre-grouping suggestion for S joining on 2026-01-01.
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Orchid G2", "companies": [p2, s] }))).await;
+    let gid2 = g2["id"].as_str().unwrap();
+    let hint = ceo
+        .ok("GET", &format!("/api/groups/{gid2}/tax-group/pre-grouping?company={s}&joined_on=2026-01-01"), None)
+        .await;
+    assert_eq!(hint["amount"], "0.00", "losses consumed by G1 must not be suggested for G2: {hint}");
+    assert_eq!(hint["source"], "group_return", "source must be G1's return, not superseded 2024 own_return: {hint}");
+}
+
+/// Filing a group period whose opening pre-grouping balance is zero still records a substantive ownership continuity
+/// determination so a later disclosure restoring losses cannot bypass a failed continuity test (CT Law Arts. 39, 42(5)).
+#[tokio::test]
+async fn zero_balance_period_records_continuity_failure_against_later_disclosure() {
+    let Some((mut ceo, _)) = owner("ctg-zero-cont").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    // Register shows 100% ownership change in S during 2025 (fails >50% continuity in 2025).
+    let holders = format!("/api/companies/{s}/registers/shareholders");
+    ceo.ok(
+        "PUT",
+        &holders,
+        Some(json!({ "effective_on": "2023-01-01", "people": [{ "name": "Founder A", "kind": "natural", "percent": "100" }] })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &holders,
+        Some(json!({ "effective_on": "2025-06-01", "people": [{ "name": "Buyer B", "kind": "natural", "percent": "100" }] })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Cont", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    // 2024 uses all 100k; 2025 opens with 0 and is filed without overriding continuity.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    // Disclose 2024: -200k restores all 100k in 2024.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }],
+                     "reason": "Reversed duplicate", "aware_on": "2026-10-01", "submitted_on": "2026-10-02", "reference": "VD-C24" })),
+    )
+    .await;
+    // Restored losses must be forfeited by 2025's ownership change and must not carry into 2026.
+    let s26 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(brought_in(&s26), [], "restored losses must fail 2025 continuity: {s26}");
+    assert!(
+        !has_check(&s26, "ct_tax_group_ceased_pre_grouping"),
+        "no cessation warning after continuity failure: {}",
+        s26["checks"]
+    );
+}
+
+/// Exit carry-out across an unfiled intervening period must not resurrect pre-grouping or group losses that the
+/// unfiled period already consumed before the later filed period (CT Law Arts. 37, 42).
+#[tokio::test]
+async fn exit_carry_does_not_resurrect_losses_consumed_in_unfiled_intervening_period() {
+    let Some((mut ceo, _)) = owner("ctg-unfiled-gap").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    for cid in [&p, &s] {
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+    }
+    // 2023-07-01: P loses 100k (creates 100k group pool), S earns 0 (retains 100k pre-grouping).
+    // 2024-07-01 (UNFILED): S earns 200k and P earns 200k -> consumes S's 100k pre-grouping AND 100k group pool!
+    // 2025-07-01 (FILED): P earns 100k, S earns 0 -> stored opening balances are 0 for both.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2023-09-30", "6300", "1010", "100000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-09-30", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-09-30", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-09-30", "1010", "4000", "100000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Gap", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-07-01", "effective_to": "2026-06-30",
+                     "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-07-01", "filed_on": "2024-12-31" }))).await;
+    // Skip filing 2024-07-01; file 2025-07-01 directly (replays through open 2024-07-01, consuming both pools).
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-07-01", "filed_on": "2026-10-01" }))).await;
+    // Disclose 2023-07-01: P +10k (changes P's loss from 100k to 90k, does NOT change S's 100k pre-grouping balance).
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2023-07-01", "rows": [{ "company": p, "amount": "10000" }],
+                     "reason": "Parent adj", "aware_on": "2026-10-02", "submitted_on": "2026-10-03", "reference": "VD-G23" })),
+    )
+    .await;
+    // On exit into 2026-07-01, neither S's 100k pre-grouping nor P's 90k group loss (consumed in unfiled 2024-07-01)
+    // may be resurrected.
+    let s26 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2026-07-01"), None).await;
+    assert_eq!(brought_in(&s26), [], "S's consumed pre-grouping losses must not resurrect: {s26}");
+    assert!(!has_check(&s26, "ct_tax_group_ceased_pre_grouping"), "{}", s26["checks"]);
+    let p26 = ceo.ok("GET", &format!("/api/companies/{p}/filings/ct/2026-07-01"), None).await;
+    assert_eq!(brought_in(&p26), [], "P's consumed group losses must not resurrect: {p26}");
+}
+
+/// When an earlier group disclosure restores pre-grouping losses that a later filed period had sufficient attributable
+/// income and 75% room to absorb, exit carry-out deducts the required absorption and warns that the later filed return
+/// must be revisited rather than carrying the restored losses out (CT Law Arts. 37(2), 42(3); MD 301/2024 Art. 7).
+#[tokio::test]
+async fn exit_carry_respects_required_absorption_and_warns_when_disclosure_restores_losses() {
+    let Some((mut ceo, _)) = owner("ctg-req-absorb").await else { return };
+    // Case A: Full absorption in 2025 (S earns 200k, 75% room = 150k >= 100k restored).
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    for date in ["2024-03-31", "2025-03-31"] {
+        ceo.ok("POST", &format!("/api/companies/{s}/ledger/journals"), Some(journal(date, "1010", "4000", "200000")))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Absorb", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    // Disclose 2024: -200k to S restores all 100k in 2024.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }],
+                     "reason": "Reversed duplicate", "aware_on": "2026-10-01", "submitted_on": "2026-10-02", "reference": "VD-A24" })),
+    )
+    .await;
+    let s26 = ceo.ok("GET", &format!("/api/companies/{s}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(brought_in(&s26), [], "2025 had room to absorb all 100k: {s26}");
+    let ch = s26["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_filed_return_losses_changed");
+    assert_eq!(
+        ch.map(|c| c["refs"].clone()),
+        Some(json!(["2025-01-01"])),
+        "must warn to revisit 2025: {}",
+        s26["checks"]
+    );
+
+    // Case B: Partial absorption in 2025 (S2 earns 200k, P2 loses 120k -> group income 80k, 75% room = 60k -> 40k carries out).
+    let p2 = company(&mut ceo, "Orchid Holding LLC", "100223456700003").await;
+    let s2 = company(&mut ceo, "Orchid Services LLC", "100445345300003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s2}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s2}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "200000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p2}/ledger/journals"),
+        Some(journal("2025-03-31", "6300", "1010", "120000")),
+    )
+    .await;
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Orchid Partial", "companies": [p2, s2] }))).await;
+    let gid2 = g2["id"].as_str().unwrap();
+    let (path2, rep2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path2,
+        Some(json!({ "parent": p2, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s2.clone(): "100" }, "pre_grouping_losses": { s2.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep2}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("POST", &format!("{rep2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok(
+        "POST",
+        &format!("{rep2}/disclosures"),
+        Some(json!({ "start": "2024-01-01", "rows": [{ "company": s2, "amount": "-200000" }],
+                     "reason": "Reversed duplicate", "aware_on": "2026-10-01", "submitted_on": "2026-10-02", "reference": "VD-B24" })),
+    )
+    .await;
+    let s2_26 = ceo.ok("GET", &format!("/api/companies/{s2}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(
+        brought_in(&s2_26),
+        [("2023-12-31".to_string(), rust_decimal::Decimal::from(40_000))],
+        "2025 absorbs 60k leaving 40k: {s2_26}"
+    );
+    assert!(has_check(&s2_26, "ct_filed_return_losses_changed"), "{}", s2_26["checks"]);
+}
+
+/// Removing a Subsidiary after cessation when the final Tax Period is still unfiled keeps the cessation warning for
+/// both that Subsidiary and the Parent while excluding Subsidiaries that left earlier (CT Law Art. 42(6)-(7)).
+#[tokio::test]
+async fn unfiled_final_period_keeps_cessation_warning_after_member_removal() {
+    let Some((mut ceo, _)) = owner("ctg-unfiled-cease").await else { return };
+    let own = |cid: &str| format!("/api/companies/{cid}/filings/ct/2026-01-01");
+    let check_of = |f: &Value| {
+        f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_tax_group_ceased_pre_grouping").cloned()
+    };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s0 = company(&mut ceo, "Falcon Early LLC", "100245345300003").await;
+    let s1 = company(&mut ceo, "Falcon Stayed LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Zero LLC", "100456456400003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Cease", "companies": [p, s0, s1, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01",
+                     "ownership": { s0.clone(): "100", s1.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s0.clone(): "50000", s1.clone(): "100000" } })),
+    )
+    .await;
+    // File 2024; S0 leaves before cessation; set effective_to = 2025-12-31 (leaving 2025 UNFILED); remove S1 after cessation.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Cease", "companies": [p, s1, x] })))
+        .await;
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s1.clone(): "100", x.clone(): "100" },
+                     "pre_grouping_losses": { s1.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon Cease", "companies": [p, x] }))).await;
+
+    let s1_26 = ceo.ok("GET", &own(&s1), None).await;
+    assert_eq!(check_of(&s1_26).map(|c| c["refs"].clone()), Some(json!(["2025-12-31"])), "S1: {}", s1_26["checks"]);
+    let p_26 = ceo.ok("GET", &own(&p), None).await;
+    assert_eq!(check_of(&p_26).map(|c| c["refs"].clone()), Some(json!(["2025-12-31"])), "P: {}", p_26["checks"]);
+    assert!(check_of(&ceo.ok("GET", &own(&s0), None).await).is_none(), "S0 left before cessation");
+}
+
+/// Historical group periods check former members for `pre_grouping_changed`, eligibility and stay-specific ownership,
+/// audit only the period's participating companies on computation and filing, and permit zero-amount removal of an
+/// obsolete Art. 38 loss transfer even when a Tax Group retroactively covers that period.
+#[tokio::test]
+async fn historical_checks_audit_and_zero_transfer_removal() {
+    let Some((mut ceo, db)) = owner("ctg-p3-hist").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let l = company(&mut ceo, "Falcon Later LLC", "100456456400003").await;
+    let june = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6 });
+    for cid in [&p, &s, &l] {
+        ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(june.clone())).await;
+    }
+    // S incurs a 100k standalone loss in 2023-07-01 and files it; later discloses it down to 30k.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2023-09-30", "6300", "1010", "100000")),
+    )
+    .await;
+    let s23 = format!("/api/companies/{s}/filings/ct/2023-07-01");
+    file_own(&mut ceo, &s23, "2024-12-31").await;
+
+    // Create an open standalone loss transfer between S and P for 2024-07-01 before recording the Tax Group.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/ledger/journals"),
+        Some(journal("2024-09-30", "6300", "1010", "50000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-09-30", "1010", "4000", "200000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon P3", "companies": [p, s, l] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{gid}/loss-transfers"),
+        Some(json!({ "from": s, "to": p, "period_start": "2024-07-01", "amount": "50000", "ownership": "100", "confirmed": true })),
+    )
+    .await;
+
+    // Retroactively record the Tax Group from 2024-07-01 (L joins 2026-07-01).
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2024-07-01",
+                     "ownership": { s.clone(): "100", l.clone(): "100" },
+                     "joined_on": { l.clone(): "2026-07-01" },
+                     "pre_grouping_losses": { s.clone(): "100000" } })),
+    )
+    .await;
+
+    // Positive transfer is refused (409 tax_group_members), but zero-amount removal of the obsolete transfer succeeds.
+    let (st_pos, err_pos) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{gid}/loss-transfers"),
+            Some(json!({ "from": s, "to": p, "period_start": "2024-07-01", "amount": "20000", "ownership": "100", "confirmed": true })),
+        )
+        .await;
+    assert_eq!((st_pos, err_pos["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_members")));
+    let cleared = ceo
+        .ok(
+            "PUT",
+            &format!("/api/groups/{gid}/loss-transfers"),
+            Some(json!({ "from": s, "to": p, "period_start": "2024-07-01", "amount": "0", "ownership": "100", "confirmed": true })),
+        )
+        .await;
+    assert_eq!(cleared["transfers"], json!([]), "zero-amount removal must clear obsolete transfer: {cleared}");
+
+    // Mark 2025-07-01 filed (leaving 2024-07-01 unfiled), then remove S; S discloses 2023-07-01 down to 30k.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-07-01", "filed_on": "2026-10-01" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon P3", "companies": [p, l] }))).await;
+    let d = ceo
+        .ok(
+            "POST",
+            &format!("{s23}/disclosures"),
+            Some(json!({ "rows": [{ "box": "taxable_income", "amount": "70000" }], "reason": "Adj", "aware_on": "2026-10-02" })),
+        )
+        .await;
+    let did = d["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("/api/companies/{s}/disclosures/{did}/approve"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{s}/disclosures/{did}/submit"),
+        Some(json!({ "reference": "VD-S23", "submitted_on": "2026-10-03" })),
+    )
+    .await;
+
+    // Clear prior audit log rows to test period-specific auditing cleanly.
+    sqlx::query("DELETE FROM audit_log WHERE action IN ('tax_group.computed', 'tax_group.filed')")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // Open unfiled 2024-07-01 (S is former member, L has not joined yet):
+    // - pre_grouping_changed must include S (declared 100k vs corrected 30k)
+    // - S's historical ownership (100) must be preserved
+    // - audit must record tax_group.computed for P and S, NOT L
+    let r24 = ceo.ok("GET", &format!("{rep}?start=2024-07-01"), None).await;
+    assert_eq!(
+        r24["pre_grouping_changed"],
+        json!([{ "company": s, "declared": "100000.00", "corrected": "30000.00" }]),
+        "former member disclosure must warn: {}",
+        r24["pre_grouping_changed"]
+    );
+    assert_eq!(line(&r24, &s, "ownership").as_deref(), Some("100"), "stay ownership kept: {}", r24["members"]);
+
+    // File 2024-07-01: audit must record tax_group.filed for P and S, NOT L.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-12-31" }))).await;
+    let actions = async |cid: &str| -> Vec<String> {
+        sqlx::query_scalar("SELECT action FROM audit_log WHERE company_id = $1::uuid AND action IN ('tax_group.computed', 'tax_group.filed')")
+            .bind(cid)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
+    let s_aud = actions(&s).await;
+    assert!(
+        s_aud.contains(&"tax_group.computed".to_string()) && s_aud.contains(&"tax_group.filed".to_string()),
+        "S audited: {s_aud:?}"
+    );
+    let l_aud = actions(&l).await;
+    assert!(l_aud.is_empty(), "L was not a member in 2024-07-01 and must not be audited: {l_aud:?}");
+}
