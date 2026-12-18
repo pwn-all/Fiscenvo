@@ -3042,11 +3042,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_errors_tax_group_period", if grouped { "warning" } else { "error" }, group_errors);
     let unfiled = groups.iter().filter_map(|g| g.unfiled_before(f.period.start)).collect();
     check(&mut checks, "ct_tax_group_not_filed", "warning", unfiled);
-    let ceased = if grouped {
-        Vec::new()
-    } else {
-        groups.iter().filter_map(|g| g.ceased_pre_grouping(f.period.start)).collect()
-    };
+    let ceased = groups.iter().filter_map(|g| g.ceased_pre_grouping(f.period.start)).collect();
     check(&mut checks, "ct_tax_group_ceased_pre_grouping", "warning", ceased);
     if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
         check(&mut checks, "ct_basis_approval_required", "error", vec!["basis_change_approved".into()]);

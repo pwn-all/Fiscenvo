@@ -321,11 +321,11 @@ impl Membership {
         (filed_to != Some(until)).then(|| until.to_string())
     }
 
-    /// What the company takes out of the group after its stay ending on `until`, from the last group return marked filed
-    /// with it in that stay as its last disclosure left it (none filed: as declared): its own unused pre-grouping
-    /// losses, dated before that stay began (Art. 42(6), 42(7)(b), CTGTGR1 §10.2.3, §10.7); the Parent, when the group
-    /// ends, also the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)). The group's own stay with it
-    /// when a Subsidiary leaves (Art. 42(6)).
+    /// What the company takes out of the group after its stay ending on `until`, from the stay's filed returns as
+    /// disclosures left them (none filed: as declared): its own unused pre-grouping losses, dated before that stay
+    /// began (Art. 42(6), 42(7)(b), CTGTGR1 §10.2.3); the Parent, when the group ends, also the group's losses,
+    /// disallowed interest and R&D credits (Art. 42(7)(a)). The group's own stay with it when a Subsidiary leaves
+    /// (Art. 42(6)).
     pub(crate) fn carry_out(&self, until: Date) -> (Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry) {
         let Some(since) = self.stay_start(until) else { return Default::default() };
         let own = match self.tg.effective_pre_grouping(self.company, &self.companies, since, until) {
@@ -349,29 +349,49 @@ impl Membership {
     }
 
     /// The last day of a Tax Group that ended immediately before `start` (`effective_to + 1 == start`) while a
-    /// Subsidiary still in it had unused pre-grouping Tax Losses: the app leaves those with each Subsidiary (FTA guide
-    /// CTGTGR1 §10.2.3, §10.7), while CT Law Art. 42(7)(a) can also be read to leave all Tax Losses with a continuing
-    /// Parent. Raised on the affected Subsidiary's and the Parent's own returns right after cessation.
+    /// Subsidiary in it at cessation had unused pre-grouping Tax Losses: the app leaves those with each Subsidiary
+    /// (while CTGTGR1 §10.2.3 specifies that the Tax Group's losses and the Parent's pre-grouping losses remain with a
+    /// continuing Parent, CT Law Art. 42(7)(a) and CTGTGR1 §10.7 can also be read to leave all Tax Losses with a
+    /// continuing Parent; under Art. 42(7)(b), where the Parent ceases to be a Taxable Person without replacement
+    /// under Art. 40(12), Subsidiaries keep their unused pre-grouping losses and the group's losses are forfeited).
+    /// Membership at cessation comes from the final filed return ending on `effective_to` (so removing a Subsidiary
+    /// from the consolidation group after cessation keeps the warning for both Subsidiary and Parent while excluding
+    /// Subsidiaries that left earlier under Art. 42(6)), falling back to current membership when the final period is
+    /// not yet marked filed.
     pub(crate) fn ceased_pre_grouping(&self, start: Date) -> Option<String> {
-        if !self.companies.contains(&self.company) {
-            return None;
-        }
         let until = self.tg.effective_to.as_deref().and_then(v::parse_date)?;
         if until.next_day() != Some(start) {
             return None;
         }
+        let final_filing = self.tg.filed.iter().find(|f| v::parse_date(&f.end) == Some(until));
+        let subs: Vec<Uuid> = match final_filing {
+            Some(f) => named(f.latest().2, self.companies.iter().copied())
+                .into_iter()
+                .map(|l| l.company)
+                .filter(|c| *c != self.tg.parent && !c.is_nil())
+                .collect(),
+            None => self
+                .companies
+                .iter()
+                .copied()
+                .filter(|c| *c != self.tg.parent && self.tg.since(*c).is_some_and(|s| s <= until))
+                .collect(),
+        };
         let sub_left = |c: Uuid| -> bool {
-            let Some(since) = self.tg.since(c).filter(|s| *s <= until) else { return false };
+            let view = Membership { company: c, companies: self.companies.clone(), tg: self.tg.clone() };
+            let Some(since) = view.stay_start(until).or_else(|| self.tg.since(c).filter(|s| *s <= until)) else {
+                return false;
+            };
             let own = match self.tg.effective_pre_grouping(c, &self.companies, since, until) {
                 Some(amount) => Some(amount),
-                None => self.tg.pre_grouping_losses.get(&c).copied(),
+                None => self.tg.stay_declared(c, &self.companies, since),
             };
             own.is_some_and(|a| a > Decimal::ZERO)
         };
         let affected = if self.company == self.tg.parent {
-            self.companies.iter().copied().any(|c| c != self.tg.parent && sub_left(c))
+            subs.into_iter().any(sub_left)
         } else {
-            sub_left(self.company)
+            subs.contains(&self.company) && sub_left(self.company)
         };
         affected.then(|| until.to_string())
     }
@@ -1194,12 +1214,14 @@ async fn pre_grouping(
         .filter(|(p, _)| !stays.iter().any(|d| *d > p.end && *d < on))
         .map(|(p, amount)| (p.start, p.end, amount, "own_return"));
     let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
+    let ceased = memberships(&st, &m.ctx).await?.iter().find_map(|mg| mg.ceased_pre_grouping(on));
     Ok(Json(json!({
         "admitted_again": admitted_again(&tg, q.company, &on.to_string()),
         "amount": latest.map(|x| round2(x.2)),
         "source": latest.map(|x| x.3),
         "period_start": latest.map(|x| x.0.to_string()),
         "period_end": latest.map(|x| x.1.to_string()),
+        "ceased_pre_grouping": ceased,
     })))
 }
 
@@ -2888,9 +2910,15 @@ mod tests {
         assert_eq!(sub_restored.ceased_pre_grouping(y26.0).as_deref(), Some("2025-12-31"));
         // If 2025 failed continuity for S, restored losses from 2024 are forfeited in 2025.
         prop_tg.filed[1].lines[1].pre_grouping_continuity = Some(false);
-        let sub_lost = Membership { company: s, companies: vec![p, s], tg: prop_tg };
+        let sub_lost = Membership { company: s, companies: vec![p, s], tg: prop_tg.clone() };
         assert!(sub_lost.carry_out(y25.1).0.is_empty());
         assert_eq!(sub_lost.ceased_pre_grouping(y26.0), None);
+        // Removing S from the consolidation group after cessation still warns S and P when S was in the final filing.
+        prop_tg.filed[1].lines[1].pre_grouping_continuity = Some(true);
+        let sub_removed = Membership { company: s, companies: vec![], tg: prop_tg.clone() };
+        let par_removed = Membership { company: p, companies: vec![p], tg: prop_tg };
+        assert_eq!(sub_removed.ceased_pre_grouping(y26.0).as_deref(), Some("2025-12-31"));
+        assert_eq!(par_removed.ceased_pre_grouping(y26.0).as_deref(), Some("2025-12-31"));
     }
 
     /// The periods the group's return covers for each kind of member (Art. 40(4)-(5)): its stay now, or once it is out

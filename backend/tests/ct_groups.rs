@@ -5973,3 +5973,101 @@ async fn a_group_disclosure_propagates_through_subsequent_filed_periods_on_exit(
     let hint2 = ceo.ok("GET", &format!("{path2}/pre-grouping?company={s2}&joined_on=2026-01-01"), None).await;
     assert_eq!(hint2["amount"], "100000.00", "pre-grouping suggestion must reflect restored losses: {hint2}");
 }
+
+/// `ct_tax_group_ceased_pre_grouping` remains visible when the Subsidiary joins another Tax Group immediately after
+/// cessation (and is surfaced on that group's pre-grouping suggestion), and when the Subsidiary is removed from the
+/// ended consolidation group after cessation; Subsidiaries that left before cessation (Art. 42(6)) stay excluded.
+#[tokio::test]
+async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_cessation() {
+    let Some((mut ceo, _)) = owner("ctg-ceased-vis").await else { return };
+    let own = |cid: &str, year: &str| format!("/api/companies/{cid}/filings/ct/{year}-01-01");
+    let check_of = |f: &Value| {
+        f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_tax_group_ceased_pre_grouping").cloned()
+    };
+
+    // Scenario A: G1 ends 2025-12-31 with S1 holding 100k unused pre-grouping losses; S1 immediately joins G2 on 2026-01-01.
+    let p1 = company(&mut ceo, "Falcon Holding 1 LLC", "100123456700003").await;
+    let s1 = company(&mut ceo, "Falcon Services 1 LLC", "100345345300003").await;
+    let p2 = company(&mut ceo, "Orchid Holding 2 LLC", "100556456400003").await;
+    ceo.ok("POST", &format!("/api/companies/{p1}/ledger/journals"), Some(journal("2025-03-31", "1010", "4000", "100000")))
+        .await;
+    let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon 1", "companies": [p1, s1] }))).await;
+    let gid1 = g1["id"].as_str().unwrap();
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{gid1}/tax-group"),
+        Some(json!({ "parent": p1, "effective_from": "2025-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s1.clone(): "100" }, "pre_grouping_losses": { s1.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/groups/{gid1}/corporate-tax/filed"),
+        Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" })),
+    )
+    .await;
+
+    // G2 forms from 2026-01-01 with P2 and S1.
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Orchid 2", "companies": [p2, s1] }))).await;
+    let gid2 = g2["id"].as_str().unwrap();
+    let hint_g2 = ceo
+        .ok("GET", &format!("/api/groups/{gid2}/tax-group/pre-grouping?company={s1}&joined_on=2026-01-01"), None)
+        .await;
+    assert_eq!(hint_g2["ceased_pre_grouping"], "2025-12-31", "{hint_g2}");
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{gid2}/tax-group"),
+        Some(json!({ "parent": p2, "effective_from": "2026-01-01",
+                     "ownership": { s1.clone(): "100" }, "pre_grouping_losses": { s1.clone(): "100000" } })),
+    )
+    .await;
+    let s1_26 = ceo.ok("GET", &own(&s1, "2026"), None).await;
+    assert!(has_check(&s1_26, "ct_tax_group_member"), "{}", s1_26["checks"]);
+    let w_s1 = check_of(&s1_26).unwrap_or_else(|| panic!("warning must remain visible on G2 return: {}", s1_26["checks"]));
+    assert_eq!(w_s1["refs"], json!(["2025-12-31"]));
+
+    // Scenario B: G3 ends 2025-12-31; S0 left after 2024 (before cessation); S3 stayed until cessation and is later
+    // removed from G3's consolidation group. Both S3 and P3 must still be warned; S0 and S4 (0 losses) must not.
+    let p3 = company(&mut ceo, "Cedar Holding 3 LLC", "100656456400003").await;
+    let s0 = company(&mut ceo, "Cedar Early 3 LLC", "100756456400003").await;
+    let s3 = company(&mut ceo, "Cedar Core 3 LLC", "100856456400003").await;
+    let s4 = company(&mut ceo, "Cedar Zero 3 LLC", "100956456400003").await;
+    ceo.ok("POST", &format!("/api/companies/{p3}/ledger/journals"), Some(journal("2024-03-31", "1010", "4000", "100000")))
+        .await;
+    ceo.ok("POST", &format!("/api/companies/{p3}/ledger/journals"), Some(journal("2025-03-31", "1010", "4000", "100000")))
+        .await;
+    let g3 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Cedar 3", "companies": [p3, s0, s3, s4] }))).await;
+    let gid3 = g3["id"].as_str().unwrap();
+    let (path3, rep3) = (format!("/api/groups/{gid3}/tax-group"), format!("/api/groups/{gid3}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path3,
+        Some(json!({ "parent": p3, "effective_from": "2024-01-01",
+                     "ownership": { s0.clone(): "100", s3.clone(): "100", s4.clone(): "100" },
+                     "pre_grouping_losses": { s0.clone(): "50000", s3.clone(): "100000" } })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{rep3}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
+    // S0 leaves before cessation (for 2025).
+    ceo.ok("PUT", &format!("/api/groups/{gid3}"), Some(json!({ "name": "Cedar 3", "companies": [p3, s3, s4] }))).await;
+    ceo.ok("POST", &format!("{rep3}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok(
+        "PUT",
+        &path3,
+        Some(json!({ "parent": p3, "effective_from": "2024-01-01", "effective_to": "2025-12-31",
+                     "ownership": { s3.clone(): "100", s4.clone(): "100" },
+                     "pre_grouping_losses": { s3.clone(): "100000" } })),
+    )
+    .await;
+    // Remove S3 from the consolidation group after cessation.
+    ceo.ok("PUT", &format!("/api/groups/{gid3}"), Some(json!({ "name": "Cedar 3", "companies": [p3, s4] }))).await;
+
+    let s3_26 = ceo.ok("GET", &own(&s3, "2026"), None).await;
+    let w_s3 = check_of(&s3_26).unwrap_or_else(|| panic!("S3 must still be warned after removal: {}", s3_26["checks"]));
+    assert_eq!(w_s3["refs"], json!(["2025-12-31"]));
+    let p3_26 = ceo.ok("GET", &own(&p3, "2026"), None).await;
+    let w_p3 = check_of(&p3_26).unwrap_or_else(|| panic!("P3 must still be warned after S3 removal: {}", p3_26["checks"]));
+    assert_eq!(w_p3["refs"], json!(["2025-12-31"]));
+    assert!(check_of(&ceo.ok("GET", &own(&s0, "2026"), None).await).is_none(), "S0 left before cessation");
+    assert!(check_of(&ceo.ok("GET", &own(&s4, "2026"), None).await).is_none(), "S4 had no pre-grouping losses");
+}
