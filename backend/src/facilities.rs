@@ -1060,9 +1060,9 @@ pub(crate) fn advice(w: &Value) -> String {
          discovered, whichever is earlier\" (Art. 10(1)(b)(1)); \"in the event that there is no Tax Return through \
          which the error can be corrected according to subparagraph 1 of this Clause\", \"submit a Voluntary \
          Disclosure within (20) twenty Business Days from the date of becoming aware of the error\" (Art. \
-         10(1)(b)(2)). The AED 10,000 threshold applies to the combined Payable Tax impact of all errors affecting \
-         the same prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1). To prepare a Voluntary Disclosure in the \
-         app, mark that return filed here first. If it has not been submitted yet, correct it before you submit it",
+         10(1)(b)(2)). To prepare a Voluntary Disclosure in the app, mark that return filed here first. If it has not \
+         been submitted yet, correct it before you submit it. The AED 10,000 threshold applies to the combined \
+         Payable Tax impact of all errors affecting the same prior Tax Period (FTA Corporate Tax Returns Guide §9.5.1)",
         w["amount"].as_str().unwrap_or(""),
         listed.join(", ")
     );

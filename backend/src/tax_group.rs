@@ -1211,14 +1211,17 @@ async fn pre_grouping(
         .map(|(p, amount)| (p.start, p.end, amount, "own_return"));
     let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
     let ceased = memberships(&st, &m.ctx).await?.iter().find_map(|mg| mg.ceased_pre_grouping(on));
-    Ok(Json(json!({
+    let mut body = json!({
         "admitted_again": admitted_again(&tg, q.company, &on.to_string()),
         "amount": latest.map(|x| round2(x.2)),
         "source": latest.map(|x| x.3),
         "period_start": latest.map(|x| x.0.to_string()),
         "period_end": latest.map(|x| x.1.to_string()),
-        "ceased_pre_grouping": ceased,
-    })))
+    });
+    if let Some(ceased) = ceased {
+        body["ceased_pre_grouping"] = json!(ceased);
+    }
+    Ok(Json(body))
 }
 
 async fn put_tax_group(
