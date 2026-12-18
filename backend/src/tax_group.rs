@@ -50,28 +50,80 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
     update: "UPDATE tax_group_records SET data = $2 WHERE id = $1",
 }];
 
+/// Records a completed stay `(on, until)` in `tg.stays` when at least one filed return names `company` from `on`.
+fn record_stay(tg: &mut TaxGroup, company: Uuid, on: Date) -> Option<Date> {
+    let until = tg
+        .filed
+        .iter()
+        .filter(|f| named_in(f, company))
+        .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
+        .filter(|(s, _)| *s >= on)
+        .map(|(_, e)| e)
+        .max()?;
+    let span = (on.to_string(), until.to_string());
+    let list = tg.stays.entry(company).or_default();
+    if !list.contains(&span) {
+        list.push(span);
+    }
+    Some(until)
+}
+
+/// Before clearing `left` for returning companies, converts any existing `left` entry with a filed return into `stays`
+/// so records written before `stays` existed keep their earlier stay on re-admission.
+fn preserve_left_stays(tg: &mut TaxGroup, returning: &[Uuid]) {
+    for c in returning {
+        if let Some(on) = tg.left.get(c).and_then(|d| v::parse_date(d)) {
+            record_stay(tg, *c, on);
+        }
+    }
+}
+
+/// Keeps recorded stays and `left` starts within the group's `effective_from..=effective_to` dates.
+fn trim_history(tg: &mut TaxGroup) {
+    let from = v::parse_date(&tg.effective_from);
+    let to = tg.effective_to.as_deref().and_then(v::parse_date);
+    tg.left.retain(|_, on| {
+        let Some(mut d) = v::parse_date(on) else { return false };
+        if let Some(f) = from {
+            d = d.max(f);
+        }
+        if to.is_some_and(|t| d > t) {
+            return false;
+        }
+        *on = d.to_string();
+        true
+    });
+    for list in tg.stays.values_mut() {
+        let mut next = Vec::with_capacity(list.len());
+        for (s, e) in list.drain(..) {
+            let Some((mut s, mut e)) = v::parse_date(&s).zip(v::parse_date(&e)) else { continue };
+            if let Some(f) = from {
+                s = s.max(f);
+            }
+            if let Some(t) = to {
+                e = e.min(t);
+            }
+            if s <= e {
+                let pair = (s.to_string(), e.to_string());
+                if !next.contains(&pair) {
+                    next.push(pair);
+                }
+            }
+        }
+        *list = next;
+    }
+    tg.stays.retain(|_, list| !list.is_empty());
+}
+
 /// Keeps the first day in the group of each company of `before` that `after` no longer has: its own returns of the
 /// group's years stay the group's ([`Membership::span`]), whichever of them were marked filed. Where that stay had a
 /// return marked filed with the company, the completed stay `(since, until)` is also kept in `stays`, so admitting the
 /// company again never drops unmarked earlier years of that stay or shifts its start (`in_stay`, `stay_start`).
 pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
+    preserve_left_stays(tg, after);
     for c in before.iter().filter(|c| !after.contains(c)) {
         if let Some(on) = tg.since(*c) {
-            if let Some(until) = tg
-                .filed
-                .iter()
-                .filter(|f| named_in(f, *c))
-                .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
-                .filter(|(s, _)| *s >= on)
-                .map(|(_, e)| e)
-                .max()
-            {
-                let span = (on.to_string(), until.to_string());
-                let list = tg.stays.entry(*c).or_default();
-                if !list.contains(&span) {
-                    list.push(span);
-                }
-            }
+            record_stay(tg, *c, on);
             tg.left.insert(*c, on.to_string());
         }
     }
@@ -157,29 +209,31 @@ impl Membership {
     /// membership's, marked filed or not (Art. 40(4)). One taken out before its first day was kept: from its first
     /// return filed with the group.
     fn span(&self) -> Option<(Date, Option<Date>)> {
+        let (from, to) = self.tg.bounds()?;
         if self.companies.contains(&self.company) {
-            return Some((self.tg.since(self.company)?, self.tg.effective_to.as_deref().and_then(v::parse_date)));
-        }
-        let until = self.filed().filter_map(|f| v::parse_date(&f.end)).max()?;
-        let since = match self.tg.left.get(&self.company) {
-            Some(on) => v::parse_date(on)?,
-            None if self.company == self.tg.parent || self.tg.ownership.contains_key(&self.company) => {
-                self.tg.since(self.company)?
+            let since = self.tg.since(self.company)?.max(from);
+            if to.is_some_and(|u| since > u) {
+                return None;
             }
-            None => self.first_filed()?,
+            return Some((since, to));
+        }
+        let mut until = self.filed().filter_map(|f| v::parse_date(&f.end)).max()?;
+        if let Some(t) = to {
+            until = until.min(t);
+        }
+        let since = match self.tg.left.get(&self.company) {
+            Some(on) => v::parse_date(on)?.max(from),
+            None if self.company == self.tg.parent || self.tg.ownership.contains_key(&self.company) => {
+                self.tg.since(self.company)?.max(from)
+            }
+            None => self.first_filed()?.max(from),
         };
-        Some((since, Some(until)))
+        (since <= until).then_some((since, Some(until)))
     }
 
-    /// Completed stays kept when the company left (`stays`).
+    /// Completed stays kept when the company left (`stays`), bounded by the group's dates.
     fn recorded_stays(&self) -> impl Iterator<Item = (Date, Date)> + '_ {
-        self.tg
-            .stays
-            .get(&self.company)
-            .into_iter()
-            .flatten()
-            .filter_map(|(s, e)| Some((v::parse_date(s)?, v::parse_date(e)?)))
-            .filter(|(s, e)| s <= e)
+        self.tg.recorded_stays(self.company).into_iter()
     }
 
     /// The company's Tax Period `start`..`end` is in one of its stays in the group ([`covering`]): a group return marked
@@ -385,6 +439,29 @@ impl TaxGroup {
     /// The member's first day in the group: its start, or a later subsidiary's joining day.
     fn since(&self, id: Uuid) -> Option<Date> {
         v::parse_date(&self.effective_from).max(self.joined(id))
+    }
+
+    /// The group's `effective_from` and optional `effective_to` dates.
+    fn bounds(&self) -> Option<(Date, Option<Date>)> {
+        let from = v::parse_date(&self.effective_from)?;
+        let to = self.effective_to.as_deref().and_then(v::parse_date);
+        Some((from, to))
+    }
+
+    /// Completed stays kept for `id` in `stays`, clamped to `effective_from..=effective_to`.
+    fn recorded_stays(&self, id: Uuid) -> Vec<(Date, Date)> {
+        let Some((from, to)) = self.bounds() else { return Vec::new() };
+        self.stays
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(s, e)| {
+                let s = v::parse_date(s)?.max(from);
+                let e = v::parse_date(e)?;
+                let e = to.map_or(e, |t| e.min(t));
+                (s <= e).then_some((s, e))
+            })
+            .collect()
     }
 }
 
@@ -941,13 +1018,15 @@ async fn pre_grouping(
         .filter_map(|(f, amount)| Some((v::parse_date(&f.start)?, v::parse_date(&f.end)?, *amount, "group_return")))
         .next_back();
     // Its own return from before a stay in the group: that stay used or kept those losses (Art. 42(6)).
+    let from_bound = v::parse_date(&tg.effective_from);
     let stays: Vec<Date> = tg
         .left
         .get(&q.company)
+        .and_then(|d| v::parse_date(d))
+        .map(|d| from_bound.map_or(d, |f| d.max(f)))
         .into_iter()
-        .chain(tg.stays.get(&q.company).into_iter().flatten().map(|(s, _)| s))
-        .chain(tg.filed.iter().filter(|f| named_in(f, q.company)).map(|f| &f.start))
-        .filter_map(|d| v::parse_date(d))
+        .chain(tg.recorded_stays(q.company).into_iter().map(|(s, _)| s))
+        .chain(tg.filed.iter().filter(|f| named_in(f, q.company)).filter_map(|f| v::parse_date(&f.start)))
         .collect();
     let own = filings::ct_losses_left(&st, &m.ctx, on)
         .await?
@@ -1044,9 +1123,12 @@ async fn put_tax_group(
         let old = g.tax_group.take().unwrap_or_default();
         tg.filed = old.filed;
         // Kept by the app as companies are taken out; one admitted again starts from its new joining day, keeping
-        // earlier completed stays.
-        tg.left = old.left.into_iter().filter(|(c, _)| !companies.contains(c)).collect();
+        // earlier completed stays (including any held only in `left` from older records), bounded by the group's dates.
+        tg.left = old.left;
         tg.stays = old.stays;
+        preserve_left_stays(&mut tg, &companies);
+        tg.left.retain(|c, _| !companies.contains(c));
+        trim_history(&mut tg);
         let closed = tg.filed.iter().filter_map(|f| v::parse_date(&f.end)).max();
         let prior = tg.realisation.as_ref().is_some_and(|r| r.from > tg.effective_from);
         corporate_tax::record_election(
@@ -2600,6 +2682,28 @@ mod tests {
         let back = at(s, &[p, s, x], &back);
         assert_eq!(years(&back), [2024, 2025, 2027, 2028]);
         assert_eq!(back.carry_out(year(2025).1).0, [LossBlock { origin_end: date!(2023 - 12 - 31), amount: d("100") }]);
+        // Moving effective_from forward clamps recorded stays and `left` to the group's dates.
+        let mut trimmed = TaxGroup {
+            effective_from: "2025-01-01".into(),
+            left: BTreeMap::from([(s, "2024-01-01".into())]),
+            stays: BTreeMap::from([(s, vec![("2024-01-01".into(), "2025-12-31".into())])]),
+            filed: vec![filed(2025, &[p, s])],
+            ..tg.clone()
+        };
+        trimmed.filed[0].balances = BTreeMap::from([(s, d("100"))]);
+        let m_out = at(s, &[p, x], &trimmed);
+        assert_eq!(years(&m_out), [2025]);
+        assert_eq!(m_out.carry_out(year(2025).1).0, [LossBlock { origin_end: date!(2024 - 12 - 31), amount: d("100") }]);
+        // Legacy `left`-only record re-admitted via `preserve_left_stays` keeps its earlier stay.
+        let mut legacy = TaxGroup {
+            left: BTreeMap::from([(s, "2024-01-01".into())]),
+            filed: vec![filed(2025, &[p, s])],
+            ..tg.clone()
+        };
+        preserve_left_stays(&mut legacy, &[p, s, x]);
+        legacy.left.retain(|c, _| ![p, s, x].contains(c));
+        legacy.joined_on.insert(s, "2027-01-01".into());
+        assert_eq!(years(&at(s, &[p, s, x], &legacy)), [2024, 2025, 2027, 2028]);
         // Never in it: nothing.
         assert!(years(&at(Uuid::now_v7(), &[p, s], &tg)).is_empty());
     }

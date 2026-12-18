@@ -5658,3 +5658,114 @@ async fn a_ceased_group_with_subsidiary_pre_grouping_losses_warns_the_affected_r
     assert!(check_of(&ceo.ok("GET", &own(&s1, "2026"), None).await).is_none());
     assert!(check_of(&ceo.ok("GET", &own(&p, "2026"), None).await).is_none());
 }
+
+/// A persisted record whose removed Subsidiary has `left` set and no `stays` entry preserves that completed stay when
+/// the Subsidiary is admitted again: the unmarked earlier year of that stay remains covered by the Tax Group (CT Law
+/// Art. 40(4)-(5)) and its carry-out keeps the original pre-stay origin date (Art. 42(6)).
+#[tokio::test]
+async fn a_member_removed_with_only_left_keeps_its_earlier_stay_when_re_admitted() {
+    let Some((mut ceo, db)) = owner("ctg-legacy-left-readmit").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let ownership = json!({ s.clone(): "100", x.clone(): "100" });
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+
+    // Rewrite the stored record as a pre-stays record: `left` has S -> 2024-01-01, `stays` is absent.
+    let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let cur = ceo
+        .ok("GET", "/api/groups", None)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == gid)
+        .unwrap()
+        .clone();
+    let mut legacy_tg = cur["tax_group"].clone();
+    legacy_tg.as_object_mut().unwrap().remove("stays");
+    legacy_tg.as_object_mut().unwrap().remove("stay_pre_grouping");
+    legacy_tg["left"] = json!({ s.clone(): "2024-01-01" });
+    let legacy = json!({ "name": cur["name"], "companies": cur["companies"], "year_end_month": cur["year_end_month"],
+                         "tax_group": legacy_tg });
+    kept_before(&db, &uid, PW, gid, &legacy).await;
+    ceo.ok("GET", "/api/groups", None).await;
+
+    // Re-admit S from 2027: the earlier 2024-2025 stay must survive even though `stays` was empty.
+    let again = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
+                        "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
+    ceo.ok("PUT", &path, Some(again)).await;
+
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    let s24 = ceo.ok("GET", &own("2024"), None).await;
+    assert!(has_check(&s24, "ct_tax_group_member"), "2024 must remain grouped: {}", s24["checks"]);
+    let s26 = ceo.ok("GET", &own("2026"), None).await;
+    assert!(!has_check(&s26, "ct_tax_group_member"), "{}", s26["checks"]);
+    assert_eq!(brought_in(&s26), [("2023-12-31".to_string(), rust_decimal::Decimal::from(300_000))]);
+}
+
+/// Moving `effective_from` forward after a 2024-2025 stay with only 2025 filed trims `stays` and `left` to the group's
+/// dates so 2024 is no longer blocked on the Subsidiary's own return and its carry-out is dated before 2025.
+#[tokio::test]
+async fn moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates() {
+    let Some((mut ceo, _)) = owner("ctg-trim-stays").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, report) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    let ownership = json!({ s.clone(): "100", x.clone(): "100" });
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &path, Some(tg)).await;
+    ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    // S leaves with stay (2024-01-01, 2025-12-31) and left = 2024-01-01; only 2025 is filed.
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+
+    // Move effective_from forward to 2025-01-01 while S is out: 2024 must become standalone for S.
+    let moved_out = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { x.clone(): "100" } });
+    ceo.ok("PUT", &path, Some(moved_out)).await;
+    let own = |year: &str| format!("/api/companies/{s}/filings/ct/{year}-01-01");
+    let s24 = ceo.ok("GET", &own("2024"), None).await;
+    assert!(!has_check(&s24, "ct_tax_group_member"), "2024 must be standalone while out: {}", s24["checks"]);
+    let s26 = ceo.ok("GET", &own("2026"), None).await;
+    assert_eq!(brought_in(&s26), [("2024-12-31".to_string(), rust_decimal::Decimal::from(300_000))]);
+
+    // Also test the order where S rejoins first (2027) and then effective_from moves from 2024 to 2025.
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon 2", "companies": [p, s, x] }))).await;
+    let gid2 = g2["id"].as_str().unwrap();
+    let (path2, report2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
+    let tg2 = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
+                      "pre_grouping_losses": { s.clone(): "200000" } });
+    ceo.ok("PUT", &path2, Some(tg2)).await;
+    ceo.ok("POST", &format!("{report2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon 2", "companies": [p, x] }))).await;
+    let rejoin2 = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
+                          "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
+    ceo.ok("PUT", &path2, Some(rejoin2)).await;
+    let moved2 = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": ownership,
+                         "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
+    ceo.ok("PUT", &path2, Some(moved2)).await;
+    let s24_after = ceo.ok("GET", &own("2024"), None).await;
+    assert!(!has_check(&s24_after, "ct_tax_group_member"), "2024 must be standalone after rejoin+move: {}", s24_after["checks"]);
+}
