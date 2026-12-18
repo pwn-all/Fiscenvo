@@ -1840,14 +1840,18 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
     period, so neither your return of it nor the group's takes the error. Unless a return of your own for an earlier
     Tax Period that is not due yet can take it, submit a voluntary disclosure of the share's return within 20 business
     days; to prepare it in the app, mark that return filed here first.
-  - A share of a Tax Group period: the Parent corrects the group's return, as members do not file returns of their
-    own, and no return of your own takes the error. In the app that is a voluntary disclosure of the group's return,
+  - A share of a Tax Group period: the Parent corrects the group's returns as the rules above require, as members do
+    not file returns of their own, and no return of your own takes the error. In the app that is a voluntary disclosure of the group's return,
     prepared on the group's page once that return is marked filed here, with the share taken out by **Less: other
     deductions** on your own return of the settlement period (a member's own return of a group period, which the
-    group's return reads). If the settlement period is one of the same group's, the Parent may instead enter the share
-    under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax and take it out there as a
-    deduction too: the two cancel out, so enter neither here, and the group's figures here stay equal to the return
-    filed.
+    group's return reads). Only if the settlement period is one of the same group's, correcting the group's return of
+    the share's period raises its tax by AED 10,000 or less, and no group return of an earlier period is still not due
+    (the law corrects such an error in "the Tax Return that has not become due for submission for a previous Tax
+    Period or in the Tax Return for the Tax Period in which the error has been discovered, whichever is earlier"), the
+    Parent enters the share under **Errors of earlier Tax Periods** in the group's return of that period in EmaraTax
+    instead and takes it out there as a deduction too: the two cancel out, so enter neither here, and the group's
+    figures here stay equal to the return filed. Above AED 10,000 it is a voluntary disclosure within 20 business
+    days.
 
   If the settlement period's return is already approved or submitted here, reopen it for that if it has not been
   submitted to the FTA; if it has, mark it filed here and correct it by a voluntary disclosure. If it is marked filed
