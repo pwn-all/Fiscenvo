@@ -4695,11 +4695,20 @@ async fn put_settings(
             || !changes.is_empty()
             || old.as_ref().is_some_and(|o| o.ct_first.is_some() && o.ct_first == first))
         // Legacy settings may already have moved a saved return. Allow restoring the
-        // old calendar. Every saved boundary must still match the new settings below.
-        && !old.as_ref().is_some_and(|o| standalone_saved.iter().any(|&(a, b)| {
-            let p = ct_period(o, a);
-            (p.start, p.end) != (a, b)
-        }))
+        // old calendar (including when only group returns exist and the proposed calendar
+        // restores a misaligned filed group interval's exact boundaries). Every saved
+        // boundary must still match the new settings below.
+        && !old.as_ref().is_some_and(|o| {
+            standalone_saved.iter().any(|&(a, b)| {
+                let p = ct_period(o, a);
+                (p.start, p.end) != (a, b)
+            }) || group_saved.iter().any(|&(a, b)| {
+                let p = ct_period(o, a);
+                (p.start, p.end) != (a, b)
+                    && !first.is_some_and(|(start, _)| a < start)
+                    && ct_bounds(req.ct_year_end_month, first, &changes, a) == (a, b)
+            })
+        })
     {
         return Err(AppError::field("ct_transition_period_start", "required"));
     }
