@@ -1525,32 +1525,39 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
     (pool, short.is_zero() && !too_little)
 }
 
-/// Like [`losses_through`], for what a Parent takes out when a Tax Group ends (Art. 42(7)(a)): when an earlier
-/// disclosure restores group losses that a later filed period was required to absorb under Art. 37(2), consume at
-/// least the required amount so the restored losses cannot be carried out while also remaining claimable in that
-/// period.
-pub(crate) fn losses_through_exit(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
+/// Like [`losses_through`], for what a Parent takes out when a Tax Group ends (Art. 42(7)(a)): uses the period's
+/// effective pre-grouping losses used (`effective_pre_grouping_used`) against the shared 75% ceiling so restored
+/// pre-grouping losses go first and group-level losses consume only the remaining room (Art. 37(2), MD 301/2024 Art. 7).
+pub(crate) fn losses_through_exit(
+    r: &Result,
+    carried: &[LossBlock],
+    end: Date,
+    effective_pre_grouping_used: Decimal,
+) -> (Vec<LossBlock>, bool) {
     if r.lost_all() {
         return (r.losses_after.clone(), true);
     }
     let mut pool: Vec<LossBlock> = carried.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
     pool.sort_by_key(|b| b.origin_end);
     let used = r.losses_used - r.pre_grouping_used;
-    let room = round2(r.income_before_losses * Decimal::new(75, 2)) - r.pre_grouping_used;
-    let after_pre = r.income_before_losses - r.pre_grouping_used;
-    let allowed = take_losses(&mut pool.clone(), room, after_pre, &r.joined_income);
-    let too_little = !r.sbr_applied && used < allowed;
-    let mut short = if too_little {
-        take_losses(&mut pool, allowed, after_pre, &r.joined_income);
+    let room = (round2(r.income_before_losses * Decimal::new(75, 2)) - effective_pre_grouping_used).max(Decimal::ZERO);
+    let after_pre = (r.income_before_losses - effective_pre_grouping_used).max(Decimal::ZERO);
+    let allowed = if r.sbr_applied || r.income_before_losses <= Decimal::ZERO {
         Decimal::ZERO
     } else {
-        used - take_losses(&mut pool, used, after_pre, &r.joined_income)
+        take_losses(&mut pool.clone(), room, after_pre, &r.joined_income)
+    };
+    let mut short = if r.sbr_applied {
+        used
+    } else {
+        take_losses(&mut pool, allowed, after_pre, &r.joined_income);
+        (used - allowed).abs()
     };
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
     short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
-    (pool, short.is_zero() && !too_little)
+    (pool, short.is_zero())
 }
 
 /// CT Law Arts. 44 and 47, CD 215/2025 Art. 6 and MD 24/2026 Art. 2(2).

@@ -108,10 +108,15 @@
 		};
 		errs = {};
 		pre = {};
+		preInflight = {};
+		preFailed = {};
+		inflightPromises.clear();
+		for (const k of Object.keys(asked)) asked[k] = (asked[k] ?? 0) + 1;
+		for (const k of Object.keys(preFor)) delete preFor[k];
 		for (const k of Object.keys(autoFilled)) delete autoFilled[k];
 		step = 0;
 		setup = true;
-		for (const id of g.companies) prefill(id, !tg);
+		for (const id of g.companies) void prefill(id, !tg);
 	}
 	const candidates = $derived(app.me?.companies.filter((c) => c.role === 'owner' && !group?.companies.includes(c.id)) ?? []);
 	const added = $derived(Object.keys(draft.joined_on).filter((id) => !group?.companies.includes(id)).sort());
@@ -120,36 +125,75 @@
 	/** Of each member: whether it was in the group before, the app's latest figure of its unused losses on its joining
 	 * or effective date, and any cessation pre-grouping warning. */
 	let pre = $state<Record<string, PreGroupingHint>>({});
+	/** Effective date each member's current `pre` hint was fetched for. */
+	const preFor: Record<string, string> = {};
 	/** The latest request of each company: an earlier answer arriving later is not the one for its date now. */
 	const asked: Record<string, number> = {};
-	/** The last value `prefill` itself wrote into `draft.pre_grouping_losses[id]` so manually entered or saved amounts stay untouched. */
-	const autoFilled: Record<string, string> = {};
-	async function prefill(id: string, fill = true) {
+	/** Active pre-grouping hint requests by member id, used to disable Save until date refreshes settle. */
+	let preInflight = $state<Record<string, number>>({});
+	const inflightPromises = new Map<string, Promise<void>>();
+	/** Members whose latest pre-grouping autofill refresh failed for the current effective date. */
+	let preFailed = $state<Record<string, boolean>>({});
+	let saving = $state(false);
+	const preBusy = $derived(Object.keys(preInflight).length > 0);
+	/** The last value `prefill` itself wrote into `draft.pre_grouping_losses[id]` with the date it was fetched for,
+	 * so manually entered or saved amounts stay untouched while stale autofilled values clear on date changes. */
+	const autoFilled: Record<string, { value: string; on: string }> = {};
+	function prefill(id: string, fill = true): Promise<void> | undefined {
 		const g = group;
 		if (!g) return;
 		const on = draft.joined_on[id] || draft.effective_from;
-		if (on && !/^\d{4}-\d{2}-\d{2}$/.test(on)) return;
-		const n = (asked[id] = (asked[id] ?? 0) + 1);
-		try {
-			const r = await get<PreGroupingHint>(`/api/groups/${g.id}/tax-group/pre-grouping?company=${id}${on ? `&joined_on=${on}` : ''}`);
-			if (asked[id] !== n || !setup || g !== group || !members.includes(id)) return;
-			pre[id] = r;
-			if (!fill) return;
-			// The figure offered fills the field until the user types another; a day with none offered empties it again.
-			const typed = draft.pre_grouping_losses[id]?.trim() ?? '';
-			if (!typed || (id in autoFilled && typed === autoFilled[id])) {
-				const next = r.amount ?? '';
-				draft.pre_grouping_losses[id] = next;
-				autoFilled[id] = next;
-			}
-		} catch {
-			// The field stays as typed: the server still asks for a figure when it needs one.
+		if (preFor[id] !== undefined && preFor[id] !== on) {
+			delete pre[id];
+			delete preFor[id];
 		}
+		const prev = autoFilled[id];
+		if (prev && prev.on !== on) {
+			const typed = draft.pre_grouping_losses[id]?.trim() ?? '';
+			if (typed === prev.value) draft.pre_grouping_losses[id] = '';
+			delete autoFilled[id];
+		}
+		delete preFailed[id];
+		if (on && !/^\d{4}-\d{2}-\d{2}$/.test(on)) {
+			asked[id] = (asked[id] ?? 0) + 1;
+			delete preInflight[id];
+			inflightPromises.delete(id);
+			return;
+		}
+		const n = (asked[id] = (asked[id] ?? 0) + 1);
+		preInflight[id] = n;
+		const p = (async () => {
+			try {
+				const r = await get<PreGroupingHint>(`/api/groups/${g.id}/tax-group/pre-grouping?company=${id}${on ? `&joined_on=${on}` : ''}`);
+				if (asked[id] !== n || !setup || g !== group || !members.includes(id)) return;
+				pre[id] = r;
+				preFor[id] = on;
+				delete preFailed[id];
+				if (!fill) return;
+				// The figure offered fills the field until the user types another; a day with none offered empties it again.
+				const typed = draft.pre_grouping_losses[id]?.trim() ?? '';
+				if (!typed || (id in autoFilled && typed === autoFilled[id].value)) {
+					const next = r.amount ?? '';
+					draft.pre_grouping_losses[id] = next;
+					autoFilled[id] = { value: next, on };
+				}
+			} catch {
+				if (asked[id] !== n || !setup || g !== group || !members.includes(id)) return;
+				// A failed refresh clears any stale autofill above and asks confirmation before saving without a figure.
+				if (fill) preFailed[id] = true;
+			} finally {
+				if (preInflight[id] === n) {
+					delete preInflight[id];
+					inflightPromises.delete(id);
+				}
+			}
+		})();
+		inflightPromises.set(id, p);
+		return p;
 	}
 	function refreshFounding() {
-		if (draft.effective_from && !/^\d{4}-\d{2}-\d{2}$/.test(draft.effective_from)) return;
 		for (const id of members) {
-			if (!draft.joined_on[id]) prefill(id, !group?.tax_group);
+			if (!draft.joined_on[id]) void prefill(id, !group?.tax_group);
 		}
 	}
 	const foundingCeased = $derived(members.some((c) => !!pre[c]?.ceased_pre_grouping));
@@ -172,12 +216,17 @@
 			draft.joined_on[id] = '';
 			draft.ownership[id] = '';
 			draft.pre_grouping_losses[id] = '';
-			prefill(id);
+			void prefill(id);
 		} else {
+			asked[id] = (asked[id] ?? 0) + 1;
 			delete draft.joined_on[id];
 			delete draft.ownership[id];
 			delete draft.pre_grouping_losses[id];
 			delete pre[id];
+			delete preFor[id];
+			delete preInflight[id];
+			delete preFailed[id];
+			inflightPromises.delete(id);
 			delete autoFilled[id];
 		}
 	}
@@ -187,28 +236,41 @@
 			.map(([k, v]) => `${companyName(members[Number(k.split('.')[1])] ?? '')}: ${tc('v', v)}`)
 	);
 	async function save() {
-		if (!group) return;
-		errs = {};
-		const clean = (m: Record<string, string>) =>
-			Object.fromEntries(
-				Object.entries(m)
-					.filter(([, v]) => v?.trim())
-					.map(([id, v]) => [id, decimalInput(v).trim()])
-			);
-		const body = {
-			parent: draft.parent,
-			effective_from: draft.effective_from,
-			effective_to: draft.effective_to || null,
-			joined_on: Object.fromEntries(subsidiaries.filter((c) => added.includes(c) || draft.joined_on[c]).map((c) => [c, draft.joined_on[c]])),
-			ownership: clean(draft.ownership),
-			pre_grouping_losses: clean(draft.pre_grouping_losses),
-			realisation: election.option
-				? { ...election, from: election.from || draft.effective_from, accounts: election.accounts.split(/[\s,،]+/u).filter(Boolean) }
-				: null,
-			revision: group.revision
-		};
-		const had = hasTg;
+		if (!group || saving) return;
+		saving = true;
 		try {
+			while (inflightPromises.size > 0) {
+				await Promise.all([...inflightPromises.values()]);
+			}
+			if (!setup || !group) return;
+			const unresolved = members.some((id) => preFailed[id] && !draft.pre_grouping_losses[id]?.trim());
+			if (
+				unresolved &&
+				!(await ask({ title: t('tg.pre_grouping_failed_title'), body: t('tg.pre_grouping_failed_body'), confirm: t('tg.save') }))
+			) {
+				return;
+			}
+			if (!setup || !group) return;
+			errs = {};
+			const clean = (m: Record<string, string>) =>
+				Object.fromEntries(
+					Object.entries(m)
+						.filter(([, v]) => v?.trim())
+						.map(([id, v]) => [id, decimalInput(v).trim()])
+				);
+			const body = {
+				parent: draft.parent,
+				effective_from: draft.effective_from,
+				effective_to: draft.effective_to || null,
+				joined_on: Object.fromEntries(subsidiaries.filter((c) => added.includes(c) || draft.joined_on[c]).map((c) => [c, draft.joined_on[c]])),
+				ownership: clean(draft.ownership),
+				pre_grouping_losses: clean(draft.pre_grouping_losses),
+				realisation: election.option
+					? { ...election, from: election.from || draft.effective_from, accounts: election.accounts.split(/[\s,،]+/u).filter(Boolean) }
+					: null,
+				revision: group.revision
+			};
+			const had = hasTg;
 			await put(`/api/groups/${group.id}/tax-group`, body);
 			toast(t('tg.saved'));
 			setup = false;
@@ -219,10 +281,12 @@
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
 			// Why a figure is asked for, under its field.
-			for (const k of keys) if (k.startsWith('tax_group.pre_grouping_losses.')) prefill(k.split('.')[2]);
+			for (const k of keys) if (k.startsWith('tax_group.pre_grouping_losses.')) void prefill(k.split('.')[2]);
 			step = keys.some((k) => k.includes('ownership') || k.includes('pre_grouping') || k.includes('joined_on') || k.startsWith('companies')) ? 1 : keys.some((k) => k.includes('effective') || k.startsWith('realisation.')) ? 2 : 0;
 			if (e instanceof ApiError && e.error === 'group_changed') setup = false;
 			refused(e);
+		} finally {
+			saving = false;
 		}
 	}
 	async function remove() {
@@ -479,7 +543,7 @@
 							<p class="small muted">{t('tg.pre_grouping_hint')}</p>
 							<div class="grid c2">
 								{#each members as c (c)}
-									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional={!needsFigure(c)} hint={preHint(c)} error={errs[`tax_group.pre_grouping_losses.${c}`]} />
+									<Field id="tg-pre-{c}" label={t('tg.pre_grouping', { name: companyName(c) })} bind:value={draft.pre_grouping_losses[c]} inputmode="decimal" dir="ltr" optional={!needsFigure(c)} hint={preHint(c)} error={errs[`tax_group.pre_grouping_losses.${c}`]} oninput={() => { delete preFailed[c]; }} />
 								{/each}
 							</div>
 						{:else}
@@ -509,7 +573,7 @@
 							{#if step < steps.length - 1}
 								<button class="btn primary" onclick={() => step++}>{t('tg.next')}</button>
 							{:else}
-								<button class="btn primary" onclick={save}>{t('tg.save')}</button>
+								<button class="btn primary" onclick={save} disabled={preBusy || saving}>{t('tg.save')}</button>
 							{/if}
 						</div>
 					{/if}
