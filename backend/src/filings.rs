@@ -4662,12 +4662,17 @@ async fn put_settings(
         first_start.zip(first_end)
     };
     let mut changes = old.as_ref().map(|o| o.ct_transitions.clone()).unwrap_or_default();
-    let saved: Vec<(Date, Date)> = sqlx::query_as(
+    let mut saved: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start,period_end FROM filings WHERE company_id=$1 AND kind='ct' ORDER BY period_start",
     )
     .bind(ctx.id)
     .fetch_all(&mut *tx)
     .await?;
+    for g in crate::tax_group::memberships(&st, &ctx).await? {
+        saved.extend(g.filed_intervals());
+    }
+    saved.sort();
+    saved.dedup();
     let shifted = old.as_ref().is_some_and(|o| o.ct_year_end_month != req.ct_year_end_month);
     if let Some((start, end)) = change_start.zip(change_end) {
         if !shifted

@@ -148,7 +148,8 @@ fn trim_history(tg: &mut TaxGroup) {
         let mut next = Vec::with_capacity(list.len());
         let pre = tg.stay_pre_grouping.get_mut(cid);
         let own = tg.stay_ownership.get_mut(cid);
-        let (mut next_pre, mut next_own) = (BTreeMap::new(), BTreeMap::new());
+        let ord = tg.stay_orders.get_mut(cid);
+        let (mut next_pre, mut next_own, mut next_ord) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (s_orig, e) in list.drain(..) {
             let Some((mut s, mut e)) = v::parse_date(&s_orig).zip(v::parse_date(&e)) else { continue };
             if let Some(f) = from {
@@ -167,7 +168,10 @@ fn trim_history(tg: &mut TaxGroup) {
                     next_pre.insert(s_new.clone(), val);
                 }
                 if let Some(val) = own.as_ref().and_then(|m| m.get(&s_orig).copied()) {
-                    next_own.insert(s_new, val);
+                    next_own.insert(s_new.clone(), val);
+                }
+                if let Some(val) = ord.as_ref().and_then(|m| m.get(&s_orig).cloned()) {
+                    next_ord.insert(s_new, val);
                 }
             }
         }
@@ -183,6 +187,9 @@ fn trim_history(tg: &mut TaxGroup) {
         if let Some(m) = own {
             *m = next_own;
         }
+        if let Some(m) = ord {
+            *m = next_ord;
+        }
     }
     tg.stays.retain(|_, list| !list.is_empty());
     tg.stay_pre_grouping.retain(|cid, m| {
@@ -196,18 +203,44 @@ fn trim_history(tg: &mut TaxGroup) {
         false
     });
     tg.stay_ownership.retain(|cid, m| tg.stays.contains_key(cid) && !m.is_empty());
+    tg.stay_orders.retain(|cid, m| tg.stays.contains_key(cid) && !m.is_empty());
+    tg.exit_snapshots.retain(|s, _| tg.filed.iter().any(|f| f.start == *s));
+}
+
+/// Seeds initial allocation order from filed return lines (oldest first) merged with `current` so a member that
+/// departed before `member_order` was recorded keeps its historical priority (MD 301/2024 Art. 7(3)).
+fn seed_member_order(tg: &TaxGroup, current: &[Uuid]) -> Vec<Uuid> {
+    let mut order = Vec::new();
+    for f in &tg.filed {
+        for l in named(f.latest().2, current.iter().copied()) {
+            if !l.company.is_nil() && !order.contains(&l.company) {
+                order.push(l.company);
+            }
+        }
+    }
+    for &c in current {
+        if !order.contains(&c) {
+            order.push(c);
+        }
+    }
+    order
 }
 
 /// Keeps the first day in the group of each company of `before` that `after` no longer has: its own returns of the
 /// group's years stay the group's, whichever of them were marked filed. Where that stay had a return marked filed with
-/// the company, the completed stay `(since, until)`, its declared pre-grouping losses and its ownership percentage are
-/// also kept in `stays` / `stay_pre_grouping` / `stay_ownership`, and the historical allocation order is preserved in
-/// `member_order`. Where a member is removed after `effective_to` has already passed, its cessation membership is kept
-/// separately in `ceased_members` for [`Membership::ceased_pre_grouping`] without extending `stays`.
+/// the company, the completed stay `(since, until)`, its declared pre-grouping losses, ownership percentage and active
+/// member order are also kept in `stays` / `stay_pre_grouping` / `stay_ownership` / `stay_orders`, and the historical
+/// allocation order is preserved in `member_order`. Where a member is removed after `effective_to` has already passed,
+/// its cessation membership is kept separately in `ceased_members` for [`Membership::ceased_pre_grouping`] without
+/// extending `stays`.
 pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
     if tg.member_order.is_empty() {
-        tg.member_order = before.to_vec();
-    } else if tg.stays.is_empty() && tg.left.is_empty() && before.iter().all(|c| after.contains(c)) {
+        tg.member_order = seed_member_order(tg, before);
+    } else if tg.stays.is_empty()
+        && tg.left.is_empty()
+        && tg.filed.is_empty()
+        && before.iter().all(|c| after.contains(c))
+    {
         tg.member_order = after.to_vec();
     } else {
         for &c in before.iter().chain(after) {
@@ -227,8 +260,11 @@ pub(crate) fn keep_left(tg: &mut TaxGroup, before: &[Uuid], after: &[Uuid]) {
                 let declared = tg.pre_grouping_losses.get(c).copied().unwrap_or_default();
                 tg.stay_pre_grouping.entry(*c).or_default().insert(on.to_string(), declared);
             }
-            if recorded && let Some(&pct) = tg.ownership.get(c) {
-                tg.stay_ownership.entry(*c).or_default().insert(on.to_string(), pct);
+            if recorded {
+                if let Some(&pct) = tg.ownership.get(c) {
+                    tg.stay_ownership.entry(*c).or_default().insert(on.to_string(), pct);
+                }
+                tg.stay_orders.entry(*c).or_default().insert(on.to_string(), before.to_vec());
             }
             if ceased {
                 tg.ceased_members.insert(*c, on.to_string());
@@ -279,6 +315,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
     tg.stays.retain(|c, _| *c == company);
     tg.stay_pre_grouping.retain(|c, _| *c == company);
     tg.stay_ownership.retain(|c, _| *c == company);
+    tg.stay_orders.clear();
     tg.member_order.clear();
     tg.pre_grouping_losses.retain(|c, _| *c == company);
     (tg.realisation, tg.realisation_history) = Default::default();
@@ -287,9 +324,6 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
         let lost = f.result.lost_all();
         for l in &mut f.lines {
             l.pre_grouping_continuity.get_or_insert(!lost);
-            if l.pre_grouping_cap.is_none() {
-                l.pre_grouping_cap = Some(loss_room(&f.result, l));
-            }
         }
         (f.result, f.schedule) = Default::default();
         f.balances.retain(|c, _| *c == company);
@@ -298,9 +332,6 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
             let dlost = d.result.lost_all();
             for l in &mut d.lines {
                 l.pre_grouping_continuity.get_or_insert(!dlost);
-                if l.pre_grouping_cap.is_none() {
-                    l.pre_grouping_cap = Some(loss_room(&d.result, l));
-                }
             }
             d.result = Default::default();
             d.balances.retain(|c, _| *c == company);
@@ -312,6 +343,20 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
             }
         }
     }
+    // Project only this Subsidiary's own effective exit balances and revisit warnings, never group totals or ceilings.
+    tg.exit_snapshots.retain(|start, snap| {
+        if !tg.filed.iter().any(|f| f.start == *start) {
+            return false;
+        }
+        snap.pre_grouping.retain(|c, _| *c == company);
+        snap.member_losses_changed.retain(|c, _| *c == company);
+        snap.group_losses.clear();
+        snap.group_interest.clear();
+        snap.group_rd = Default::default();
+        snap.group_losses_changed.clear();
+        snap.group_interest_changed.clear();
+        !snap.pre_grouping.is_empty() || !snap.member_losses_changed.is_empty()
+    });
     g
 }
 
@@ -331,9 +376,22 @@ impl Membership {
             .filter(|f| named(f.latest().2, self.companies.iter().copied()).iter().any(|l| l.company == self.company))
     }
 
-    /// The company's Tax Period `start`..`end` is in one of its stays in the group ([`covering`]).
+    /// Any group return marked filed with the company overlaps `start..=end`.
+    fn overlaps_filed(&self, start: Date, end: Date) -> bool {
+        self.filed().any(|f| {
+            v::parse_date(&f.start).zip(v::parse_date(&f.end)).is_some_and(|(fs, fe)| fs <= end && start <= fe)
+        })
+    }
+
+    /// Frozen group filing intervals `(start, end)` that included this company.
+    pub(crate) fn filed_intervals(&self) -> Vec<(Date, Date)> {
+        self.filed().filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end))).collect()
+    }
+
+    /// The company's Tax Period `start`..`end` is in one of its stays in the group, or overlaps a return marked filed
+    /// with it ([`covering`]).
     fn in_stay(&self, start: Date, end: Date) -> bool {
-        self.tg.stay_of(self.company, &self.companies, start, end).is_some()
+        self.tg.stay_of(self.company, &self.companies, start, end).is_some() || self.overlaps_filed(start, end)
     }
 
     /// The group return for the period starting `start` is marked filed with the company in it.
@@ -458,10 +516,7 @@ impl Membership {
                     .filter(|c| *c != self.tg.parent && self.tg.since(*c).is_some_and(|s| s <= until))
                     .collect();
                 for (&c, on_str) in &self.tg.ceased_members {
-                    if c != self.tg.parent
-                        && !out.contains(&c)
-                        && v::parse_date(on_str).is_some_and(|s| s <= until)
-                    {
+                    if c != self.tg.parent && !out.contains(&c) && v::parse_date(on_str).is_some_and(|s| s <= until) {
                         out.push(c);
                     }
                 }
@@ -555,10 +610,18 @@ pub struct TaxGroup {
     /// the app only).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub stay_ownership: BTreeMap<Uuid, BTreeMap<String, Decimal>>,
+    /// Member allocation order active when a completed stay ended: member → `{ stay_start → [members...] }`
+    /// ([`keep_left`]; set by the app only; cleared in Subsidiary copies).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stay_orders: BTreeMap<Uuid, BTreeMap<String, Vec<Uuid>>>,
     /// Historical member order used to preserve pre-grouping loss allocation priority across departures (MD 301/2024
     /// Art. 7(3); set by the app only).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub member_order: Vec<Uuid>,
+    /// Pre-computed effective exit state per filed period (`period_start → ExitSnapshot`), maintained in the Parent's
+    /// complete record and projected per Subsidiary in [`kept_by`] (CT Law Arts. 37, 42; MD 301/2024 Art. 7).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub exit_snapshots: BTreeMap<String, ExitSnapshot>,
     /// Member → its unused Tax Losses from before it joined, as declared (Art. 42(3)).
     pub pre_grouping_losses: BTreeMap<Uuid, Decimal>,
     /// The Tax Group's own Art. 20(3) election, distinct from every member's prior decision.
@@ -637,8 +700,12 @@ impl TaxGroup {
         {
             let extra_since = match self.left.get(&id) {
                 Some(on) => v::parse_date(on).map(|d| d.max(from)),
-                None if !out.is_empty() => None,
-                None if id == self.parent || self.ownership.contains_key(&id) => self.since(id).map(|d| d.max(from)),
+                None if id == self.parent || self.ownership.contains_key(&id) => {
+                    self.since(id).map(|d| d.max(from)).filter(|since| {
+                        out.iter().all(|(_, oe)| oe.is_some_and(|e| e < *since))
+                            && self.filed.iter().filter(filed_with_id).any(|f| v::parse_date(&f.start) >= Some(*since))
+                    })
+                }
                 None => None,
             };
             if let Some(since) = extra_since
@@ -706,7 +773,11 @@ impl TaxGroup {
             let single_stay_matches = !self.left.contains_key(&id)
                 && self.recorded_stays(id).len() == 1
                 && self.recorded_stays(id)[0].0 == stay_start;
-            if left_matches || single_stay_matches {
+            let restored_latest_matches = !self.left.contains_key(&id)
+                && (id == self.parent || self.ownership.contains_key(&id))
+                && self.since(id).map(|d| from.map_or(d, |f| d.max(f))) == Some(stay_start)
+                && self.recorded_stays(id).iter().all(|(_, e)| *e < stay_start);
+            if left_matches || single_stay_matches || restored_latest_matches {
                 return self.pre_grouping_losses.get(&id).copied();
             }
         }
@@ -736,6 +807,91 @@ impl TaxGroup {
             .collect()
     }
 
+    /// Pure chronological exit walk across filed returns within `since..=until`, used as a fallback when
+    /// `exit_snapshots` has not been populated by the Parent's full computation.
+    fn walk_exit_pure(&self, companies: &[Uuid], since: Date, until: Date) -> Option<ExitWalk> {
+        let filings: Vec<&GroupFiling> = self
+            .filed
+            .iter()
+            .filter(|f| {
+                v::parse_date(&f.start).is_some_and(|s| s >= since) && v::parse_date(&f.end).is_some_and(|e| e <= until)
+            })
+            .collect();
+        if filings.is_empty() {
+            return None;
+        }
+        let mut walk = ExitWalk::default();
+        let Some(s_idx) = filings.iter().position(|f| !f.disclosures.is_empty()) else {
+            walk.seed_from_filing(filings.last().expect("non-empty"), companies);
+            return Some(walk);
+        };
+        walk.seed_from_filing(filings[s_idx], companies);
+        let mut prev = filings[s_idx];
+        for (offset, f) in filings[s_idx + 1..].iter().enumerate() {
+            let idx = s_idx + 1 + offset;
+            if incorporates_all(f, &filings[..idx]) && walk.is_clean() {
+                walk.seed_from_filing(f, companies);
+                prev = f;
+                continue;
+            }
+            let prev_end = v::parse_date(&prev.end);
+            let gap = prev_end.and_then(Date::next_day) != v::parse_date(&f.start);
+            if gap {
+                let prev_count = f.incorporated_disclosures().get(&prev.start).copied().unwrap_or(0);
+                let (prev_base_r, prev_base_bal, _) = prev.at(prev_count);
+                let orig_lines = named(&f.lines, companies.iter().copied());
+                let latest_lines = named(f.latest().2, companies.iter().copied());
+                for line in &latest_lines {
+                    let prev_orig = prev_base_bal.get(&line.company).copied().unwrap_or_default();
+                    let f_opened = orig_lines
+                        .iter()
+                        .find(|l| l.company == line.company)
+                        .map_or(line.pre_grouping_available, |l| l.pre_grouping_available);
+                    let bal = walk.pre_bal.entry(line.company).or_insert(prev_orig);
+                    if *bal == prev_orig {
+                        *bal = f_opened;
+                    } else {
+                        let consumed_in_gap = (prev_orig - f_opened).max(Decimal::ZERO);
+                        *bal = round2((*bal - consumed_in_gap).max(Decimal::ZERO));
+                        push_unique(walk.member_changed.entry(line.company).or_default(), &f.start);
+                        push_unique(&mut walk.group_losses_changed, &f.start);
+                    }
+                }
+                if let Some(end) = v::parse_date(&f.end) {
+                    let prev_orig_pool = &prev_base_r.losses_after;
+                    let f_opened_pool = corporate_tax::brought_in(&f.result, end);
+                    if walk.pool == *prev_orig_pool {
+                        walk.pool = f_opened_pool;
+                    } else {
+                        let orig_sum: Decimal = prev_orig_pool.iter().map(|b| b.amount).sum();
+                        let kept_sum: Decimal = f_opened_pool
+                            .iter()
+                            .filter(|b| prev_end.is_some_and(|pe| b.origin_end <= pe))
+                            .map(|b| b.amount)
+                            .sum();
+                        deduct_pool_fifo(&mut walk.pool, (orig_sum - kept_sum).max(Decimal::ZERO));
+                        walk.pool
+                            .extend(f_opened_pool.into_iter().filter(|b| prev_end.is_some_and(|pe| b.origin_end > pe)));
+                        push_unique(&mut walk.group_losses_changed, &f.start);
+                    }
+                    if walk.interest == prev_base_r.interest_after {
+                        if let Some(inp) = &f.result.interest_inputs {
+                            walk.interest = inp.brought_in.clone();
+                        }
+                    } else {
+                        push_unique(&mut walk.group_interest_changed, &f.start);
+                    }
+                    if walk.rd == prev_base_r.rd_after {
+                        walk.rd = f.result.rd_after.clone();
+                    }
+                }
+            }
+            walk.step_filed(f, companies);
+            prev = f;
+        }
+        Some(walk)
+    }
+
     /// Effective unused pre-grouping Tax Losses of `company` at the end of its stay `since..=until`, propagating any
     /// voluntary disclosure on an earlier filed return of that stay through subsequent filed returns' usage, required
     /// absorption, continuity answers and intervening unfiled periods (CT Law Arts. 37, 42; MD 301/2024 Arts. 7-8).
@@ -748,52 +904,20 @@ impl TaxGroup {
         until: Date,
     ) -> Option<(Decimal, Vec<String>)> {
         let filings = self.stay_filings(company, companies, since, until);
-        if filings.is_empty() {
-            return None;
+        let last = *filings.last()?;
+        if let Some(snap) = self.exit_snapshots.get(&last.start)
+            && let Some(&bal) = snap.pre_grouping.get(&company)
+        {
+            let changed = snap.member_losses_changed.get(&company).cloned().unwrap_or_default();
+            return Some((bal, changed));
         }
-        let s_idx = filings.iter().position(|f| !f.disclosures.is_empty()).unwrap_or(filings.len() - 1);
-        let mut bal = filings[s_idx].latest().1.get(&company).copied().unwrap_or_default();
-        let mut prev = filings[s_idx];
-        let mut changed = Vec::new();
-        for f in &filings[s_idx + 1..] {
-            let (r, _, latest_lines) = f.latest();
-            let orig_line = named(&f.lines, companies.iter().copied()).into_iter().find(|l| l.company == company);
-            let Some(line) = named(latest_lines, companies.iter().copied()).into_iter().find(|l| l.company == company)
-            else {
-                prev = f;
-                continue;
-            };
-            let gap = v::parse_date(&prev.end).and_then(Date::next_day) != v::parse_date(&f.start);
-            if gap {
-                let prev_orig = prev.balances.get(&company).copied().unwrap_or_default();
-                let f_opened = orig_line.as_ref().map_or(line.pre_grouping_available, |l| l.pre_grouping_available);
-                if bal == prev_orig {
-                    bal = f_opened;
-                } else {
-                    let consumed_in_gap = (prev_orig - f_opened).max(Decimal::ZERO);
-                    bal = round2((bal - consumed_in_gap).max(Decimal::ZERO));
-                    changed.push(f.start.clone());
-                }
-            }
-            let legacy_lost = r.lost_all();
-            if line.pre_grouping_continuity.unwrap_or(!legacy_lost) {
-                let cap = if r.taxable_person {
-                    loss_room(r, &line)
-                } else {
-                    line.pre_grouping_cap.unwrap_or_else(|| line.loss_ceiling())
-                };
-                let required = if r.sbr_applied { Decimal::ZERO } else { round2(bal.min(cap)) };
-                let fits = line.pre_grouping_used <= bal && line.pre_grouping_used >= required;
-                if !fits && !changed.contains(&f.start) {
-                    changed.push(f.start.clone());
-                }
-                let consumed = line.pre_grouping_used.max(required);
-                bal = round2((bal - consumed).max(Decimal::ZERO));
-            } else {
-                bal = Decimal::ZERO;
-            }
-            prev = f;
-        }
+        let walk = self.walk_exit_pure(companies, since, until)?;
+        let bal = walk
+            .pre_bal
+            .get(&company)
+            .copied()
+            .unwrap_or_else(|| last.latest().1.get(&company).copied().unwrap_or_default());
+        let changed = walk.member_changed.get(&company).cloned().unwrap_or_default();
         Some((bal, changed))
     }
 
@@ -803,7 +927,7 @@ impl TaxGroup {
 
     /// Effective group-level Tax Losses, disallowed interest and R&D credits at the end of `since..=until` (for the
     /// Parent on cessation, Art. 42(7)(a)), propagating any voluntary disclosure through subsequent filed returns and
-    /// accounting for intervening unfiled periods and required loss absorption.
+    /// accounting for intervening unfiled periods and shared 75% required loss absorption.
     #[allow(clippy::type_complexity)]
     fn effective_group_carry_checked(
         &self,
@@ -812,63 +936,18 @@ impl TaxGroup {
         until: Date,
     ) -> Option<(Vec<LossBlock>, Vec<InterestBlock>, corporate_tax::RdCarry, Vec<String>, Vec<String>)> {
         let filings = self.stay_filings(self.parent, companies, since, until);
-        if filings.is_empty() {
-            return None;
+        let last = *filings.last()?;
+        if let Some(snap) = self.exit_snapshots.get(&last.start) {
+            return Some((
+                snap.group_losses.clone(),
+                snap.group_interest.clone(),
+                snap.group_rd.clone(),
+                snap.group_losses_changed.clone(),
+                snap.group_interest_changed.clone(),
+            ));
         }
-        let s_idx = filings.iter().position(|f| !f.disclosures.is_empty()).unwrap_or(filings.len() - 1);
-        let (r, _, _) = filings[s_idx].latest();
-        let (mut pool, mut interest, mut rd) = (r.losses_after.clone(), r.interest_after.clone(), r.rd_after.clone());
-        let mut prev = filings[s_idx];
-        let (mut losses_changed, mut interest_changed) = (Vec::new(), Vec::new());
-        for f in &filings[s_idx + 1..] {
-            let (r, _, _) = f.latest();
-            let Some(end) = v::parse_date(&f.end) else {
-                prev = f;
-                continue;
-            };
-            let prev_end = v::parse_date(&prev.end);
-            let gap = prev_end.and_then(Date::next_day) != v::parse_date(&f.start);
-            if gap {
-                let prev_orig_pool = &prev.result.losses_after;
-                let f_opened_pool = corporate_tax::brought_in(&f.result, end);
-                if pool == *prev_orig_pool {
-                    pool = f_opened_pool;
-                } else {
-                    let orig_sum: Decimal = prev_orig_pool.iter().map(|b| b.amount).sum();
-                    let kept_sum: Decimal = f_opened_pool
-                        .iter()
-                        .filter(|b| prev_end.is_some_and(|pe| b.origin_end <= pe))
-                        .map(|b| b.amount)
-                        .sum();
-                    deduct_pool_fifo(&mut pool, (orig_sum - kept_sum).max(Decimal::ZERO));
-                    pool.extend(f_opened_pool.into_iter().filter(|b| prev_end.is_some_and(|pe| b.origin_end > pe)));
-                    losses_changed.push(f.start.clone());
-                }
-                if interest == prev.result.interest_after {
-                    if let Some(inp) = &f.result.interest_inputs {
-                        interest = inp.brought_in.clone();
-                    }
-                } else {
-                    interest_changed.push(f.start.clone());
-                }
-            }
-            let (next_pool, loss_fits) = corporate_tax::losses_through_exit(r, &pool, end);
-            if !loss_fits && !losses_changed.contains(&f.start) {
-                losses_changed.push(f.start.clone());
-            }
-            let (next_int, int_fits) = corporate_tax::interest_through(r, &interest, end);
-            if !int_fits && !interest_changed.contains(&f.start) {
-                interest_changed.push(f.start.clone());
-            }
-            rd = if gap && rd == prev.result.rd_after {
-                r.rd_after.clone()
-            } else {
-                corporate_tax::rd_through(r, &rd, end)
-            };
-            (pool, interest) = (next_pool, next_int);
-            prev = f;
-        }
-        Some((pool, interest, rd, losses_changed, interest_changed))
+        let walk = self.walk_exit_pure(companies, since, until)?;
+        Some((walk.pool, walk.interest, walk.rd, walk.group_losses_changed, walk.group_interest_changed))
     }
 
     /// Companies not currently in `companies` whose recorded stay covers at least one period in `periods`, in
@@ -894,8 +973,9 @@ impl TaxGroup {
     }
 
     /// Orders `ids` participating in period `start..=end`: uses current `companies` order when every participant is in
-    /// its current stay, and preserves historical order (`member_order` → filed lines → `companies`) when any
-    /// participant is a former member or in an earlier stay (MD 301/2024 Art. 7(3)).
+    /// its current stay, and preserves historical per-stay order (exact filed return → `stay_orders` → closest filed
+    /// return → `member_order` → `companies`) when any participant is a former member or in an earlier stay
+    /// (MD 301/2024 Art. 7(3)).
     fn ordered_member_ids(&self, companies: &[Uuid], ids: &[Uuid], start: Date, end: Date) -> Vec<Uuid> {
         let from = v::parse_date(&self.effective_from);
         let all_current_stay = ids.iter().all(|id| {
@@ -906,9 +986,27 @@ impl TaxGroup {
         if all_current_stay {
             ref_order.extend_from_slice(companies);
         } else {
-            for &c in &self.member_order {
-                if !ref_order.contains(&c) {
-                    ref_order.push(c);
+            if let Some(exact) = self.filed.iter().find(|f| v::parse_date(&f.start) == Some(start)) {
+                for l in named(exact.latest().2, companies.iter().copied()) {
+                    if !l.company.is_nil() && !ref_order.contains(&l.company) {
+                        ref_order.push(l.company);
+                    }
+                }
+            }
+            if let Some(best_stay) = ids
+                .iter()
+                .filter_map(|id| {
+                    let (s, e) = self.recorded_stays(*id).into_iter().find(|(s, e)| *s <= start && end <= *e)?;
+                    let order = self.stay_orders.get(id)?.get(&s.to_string())?;
+                    let overlap = ids.iter().filter(|x| order.contains(x)).count();
+                    Some((overlap, std::cmp::Reverse(e), order))
+                })
+                .max_by_key(|(overlap, rev_e, _)| (*overlap, *rev_e))
+            {
+                for &c in best_stay.2 {
+                    if !ref_order.contains(&c) {
+                        ref_order.push(c);
+                    }
                 }
             }
             if let Some(best) = self.filed.iter().max_by_key(|f| {
@@ -924,7 +1022,7 @@ impl TaxGroup {
                     }
                 }
             }
-            for &c in companies {
+            for &c in self.member_order.iter().chain(companies) {
                 if !ref_order.contains(&c) {
                     ref_order.push(c);
                 }
@@ -933,6 +1031,157 @@ impl TaxGroup {
         let mut out = ids.to_vec();
         out.sort_by_key(|id| ref_order.iter().position(|c| c == id).unwrap_or(usize::MAX));
         out
+    }
+}
+
+/// Pre-computed effective exit state after a filed group period, computed in the Parent's complete record and projected
+/// per Subsidiary in [`kept_by`] so Subsidiary backups never receive group totals or other members' figures.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ExitSnapshot {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_grouping: BTreeMap<Uuid, Decimal>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_losses_changed: BTreeMap<Uuid, Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_losses: Vec<LossBlock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_interest: Vec<InterestBlock>,
+    #[serde(skip_serializing_if = "corporate_tax::RdCarry::is_empty")]
+    pub group_rd: corporate_tax::RdCarry,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_losses_changed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_interest_changed: Vec<String>,
+}
+
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+fn prior_disclosure_counts(tg: &TaxGroup, before: Date) -> BTreeMap<String, usize> {
+    tg.filed
+        .iter()
+        .filter(|f| v::parse_date(&f.end).is_some_and(|e| e < before) && !f.disclosures.is_empty())
+        .map(|f| (f.start.clone(), f.disclosures.len()))
+        .collect()
+}
+
+fn incorporates_all(f: &GroupFiling, earlier_filed: &[&GroupFiling]) -> bool {
+    let inc = f.incorporated_disclosures();
+    earlier_filed.iter().all(|e| e.disclosures.len() == inc.get(&e.start).copied().unwrap_or(0))
+}
+
+#[derive(Default)]
+struct ExitWalk {
+    pre_bal: BTreeMap<Uuid, Decimal>,
+    pool: Vec<LossBlock>,
+    interest: Vec<InterestBlock>,
+    rd: corporate_tax::RdCarry,
+    member_changed: BTreeMap<Uuid, Vec<String>>,
+    group_losses_changed: Vec<String>,
+    group_interest_changed: Vec<String>,
+}
+
+impl ExitWalk {
+    fn is_clean(&self) -> bool {
+        self.group_losses_changed.is_empty()
+            && self.group_interest_changed.is_empty()
+            && self.member_changed.values().all(Vec::is_empty)
+    }
+
+    fn seed_from_filing(&mut self, f: &GroupFiling, companies: &[Uuid]) {
+        let (r, bal, lines) = f.latest();
+        self.pre_bal.clear();
+        for l in named(lines, companies.iter().copied()) {
+            if !l.company.is_nil() {
+                self.pre_bal.insert(l.company, bal.get(&l.company).copied().unwrap_or_default());
+            }
+        }
+        self.pre_bal.extend(bal.iter().map(|(&id, &x)| (id, x)));
+        self.pool = r.losses_after.clone();
+        self.interest = r.interest_after.clone();
+        self.rd = r.rd_after.clone();
+        self.member_changed.clear();
+        self.group_losses_changed.clear();
+        self.group_interest_changed.clear();
+    }
+
+    fn step_filed(&mut self, f: &GroupFiling, companies: &[Uuid]) {
+        let (r, _, latest_lines) = f.latest();
+        let lines = named(latest_lines, companies.iter().copied());
+        let mut group_room = if r.taxable_person && !r.sbr_applied && r.income_before_losses > Decimal::ZERO {
+            Some(round2(r.income_before_losses * Decimal::new(75, 2)))
+        } else if r.taxable_person {
+            Some(Decimal::ZERO)
+        } else {
+            None
+        };
+        let mut eff_pre_used = Decimal::ZERO;
+        let legacy_lost = r.lost_all();
+        for line in &lines {
+            let bal = self.pre_bal.get(&line.company).copied().unwrap_or(line.pre_grouping_available);
+            if line.pre_grouping_continuity.unwrap_or(!legacy_lost) {
+                let cap = match group_room {
+                    Some(room) => round2(line.loss_ceiling().min(room)),
+                    None => line.loss_ceiling(),
+                };
+                let required = if r.sbr_applied { Decimal::ZERO } else { round2(bal.min(cap)) };
+                let fits = line.pre_grouping_used <= bal && line.pre_grouping_used >= required;
+                if !fits {
+                    push_unique(self.member_changed.entry(line.company).or_default(), &f.start);
+                    push_unique(&mut self.group_losses_changed, &f.start);
+                }
+                let consumed =
+                    if r.sbr_applied { Decimal::ZERO } else { line.pre_grouping_used.min(bal).max(required) };
+                eff_pre_used += consumed;
+                if let Some(room) = &mut group_room {
+                    *room = (*room - consumed).max(Decimal::ZERO);
+                }
+                self.pre_bal.insert(line.company, round2((bal - consumed).max(Decimal::ZERO)));
+            } else {
+                self.pre_bal.insert(line.company, Decimal::ZERO);
+            }
+        }
+        if let Some(end) = v::parse_date(&f.end) {
+            let (next_pool, loss_fits) = corporate_tax::losses_through_exit(r, &self.pool, end, eff_pre_used);
+            if !loss_fits {
+                push_unique(&mut self.group_losses_changed, &f.start);
+            }
+            let (next_int, int_fits) = corporate_tax::interest_through(r, &self.interest, end);
+            if !int_fits {
+                push_unique(&mut self.group_interest_changed, &f.start);
+            }
+            self.rd = corporate_tax::rd_through(r, &self.rd, end);
+            self.pool = next_pool;
+            self.interest = next_int;
+        }
+    }
+
+    fn snapshot(&self, lines: &[MemberOut]) -> ExitSnapshot {
+        let mut pre_grouping = BTreeMap::new();
+        let mut member_losses_changed = BTreeMap::new();
+        for l in lines {
+            if !l.company.is_nil() {
+                pre_grouping.insert(l.company, self.pre_bal.get(&l.company).copied().unwrap_or_default());
+                if let Some(ch) = self.member_changed.get(&l.company)
+                    && !ch.is_empty()
+                {
+                    member_losses_changed.insert(l.company, ch.clone());
+                }
+            }
+        }
+        ExitSnapshot {
+            pre_grouping,
+            member_losses_changed,
+            group_losses: self.pool.clone(),
+            group_interest: self.interest.clone(),
+            group_rd: self.rd.clone(),
+            group_losses_changed: self.group_losses_changed.clone(),
+            group_interest_changed: self.group_interest_changed.clone(),
+        }
     }
 }
 
@@ -952,6 +1201,9 @@ pub struct GroupFiling {
     /// The aggregated accounting schedule as filed (B117; `group_schedule`); none on groups filed before it existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Value>,
+    /// Earlier filed periods' disclosure counts already incorporated when this return was marked filed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_disclosures: BTreeMap<String, usize>,
     /// Its voluntary disclosures as submitted, oldest first; later periods replay from the last one (`latest`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disclosures: Vec<GroupDisclosure>,
@@ -963,6 +1215,22 @@ impl GroupFiling {
         match self.disclosures.last() {
             Some(d) => (&d.result, &d.balances, &d.lines),
             None => (&self.result, &self.balances, &self.lines),
+        }
+    }
+
+    /// The return's state after `count` disclosures (`0` = as originally filed).
+    fn at(&self, count: usize) -> (&corporate_tax::Result, &BTreeMap<Uuid, Decimal>, &[MemberOut]) {
+        match count.checked_sub(1).and_then(|i| self.disclosures.get(i)) {
+            Some(d) => (&d.result, &d.balances, &d.lines),
+            None => (&self.result, &self.balances, &self.lines),
+        }
+    }
+
+    /// Earlier filed periods' disclosure counts already incorporated into [`GroupFiling::latest`].
+    fn incorporated_disclosures(&self) -> &BTreeMap<String, usize> {
+        match self.disclosures.last() {
+            Some(d) => &d.prior_disclosures,
+            None => &self.prior_disclosures,
         }
     }
 }
@@ -992,6 +1260,9 @@ pub struct GroupDisclosure {
     pub result: corporate_tax::Result,
     pub balances: BTreeMap<Uuid, Decimal>,
     pub lines: Vec<MemberOut>,
+    /// Earlier filed periods' disclosure counts already incorporated when this disclosure was calculated.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_disclosures: BTreeMap<String, usize>,
 }
 
 /// What the app knows of a member for the Art. 40(1) conditions.
@@ -1221,23 +1492,8 @@ pub struct MemberOut {
     /// Older group filings used the parent answer for all members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_grouping_continuity: Option<bool>,
-    /// Member's statutory Art. 42(3) / MD 301/2024 Art. 7 pre-grouping loss absorption cap for this period (its own
-    /// attributable income capped by the group's remaining 75% room), kept so exit propagation after an earlier
-    /// disclosure knows the required absorption even on a Subsidiary's sealed copy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pre_grouping_cap: Option<Decimal>,
     pub pre_grouping_available: Decimal,
     pub pre_grouping_used: Decimal,
-}
-
-fn loss_room(r: &corporate_tax::Result, line: &MemberOut) -> Decimal {
-    if !r.taxable_person || r.sbr_applied || r.income_before_losses <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-    let group_room = round2(r.income_before_losses * Decimal::new(75, 2));
-    let other_used = (r.pre_grouping_used - line.pre_grouping_used).max(Decimal::ZERO);
-    let avail_room = (group_room - other_used).max(Decimal::ZERO);
-    round2(line.loss_ceiling().min(avail_room))
 }
 
 fn deduct_pool_fifo(pool: &mut Vec<LossBlock>, mut amount: Decimal) {
@@ -1282,9 +1538,6 @@ fn member_losses(r: &mut corporate_tax::Result, lines: &mut [MemberOut]) {
     for line in lines.iter_mut() {
         line.pre_grouping_used = round2(line.usable().min(left));
         left -= line.pre_grouping_used;
-    }
-    for line in lines.iter_mut() {
-        line.pre_grouping_cap = Some(loss_room(r, line));
     }
 }
 
@@ -1389,7 +1642,6 @@ pub fn compute(
                 contribution: standalone - f.add_backs.total() + kept - round2(m.eliminated_income)
                     + round2(m.eliminated_costs),
                 pre_grouping_continuity: Some(m.pre_grouping_continuity),
-                pre_grouping_cap: None,
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
             }
@@ -1536,7 +1788,7 @@ async fn pre_grouping(
                     || named(f.latest().2, mg.companies.iter().copied()).iter().any(|l| l.company == q.company))
         }) && let (Some(start), Some(end)) = (v::parse_date(&f.start), v::parse_date(&f.end))
         {
-            let since = mg.stay_start(end).unwrap_or(start);
+            let since = mg.tg.stay_of(q.company, &mg.companies, start, end).unwrap_or(start);
             let ended_parent =
                 q.company == mg.tg.parent && mg.tg.effective_to.as_deref().and_then(v::parse_date) == Some(end);
             let amount = if ended_parent {
@@ -1554,7 +1806,7 @@ async fn pre_grouping(
     let group = group.filter(|(_, end, _, _)| !stays.iter().any(|d| *d > *end && *d < on));
     let own = filings::ct_losses_left(&st, &m.ctx, on)
         .await?
-        .filter(|(p, _)| !stays.iter().any(|d| *d > p.end && *d < on))
+        .filter(|(p, _)| !stays.iter().any(|d| *d > p.end && *d < on) && covering(&views, p.start, p.end).is_none())
         .map(|(p, amount)| (p.start, p.end, amount, "own_return"));
     let latest = own.into_iter().chain(group).max_by_key(|x| x.1);
     let ceased = views.iter().find_map(|mg| mg.ceased_pre_grouping(on));
@@ -1658,9 +1910,11 @@ async fn put_tax_group(
         tg.stays = old.stays;
         tg.stay_pre_grouping = old.stay_pre_grouping;
         tg.stay_ownership = old.stay_ownership;
+        tg.stay_orders = old.stay_orders;
+        tg.exit_snapshots = old.exit_snapshots;
         tg.member_order = old.member_order;
         if tg.member_order.is_empty() {
-            tg.member_order = g.companies.clone();
+            tg.member_order = seed_member_order(&tg, &g.companies);
         }
         for &c in &companies {
             if !tg.member_order.contains(&c) {
@@ -1872,6 +2126,418 @@ struct Carry {
     changed: Vec<String>,
 }
 
+struct OpenEnv<'a> {
+    all_ms: Vec<&'a Member>,
+    parent: usize,
+    companies: &'a [Uuid],
+    settings: &'a filings::Settings,
+    tg: &'a TaxGroup,
+    elim_end: Date,
+    rd_projects: Vec<Vec<Uuid>>,
+    books: Vec<Books>,
+    postings: Vec<Vec<Posting>>,
+    trns: Vec<Option<String>>,
+    cached_elim: Option<(Vec<Option<Date>>, consolidation::Eliminations)>,
+    origins: HashMap<(Uuid, Date), Date>,
+}
+
+impl<'a> OpenEnv<'a> {
+    async fn load(
+        st: &AppState,
+        all_ms: Vec<&'a Member>,
+        parent: usize,
+        companies: &'a [Uuid],
+        settings: &'a filings::Settings,
+        tg: &'a TaxGroup,
+        elim_end: Date,
+    ) -> AppResult<Self> {
+        let mut rd_projects = Vec::with_capacity(all_ms.len());
+        let mut books = Vec::with_capacity(all_ms.len());
+        for m in &all_ms {
+            rd_projects.push(crate::projects::rd_project_ids(st, &m.ctx).await?);
+            books.push(Books::load(st, &m.ctx).await?);
+        }
+        let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
+        let trns: Vec<Option<String>> = all_ms.iter().map(|m| m.trn.clone()).collect();
+        Ok(Self {
+            all_ms,
+            parent,
+            companies,
+            settings,
+            tg,
+            elim_end,
+            rd_projects,
+            books,
+            postings,
+            trns,
+            cached_elim: None,
+            origins: HashMap::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compute_open(
+        &mut self,
+        st: &AppState,
+        p: Period,
+        late: bool,
+        want_mismatches: bool,
+        pool: &[LossBlock],
+        prior: &[PriorPeriod],
+        interest: &[InterestBlock],
+        rd: &corporate_tax::RdCarry,
+        balances: &BTreeMap<Uuid, Decimal>,
+    ) -> AppResult<(corporate_tax::Result, Vec<MemberOut>, Vec<consolidation::Mismatch>)> {
+        let stays_now: Vec<Option<Date>> =
+            self.all_ms.iter().map(|m| self.tg.stay_of(m.id, self.companies, p.start, p.end)).collect();
+        // Every active member of an open period must have a known opening balance provenance (from its stay declaration
+        // or a preceding computation/filing that included it).
+        for (m, stay_start) in self.all_ms.iter().zip(&stays_now) {
+            if stay_start.is_some() && !balances.contains_key(&m.id) {
+                return Err(AppError::conflict(
+                    "tax_group_incomplete",
+                    "An earlier filed period omitted a member of this stay, so its opening pre-grouping loss balance cannot be determined",
+                ));
+            }
+        }
+        // Build eliminations strictly from the companies participating in `p`, never passing `None` for a non-member
+        // (`None` in `consolidation::eliminations` means "no lower date bound" for consolidated group statements).
+        let active_idx: Vec<usize> = (0..self.all_ms.len()).filter(|&k| stays_now[k].is_some()).collect();
+        if self.cached_elim.as_ref().is_none_or(|(s, _)| s != &stays_now) {
+            let active_books: Vec<_> = active_idx.iter().map(|&k| (&self.all_ms[k].ctx, &self.books[k])).collect();
+            let active_trns: Vec<Option<String>> = active_idx.iter().map(|&k| self.trns[k].clone()).collect();
+            let active_since: Vec<Option<Date>> = active_idx.iter().map(|&k| stays_now[k]).collect();
+            let raw = consolidation::eliminations(
+                st,
+                &active_books,
+                &active_trns,
+                Basis::Accrual,
+                &active_since,
+                self.elim_end,
+            )
+            .await?;
+            let mut links = vec![HashMap::new(); self.all_ms.len()];
+            let mut stock = vec![Vec::new(); self.all_ms.len()];
+            for (ai, &orig_i) in active_idx.iter().enumerate() {
+                links[orig_i] =
+                    raw.links[ai].iter().map(|(&doc_id, &(aj, is_sale))| (doc_id, (active_idx[aj], is_sale))).collect();
+                stock[orig_i] = raw.stock[ai].clone();
+            }
+            self.cached_elim = Some((stays_now.clone(), consolidation::Eliminations { links, stock }));
+        }
+        let group = &self.cached_elim.as_ref().expect("populated").1;
+        let active = |i: usize| stays_now[i].is_some();
+        let ic = &group.links;
+        let sides: Vec<Side> =
+            self.postings.iter().zip(ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
+        let election = self
+            .tg
+            .realisation_history
+            .iter()
+            .chain(self.tg.realisation.as_ref())
+            .rev()
+            .find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start));
+        if election.is_some_and(|r| r.option == "fair_value")
+            && self.all_ms.iter().enumerate().any(|(i, x)| active(i) && x.profile.bank_or_insurer)
+        {
+            return Err(AppError::conflict(
+                "bank_capital_only",
+                "A Tax Group with a bank or insurer must change or withdraw a fair value election with FTA approval.",
+            ));
+        }
+        let active_ids: Vec<Uuid> = active_idx.iter().map(|&k| self.all_ms[k].id).collect();
+        let ordered_ids = self.tg.ordered_member_ids(self.companies, &active_ids, p.start, p.end);
+        let ordered_indices: Vec<usize> =
+            ordered_ids.iter().filter_map(|id| self.all_ms.iter().position(|m| m.id == *id)).collect();
+        let mut inputs = Vec::with_capacity(ordered_indices.len());
+        let kind = |code: &str| self.books[self.parent].account(code).kind;
+        let elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
+        let group_from = v::parse_date(&self.tg.effective_from);
+        let mut continuity = true;
+        for i in ordered_indices {
+            let m = self.all_ms[i];
+            let Some(stay_start) = stays_now[i] else {
+                continue;
+            };
+            let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
+            if m.profile.connected_limit_exempt() {
+                adj.remove("connected_excess"); // Art. 36(6)
+            }
+            // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
+            let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
+            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1)] {
+                if !amount.is_zero() {
+                    adj.insert(key.into(), amount);
+                }
+            }
+            if i == self.parent {
+                continuity = choices.loss_continuity.unwrap_or(true);
+            }
+            // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
+            let mut profile = m.profile.clone();
+            profile.realisation = election.cloned();
+            profile.realisation_history.clear();
+            let other_holdings: Vec<_> = self
+                .all_ms
+                .iter()
+                .enumerate()
+                .filter(|(k, other)| active(*k) && other.id != m.id)
+                .flat_map(|(_, other)| &other.profile.participations)
+                .filter(|x| x.issuer_ref.is_some())
+                .collect();
+            let (mut input, _) = corporate_tax::period_input(
+                &self.books[i],
+                &profile,
+                &other_holdings,
+                p.start,
+                p.end,
+                false,
+                &choices,
+                &adj,
+                false,
+                vec![],
+                vec![],
+                vec![],
+            );
+            // The group and each member use external interest only. Netting the
+            // two sides is insufficient when allocating a cap or excluding a bank.
+            let internal: Vec<_> = self.postings[i]
+                .iter()
+                .filter(|x| {
+                    x.date >= p.start && x.date <= p.end && x.source_id.is_some_and(|id| ic[i].contains_key(&id))
+                })
+                .cloned()
+                .collect();
+            if !internal.is_empty() {
+                let pl = self.books[i].pl(&internal, p.start, p.end, Basis::Accrual);
+                let (expense, income) = corporate_tax::interest(&self.books[i], &pl, &m.profile.interest_accounts);
+                input.accrual.interest_expense -= expense;
+                input.accrual.interest_income -= income;
+                input.accrual.net_interest -= expense - income;
+                let codes = self.books[i].depreciation_codes();
+                input.accrual.depreciation -=
+                    pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
+            }
+            if let Some(claim) = &mut input.rd {
+                claim.projects.retain(|x| self.rd_projects[i].contains(&x.project_id));
+            }
+            let pre_grouping = balances.get(&m.id).copied().unwrap_or_default();
+            // Test ownership continuity even when the opening balance is 0 if the member brought pre-grouping losses
+            // into this stay (a later disclosure of an earlier period could restore them; Art. 39, 42(5)).
+            let had_pre_grouping = pre_grouping > Decimal::ZERO
+                || self.tg.stay_declared(m.id, self.companies, stay_start).is_some_and(|d| d > Decimal::ZERO)
+                || self.tg.stay_filings(m.id, self.companies, stay_start, p.end).iter().any(|f| {
+                    f.latest().1.get(&m.id).is_some_and(|b| *b > Decimal::ZERO)
+                        || named(f.latest().2, self.companies.iter().copied())
+                            .iter()
+                            .any(|ln| ln.company == m.id && ln.pre_grouping_available > Decimal::ZERO)
+                });
+            let pre_grouping_continuity = if m.profile.listed {
+                true
+            } else if let Some(kept) = choices.loss_continuity {
+                kept
+            } else if had_pre_grouping && let Some(s) = &m.settings {
+                let since = match self.origins.get(&(m.id, stay_start)) {
+                    Some(&date) => date,
+                    None => {
+                        let date = filings::pre_grouping_since(st, &m.ctx, s, &m.profile, stay_start).await?;
+                        self.origins.insert((m.id, stay_start), date);
+                        date
+                    }
+                };
+                crate::registers::continuity_keeps(st, &m.ctx, &[since], p.end).await?[0].unwrap_or(true)
+            } else {
+                true
+            };
+            inputs.push(MemberIn {
+                company: m.id,
+                joined_on: Some(stay_start).filter(|&d| group_from.is_some_and(|f| d > f)),
+                figures: input.accrual,
+                eliminated_income: elim[i].0,
+                eliminated_costs: elim[i].1 + group.released(i, p.start, p.end),
+                eliminated_add_backs: corporate_tax::add_backs(
+                    &self.books[i].tax_summary(&self.postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
+                    &BTreeMap::new(),
+                )
+                .unrounded(),
+                foreign_tax: input.foreign_tax,
+                pre_grouping,
+                pre_grouping_continuity,
+                mne_member: m.profile.mne_member,
+                interest_excluded: m.profile.bank_or_insurer,
+                rd: input.rd,
+            });
+        }
+        if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
+            inputs.iter_mut().for_each(|m| m.rd = None);
+        }
+        let first = self.settings.ct_irregular(p.start);
+        let (r, lines) = compute(
+            p.start,
+            p.end,
+            first,
+            &inputs,
+            pool.to_vec(),
+            prior.to_vec(),
+            continuity,
+            interest.to_vec(),
+            rd.clone(),
+        )?;
+        let mismatches = if want_mismatches {
+            let (_, mut mismatches) = consolidation::matrix(&sides, kind, Some(p.start), p.end);
+            let pos: HashMap<usize, usize> = self
+                .all_ms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| lines.iter().position(|l| l.company == m.id).map(|k| (i, k)))
+                .collect();
+            for mm in &mut mismatches {
+                if let (Some(&s), Some(&b)) = (pos.get(&mm.seller), pos.get(&mm.buyer)) {
+                    (mm.seller, mm.buyer) = (s, b);
+                }
+            }
+            mismatches
+        } else {
+            Vec::new()
+        };
+        Ok((r, lines, mismatches))
+    }
+}
+
+/// Computes and stores chronological exit snapshots on `tg` whenever any filed return has a voluntary disclosure:
+/// walks all periods in member allocation order, computing any intervening unfiled periods between a disclosure and a
+/// later filed return from the members' books and applying one shared 75% ceiling per filed period (CT Law Arts. 37,
+/// 42; MD 301/2024 Art. 7). Each Subsidiary's sealed copy (`kept_by`) keeps only its own projected balances/warnings.
+async fn refresh_exit_snapshots(st: &AppState, auth: &Auth, l: &Loaded, tg: &mut TaxGroup) -> AppResult<()> {
+    if !tg.filed.iter().any(|f| !f.disclosures.is_empty()) {
+        tg.exit_snapshots.clear();
+        return Ok(());
+    }
+    let all = periods(&l.settings, tg)?;
+    let Some(first_disc_idx) = all.iter().position(|p| filed_at(tg, p).is_some_and(|f| !f.disclosures.is_empty()))
+    else {
+        tg.exit_snapshots.clear();
+        return Ok(());
+    };
+    let Some(last_filed_idx) = all.iter().rposition(|p| filed_at(tg, p).is_some()) else {
+        tg.exit_snapshots.clear();
+        return Ok(());
+    };
+    let mut needed_open: Vec<Period> = Vec::new();
+    let mut seen_filed: Vec<&GroupFiling> = Vec::new();
+    let mut pending_open: Vec<Period> = Vec::new();
+    let mut has_unresolved = false;
+    for (i, p) in all.iter().enumerate().take(last_filed_idx + 1) {
+        if let Some(f) = filed_at(tg, p) {
+            if i >= first_disc_idx {
+                if !incorporates_all(f, &seen_filed) || has_unresolved {
+                    needed_open.append(&mut pending_open);
+                    has_unresolved = true;
+                } else {
+                    pending_open.clear();
+                }
+            }
+            seen_filed.push(f);
+        } else if i > first_disc_idx {
+            pending_open.push(*p);
+        }
+    }
+    let mut transition_ids = l.g.companies.clone();
+    for id in tg.historical_members(&l.g.companies, &all[first_disc_idx..=last_filed_idx]) {
+        if !transition_ids.contains(&id) {
+            transition_ids.push(id);
+        }
+    }
+    let extra = if needed_open.is_empty() {
+        Vec::new()
+    } else {
+        load_historical(st, auth, &tg.historical_members(&l.g.companies, &needed_open)).await?
+    };
+    let mut open_env = if needed_open.is_empty() {
+        None
+    } else {
+        let all_ms: Vec<&Member> = l.ms.iter().chain(&extra).collect();
+        Some(OpenEnv::load(st, all_ms, l.parent, &l.g.companies, &l.settings, tg, all[last_filed_idx].end).await?)
+    };
+    let mut prior: Vec<PriorPeriod> = Vec::new();
+    let mut seen: Vec<&GroupFiling> = Vec::new();
+    for p in &all[..first_disc_idx] {
+        if let Some(f) = filed_at(tg, p) {
+            let r = f.latest().0;
+            if r.taxable_person {
+                prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
+            }
+            seen.push(f);
+        }
+    }
+    let mut walk = ExitWalk::default();
+    let mut walk_active = false;
+    let mut snapshots = BTreeMap::new();
+    for (i, p) in all.iter().enumerate().take(last_filed_idx + 1).skip(first_disc_idx) {
+        let is_open = filed_at(tg, p).is_none() && needed_open.contains(p);
+        for &id in &transition_ids {
+            let Some(stay_start) = tg.stay_of(id, &l.g.companies, p.start, p.end) else {
+                walk.pre_bal.remove(&id);
+                walk.member_changed.remove(&id);
+                continue;
+            };
+            let prev_stay = i.checked_sub(1).and_then(|j| tg.stay_of(id, &l.g.companies, all[j].start, all[j].end));
+            if stay_start == p.start || prev_stay != Some(stay_start) {
+                walk.member_changed.remove(&id);
+                match tg.stay_declared(id, &l.g.companies, stay_start) {
+                    Some(declared) => {
+                        walk.pre_bal.insert(id, declared);
+                    }
+                    None if is_open => {
+                        return Err(AppError::conflict(
+                            "tax_group_incomplete",
+                            "An earlier stay's pre-grouping losses were not recorded for a former or re-admitted member, so this historical period cannot be computed or marked filed",
+                        ));
+                    }
+                    None => {
+                        walk.pre_bal.remove(&id);
+                    }
+                }
+            }
+        }
+        if let Some(f) = filed_at(tg, p) {
+            let clean = !walk_active || (incorporates_all(f, &seen) && walk.is_clean());
+            if clean {
+                walk.seed_from_filing(f, &l.g.companies);
+                walk_active = true;
+            } else {
+                walk.step_filed(f, &l.g.companies);
+            }
+            let lines = named(f.latest().2, l.g.companies.iter().copied());
+            snapshots.insert(f.start.clone(), walk.snapshot(&lines));
+            if f.latest().0.taxable_person {
+                prior.push(PriorPeriod { start: p.start, end: p.end, revenue: f.latest().0.revenue });
+            }
+            seen.push(f);
+        } else if is_open && let Some(env) = &mut open_env {
+            let late = filings::today() > p.due;
+            let (r, lines, _) = env
+                .compute_open(st, *p, late, false, &walk.pool, &prior, &walk.interest, &walk.rd, &walk.pre_bal)
+                .await?;
+            walk.rd = r.rd_after.clone();
+            if r.taxable_person {
+                (walk.pool, walk.interest) = (r.losses_after.clone(), r.interest_after.clone());
+                for ln in &lines {
+                    let b = walk.pre_bal.entry(ln.company).or_default();
+                    *b = if ln.pre_grouping_continuity == Some(false) {
+                        Decimal::ZERO
+                    } else {
+                        (*b - ln.pre_grouping_used).max(Decimal::ZERO)
+                    };
+                }
+                prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
+            }
+        }
+    }
+    tg.exit_snapshots = snapshots;
+    Ok(())
+}
+
 /// Replays the group's periods up to `idx`: from the latest filed return before it (what it carried forward, as its last
 /// disclosure left it), or from an earlier filed one a disclosure corrected, so that correction passes through the
 /// returns after it; else from the group's first period, so no loss is dropped however old. A filed return keeps what it
@@ -1936,23 +2602,13 @@ async fn replay(
     } else {
         load_historical(st, auth, &tg.historical_members(&l.g.companies, &open_periods)).await?
     };
-    let all_ms: Vec<&Member> = l.ms.iter().chain(&extra).collect();
-    // Each member's pre-approved R&D Projects: a claim on another project counts for nobody.
-    let (mut rd_projects, mut books) = (Vec::new(), Vec::new());
-    if !open_periods.is_empty() {
-        for m in &all_ms {
-            rd_projects.push(crate::projects::rd_project_ids(st, &m.ctx).await?);
-            books.push(Books::load(st, &m.ctx).await?);
-        }
-    }
-    let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
-    let trns: Vec<Option<String>> = all_ms.iter().map(|m| m.trn.clone()).collect();
-    let members_books: Vec<_> = all_ms.iter().map(|m| &m.ctx).zip(&books).collect();
-    let mut cached_elim: Option<(Vec<Option<Date>>, consolidation::Eliminations)> = None;
-    let kind = |code: &str| books[l.parent].account(code).kind;
+    let mut open_env = if open_periods.is_empty() {
+        None
+    } else {
+        let all_ms: Vec<&Member> = l.ms.iter().chain(&extra).collect();
+        Some(OpenEnv::load(st, all_ms, l.parent, &l.g.companies, &l.settings, tg, all[idx].end).await?)
+    };
     let mut shown = None;
-    let mut origins: HashMap<(Uuid, Date), Date> = HashMap::new();
-    let group_from = v::parse_date(&tg.effective_from);
     for (i, p) in all.iter().enumerate().take(idx + 1).skip(from) {
         let is_open = i < until && filed(p).is_none();
         // A member starting a stay at `p` (whether first stay or re-admission) begins from the pre-grouping losses
@@ -2020,197 +2676,12 @@ async fn replay(
             }
             continue;
         }
-        let stays_now: Vec<Option<Date>> =
-            all_ms.iter().map(|m| tg.stay_of(m.id, &l.g.companies, p.start, p.end)).collect();
-        // Every active member of an open period must have a known opening balance provenance (from its stay declaration
-        // or a preceding computation/filing that included it).
-        for (m, stay_start) in all_ms.iter().zip(&stays_now) {
-            if stay_start.is_some() && !c.balances.contains_key(&m.id) {
-                return Err(AppError::conflict(
-                    "tax_group_incomplete",
-                    "An earlier filed period omitted a member of this stay, so its opening pre-grouping loss balance cannot be determined",
-                ));
-            }
-        }
-        // Build eliminations strictly from the companies participating in `p`, never passing `None` for a non-member
-        // (`None` in `consolidation::eliminations` means "no lower date bound" for consolidated group statements).
-        let active_idx: Vec<usize> = (0..all_ms.len()).filter(|&k| stays_now[k].is_some()).collect();
-        if cached_elim.as_ref().is_none_or(|(s, _)| s != &stays_now) {
-            let active_books: Vec<_> = active_idx.iter().map(|&k| members_books[k]).collect();
-            let active_trns: Vec<Option<String>> = active_idx.iter().map(|&k| trns[k].clone()).collect();
-            let active_since: Vec<Option<Date>> = active_idx.iter().map(|&k| stays_now[k]).collect();
-            let raw = consolidation::eliminations(
-                st,
-                &active_books,
-                &active_trns,
-                Basis::Accrual,
-                &active_since,
-                all[idx].end,
-            )
-            .await?;
-            let mut links = vec![HashMap::new(); all_ms.len()];
-            let mut stock = vec![Vec::new(); all_ms.len()];
-            for (ai, &orig_i) in active_idx.iter().enumerate() {
-                links[orig_i] =
-                    raw.links[ai].iter().map(|(&doc_id, &(aj, is_sale))| (doc_id, (active_idx[aj], is_sale))).collect();
-                stock[orig_i] = raw.stock[ai].clone();
-            }
-            cached_elim = Some((stays_now.clone(), consolidation::Eliminations { links, stock }));
-        }
-        let group = &cached_elim.as_ref().expect("populated").1;
-        let active = |i: usize| stays_now[i].is_some();
-        let ic = &group.links;
-        let sides: Vec<Side> = postings.iter().zip(ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
-        let election = tg
-            .realisation_history
-            .iter()
-            .chain(tg.realisation.as_ref())
-            .rev()
-            .find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start));
-        if election.is_some_and(|r| r.option == "fair_value")
-            && all_ms.iter().enumerate().any(|(i, x)| active(i) && x.profile.bank_or_insurer)
-        {
-            return Err(AppError::conflict(
-                "bank_capital_only",
-                "A Tax Group with a bank or insurer must change or withdraw a fair value election with FTA approval.",
-            ));
-        }
-        let active_ids: Vec<Uuid> = active_idx.iter().map(|&k| all_ms[k].id).collect();
-        let ordered_ids = tg.ordered_member_ids(&l.g.companies, &active_ids, p.start, p.end);
-        let ordered_indices: Vec<usize> =
-            ordered_ids.iter().filter_map(|id| all_ms.iter().position(|m| m.id == *id)).collect();
-        let mut inputs = Vec::with_capacity(ordered_indices.len());
-        let elim = consolidation::eliminated_pl(&sides, kind, p.start, p.end);
-        let mut continuity = true;
-        for i in ordered_indices {
-            let m = all_ms[i];
-            let Some(stay_start) = stays_now[i] else {
-                continue;
-            };
-            let (mut adj, choices) = filings::ct_choices(st, &m.ctx, p.start).await?;
-            if m.profile.connected_limit_exempt() {
-                adj.remove("connected_excess"); // Art. 36(6)
-            }
-            // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
-            let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
-            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1)] {
-                if !amount.is_zero() {
-                    adj.insert(key.into(), amount);
-                }
-            }
-            if i == l.parent {
-                continuity = choices.loss_continuity.unwrap_or(true);
-            }
-            // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
-            let mut profile = m.profile.clone();
-            profile.realisation = election.cloned();
-            profile.realisation_history.clear();
-            let other_holdings: Vec<_> = all_ms
-                .iter()
-                .enumerate()
-                .filter(|(k, other)| active(*k) && other.id != m.id)
-                .flat_map(|(_, other)| &other.profile.participations)
-                .filter(|x| x.issuer_ref.is_some())
-                .collect();
-            let (mut input, _) = corporate_tax::period_input(
-                &books[i],
-                &profile,
-                &other_holdings,
-                p.start,
-                p.end,
-                false,
-                &choices,
-                &adj,
-                false,
-                vec![],
-                vec![],
-                vec![],
-            );
-            // The group and each member use external interest only. Netting the
-            // two sides is insufficient when allocating a cap or excluding a bank.
-            let internal: Vec<_> = postings[i]
-                .iter()
-                .filter(|x| {
-                    x.date >= p.start && x.date <= p.end && x.source_id.is_some_and(|id| ic[i].contains_key(&id))
-                })
-                .cloned()
-                .collect();
-            if !internal.is_empty() {
-                let pl = books[i].pl(&internal, p.start, p.end, Basis::Accrual);
-                let (expense, income) = corporate_tax::interest(&books[i], &pl, &m.profile.interest_accounts);
-                input.accrual.interest_expense -= expense;
-                input.accrual.interest_income -= income;
-                input.accrual.net_interest -= expense - income;
-                let codes = books[i].depreciation_codes();
-                input.accrual.depreciation -=
-                    pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
-            }
-            if let Some(claim) = &mut input.rd {
-                claim.projects.retain(|x| rd_projects[i].contains(&x.project_id));
-            }
-            let pre_grouping = c.balances.get(&m.id).copied().unwrap_or_default();
-            // Test ownership continuity even when the opening balance is 0 if the member brought pre-grouping losses
-            // into this stay (a later disclosure of an earlier period could restore them; Art. 39, 42(5)).
-            let had_pre_grouping = pre_grouping > Decimal::ZERO
-                || tg.stay_declared(m.id, &l.g.companies, stay_start).is_some_and(|d| d > Decimal::ZERO)
-                || tg.stay_filings(m.id, &l.g.companies, stay_start, p.end).iter().any(|f| {
-                    f.latest().1.get(&m.id).is_some_and(|b| *b > Decimal::ZERO)
-                        || named(f.latest().2, l.g.companies.iter().copied())
-                            .iter()
-                            .any(|ln| ln.company == m.id && ln.pre_grouping_available > Decimal::ZERO)
-                });
-            let pre_grouping_continuity = if m.profile.listed {
-                true
-            } else if let Some(kept) = choices.loss_continuity {
-                kept
-            } else if had_pre_grouping && let Some(s) = &m.settings {
-                let since = match origins.get(&(m.id, stay_start)) {
-                    Some(&date) => date,
-                    None => {
-                        let date = filings::pre_grouping_since(st, &m.ctx, s, &m.profile, stay_start).await?;
-                        origins.insert((m.id, stay_start), date);
-                        date
-                    }
-                };
-                crate::registers::continuity_keeps(st, &m.ctx, &[since], p.end).await?[0].unwrap_or(true)
-            } else {
-                true
-            };
-            inputs.push(MemberIn {
-                company: m.id,
-                joined_on: Some(stay_start).filter(|&d| group_from.is_some_and(|f| d > f)),
-                figures: input.accrual,
-                eliminated_income: elim[i].0,
-                eliminated_costs: elim[i].1 + group.released(i, p.start, p.end),
-                eliminated_add_backs: corporate_tax::add_backs(
-                    &books[i].tax_summary(&postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
-                    &BTreeMap::new(),
-                )
-                .unrounded(),
-                foreign_tax: input.foreign_tax,
-                pre_grouping,
-                pre_grouping_continuity,
-                mne_member: m.profile.mne_member,
-                interest_excluded: m.profile.bank_or_insurer,
-                rd: input.rd,
-            });
-        }
         let late = p.start != all[idx].start && filings::today() > p.due;
-        if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
-            inputs.iter_mut().for_each(|m| m.rd = None);
-        }
-        let first = l.settings.ct_irregular(p.start);
-        let (r, lines) = compute(
-            p.start,
-            p.end,
-            first,
-            &inputs,
-            c.pool.clone(),
-            c.prior.clone(),
-            continuity,
-            c.interest.clone(),
-            c.rd.clone(),
-        )?;
+        let (r, lines, mismatches) = open_env
+            .as_mut()
+            .expect("open_env populated")
+            .compute_open(st, *p, late, p.start == all[idx].start, &c.pool, &c.prior, &c.interest, &c.rd, &c.balances)
+            .await?;
         c.rd = r.rd_after.clone();
         if r.taxable_person {
             (c.pool, c.interest) = (r.losses_after.clone(), r.interest_after.clone());
@@ -2221,18 +2692,6 @@ async fn replay(
             c.prior.push(PriorPeriod { start: p.start, end: p.end, revenue: r.revenue });
         }
         if p.start == all[idx].start {
-            let (_, mut mismatches) = consolidation::matrix(&sides, kind, Some(p.start), p.end);
-            // Map member indices in `all_ms` to their positions in `lines` (active members of `p`).
-            let pos: HashMap<usize, usize> = all_ms
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| lines.iter().position(|l| l.company == m.id).map(|k| (i, k)))
-                .collect();
-            for mm in &mut mismatches {
-                if let (Some(&s), Some(&b)) = (pos.get(&mm.seller), pos.get(&mm.buyer)) {
-                    (mm.seller, mm.buyer) = (s, b);
-                }
-            }
             let (balances, changed) = (c.balances.clone(), c.changed.clone());
             shown = Some(Computed { result: r, lines, mismatches, balances, filed: None, changed });
         }
@@ -2500,8 +2959,14 @@ async fn file_period(
             .collect(),
         lines: c.lines,
         schedule,
+        prior_disclosures: prior_disclosure_counts(&l.tg, p.start),
         disclosures: Vec::new(),
     };
+    let mut tg_after = l.tg.clone();
+    tg_after.filed.push(filing.clone());
+    tg_after.filed.sort_by(|a, b| a.start.cmp(&b.start));
+    refresh_exit_snapshots(&st, &auth, &l, &mut tg_after).await?;
+    let exit_snapshots = tg_after.exit_snapshots;
     // Written only over the group it was worked out from (`update_locked`): of two requests marking the same return
     // filed, or one changing the group's dates meanwhile, the second gets 409.
     let (g, ()) = consolidation::update_locked(&st, &auth, gid, &read, |g| {
@@ -2512,6 +2977,7 @@ async fn file_period(
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         tg.filed.push(filing);
         tg.filed.sort_by(|a, b| a.start.cmp(&b.start));
+        tg.exit_snapshots = exit_snapshots;
         Ok(())
     })
     .await?;
@@ -2792,6 +3258,7 @@ async fn disclose(
         result,
         balances,
         lines,
+        prior_disclosures: prior_disclosure_counts(&l.tg, p.start),
     };
     let h = filings::holidays(&st.db, l.ms[l.parent].id).await?;
     let mut view = disclosure_json(&p, before.0, &d, &h, return_left(&l, &d.aware_on));
@@ -2817,12 +3284,19 @@ async fn disclose(
     if d.result.payable == before.0.payable && !changed {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }
+    let mut tg_after = l.tg.clone();
+    if let Some(f_after) = tg_after.filed.iter_mut().find(|f| v::parse_date(&f.start) == Some(p.start)) {
+        f_after.disclosures.push(d.clone());
+    }
+    refresh_exit_snapshots(&st, &auth, &l, &mut tg_after).await?;
+    let exit_snapshots = tg_after.exit_snapshots;
     // Recorded only over the group it was worked out from (`update_locked`).
     consolidation::update_locked(&st, &auth, gid, &read, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         let f =
             tg.filed.iter_mut().find(|f| v::parse_date(&f.start) == Some(p.start)).ok_or_else(AppError::not_found)?;
         f.disclosures.push(d);
+        tg.exit_snapshots = exit_snapshots;
         Ok(())
     })
     .await?;
@@ -2846,48 +3320,57 @@ async fn unfile_period(
     let day = q.start.as_deref().and_then(v::parse_date).ok_or_else(|| AppError::field("start", "invalid"))?;
     let read = consolidation::version(&l.g);
     consolidation::unchanged(&auth, &q.revision, &read, None)?;
+    if l.tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(day) && !f.disclosures.is_empty()) {
+        return Err(AppError::conflict("disclosed", "A group return with a voluntary disclosure stays filed"));
+    }
+    let mut tg_after = l.tg.clone();
+    let before = tg_after.filed.len();
+    tg_after.filed.retain(|f| v::parse_date(&f.start) != Some(day));
+    if tg_after.filed.len() == before {
+        return Err(AppError::not_found());
+    }
+    for (c, list) in &mut tg_after.stays {
+        list.retain_mut(|(s, e)| {
+            let Some((since, old_end)) = v::parse_date(s).zip(v::parse_date(e)) else { return false };
+            let Some(until) = tg_after
+                .filed
+                .iter()
+                .filter(|f| named_in(f, *c))
+                .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
+                .filter(|(fs, fe)| *fs >= since && *fe <= old_end)
+                .map(|(_, fe)| fe)
+                .max()
+            else {
+                return false;
+            };
+            *e = until.to_string();
+            true
+        });
+    }
+    tg_after.stays.retain(|_, list| !list.is_empty());
+    tg_after.stay_pre_grouping.retain(|c, map| {
+        let list = tg_after.stays.get(c);
+        let ceased = tg_after.ceased_members.get(c);
+        map.retain(|s, _| list.is_some_and(|l| l.iter().any(|(start, _)| start == s)) || ceased == Some(s));
+        !map.is_empty()
+    });
+    tg_after.stay_ownership.retain(|c, map| {
+        let Some(list) = tg_after.stays.get(c) else { return false };
+        map.retain(|s, _| list.iter().any(|(start, _)| start == s));
+        !map.is_empty()
+    });
+    tg_after.stay_orders.retain(|c, map| {
+        let Some(list) = tg_after.stays.get(c) else { return false };
+        map.retain(|s, _| list.iter().any(|(start, _)| start == s));
+        !map.is_empty()
+    });
+    refresh_exit_snapshots(&st, &auth, &l, &mut tg_after).await?;
     consolidation::update_locked(&st, &auth, gid, &read, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(day) && !f.disclosures.is_empty()) {
             return Err(AppError::conflict("disclosed", "A group return with a voluntary disclosure stays filed"));
         }
-        let before = tg.filed.len();
-        tg.filed.retain(|f| v::parse_date(&f.start) != Some(day));
-        if tg.filed.len() == before {
-            return Err(AppError::not_found());
-        }
-        for (c, list) in &mut tg.stays {
-            list.retain_mut(|(s, e)| {
-                let Some((since, old_end)) = v::parse_date(s).zip(v::parse_date(e)) else { return false };
-                let Some(until) = tg
-                    .filed
-                    .iter()
-                    .filter(|f| named_in(f, *c))
-                    .filter_map(|f| v::parse_date(&f.start).zip(v::parse_date(&f.end)))
-                    .filter(|(fs, fe)| *fs >= since && *fe <= old_end)
-                    .map(|(_, fe)| fe)
-                    .max()
-                else {
-                    return false;
-                };
-                *e = until.to_string();
-                true
-            });
-        }
-        tg.stays.retain(|_, list| !list.is_empty());
-        tg.stay_pre_grouping.retain(|c, map| {
-            let list = tg.stays.get(c);
-            let ceased = tg.ceased_members.get(c);
-            map.retain(|s, _| {
-                list.is_some_and(|l| l.iter().any(|(start, _)| start == s)) || ceased == Some(s)
-            });
-            !map.is_empty()
-        });
-        tg.stay_ownership.retain(|c, map| {
-            let Some(list) = tg.stays.get(c) else { return false };
-            map.retain(|s, _| list.iter().any(|(start, _)| start == s));
-            !map.is_empty()
-        });
+        *tg = tg_after;
         Ok(())
     })
     .await?;
@@ -3497,6 +3980,46 @@ mod tests {
         assert_eq!(years(&at(s, &[p, s, x], &legacy)), [2024, 2025, 2027, 2028]);
         // Never in it: nothing.
         assert!(years(&at(Uuid::now_v7(), &[p, s], &tg)).is_empty());
+    }
+
+    /// Restoring a re-admitted Subsidiary's closed copy (removed from `companies`, empty `left`, retained `joined_on`,
+    /// `ownership` and earlier completed stay) preserves an unfiled year at the start of its latest stay (docs/BACKUP.md).
+    #[test]
+    fn restored_readmitted_member_keeps_unfiled_year_of_latest_stay() {
+        let (p, s) = (Uuid::now_v7(), Uuid::now_v7());
+        let year = |y: i32| {
+            (
+                Date::from_calendar_date(y, time::Month::January, 1).unwrap(),
+                Date::from_calendar_date(y, time::Month::December, 31).unwrap(),
+            )
+        };
+        let filed = |y: i32, bal: &str| GroupFiling {
+            start: year(y).0.to_string(),
+            end: year(y).1.to_string(),
+            balances: BTreeMap::from([(s, d(bal))]),
+            lines: vec![MemberOut { company: s, ..Default::default() }],
+            ..Default::default()
+        };
+        // S completed 2024 stay, standalone 2025, rejoined 2026 (unfiled), 2027 filed; backup restore removed S from `companies`.
+        let tg = TaxGroup {
+            parent: p,
+            effective_from: "2024-01-01".into(),
+            ownership: BTreeMap::from([(s, d("100"))]),
+            joined_on: BTreeMap::from([(s, "2026-01-01".into())]),
+            stays: BTreeMap::from([(s, vec![("2024-01-01".into(), "2024-12-31".into())])]),
+            filed: vec![filed(2024, "200"), filed(2027, "400")],
+            ..Default::default()
+        };
+        let restored = Membership { company: s, companies: vec![], tg };
+        let covered: Vec<i32> = (2024..=2028)
+            .filter(|y| covering(std::slice::from_ref(&restored), year(*y).0, year(*y).1).is_some())
+            .collect();
+        assert_eq!(covered, [2024, 2026, 2027], "2026 must remain covered by the restored latest stay");
+        assert_eq!(
+            restored.carry_out(year(2027).1).0,
+            [LossBlock { origin_end: date!(2025 - 12 - 31), amount: d("400") }],
+            "latest stay loss origin must date before 2026-01-01"
+        );
     }
 
     /// Worked example: the Parent earns 600k of which 100k from selling to the Subsidiary, which

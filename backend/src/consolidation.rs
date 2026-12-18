@@ -419,14 +419,55 @@ async fn update(
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
-            (tg.filed, tg.left, tg.ceased_members, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order)
+            (
+                tg.filed,
+                tg.left,
+                tg.ceased_members,
+                tg.stays,
+                tg.stay_pre_grouping,
+                tg.stay_ownership,
+                tg.stay_orders,
+                tg.member_order,
+                tg.exit_snapshots,
+            )
         });
         *cur = g;
-        if let (Some(tg), Some((filed, left, ceased_members, stays, stay_pre_grouping, stay_ownership, member_order))) =
-            (cur.tax_group.as_mut(), kept)
+        if let (
+            Some(tg),
+            Some((
+                filed,
+                left,
+                ceased_members,
+                stays,
+                stay_pre_grouping,
+                stay_ownership,
+                stay_orders,
+                member_order,
+                exit_snapshots,
+            )),
+        ) = (cur.tax_group.as_mut(), kept)
         {
-            (tg.filed, tg.left, tg.ceased_members, tg.stays, tg.stay_pre_grouping, tg.stay_ownership, tg.member_order) =
-                (filed, left, ceased_members, stays, stay_pre_grouping, stay_ownership, member_order);
+            (
+                tg.filed,
+                tg.left,
+                tg.ceased_members,
+                tg.stays,
+                tg.stay_pre_grouping,
+                tg.stay_ownership,
+                tg.stay_orders,
+                tg.member_order,
+                tg.exit_snapshots,
+            ) = (
+                filed,
+                left,
+                ceased_members,
+                stays,
+                stay_pre_grouping,
+                stay_ownership,
+                stay_orders,
+                member_order,
+                exit_snapshots,
+            );
         }
         Ok(())
     })
