@@ -415,7 +415,7 @@ async fn update(
     }
     let refreshed_snapshots = match &old.tax_group {
         Some(tg) if tg.needs_snapshot_refresh() => {
-            Some(tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await)
+            Some(tax_group::try_backfill_exit_snapshots(&st, &auth, &old, tg).await?)
         }
         _ => None,
     };
