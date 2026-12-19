@@ -10288,3 +10288,275 @@ async fn later_sold_subsidiary_gap_does_not_prevent_repairing_earlier_contiguous
         "earlier contiguous A-B segment must be repaired to 50,000 for T despite later sold-S gap C: {t_after}"
     );
 }
+
+/// Dropping legacy calendar transitions so `periods()` silently skips an intervening unfiled period `B` between filed
+/// `A` and filed `C` must still be recognized as an uncovered chronological discontinuity: routine saves preserve `C`'s
+/// book-derived checkpoint (loss consumption and SBR blocker from `B`), computing `D` restores `C`'s checkpoint, and
+/// disclosing `C` fails closed with `409 tax_group_incomplete`.
+#[tokio::test]
+async fn legacy_calendar_overlap_preserves_intervening_unfiled_gap_checkpoint_and_fails_closed_on_disclose() {
+    let Some((mut ceo, db)) = owner("ctg-cal-mid-gap").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let x = company(&mut ceo, "Falcon Keep LLC", "100345678900003").await;
+    // Periods:
+    // A: 2023-06-01..2023-12-31 (filed, 0 profit, later disclosed to -100k loss)
+    // B: 2024-01-01..2024-06-30 (OPEN transition: 4M revenue, 3.9M expense -> 100k profit, absorbs 75k of A's loss,
+    //    leaving 25k, and sets an SBR revenue blocker)
+    // C: 2024-07-01..2024-12-31 (filed transition, 0 profit; prior_filings has only A because B was never filed)
+    // D: 2025-01-01..2025-12-31 (OPEN, 500k profit)
+    for cid in [&p, &x] {
+        ceo.ok(
+            "PUT",
+            &format!("/api/companies/{cid}/tax-settings"),
+            Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+                         "ct_first_period_start": "2023-06-01", "ct_first_period_end": "2023-12-31" })),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE companies SET ct_year_end_month = 12, \
+             ct_transitions = '[{\"start\":\"2024-01-01\",\"end\":\"2024-06-30\"},\
+                                {\"start\":\"2024-07-01\",\"end\":\"2024-12-31\"}]' WHERE id = $1::uuid",
+        )
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    // B: 4,000,000 revenue, 3,900,000 expense -> 100,000 taxable profit + >3M SBR blocker.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "4000000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "6300", "1010", "3900000")),
+    )
+    .await;
+    // D: 500,000 revenue/profit.
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-06-30", "1010", "4000", "500000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Cal Mid Gap", "companies": [p, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-06-01", "ownership": { x.clone(): "100" } })),
+    )
+    .await;
+    // File A (0 profit), leave B open, file C (0 profit, prior_filings has only A).
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-06-01", "filed_on": "2024-06-30" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-06-30" }))).await;
+    // Disclose A creating AED 100,000 group loss -> refresh walks A -> B (absorbs 75k, leaves 25k, 4M rev) -> C.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2023-06-01", "rows": [{ "company": p, "amount": "-100000" }],
+                     "reason": "Omitted expense", "aware_on": "2025-07-01", "submitted_on": "2025-07-02", "reference": "VD-MG23" })),
+    )
+    .await;
+    // Legacy calendar shift drops the 2024 transitions so `periods()` yields [A, C, D], skipping unfiled B.
+    for cid in [&p, &x] {
+        sqlx::query("UPDATE companies SET ct_year_end_month = 12, ct_transitions = '[]' WHERE id = $1::uuid")
+            .bind(cid)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    // Routine save triggers `refresh_exit_snapshots_inner`: must preserve C's checkpoint (25k loss, 4M SBR blocker).
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-06-01", "ownership": { x.clone(): "100" } })),
+    )
+    .await;
+    // D must restore C's checkpoint: 25,000 loss available (taxable_income = 475,000, tax = 9,000) and SBR blocked.
+    let d_rep = ceo.ok("GET", &format!("{rep}?start=2025-01-01"), None).await;
+    assert_eq!(
+        d_rep["result"]["losses_available"],
+        json!("25000.00"),
+        "D must restore C's 25k checkpoint after B absorbed 75k: {d_rep}"
+    );
+    assert_eq!(d_rep["result"]["tax"], json!("9000.00"), "D tax must be (500k - 25k - 375k) * 9% = 9,000: {d_rep}");
+    assert_eq!(
+        d_rep["result"]["sbr_eligible"],
+        json!(false),
+        "D must retain B's 4M SBR blocker from C's checkpoint: {d_rep}"
+    );
+    assert!(
+        d_rep["result"]["sbr_blockers"].as_array().is_some_and(|a| a.iter().any(|v| v == "earlier_period_above_limit")),
+        "D must include earlier_period_above_limit from B: {d_rep}"
+    );
+    // Disclosing C must fail closed with 409 tax_group_incomplete rather than skipping B.
+    let (status, body) = ceo
+        .call(
+            "POST",
+            &format!("{rep}/disclosures?preview=true"),
+            Some(json!({ "start": "2024-07-01", "rows": [{ "company": p, "amount": "10000" }],
+                         "reason": "Omitted sales", "aware_on": "2025-08-01" })),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_incomplete")),
+        "disclosing C across calendar-skipped unfiled B must fail closed: {body}"
+    );
+}
+
+/// Replayed group disclosures must reconcile SBR bidirectionally from replayed history even with zero revenue delta:
+/// once an earlier open period drops back under AED 3 million, a disclosure of D clears the stale
+/// `earlier_period_above_limit` blocker, restores `sbr_eligible = true` and `sbr_available`, and is accepted even when
+/// no tax figure changes.
+#[tokio::test]
+async fn transitive_disclosure_replay_clears_stale_sbr_blocker_when_earlier_period_drops_below_limit() {
+    let Some((mut ceo, db)) = owner("ctg-disc-sbr-clear").await else { return };
+    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
+    let x = company(&mut ceo, "Falcon Keep LLC", "100345678900003").await;
+    // Periods:
+    // A: 2023-06-01..2023-12-31 (filed AFTER C -> C has stale provenance)
+    // B: 2024-01-01..2024-06-30 (OPEN: starts 0 -> raised to 4M -> lowered back to 100k)
+    // C: 2024-07-01..2024-12-31 (filed BEFORE A)
+    // D: 2025-01-01..2025-06-30 (filed AFTER both A and C, profitable 500k -> sbr_eligible = true, sbr_available)
+    for cid in [&p, &x] {
+        ceo.ok(
+            "PUT",
+            &format!("/api/companies/{cid}/tax-settings"),
+            Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+                         "ct_first_period_start": "2023-06-01", "ct_first_period_end": "2023-12-31" })),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE companies SET ct_year_end_month = 6, \
+             ct_transitions = '[{\"start\":\"2024-01-01\",\"end\":\"2024-06-30\"},\
+                                {\"start\":\"2024-07-01\",\"end\":\"2024-12-31\"},\
+                                {\"start\":\"2025-01-01\",\"end\":\"2025-06-30\"}]' WHERE id = $1::uuid",
+        )
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "500000")),
+    )
+    .await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Disc SBR Clear", "companies": [p, x] }))).await;
+    let gid = g["id"].as_str().unwrap();
+    let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+    ceo.ok(
+        "PUT",
+        &path,
+        Some(json!({ "parent": p, "effective_from": "2023-06-01", "ownership": { x.clone(): "100" } })),
+    )
+    .await;
+    // File C before A, then file A, then file D while B is below 3M.
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2024-07-01", "filed_on": "2025-03-31" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2023-06-01", "filed_on": "2025-04-01" }))).await;
+    ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2025-09-30" }))).await;
+    // Raise open B's books to AED 4,000,000 revenue (net 0 profit) and submit Disclosure 1 of D (adds blocker).
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "4000", "4000000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "6300", "1010", "4000000")),
+    )
+    .await;
+    let p1 = ceo
+        .ok(
+            "POST",
+            &format!("{rep}/disclosures?preview=true"),
+            Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                         "reason": "Prior period above SBR limit", "aware_on": "2026-10-01",
+                         "submitted_on": "2026-10-02" })),
+        )
+        .await;
+    assert_eq!(p1["after"]["sbr_eligible"], json!(false), "D disclosure 1 must block SBR: {p1}");
+    assert!(
+        p1["after"]["sbr_blockers"].as_array().is_some_and(|a| a.iter().any(|v| v == "earlier_period_above_limit")),
+        "D disclosure 1 must record earlier_period_above_limit: {p1}"
+    );
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                     "reason": "Prior period above SBR limit", "aware_on": "2026-10-01",
+                     "submitted_on": "2026-10-02", "reference": "VD-SBR-1", "revision": p1["revision"] })),
+    )
+    .await;
+    // Lower open B's books back to AED 100,000 revenue (reverse AED 3,900,000 revenue & expense).
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "4000", "1010", "3900000")),
+    )
+    .await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p}/ledger/journals"),
+        Some(journal("2024-03-31", "1010", "6300", "3900000")),
+    )
+    .await;
+    // Preview Disclosure 2 of D with zero income/revenue delta: must clear earlier_period_above_limit & restore SBR!
+    let p2 = ceo
+        .ok(
+            "POST",
+            &format!("{rep}/disclosures?preview=true"),
+            Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                         "reason": "Prior period corrected under SBR limit", "aware_on": "2026-10-03",
+                         "submitted_on": "2026-10-04" })),
+        )
+        .await;
+    assert_eq!(p2["after"]["sbr_eligible"], json!(true), "D disclosure 2 must restore sbr_eligible = true: {p2}");
+    assert_eq!(p2["after"]["sbr_blockers"], json!([]), "D disclosure 2 must clear earlier_period_above_limit: {p2}");
+    assert!(
+        p2["after"]["warnings"].as_array().is_some_and(|a| a.iter().any(|v| v == "sbr_available")),
+        "D disclosure 2 must restore sbr_available warning: {p2}"
+    );
+    // Submitting Disclosure 2 must succeed (not fail with 409 no_difference) because SBR eligibility/blockers changed.
+    ceo.ok(
+        "POST",
+        &format!("{rep}/disclosures"),
+        Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                     "reason": "Prior period corrected under SBR limit", "aware_on": "2026-10-03",
+                     "submitted_on": "2026-10-04", "reference": "VD-SBR-2", "revision": p2["revision"] })),
+    )
+    .await;
+    // A subsequent 0-delta disclosure with no further SBR/tax change must still fail with 409 no_difference.
+    let p3 = ceo
+        .ok(
+            "POST",
+            &format!("{rep}/disclosures?preview=true"),
+            Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                         "reason": "No-op check", "aware_on": "2026-10-05",
+                         "submitted_on": "2026-10-06" })),
+        )
+        .await;
+    let (status, body) = ceo
+        .call(
+            "POST",
+            &format!("{rep}/disclosures"),
+            Some(json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }],
+                         "reason": "No-op check", "aware_on": "2026-10-05",
+                         "submitted_on": "2026-10-06", "reference": "VD-SBR-3", "revision": p3["revision"] })),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("no_difference")),
+        "a truly unchanged 0-delta disclosure must still return no_difference: {body}"
+    );
+}
