@@ -6163,9 +6163,9 @@ pub async fn approve(
     // The first approval also freezes whether the company elected the realisation basis.
     let approval_tx = if kind == "ct" {
         let ids = transfers.iter().map(|t| t.company).collect::<Vec<_>>();
-        let tx = ctx.begin_exclusive_with(&st.db, &ids).await?;
+        let mut tx = ctx.begin_exclusive_with(&st.db, &ids).await?;
         if !transfers.is_empty() {
-            check_transfer_partners(&st, &ctx, &f).await?;
+            check_transfer_partners(&mut tx, &st, &ctx, &f).await?;
         }
         Some(tx)
     } else if kind == "excise" && !f.data.stockpile.is_empty() {
@@ -6668,11 +6668,36 @@ fn enough_to_give(f: &Ctx, figures: &Value) -> bool {
     ct_result(figures).is_some_and(|r| r.taxable_person && !r.sbr_applied && r.losses_transferred >= asked)
 }
 
-/// Art. 21(2)(d), 38. Even an old draft must still match its counterpart when approved.
-/// Use the filed computation (including submitted corrections) where one already exists.
-async fn check_transfer_partners(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
+fn transfer_in_tax_group() -> AppError {
+    AppError::conflict(
+        "tax_group_members",
+        "A company whose period is covered by a Tax Group cannot transfer or receive Tax Losses",
+    )
+}
+
+/// Art. 21(2)(d), 38, 40(4)-(5), 42. Even an old draft must still match its counterpart when approved, and neither
+/// side may have its period covered by a Tax Group. Use the filed computation (including submitted corrections) where
+/// one already exists.
+async fn check_transfer_partners(
+    tx: &mut sqlx::PgConnection,
+    st: &AppState,
+    ctx: &CompanyCtx,
+    f: &Ctx,
+) -> AppResult<()> {
     if f.data.sbr_elected {
         return Err(transfer_under_sbr());
+    }
+    if crate::tax_group::covering(
+        &crate::tax_group::memberships_on(&mut *tx, ctx, None).await?,
+        f.period.start,
+        f.period.end,
+    )
+    .is_some()
+    {
+        return Err(AppError::conflict(
+            "tax_group_member",
+            "This Tax Period is one of a Tax Group's: the Parent files the group's return (Tax → Tax group), not this company",
+        ));
     }
     if !can_transfer(&corporate_tax::load_profile(st, ctx).await?) {
         return Err(transfer_changed());
@@ -6683,6 +6708,11 @@ async fn check_transfer_partners(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Ap
         let p = ct_period(&require_settings(st, &other).await?, f.period.end);
         if p.end != f.period.end {
             return Err(transfer_changed());
+        }
+        if crate::tax_group::covering(&crate::tax_group::memberships_on(&mut *tx, &other, None).await?, p.start, p.end)
+            .is_some()
+        {
+            return Err(transfer_in_tax_group());
         }
         let peer = load(st, &other, "ct", p).await?;
         if peer.data.sbr_elected {
@@ -6739,6 +6769,17 @@ pub(crate) async fn set_loss_transfer(
     if giving {
         if a.data.sbr_elected || b.data.sbr_elected {
             return Err(transfer_under_sbr());
+        }
+        if crate::tax_group::covering(&crate::tax_group::memberships_on(&mut *tx, from, None).await?, pa.start, pa.end)
+            .is_some()
+            || crate::tax_group::covering(
+                &crate::tax_group::memberships_on(&mut *tx, to, None).await?,
+                pb.start,
+                pb.end,
+            )
+            .is_some()
+        {
+            return Err(transfer_in_tax_group());
         }
         if !can_transfer(&corporate_tax::profile_on(&mut *tx, from).await?)
             || !can_transfer(&corporate_tax::profile_on(&mut *tx, to).await?)
