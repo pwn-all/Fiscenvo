@@ -388,7 +388,9 @@ pub struct Carried {
     pub losses: Vec<LossBlock>,
     pub rd: crate::corporate_tax::RdCarry,
     pub interest: Vec<crate::corporate_tax::InterestBlock>,
-    pub prior_high: bool,
+    /// `Some(true)` adds `earlier_period_above_limit`; `Some(false)` clears a stale blocker from an authoritative
+    /// replay; `None` leaves the filed blocker unchanged.
+    pub prior_high: Option<bool>,
 }
 
 /// A Corporate Tax return's `figures` with taxable income before losses changed by `delta` and the Tax Losses received
@@ -422,7 +424,7 @@ pub(crate) fn ct_corrected(
     };
     // Older disclosures updated only the outer figures. Apply the full change since the embedded result, then carry
     // this corrected result into the next disclosure.
-    let prior_high = carried.as_ref().is_some_and(|c| c.prior_high);
+    let prior_high = carried.as_ref().and_then(|c| c.prior_high);
     let (pool, rd, interest) = match carried {
         Some(c) => (c.losses, Some(c.rd), Some(c.interest)),
         None => (ct::brought_in(&filed, end), None, None),
@@ -453,6 +455,15 @@ pub(crate) fn ct_corrected(
     } else {
         round2((r.taxable_income - r.zero_rate_band).max(Decimal::ZERO) * ct::RATE)
     };
+    if r.taxable_person {
+        r.warnings.retain(|w| w != "sbr_available" && w != "sbr_forfeits_loss");
+        if r.sbr_applied && r.income_before_losses < Decimal::ZERO {
+            r.warnings.push("sbr_forfeits_loss".into());
+        }
+        if !r.sbr_applied && r.sbr_eligible && r.tax > Decimal::ZERO {
+            r.warnings.push("sbr_available".into());
+        }
+    }
     if let Some(rd) = &rd {
         ct::rd_rebase(&mut r, rd, end);
     }

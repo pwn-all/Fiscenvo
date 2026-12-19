@@ -1407,8 +1407,10 @@ pub(crate) fn brought_in(r: &Result, end: Date) -> Vec<LossBlock> {
 
 /// MD 73/2023 Art. 2. A change to sales is independent of the change to profit.
 /// Preserve the original election when a second disclosure corrects the first.
-pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: bool) {
-    if !r.taxable_person || (amount.is_zero() && !prior_high) {
+/// `prior_high`: `Some(true)` adds `earlier_period_above_limit`, `Some(false)` clears a stale blocker from an
+/// authoritative replay, and `None` leaves the filed blocker unchanged.
+pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: Option<bool>) {
+    if !r.taxable_person || (amount.is_zero() && prior_high.is_none()) {
         return;
     }
     let elected = r.sbr_applied || r.warnings.iter().any(|w| w == "sbr_elected_but_not_eligible");
@@ -1417,8 +1419,14 @@ pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: bool)
     if r.revenue > Decimal::from(SMALL_BUSINESS_LIMIT) {
         r.sbr_blockers.push("revenue_above_limit".into());
     }
-    if prior_high && !r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit") {
-        r.sbr_blockers.push("earlier_period_above_limit".into());
+    match prior_high {
+        Some(true) => {
+            if !r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit") {
+                r.sbr_blockers.push("earlier_period_above_limit".into());
+            }
+        }
+        Some(false) => r.sbr_blockers.retain(|b| b != "earlier_period_above_limit"),
+        None => {}
     }
     r.sbr_eligible = r.sbr_blockers.is_empty();
     let applied = elected && r.sbr_eligible;
@@ -1431,6 +1439,7 @@ pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: bool)
         let zero = round2(Decimal::ZERO);
         r.taxable_income = if applied { zero } else { r.income_before_losses };
         r.losses_used = zero;
+        r.pre_grouping_used = zero;
         r.loss_created = zero;
         r.tax_without_sbr = None;
         r.sbr_applied = applied;
