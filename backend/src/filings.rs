@@ -2604,7 +2604,12 @@ pub(crate) async fn ct_carried_with(
         let derived = qfzp_postings(&profile, &books);
         let all = (&s, &profile, &books, &derived);
         let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
-        Ok(Some(crate::disclosures::Carried { losses: r.losses, rd: r.rd, interest: r.interest, prior_high }))
+        Ok(Some(crate::disclosures::Carried {
+            losses: r.losses,
+            rd: r.rd,
+            interest: r.interest,
+            prior_high: prior_high.then_some(true),
+        }))
     };
     if group_disclosed {
         return replay().await;
@@ -2614,8 +2619,12 @@ pub(crate) async fn ct_carried_with(
     if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
         return replay().await;
     }
-    let mut carried =
-        crate::disclosures::Carried { losses: r.losses_after, rd: r.rd_after, interest: r.interest_after, prior_high };
+    let mut carried = crate::disclosures::Carried {
+        losses: r.losses_after,
+        rd: r.rd_after,
+        interest: r.interest_after,
+        prior_high: prior_high.then_some(true),
+    };
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
         bring_losses_forward(&mut carried.losses, &profile, Some(q.start), next);
         q = ct_period(&s, next);

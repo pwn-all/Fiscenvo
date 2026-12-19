@@ -1546,10 +1546,17 @@ fn uncovered_period_error() -> AppError {
 }
 
 /// Returns the latest filed index in `all[start_idx..limit]` that acts as the boundary immediately after an unfiled
-/// predecessor omitted by `periods()` (a missing `prior_filings` key absent from `all[..i]`, mapped to the earliest
-/// filed period strictly after that missing key so later accessible gaps remain recomputable, or a leading filed return
-/// after `effective_from` whose persisted snapshot already diverges from the filing).
-fn last_uncovered_predecessor_idx(all: &[Period], tg: &TaxGroup, start_idx: usize, limit: usize) -> Option<usize> {
+/// predecessor omitted by `periods()` (a chronological discontinuity at `i >= gap_from` where
+/// `all[i - 1].end.next_day() != Some(all[i].start)`, a missing `prior_filings` key absent from `all[..i]` mapped to
+/// the earliest filed period strictly after that missing key so later accessible gaps remain recomputable, or a leading
+/// filed return after `effective_from` whose persisted snapshot already diverges from the filing).
+fn last_uncovered_predecessor_idx(
+    all: &[Period],
+    tg: &TaxGroup,
+    start_idx: usize,
+    limit: usize,
+    gap_from: usize,
+) -> Option<usize> {
     let mut last: Option<usize> = None;
     let mut bump = |idx: usize| {
         last = Some(last.map_or(idx, |cur| cur.max(idx)));
@@ -1557,6 +1564,9 @@ fn last_uncovered_predecessor_idx(all: &[Period], tg: &TaxGroup, start_idx: usiz
     let effective_from = v::parse_date(&tg.effective_from);
     for (i, p) in all.iter().enumerate().take(limit).skip(start_idx) {
         let Some(f) = filed_at(tg, p) else { continue };
+        if i >= gap_from && i > 0 && all[i - 1].end.next_day() != Some(p.start) {
+            bump(i);
+        }
         if let Some(inc_filings) = f.incorporated_filings() {
             for k in inc_filings.keys() {
                 if !all[..i].iter().any(|q| q.start.to_string() == *k) {
@@ -3619,7 +3629,7 @@ async fn refresh_exit_snapshots_inner(
     } else {
         load_historical_split(st, auth, &hist_ids_full).await
     };
-    let uncovered_idx = last_uncovered_predecessor_idx(&all, tg, start_idx, last_filed_idx + 1);
+    let uncovered_idx = last_uncovered_predecessor_idx(&all, tg, start_idx, last_filed_idx + 1, start_idx + 1);
 
     // Only reuse a persisted snapshot prefix strictly before `preserve_before` when an earlier unfiled gap cannot be
     // opened due to an unavailable former Subsidiary or a legacy calendar overlap skipping an unfiled predecessor;
@@ -3743,7 +3753,11 @@ async fn refresh_exit_snapshots_inner(
         let f_res = filed_at(tg, &all[r_idx]).expect("resume_idx is filed");
         let snap = snapshots.get(&f_res.start).expect("resume_idx has snapshot");
         let Some(rc) = &snap.replay else {
-            return Err(RefreshErr::Other(historical_member_unavailable()));
+            return Err(RefreshErr::Other(if uncovered_idx.is_some() {
+                uncovered_period_error()
+            } else {
+                historical_member_unavailable()
+            }));
         };
         walk.pre_bal = snap.pre_grouping.clone();
         walk.pool = snap.group_losses.clone();
@@ -3972,10 +3986,10 @@ async fn replay(
         c.seed_from_filing(filed(&all[s]).expect("filed"), &l.g.companies);
         from = s + 1;
     }
-    if filed(&all[idx]).is_some() && last_uncovered_predecessor_idx(all, tg, idx, idx + 1) == Some(idx) {
+    if filed(&all[idx]).is_some() && last_uncovered_predecessor_idx(all, tg, idx, idx + 1, from) == Some(idx) {
         return Err(uncovered_period_error());
     }
-    if let Some(u_idx) = last_uncovered_predecessor_idx(all, tg, 0, idx) {
+    if let Some(u_idx) = last_uncovered_predecessor_idx(all, tg, 0, idx, from) {
         let Some(cutoff) = snapshot_before.filter(|&cutoff| all[u_idx].start < cutoff) else {
             return Err(uncovered_period_error());
         };
@@ -4474,7 +4488,7 @@ fn group_corrected(
         losses: c.pool.clone(),
         rd: c.rd.clone(),
         interest: c.interest.clone(),
-        prior_high: sbr_prior_exceeded(&c.prior, c.sbr_prior_above_limit, p.start),
+        prior_high: Some(sbr_prior_exceeded(&c.prior, c.sbr_prior_above_limit, p.start)),
     });
     let mut revised = filed.clone();
     revised.joined_income = joined_income(&lines);
@@ -4713,6 +4727,8 @@ async fn disclose(
         || d.result.loss_created != before.0.loss_created
         || d.result.losses_after != before.0.losses_after
         || d.result.rd_after != before.0.rd_after
+        || d.result.sbr_eligible != before.0.sbr_eligible
+        || d.result.sbr_blockers != before.0.sbr_blockers
         || d.balances != *before.1;
     if d.result.payable == before.0.payable && !changed {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
