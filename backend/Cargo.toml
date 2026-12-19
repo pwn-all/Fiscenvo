@@ -22,7 +22,7 @@ ed25519-dalek = { version = "3", default-features = false }
 # Plugins (docs/PLUGINS.md): WebAssembly sandbox without WASI or the built-in HTTP host function.
 extism = { version = "1.42", default-features = false, features = ["wasmtime-default-features"] }
 # The parser Wasmtime already uses: modules are checked before Extism links them (plugins/runtime.rs).
-wasmparser = { version = "0.261", default-features = false, features = ["std"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # Bounds what an outside PDF inflates to before the PDF reader sees it (pdf::embeddable); already in the tree.
 hkdf = "0.13"
@@ -44,7 +44,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 subtle = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] } # realtime voice models (calls.rs)
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] } # realtime voice models (calls.rs)
 totp-rs = "6"
 tower-http = { version = "0.7", features = ["fs", "trace", "set-header", "limit", "compression-gzip", "catch-panic"] }
 tracing = "0.1"
@@ -79,7 +79,7 @@ libc = "0.2"
 
 # The same limits on Windows, in a Job Object (pdf::probe_child); already in the tree through tokio and others.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [features]
 # The one-file download of the release workflow: local mode with its own PostgreSQL and the web app inside the

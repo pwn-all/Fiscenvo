@@ -69,7 +69,7 @@ jobs:
       - name: Build
         working-directory: web
         run: npm ci && npm run build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web
           path: web/build
@@ -102,7 +102,7 @@ jobs:
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: web
           path: web/build
@@ -144,7 +144,7 @@ jobs:
           esac
           rm -r "$NAME"
           ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
           path: dist/*
@@ -176,7 +176,7 @@ jobs:
           docker cp "$id:/app/fiscenvo" "dist/fiscenvo-$LABEL-server-linux-x86_64"
           docker rm "$id"
           docker save "fiscenvo:$LABEL" | gzip > "dist/fiscenvo-$LABEL-image.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-image
           path: dist/*
@@ -298,7 +298,7 @@ jobs:
     env:
       LABEL: ${{ needs.identity.outputs.label }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: dist-*
@@ -307,7 +307,7 @@ jobs:
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       # A build run by hand: the files as one workflow artifact, unsigned, no release.
       - if: github.event_name != 'push'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fiscenvo-${{ needs.identity.outputs.label }}
           path: dist/*
