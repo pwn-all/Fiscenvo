@@ -788,18 +788,24 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   that stay. Exit carry-out is computed chronologically once per period across all participating members in allocation
   order in the Parent's complete record (versioned `exit_snapshots`), incorporating disclosure and prior-filing
   provenance (`prior_disclosures`, `prior_filings`), recomputing accessible unfiled intervening periods from the books
-  (including before member removal or definition saves), preserving unaffected earlier snapshot prefixes when an earlier
-  unfiled gap involves an unavailable former Subsidiary, reconstructing contiguous filed periods after an inaccessible
-  gap while flagging unverified pre-version-2 snapshots in `ct_filed_return_losses_changed`, and recording Parent-only
-  ordinary-replay checkpoints (`replay`, preserving recorded loss consumption, per-member mandatory ceiling checks, and
-  cumulative Small Business Relief revenue history) alongside exit balances so losing access to a former Subsidiary does
-  not alter subsequent group computations or relief eligibility (failing closed with `409 historical_member_unavailable`
-  when an ordinary-replay checkpoint is absent across an inaccessible gap); and
+  (before member removal or against the proposed definition on definition saves, propagating substantive historical
+  computation failures rather than freezing stale checkpoints), preserving unaffected earlier snapshot prefixes when an
+  earlier unfiled gap involves an unavailable former Subsidiary or a legacy calendar overlap skips an unfiled
+  predecessor, reconstructing every recoverable contiguous gap-free filing segment while flagging unverified
+  pre-version-2 snapshots in `ct_filed_return_losses_changed`, and recording versioned Parent-only ordinary-replay
+  checkpoints (`replay`, preserving recorded loss consumption, per-member mandatory ceiling checks with legacy
+  checkpoint migration, and cumulative Small Business Relief revenue history including carried seed blockers) alongside
+  exit balances so losing access to a former Subsidiary does not alter subsequent group computations or relief
+  eligibility (failing closed with `409 historical_member_unavailable` when an ordinary-replay checkpoint is absent
+  across an inaccessible gap, or when unfiling/filing a legacy return would leave an affected unavailable gap at or
+  after the changed period); pre-grouping suggestions (`/tax-group/pre-grouping`) prefer the Parent's full calculation
+  over a stripped Subsidiary copy for the same return end date and retain any `losses_changed` warning; and
   sharing one 75% ceiling per period (pre-grouping losses first in allocation order, capped to remaining room, then
   group-level losses against the remaining room under Art. 37(2) and MD 301/2024 Art. 7) while raising
   `ct_filed_return_losses_changed` when a later filed period must be revisited. Disclosing a filed group return with no
   earlier group disclosure or stale prior-filing provenance across the preceding chain reads its filed snapshot directly
-  without replaying unrelated open historical periods. Removing an obsolete Art. 38 loss transfer with amount `0`
+  without replaying unrelated open historical periods, while replayed disclosures propagate corrected Small Business
+  Relief revenue history (`earlier_period_above_limit`). Removing an obsolete Art. 38 loss transfer with amount `0`
   remains permitted on two editable returns even after a Tax Group retroactively covers that period.
   Test `a_member_leaving_a_tax_group_takes_out_only_its_pre_grouping_losses`: the Parent earns 1,000,000 and the
   Subsidiary loses 2,000,000 in 2025, the group's only year (a loss of 1,000,000 carried forward); in 2026 the
