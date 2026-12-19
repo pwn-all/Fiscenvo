@@ -642,6 +642,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     let mut closed = false;
     // What the first failed check said, shown to staff until a check succeeds.
     let mut problem: Option<String> = None;
+    let mut currency_mismatch = 0usize;
     let said = |e: &AppError| match e {
         AppError::Api { message, .. } => message.clone(),
         _ => "The payment provider could not be checked".to_string(),
@@ -731,15 +732,40 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                 closed |= link.on_demand
                     && current
                     && sessions.iter().any(|x| x["status"] != "open" && x["payment_status"] != "paid");
-                found.extend(sessions.iter().filter_map(stripe_paid).map(|(reference, amount, date)| Receipt {
-                    provider: "stripe".into(),
-                    link: link_id.clone(),
-                    reference,
-                    amount,
-                    date,
-                    authorized: false,
-                    payout: None,
-                }))
+                for session in &sessions {
+                    match stripe_paid(session, &s.doc.input.currency) {
+                        Ok(Some((reference, amount, date))) => found.push(Receipt {
+                            provider: "stripe".into(),
+                            link: link_id.clone(),
+                            reference,
+                            amount,
+                            date,
+                            authorized: false,
+                            payout: None,
+                        }),
+                        Ok(None) => {}
+                        Err(actual) => {
+                            let got = actual
+                                .as_deref()
+                                .map(str::to_ascii_uppercase)
+                                .unwrap_or_else(|| "an unknown currency".into());
+                            tracing::warn!(
+                                "payments: Stripe session for link {link_id} of invoice {} paid in {got}, expected {}; not recorded",
+                                s.id,
+                                s.doc.input.currency
+                            );
+                            let why = format!(
+                                "Stripe recorded a payment in {got} for this {} invoice; reconcile it manually.",
+                                s.doc.input.currency
+                            );
+                            problem.get_or_insert_with(|| why.clone());
+                            failed.get_or_insert_with(|| AppError::conflict("payment_currency_mismatch", why));
+                            inconclusive = true;
+                            unread.insert((provider.clone(), link_id.clone()));
+                            currency_mismatch += 1;
+                        }
+                    }
+                }
             }
             Err(e) if link.active && (&provider, &link_id) == (&link.provider, &link.link_id) => {
                 problem.get_or_insert_with(|| said(&e));
@@ -931,6 +957,14 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     if misdated > 0 {
         ctx.audit(&st.db, "payments.misdated_skipped", json!({ "invoice_id": s.id, "count": misdated })).await;
     }
+    if currency_mismatch > 0 {
+        ctx.audit(
+            &st.db,
+            "payments.currency_mismatch_skipped",
+            json!({ "invoice_id": s.id, "count": currency_mismatch }),
+        )
+        .await;
+    }
     if let Some(e) = failed {
         // A replacement link must wait for the active link's check; a plain sync still reports what it saved.
         if force || added.is_empty() {
@@ -991,12 +1025,17 @@ fn canonical_provider(p: &str) -> String {
     }
 }
 
-/// A paid Checkout Session as (payment reference, amount, date in UAE time). The date is the charge's
-/// (when it was paid) when the payment intent is expanded, else the session's; the amount is kept at the
-/// invoices' two decimals (thousandths currencies end in 0).
-fn stripe_paid(session: &Value) -> Option<(String, Decimal, String)> {
+/// A paid Checkout Session as (payment reference, amount, date in UAE time), or `Err(actual_currency)` when a paid
+/// session's currency is missing or does not match `expected_currency` (case-insensitive, e.g. Stripe Adaptive Pricing
+/// presenting another currency). The date is the charge's (when it was paid) when the payment intent is expanded, else
+/// the session's; the amount is kept at the invoices' two decimals (thousandths currencies end in 0).
+fn stripe_paid(session: &Value, expected_currency: &str) -> Result<Option<(String, Decimal, String)>, Option<String>> {
     if session["payment_status"] != "paid" {
-        return None;
+        return Ok(None);
+    }
+    let currency = session["currency"].as_str().map(str::trim).filter(|c| !c.is_empty());
+    if !currency.is_some_and(|c| c.eq_ignore_ascii_case(expected_currency)) {
+        return Err(currency.map(str::to_string));
     }
     let intent = &session["payment_intent"];
     let reference = intent.as_str().or(intent["id"].as_str()).or(session["id"].as_str()).unwrap_or_default();
@@ -1006,8 +1045,12 @@ fn stripe_paid(session: &Value) -> Option<(String, Decimal, String)> {
         .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
         .map(|t| t.to_offset(time::macros::offset!(+4)).date().to_string())
         .unwrap_or_else(|| invoices::today().to_string());
-    let scale = stripe_scale(session["currency"].as_str().unwrap_or_default());
-    Some((reference.to_string(), round2(Decimal::new(session["amount_total"].as_i64().unwrap_or(0), scale)), paid_at))
+    let scale = stripe_scale(expected_currency);
+    Ok(Some((
+        reference.to_string(),
+        round2(Decimal::new(session["amount_total"].as_i64().unwrap_or(0), scale)),
+        paid_at,
+    )))
 }
 
 /// What was paid on an invoice beyond its total and not refunded to the customer yet (a credit on them).
@@ -1970,13 +2013,33 @@ mod tests {
         assert_eq!(minor_units(Decimal::from_str("1050.5").unwrap(), "KWD").unwrap(), 1050500, "thousandths");
         assert!(minor_units(Decimal::ONE, "JPY").is_err());
         let session = |currency: &str, minor: i64| json!({ "payment_status": "paid", "id": "cs_1", "currency": currency, "amount_total": minor, "created": 1_765_000_000 });
-        assert_eq!(stripe_paid(&session("kwd", 1050500)).unwrap().1, Decimal::from_str("1050.5").unwrap());
-        assert_eq!(stripe_paid(&session("aed", 105050)).unwrap().1, Decimal::from_str("1050.5").unwrap());
-        assert_eq!(stripe_paid(&session("kwd", 10500)).unwrap().1.to_string(), "10.50", "the invoice's two decimals");
+        assert_eq!(
+            stripe_paid(&session("kwd", 1050500), "KWD").unwrap().unwrap().1,
+            Decimal::from_str("1050.5").unwrap()
+        );
+        assert_eq!(
+            stripe_paid(&session("aed", 105050), "AED").unwrap().unwrap().1,
+            Decimal::from_str("1050.5").unwrap()
+        );
+        assert_eq!(
+            stripe_paid(&session("AED", 105050), "aed").unwrap().unwrap().1,
+            Decimal::from_str("1050.5").unwrap()
+        );
+        assert_eq!(
+            stripe_paid(&session("kwd", 10500), "KWD").unwrap().unwrap().1.to_string(),
+            "10.50",
+            "the invoice's two decimals"
+        );
+        assert_eq!(stripe_paid(&session("usd", 105050), "AED"), Err(Some("usd".into())));
+        let mut missing = session("aed", 105050);
+        missing.as_object_mut().unwrap().remove("currency");
+        assert_eq!(stripe_paid(&missing, "AED"), Err(None));
+        let unpaid = json!({ "payment_status": "unpaid", "id": "cs_2", "currency": "usd", "amount_total": 100 });
+        assert_eq!(stripe_paid(&unpaid, "AED"), Ok(None));
         // Dated when the charge was made (expanded), not when the session opened.
         let mut paid = session("aed", 10000);
         paid["payment_intent"] = json!({ "id": "pi_9", "latest_charge": { "created": 1_765_200_000 } });
-        let (reference, _, date) = stripe_paid(&paid).unwrap();
+        let (reference, _, date) = stripe_paid(&paid, "AED").unwrap().unwrap();
         assert_eq!((reference.as_str(), date.as_str()), ("pi_9", "2025-12-08"));
         assert!(matches!(minor_units(Decimal::ONE, "JPY"), Err(AppError::Api { code: "currency_unsupported", .. })));
         assert_eq!(mode(&Some("rk_test_x".into())), Some("test"));

@@ -591,20 +591,93 @@ pub(crate) fn covering(groups: &[Membership], start: Date, end: Date) -> Option<
     groups.iter().find(|g| g.in_stay(start, end))
 }
 
-/// The Tax Groups the company is or was a member of, as it keeps them.
-pub(crate) async fn memberships(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Membership>> {
-    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as("SELECT id, data FROM tax_group_records WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+/// The Tax Groups the company is or was a member of, as it keeps them, optionally excluding `exclude_group`.
+pub(crate) async fn memberships_on<'e, E: sqlx::PgExecutor<'e>>(
+    conn: E,
+    ctx: &CompanyCtx,
+    exclude_group: Option<Uuid>,
+) -> AppResult<Vec<Membership>> {
+    let rows: Vec<(Uuid, Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, group_id, data FROM tax_group_records WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_all(conn)
+            .await?;
     let mut out = Vec::new();
-    for (id, data) in rows {
+    for (id, group_id, data) in rows {
+        if exclude_group == Some(group_id) {
+            continue;
+        }
         let g: consolidation::GroupData = crate::company::open_doc(&ctx.dek, "tax_group_records", id, &data)?;
         if let Some(tg) = g.tax_group {
             out.push(Membership { company: ctx.id, companies: g.companies, tg });
         }
     }
     Ok(out)
+}
+
+/// The Tax Groups the company is or was a member of, as it keeps them.
+pub(crate) async fn memberships(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Membership>> {
+    memberships_on(&st.db, ctx, None).await
+}
+
+/// Whether two inclusive date intervals overlap (`None` end means open-ended).
+fn stays_overlap((s1, e1): (Date, Option<Date>), (s2, e2): (Date, Option<Date>)) -> bool {
+    e1.is_none_or(|e1| s2 <= e1) && e2.is_none_or(|e2| s1 <= e2)
+}
+
+/// Every date interval during which `company` belongs to (or has a filed return in) `tg`.
+fn member_intervals(tg: &TaxGroup, company: Uuid, companies: &[Uuid]) -> Vec<(Date, Option<Date>)> {
+    let mut intervals = tg.stays_of(company, companies);
+    for f in
+        tg.filed.iter().filter(|f| named(f.latest().2, companies.iter().copied()).iter().any(|l| l.company == company))
+    {
+        if let (Some(s), Some(e)) = (v::parse_date(&f.start), v::parse_date(&f.end))
+            && !intervals.iter().any(|(os, oe)| *os <= s && oe.is_none_or(|u| e <= u))
+        {
+            intervals.push((s, Some(e)));
+        }
+    }
+    intervals
+}
+
+/// Rejects enrolling or updating `ctx.id` in Tax Group `group_id` when its dates overlap any other Tax Group
+/// the company belongs to (or has filed returns in).
+pub(crate) async fn check_no_overlap_on<'e, E: sqlx::PgExecutor<'e>>(
+    conn: E,
+    ctx: &CompanyCtx,
+    group_id: Uuid,
+    tg: &TaxGroup,
+    companies: &[Uuid],
+) -> AppResult<()> {
+    let proposed = member_intervals(tg, ctx.id, companies);
+    if proposed.is_empty() {
+        return Ok(());
+    }
+    for other in memberships_on(conn, ctx, Some(group_id)).await? {
+        let existing = member_intervals(&other.tg, ctx.id, &other.companies);
+        if proposed.iter().any(|p| existing.iter().any(|x| stays_overlap(*p, *x))) {
+            return Err(AppError::conflict(
+                "tax_group_overlap",
+                "A company cannot belong to two Tax Groups for overlapping periods",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects enrolling or updating a Tax Group when any member overlaps another Tax Group for any date.
+pub(crate) async fn check_no_overlap(
+    st: &AppState,
+    auth: &Auth,
+    group_id: Uuid,
+    g: &consolidation::GroupData,
+) -> AppResult<()> {
+    let Some(tg) = g.tax_group.as_ref() else { return Ok(()) };
+    for &c in &g.companies {
+        let ctx = CompanyCtx::load(st, auth.clone(), c).await?;
+        check_no_overlap_on(&st.db, &ctx, group_id, tg, &g.companies).await?;
+    }
+    Ok(())
 }
 
 /// The Tax Group of a consolidation group: its members are the group's companies.
@@ -2754,6 +2827,7 @@ async fn put_tax_group(
     // `exit_snapshots`, so checkpoints reflect the declarations, members and dates that will actually be committed.
     let mut proposed = g.clone();
     apply_tax_group_update(&mut proposed, tg.clone(), companies.clone())?;
+    check_no_overlap(&st, &auth, id, &proposed).await?;
     let refreshed_snapshots = match &proposed.tax_group {
         Some(ptg) if ptg.needs_snapshot_refresh() => {
             Some(try_backfill_exit_snapshots(&st, &auth, &proposed, ptg).await?)
@@ -4928,14 +5002,24 @@ async fn put_loss_transfer(
     };
     e.finish()?;
     let (pa, pb) = periods.expect("checked");
-    // Members of one Tax Group are one taxable person: their losses are pooled, not transferred (Art. 42).
-    // Taking back an obsolete transfer (amount 0) remains permitted on two editable returns.
-    if !req.amount.is_zero()
-        && let Some(tg) = &g.tax_group
-        && tg.stay_of(req.from, &g.companies, pb.start, pb.end).is_some()
-        && tg.stay_of(req.to, &g.companies, pb.start, pb.end).is_some()
-    {
-        return Err(AppError::conflict("tax_group_members", "These companies file as one Tax Group for this period"));
+    // A company whose Tax Period is covered by any Tax Group files as part of that group (Art. 40(4)-(5), Art. 42),
+    // not through a standalone Art. 38 loss transfer. Taking back an obsolete transfer (amount 0) remains permitted.
+    if !req.amount.is_zero() {
+        let covered_in_group = |company: Uuid, start: Date, end: Date| {
+            g.tax_group.as_ref().is_some_and(|tg| {
+                Membership { company, companies: g.companies.clone(), tg: tg.clone() }.in_stay(start, end)
+            })
+        };
+        let from_grouped = covered_in_group(req.from, pa.start, pa.end)
+            || covering(&memberships(&st, &from.ctx).await?, pa.start, pa.end).is_some();
+        let to_grouped = covered_in_group(req.to, pb.start, pb.end)
+            || covering(&memberships(&st, &to.ctx).await?, pb.start, pb.end).is_some();
+        if from_grouped || to_grouped {
+            return Err(AppError::conflict(
+                "tax_group_members",
+                "A company whose period is covered by a Tax Group cannot transfer or receive Tax Losses",
+            ));
+        }
     }
     let side = |direction: &str, other: &Member| corporate_tax::LossTransfer {
         direction: direction.into(),
@@ -6787,5 +6871,22 @@ mod tests {
             "kept_by must repair intermediate C-D segment between two gaps to 50,000"
         );
         assert!(mid_ch.contains(&"2025-01-01".to_string()), "unverified v0 base C must stay flagged: {mid_ch:?}");
+    }
+
+    #[test]
+    fn tax_group_stay_overlap_handles_open_ended_and_adjacent_ranges() {
+        let y24 = (date!(2024 - 01 - 01), Some(date!(2024 - 12 - 31)));
+        let y25 = (date!(2025 - 01 - 01), Some(date!(2025 - 12 - 31)));
+        let y25_open = (date!(2025 - 01 - 01), None);
+        let y26_open = (date!(2026 - 01 - 01), None);
+        assert!(!stays_overlap(y24, y25), "adjacent closed stays do not overlap");
+        assert!(!stays_overlap(y25, y26_open), "closed stay followed immediately by open stay does not overlap");
+        assert!(!stays_overlap(y26_open, y25), "open stay starting after closed stay does not overlap");
+        assert!(stays_overlap(y25_open, y26_open), "two open-ended stays always overlap");
+        assert!(stays_overlap(y25, y25_open), "closed stay overlaps open stay starting on same date");
+        assert!(
+            stays_overlap((date!(2025 - 01 - 01), Some(date!(2025 - 12 - 31))), (date!(2025 - 12 - 31), None)),
+            "single shared boundary day overlaps"
+        );
     }
 }

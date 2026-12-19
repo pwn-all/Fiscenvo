@@ -5745,21 +5745,31 @@ async fn moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates
     assert_eq!(brought_in(&s26), [("2024-12-31".to_string(), rust_decimal::Decimal::from(300_000))]);
 
     // Also test the order where S rejoins first (2027) and then effective_from moves from 2024 to 2025.
-    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon 2", "companies": [p, s, x] }))).await;
+    let p2 = company(&mut ceo, "Falcon Holding 2 LLC", "100123456800003").await;
+    let s2 = company(&mut ceo, "Falcon Services 2 LLC", "100345345400003").await;
+    let x2 = company(&mut ceo, "Falcon Retail 2 LLC", "100456456500003").await;
+    ceo.ok(
+        "POST",
+        &format!("/api/companies/{p2}/ledger/journals"),
+        Some(journal("2025-03-31", "1010", "4000", "100000")),
+    )
+    .await;
+    let ownership2 = json!({ s2.clone(): "100", x2.clone(): "100" });
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon 2", "companies": [p2, s2, x2] }))).await;
     let gid2 = g2["id"].as_str().unwrap();
     let (path2, report2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
-    let tg2 = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
-                      "pre_grouping_losses": { s.clone(): "200000" } });
+    let tg2 = json!({ "parent": p2, "effective_from": "2024-01-01", "ownership": ownership2,
+                      "pre_grouping_losses": { s2.clone(): "200000" } });
     ceo.ok("PUT", &path2, Some(tg2)).await;
     ceo.ok("POST", &format!("{report2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon 2", "companies": [p, x] }))).await;
-    let rejoin2 = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
-                          "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon 2", "companies": [p2, x2] }))).await;
+    let rejoin2 = json!({ "parent": p2, "effective_from": "2024-01-01", "ownership": ownership2,
+                          "joined_on": { s2.clone(): "2027-01-01" }, "pre_grouping_losses": { s2.clone(): "0" } });
     ceo.ok("PUT", &path2, Some(rejoin2)).await;
-    let moved2 = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": ownership,
-                         "joined_on": { s.clone(): "2027-01-01" }, "pre_grouping_losses": { s.clone(): "0" } });
+    let moved2 = json!({ "parent": p2, "effective_from": "2025-01-01", "ownership": ownership2,
+                         "joined_on": { s2.clone(): "2027-01-01" }, "pre_grouping_losses": { s2.clone(): "0" } });
     ceo.ok("PUT", &path2, Some(moved2)).await;
-    let s24_after = ceo.ok("GET", &own("2024"), None).await;
+    let s24_after = ceo.ok("GET", &format!("/api/companies/{s2}/filings/ct/2024-01-01"), None).await;
     assert!(
         !has_check(&s24_after, "ct_tax_group_member"),
         "2024 must be standalone after rejoin+move: {}",
@@ -5851,15 +5861,22 @@ async fn historical_group_returns_include_members_from_earlier_stays() {
     assert_2024(&r24_filed, "filed 2024");
 
     // Pre-existing record with a completed stay but no `stay_pre_grouping`: unfiled 2024 is refused (409), while 2026 works.
-    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Legacy", "companies": [p, s, x] }))).await;
+    let p2 = company(&mut ceo, "Falcon Holding Legacy LLC", "100123456800003").await;
+    let s2 = company(&mut ceo, "Falcon Services Legacy LLC", "100345345400003").await;
+    let x2 = company(&mut ceo, "Falcon Retail Legacy LLC", "100456456500003").await;
+    let ownership2 = json!({ s2.clone(): "100", x2.clone(): "100" });
+    let again2 = json!({ "parent": p2, "effective_from": "2024-01-01", "ownership": ownership2,
+                         "joined_on": { s2.clone(): "2027-01-01" }, "pre_grouping_losses": { s2.clone(): "0" } });
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Legacy", "companies": [p2, s2, x2] }))).await;
     let gid2 = g2["id"].as_str().unwrap();
     let (path2, report2) = (format!("/api/groups/{gid2}/tax-group"), format!("/api/groups/{gid2}/corporate-tax"));
-    let tg2 = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": ownership,
-                      "pre_grouping_losses": { s.clone(): "100000" } });
+    let tg2 = json!({ "parent": p2, "effective_from": "2024-01-01", "ownership": ownership2,
+                      "pre_grouping_losses": { s2.clone(): "100000" } });
     ceo.ok("PUT", &path2, Some(tg2)).await;
     ceo.ok("POST", &format!("{report2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon Legacy", "companies": [p, x] }))).await;
-    ceo.ok("PUT", &path2, Some(again)).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon Legacy", "companies": [p2, x2] })))
+        .await;
+    ceo.ok("PUT", &path2, Some(again2)).await;
     let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
     let cur2 =
         ceo.ok("GET", "/api/groups", None).await.as_array().unwrap().iter().find(|g| g["id"] == gid2).unwrap().clone();
@@ -6298,93 +6315,95 @@ async fn stock_sold_to_non_participating_member_is_not_eliminated() {
 #[tokio::test]
 async fn legacy_left_stay_preserves_declaration_across_read_save_and_rejoin() {
     let Some((mut ceo, db)) = owner("ctg-legacy-left").await else { return };
-    let p = company(&mut ceo, "Falcon Holding LLC", "100123456700003").await;
-    let s = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
-    let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
-    ceo.ok(
-        "POST",
-        &format!("/api/companies/{p}/ledger/journals"),
-        Some(journal("2024-03-31", "1010", "4000", "100000")),
-    )
-    .await;
-    ceo.ok(
-        "POST",
-        &format!("/api/companies/{s}/ledger/journals"),
-        Some(journal("2024-03-31", "1010", "4000", "500000")),
-    )
-    .await;
     let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
 
-    let make_legacy_group = async |ceo: &mut Browser, name: &str| -> (String, String, String) {
-        let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": name, "companies": [p, s, x] }))).await;
-        let gid = g["id"].as_str().unwrap().to_string();
-        let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
-        ceo.ok(
-            "PUT",
-            &path,
-            Some(json!({ "parent": p, "effective_from": "2024-01-01",
+    let make_legacy_group =
+        async |ceo: &mut Browser, name: &str, suffix: &str| -> (String, String, String, String, String, String) {
+            let p = company(ceo, &format!("Falcon Holding {suffix} LLC"), &format!("100123456{suffix}00003")).await;
+            let s = company(ceo, &format!("Falcon Services {suffix} LLC"), &format!("100345345{suffix}00003")).await;
+            let x = company(ceo, &format!("Falcon Retail {suffix} LLC"), &format!("100456456{suffix}00003")).await;
+            ceo.ok(
+                "POST",
+                &format!("/api/companies/{p}/ledger/journals"),
+                Some(journal("2024-03-31", "1010", "4000", "100000")),
+            )
+            .await;
+            ceo.ok(
+                "POST",
+                &format!("/api/companies/{s}/ledger/journals"),
+                Some(journal("2024-03-31", "1010", "4000", "500000")),
+            )
+            .await;
+            let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": name, "companies": [p, s, x] }))).await;
+            let gid = g["id"].as_str().unwrap().to_string();
+            let (path, rep) = (format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}/corporate-tax"));
+            ceo.ok(
+                "PUT",
+                &path,
+                Some(json!({ "parent": p, "effective_from": "2024-01-01",
                          "ownership": { s.clone(): "100", x.clone(): "100" },
                          "pre_grouping_losses": { s.clone(): "100000" } })),
-        )
-        .await;
-        ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-        ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": name, "companies": [p, x] }))).await;
-        let cur = ceo
-            .ok("GET", "/api/groups", None)
-            .await
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == gid.as_str())
-            .unwrap()
-            .clone();
-        let mut legacy_tg = cur["tax_group"].clone();
-        legacy_tg.as_object_mut().unwrap().remove("stays");
-        legacy_tg.as_object_mut().unwrap().remove("stay_pre_grouping");
-        legacy_tg["pre_grouping_losses"] = json!({ s.clone(): "100000" });
-        let legacy = json!({
-            "name": cur["name"], "companies": cur["companies"],
-            "year_end_month": cur["year_end_month"], "tax_group": legacy_tg
-        });
-        kept_before(&db, &uid, PW, &gid, &legacy).await;
-        ceo.ok("GET", "/api/groups", None).await;
-        (gid, path, rep)
-    };
+            )
+            .await;
+            ceo.ok("POST", &format!("{rep}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" })))
+                .await;
+            ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": name, "companies": [p, x] }))).await;
+            let cur = ceo
+                .ok("GET", "/api/groups", None)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == gid.as_str())
+                .unwrap()
+                .clone();
+            let mut legacy_tg = cur["tax_group"].clone();
+            legacy_tg.as_object_mut().unwrap().remove("stays");
+            legacy_tg.as_object_mut().unwrap().remove("stay_pre_grouping");
+            legacy_tg["pre_grouping_losses"] = json!({ s.clone(): "100000" });
+            let legacy = json!({
+                "name": cur["name"], "companies": cur["companies"],
+                "year_end_month": cur["year_end_month"], "tax_group": legacy_tg
+            });
+            kept_before(&db, &uid, PW, &gid, &legacy).await;
+            ceo.ok("GET", "/api/groups", None).await;
+            (p, s, x, gid, path, rep)
+        };
 
     // Case A: Direct read + save while S is still out preserves 100k for unfiled 2024.
-    let (_, path1, rep1) = make_legacy_group(&mut ceo, "Falcon Legacy A").await;
+    let (p1, s1, x1, _, path1, rep1) = make_legacy_group(&mut ceo, "Falcon Legacy A", "7").await;
     let r24 = ceo.ok("GET", &format!("{rep1}?start=2024-01-01"), None).await;
-    assert_eq!(line(&r24, &s, "pre_grouping_used").as_deref(), Some("100000.00"), "direct read: {}", r24["members"]);
+    assert_eq!(line(&r24, &s1, "pre_grouping_used").as_deref(), Some("100000.00"), "direct read: {}", r24["members"]);
     // Save Tax Group while S is still out (form only sends current companies).
     ceo.ok(
         "PUT",
         &path1,
-        Some(json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { x.clone(): "100" },
+        Some(json!({ "parent": p1, "effective_from": "2024-01-01", "ownership": { x1.clone(): "100" },
                      "pre_grouping_losses": {} })),
     )
     .await;
     let r24_after_save = ceo.ok("GET", &format!("{rep1}?start=2024-01-01"), None).await;
     assert_eq!(
-        line(&r24_after_save, &s, "pre_grouping_used").as_deref(),
+        line(&r24_after_save, &s1, "pre_grouping_used").as_deref(),
         Some("100000.00"),
         "after save while out: {}",
         r24_after_save["members"]
     );
 
     // Case B: Re-admitting S from 2027 with 0 preserves the legacy 2024 declaration of 100k.
-    let (_, path2, rep2) = make_legacy_group(&mut ceo, "Falcon Legacy B").await;
+    let (p2, s2, x2, _, path2, rep2) = make_legacy_group(&mut ceo, "Falcon Legacy B", "8").await;
     ceo.ok(
         "PUT",
         &path2,
-        Some(json!({ "parent": p, "effective_from": "2024-01-01",
-                     "ownership": { s.clone(): "100", x.clone(): "100" },
-                     "joined_on": { s.clone(): "2027-01-01" },
-                     "pre_grouping_losses": { s.clone(): "0" } })),
+        Some(json!({ "parent": p2, "effective_from": "2024-01-01",
+                     "ownership": { s2.clone(): "100", x2.clone(): "100" },
+                     "joined_on": { s2.clone(): "2027-01-01" },
+                     "pre_grouping_losses": { s2.clone(): "0" } })),
     )
     .await;
     let r24_rejoin = ceo.ok("GET", &format!("{rep2}?start=2024-01-01"), None).await;
     assert_eq!(
-        line(&r24_rejoin, &s, "pre_grouping_used").as_deref(),
+        line(&r24_rejoin, &s2, "pre_grouping_used").as_deref(),
         Some("100000.00"),
         "after rejoin: {}",
         r24_rejoin["members"]
@@ -10559,4 +10578,344 @@ async fn transitive_disclosure_replay_clears_stale_sbr_blocker_when_earlier_peri
         (StatusCode::CONFLICT, Some("no_difference")),
         "a truly unchanged 0-delta disclosure must still return no_difference: {body}"
     );
+}
+
+#[tokio::test]
+async fn loss_transfer_rejected_when_either_party_in_any_tax_group() {
+    let Some((mut ceo, _)) = owner("ct-loss-transfer-cross-tg").await else { return };
+    let parent = company(&mut ceo, "Falcon Holding LLC", "100111222300003").await;
+    let member = company(&mut ceo, "Falcon Member LLC", "100222333400003").await;
+    let external = company(&mut ceo, "External Profit LLC", "100333444500003").await;
+    let ext_loss = company(&mut ceo, "External Loss LLC", "100444555600003").await;
+
+    // 2025 books: member has a 200k loss, external has 500k profit, ext_loss has 100k loss.
+    // 2026 books: member has 150k loss, external has 500k profit.
+    spend(&mut ceo, &member, "2025-03-01", "200000", "Supplier", None).await;
+    let cust_ext = customer(&mut ceo, &external, "Buyer A LLC", "100999111200003").await;
+    sell(&mut ceo, &external, &cust_ext, "2025-03-01", &[("S", "500000")]).await;
+    spend(&mut ceo, &ext_loss, "2025-03-01", "100000", "Supplier", None).await;
+    spend(&mut ceo, &member, "2026-03-01", "150000", "Supplier", None).await;
+    sell(&mut ceo, &external, &cust_ext, "2026-03-01", &[("S", "500000")]).await;
+
+    // Group 1 is a Tax Group [parent, member] covering 2025 only (effective_to = 2025-12-31).
+    let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "TG1", "companies": [parent, member] }))).await;
+    let g1_id = g1["id"].as_str().unwrap().to_string();
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": parent,
+            "effective_from": "2025-01-01",
+            "effective_to": "2025-12-31",
+            "ownership": { member.clone(): "100" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+
+    // Group 2 is a second ordinary consolidation group pairing Tax Group member with external companies.
+    let g2 = ceo
+        .ok("POST", "/api/groups", Some(json!({ "name": "G2 Ordinary", "companies": [member, external, ext_loss] })))
+        .await;
+    let g2_transfers = format!("/api/groups/{}/loss-transfers", g2["id"].as_str().unwrap());
+
+    // 1. Tax Group member as transferor (member -> external) for covered period 2025: rejected!
+    let (st_out, err_out) = ceo
+        .call(
+            "PUT",
+            &g2_transfers,
+            Some(json!({
+                "from": member, "to": external, "period_start": "2025-01-01",
+                "amount": "100000", "ownership": "100", "confirmed": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st_out, err_out["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_members")),
+        "transferor in another Tax Group must be rejected: {err_out}"
+    );
+
+    // 2. Tax Group member as transferee (ext_loss -> member) for covered period 2025: rejected!
+    let (st_in, err_in) = ceo
+        .call(
+            "PUT",
+            &g2_transfers,
+            Some(json!({
+                "from": ext_loss, "to": member, "period_start": "2025-01-01",
+                "amount": "50000", "ownership": "100", "confirmed": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st_in, err_in["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_members")),
+        "transferee in another Tax Group must be rejected: {err_in}"
+    );
+
+    // 3. Uncovered period (2026, after TG1 ended 2025-12-31): transfer between member and external succeeds.
+    ceo.ok(
+        "PUT",
+        &g2_transfers,
+        Some(json!({
+            "from": member, "to": external, "period_start": "2026-01-01",
+            "amount": "100000", "ownership": "100", "confirmed": true
+        })),
+    )
+    .await;
+
+    // 4. Retroactive Tax Group covering 2026 after transfer already written on draft returns:
+    //    External transferee cannot approve its 2026 return (prevents double counting the loss).
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": parent,
+            "effective_from": "2025-01-01",
+            "effective_to": null,
+            "ownership": { member.clone(): "100" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    let ext_ct_26 = format!("/api/companies/{external}/filings/ct/2026-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ext_ct_26}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (st_app, err_app) = ceo.call("POST", &format!("{ext_ct_26}/approve"), None).await;
+    assert_eq!(
+        (st_app, err_app["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_members")),
+        "approving external transferee return must fail once transferor is in a Tax Group: {err_app}"
+    );
+
+    // Taking back the obsolete transfer (amount 0) succeeds, after which external can approve its 2026 return.
+    let cleared = ceo
+        .ok(
+            "PUT",
+            &g2_transfers,
+            Some(json!({
+                "from": member, "to": external, "period_start": "2026-01-01",
+                "amount": "0", "ownership": "100", "confirmed": true
+            })),
+        )
+        .await;
+    assert_eq!(cleared["transfers"], json!([]));
+    ceo.ok("POST", &format!("{ext_ct_26}/approve"), None).await;
+
+    // 5. Same check in reverse: transferor (ext_loss) cannot approve its 2026 return if transferee (member)
+    //    joins a Tax Group retroactively (prevents dropping the loss).
+    spend(&mut ceo, &ext_loss, "2026-03-01", "80000", "Supplier", None).await;
+    // End TG1 at 2025-12-31 so 2026 is standalone, record transfer ext_loss -> member, then extend TG1 again.
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": parent,
+            "effective_from": "2025-01-01",
+            "effective_to": "2025-12-31",
+            "ownership": { member.clone(): "100" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &g2_transfers,
+        Some(json!({
+            "from": ext_loss, "to": member, "period_start": "2026-01-01",
+            "amount": "80000", "ownership": "100", "confirmed": true
+        })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": parent,
+            "effective_from": "2025-01-01",
+            "effective_to": null,
+            "ownership": { member.clone(): "100" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    let ext_loss_ct_26 = format!("/api/companies/{ext_loss}/filings/ct/2026-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ext_loss_ct_26}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (st_app2, err_app2) = ceo.call("POST", &format!("{ext_loss_ct_26}/approve"), None).await;
+    assert_eq!(
+        (st_app2, err_app2["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_members")),
+        "approving external transferor return must fail once transferee is in a Tax Group: {err_app2}"
+    );
+}
+
+#[tokio::test]
+async fn company_cannot_belong_to_two_tax_groups_for_overlapping_periods() {
+    let Some((mut ceo, _)) = owner("ct-tg-cross-overlap").await else { return };
+    let p1 = company(&mut ceo, "Alpha Parent LLC", "100511111100003").await;
+    let p2 = company(&mut ceo, "Beta Parent LLC", "100522222200003").await;
+    let p3 = company(&mut ceo, "Gamma Parent LLC", "100533333300003").await;
+    let s = company(&mut ceo, "Shared Sub LLC", "100544444400003").await;
+    let s3 = company(&mut ceo, "Gamma Sub LLC", "100555555500003").await;
+
+    let g1 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "TG1", "companies": [p1, s] }))).await;
+    let g2 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "TG2", "companies": [p2, s] }))).await;
+    let g3 = ceo.ok("POST", "/api/groups", Some(json!({ "name": "TG3", "companies": [p3, s3] }))).await;
+    let (g1_id, g2_id, g3_id) = (
+        g1["id"].as_str().unwrap().to_string(),
+        g2["id"].as_str().unwrap().to_string(),
+        g3["id"].as_str().unwrap().to_string(),
+    );
+
+    // 1. Enroll [p1, s] in TG1 open-ended from 2025-01-01.
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": p1, "effective_from": "2025-01-01", "effective_to": null,
+            "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+
+    // 2. Enrolling s in TG2 open-ended from 2026-01-01 overlaps open-ended TG1 -> 409 tax_group_overlap.
+    let (st1, err1) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{g2_id}/tax-group"),
+            Some(json!({
+                "parent": p2, "effective_from": "2026-01-01", "effective_to": null,
+                "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st1, err1["error"].as_str()),
+        (StatusCode::CONFLICT, Some("tax_group_overlap")),
+        "open-ended TG1 must block enrolling s in TG2 from 2026: {err1}"
+    );
+
+    // 3. End TG1 on 2025-12-31. Now enrolling s in TG2 for 2025 overlaps, but adjacent 2026..None succeeds!
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g1_id}/tax-group"),
+        Some(json!({
+            "parent": p1, "effective_from": "2025-01-01", "effective_to": "2025-12-31",
+            "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    let (st2, err2) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{g2_id}/tax-group"),
+            Some(json!({
+                "parent": p2, "effective_from": "2025-01-01", "effective_to": "2025-12-31",
+                "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+            })),
+        )
+        .await;
+    assert_eq!((st2, err2["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_overlap")));
+
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g2_id}/tax-group"),
+        Some(json!({
+            "parent": p2, "effective_from": "2026-01-01", "effective_to": null,
+            "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+
+    // 4. Extending TG1's effective_to back to open-ended (or 2026-12-31) now overlaps TG2 -> 409 tax_group_overlap.
+    let (st3, err3) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{g1_id}/tax-group"),
+            Some(json!({
+                "parent": p1, "effective_from": "2025-01-01", "effective_to": null,
+                "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+            })),
+        )
+        .await;
+    assert_eq!((st3, err3["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_overlap")));
+
+    // 5. Adding s via joined_on to TG3 ([p3, s3] from 2025-01-01):
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g3_id}/tax-group"),
+        Some(json!({
+            "parent": p3, "effective_from": "2025-01-01", "effective_to": null,
+            "ownership": { s3.clone(): "100" }, "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    // Joining TG3 on 2026-01-01 overlaps open-ended TG2 -> rejected!
+    let (st4, err4) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{g3_id}/tax-group"),
+            Some(json!({
+                "parent": p3, "effective_from": "2025-01-01", "effective_to": null,
+                "ownership": { s3.clone(): "100", s.clone(): "100" },
+                "joined_on": { s.clone(): "2026-01-01" },
+                "pre_grouping_losses": {}
+            })),
+        )
+        .await;
+    assert_eq!((st4, err4["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_overlap")));
+
+    // End TG2 on 2026-12-31, then joining TG3 on 2027-01-01 succeeds!
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g2_id}/tax-group"),
+        Some(json!({
+            "parent": p2, "effective_from": "2026-01-01", "effective_to": "2026-12-31",
+            "ownership": { s.clone(): "100" }, "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g3_id}/tax-group"),
+        Some(json!({
+            "parent": p3, "effective_from": "2025-01-01", "effective_to": null,
+            "ownership": { s3.clone(): "100", s.clone(): "100" },
+            "joined_on": { s.clone(): "2027-01-01" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
+
+    // Moving s's joined_on in TG3 backwards to 2026-01-01 overlaps TG2 -> rejected!
+    let (st5, err5) = ceo
+        .call(
+            "PUT",
+            &format!("/api/groups/{g3_id}/tax-group"),
+            Some(json!({
+                "parent": p3, "effective_from": "2025-01-01", "effective_to": null,
+                "ownership": { s3.clone(): "100", s.clone(): "100" },
+                "joined_on": { s.clone(): "2026-01-01" },
+                "pre_grouping_losses": {}
+            })),
+        )
+        .await;
+    assert_eq!((st5, err5["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_overlap")));
+
+    // 6. Dissolving TG2 frees 2026 so moving s's joined_on in TG3 to 2026-01-01 now succeeds!
+    ceo.ok("DELETE", &format!("/api/groups/{g2_id}/tax-group"), None).await;
+    ceo.ok(
+        "PUT",
+        &format!("/api/groups/{g3_id}/tax-group"),
+        Some(json!({
+            "parent": p3, "effective_from": "2025-01-01", "effective_to": null,
+            "ownership": { s3.clone(): "100", s.clone(): "100" },
+            "joined_on": { s.clone(): "2026-01-01" },
+            "pre_grouping_losses": {}
+        })),
+    )
+    .await;
 }

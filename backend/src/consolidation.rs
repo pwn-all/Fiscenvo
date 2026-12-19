@@ -299,6 +299,14 @@ async fn save(
             .bind(&companies)
             .fetch_all(&mut *tx)
             .await?;
+    // Serialize cross-group membership checks per company in sorted order so concurrent Tax Group updates
+    // cannot enroll the same company in two Tax Groups for overlapping periods.
+    for &c in &companies {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('tax_group_member:' || $1::text, 0))")
+            .bind(c)
+            .execute(&mut *tx)
+            .await?;
+    }
     for c in companies {
         if !g.companies.contains(&c) && !filed.contains(&c) {
             sqlx::query("DELETE FROM tax_group_records WHERE group_id = $1 AND company_id = $2")
@@ -318,6 +326,7 @@ async fn save(
         if !versions.contains(&(c, ctx.key_version)) {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
         }
+        tax_group::check_no_overlap_on(&mut *tx, &ctx, id, tg, &g.companies).await?;
         let part = tax_group::kept_by(g, c);
         let written = match kept.iter().find(|k| k.1 == c) {
             Some(&(row, _)) => {
@@ -412,6 +421,9 @@ async fn update(
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
+    }
+    if g.tax_group.is_some() {
+        tax_group::check_no_overlap(&st, &auth, id, &g).await?;
     }
     let refreshed_snapshots = match &old.tax_group {
         Some(tg) if tg.needs_snapshot_refresh() => {

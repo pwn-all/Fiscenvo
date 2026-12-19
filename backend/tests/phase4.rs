@@ -288,7 +288,7 @@ async fn payments_and_agent() {
     // A provider receipt dated before the sale needs an advance. Staff must see
     // why sync did not apply it, even when the polling request runs in the background.
     stripe.lock().unwrap().paid.push(json!({
-        "id": "cs_1", "payment_link": "plink_1", "payment_status": "paid", "amount_total": 105000,
+        "id": "cs_1", "payment_link": "plink_1", "payment_status": "paid", "currency": "aed", "amount_total": 105000,
         "payment_intent": "pi_1", "created": 1_795_913_600
     }));
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
@@ -392,8 +392,8 @@ async fn payments_and_agent() {
 
     // Paid but not synced yet: asking for a new link records the payment instead of replacing the link.
     let session = |link: &str, pi: &str| {
-        json!({ "id": format!("cs_{pi}"), "payment_link": link, "payment_status": "paid", "amount_total": 105000,
-                "payment_intent": pi, "created": 1_796_000_000 })
+        json!({ "id": format!("cs_{pi}"), "payment_link": link, "payment_status": "paid", "currency": "aed",
+                "amount_total": 105000, "payment_intent": pi, "created": 1_796_000_000 })
     };
     let inv3_id = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{inv3_id}/payment-link"), None).await;
@@ -505,7 +505,8 @@ async fn payments_and_agent() {
         .await
         .unwrap();
     stripe.lock().unwrap().paid.push(json!({ "id": "cs_late", "payment_link": format!("plink_{plink5}"),
-        "payment_status": "paid", "amount_total": 105000, "payment_intent": "pi_late", "created": 1_796_000_000 }));
+        "payment_status": "paid", "currency": "aed", "amount_total": 105000, "payment_intent": "pi_late",
+        "created": 1_796_000_000 }));
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
     let late = ceo.ok("GET", &format!("{base}/invoices/{inv5_id}"), None).await;
     assert_eq!(
@@ -873,4 +874,111 @@ async fn stripe_on_demand_sessions_and_overpayments() {
     // --- Switching Stripe off deletes the pay page's grant: its links answer 404 ---------------------------
     ceo.ok("PUT", &format!("{base}/payment-settings"), Some(json!({ "provider": "none" }))).await;
     assert_eq!(customer_side.call("GET", &link2, None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn stripe_checkout_session_rejects_mismatched_and_missing_currency() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (stripe_url, stripe) = fake_stripe().await;
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = stripe_url;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Owner", &format!("ccy-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "email": "pay@oasis.example",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payment-settings"),
+        Some(json!({ "provider": "stripe", "secret_key": "rk_test_123" })),
+    )
+    .await;
+
+    // 1. On-demand Checkout Session paid in USD for an AED invoice (e.g. Stripe Adaptive Pricing) is NOT recorded.
+    let inv1 = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let link1 = ceo.ok("POST", &format!("{base}/invoices/{inv1}/payment-link"), None).await["online_payment"]["url"]
+        .as_str()
+        .unwrap()
+        .replace("https://books.test/pay/", "/api/pay/");
+    let mut customer_side = Browser::new(&app);
+    customer_side.ok("POST", &link1, None).await; // creates cs_1
+    {
+        let mut st = stripe.lock().unwrap();
+        let s1 = &mut st.sessions[0];
+        s1["status"] = json!("complete");
+        s1["payment_status"] = json!("paid");
+        s1["currency"] = json!("usd");
+        s1["amount_total"] = json!(28600);
+        s1["payment_intent"] = json!("pi_usd");
+    }
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
+    let shown1 = ceo.ok("GET", &format!("{base}/invoices/{inv1}"), None).await;
+    assert_eq!(
+        (shown1["payment_status"].as_str(), shown1["totals"]["due"].as_str()),
+        (Some("unpaid"), Some("1050.00"))
+    );
+    assert!(shown1["payments"].as_array().unwrap().is_empty(), "mismatched currency payment must not be recorded");
+    assert!(
+        shown1["online_payment"]["last_error"].as_str().is_some_and(|e| e.contains("USD") && e.contains("AED")),
+        "last_error should explain the currency mismatch: {shown1}"
+    );
+    // Asking for a replacement link or another checkout session is refused so the customer cannot be charged twice.
+    let (st_rep, err_rep) = ceo.call("POST", &format!("{base}/invoices/{inv1}/payment-link"), None).await;
+    assert_eq!((st_rep, err_rep["error"].as_str()), (StatusCode::CONFLICT, Some("payment_currency_mismatch")));
+    let (st_pay, err_pay) = customer_side.call("POST", &link1, None).await;
+    assert_eq!((st_pay, err_pay["error"].as_str()), (StatusCode::CONFLICT, Some("payment_currency_mismatch")));
+
+    // 2. Missing currency on a paid Checkout Session is also rejected.
+    let inv2 = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let link2 = ceo.ok("POST", &format!("{base}/invoices/{inv2}/payment-link"), None).await["online_payment"]["url"]
+        .as_str()
+        .unwrap()
+        .replace("https://books.test/pay/", "/api/pay/");
+    customer_side.ok("POST", &link2, None).await; // creates cs_2
+    {
+        let mut st = stripe.lock().unwrap();
+        let s2 = &mut st.sessions[1];
+        s2["status"] = json!("complete");
+        s2["payment_status"] = json!("paid");
+        s2.as_object_mut().unwrap().remove("currency");
+        s2["payment_intent"] = json!("pi_noccy");
+    }
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 0);
+    let shown2 = ceo.ok("GET", &format!("{base}/invoices/{inv2}"), None).await;
+    assert_eq!(shown2["payment_status"], "unpaid");
+    assert!(shown2["payments"].as_array().unwrap().is_empty());
+
+    // 3. Matching currency (case-insensitive: "AED" vs invoice "AED") records cleanly.
+    {
+        let mut st = stripe.lock().unwrap();
+        st.sessions[1]["currency"] = json!("AED");
+    }
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    let paid2 = ceo.ok("GET", &format!("{base}/invoices/{inv2}"), None).await;
+    assert_eq!((paid2["payment_status"].as_str(), paid2["totals"]["due"].as_str()), (Some("paid"), Some("0.00")));
+    assert_eq!(paid2["payments"][0]["reference"], "pi_noccy");
+    assert!(paid2["online_payment"]["last_error"].is_null());
 }
