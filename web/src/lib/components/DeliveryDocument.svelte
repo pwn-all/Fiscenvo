@@ -29,7 +29,7 @@
 	const nq = new Intl.NumberFormat('en-AE', { maximumFractionDigits: 4 });
 	const day = (v?: string | null) => (v ? v.slice(0, 10).split('-').reverse().join('/') : '');
 	const addr = (a?: Address) =>
-		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
+		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country?.trim()].filter(Boolean).join(', ') : '';
 	const title = bi('p.delivery_note');
 	const statement = bi('p.not_tax_invoice');
 	const buyer = $derived(note.customer);

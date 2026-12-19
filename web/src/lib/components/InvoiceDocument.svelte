@@ -71,9 +71,12 @@
 		isQuote ? [] : [...new Set(invoice.lines.filter((l) => l.tax_category === 'AE').map((l) => (l.rc_goods_type?.startsWith('DL8.48.3.') ? 'p.rc.3' : 'p.rc.8') as Key))]
 	);
 	const foreign = $derived(invoice.currency !== 'AED');
+	// UAE Human Readability Format v1.0 (IBT-040, IBT-055, IBT-080): always show the country code, including AE.
 	const addr = (a?: Address) =>
-		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
+		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country?.trim()].filter(Boolean).join(', ') : '';
 	const rateLabel = (c: string) => (c === 'S' || c === 'AE' ? '5%' : c === 'Z' ? '0%' : tc('tax', c));
+	const vatMeta = (c: string) => (c === 'S' ? '5% (S)' : c === 'Z' ? '0% (Z)' : c === 'AE' ? '5% RC (AE)' : `${tc('tax', c)} (${c})`);
+	const lineTotalAed = (lt?: { net_aed?: string; tax_aed?: string }) => (lt ? fmtCents(cents(lt.net_aed ?? '0') + cents(lt.tax_aed ?? '0')) : '0.00');
 	const principal = $derived(invoice.principal);
 	// Written off as a bad debt (docs/TAX-FILING.md "Bad debt relief"): what is neither paid nor still due.
 	const cents = (v: string) => {
@@ -145,6 +148,8 @@
 		<dl class="box facts">
 			<dt>{@render L('p.number')}</dt><dd class="mono strong">{invoice.number ?? '—'}</dd>
 			<dt>{@render L('p.date')}</dt><dd>{day(invoice.issue_date)}</dd>
+			{#if !isQuote && invoice.type_code}<dt>{@render L('view.type_code')}</dt><dd class="mono">{invoice.type_code}</dd>{/if}
+			<dt>{@render L('ed.currency')}</dt><dd class="mono">{invoice.currency}</dd>
 			{#if invoice.due_date}<dt>{@render L(isOrder ? 'p.deliver_by' : isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
 			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
 			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
@@ -178,36 +183,54 @@
 		</dl>
 	</section>
 
-	<table class="lines">
-		<thead>
-			<tr>
-				<th>#</th>
-				<th class="desc">{@render L('p.description')}</th>
-				<th class="n">{@render L('p.qty')}</th>
-				<th class="n">{@render L('p.unit_price')}</th>
-				<th class="n">{@render L('p.discount')}</th>
-				<th class="n">{@render L('p.vat_rate')}</th>
-				<th class="n">{@render L('p.net')} ({mark(invoice.currency)})</th>
-			</tr>
-		</thead>
-		<tbody>
-			{#each invoice.lines as l, i (i)}
+	<div class="table-wrap">
+		<table class="lines">
+			<thead>
 				<tr>
-					<td>{i + 1}</td>
-					<td class="desc">
-						{l.description}
-						{#if l.hs_code}<div class="muted small">HS {l.hs_code}</div>{/if}
-						{#each l.attributes ?? [] as a, k (k)}<div class="muted small" dir="auto">{a.name}: {a.value}</div>{/each}
-					</td>
-					<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
-					<td class="n">{printedPrice(l.unit_price)}</td>
-					<td class="n">{l.discount_percent ? `${l.discount_percent}%` : '—'}</td>
-					<td class="n">{rateLabel(l.tax_category)}</td>
-					<td class="n">{amt(invoice.totals.lines[i]?.net)}</td>
+					<th>#</th>
+					<th class="desc">{@render L('p.description')}</th>
+					<th class="n">{@render L('p.qty')}</th>
+					<th class="n">{@render L('p.unit_price')}</th>
+					<th class="n">{@render L('p.discount')}</th>
+					{#if margin}
+						<th class="n">{@render L('p.vat_rate')}</th>
+						<th class="n"><span class="bi"><span>{bi('p.net').en} ({mark(invoice.currency)})</span><span lang="ar" dir="rtl">{bi('p.net').ar}</span></span></th>
+					{:else}
+						<th class="n"><span class="bi"><span>{bi('io.field.net_amount').en} ({mark(invoice.currency)})</span><span lang="ar" dir="rtl">{bi('io.field.net_amount').ar}</span></span></th>
+						<th class="n"><span class="bi"><span>{bi('p.vat_rate').en} ({mark('AED')})</span><span lang="ar" dir="rtl">{bi('p.vat_rate').ar}</span></span></th>
+						<th class="n"><span class="bi"><span>{bi('p.total_margin').en} ({mark('AED')})</span><span lang="ar" dir="rtl">{bi('p.total_margin').ar}</span></span></th>
+					{/if}
 				</tr>
-			{/each}
-		</tbody>
-	</table>
+			</thead>
+			<tbody>
+				{#each invoice.lines as l, i (i)}
+					{@const lt = invoice.totals.lines[i]}
+					<tr>
+						<td>{i + 1}</td>
+						<td class="desc">
+							{l.description}
+							{#if l.hs_code}<div class="muted small">HS {l.hs_code}</div>{/if}
+							{#each l.attributes ?? [] as a, k (k)}<div class="muted small" dir="auto">{a.name}: {a.value}</div>{/each}
+						</td>
+						<td class="n">{nq.format(Number(l.quantity))} {en[`unit.${l.unit_code}` as keyof typeof en] ?? l.unit_code}</td>
+						<td class="n">{printedPrice(l.unit_price)}</td>
+						<td class="n">{l.discount_percent ? `${l.discount_percent}%` : '—'}</td>
+						{#if margin}
+							<td class="n">{rateLabel(l.tax_category)}</td>
+							<td class="n">{amt(lt?.net)}</td>
+						{:else}
+							<td class="n">{amt(lt?.net)}</td>
+							<td class="n">
+								<div>{amt(lt?.tax_aed)}</div>
+								<div class="muted small">{vatMeta(l.tax_category)}</div>
+							</td>
+							<td class="n">{amt(lineTotalAed(lt))}</td>
+						{/if}
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
 
 	<section class="bottom">
 		<div class="notes">
@@ -256,7 +279,7 @@
 				{/if}
 				<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
 				{#each invoice.totals.breakdown as b (b.category + b.rate)}
-					<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
+					<dt class="muted small">{tc('tax', b.category)}{b.category === 'AE' && b.rate ? ` ${b.rate}%` : ''} ({b.category}) · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
 				{/each}
 				<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
 				<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{mark(invoice.currency)} {amt(invoice.totals.tax_inclusive)}</dd>
@@ -456,6 +479,10 @@
 		margin: 0;
 		text-align: right;
 	}
+	.table-wrap {
+		overflow-x: auto;
+		max-width: 100%;
+	}
 	.lines {
 		width: 100%;
 		border-collapse: collapse;
@@ -466,14 +493,14 @@
 		font-weight: 650;
 		color: #3f3f46;
 		text-align: left;
-		padding: 6px 8px;
+		padding: 6px 6px;
 	}
 	.lines th .bi {
 		flex-direction: column;
 		gap: 0;
 	}
 	.lines td {
-		padding: 8px;
+		padding: 8px 6px;
 		border-bottom: 1px solid #e4e4e7;
 		vertical-align: top;
 	}
@@ -483,7 +510,7 @@
 		font-variant-numeric: tabular-nums;
 	}
 	.desc {
-		width: 40%;
+		width: 30%;
 	}
 	.bottom {
 		display: grid;
@@ -540,6 +567,9 @@
 			font-size: 11px;
 			-webkit-print-color-adjust: exact;
 			print-color-adjust: exact;
+		}
+		.table-wrap {
+			overflow: visible;
 		}
 		.lines tr {
 			break-inside: avoid;

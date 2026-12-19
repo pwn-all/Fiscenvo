@@ -215,6 +215,13 @@ impl Layout {
         let w = self.sh.width(text, size, bold);
         self.text(right - w, y, size, bold, color, text);
     }
+    /// Right-aligned text inside horizontal column bounds `(left, right)`, shrunk only if needed to fit.
+    fn right_in(&mut self, (left, right): (f32, f32), y: f32, size: f32, bold: bool, color: Rgb, text: &str) {
+        let max_w = right - left - 6.0;
+        let w = self.sh.width(text, size, bold);
+        let s = if w > max_w && max_w > 0.0 { (size * max_w / w).max(5.5) } else { size };
+        self.right(right - 3.0, y, s, bold, color, text);
+    }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb) {
         self.op(Op::Rect { x, y, w, h, color });
     }
@@ -247,7 +254,7 @@ fn day(s: &str) -> String {
 
 pub fn address(a: &Address) -> String {
     let po = a.po_box.as_ref().map(|p| format!("P.O. Box {p}"));
-    let country = (a.country != "AE").then(|| a.country.clone());
+    // UAE Human Readability Format v1.0 (IBT-040, IBT-055, IBT-080): always show the country code, including AE.
     [
         a.building.clone(),
         Some(a.street.clone()),
@@ -255,7 +262,7 @@ pub fn address(a: &Address) -> String {
         Some(a.city.clone()),
         a.region.clone(),
         po,
-        country,
+        Some(a.country.clone()),
     ]
     .into_iter()
     .flatten()
@@ -326,6 +333,19 @@ fn category(c: &str) -> &'static str {
     }
 }
 
+/// Compact line-level VAT rate and category code (IBT-151, IBT-152) printed under the AED VAT amount (BTAE-08).
+fn line_vat_meta(c: &str) -> String {
+    match c {
+        "S" => "5% (S)".into(),
+        "Z" => "0% (Z)".into(),
+        "E" => "Exempt (E)".into(),
+        "O" => "Out of scope (O)".into(),
+        "AE" => "5% RC (AE)".into(),
+        "N" => "Margin".into(),
+        other => other.into(),
+    }
+}
+
 fn reason(code: &str) -> &'static str {
     match code {
         "DL8.61.1.A" => "Supply cancelled / إلغاء التوريد",
@@ -362,6 +382,9 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
     let order = d.kind == "sales_order";
     // A delivery note shows what was handed over, never prices: it is not a tax invoice.
     let delivery = d.kind == "delivery_note";
+    // A margin-scheme invoice states the total only: no VAT amount, no net (Executive Regulation Art. 29(7)).
+    let margin = i.lines.iter().any(|l| l.tax_category == crate::calc::MARGIN);
+    let tax_document = ["invoice", "credit_note", "self_billed"].contains(&d.kind.as_str());
     let (title_en, title_ar) = title(d);
     let foreign = i.currency != "AED";
     let content = W - 2.0 * M;
@@ -436,6 +459,13 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
         (bi("Number", "الرقم"), if d.number.is_empty() { "—".into() } else { d.number.clone() }),
         (bi("Date", "التاريخ"), day(&i.issue_date)),
     ];
+    // UAE Human Readability Format v1.0: invoice type code (IBT-003) and invoice currency code (IBT-005).
+    if tax_document && let Some(code) = d.type_code.as_deref() {
+        facts.push((bi("Document type", "نوع المستند"), code.to_string()));
+    }
+    if !delivery {
+        facts.push((bi("Currency", "العملة"), i.currency.clone()));
+    }
     if let Some(due) = i.due_date.as_deref() {
         let label = if quote {
             bi("Valid until", "صالح حتى")
@@ -497,25 +527,57 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
     }
     y = by.max(fy) + 10.0;
 
-    // Line items. Columns: #, description, qty, unit price, discount, VAT, amount.
-    let widths =
-        if delivery { [18.0, 0.0, 90.0, 0.0, 0.0, 0.0, 0.0] } else { [18.0, 0.0, 66.0, 66.0, 34.0, 50.0, 76.0] };
-    let columns = if delivery { 3 } else { 7 };
+    // Line items. Delivery notes omit prices; margin-scheme invoices omit VAT amounts (Art. 29(7));
+    // standard priced documents include line net (IBT-131), VAT in AED (BTAE-08) with rate/code (IBT-151/152),
+    // and line total incl. VAT in AED (BTAE-10) per UAE Human Readability Format v1.0.
+    let detailed = !delivery && !margin;
+    let widths = if delivery {
+        [18.0, 0.0, 90.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    } else if margin {
+        [18.0, 0.0, 66.0, 66.0, 34.0, 50.0, 76.0, 0.0]
+    } else {
+        [16.0, 0.0, 52.0, 58.0, 30.0, 62.0, 62.0, 66.0]
+    };
+    let columns = if delivery {
+        3
+    } else if margin {
+        7
+    } else {
+        8
+    };
     let desc_w = content - widths.iter().sum::<f32>();
-    let mut xs = [M; 8];
-    for c in 0..7 {
+    let mut xs = [M; 9];
+    for c in 0..8 {
         xs[c + 1] = xs[c] + if c == 1 { desc_w } else { widths[c] };
     }
-    let net_label = format!("Amount ({})", currency_mark(s, &i.currency));
-    let heads = [
-        ("#", ""),
-        ("Description", "الوصف"),
-        ("Qty", "الكمية"),
-        ("Unit price", "سعر الوحدة"),
-        ("Disc.", "الخصم"),
-        ("VAT", "الضريبة"),
-        (net_label.as_str(), "المبلغ"),
-    ];
+    let cur_mark = currency_mark(s, &i.currency);
+    let aed_mark = currency_mark(s, "AED");
+    let net_label = format!("{} ({cur_mark})", if detailed { "Net" } else { "Amount" });
+    let vat_label = if detailed { format!("VAT ({aed_mark})") } else { "VAT".into() };
+    let total_col_label = format!("Total ({aed_mark})");
+    let heads = if detailed {
+        [
+            ("#", ""),
+            ("Description", "الوصف"),
+            ("Qty", "الكمية"),
+            ("Unit price", "سعر الوحدة"),
+            ("Disc.", "الخصم"),
+            (net_label.as_str(), "الصافي"),
+            (vat_label.as_str(), "الضريبة"),
+            (total_col_label.as_str(), "الإجمالي"),
+        ]
+    } else {
+        [
+            ("#", ""),
+            ("Description", "الوصف"),
+            ("Qty", "الكمية"),
+            ("Unit price", "سعر الوحدة"),
+            ("Disc.", "الخصم"),
+            ("VAT", "الضريبة"),
+            (net_label.as_str(), "المبلغ"),
+            ("", ""),
+        ]
+    };
     let header = |l: &mut Layout, y: f32| -> f32 {
         l.rect(M, y, content, 28.0, SHADE);
         for (c, (en, ar)) in heads.iter().enumerate().take(columns) {
@@ -523,13 +585,15 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
                 l.text(xs[c] + 4.0, y + 11.0, 7.5, true, INK, en);
                 l.text(xs[c] + 4.0, y + 22.0, 7.5, false, MUTED, ar);
             } else {
-                l.right(xs[c + 1] - 4.0, y + 11.0, 7.5, true, INK, en);
-                l.right(xs[c + 1] - 4.0, y + 22.0, 7.5, false, MUTED, ar);
+                l.right_in((xs[c], xs[c + 1]), y + 11.0, 7.5, true, INK, en);
+                l.right_in((xs[c], xs[c + 1]), y + 22.0, 7.5, false, MUTED, ar);
             }
         }
         y + 28.0
     };
     y = header(&mut l, y);
+    let cell_size = if detailed { 8.0 } else { 8.5 };
+    let min_lines = if detailed { 2 } else { 1 };
     for (n, line) in i.lines.iter().enumerate() {
         let mut desc = l.sh.wrap(&line.description, 8.5, false, desc_w - 8.0);
         // Below the description, smaller: the HS code and the item's printed custom fields.
@@ -541,30 +605,60 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
             desc.extend(l.sh.wrap(&format!("{}: {}", a.name, a.value), 7.5, false, desc_w - 8.0));
         }
         let row_height = |count: usize| count as f32 * 12.0 + 8.0;
-        let count = desc.len().max(1);
+        let count = desc.len().max(min_lines);
         // Keep ordinary rows together. A row taller than a fresh page can start in the remaining space.
-        if y + row_height(1) > BOTTOM || (y + row_height(count) > BOTTOM && M + 28.0 + row_height(count) <= BOTTOM) {
+        if y + row_height(min_lines) > BOTTOM
+            || (y + row_height(count) > BOTTOM && M + 28.0 + row_height(count) <= BOTTOM)
+        {
             l.pages.push(Vec::new());
             y = header(&mut l, M);
         }
         let base = y + 13.0;
         l.text(xs[0] + 4.0, base, 8.5, false, MUTED, &(n + 1).to_string());
-        let rate = match line.tax_category.as_str() {
-            "S" | "AE" => "5%",
-            // VAT is on the margin and its amount is not shown (Executive Regulation Art. 29(7)).
-            "N" => "Margin",
-            "Z" => "0%",
-            c => category(c),
-        };
-        let cells = [
-            format!("{} {}", qty(line.quantity), unit(&line.unit_code)),
-            crate::sales::unit_price(line.unit_price),
-            line.discount_percent.filter(|p| !p.is_zero()).map(|p| format!("{}%", p.normalize())).unwrap_or("—".into()),
-            rate.to_string(),
-            t.lines.get(n).map(|lt| grouped(lt.net)).unwrap_or_default(),
-        ];
-        for (c, cell) in cells.iter().enumerate().take(columns - 2) {
-            l.right(xs[c + 3] - 4.0, base, 8.5, false, INK, cell);
+        let qty_num = qty(line.quantity);
+        let qty_unit = unit(&line.unit_code);
+        let qty_full = format!("{qty_num} {qty_unit}");
+        if delivery {
+            l.right_in((xs[2], xs[3]), base, cell_size, false, INK, &qty_full);
+        } else if margin {
+            let cells = [
+                qty_full,
+                crate::sales::unit_price(line.unit_price),
+                line.discount_percent
+                    .filter(|p| !p.is_zero())
+                    .map(|p| format!("{}%", p.normalize()))
+                    .unwrap_or("—".into()),
+                // VAT is on the margin and its amount is not shown (Executive Regulation Art. 29(7)).
+                "Margin".into(),
+                t.lines.get(n).map(|lt| grouped(lt.net)).unwrap_or_default(),
+            ];
+            for (c, cell) in cells.iter().enumerate() {
+                l.right_in((xs[c + 2], xs[c + 3]), base, cell_size, false, INK, cell);
+            }
+        } else {
+            let qty_col = (xs[2], xs[3]);
+            if l.sh.width(&qty_full, cell_size, false) <= qty_col.1 - qty_col.0 - 6.0 {
+                l.right(qty_col.1 - 3.0, base, cell_size, false, INK, &qty_full);
+            } else {
+                l.right_in(qty_col, base, cell_size, false, INK, &qty_num);
+                l.right_in(qty_col, base + 11.0, 7.0, false, MUTED, qty_unit);
+            }
+            let disc = line
+                .discount_percent
+                .filter(|p| !p.is_zero())
+                .map(|p| format!("{}%", p.normalize()))
+                .unwrap_or("—".into());
+            let (net_s, vat_aed_s, total_aed_s) = t
+                .lines
+                .get(n)
+                .map(|lt| (grouped(lt.net), grouped(lt.tax_aed), grouped(lt.net_aed + lt.tax_aed)))
+                .unwrap_or_default();
+            l.right_in((xs[3], xs[4]), base, cell_size, false, INK, &crate::sales::unit_price(line.unit_price));
+            l.right_in((xs[4], xs[5]), base, cell_size, false, INK, &disc);
+            l.right_in((xs[5], xs[6]), base, cell_size, false, INK, &net_s);
+            l.right_in((xs[6], xs[7]), base, cell_size, false, INK, &vat_aed_s);
+            l.right_in((xs[6], xs[7]), base + 11.0, 7.0, false, MUTED, &line_vat_meta(&line.tax_category));
+            l.right_in((xs[7], xs[8]), base, cell_size, false, INK, &total_aed_s);
         }
         let mut first = 0;
         loop {
@@ -597,8 +691,6 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
 
     // Totals on the right, payment details and notes on the left.
     let sx = W - M - 280.0;
-    // A margin-scheme invoice states the total only: no VAT amount, no net (Executive Regulation Art. 29(7)).
-    let margin = i.lines.iter().any(|l| l.tax_category == crate::calc::MARGIN);
     let mut sums: Vec<(String, String, bool)> = Vec::new();
     if !margin && !delivery {
         // Discounts and charges on the whole document, between the lines' total and the total before VAT.
@@ -614,7 +706,16 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
         }
         sums.push((bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false));
         for b in &t.breakdown {
-            sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
+            let rate_s = if b.category == "AE" {
+                b.rate.map(|r| format!(" {}%", r.normalize())).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            sums.push((
+                format!("{}{rate_s} ({}) · {}", category(&b.category), b.category, grouped(b.taxable)),
+                grouped(b.tax),
+                false,
+            ));
         }
         sums.push((bi("VAT", "ضريبة القيمة المضافة"), grouped(t.tax_total), false));
     }
@@ -718,7 +819,6 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
         }
     }
     // Executive Regulation Art. 59(1)(l): the recipient accounts for the tax on reverse-charge lines.
-    let tax_document = ["invoice", "credit_note", "self_billed"].contains(&d.kind.as_str());
     for (en, ar) in crate::pint_ae::reverse_charge_statements(&i.lines).into_iter().filter(|_| tax_document) {
         add(en.to_string(), 8.5, true, INK);
         add(ar.to_string(), 8.5, true, INK);
@@ -2944,5 +3044,311 @@ mod tests {
         assert!(text.matches("/Type/Page").count() - text.matches("/Type/Pages").count() > 1);
         // The document metadata names the build that made it (docs/RELEASES.md).
         assert!(text.contains(&format!("/Creator({})", crate::version::product())), "creator in /Info");
+    }
+
+    fn layout_texts(l: &Layout) -> Vec<&str> {
+        l.pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Verifies that no two text operations on the same baseline overlap horizontally and all stay inside A4 margins.
+    fn assert_no_text_overlap(l: &Layout) {
+        for (p, page) in l.pages.iter().enumerate() {
+            let mut spans: Vec<(f32, f32, f32, &str)> = Vec::new();
+            for op in page {
+                if let Op::Text { x, y, size, bold, text, .. } = op {
+                    let w = l.sh.width(text, *size, *bold);
+                    assert!(
+                        *x >= M - 0.5 && *x + w <= W - M + 0.5,
+                        "page {p}: text out of horizontal margins: {text:?} x={x} w={w} right={}",
+                        *x + w
+                    );
+                    assert!(*y >= M && *y <= H - 20.0, "page {p}: text out of vertical margins: {text:?} y={y}");
+                    spans.push((*x, *x + w, *y, text.as_str()));
+                }
+            }
+            for i in 0..spans.len() {
+                for j in (i + 1)..spans.len() {
+                    let (x1, r1, y1, t1) = spans[i];
+                    let (x2, r2, y2, t2) = spans[j];
+                    if (y1 - y2).abs() < 4.0 {
+                        assert!(
+                            r1 <= x2 + 0.5 || r2 <= x1 + 0.5,
+                            "page {p}: overlapping text at y={y1:.1}/{y2:.1}: {t1:?} [{x1:.1}..{r1:.1}] vs {t2:?} [{x2:.1}..{r2:.1}]"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn sample_address(street: &str, city: &str, emirate: Option<&str>, country: &str) -> Address {
+        Address {
+            street: street.into(),
+            city: city.into(),
+            emirate: emirate.map(Into::into),
+            country: country.into(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_doc(currency: &str, fx: Decimal, lines: Vec<Line>) -> Doc {
+        let totals = crate::calc::compute(&lines, &[], fx);
+        Doc {
+            kind: "invoice".into(),
+            draft: false,
+            number: "INV-2026-0042".into(),
+            type_code: Some("380".into()),
+            input: InvoiceInput {
+                issue_date: "2026-12-10".into(),
+                due_date: Some("2027-01-09".into()),
+                currency: currency.into(),
+                exchange_rate: (currency != "AED").then_some(fx),
+                delivery: Some(crate::invoices::Delivery {
+                    party_name: Some("Warehouse East LLC".into()),
+                    address: Some(sample_address("Jebel Ali Free Zone", "Dubai", Some("DXB"), "AE")),
+                    ..Default::default()
+                }),
+                lines,
+                ..Default::default()
+            },
+            seller: CompanyProfile {
+                legal_name: "Falcon Trading LLC".into(),
+                legal_name_ar: Some("فالكون للتجارة ذ.م.م".into()),
+                trn: Some("100123456700003".into()),
+                address: sample_address("Sheikh Zayed Road", "Dubai", Some("DXB"), "AE"),
+                ..Default::default()
+            },
+            buyer: Some(Customer {
+                id: Uuid::nil(),
+                data: CustomerData {
+                    name: "Oasis Retail LLC".into(),
+                    legal_name_ar: Some("واحة التجزئة ذ.م.م".into()),
+                    trn: Some("100765432100003".into()),
+                    address: sample_address("Corniche Road", "Abu Dhabi", Some("AUH"), "AE"),
+                    ..Default::default()
+                },
+                created_at: String::new(),
+                updated_at: String::new(),
+            }),
+            totals,
+            pay_url: None,
+            uuid: Some(Uuid::nil()),
+            simplified: false,
+            principal: None,
+            fields: Vec::new(),
+            proforma: false,
+        }
+    }
+
+    #[test]
+    fn addresses_include_country_code_for_seller_buyer_and_delivery() {
+        let ae = sample_address("Sheikh Zayed Road", "Dubai", Some("DXB"), "AE");
+        assert_eq!(address(&ae), "Sheikh Zayed Road, Dubai, AE");
+        let gb = sample_address("10 Downing Street", "London", None, "GB");
+        assert_eq!(address(&gb), "10 Downing Street, London, GB");
+        let empty = sample_address("Main St", "Dubai", None, "");
+        assert_eq!(address(&empty), "Main St, Dubai");
+
+        let doc = sample_doc(
+            "AED",
+            Decimal::ONE,
+            vec![Line {
+                description: "Advisory".into(),
+                quantity: Decimal::ONE,
+                unit_code: "E48".into(),
+                unit_price: Decimal::from(1000),
+                tax_category: "S".into(),
+                ..Default::default()
+            }],
+        );
+        let (layout, _) = invoice_layout(&doc);
+        let texts = layout_texts(&layout);
+        assert!(texts.iter().any(|t| t.contains("Sheikh Zayed Road, Dubai, AE")), "seller AE: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Corniche Road, Abu Dhabi, AE")), "buyer AE: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Jebel Ali Free Zone, Dubai, AE")), "deliver-to AE: {texts:?}");
+        assert_no_text_overlap(&layout);
+    }
+
+    #[test]
+    fn line_vat_and_total_in_aed_appear_for_aed_and_foreign_invoices() {
+        // AED invoice with mixed VAT categories.
+        let lines = vec![
+            Line {
+                description: "Cloud hosting".into(),
+                quantity: Decimal::from(2),
+                unit_code: "MON".into(),
+                unit_price: Decimal::from(1000),
+                discount_percent: Some(Decimal::from(10)),
+                tax_category: "S".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Export software".into(),
+                quantity: Decimal::ONE,
+                unit_code: "E48".into(),
+                unit_price: Decimal::from(500),
+                tax_category: "Z".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Exempt finance".into(),
+                quantity: Decimal::ONE,
+                unit_code: "E48".into(),
+                unit_price: Decimal::from(300),
+                tax_category: "E".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Out of scope".into(),
+                quantity: Decimal::ONE,
+                unit_code: "C62".into(),
+                unit_price: Decimal::from(200),
+                tax_category: "O".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Copper scrap".into(),
+                quantity: Decimal::ONE,
+                unit_code: "TNE".into(),
+                unit_price: Decimal::from(1000),
+                tax_category: "AE".into(),
+                ..Default::default()
+            },
+        ];
+        let aed_doc = sample_doc("AED", Decimal::ONE, lines.clone());
+        let (aed_layout, _) = invoice_layout(&aed_doc);
+        let texts = layout_texts(&aed_layout);
+        for expected in [
+            "380",
+            "AED",
+            "Net (AED)",
+            "VAT (AED)",
+            "Total (AED)",
+            "1,800.00",
+            "90.00",
+            "1,890.00",
+            "5% (S)",
+            "0% (Z)",
+            "Exempt (E)",
+            "Out of scope (O)",
+            "5% RC (AE)",
+            "Standard 5% (S) · 1,800.00",
+            "Reverse charge 5% (AE) · 1,000.00",
+        ] {
+            assert!(texts.contains(&expected), "AED layout missing {expected:?} in {texts:?}");
+        }
+        assert_no_text_overlap(&aed_layout);
+
+        // Foreign-currency USD invoice (fx = 3.6725):
+        // Line 1: net = 1,800.00 USD, net_aed = 6,610.50, tax_aed = 330.53 (BTAE-08), total_aed = 6,941.03 (BTAE-10).
+        let usd_doc = sample_doc("USD", Decimal::new(36725, 4), lines);
+        let (usd_layout, _) = invoice_layout(&usd_doc);
+        let usd_texts = layout_texts(&usd_layout);
+        for expected in [
+            "USD",
+            "Net (USD)",
+            "VAT (AED)",
+            "Total (AED)",
+            "1,800.00",
+            "330.53",
+            "6,941.03",
+            "1,836.25",
+            "1 USD = 3.6725 AED",
+        ] {
+            assert!(usd_texts.contains(&expected), "USD layout missing {expected:?} in {usd_texts:?}");
+        }
+        assert_no_text_overlap(&usd_layout);
+        assert!(render(&usd_doc).unwrap().starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn margin_scheme_hides_vat_amounts_and_delivery_note_hides_prices() {
+        // Executive Regulation Art. 29(7): profit margin scheme never shows any VAT amount.
+        let margin_lines = vec![Line {
+            description: "Used vehicle".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: Decimal::from(10000),
+            purchase_price: Some(Decimal::from(5000)),
+            tax_category: crate::calc::MARGIN.into(),
+            ..Default::default()
+        }];
+        let margin_doc = sample_doc("AED", Decimal::ONE, margin_lines);
+        let (margin_layout, _) = invoice_layout(&margin_doc);
+        let m_texts = layout_texts(&margin_layout);
+        assert!(m_texts.contains(&"Margin"));
+        assert!(m_texts.contains(&"Amount (AED)"));
+        assert!(!m_texts.contains(&"VAT (AED)"), "margin scheme must not show VAT (AED) column");
+        assert!(!m_texts.contains(&"Total (AED)"), "margin scheme must not show Total (AED) column");
+        assert!(!m_texts.contains(&"238.10"), "margin VAT must never be printed");
+        assert!(!m_texts.iter().any(|t| t.contains("Total excl. VAT")), "margin scheme hides net total");
+        assert_no_text_overlap(&margin_layout);
+
+        // Delivery note: no prices, no currency, no VAT or totals.
+        let mut dn_doc = sample_doc(
+            "AED",
+            Decimal::ONE,
+            vec![Line {
+                description: "Office desks".into(),
+                quantity: Decimal::from(12),
+                unit_code: "H87".into(),
+                unit_price: Decimal::from(750),
+                tax_category: "S".into(),
+                ..Default::default()
+            }],
+        );
+        dn_doc.kind = "delivery_note".into();
+        dn_doc.type_code = None;
+        let (dn_layout, _) = invoice_layout(&dn_doc);
+        let dn_texts = layout_texts(&dn_layout);
+        assert!(dn_texts.contains(&"12 piece"));
+        for forbidden in ["Unit price", "VAT (AED)", "Total (AED)", "750.00", "9,000.00", "450.00", "9,450.00"] {
+            assert!(!dn_texts.contains(&forbidden), "delivery note must not print {forbidden:?}");
+        }
+        assert_no_text_overlap(&dn_layout);
+    }
+
+    #[test]
+    fn large_figures_long_units_and_arabic_text_render_without_overlap() {
+        let lines = vec![
+            Line {
+                description: "خدمات استشارية شاملة للمشروع رقم 2026 مع توريد وتركيب المعدات".into(),
+                quantity: Decimal::from(1500),
+                unit_code: "LS".into(),
+                unit_price: Decimal::new(82_304_526, 2),
+                discount_percent: Some(Decimal::new(125, 1)),
+                tax_category: "S".into(),
+                hs_code: Some("84713000".into()),
+                ..Default::default()
+            },
+            Line {
+                description: "Enterprise platform licence and annual maintenance package".into(),
+                quantity: Decimal::from(10000),
+                unit_code: "E48".into(),
+                unit_price: Decimal::new(123_456_789, 2),
+                tax_category: "AE".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Out-of-scope international consultancy".into(),
+                quantity: Decimal::new(1255, 2),
+                unit_code: "HUR".into(),
+                unit_price: Decimal::new(123_456, 2),
+                tax_category: "O".into(),
+                ..Default::default()
+            },
+        ];
+        let doc = sample_doc("USD", Decimal::new(36725, 4), lines);
+        let (layout, _) = invoice_layout(&doc);
+        assert_no_text_overlap(&layout);
+        let pdf = render(&doc).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 }
