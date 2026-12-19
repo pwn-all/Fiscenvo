@@ -219,7 +219,7 @@ impl Layout {
     fn right_in(&mut self, (left, right): (f32, f32), y: f32, size: f32, bold: bool, color: Rgb, text: &str) {
         let max_w = right - left - 6.0;
         let w = self.sh.width(text, size, bold);
-        let s = if w > max_w && max_w > 0.0 { (size * max_w / w).max(5.5) } else { size };
+        let s = if w > max_w && max_w > 0.0 { (size * max_w / w).max(2.5) } else { size };
         self.right(right - 3.0, y, s, bold, color, text);
     }
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgb) {
@@ -783,8 +783,9 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
         }
         let (size, color) = if small { (7.5, MUTED) } else { (8.5, INK) };
         l.text(sx, sy, size, *strong, color, label);
-        l.right(
-            W - M - 4.0,
+        let lw = l.sh.width(label, size, *strong);
+        l.right_in(
+            (sx + lw + 3.0, W - M - 1.0),
             sy,
             if k == grand { 10.0 } else { size },
             *strong,
@@ -3342,6 +3343,14 @@ mod tests {
                 unit_code: "HUR".into(),
                 unit_price: Decimal::new(123_456, 2),
                 tax_category: "O".into(),
+                ..Default::default()
+            },
+            Line {
+                description: "Sovereign infrastructure milestone".into(),
+                quantity: Decimal::from(100_000),
+                unit_code: "C62".into(),
+                unit_price: Decimal::new(100_000_000_000, 2),
+                tax_category: "S".into(),
                 ..Default::default()
             },
         ];

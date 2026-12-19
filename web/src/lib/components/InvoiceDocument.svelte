@@ -565,11 +565,32 @@
 			border-radius: 0;
 			padding: 0;
 			font-size: 11px;
+			overflow: visible;
 			-webkit-print-color-adjust: exact;
 			print-color-adjust: exact;
 		}
 		.table-wrap {
 			overflow: visible;
+		}
+		.lines {
+			table-layout: fixed;
+			width: 100%;
+			font-size: 10px;
+		}
+		.lines th,
+		.lines td {
+			padding: 5px 3px;
+		}
+		.lines .n {
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
+		.lines .desc {
+			width: 24%;
+		}
+		.lines th:first-child,
+		.lines td:first-child {
+			width: 4%;
 		}
 		.lines tr {
 			break-inside: avoid;
