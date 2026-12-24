@@ -20,7 +20,7 @@
 		"svelte": "^5.61.0",
 		"svelte-check": "^4.8.0",
 		"typescript": "^6.0.3",
-		"vite": "^8.4.3"
+		"vite": "^8.4.5"
 	},
 	"imports": {
 		"#lib/*": "./src/lib/*"
