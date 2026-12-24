@@ -240,7 +240,7 @@ jobs:
       LABEL: ${{ needs.identity.outputs.label }}
       ARM64: ${{ needs.ghcr-arm64.outputs.digest }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: dist-image
           path: dist
