@@ -1839,9 +1839,9 @@ async function timed<T>(what: string, f: () => T | Promise<T>, limit = SLOW): Pr
 	return out;
 }
 
-/** The zip and XLSX readers' own errors, or the platform's inflate error (zlib code) for a broken deflate stream. */
+/** The zip and XLSX readers' own errors, or the platform's inflate error (zlib code; Node 26 and browsers also refuse bytes after its end) for a broken deflate stream. */
 const CLEAN = ['not a zip file', 'bad zip directory', 'no worksheet', 'zip too large', 'sheet too large'];
-const isClean = (e: unknown) => e instanceof Error && (CLEAN.includes(e.message) || /^Z_/.test(String((e as { code?: unknown }).code)));
+const isClean = (e: unknown) => e instanceof Error && (CLEAN.includes(e.message) || /^(Z_|ERR_TRAILING_JUNK)/.test(String((e as { code?: unknown }).code)));
 async function settle<T>(what: string, f: () => Promise<T>): Promise<T | null> {
 	try {
 		return await timed(what, f);

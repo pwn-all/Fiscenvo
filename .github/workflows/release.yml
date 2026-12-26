@@ -65,7 +65,7 @@ jobs:
           git checkout -q FETCH_HEAD
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
       - name: Build
         working-directory: web
         run: npm ci && npm run build
