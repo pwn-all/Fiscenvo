@@ -30,8 +30,8 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
    customer.
 4. **Take payment.** Enter cash received, a card amount, or both (split). The screen shows what is still
    due or the change. With a terminal plugin the card amount goes to the terminal and only its approval is
-   recorded ([Card terminals](#card-terminals)); without one the card is recorded by hand. In amounts the
-   dot is the decimal point and commas are thousands separators, ignored (`2,000.00` is 2000).
+   recorded ([Card terminals](#card-terminals)); without one the card is recorded by hand. Amounts may be typed
+   with a decimal point or a decimal comma ([Amounts](#amounts)).
 5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
 6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
    pay back in cash or by card. The lookup and the refund amount show the original receipt currency.
@@ -180,6 +180,21 @@ The limit applies to the **combined discount of each line**. Line and order disc
   currency, totals by tender and currency, taxable amount and VAT per rate in AED net of refunds, each
   drawer (float, cash in, cash out, cash from sales, refunds, expected, counted, over/short), the over/short
   posted, the offline sales (and how many arrived with differences) and any void numbers.
+
+## Amounts
+
+Every amount, quantity and percentage field of the app reads what people type and paste the same way
+(`web/src/lib/calc.ts` `decimalInput`), and so do the spreadsheet imports read in the browser. After leaving the field
+the value is shown as it was understood.
+
+- Arabic and Persian digits count as Latin ones, `٫` as the decimal point and `٬` as a comma.
+- With a point and a comma the last one starts the decimals: `1,500.50` and `1.500,50` are 1500.50.
+- Thousands are grouped by point, comma or space, in threes (`1,234,567`, `1 500,50`) or the Indian way (`12,34,567`).
+- One comma that cannot group thousands starts the decimals: `10,5` is 10.5, `1500,50` is 1500.50, `0,500` is 0.5.
+- `1,500` is 1500, except in Russian and Spanish, where the app itself prints a decimal comma: there it could be 1500 or
+  1.5, so it is refused with a message that says how to write both.
+- One point alone is always the decimal point: `1.500` is 1.5. Several group thousands.
+- Anything else (`1 5`, `1500,500`) stays as typed and is refused.
 
 ## Other currencies
 

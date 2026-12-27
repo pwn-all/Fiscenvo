@@ -101,9 +101,12 @@
 			return { value: start, label: date(start) };
 		});
 	});
+	let busy = $state(false);
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
 		createErrs = {};
+		if (busy) return;
+		busy = true;
 		try {
 			const b = await post<Budget>(`/api/companies/${cid}/budgets`, {
 				name: draft.name,
@@ -121,6 +124,8 @@
 		} catch (err) {
 			createErrs = fieldErrors(err);
 			toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 
@@ -161,6 +166,8 @@
 	async function saveEditor() {
 		if (!budget) return;
 		editErrs = {};
+		if (busy) return;
+		busy = true;
 		try {
 			const months = Object.fromEntries(Object.entries(lines).map(([code, values]) => [code, values.map(decimalInput)]));
 			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines: months, value_id: budget.value_id });
@@ -172,6 +179,8 @@
 		} catch (err) {
 			editErrs = fieldErrors(err);
 			toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 
@@ -395,7 +404,7 @@
 		<label class="check"><input type="checkbox" bind:checked={draft.is_default} /><span>{t('bud.make_default')}</span></label>
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (creating = false)}>{t('common.cancel')}</button>
-			<button class="btn primary" type="submit">{t('common.create')}</button>
+			<button class="btn primary" type="submit" disabled={busy}>{t('common.create')}</button>
 		</div>
 	</form>
 </Modal>
@@ -443,7 +452,7 @@
 			{/if}
 			<div class="row end">
 				<button type="button" class="btn ghost" onclick={() => (editing = false)}>{t('common.cancel')}</button>
-				<button type="button" class="btn primary" onclick={saveEditor}>{t('common.save')}</button>
+				<button type="button" class="btn primary" disabled={busy} onclick={saveEditor}>{t('common.save')}</button>
 			</div>
 		</div>
 	{/if}

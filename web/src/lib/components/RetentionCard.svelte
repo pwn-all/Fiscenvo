@@ -7,6 +7,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Invoice } from '#lib/types.ts';
@@ -34,6 +35,7 @@
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
 		const kind = open;
+		if (!(await dateIsRight(upfront || kind === 'write_off' ? form.date : null))) return;
 		busy = true;
 		try {
 			const body = { amount: decimalInput(form.amount).trim() || undefined, date: upfront || kind === 'write_off' ? form.date : undefined, reason: form.reason.trim() || undefined };

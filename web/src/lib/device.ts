@@ -6,7 +6,7 @@ const DB_NAME = 'einv';
 const STORE = 'keys';
 const KEY_ID = 'device';
 
-let memory: CryptoKeyPair | null = null; // fallback when IndexedDB is unavailable (private mode)
+let memory: CryptoKeyPair | null = null; // when IndexedDB is unavailable (private mode)
 
 function withStore<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T> {
 	return new Promise((resolve, reject) => {
@@ -23,14 +23,13 @@ function withStore<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
 	});
 }
 
+/** The key kept last: another tab may have signed in since, and a signature with the old key ends the new session. */
 async function loadKey(): Promise<CryptoKeyPair | null> {
-	if (memory) return memory;
 	try {
-		memory = (await withStore<CryptoKeyPair | undefined>('readonly', (s) => s.get(KEY_ID))) ?? null;
+		return (await withStore<CryptoKeyPair | undefined>('readonly', (s) => s.get(KEY_ID))) ?? memory;
 	} catch {
-		memory = null;
+		return memory;
 	}
-	return memory;
 }
 
 export function b64url(buf: ArrayBuffer | Uint8Array): string {
@@ -46,16 +45,19 @@ export async function sha256hex(text: string): Promise<string> {
 	return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
 }
 
-/** Create a fresh device key (on every login) and return the public key for the server. */
-export async function newDeviceKey(): Promise<string> {
+/** Create a fresh device key (on every login): the public key for the server, and `keep` to store it once the server took
+ * it, so a refused sign-in never replaces the key of a session another tab still uses. */
+export async function newDeviceKey(): Promise<{ device_key: string; keep: () => Promise<void> }> {
 	const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-	memory = pair;
-	try {
-		await withStore('readwrite', (s) => s.put(pair, KEY_ID));
-	} catch {
-		// keep the in-memory key; the session ends on reload, which is the safe failure
-	}
-	return b64url(await crypto.subtle.exportKey('raw', pair.publicKey));
+	const keep = async () => {
+		memory = pair;
+		try {
+			await withStore('readwrite', (s) => s.put(pair, KEY_ID));
+		} catch {
+			// keep the in-memory key; the session ends on reload, which is the safe failure
+		}
+	};
+	return { device_key: b64url(await crypto.subtle.exportKey('raw', pair.publicKey)), keep };
 }
 
 /** Whether this browser still holds a device key (none after signing out). */

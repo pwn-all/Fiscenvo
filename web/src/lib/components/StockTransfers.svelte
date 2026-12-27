@@ -5,6 +5,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, num, today } from '#lib/format.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
@@ -145,6 +146,7 @@
 	async function act(action: 'send' | 'receive' | 'cancel') {
 		if (action === 'cancel' && !(await ask({ title: t('stk.cancel_transfer'), body: t('stk.cancel_transfer_body'), danger: true }))) return;
 		if (action !== 'cancel' && !isDate(when)) return;
+		if (!(await dateIsRight(action === 'cancel' ? null : when))) return;
 		busy = true;
 		try {
 			upsert(await post<Transfer>(`/api/companies/${cid}/stock/transfers/${current!.id}/${action}`, action === 'cancel' ? {} : { date: when }));

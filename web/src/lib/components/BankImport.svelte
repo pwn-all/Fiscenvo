@@ -4,6 +4,7 @@
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
+	import { readText } from '#lib/importers.ts';
 	import { reviewedImport, type BankAccount, type BankImportReview, type BankPreview, type CsvMapping, type ImportResult } from '#lib/bank.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -101,7 +102,7 @@
 		busy = true;
 		try {
 			filename = file.name;
-			content = await file.text();
+			content = await readText(file);
 			await load(false);
 		} catch (e) {
 			error = errorText(e);

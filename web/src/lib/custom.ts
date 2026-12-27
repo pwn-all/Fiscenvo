@@ -293,12 +293,12 @@ export function passes(values: Values | undefined, filter: Record<string, string
 
 /** Spreadsheet columns that fill custom fields on import: `cf_<key>` (as the exports write them) or the
  * field's label in either language. */
-export function customColumns(headers: string[], defs: FieldDef[], record: RecordType): { index: number; key: string }[] {
+export function customColumns(headers: string[], defs: FieldDef[], record: RecordType): { index: number; key: string; type: FieldType }[] {
 	const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase();
-	const out: { index: number; key: string }[] = [];
+	const out: { index: number; key: string; type: FieldType }[] = [];
 	for (const f of fieldsOf(defs, record)) {
 		const index = headers.findIndex((h) => norm(h) === `cf_${f.key}` || norm(h) === norm(f.label) || (!!f.label_ar && norm(h) === norm(f.label_ar)));
-		if (index >= 0) out.push({ index, key: f.key });
+		if (index >= 0) out.push({ index, key: f.key, type: f.type });
 	}
 	return out;
 }

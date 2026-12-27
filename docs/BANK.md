@@ -14,6 +14,9 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 | OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
 | QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
 
+A text file is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or Western (1252) Excel, whichever gives whole words; if the
+preview does not show the descriptions as you know them, save the file as UTF-8 and pick it again.
+
 Changing any CSV option clears the parsed rows. Choose **Update preview** and check the amounts before importing.
 The preview shows what will be imported, flags lines that are already in the account and warns when
 the file names another IBAN or currency. CAMT files containing different accounts or currencies are rejected

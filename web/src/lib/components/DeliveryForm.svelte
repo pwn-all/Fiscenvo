@@ -5,6 +5,7 @@
 	import { get } from '#lib/api.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { today } from '#lib/format.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { UNIT_CODES, type Customer } from '#lib/types.ts';
@@ -88,6 +89,7 @@
 			error = t('common.fix_errors');
 			return;
 		}
+		if (!(await dateIsRight(form.date, note?.date))) return;
 		busy = true;
 		error = '';
 		try {

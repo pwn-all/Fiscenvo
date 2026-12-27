@@ -12316,4 +12316,11 @@ export const zh: Record<string, string> = {
   "ctx.trued_approved": "本期间的申报表在此处已批准或已提交：如果尚未提交给 FTA，请重新打开以进行该调整；如果已提交给 FTA，请在此处将其标记为已申报，并通过自愿披露更正。",
   "ctx.trued_closed": "本期间的申报表已在此处标记为已申报（对于税务集团，指集团申报表），因此在该申报表或成员自身申报表中填写“Less: other deductions”已不再对其产生影响：对于您在别处加回的份额，请改为通过针对该申报表的自愿披露从中扣除。",
   "ctx.trued_interest": "如果净利息支出超过 AED 1200 万，“Less: other deductions”和加回均不会改变净利息支出，因此该份额不会纳入利息扣除限额的计算（《企业所得税法》第 30 条）：请让您的税务顾问改为调整本期间和以前期间的净利息支出。",
+  "form.unclear_amount": "“{typed}”可能是 {whole} 或 {part}。请输入 {whole} 或 {part}。",
+  "form.date_title": "{date} 正确吗？",
+  "form.date_body": "该日期距今天超过一年。单据计入其日期所在的期间。",
+  "form.date_yes": "日期正确",
+  "auth.again_title": "请登录以继续",
+  "auth.again_sub": "此页面及您输入的内容会保持不变。请以 {email} 登录，然后保存。",
+  "auth.again_leave": "离开此页面",
 };

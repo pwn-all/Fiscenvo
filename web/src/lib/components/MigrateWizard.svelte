@@ -5,6 +5,7 @@
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { readText } from '#lib/importers.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
@@ -98,7 +99,7 @@
 		if (!file || !move) return;
 		busy = true;
 		try {
-			move = await post<Status>(`${base}/${move.id}/tally`, { xml: await file.text() });
+			move = await post<Status>(`${base}/${move.id}/tally`, { xml: await readText(file) });
 			if (move.report) adopt(move.report);
 		} catch (e) {
 			toastError(e);

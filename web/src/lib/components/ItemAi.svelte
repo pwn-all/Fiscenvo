@@ -5,6 +5,7 @@
 	import { errorText, isAdmin } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
+	import { readText } from '#lib/importers.ts';
 	import { ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES, EXEMPTION_CODES } from '#lib/types.ts';
 	import { hsDigits, type Item, type ItemData, type SuggestResult } from '#lib/items.ts';
 	import Icon from './Icon.svelte';
@@ -23,13 +24,12 @@
 	let rows = $state<Row[] | null>(null);
 	const chosen = $derived((rows ?? []).filter((r) => r.on));
 
-	const read = (f: File, as: 'text' | 'url') =>
+	const read = (f: File) =>
 		new Promise<string>((resolve, reject) => {
 			const r = new FileReader();
 			r.onload = () => resolve(String(r.result));
 			r.onerror = () => reject(r.error);
-			if (as === 'text') r.readAsText(f);
-			else r.readAsDataURL(f);
+			r.readAsDataURL(f);
 		});
 
 	async function pick(input: HTMLInputElement) {
@@ -40,11 +40,11 @@
 		if (f.size > MAX_BYTES) return void (fileError = t('v.file_too_large'));
 		// Spreadsheets and text are read here and sent as text; images and PDFs go to the model as files.
 		if (/\.(csv|tsv|txt)$/i.test(f.name) || f.type.startsWith('text/')) {
-			text = [text.trim(), (await read(f, 'text')).slice(0, 20_000)].filter(Boolean).join('\n\n').slice(0, 20_000);
+			text = [text.trim(), (await readText(f)).slice(0, 20_000)].filter(Boolean).join('\n\n').slice(0, 20_000);
 			return;
 		}
 		if (!['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(f.type)) return void (fileError = t('v.invalid_file'));
-		file = { name: f.name, dataUrl: await read(f, 'url') };
+		file = { name: f.name, dataUrl: await read(f) };
 	}
 
 	async function suggest() {

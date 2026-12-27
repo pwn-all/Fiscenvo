@@ -8,6 +8,7 @@
 	import { ApiError, get, post, put } from '#lib/api.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import { addDays, date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
@@ -209,6 +210,7 @@
 	/** Makes the batch reviewed, only while it still works out to the total shown (`409 batch_changed`: reviewed again). */
 	async function create() {
 		if (!reviewed) return;
+		if (!(await dateIsRight(form.execution_date))) return;
 		busy = true;
 		errors = {};
 		try {

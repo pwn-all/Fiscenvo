@@ -3,7 +3,7 @@
 	// read the transcript and summary afterwards (docs/CALLS.md).
 	import { onDestroy, untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get, post } from '#lib/api.ts';
+	import { get, poll, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
@@ -51,7 +51,7 @@
 		clearInterval(timer);
 		timer = setInterval(async () => {
 			try {
-				const d = await get<CallDetail>(`${base}/${id}`);
+				const d = await poll<CallDetail>(`${base}/${id}`);
 				if (live?.id === id && live.provider === 'twilio') live.status = d.status;
 				if (d.ended_at) {
 					clearInterval(timer);

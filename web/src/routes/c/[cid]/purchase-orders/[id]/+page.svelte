@@ -7,6 +7,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { IMPORT_CUSTOMS } from '#lib/types.ts';
@@ -137,6 +138,7 @@
 			excise: (exciseFor(line) && rcv.excise[line]) || undefined,
 			permit_no: (exciseFor(line) && rcv.excise[line] === 'import' && rcv.permit[line]?.trim()) || undefined
 		}));
+		if (!(await dateIsRight(rcv.date))) return;
 		busy = 'receive';
 		try {
 			po = await post<PurchaseOrder>(`${base}/receive`, { date: rcv.date, lines });
@@ -185,6 +187,7 @@
 	}
 	async function makeBill(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(bill.date)) || !(await dateIsRight(bill.supply_date))) return;
 		busy = 'bill';
 		billErrs = {};
 		// Every line, in the order's order: those at 0 are not on the bill (all at 0: `lines: required`).

@@ -1,4 +1,5 @@
 // Projects and time tracking types (backend/src/projects.rs, docs/PROJECTS.md).
+import { normalizeDigits } from './calc.ts';
 import type { TaxCategory } from './types.ts';
 
 export const BILLING = ['project_rate', 'member_rate', 'fixed_fee', 'non_billable'] as const;
@@ -99,7 +100,7 @@ export const emptyProject = (vatRegistered: boolean): ProjectData => ({
 
 /** "1.5", "1,5", "1:30" or "90m" → minutes; null when not a duration. */
 export function parseDuration(text: string): number | null {
-	const s = text.trim().toLowerCase().replace(',', '.');
+	const s = normalizeDigits(text).trim().toLowerCase().replace(',', '.');
 	if (!s) return 0;
 	let m: RegExpMatchArray | null;
 	if ((m = s.match(/^(\d{1,2}):([0-5]\d)$/))) return Number(m[1]) * 60 + Number(m[2]);

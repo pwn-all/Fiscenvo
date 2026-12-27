@@ -1,9 +1,9 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
-import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
+import { autoMap, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
@@ -97,6 +97,7 @@ import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } fr
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
 import { readFileSync } from 'node:fs';
+import { i18n } from './i18n/index.svelte.ts';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
 import { zh } from './i18n/locales/zh.ts';
@@ -522,7 +523,7 @@ test('purchases keep credit and debit notes distinct from bills', () => {
 });
 
 // --- On-device receipt parsing -----------------------------------------------------------------
-import { amountsIn, datesIn, normalizeDigits, parseReceiptText, statedPages, toSuggestion, trnsIn } from './receipts/parse.ts';
+import { amountsIn, datesIn, parseReceiptText, statedPages, toSuggestion, trnsIn } from './receipts/parse.ts';
 
 const TODAY = '2026-12-10';
 
@@ -1555,7 +1556,7 @@ test('first setup: next untouched step wraps around, skipped steps stay unfinish
 	assert.deepEqual([...rust.match(/pub const STEPS[^=]*=\s*&\[([^\]]*)\]/)![1]!.matchAll(/"(\w+)"/g)].map((m) => m[1]), [...SETUP_STEPS]);
 });
 
-import { API_SOURCES, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, crmFile, currencyCode, decode, detectKind, readFile, readHtmlTable, toBundle, truthy, type CrmFile, type CrmSource } from './crmimport.ts';
+import { API_SOURCES, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, crmFile, currencyCode, detectKind, readFile, readHtmlTable, toBundle, truthy, type CrmFile, type CrmSource } from './crmimport.ts';
 
 const crmFixtures = new URL('../../../backend/tests/fixtures/crm/', import.meta.url);
 
@@ -1593,6 +1594,37 @@ test('CRM presets turn the synthetic exports of every app into the expected bund
 	assert.ok(toBundle(zip, 'YMD').accounts.some((a) => a.name === 'Café Nour LLC'));
 });
 
+test('a document date more than a year away is asked about, a likely one is not', () => {
+	const today = '2026-12-27';
+	for (const wrong of ['2062-12-27', '2016-12-27', '1926-12-27', '0206-12-27', '2025-12-26', '2027-12-28']) assert.ok(unlikelyDate(wrong, today), wrong);
+	for (const fine of ['2026-11-30', '2026-12-27', '2025-12-27', '2027-12-27', '', '2026-13']) assert.ok(!unlikelyDate(fine, today), fine);
+});
+
+test('a pasted loan schedule: amounts keep their thousands, and a line that cannot be told apart is refused', () => {
+	assert.deepEqual(parseSchedule('2026-01-31;1,500.50;20\n2026-02-28\t1500,50\t20,5\n\n2026-03-31, 1500.50, 20\n2026-04-30,1500'), [
+		{ date: '2026-01-31', principal: '1500.50', interest: '20' },
+		{ date: '2026-02-28', principal: '1500.50', interest: '20.5' },
+		{ date: '2026-03-31', principal: '1500.50', interest: '20' },
+		{ date: '2026-04-30', principal: '1500', interest: '0' }
+	]);
+	assert.equal(parseSchedule('2026-01-31,1,500.50,20')[0]!.principal, '1,500.50,20', 'no number');
+});
+
+test('text files: one reader for UTF-8, UTF-16 and the Windows encodings of Arabic and Western Excel', async () => {
+	const line = 'تحويل من النور,1050.00';
+	// The same line as Arabic Excel saves it.
+	const arabic = Uint8Array.from([0xca, 0xcd, 0xe6, 0xed, 0xe1, 0x20, 0xe3, 0xe4, 0x20, 0xc7, 0xe1, 0xe4, 0xe6, 0xd1, ...Buffer.from(',1050.00')]);
+	assert.equal(decode(arabic), line);
+	assert.equal(await readText(new Blob([line])), line);
+	const le = Buffer.from('\ufeff' + line, 'utf16le');
+	assert.equal(decode(new Uint8Array(le)), line);
+	assert.equal(decode(new Uint8Array(le.swap16())), line);
+	assert.equal(decode(new Uint8Array(Buffer.from('\ufeffa,b'))), 'a,b', 'the UTF-8 mark is no text');
+	for (const western of ['Müller Straße GmbH,Ñandú', 'CAFÉ GARÇON', 'año,15', 'Smørrebrød Ø']) assert.equal(decode(new Uint8Array(Buffer.from(western, 'latin1'))), western);
+	assert.equal(decode(Uint8Array.from([...arabic, ...Buffer.from('\nABC LLC\n')])), `${line}\nABC LLC\n`);
+	assert.equal(decode(new Uint8Array()), '');
+});
+
 test('CRM files: kinds by columns, encodings, HTML tables, currencies and yes/no', () => {
 	assert.equal(detectKind('other', 'export.csv', ['Deal Name', 'Stage', 'Amount', 'Close Date']).kind, 'deals');
 	assert.equal(detectKind('other', 'export.csv', ['First Name', 'Last Name', 'Email', 'Company']).kind, 'contacts');
@@ -1625,12 +1657,31 @@ test('CRM import strings: every app, kind, field and activity has its words', ()
 	for (const a of ['note', 'call', 'meeting', 'email', 'task']) assert.ok(keys[`crmi.act.${a}`], `crmi.act.${a}`);
 });
 
-test('decimal input: commas are thousands separators and dropped, only "." is the decimal point', () => {
-	assert.equal(decimalInput('2,000.00'), '2000.00');
-	assert.equal(decimalInput('1,234,567.5'), '1234567.5');
-	assert.equal(decimalInput('100,00'), '10000', 'a comma is never a decimal point');
-	assert.equal(decimalInput('١٬٠٠٠٫٥٠'), '1000.50', 'Arabic-Indic digits and separators');
-	assert.equal(decimalInput('100.00'), '100.00');
+test('decimal input: thousands and decimals are read however they are written, and nothing is guessed', () => {
+	const read: Record<string, string> = {
+		'100.00': '100.00', '1.500': '1.500', ' 007.5 ': '007.5', '-60.00': '-60.00',
+		'2,000.00': '2000.00', '1,234,567.5': '1234567.5', '1.500,50': '1500.50', '1.500,500': '1500.500',
+		'10,5': '10.5', '1500,50': '1500.50', '100,00': '100.00', '0,500': '0.500', '-10,5': '-10.5', '10,1234': '10.1234',
+		'1 500,50': '1500.50', '1\u00a0500': '1500', '1\u202f234\u202f567.89': '1234567.89',
+		'1,234,567': '1234567', '12,34,567': '1234567', '1,23,456.50': '123456.50', '1.234.567': '1234567',
+		'١٬٠٠٠٫٥٠': '1000.50', '١٬٥٠٠': '1500', '۱۲٫۵': '12.5'
+	};
+	for (const [typed, value] of Object.entries(read)) assert.equal(decimalInput(typed), value, typed);
+	// No number: left as typed, so the field refuses it.
+	for (const bad of ['', '1 5', '1500,500', '1 500,500', '0,500.00', '10,', '1,2,34', '1.500,50.2', '12 34 567,00,1', '1,500.', 'AED 5', '1e3', '--5'])
+		assert.ok(!/^-?\d+(\.\d+)?$/.test(decimalInput(bad)), bad);
+	try {
+		for (const [locale, value] of [['en', '1500'], ['ar', '1500'], ['zh', '1500'], ['hi', '1500'], ['ru', '1,500'], ['es', '1,500']] as const) {
+			i18n.locale = locale;
+			assert.equal(decimalInput('1,500'), value, locale);
+			assert.equal(unclearAmount('-1,500'), value === '1,500');
+			assert.equal(normDecimal('AED 1,500'), value === '1,500' ? null : '1500.00');
+			for (const clear of ['1500,50', '1 500', '0,500', '1,234,567', '1,500.50']) assert.ok(!unclearAmount(clear), clear);
+		}
+		assert.equal(decimalInput('1500,50'), '1500.50');
+	} finally {
+		i18n.locale = 'en';
+	}
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
 });
 
@@ -1889,7 +1940,7 @@ test('custom fields: list filters, import columns, display and pruning', () => {
 	assert.equal(passes({ tier: 'Gold' }, { vip: 'no' }), true, 'unset yes/no is no');
 	assert.equal(passes({ tier: 'Silver' }, { tier: 'Gold' }), false);
 	assert.equal(passes(undefined, { tier: '' }), true);
-	assert.deepEqual(customColumns(['Name', 'cf_vip', ' tier ', 'الفئة'], defs, 'customer'), [{ index: 2, key: 'tier' }, { index: 1, key: 'vip' }]);
+	assert.deepEqual(customColumns(['Name', 'cf_vip', ' tier ', 'الفئة'], defs, 'customer'), [{ index: 2, key: 'tier', type: 'choice' }, { index: 1, key: 'vip', type: 'yes_no' }]);
 	assert.deepEqual(customColumns(['cf_tier'], defs, 'item'), [], 'other record types');
 	assert.equal(display(defs[1]!, true, (b) => (b ? 'Yes' : 'No')), 'Yes');
 	assert.equal(display(defs[2]!, ['VIP', 'Export'], () => ''), 'VIP, Export');
@@ -2670,7 +2721,7 @@ test('Released retention is collected from the day of its release', () => {
 	assert.equal(askedFrom({ totals: { due: '0.00' } }, '2027-01-18'), undefined);
 });
 import * as calendar from './dates.ts';
-import { dashboardPeriods, quarterStart, uaeToday } from './dates.ts';
+import { dashboardPeriods, quarterStart, uaeToday, unlikelyDate } from './dates.ts';
 import type { FilingSummary } from './types.ts';
 
 test('the current VAT estimate and the earliest unpaid deadline can refer to different returns', () => {

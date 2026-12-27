@@ -2,7 +2,7 @@
 // HTML ".xls", Salesforce's ZIP), recognising each file and its columns by preset, and turning the rows
 // into the bundle POST /crm/import takes. Pure functions; the server checks everything again.
 import { countryCode } from './countries.ts';
-import { INVALID_CELL, elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
+import { INVALID_CELL, decode, elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
 
 export type CrmSource = 'salesforce' | 'hubspot' | 'zoho' | 'pipedrive' | 'dynamics' | 'freshsales' | 'bitrix24' | 'kommo' | 'other';
 export const CRM_SOURCES: CrmSource[] = ['salesforce', 'hubspot', 'zoho', 'pipedrive', 'dynamics', 'freshsales', 'bitrix24', 'kommo', 'other'];
@@ -141,7 +141,7 @@ const COMMON: Record<FileKind, Record<string, string[]>> = {
 type Rule = [RegExp, FileKind, string?];
 type Preset = {
 	date: DateFormat;
-	/** Encoding of files that are not UTF-8. */
+	/** Encoding of files that are not Unicode (`importers.ts` `decode`). */
 	legacy: 'windows-1252' | 'windows-1251';
 	files: Rule[];
 	/** Only files matching a rule are read from a ZIP archive. */
@@ -358,15 +358,6 @@ export function detectKind(source: CrmSource, name: string, headers: string[]): 
 		if (s > score) [best, score] = [kind, s];
 	}
 	return { kind: best, activity: best === 'tasks' ? 'task' : 'note' };
-}
-
-/** Text from bytes: UTF-8 when it is, else the app's older encoding (Salesforce's ISO-8859-1, Bitrix24's Windows-1251). */
-export function decode(bytes: Uint8Array, legacy: Preset['legacy']): string {
-	try {
-		return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-	} catch {
-		return new TextDecoder(legacy).decode(bytes);
-	}
 }
 
 /** An HTML table (Bitrix24's "Excel" export is one, saved as .xls) as rows of text. */

@@ -6,6 +6,7 @@
 	import { ApiError, get, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num } from '#lib/format.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
@@ -145,6 +146,7 @@
 	}
 
 	async function save() {
+		if (!(await dateIsRight(f.date))) return;
 		busy = true;
 		try {
 			const x = await post<LandedCost>(base, body(false));

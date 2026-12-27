@@ -4,6 +4,7 @@
 //      photo + OCR text into JSON; otherwise our rule-based UAE parser does;
 //   3. every field is then validated like manual input.
 // Nothing is uploaded. The cloud AI providers remain an explicit, separate option.
+import { decimalInput } from '../calc.ts';
 import { parseReceiptText, toSuggestion, type RawReceipt, type ReceiptSuggestion } from './parse.ts';
 
 export type Engine = 'ocr' | 'gemini-nano';
@@ -153,7 +154,7 @@ export function merge(rules: RawReceipt, model: Partial<RawReceipt> | null): Raw
 	for (const k of ['supplier_name', 'supplier_trn', 'document_number', 'date', 'description', 'currency', 'category'] as const) {
 		if (ok[k]) (out as Record<string, unknown>)[k] = ok[k];
 	}
-	const [n, v, t] = [ok.net_amount, ok.vat_amount, model.total_amount].map((x) => (x ? Math.round(+String(x).replace(/,/g, '') * 100) : NaN));
+	const [n, v, t] = [ok.net_amount, ok.vat_amount, model.total_amount].map((x) => (x ? Math.round(+decimalInput(String(x)) * 100) : NaN));
 	if (!Number.isNaN(n) && !Number.isNaN(v) && !Number.isNaN(t) && Math.abs(n + v - t) <= 2) {
 		[out.net_amount, out.vat_amount, out.total_amount] = [n, v, t].map((c) => (c / 100).toFixed(2));
 		out.issues = out.issues.filter((i) => i !== 'totals_mismatch' && i !== 'total_missing' && i !== 'vat_derived');

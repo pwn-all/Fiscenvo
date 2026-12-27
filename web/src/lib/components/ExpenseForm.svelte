@@ -4,6 +4,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { money, today } from '#lib/format.ts';
 	import { recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
 	import { clean, isDate, isDecimal, length, optTrn, recoveryPercent } from '#lib/validators.ts';
@@ -492,6 +493,7 @@
 		e.preventDefault();
 		errors = validate();
 		if (Object.keys(errors).length) return;
+		if (!(await dateIsRight(x.date, expense?.date)) || !(await dateIsRight(x.supply_date, expense?.supply_date))) return;
 		const body: ExpenseInput = {
 			date: x.date,
 			supplier_name: x.supplier_name.trim(),

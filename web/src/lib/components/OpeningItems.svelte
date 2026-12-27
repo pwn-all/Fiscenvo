@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { autoMap, mapOpening, parseCsv, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import { autoMap, mapOpening, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Stepper from './Stepper.svelte';
@@ -53,7 +53,7 @@
 		rowErrors = [];
 		checked = null;
 		try {
-			const parsed = /\.xlsx$/i.test(f.name) ? await readXlsx(await f.arrayBuffer()) : parseCsv(await f.text());
+			const parsed = /\.xlsx$/i.test(f.name) ? await readXlsx(await f.arrayBuffer()) : parseCsv(await readText(f));
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error(t('io.empty_csv'));
 			file = { ...parsed, name: f.name };
 			mapping = autoMap(parsed.headers, 'opening');

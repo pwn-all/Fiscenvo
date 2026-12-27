@@ -2,7 +2,7 @@
 import { beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { browser, failed, fakeIndexedDB, server } from '../../scripts/test-browser.mjs';
-import { page, visits } from '../../scripts/test-app.mjs';
+import { arrivals, page, visits } from '../../scripts/test-app.mjs';
 
 const idb = fakeIndexedDB();
 browser({ indexedDB: idb });
@@ -12,7 +12,9 @@ const auth = await import('./auth.ts');
 const device = await import('./device.ts');
 const passkeys = await import('./passkeys.ts');
 const state = await import('./state.svelte.ts');
-const { modals } = await import('./dialog.svelte.ts');
+const { modals, signedOut } = await import('./dialog.svelte.ts');
+const unsaved = await import('./unsaved.ts');
+unsaved.askBeforeLeaving();
 
 beforeEach(() => {
 	browser({ indexedDB: idb });
@@ -66,6 +68,18 @@ test('A POST without a body sends an empty object, a DELETE none', async () => {
 	assert.deepEqual([sent[0].method, sent[0].body, sent[1].method, sent[1].body], ['POST', '{}', 'DELETE', undefined]);
 });
 
+test('The same write sent twice at once goes out once; a later one, another body and every read go out', async () => {
+	const sent = server((r) => (r.method === 'GET' ? {} : { n: 1 }));
+	const [a, b] = await Promise.all([api.post('/api/budgets', { name: 'A' }), api.post('/api/budgets', { name: 'A' })]);
+	assert.deepEqual([a, b, sent.length], [{ n: 1 }, { n: 1 }, 1]);
+	await Promise.all([api.post('/api/budgets', { name: 'A' }), api.post('/api/budgets', { name: 'B' }), api.get('/api/x'), api.get('/api/x')]);
+	assert.equal(sent.length, 5);
+	const refusing = server(() => [422, { error: 'validation' }]);
+	await Promise.allSettled([api.post('/api/x', {}), api.post('/api/x', {})]);
+	await assert.rejects(api.post('/api/x', {}));
+	assert.equal(refusing.length, 2);
+});
+
 test('A device with a wrong clock learns the server’s time and repeats the refused request once', async () => {
 	const hour = 3_600_000;
 	const answer = (status: number, body: unknown, offset: number) => Response.json(body, { status, headers: { date: new Date(Date.now() + offset).toUTCString() } });
@@ -112,6 +126,84 @@ test('A lost session clears the company and goes to sign-in, but not from pages 
 	server(() => [401, { error: 'invalid_credentials' }]);
 	await assert.rejects(api.post('/api/x'));
 	assert.equal(visits.length, 1);
+});
+
+const lost = () => server(() => [401, { error: 'session_expired' }]);
+test('A lost session keeps a page with unsaved work, and a background request never leaves any page', async () => {
+	at('/c/c1/invoices/new');
+	const me = { user: { id: 'u1', email: 'a@b.ae' } } as never;
+	state.app.me = me;
+	state.app.company = { id: 'c1' } as never;
+	lost();
+	await assert.rejects(api.poll('/api/companies/c1/notifications'), { error: 'session_expired' });
+	assert.deepEqual([visits.length, signedOut.reason, state.app.me], [0, 'session_expired', me]);
+	const sent = lost();
+	await assert.rejects(api.poll('/api/companies/c1/notifications'), { status: 401 });
+	assert.equal(sent.length, 0, 'timers wait for the sign-in');
+	signedOut.reason = null;
+
+	unsaved.noteEdit({ target: { type: 'search' } } as never);
+	assert.equal(unsaved.hasUnsaved(), false, 'a search only filters');
+	unsaved.noteEdit({ target: { type: 'text' } } as never);
+	await assert.rejects(api.post('/api/companies/c1/invoices', {}), { error: 'session_expired' });
+	assert.deepEqual([visits.length, signedOut.reason], [0, 'session_expired']);
+	server(() => [403, { error: 'password_change_required' }]);
+	await assert.rejects(api.post('/api/companies/c1/invoices', {}));
+	assert.equal(visits.length, 0);
+
+	// Signing in over the page: the same person's goes on, in every tab.
+	server(() => ({ user: { id: 'u1' } }));
+	assert.equal(auth.pageOwner(), 'u1');
+	await auth.authenticate('/api/auth/login', {});
+	auth.signedInElsewhere({ key: 'locale', newValue: 'ar' });
+	assert.equal(signedOut.reason, 'session_expired');
+	auth.signedInElsewhere({ key: 'signed_in', newValue: localStorage.getItem('signed_in') });
+	assert.deepEqual([signedOut.reason, state.app.me, visits.length], [null, me, 0]);
+	await auth.signedInElsewhere({ key: 'signed_in', newValue: 'u2 1' });
+	assert.deepEqual([visits, state.app.me, state.app.company], [[['/login', { replaceState: true }]], null, null], 'another person’s is left');
+
+	// Another page: nothing typed there.
+	for (const run of arrivals) run({ from: { url: new URL('https://app.test/c/c1/invoices/new') }, to: { url: new URL('https://app.test/login') } });
+	assert.equal(unsaved.hasUnsaved(), false);
+	lost();
+	await assert.rejects(api.poll('/api/me'));
+	assert.deepEqual([visits.length, signedOut.reason], [1, null], 'nothing is open that could be kept');
+});
+
+test('Signing in again returns to the page a lost session left, once, and never after signing out', async () => {
+	at('/c/c1/invoices?status=draft#x');
+	lost();
+	await assert.rejects(api.get('/api/companies/c1'));
+	const go = async () => {
+		visits.length = 0;
+		server(() => ({ user: { id: 'u1', mfa: true } }));
+		await auth.afterAuth();
+		return visits[0][0];
+	};
+	assert.equal(await go(), '/c/c1/invoices?status=draft#x');
+	assert.equal(await go(), '/');
+	sessionStorage.setItem('return_to', '/c/c1');
+	lost();
+	await auth.logout();
+	assert.deepEqual(visits.slice(1), [['/login', { replaceState: true }]]);
+	assert.equal(await go(), '/');
+});
+
+test('A refused sign-in keeps the key of the session another tab still uses', async () => {
+	const user = { user: { id: 'u1' } };
+	server(() => user);
+	await auth.authenticate('/api/auth/login', {});
+	const raw = async () => b64u(await crypto.subtle.exportKey('raw', (await stored())!.publicKey));
+	const key = await raw();
+	server(() => [401, { error: 'invalid_credentials' }]);
+	await assert.rejects(auth.authenticate('/api/auth/login', {}));
+	assert.equal(await raw(), key);
+	// Another tab signed in: its key signs here too.
+	const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+	await stored(pair);
+	const sig = Buffer.from((await device.signMessage('m'))!, 'base64url');
+	assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pair.publicKey, sig, new TextEncoder().encode('m')));
+	await device.clearDeviceKey();
 });
 
 test('A session that must set up a second factor or change its password goes there, once', async () => {
@@ -172,7 +264,7 @@ const stored = (put?: CryptoKeyPair) =>
 	});
 
 test('The device key is kept without a way to read it, and is gone after signing out', async () => {
-	await device.newDeviceKey();
+	await (await device.newDeviceKey()).keep();
 	assert.equal((await stored())!.privateKey.extractable, false);
 	server(() => { throw new Error('the session may already be gone'); });
 	localStorage.setItem('pos-shell:c1', 'x');
@@ -195,7 +287,7 @@ test('A key kept from an earlier visit signs again; without storage the key live
 
 	idb.failOpen = true;
 	assert.equal(await device.hasDeviceKey(), false);
-	await device.newDeviceKey();
+	await (await device.newDeviceKey()).keep();
 	assert.ok(await device.signMessage('m'));
 	await device.clearDeviceKey();
 	assert.equal(await device.hasDeviceKey(), false);

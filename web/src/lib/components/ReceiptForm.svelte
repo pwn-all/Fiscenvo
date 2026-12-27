@@ -5,6 +5,7 @@
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { selfAssessedVatAed } from '#lib/calc.ts';
 	import { today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
@@ -159,6 +160,7 @@
 			notes: length(x.notes, 0, 500, false)
 		});
 		if (Object.keys(errors).length) return;
+		if (!(await dateIsRight(x.date, receipt?.date))) return;
 		const opt = (v: string) => v.trim() || null;
 		const body: ReceiptInput & { file?: string } = {
 			...x,

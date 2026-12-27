@@ -35,6 +35,7 @@ import * as payrollimport from './modules/payrollimport.ts';
 import * as faf from './modules/faf.ts';
 import * as crm from './modules/crm.ts';
 import * as crmimport from './modules/crmimport.ts';
+import * as forms from './modules/forms.ts';
 import * as calls from './modules/calls.ts';
 import * as outreach from './modules/outreach.ts';
 import * as setup from './modules/setup.ts';
@@ -134,6 +135,7 @@ export const en = {
 	...faf.en,
 	...crm.en,
 	...crmimport.en,
+	...forms.en,
 	...calls.en,
 	...outreach.en,
 	...setup.en,
@@ -238,6 +240,7 @@ export const ar: Record<Key, string> = {
 	...faf.ar,
 	...crm.ar,
 	...crmimport.ar,
+	...forms.ar,
 	...calls.ar,
 	...outreach.ar,
 	...setup.ar,

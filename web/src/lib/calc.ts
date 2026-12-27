@@ -1,22 +1,51 @@
 // Invoice totals, mirroring the server algorithm in docs/API.md.
 // Exact decimal arithmetic on BigInt: a value is `v / 10^s`. No floats touch money.
+import { i18n } from './i18n/index.svelte.ts';
 import type { BoxFigure, Adjustment, Line, Payment, TaxCategory, Totals } from './types';
 
 type Dec = { v: bigint; s: number };
 
 const DEC_RE = /^-?\d+(\.\d+)?$/;
 
-/** A typed amount as the server reads it: "." is the only decimal point and commas are thousands separators,
- * dropped ("2,000.00" is 2000.00, "100,00" is 10000); Arabic-Indic digits and separators read the same way. */
-export function decimalInput(input: string): string {
-	return input
+/** Arabic-Indic and Extended Arabic-Indic digits and separators as ASCII. */
+export function normalizeDigits(s: string): string {
+	return s
 		.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x660))
-		.replace(/٫/g, '.')
-		.replace(/[,٬]/g, '');
+		.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x6f0))
+		.replace(/٫/g, '.') // Arabic decimal separator
+		.replace(/٬/g, ','); // Arabic thousands separator
+}
+
+/** "1,500" where the app itself prints a decimal comma: 1500 or 1.5, so it is refused and never guessed. */
+export const unclearAmount = (input: string): boolean => ['ru', 'es'].includes(i18n.locale) && /^-?[1-9]\d{0,2},\d{3}$/.test(normalizeDigits(input).trim());
+
+/** Grouped by thousands, or the Indian way (12,34,567), which many accountants here write. */
+const GROUPED = /^[1-9]\d{0,2}(?:,\d{3})+$|^[1-9]\d?(?:,\d{2})+,\d{3}$/;
+/** The digits of a whole number, bare or properly grouped by one kind of mark; else null. */
+function wholeNumber(s: string): string | null {
+	if (/^\d+$/.test(s)) return s;
+	return new Set(s.match(/\D/g)).size === 1 && GROUPED.test(s.replace(/\D/g, ',')) ? s.replace(/\D/g, '') : null;
+}
+
+/** A typed or pasted amount as the server reads it ("1500.50"), however its thousands and decimals are written (docs/POS.md
+ * "Amounts"). What is no number, or could be two, comes back as typed, with Latin digits, and is refused like other text. */
+export function decimalInput(input: string): string {
+	const text = normalizeDigits(input).trim();
+	const [, sign, typed] = /^(-?)(\d[\d.,\s]*)$/.exec(text) ?? [];
+	// One point alone is always the decimal point.
+	if (!typed || /^\d+(?:\.\d+)?$/.test(typed) || unclearAmount(text)) return text;
+	const body = typed.replace(/\s/g, ' ');
+	const whole = wholeNumber(body);
+	if (whole) return sign + whole;
+	const [, int = '', mark, decimals = ''] = /^(.*)([.,])(\d+)$/.exec(body) ?? [];
+	// A comma and three digits reads as thousands, so after an ungrouped "1500" it says nothing for sure ("0,500" does).
+	const thousands = mark === ',' && decimals.length === 3 && int !== '0' && !int.includes('.');
+	const units = mark && !int.includes(mark) && !thousands ? wholeNumber(int) : null;
+	return units ? `${sign}${units}.${decimals}` : text;
 }
 
 export function parseDec(input: string | undefined | null): Dec | null {
-	const str = decimalInput(input ?? '').trim();
+	const str = decimalInput(input ?? '');
 	if (!DEC_RE.test(str)) return null;
 	const [int, frac = ''] = str.split('.');
 	return { v: BigInt(int + frac), s: frac.length };

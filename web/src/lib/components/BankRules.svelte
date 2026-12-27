@@ -116,8 +116,11 @@
 		}
 	}
 
+	let busy = $state(false);
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy) return;
+		busy = true;
 		try {
 			if (editing) await put(`${api}/${editing}`, body());
 			else await post(api, body());
@@ -127,6 +130,8 @@
 		} catch (err) {
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 
@@ -305,7 +310,7 @@
 				<button type="button" class="btn" onclick={test}><Icon name="search" size={16} />{t('tr.try_rule')}</button>
 				<div class="row">
 					<button type="button" class="btn ghost" onclick={close}>{t('common.cancel')}</button>
-					<button type="submit" class="btn primary">{t('common.save')}</button>
+					<button type="submit" class="btn primary" disabled={busy}>{t('common.save')}</button>
 				</div>
 			</div>
 		</form>

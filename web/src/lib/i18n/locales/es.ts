@@ -12889,4 +12889,11 @@ export const es: Record<string, string> = {
   "ctx.trued_approved": "La declaración de este período está aprobada o enviada aquí: si no se ha presentado a la FTA, vuelva a abrirla para hacer ese ajuste; si ya se ha presentado, márquela aquí como presentada y corríjala mediante una divulgación voluntaria.",
   "ctx.trued_closed": "La declaración de este período está marcada aquí como presentada (en un grupo fiscal, la declaración del grupo), por lo que «Less: other deductions» en ella, o en la declaración propia de un miembro, ya no la modifica: reste de ella las partes que vuelva a sumar en otro lugar mediante una divulgación voluntaria de esa declaración.",
   "ctx.trued_interest": "Cuando los gastos netos por intereses superan los 12 millones de AED, ni «Less: other deductions» ni volver a sumar la parte los modifica, por lo que esa parte no pasa por el límite de deducción de intereses (Ley del Impuesto de Sociedades, art. 30): pida a su asesor fiscal que ajuste en su lugar los gastos netos por intereses, en este período y en el anterior al que corresponde.",
+  "form.unclear_amount": "«{typed}» puede significar {whole} o {part}. Escriba {whole} o {part}.",
+  "form.date_title": "¿Es correcta la fecha {date}?",
+  "form.date_body": "Esta fecha dista más de un año de hoy. El documento cuenta en el período de su fecha.",
+  "form.date_yes": "La fecha es correcta",
+  "auth.again_title": "Inicie sesión para continuar",
+  "auth.again_sub": "Esta página y lo que ha escrito en ella se conservan. Inicie sesión como {email} y después guarde.",
+  "auth.again_leave": "Salir de esta página",
 };

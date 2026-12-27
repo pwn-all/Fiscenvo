@@ -1,6 +1,6 @@
 // Point of sale (backend/src/pos.rs, docs/POS.md): types and the cart arithmetic. Amounts follow the invoice
 // engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
-import { computeTotals, divRound4, fmtCents, parseDec } from './calc.ts';
+import { computeTotals, decimalInput, divRound4, fmtCents, parseDec } from './calc.ts';
 export { divRound4 } from './calc.ts';
 import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
 import type { LotLine, Tracking } from './items.ts';
@@ -295,9 +295,9 @@ export function tenderState(
 /** The tenders to send: card first, then cash, then foreign cash; empty amounts left out. */
 export function tenders(card: string, cash: string, foreign?: { currency: string; amount: string }): Tender[] {
 	const out: Tender[] = [];
-	if ((cents(card) ?? 0n) > 0n) out.push({ method: 'card', amount: card.trim() });
-	if ((cents(cash) ?? 0n) > 0n) out.push({ method: 'cash', amount: cash.trim() });
-	if (foreign && (cents(foreign.amount) ?? 0n) > 0n) out.push({ method: 'cash', amount: foreign.amount.trim(), currency: foreign.currency });
+	if ((cents(card) ?? 0n) > 0n) out.push({ method: 'card', amount: decimalInput(card) });
+	if ((cents(cash) ?? 0n) > 0n) out.push({ method: 'cash', amount: decimalInput(cash) });
+	if (foreign && (cents(foreign.amount) ?? 0n) > 0n) out.push({ method: 'cash', amount: decimalInput(foreign.amount), currency: foreign.currency });
 	return out;
 }
 

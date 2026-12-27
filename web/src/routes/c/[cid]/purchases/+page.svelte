@@ -7,6 +7,7 @@
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { readText } from '#lib/importers.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
 	import type { InboundDetail, InboundParsed, InboundSummary } from '#lib/inbound.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -46,7 +47,7 @@
 		busy = 'upload';
 		try {
 			let last: InboundDetail | null = null;
-			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await f.text(), filename: f.name });
+			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await readText(f), filename: f.name });
 			await load();
 			toast(t('inb.uploaded'));
 			if (files.length === 1 && last) await openItem(last.id);

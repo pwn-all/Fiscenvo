@@ -2,7 +2,7 @@
 	import { tick, untrack, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
+	import { api, ApiError, get, logoUrl, poll, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
 	import { app, canWrite, didWork, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
@@ -96,7 +96,7 @@
 	}
 
 	const automate = (id: string) =>
-		post(`/api/companies/${id}/automation/run`).then((r) => void (id === cid && didWork(r) && app.worked++), () => {});
+		api('POST', `/api/companies/${id}/automation/run`, {}, true).then((r) => void (id === cid && didWork(r) && app.worked++), () => {});
 
 	// A company restored from a backup sends and issues nothing on its own until someone says it is the live one.
 	let resuming = $state(false);
@@ -118,17 +118,17 @@
 	function refreshApprovals(id: string) {
 		// A cashier reaches the till only; everyone else has their own claims at least.
 		if (app.company?.role !== 'cashier')
-			get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
+			poll<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
 				(c) => void (id === cid && (claimCount = c.to_decide + c.rejected)),
 				() => {}
 			);
 		if (app.company && app.company.role !== 'cashier' && app.company.role !== 'employee')
-			get<{ open: number }>(`/api/companies/${id}/review/count`).then(
+			poll<{ open: number }>(`/api/companies/${id}/review/count`).then(
 				(c) => void (id === cid && (reviewCount = c.open)),
 				() => {}
 			);
 		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);
-		get<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
+		poll<{ pending: number; rejected: number }>(`/api/companies/${id}/expense-approvals/count`).then(
 			(c) => void (id === cid && (approvalCount = c.pending + c.rejected)),
 			() => {}
 		);

@@ -3,6 +3,7 @@
 	// docs/CORPORATE-TAX.md "R&D tax credit"): one line per pre-approved project, the books' figures to start from,
 	// the average R&D Staff, and the credit as the server works it out. Amounts save with the return's Save button.
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { date, money } from '#lib/format.ts';
 	import { RD_CATEGORIES, type RdClaim, type RdFigures } from '#lib/ct.ts';
 	import Field from './Field.svelte';
@@ -81,7 +82,7 @@
 					<Field id="rd-{i}-{k}" label={tc('rd.cat', k)} bind:value={p[k]} inputmode="decimal" dir="ltr" readonly={!editable} optional error={errors[`ct.rd.projects.${i}.${k}`]} />
 				{/each}
 			</div>
-			{#if p.cost_contribution?.trim() && Number(p.cost_contribution.replaceAll(',', ''))}
+			{#if p.cost_contribution?.trim() && Number(decimalInput(p.cost_contribution))}
 				<p class="small muted">{t('rd.arrangement_hint')}</p>
 				<div class="grid c2">
 					<Field id="rd-{i}-ref" label={t('rd.arrangement_ref')} bind:value={p.arrangement_ref} maxlength={100} readonly={!editable} optional error={errors[`ct.rd.projects.${i}.arrangement_ref`]} />

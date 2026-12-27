@@ -139,11 +139,15 @@
 	let note = $state('');
 	async function addNote() {
 		if (!current || !note.trim()) return;
+		if (busy) return;
+		busy = 'note';
 		try {
 			show(await post<Applicant>(`${rec}/applicants/${current.id}/notes`, { text: note }));
 			note = '';
 		} catch (e) {
 			toastError(e);
+		} finally {
+			busy = '';
 		}
 	}
 
@@ -174,6 +178,8 @@
 	async function doReject(e: SubmitEvent) {
 		e.preventDefault();
 		if (!current) return;
+		if (busy) return;
+		busy = 'reject';
 		try {
 			show(await post<Applicant>(`${rec}/applicants/${current.id}/reject`, reject));
 			rejectOpen = false;
@@ -181,6 +187,8 @@
 			reload();
 		} catch (err) {
 			toastError(err);
+		} finally {
+			busy = '';
 		}
 	}
 
@@ -549,7 +557,7 @@
 				{#if write}
 					<div class="row add-row">
 						<input class="grow" placeholder={t('rcr.add_note')} aria-label={t('rcr.add_note')} bind:value={note} onkeydown={(e) => e.key === 'Enter' && (e.preventDefault(), addNote())} />
-						<button type="button" class="btn sm" onclick={addNote}>{t('hr.add')}</button>
+						<button type="button" class="btn sm" disabled={!!busy} onclick={addNote}>{t('hr.add')}</button>
 					</div>
 				{/if}
 			</section>
@@ -578,7 +586,7 @@
 		<label class="check"><input type="checkbox" bind:checked={reject.notify} disabled={!current?.email} />{t('rcr.notify_reject')}</label>
 		{#if reject.notify}<Field id="rej-msg" label={t('rcr.f_reject_message')} type="textarea" bind:value={reject.message} optional hint={t('rcr.f_reject_message_hint')} />{/if}
 		<p class="small muted">{t('rcr.reject_hint', { n: settings?.retention_days ?? 180 })}</p>
-		<div class="row end"><button type="button" class="btn" onclick={() => (rejectOpen = false)}>{t('common.cancel')}</button><button class="btn primary" type="submit">{t('rcr.reject')}</button></div>
+		<div class="row end"><button type="button" class="btn" onclick={() => (rejectOpen = false)}>{t('common.cancel')}</button><button class="btn primary" type="submit" disabled={!!busy}>{t('rcr.reject')}</button></div>
 	</form>
 </Modal>
 

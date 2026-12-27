@@ -1,11 +1,29 @@
 // CSV import from other apps (Zoho Books, QuickBooks, Xero, spreadsheets): parsing, header auto-mapping
 // and value normalisation. Pure functions; the server validates every row again.
-import { decimalInput, sumAmounts } from './calc.ts';
+import { decimalInput, normalizeDigits, sumAmounts } from './calc.ts';
 import { countryCode } from './countries.ts';
 import { CURRENCIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
 
 export type CsvRow = { line: number; cells: string[] };
 export type Csv = { headers: string[]; rows: CsvRow[] };
+
+/** A text file's characters: UTF-8 when it is, UTF-16 by its mark, else the older encoding of its app (Bitrix24's
+ * Windows-1251), or of Windows here: Arabic (1256) when that makes whole Arabic words, Western (1252) when it would put
+ * Arabic letters inside Latin words. The person sees the result in the import's preview. */
+export function decode(bytes: Uint8Array, legacy: 'windows-1252' | 'windows-1251' = 'windows-1252'): string {
+	const mark = (bytes[0]! << 8) | bytes[1]!;
+	if (mark === 0xfffe || mark === 0xfeff) return new TextDecoder(mark === 0xfffe ? 'utf-16le' : 'utf-16be').decode(bytes);
+	try {
+		return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		if (legacy !== 'windows-1252') return new TextDecoder(legacy).decode(bytes);
+		const arabic = new TextDecoder('windows-1256').decode(bytes);
+		const count = (re: RegExp) => arabic.match(re)?.length ?? 0;
+		const words = count(/(?<![A-Za-z\u0621-\u0652])[\u0621-\u0652]{2,}(?![A-Za-z\u0621-\u0652])/g);
+		return words > count(/[A-Za-z][\u0621-\u0652]|[\u0621-\u0652][A-Za-z]/g) ? arabic : new TextDecoder(legacy).decode(bytes);
+	}
+}
+export const readText = async (file: Blob): Promise<string> => decode(new Uint8Array(await file.arrayBuffer()));
 
 function detectDelimiter(text: string): string {
 	const count: Record<string, number> = { ',': 0, ';': 0, '\t': 0 };
@@ -157,6 +175,15 @@ export function autoMap(headers: string[], kind: ImportKind): Mapping {
 	return out;
 }
 
+/** A bank's loan schedule pasted as lines of date, principal, interest: between tabs or semicolons, or else commas, where
+ * an amount with a comma of its own makes one cell too many and the line is refused, not misread. */
+export const parseSchedule = (text: string): { date: string; principal: string; interest: string }[] =>
+	text
+		.split(/\r?\n/)
+		.map((l) => l.split(/[;\t]/.test(l) ? /[;\t]/ : ',').map((c) => c.trim()))
+		.filter((c) => c[0])
+		.map(([date, principal = '', interest = '0', ...more]) => ({ date: date!, principal: more.some(Boolean) ? [principal, interest, ...more].join(',') : decimalInput(principal), interest: decimalInput(interest) }));
+
 export type DateFormat = 'DMY' | 'MDY' | 'YMD';
 
 /** Normalises a date to YYYY-MM-DD; `fmt` decides how ambiguous dd/mm vs mm/dd input is read. */
@@ -188,7 +215,7 @@ const currencyAffix = new RegExp('^(?:' + CURRENCIES.join('|') + '|\\p{Sc})|(?:'
 export function normDecimal(input: string): string | null {
 	const trimmed = input.trim();
 	if (!trimmed || trimmed.length > 128) return null;
-	const text = trimmed.replace(/[٠-٩٫]/g, decimalInput).replace(/٬/g, ',').replace(/\u2212/g, '-');
+	const text = normalizeDigits(trimmed).replace(/\u2212/g, '-');
 	let s = text.replace(currencyAffix, '').trim();
 	const outerCurrency = s !== text;
 	const brackets = s.startsWith('(') && s.endsWith(')');
@@ -202,11 +229,7 @@ export function normDecimal(input: string): string | null {
 	if (!number) return null;
 	const shift = Number(number[2] ?? 0);
 	if (Math.abs(shift) > 64) return null;
-	let mantissa = number[1]!;
-	if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(mantissa)) mantissa = mantissa.replace(/,/g, '');
-	else if (/^\d{1,3}(?:\.\d{3})+,\d+$/.test(mantissa)) mantissa = mantissa.replace(/\./g, '').replace(',', '.');
-	else if (/^\d{1,3}(?:[ '\u00a0\u202f]\d{3})+(?:[.,]\d+)?$/.test(mantissa)) mantissa = mantissa.replace(/[ '\u00a0\u202f]/g, '').replace(',', '.');
-	else if (/^\d+,\d{1,2}$/.test(mantissa)) mantissa = mantissa.replace(',', '.');
+	const mantissa = decimalInput(number[1]!.replaceAll("'", ' ')); // Swiss thousands: 1'234.50
 	if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(mantissa)) return null;
 	const [whole, fraction = ''] = mantissa.split('.');
 	const digits = whole + fraction;
@@ -266,6 +289,7 @@ export type PayrollRow = Record<string, string | number | undefined>;
 export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): PayrollRow {
 	const get = cellOf(cells, map);
 	const amount = (f: string) => get(f) ? (normDecimal(get(f)) ?? INVALID_CELL) : undefined;
+	const days = amount('leave_days');
 	const day = (f: string) => (get(f) ? (excelDate(get(f)) ?? normDate(get(f), fmt) ?? get(f)) : undefined);
 	const row: PayrollRow = {
 		name: opt(get('name')),
@@ -280,7 +304,7 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 		deductions: amount('deductions'),
 		net: amount('net'),
 		employer_costs: amount('employer_costs'),
-		leave_days: get('leave_days') ? Math.round(Number(get('leave_days'))) || 0 : undefined,
+		leave_days: days === undefined || days === INVALID_CELL ? days : Math.round(Number(days)),
 		start: day('start'),
 		end: day('end'),
 		nationality: opt(countryCode(get('nationality')) ?? get('nationality')),
@@ -759,7 +783,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): Open
 		contact: get('contact'),
 		trn: opt(get('trn').replace(/\D/g, '')),
 		currency: opt(get('currency').toUpperCase()),
-		rate: opt(get('rate')),
+		rate: opt(decimalInput(get('rate'))),
 		total: get('total') && total === null ? INVALID_CELL : abs(total),
 		open: abs(open) ?? '',
 		credit

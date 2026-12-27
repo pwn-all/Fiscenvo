@@ -239,11 +239,15 @@
 	}
 
 	async function certificate(employee: string) {
+		if (busy) return;
+		busy = 'certificate';
 		try {
 			downloadBlob(await postBlob(`${base}/people/${employee}/certificates`, { kind: 'experience' }), 'experience-certificate.pdf');
 			toast(t('stl.certificate_issued'));
 		} catch (e) {
 			toastError(e);
+		} finally {
+			busy = '';
 		}
 	}
 	const nameOf = (id: string) => run?.lines.find((l) => l.employee_id === id)?.name ?? '';
@@ -750,7 +754,7 @@
 					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
 					<div class="row wrap">
 						<button class="btn sm" onclick={() => downloadFile(`/payroll/runs/${run!.id}/statement`, `final-settlement-${s.last_day}.pdf`)}><Icon name="download" size={16} />{t('stl.statement')}</button>
-						{#if run.status !== 'draft'}<button class="btn sm" onclick={() => certificate(s.employee_id)}><Icon name="file" size={16} />{t('stl.certificate')}</button>{/if}
+						{#if run.status !== 'draft'}<button class="btn sm" disabled={!!busy} onclick={() => certificate(s.employee_id)}><Icon name="file" size={16} />{t('stl.certificate')}</button>{/if}
 					</div>
 				</section>
 			{/if}

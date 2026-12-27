@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
 	import { errorText } from '#lib/state.svelte.ts';
@@ -14,9 +15,14 @@
 
 	$effect(() => {
 		const path = `/api/companies/${cid}/invoices/${id}`;
+		const here = page.url.pathname;
 		untrack(async () => {
 			try {
-				invoice = await get<Invoice>(path);
+				const found = await get<Invoice>(path);
+				if (page.url.pathname !== here) return;
+				// Issued meanwhile (Back after issuing it, a bookmark): its own page, which Back then leaves too.
+				if (found.status !== 'draft') return void (await goto(here.replace(/\/edit\/?$/, ''), { replaceState: true }));
+				invoice = found;
 			} catch (e) {
 				error = errorText(e);
 			}
@@ -32,8 +38,6 @@
 		<div class="alert danger" role="alert">{error}</div>
 	{:else if !invoice}
 		<div class="skeleton" style="height: 320px"></div>
-	{:else if invoice.status !== 'draft'}
-		<div class="alert warn">{t('err.conflict')}</div>
 	{:else}
 		<InvoiceEditor {cid} {invoice} kind={invoice.kind} />
 	{/if}

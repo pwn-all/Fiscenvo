@@ -281,6 +281,12 @@ A session must pass **all** of these checks on every request:
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
    (`SESSION_IDLE_MINUTES`, default 60).
+   **When a session ends under an open page**, a request the user made leads to the sign-in page, and signing in returns
+   to the page left (kept in `sessionStorage`, forgotten on signing out). With unsaved work, or when only a timer noticed,
+   the page stays and a sign-in dialog covers it: its backdrop hides the page, only signing in or leaving closes it, and
+   it offers what the sign-in page offers. Only the same user goes on with that page; anyone else is taken to their own
+   start. Nothing is sent again by itself. Signing in in one tab opens the others of the same user and closes
+   another user's (`web/src/lib/auth.ts` `signedInElsewhere`).
 6. **Device-bound sessions** (W3C Device Bound Session Credentials, Chrome 146 on Windows first). **Off by
    default** (`DBSC=on` turns them on) until they are verified with a real Chrome's refreshes: off, the server offers no
    registration and asks no session for the bound cookie, so sessions bound while it was on go on without it. On, the

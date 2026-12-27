@@ -5,6 +5,7 @@
 	import { get, post } from '#lib/api.ts';
 	import { app, canWrite, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { formatDuration, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
 	import ProjectForm from '#lib/components/ProjectForm.svelte';
@@ -77,6 +78,7 @@
 
 	async function createInvoice(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(issueDate))) return;
 		busy = true;
 		billError = '';
 		try {
@@ -84,7 +86,7 @@
 				entry_ids: Object.keys(pickTime).filter((k) => pickTime[k]),
 				entry_versions: Object.fromEntries(unbilled.filter((e) => pickTime[e.id]).map((e) => [e.id, e.updated_at])),
 				expense_ids: Object.keys(pickExp).filter((k) => pickExp[k]),
-				fixed_amount: fixedAmount.trim() && Number(fixedAmount) > 0 ? fixedAmount.trim() : null,
+				fixed_amount: Number(fixedAmount) <= 0 ? null : fixedAmount.trim(),
 				exchange_rate: p?.currency !== 'AED' ? rate.trim() || null : null,
 				issue_date: issueDate
 			});

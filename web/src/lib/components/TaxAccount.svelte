@@ -7,6 +7,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import type { TaxAccount, TaxKind } from '#lib/types.ts';
@@ -59,6 +60,7 @@
 	}
 
 	async function record() {
+		if (!(await dateIsRight(form.on_date))) return;
 		busy = true;
 		errors = {};
 		const f = form;
