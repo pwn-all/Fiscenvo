@@ -65,7 +65,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
-import { classificationVersion, sameCtVersion, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type RdFigures } from './ct.ts';
+import { classificationVersion, sameCtVersion, ctExemptionAdjustment, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -164,6 +164,14 @@ test('a failed period switch hides the old filing and discards late results', as
 	finish('filed 2024');
 	await pending;
 	assert.equal(displayed, 'filed 2025');
+});
+
+test('the computation shows each signed exemption once, including UAE dividend reversals', () => {
+	const rows = [{ key: 'uae_dividends', amount: '50000.00' }, { key: 'participations', amount: '0' }];
+	assert.equal(ctExemptionAdjustment(rows, 'uae_dividends', '-50000'), '50000.00');
+	assert.equal(ctExemptionAdjustment(rows, 'participations', '-50000'), '0.00');
+	assert.equal(ctExemptionAdjustment(undefined, 'uae_dividends', '100000'), '-100000.00');
+	assert.equal(ctExemptionAdjustment(undefined, 'participations'), '0.00');
 });
 
 test('a blank Free Zone allocation restores the computed share and an explicit zero overrides it', () => {

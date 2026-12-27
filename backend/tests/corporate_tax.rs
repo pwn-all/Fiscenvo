@@ -1976,6 +1976,8 @@ async fn disclosure_retests_relief_on_corrected_revenue() {
         assert_eq!(f["ct"]["prior_period_errors"]["periods"][0]["tax_impact"], impact);
         assert_eq!(has_check(&f, "ct_correction_needs_voluntary_disclosure"), blocked);
         assert_eq!(f["ct"]["sbr_eligible"], !blocked);
+        // The relief keeps 2025's Taxable Income nil (Art. 21(1)); without it all 3,100,000 is taxable.
+        assert_eq!(f["ct"]["prior_period_errors"]["total"], if blocked { "3100000.00" } else { "0.00" });
     }
     let missing = b
         .ok("PUT", &next, Some(json!({"ct_errors":[{"period":"2025-01-01","increase":"200000","description":"Sale"}]})))
@@ -2263,6 +2265,19 @@ async fn exemption_includes_dividends_booked_as_revenue() {
         rust_decimal::Decimal::ZERO
     );
     assert_eq!(f["ct"]["tax_due"], "47250.00");
+    assert_eq!(f["ct"]["participations"]["exempt"], "0.00");
+    // In the next year a reversal debits the dividend account.
+    b.ok("POST", &journals, Some(journal("2026-03-01", "1010", "4000", "1050000"))).await;
+    b.ok("POST", &journals, Some(journal("2026-04-02", "4010", "1010", "50000"))).await;
+    let f = b.ok("PUT",&format!("{base}/filings/ct/2026-01-01"),Some(json!({"ct":{"participation_income":[
+        {"participation":register["participations"][0]["id"],"kind":"dividend","date":"2026-04-02","amount":"-50000"}
+    ]}}))).await;
+    let r = &f["ct"];
+    assert_eq!(r["accounting_profit"], "1000000.00");
+    assert_eq!(r["tax_summary"][7]["amount"], "50000.00");
+    assert_eq!(r["participations"]["exempt"], "0.00");
+    assert_eq!(r["taxable_income"], "1050000.00");
+    assert_eq!(r["tax_due"], "60750.00");
 }
 
 #[tokio::test]
@@ -2574,4 +2589,187 @@ async fn first_uae_deadline() {
     let saved = b.ok("GET", &path, None).await;
     assert_eq!(saved["due_date"], "2024-09-30");
     assert!(has_check(&saved, "ct_first_deadline_review"));
+}
+
+#[tokio::test]
+async fn unconfirmed_turnover_keeps_revenue_and_basis() {
+    let Some(mut b) = owner("ct-prior-turnover").await else { return };
+    let base = company(
+        &mut b,
+        "Falcon Trading",
+        json!({"vat_period_months":3,"vat_first_period_start":"2025-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({"entity":"natural_person","resident":true}))).await;
+    let buyer = customer(&mut b, &base, "Emirates Buyer").await;
+    sell(&mut b, &base, &buyer, "2025-05-01", "3200000").await;
+    for (date, debit, credit, amount) in [
+        ("2025-07-01", "6300", "1010", "2700000"),
+        ("2026-03-01", "1010", "4000", "2900000"),
+        ("2026-05-01", "6300", "1010", "2300000"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    let prior = format!("{base}/filings/ct/2025-01-01");
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let f = b.ok("PUT", &next, Some(json!({"ct":{"turnover":"2900000"},"sbr_elected":true}))).await;
+    assert!(has_check(&f, "ct_prior_turnover_missing"));
+    assert_eq!(f["ct"]["sbr_blockers"], json!(["earlier_period_above_limit"]));
+    assert_eq!(f["ct"]["tax_due"], "20250.00");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{next}/confirm"), Some(json!({"item":item}))).await;
+    }
+    assert_eq!(b.call("POST", &format!("{next}/approve"), None).await.1["error"], "ct_turnover_required");
+    // On cash basis the unpaid invoice is missing from profit. Accrual must pick it up once.
+    b.ok("PUT", &prior, Some(json!({"ct":{"basis":"cash"}}))).await;
+    let f = b.ok("PUT", &next, Some(json!({"ct":{"turnover":"2900000"},"sbr_elected":false}))).await;
+    assert_eq!(f["ct"]["basis_change"]["adjustment"], "3200000.00");
+    assert!(has_check(&f, "ct_prior_turnover_missing") && has_check(&f, "ct_basis_approval_required"));
+    assert_eq!(f["ct"]["tax_due"], "308250.00");
+}
+
+#[tokio::test]
+async fn non_relief_sale_affects_later_election() {
+    let Some(mut b) = owner("ct-error-sale").await else { return };
+    let base = company(
+        &mut b,
+        "Falcon Trading",
+        json!({"vat_period_months":3,"vat_first_period_start":"2025-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    for (date, debit, credit, amount) in [
+        ("2025-06-01", "1010", "4000", "2900000"),
+        ("2025-07-01", "6300", "1010", "3400000"),
+        ("2026-03-01", "1010", "4000", "2500000"),
+        ("2026-05-01", "6300", "1010", "1700000"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    file(&mut b, &format!("{base}/filings/ct/2025-01-01"), "2026-03-01").await;
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let mut body =
+        json!({"sbr_elected":true,"ct_errors":[{"period":"2025-01-01","increase":"200000","description":"Sale"}]});
+    let f = b.ok("PUT", &next, Some(body.clone())).await;
+    assert!(has_check(&f, "ct_error_revenue_required"));
+    assert_eq!(f["ct"]["prior_period_errors"]["periods"][0]["tax_impact"], "0.00");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{next}/confirm"), Some(json!({"item":item}))).await;
+    }
+    assert_eq!(b.call("POST", &format!("{next}/approve"), None).await.1["error"], "ct_error_revenue_required");
+    body["ct_errors"][0]["revenue"] = json!("0");
+    let f = b.ok("PUT", &next, Some(body.clone())).await;
+    assert!(!has_check(&f, "ct_error_revenue_required"));
+    assert_eq!(f["ct"]["sbr_elected"], true);
+    body["ct_errors"][0]["revenue"] = json!("200000");
+    let f = b.ok("PUT", &next, Some(body)).await;
+    assert_eq!(f["ct"]["sbr_eligible"], false);
+    assert_eq!(f["ct"]["losses"]["used"], "500000.00");
+    assert_eq!(f["ct"]["tax_due"], "11250.00");
+    let later = b.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await;
+    assert_eq!(later["ct"]["sbr_blockers"], json!(["earlier_period_above_limit"]));
+}
+
+/// CTGTXR1 9.5.3. Two errors together remove relief. Use the whole income once.
+#[tokio::test]
+async fn small_error_removing_relief() {
+    let Some(mut b) = owner("ct-error-relief").await else { return };
+    let base = company(
+        &mut b,
+        "Falcon Trading",
+        json!({"vat_period_months":3,"vat_first_period_start":"2025-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let journals = format!("{base}/ledger/journals");
+    for (date, debit, credit, amount) in [
+        ("2025-06-01", "1010", "4000", "2950000"),
+        ("2025-07-01", "6300", "1010", "2525000"),
+        ("2026-03-01", "1010", "4000", "300000"),
+    ] {
+        b.ok("POST", &journals, Some(journal(date, debit, credit, amount))).await;
+    }
+    let prior = format!("{base}/filings/ct/2025-01-01");
+    b.ok("PUT", &prior, Some(json!({"sbr_elected":true}))).await;
+    file(&mut b, &prior, "2026-03-01").await;
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let sale = |n: &str| json!({"period":"2025-01-01","increase":n,"revenue":n,"description":"Omitted sale"});
+    let f = b.ok("PUT", &next, Some(json!({"ct_errors":[sale("40000"),sale("20000")]}))).await;
+    let ct = &f["ct"];
+    assert_eq!(ct["prior_period_errors"]["periods"][0]["tax_impact"], "9900.00");
+    assert_eq!(ct["prior_period_errors"]["total"], "485000.00");
+    assert_eq!(ct["tax_summary"][17]["amount"], "485000.00");
+    assert_eq!(ct["taxable_income"], "785000.00");
+    assert_eq!(ct["tax_due"], "36900.00");
+    assert!(!has_check(&f, "ct_correction_needs_voluntary_disclosure"));
+    // An unapproved 2026 loss must use the same adjustment as the return.
+    b.ok("POST", &journals, Some(journal("2026-06-01", "6300", "1010", "800000"))).await;
+    let later = b.ok("GET", &format!("{base}/filings/ct/2027-01-01"), None).await;
+    assert_eq!(later["ct"]["losses"]["available"], "15000.00");
+    assert_eq!(b.ok("GET", &prior, None).await["ct"]["tax_due"], "0.00");
+}
+
+/// An approval with no loss breakdown restores the consumed balance at the
+/// earliest continuity date. Both the joining suggestion and a later disclosure use it.
+#[tokio::test]
+async fn legacy_loss_survives_two_disclosures() {
+    let Some(mut b) = owner("ct-legacy-loss").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Trading", calendar).await;
+    let id = base.rsplit('/').next().unwrap();
+    let cid = id.parse::<uuid::Uuid>().unwrap();
+    let ct = |y| format!("{base}/filings/ct/{y}-01-01");
+    for (date, debit, credit, amount) in [
+        ("2024-06-01", "6300", "1010", "750000"),
+        ("2025-03-01", "1010", "4000", "1000000"),
+        ("2026-03-01", "1010", "4000", "1000000"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    file(&mut b, &ct(2025), "2026-03-01").await;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let recovery = b.ok("POST", &format!("{base}/recovery-key"), Some(json!({"password":PW}))).await;
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id=$1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = fiscenvo::crypto::parse_recovery_key(recovery["recovery_key"].as_str().unwrap()).unwrap();
+    let dek = fiscenvo::crypto::open_sealed_key(
+        &fiscenvo::crypto::recovery_secret(&raw),
+        &fiscenvo::company::recovery_aad(cid, 1),
+        &wrapped,
+    )
+    .unwrap();
+    let start = time::macros::date!(2025 - 01 - 01);
+    let aad = fiscenvo::filings::aad_for(cid, "ct", start);
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM filings WHERE company_id=$1 AND kind='ct' AND period_start=$2")
+            .bind(cid)
+            .bind(start)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let mut data: Value =
+        serde_json::from_slice(&fiscenvo::crypto::decrypt(&dek, aad.as_bytes(), &sealed).unwrap()).unwrap();
+    let result = data["approved"]["figures"]["ct_result"].as_object_mut().unwrap();
+    assert_eq!(result.remove("losses_brought_in").unwrap()[0]["amount"], "750000.00");
+    sqlx::query("UPDATE filings SET data=$3 WHERE company_id=$1 AND kind='ct' AND period_start=$2")
+        .bind(cid)
+        .bind(start)
+        .bind(fiscenvo::crypto::encrypt(&dek, aad.as_bytes(), &serde_json::to_vec(&data).unwrap()))
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let vd = disclose(&mut b, &base, &ct(2025), "-200000", "2026-04-01").await;
+    assert_eq!(vd["after"]["losses"]["carried_forward"], "150000.00");
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[id]}))).await;
+    let url =
+        format!("/api/groups/{}/tax-group/pre-grouping?company={id}&joined_on=2026-01-01", g["id"].as_str().unwrap());
+    assert_eq!(b.ok("GET", &url, None).await["amount"], "150000.00");
+    assert_eq!(b.ok("GET", &ct(2026), None).await["ct"]["tax_due"], "42750.00");
+    file(&mut b, &ct(2026), "2027-03-01").await;
+    let vd = disclose(&mut b, &base, &ct(2026), "10000", "2027-04-01").await;
+    assert_eq!(vd["after"]["losses"]["available"], "150000.00");
+    assert_eq!(vd["after"]["taxable_income"], "860000.00");
+    assert_eq!(vd["after"]["tax_due"], "43650.00");
 }

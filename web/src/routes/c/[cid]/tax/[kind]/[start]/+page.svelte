@@ -691,7 +691,7 @@
 				     before may only be reduced or removed. -->
 				{@const grouped = f.checks.some((c) => c.code === 'ct_tax_group_member')}
 				{#if (editable && !grouped) || ctErrors.length}
-					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} addable={!grouped} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string | null }[] } }).prior_period_errors?.periods ?? []} />
+					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} addable={!grouped} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; increase: string; tax_impact: string | null }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
 			{/if}
 

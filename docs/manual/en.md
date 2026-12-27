@@ -2605,11 +2605,15 @@ sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
 
 Confirm audited financial statements before approving or filing a positive R&D claim. In a Tax Group, confirm this for each claimant.
 
-Enter only Corporate Tax losses from taxable periods in opening balances. Check dates flagged in the profile.
+For a natural person, confirm turnover for earlier years flagged on the return. Until confirmed, their revenue and accounting basis still count, but they neither create nor use tax losses.
+
+Enter the reversal of a UAE dividend as a negative dividend in the participation register. It increases income on line 8.
+
+Enter only Corporate Tax losses from taxable periods in opening balances. Check dates flagged on the return. For a Tax Group, declare only a member's losses from its own Tax Periods. A loss from before its first one is left out when the member leaves. A carried loss may show 1 June 2023 for an unknown original date, or the day before joining for a pre-grouping balance. Keep the underlying loss schedules.
 
 For Free Zone de minimis, classify asset sales on the invoice at their full proceeds excluding VAT.
 
-For each error of an earlier period, enter its gross revenue increase separately from the taxable income increase. Enter zero for unchanged revenue. Check the relief decision and remove errors requiring voluntary disclosure before submitting that disclosure.
+For each error of an earlier period, enter its gross revenue increase separately from the taxable income increase. Enter zero for unchanged revenue. Even a sale in a year without relief can affect this or a later election. Enter the omitted amount only. If relief falls away, the return includes the whole positive corrected income once. If relief stays, it adds nothing. Check the relief decision and remove errors requiring voluntary disclosure before submitting that disclosure.
 
 For years beginning from 2027, IFRS for SMEs means the third edition. Review revenue under the five steps
 in Section 23 and prepare the financing liability reconciliation separately in the notes. The lease model continues.

@@ -19,6 +19,13 @@ export function periodLoader<T>(display: (value: T | null) => void, failed: (err
 	};
 }
 
+/** Use the return's signed lines. A saved register total may also include the UAE dividends on line 8. */
+export function ctExemptionAdjustment(summary: { key: string; amount: string | null }[] | undefined, key: 'uae_dividends' | 'participations', exempt?: string) {
+	const line = summary?.find((row) => row.key === key)?.amount;
+	const amount = line ?? (exempt?.startsWith('-') ? exempt.slice(1) : '-' + (exempt || '0'));
+	return sumAmounts([amount]);
+}
+
 /** An empty allocation uses the revenue share. Only a typed zero overrides it. */
 export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
 	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && (!k.startsWith('qfzp_') || v?.trim()));

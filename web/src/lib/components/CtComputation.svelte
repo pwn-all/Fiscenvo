@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { AUDIT_OPINIONS, CT_ADD_BACKS, CT_ADJUSTMENTS, type CtFigures, type CtInputs, type CtProfile } from '#lib/types.ts';
-	import { PARTICIPATION_KINDS, type Participation } from '#lib/ct.ts';
+	import { ctExemptionAdjustment, PARTICIPATION_KINDS, type Participation } from '#lib/ct.ts';
 	import Field from './Field.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
@@ -44,6 +44,8 @@
 	onMount(() => {
 		get<CtProfile>(`/api/companies/${cid}/ct-profile`).then((p) => (held = p.participations ?? []), () => {});
 	});
+	const dividends = $derived(ctExemptionAdjustment(ct.tax_summary, 'uae_dividends', ct.exempt_income));
+	const participations = $derived(ctExemptionAdjustment(ct.tax_summary, 'participations', ct.participations?.exempt));
 	const sources = $derived(inputs.foreign_tax ?? []);
 	const lines = $derived(inputs.participation_income ?? []);
 	const credit = (i: number) => ct.foreign_credits?.[i];
@@ -160,8 +162,8 @@
 		<dl class="ct">
 			{#if ct.basis_change}<dt>{t('ct.basis_change')}</dt><dd class="num">{money(ct.basis_change.adjustment)}</dd>{/if}
 			<dt>{t('ct.total_add_backs')}</dt><dd class="num">+ {money(ct.add_backs.total)}</dd>
-			{#if Number(ct.exempt_income)}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">− {money(ct.exempt_income)}</dd>{/if}
-			{#if Number(ct.participations?.exempt ?? 0)}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">− {money(ct.participations!.exempt)}</dd>{/if}
+			{#if dividends !== '0.00'}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">{money(dividends)}</dd>{/if}
+			{#if participations !== '0.00'}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">{money(participations)}</dd>{/if}
 			{#if ct.realisation && Number(ct.realisation.unrealised)}<dt>{t('ctx.realisation_line')}</dt><dd class="num">− {money(ct.realisation.unrealised)}</dd>{/if}
 			{#if Number(ct.transfer_pricing?.downward ?? 0)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(ct.transfer_pricing!.downward!)}</dd>{/if}
 			{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}

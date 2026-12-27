@@ -945,7 +945,7 @@ pub(crate) fn compute_with_attribution(
     out.revenue = round2(f.revenue);
     out.accounting_income = round2(f.accounting_income);
     out.add_backs = f.add_backs.total();
-    out.exempt_income = round2(f.exempt_income.max(Decimal::ZERO));
+    out.exempt_income = round2(f.exempt_income);
     out.other_deductions = round2(f.other_deductions.max(Decimal::ZERO));
     out.participation_exempt = round2(f.participation);
     out.unrealised_excluded = round2(f.unrealised);
@@ -2530,7 +2530,11 @@ pub fn basis_figures(
         accounting_income: pl.profit_before_tax,
         participation: participations::exempt(participation) - domestic,
         exempt_income: domestic
-            + adj.get("exempt_income").copied().unwrap_or_default().min((income - claimed).max(Decimal::ZERO)),
+            + adj
+                .get("exempt_income")
+                .copied()
+                .unwrap_or_default()
+                .clamp(Decimal::ZERO, (income - claimed).max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
         interest_expense: interest.0,
         interest_income: interest.1,
