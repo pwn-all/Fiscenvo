@@ -268,7 +268,7 @@ export function recordHref(cid: string, object: string, id: string | null): stri
 		payment_batch: 'supplier-payments',
 		person: `people?open=${id}`,
 		leave: 'time?tab=team',
-		timesheet: 'time?tab=timesheets',
+		timesheet: 'time?tab=sheets',
 		applicant: 'recruitment',
 		file: `files?file=${id}`
 	};

@@ -149,8 +149,10 @@ export type Snapshot = {
 export type PayslipSnapshot = { v: number; kind: 'payslip'; title: string; intro: string[]; rows: [string, string][]; created_at: string };
 
 export class ShareError extends Error {
-	constructor(public code: 'gone' | 'bad') {
+	code: 'gone' | 'bad';
+	constructor(code: 'gone' | 'bad') {
 		super(code);
+		this.code = code;
 	}
 }
 

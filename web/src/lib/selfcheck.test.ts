@@ -956,10 +956,9 @@ import { ar as coreAr } from './i18n/ar.ts';
 test('i18n modules: no key redefines a core key or another module\'s', async () => {
 	const owner = new Map([...Object.keys(coreEn), ...Object.keys(coreAr)].map((k) => [k, 'core']));
 	const clashes: string[] = [];
-	// The sources (the test runs compiled under .svelte-kit/selfcheck/, where dicts.ts brought every module).
 	for (const file of readdirSync(new URL('../../src/lib/i18n/modules/', import.meta.url)).sort()) {
 		const name = file.replace(/\.ts$/, '');
-		const m: { en?: object; ar?: object } = await import(`./i18n/modules/${name}.js`);
+		const m: { en?: object; ar?: object } = await import(`./i18n/modules/${name}.ts`);
 		for (const k of new Set([...Object.keys(m.en ?? {}), ...Object.keys(m.ar ?? {})])) {
 			const first = owner.get(k);
 			if (first) clashes.push(`${name}: ${k} (also in ${first})`);

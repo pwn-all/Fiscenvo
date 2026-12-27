@@ -52,7 +52,10 @@ export class Downsampler {
 	private pos = 0;
 	private acc = 0;
 	private n = 0;
-	constructor(private ratio: number) {}
+	private ratio: number;
+	constructor(ratio: number) {
+		this.ratio = ratio;
+	}
 	push(input: ArrayLike<number>): number[] {
 		const out: number[] = [];
 		for (let i = 0; i < input.length; i++) {
@@ -80,6 +83,8 @@ export type StreamEvent = { event: string; who?: Said['who']; text?: string; nam
 
 /** A test call: the member's microphone plays the customer, the assistant answers through the speakers. */
 export class BrowserCall {
+	private onEvent: (e: StreamEvent) => void;
+	private onEnd: () => void;
 	private ctx: AudioContext;
 	private ws: WebSocket | null = null;
 	private mic: MediaStream | null = null;
@@ -90,10 +95,9 @@ export class BrowserCall {
 	private closed = false;
 
 	/** Create it in the click handler: browsers only start audio after a user gesture. */
-	constructor(
-		private onEvent: (e: StreamEvent) => void,
-		private onEnd: () => void
-	) {
+	constructor(onEvent: (e: StreamEvent) => void, onEnd: () => void) {
+		this.onEvent = onEvent;
+		this.onEnd = onEnd;
 		this.ctx = new AudioContext();
 	}
 

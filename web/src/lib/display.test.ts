@@ -1,0 +1,239 @@
+// What the app shows: language, figures, dates, themes, report labels, settings tabs and questions (i18n, format.ts,
+// theme.svelte.ts, reports.ts, ledger.ts, settings.ts, dialog.svelte.ts, overcredit.ts, receivables.ts).
+import { beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { browser } from '../../scripts/test-browser.mjs';
+
+const meta = { content: '', setAttribute(_: string, v: string) { this.content = v; } };
+const root = { lang: '', dir: '', dataset: {} as Record<string, string>, style: { background: '' } };
+const media = { matches: false, listeners: [] as (() => void)[], addEventListener(_: string, f: () => void) { this.listeners.push(f); }, removeEventListener() {} };
+const onWindow: Record<string, () => void> = {};
+const globals = () => ({
+	document: { documentElement: root, querySelector: () => meta },
+	matchMedia: () => media,
+	addEventListener: (type: string, f: () => void) => void (onWindow[type] = f)
+});
+// The first visit, on a device in Russian.
+browser({ ...globals(), navigator: { language: 'ru-RU' } });
+const { applyLocale, bi, i18n, t, tc } = await import('./i18n/index.svelte.ts');
+const first = i18n.locale;
+const { ask, dialog } = await import('./dialog.svelte.ts');
+const { ApiError } = await import('./api.ts');
+const format = await import('./format.ts');
+const { DIRHAM } = await import('./dirham.ts');
+const { accountName, toCsv } = await import('./ledger.ts');
+const { overCredit } = await import('./overcredit.ts');
+const receivables = await import('./receivables.ts');
+const reports = await import('./reports.ts');
+const { settingsTabs } = await import('./settings.ts');
+const { app } = await import('./state.svelte.ts');
+const { setTheme, startTheme, ui } = await import('./theme.svelte.ts');
+
+beforeEach(() => {
+	browser(globals());
+	applyLocale('en');
+});
+const loaded = async (key: 'err.network', other: string) => {
+	for (let i = 0; i < 200 && t(key) === other; i++) await new Promise((r) => setTimeout(r, 5));
+};
+
+test('The app starts in the device’s language; a chosen one is kept and sets the page’s direction', async () => {
+	assert.equal(first, 'ru');
+	const en = t('err.network');
+	applyLocale('ar');
+	assert.deepEqual([localStorage.getItem('locale'), root.lang, root.dir], ['ar', 'ar', 'rtl']);
+	assert.notEqual(t('err.network'), en);
+	applyLocale('zh');
+	assert.deepEqual([root.lang, root.dir], ['zh', 'ltr']);
+	for (const l of ['ru', 'zh', 'hi', 'es'] as const) {
+		applyLocale(l);
+		await loaded('err.network', en);
+		assert.notEqual(t('err.network'), en, l);
+	}
+});
+
+test('Texts take their values; an unknown code is shown as it is, never an empty label', () => {
+	assert.equal(t('rb.agg_of.sum', { field: 'VAT' }), 'Sum of VAT');
+	assert.equal(t('no.such.key' as never), 'no.such.key');
+	assert.deepEqual([tc('emirate', 'DXB'), tc('emirate', 'Mars'), tc('emirate', null)], ['Dubai', 'Mars', '']);
+	assert.deepEqual(bi('p.change'), { en: 'Change', ar: 'الباقي' });
+});
+
+/** No-break spaces and isolates as plain text. */
+const plain = (s: string) => s.replace(/[\u00a0\u202f]/g, ' ').replace(/[\u2066-\u2069\u200e\u200f\u061c]/g, '');
+
+test('Amounts: the currency as printed in the UAE, Latin digits in Arabic, the Dirham sign when the company asks', () => {
+	assert.equal(plain(format.money('1234.5')), 'AED 1,234.50');
+	assert.equal(plain(format.money(null)), 'AED 0.00');
+	assert.match(format.money('0.12345', 'USD', 4), /\$0\.1235$/);
+	assert.equal(format.money('5', 'not a code'), 'not a code 5.00');
+	assert.equal(format.num('1234.56789'), '1,234.5679');
+	applyLocale('ar');
+	assert.match(format.money('1234.5'), /1,234\.50/);
+	format.useDirhamSign(true);
+	assert.equal(plain(format.money('-5')), `-${DIRHAM} 5.00`);
+	assert.ok(!format.money('5', 'USD').includes(DIRHAM));
+	format.useDirhamSign(false);
+});
+
+test('Dates: a calendar date is the same day in every time zone, and what is no date is shown as it is', () => {
+	const zone = process.env.TZ;
+	try {
+		for (const tz of ['Pacific/Kiritimati', 'Pacific/Pago_Pago', 'Asia/Dubai']) {
+			process.env.TZ = tz;
+			assert.equal(format.date('2026-12-01'), '1 Dec 2026', tz);
+			assert.equal(format.monthLabel('2026-01'), 'Jan', tz);
+		}
+		assert.match(plain(format.dateTime('2026-12-01T20:30:00Z')), /^2 Dec 2026.* 12:30 am$/i);
+		assert.match(plain(format.clock('2026-12-01T12:00:00Z')), /^4:00 pm$/i);
+	} finally {
+		if (zone === undefined) delete process.env.TZ;
+		else process.env.TZ = zone;
+	}
+	assert.deepEqual([format.date(''), format.date('soon'), format.dateTime(null), format.dateTime('soon'), format.clock('soon')], ['', 'soon', '', 'soon', 'soon']);
+	assert.match(format.hijri('2026-03-20'), /Shawwal.*1447|1447.*Shawwal/);
+	applyLocale('ar');
+	assert.match(format.hijri('2026-03-20'), /1447/);
+	assert.deepEqual([format.hijri('soon'), format.hijri('2026-99-99'), format.hijri(undefined)], ['', '', '']);
+});
+
+test('The theme follows the device until one is chosen, and paper is always light', () => {
+	startTheme();
+	assert.equal(root.dataset.theme, 'light');
+	media.matches = true;
+	media.listeners[0]();
+	assert.deepEqual([ui.theme, root.dataset.theme, meta.content, root.style.background], ['dark', 'dark', '#050302', '#050302']);
+	onWindow.beforeprint();
+	assert.equal(root.dataset.theme, 'light');
+	onWindow.afterprint();
+	assert.equal(root.dataset.theme, 'dark');
+	localStorage.setItem('theme', 'light');
+	setTheme('light');
+	assert.deepEqual([root.dataset.theme, localStorage.getItem('theme_choice'), localStorage.getItem('theme')], ['light', 'light', null]);
+	media.listeners[0]();
+	assert.equal(root.dataset.theme, 'light');
+	setTheme('auto');
+	assert.equal(root.dataset.theme, 'dark');
+});
+
+// --- Reports ------------------------------------------------------------------------------------------------------
+
+const column = (field: string, kind: string, func: string | null = null) => ({ key: field, field, func, kind, label: '' }) as Parameters<typeof reports.cellText>[0];
+
+test('A report’s cells read as words, dates and amounts', () => {
+	const cells: [string, string, string | null, string][] = [
+		['total', 'money', '1234.5', '1,234.50'], ['hours', 'number', '1.255', '1.26'], ['issue_date', 'date', '2026-12-01', '1 Dec 2026'], ['month', 'text', '2026-12', 'Dec 2026'],
+		['status', 'text', 'overdue', 'Overdue'], ['category', 'text', 'S', 'Standard 5%'], ['category', 'text', 'travel', 'Travel'], ['category', 'text', 'import_goods', 'Imported goods (customs)'],
+		['treatment', 'text', 'import_goods', 'Imported goods (customs)'], ['emirate', 'text', 'DXB', 'Dubai'], ['method', 'text', 'no_such', 'no_such'], ['customer', 'text', 'Acme', 'Acme'], ['total', 'money', null, ''], ['customer', 'text', '', '']
+	];
+	for (const [field, kind, value, shown] of cells) assert.equal(reports.cellText(column(field, kind), value), shown, `${field} ${value}`);
+});
+
+test('A report’s columns are named in the user’s language, the company’s own fields too', () => {
+	reports.rememberCustom([{ key: 'size', label: 'Size', label_ar: 'الحجم' }]);
+	reports.rememberDimensions([{ key: 'dim.b1', label: 'Branch' }, { key: 'status', label: 'not a dimension' }]);
+	const labels = () => [column('customer', 'text'), column('month', 'text'), column('cf.size', 'text'), column('dim.b1', 'text'), column('total', 'money', 'sum'), column('total', 'money', 'avg'), column('', 'number', 'count')].map(reports.columnLabel);
+	assert.deepEqual(labels(), ['Customer', 'Month', 'Size', 'Branch', 'Sum of Total', 'Average of Total', 'Count']);
+	assert.equal(reports.fieldLabel('status'), 'Status');
+	assert.equal(reports.fieldLabel('dim.unknown'), t('dim.filter'));
+	applyLocale('ar');
+	assert.equal(labels()[2], 'الحجم');
+	assert.equal(labels()[0], 'العميل');
+});
+
+test('A new report starts with readable columns; a grouped one is sorted by its group and totals', () => {
+	const fields = ['id', 'number', 'date', 'customer', 'net', 'vat', 'total'].map((key) => ({ key, label: key, kind: key === 'id' ? 'id' : 'text', group: false, values: [] }) as const);
+	const def = reports.starter({ key: 'invoices', label: '', admin: false, allowed: true, date: true, fields: [...fields] });
+	assert.deepEqual([def.source, def.columns], ['invoices', ['number', 'date', 'customer', 'net', 'vat']]);
+	assert.deepEqual(reports.outputKeys(def), def.columns);
+	assert.deepEqual(reports.outputKeys({ ...def, group_by: 'month', aggregates: [{ func: 'sum', field: 'net' }, { func: 'count' }] }), ['month', 'sum_net', 'count']);
+	assert.notEqual(reports.emptyFilters().status, reports.emptyFilters().status, 'reports do not share their filters');
+});
+
+test('When a management pack is sent, in words', () => {
+	const s = { weekday: 1, day: 5, month: 3 };
+	assert.deepEqual((['week', 'month', 'quarter', 'year'] as const).map((every) => reports.scheduleText({ every, ...s })), ['Every Monday', 'Monthly on day 5', 'Quarterly on day 5', 'Yearly on 5 March']);
+	assert.equal(reports.scheduleText({ every: 'year', weekday: 1, day: 1 }), 'Yearly on 1 January');
+	assert.deepEqual([reports.weekdayName(7), reports.monthName(12)], ['Sunday', 'December']);
+});
+
+test('The ledger names its own accounts in the user’s language, and its CSV opens in a spreadsheet', async () => {
+	assert.equal(accountName({ code: '2310', name: 'x', role: '2310' }), 'Pension contributions payable');
+	assert.equal(accountName({ code: '7999', name: 'Our own account' }), 'Our own account');
+	const csv = toCsv([['Name', 'Net'], ['Acme, "LLC"', 5], ['line\nbreak', null]]);
+	const bytes = Buffer.from(await csv.arrayBuffer());
+	assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+	assert.equal(bytes.subarray(3).toString(), 'Name,Net\r\n"Acme, ""LLC""",5\r\n"line\nbreak",');
+});
+
+// --- Settings and questions ---------------------------------------------------------------------------------------
+
+test('Settings show each member the tabs they may use', () => {
+	const tabs = (role: string, access?: object) => ((app.company = { role, access } as never), settingsTabs().map((x) => x.id));
+	assert.equal(tabs('owner').length, 15);
+	assert.deepEqual(tabs('employee'), ['security', 'preferences']);
+	assert.deepEqual(tabs('admin', { settings: 'none' }), ['security', 'preferences']);
+	const accountant = tabs('accountant', { tax: 'none' });
+	for (const hidden of ['email', 'packs', 'tax', 'data'] as const) assert.equal(accountant.includes(hidden), hidden === 'data', hidden);
+	const restricted = tabs('admin', { payroll: 'none' });
+	assert.deepEqual([restricted.includes('packs'), restricted.includes('email')], [false, true], 'a pack covers every area');
+	applyLocale('ar');
+	const company = settingsTabs()[0];
+	assert.notEqual(company.label, company.en);
+	app.company = null;
+});
+
+test('A new question closes the one before as declined', async () => {
+	const one = ask({ title: 'Delete?' });
+	const two = ask({ title: 'Password?', password: true });
+	assert.equal(await one, false);
+	assert.equal(dialog.current!.title, 'Password?');
+	dialog.current!.resolve('secret');
+	assert.equal(await two, 'secret');
+});
+
+test('Past a credit limit an owner gives a reason and it goes on; others, and other errors, do not', async () => {
+	const words = { title: 'Over the limit', reason: 'Reason', confirm: 'Issue' };
+	const sent: (string | undefined)[] = [];
+	const send = async (reason?: string) => {
+		sent.push(reason);
+		if (!reason) throw new ApiError(409, 'credit_hold', 'Acme owes AED 5,000');
+		return 'issued';
+	};
+	const answer = (v: string | boolean) => setImmediate(() => dialog.current!.resolve(v));
+	answer('paid by cheque today');
+	assert.equal(await overCredit(send, true, words), 'issued');
+	assert.deepEqual([sent, dialog.current!.body], [[undefined, 'paid by cheque today'], 'Acme owes AED 5,000']);
+	answer(false);
+	assert.equal(await overCredit(send, true, words), null);
+	applyLocale('ar');
+	answer(false);
+	await overCredit(send, true, words);
+	assert.equal(dialog.current!.body, t('err.credit_hold'));
+	await assert.rejects(overCredit(send, false, words), { error: 'credit_hold' });
+	await assert.rejects(overCredit(async () => { throw new ApiError(422, 'validation', ''); }, true, words), { error: 'validation' });
+});
+
+test('A document goes by WhatsApp in the tab opened on the click, else by the share sheet, else to the clipboard', async () => {
+	const opened: unknown[] = [];
+	let copied = '';
+	const nav = (share?: () => Promise<void>) => ({ share, clipboard: { writeText: async (s: string) => void (copied = s) } });
+	const popup = (allowed: boolean) => ({ open: (...a: unknown[]) => (opened.push(a[0]), allowed ? { location: {} } : null) });
+	const tab = () => ({ opener: 'us' as unknown, location: { href: '' }, closed: false, close() { this.closed = true; } });
+	browser({ ...globals(), window: popup(true), navigator: nav() });
+	assert.ok(receivables.blankTab());
+	const one = tab();
+	assert.equal(await receivables.openWhatsapp(one as never, '+971501234567', 'Hi & bye'), 'opened');
+	assert.equal(one.opener, null);
+	const url = new URL(one.location.href);
+	assert.ok(url.href.includes('971501234567') && url.searchParams.get('text') === 'Hi & bye');
+	assert.equal(await receivables.openWhatsapp(null, '+971501234567', 'Hi'), 'opened');
+	assert.deepEqual([opened[0], String(opened[1]).startsWith('https://')], ['about:blank', true]);
+	const two = tab();
+	browser({ ...globals(), window: popup(false), navigator: nav(async () => {}) });
+	assert.equal(await receivables.openWhatsapp(two as never, null, 'Hi'), 'shared');
+	assert.equal(two.closed, true);
+	browser({ ...globals(), window: popup(false), navigator: nav(async () => { throw new Error('cancelled'); }) });
+	assert.equal(await receivables.openWhatsapp(null, '+971501234567', 'Copy me'), 'copied');
+	assert.equal(copied, 'Copy me');
+});
