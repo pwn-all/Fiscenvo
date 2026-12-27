@@ -1,7 +1,8 @@
 // What the app shows: language, figures, dates, themes, report labels, settings tabs and questions (i18n, format.ts,
-// theme.svelte.ts, reports.ts, ledger.ts, settings.ts, dialog.svelte.ts, overcredit.ts, receivables.ts).
+// theme.svelte.ts, reports.ts, ledger.ts, settings.ts, dialog.svelte.ts, unsaved.ts, overcredit.ts, receivables.ts).
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { guards, visits } from '../../scripts/test-app.mjs';
 import { browser } from '../../scripts/test-browser.mjs';
 
 const meta = { content: '', setAttribute(_: string, v: string) { this.content = v; } };
@@ -28,6 +29,7 @@ const reports = await import('./reports.ts');
 const { settingsTabs } = await import('./settings.ts');
 const { app } = await import('./state.svelte.ts');
 const { setTheme, startTheme, ui } = await import('./theme.svelte.ts');
+const { guardUnsaved } = await import('./unsaved.ts');
 
 beforeEach(() => {
 	browser(globals());
@@ -190,6 +192,32 @@ test('A new question closes the one before as declined', async () => {
 	assert.equal(dialog.current!.title, 'Password?');
 	dialog.current!.resolve('secret');
 	assert.equal(await two, 'secret');
+});
+
+test('A page with unsaved work asks before it is left, then goes on the way they were leaving', async () => {
+	guardUnsaved(() => true);
+	const back: number[] = [];
+	const leave = async (agree: boolean, nav: object) => {
+		let held = false;
+		const leaving = { to: { url: new URL('https://app.test/c/1/bank') }, cancel: () => void (held = true), ...nav };
+		const answered = guards.at(-1)(leaving);
+		assert.equal(dialog.current!.title, t('common.discard_title'));
+		dialog.current!.resolve(agree);
+		await answered;
+		assert.equal(held, true);
+		if (agree) await guards.at(-1)({ ...leaving, cancel: () => assert.fail('asked already') });
+	};
+	browser({ ...globals(), history: { go: (n: number) => back.push(n) } });
+	visits.length = 0;
+	await leave(false, { type: 'link' });
+	assert.deepEqual(visits, []);
+	await leave(true, { type: 'link' });
+	assert.equal(String(visits[0][0]), 'https://app.test/c/1/bank');
+	await leave(true, { type: 'popstate', delta: -1 });
+	assert.deepEqual(back, [-1]);
+	await leave(true, { type: 'link', willUnload: true, to: { url: new URL('https://pay.example/') } });
+	assert.equal(location.href, 'https://pay.example/');
+	assert.equal(visits.length, 1);
 });
 
 test('Past a credit limit an owner gives a reason and it goes on; others, and other errors, do not', async () => {
