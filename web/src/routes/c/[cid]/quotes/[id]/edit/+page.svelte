@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
 	import { get, put } from '#lib/api.ts';
 	import { errorText, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -29,7 +28,7 @@
 		if (!quote || quote.id !== id) return;
 		await put<Quote>(`/api/companies/${cid}/quotes/${id}`, { ...input, updated_at: quote.updated_at });
 		toast(t('sq.saved'));
-		await goto(`/c/${cid}/quotes/${id}`);
+		return `/c/${cid}/quotes/${id}`;
 	}
 </script>
 

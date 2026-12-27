@@ -7,6 +7,7 @@ use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use time::Duration;
 
 fn dec(v: &str) -> Decimal {
     v.parse().unwrap()
@@ -918,4 +919,17 @@ async fn the_register_holds_the_cost_the_books_hold() {
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
     let cost = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1500").unwrap_or_else(|| panic!("{tb}"));
     assert_eq!(num(&cost["debit"]), dec("75000"), "{cost}");
+    // One bought tomorrow is in the register, not in today's books; on the day it is bought, it is.
+    for (name, day, held) in [("Tomorrow", today + Duration::days(1), "0"), ("Today", today, "100000")] {
+        let new = van(name, json!({ "acquired": day.to_string() }));
+        ceo.ok("POST", &url, Some(new)).await;
+        let register = ceo.ok("GET", &url, None).await;
+        let row = register.as_array().unwrap().iter().find(|a| a["name"] == name).unwrap();
+        assert_eq!(num(&row["cost"]), dec("100000"));
+        assert_eq!(num(&row["cost_held"]), dec(held), "{name}");
+        assert!(name == "Today" || num(&row["net_book_value"]).is_zero());
+    }
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
+    let cost = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1500").unwrap();
+    assert_eq!(num(&cost["debit"]), dec("175000"), "{cost}");
 }

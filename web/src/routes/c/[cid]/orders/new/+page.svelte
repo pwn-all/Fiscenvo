@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
 	import { post } from '#lib/api.ts';
 	import { toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -13,7 +12,7 @@
 	async function save(input: InvoiceInput) {
 		const o = await post<Order>(`/api/companies/${cid}/sales-orders`, input);
 		toast(t('so.saved'));
-		await goto(`/c/${cid}/orders/${o.id}`);
+		return `/c/${cid}/orders/${o.id}`;
 	}
 </script>
 

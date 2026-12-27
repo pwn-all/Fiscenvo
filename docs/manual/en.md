@@ -3117,15 +3117,17 @@ reconciled, draft invoices, purchases waiting for approval and payroll runs not 
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
 Excise returns not filed). The count includes registered periods ending in the interval even if nobody has opened the return yet. Add your own tasks with who they are for, tick them done, then **Close the
-books** and confirm the date; tasks you have not saved yet are saved first. **Open** beside a check leads to its records.
+books** and confirm the date; tasks you have not saved yet are saved first. If a colleague changed
+the checklist after you opened it, nothing is saved or closed: reload the page to see their tasks. **Open** beside a check leads to its records.
 Bank lines left on an archived account count too: unarchive it to reconcile or ignore them. The app checks again at sign-off, including purchases saved while the checklist was open.
 With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
-Check drafts that post into the period even if dated later. Signing keeps the period start and freezes the
+Check drafts that post into the period, or whose goods left in it, even if dated later. Signing keeps the period start and freezes the
 VAT included in asset cost just as closing in Settings does. For a mainland LLC or joint stock company, review
 the statutory reserve at year end. Debit 3100 and credit a custom equity account called **Statutory reserve**
-for the remaining amount after checking capital and any decision to stop allocations. The checklist also
+for the remaining amount. When the allocation takes the reserve past half the capital, the checklist says so: the
+partners or the general assembly may decide to stop it, and without that decision the full amount is still due. The checklist also
 warns when accumulated losses reach half the capital. Neither review blocks closing or posts a journal.
 
 ### 10.2 What is blocked afterwards

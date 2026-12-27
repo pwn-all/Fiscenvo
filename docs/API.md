@@ -2120,9 +2120,9 @@ ledger rules. Ageing `items[].aed` uses the rounded AED settlements posted befor
 
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
-| GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href, accounts?, amount?, remaining?}], tasks, ready, signed}` |
-| PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}]}` | accountant+ | the checklist (`422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50). `409 already_closed` while the period is closed. |
-| POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
+| GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href, accounts?, amount?, remaining?, half_capital?}], tasks, ready, signed, updated_at}` (`updated_at`: the revision, `null` before the first save) |
+| PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}], updated_at}` | accountant+ | the checklist (`updated_at` as read, required once the checklist was saved: `409 close_changed` when it changed since, nothing is saved; `422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50). `409 already_closed` while the period is closed. |
+| POST | `/api/companies/:cid/close/:period_end/close` | `{reason?, updated_at}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_changed` when the tasks changed since the `updated_at` read (required as on `PUT`); `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
 `deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`,
@@ -2130,9 +2130,11 @@ Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`,
 1100 or 2000 holds that no open document explains).
 `returns_not_filed` counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.
 
-A signed checklist with a saved start keeps that `period_start` while closed. Drafts count by issue or posting date.
+A signed checklist with a saved start keeps that `period_start` while closed. Drafts count by issue or
+posting date, or the day their stock left.
 Mainland LLC and joint stock reviews are non-blocking. At year end `statutory_reserve` gives the annual AED
-`amount` and `remaining` to transfer. At half capital `loss_llc` or `loss_jsc` gives the accumulated loss in
+`amount` and `remaining` to transfer, with `half_capital` when the allocation takes the reserve past half the capital
+(the partners or the general assembly may then decide to stop it). At half capital `loss_llc` or `loss_jsc` gives the accumulated loss in
 `amount`. When payroll figures are withheld, `capital_review` requests a review by an administrator instead.
 
 ## Certification readiness

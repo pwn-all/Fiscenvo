@@ -12,7 +12,7 @@
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { CURRENCIES, type Customer, type Expense, type InvoiceSummary } from '#lib/types.ts';
 	import type { BankAccount } from '#lib/bank.ts';
-	import { actions, chequeTotals, type Cheque, type ChequeBook, type ChequeList } from '#lib/cheques.ts';
+	import { actions, chequeTotals, collected, type Cheque, type ChequeBook, type ChequeList } from '#lib/cheques.ts';
 	import type { Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -322,7 +322,7 @@
 										<span class="badge {tone[c.status] ?? ''}">{tc('chq.status', c.status)}</span>
 										{#if DATED.includes(c.status)}<span class="small muted">{c.stale ? t('chq.stale') : when(c)}</span>{/if}
 									</span>
-									<span class="num amt"><Amount value={c.paid ?? c.amount} currency={c.currency} /></span>
+									<span class="num amt"><Amount value={collected(c) ?? c.amount} currency={c.currency} /></span>
 								</button>
 							</li>
 						{/each}
@@ -400,7 +400,7 @@
 			</div>
 			<dl class="facts">
 				<dt>{t('chq.cheque_date')}</dt><dd>{date(c.cheque_date)}{#if DATED.includes(c.status)}{' · '}{c.stale ? t('chq.stale') : when(c)}{/if}</dd>
-				{#if c.paid}<dt>{t('chq.paid_by_drawee')}</dt><dd>{money(c.paid, c.currency)}</dd>{/if}
+				{#if c.paid}<dt>{t('chq.paid_by_drawee')}</dt><dd>{money(collected(c), c.currency)}</dd>{/if}
 				{#if c.residual}<dt>{t('chq.residual')}</dt><dd>{money(c.residual, c.currency)}</dd>{/if}
 				{#if c.deposited_on}<dt>{t('chq.deposited_on')}</dt><dd>{date(c.deposited_on)}</dd>{/if}
 				{#if c.cleared}<dt>{t('chq.cleared_on')}</dt><dd>{date(c.cleared.date)} · {c.cleared.line ? t('chq.by_line') : t('chq.by_hand')}</dd>{/if}

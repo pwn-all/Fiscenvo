@@ -1,10 +1,13 @@
 import { sumAmounts } from './calc.ts';
 
-export function chequeTotals(items: Pick<Cheque, 'amount' | 'paid' | 'currency'>[]) {
+/** What the drawee has paid of a cheque collected in parts, every collection added up; nothing for any other. */
+export const collected = (c: Pick<Cheque, 'paid' | 'prior'>) => (c.paid ? sumAmounts([...(c.prior ?? []).map((p) => p.clearing?.amount), c.paid]) : null);
+
+export function chequeTotals(items: Pick<Cheque, 'amount' | 'paid' | 'prior' | 'currency'>[]) {
 	const groups = new Map<string, string[]>();
 	for (const c of items) {
 		if (!groups.has(c.currency)) groups.set(c.currency, []);
-		groups.get(c.currency)!.push(c.paid ?? c.amount);
+		groups.get(c.currency)!.push(collected(c) ?? c.amount);
 	}
 	return [...groups].map(([currency, values]) => ({ currency, amount: sumAmounts(values) }));
 }
@@ -42,6 +45,7 @@ export type Cheque = {
 	account_id: string | null;
 	deposited_on: string | null;
 	cleared: { date: string; account: string; line: string | null; amount: string } | null;
+	/** The latest collection of a part; the ones before it are in `prior`. */
 	paid: string | null;
 	prior?: { clearing: Cheque['cleared'] }[];
 	residual?: string;

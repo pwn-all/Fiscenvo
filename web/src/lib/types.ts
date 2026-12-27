@@ -1206,7 +1206,7 @@ export type Disclosure = {
 };
 
 /** The period-close checklist (B101). */
-export type CloseCheck = { amount?: string; remaining?: string; comparison?: import('./bank.ts').ProviderBalance; accounts?: string[]; key: string; count: number; ok: boolean; blocking: boolean; href: string };
+export type CloseCheck = { amount?: string; remaining?: string; half_capital?: string; comparison?: import('./bank.ts').ProviderBalance; accounts?: string[]; key: string; count: number; ok: boolean; blocking: boolean; href: string };
 export type CloseTask = { id?: string; title: string; assignee: string | null; status: 'open' | 'done'; note?: string | null; done_by?: string | null; done_at?: string | null };
 export type CloseChecklist = {
 	period_start: string;
@@ -1217,6 +1217,8 @@ export type CloseChecklist = {
 	tasks: CloseTask[];
 	ready: boolean;
 	signed: { by: string; at: string; override_reason: string | null } | null;
+	/** The version shown, sent back with every change (`409 close_changed`); none before the first save. */
+	updated_at: string | null;
 };
 
 /** `reason`: an item a data check adds (the adviser's decision), confirmed with the reason as its note. */

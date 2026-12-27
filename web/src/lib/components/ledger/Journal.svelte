@@ -24,7 +24,7 @@
 	let view = $state<'manual' | 'all'>('manual');
 	let journals = $state<Journal[] | null>(null);
 	let postings = $state<Posting[] | null>(null);
-	let error = $state('');
+	let error = $state({ manual: '', all: '' }); // each view shows its own
 	let from = $state(`${today().slice(0, 4)}-01-01`);
 	let to = $state(today());
 	let page = $state(1);
@@ -36,8 +36,9 @@
 	async function loadJournals() {
 		try {
 			journals = await get<Journal[]>(`${base}/journals`);
+			error.manual = '';
 		} catch (e) {
-			error = errorText(e);
+			error.manual = errorText(e);
 		}
 	}
 	$effect(() => {
@@ -46,20 +47,17 @@
 	});
 	let seq = 0; // the dates chosen last win, whichever answer comes last
 	$effect(() => {
-		if (view !== 'all') {
-			if (untrack(() => journals)) error = ''; // it was about the entries
-			return;
-		}
+		if (view !== 'all') return;
 		const q = `${base}/postings?from=${from}&to=${to}`;
 		const n = ++seq;
 		untrack(async () => {
-			[error, postings] = ['', null];
+			[error.all, postings] = ['', null];
 			try {
 				const got = await get<Posting[]>(q);
 				if (n !== seq) return;
 				[postings, page] = [got, 1];
 			} catch (e) {
-				if (n === seq) error = errorText(e);
+				if (n === seq) error.all = errorText(e);
 			}
 		});
 	});
@@ -152,7 +150,7 @@
 			{#if canWrite()}<button class="btn primary" onclick={() => newEntry()}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
 		</div>
 	</div>
-	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+	{#if error[view]}<div class="alert danger" role="alert">{error[view]}</div>{/if}
 
 	{#if view === 'manual'}
 		<p class="small muted">{t('lg.journal.hint')}</p>

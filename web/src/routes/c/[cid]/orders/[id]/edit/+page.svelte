@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { goto } from '$app/navigation';
 	import { get, put } from '#lib/api.ts';
 	import { errorText, toast } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -33,7 +32,7 @@
 	async function save(input: InvoiceInput) {
 		await put<Order>(`/api/companies/${cid}/sales-orders/${id}`, input);
 		toast(t('so.saved'));
-		await goto(`/c/${cid}/orders/${id}`);
+		return `/c/${cid}/orders/${id}`;
 	}
 </script>
 
