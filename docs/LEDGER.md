@@ -720,6 +720,7 @@ the one after the current close date (the start of the year when the books were 
 | Deliveries not invoiced | no, to review |
 | Balances left on 1160 marketplace clearing, 1170 undeposited funds and 3999 migration clearing | no |
 | Items with negative stock at the day | no |
+| Write-downs and reversals of stock in the period that no longer give the value recorded, because of what was entered later with an earlier date ([ITEMS.md](ITEMS.md#valuation)) | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
 | Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
 | Purchases of a company not registered for VAT that claim input tax ([PURCHASING.md](PURCHASING.md#lines)) | no |

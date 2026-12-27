@@ -2132,7 +2132,7 @@ opening documents under the current ledger rules. Ageing `items[].aed` uses the 
 | POST | `/api/companies/:cid/close/:period_end/close` | `{reason?, updated_at}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_changed` when the tasks changed since the `updated_at` read (required as on `PUT`); `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
-`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`,
+`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `write_down_changed`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`,
 `reconciliation_not_signed` (`accounts` names them), `receivables_difference` and `payables_difference` (`amount`: what
 1100 or 2000 holds that no open document explains).
 `returns_not_filed` counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.

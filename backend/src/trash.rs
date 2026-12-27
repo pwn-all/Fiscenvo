@@ -325,6 +325,8 @@ pub async fn restore(
             ));
         }
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
+        let effects = crate::items::bill_effects(&mut tx, &ctx, &e).await?;
+        crate::items::ensure_effects_open(&st, &ctx, &[], &effects).await?;
         crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
     }
     if kind == "invoice" {

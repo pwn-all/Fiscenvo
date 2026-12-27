@@ -2780,7 +2780,13 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
     crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
+    let effects = crate::items::bill_effects(&mut tx, &ctx, &e).await?;
     let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data, id, Some(ctx.auth.user_id)).await?;
+    if resubmit {
+        crate::items::ensure_effects_open(&st, &ctx, &effects, &[]).await?; // out of the books until approved
+    }
+    let after = crate::items::bill_effects(&mut tx, &ctx, &next).await?;
+    crate::items::ensure_effects_open(&st, &ctx, &effects, &after).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
@@ -3839,6 +3845,8 @@ pub async fn remove(
     if e.updated_at != current.updated_at {
         return Err(changed());
     }
+    let effects = crate::items::bill_effects(&mut tx, &ctx, &current).await?;
+    crate::items::ensure_effects_open(&st, &ctx, &effects, &[]).await?;
     crate::trash::move_in(&st, &ctx, "expense", id, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4049,15 +4057,19 @@ pub(crate) async fn reverse_tx(
     // Landed costs took part of its cost into stock: they are cancelled first.
     let out_of_books = StoredExpense { approval: Some("reversed".into()), ..e.clone() };
     crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &out_of_books, None).await?;
-    let held = match copy {
+    let effects = crate::items::bill_effects(&mut *tx, ctx, e).await?;
+    let (held, after) = match copy {
         Some(c) => {
             // The copy must cover the receipts as an edit of the bill would.
             let next = StoredExpense { data: c.data.clone(), approval: None, ..e.clone() };
             crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &next, Some(e)).await?;
-            purchasing::replace_bill(st, &mut *tx, ctx, e, c).await?
+            let held = purchasing::replace_bill(st, &mut *tx, ctx, e, c).await?;
+            let booked = StoredExpense { approval: None, ..c.clone() };
+            (held, crate::items::bill_effects(&mut *tx, ctx, &booked).await?)
         }
-        None => None,
+        None => (None, Vec::new()),
     };
+    crate::items::ensure_effects_open(st, ctx, &effects, &after).await?;
     let mut reversed = e.clone();
     reversed.data.reversal = Some(crate::ledger::Reversal::now(ctx, copy.map(|c| c.id)));
     crate::revisions::track(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;

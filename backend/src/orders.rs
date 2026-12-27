@@ -583,6 +583,7 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
             kind: EventKind::Delivery,
             quantity,
             unit_cost: None,
+            written_to: None,
             location,
             source_id: n.id,
             reference: n.number.clone(),
@@ -604,26 +605,19 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     Ok(out)
 }
 
-/// Units confirmed orders still have to deliver, per item: reserved for them.
-pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Decimal>> {
-    let mut out: HashMap<Uuid, Decimal> = HashMap::new();
-    for ((item, _), quantity) in reserved_at(st, ctx).await? {
-        *out.entry(item).or_default() += quantity;
-    }
-    Ok(out)
-}
-
-/// The same by the location the order ships from, if it names one.
-pub async fn reserved_at(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<(Uuid, Option<Uuid>), Decimal>> {
+/// Units confirmed orders still have to deliver, reserved for them at the location the order ships from (the main one when
+/// it names none).
+pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<crate::items::Units> {
     let orders: Vec<Order> = load_orders(st, ctx).await?.into_iter().filter(|o| o.status == "confirmed").collect();
     if orders.is_empty() {
         return Ok(HashMap::new());
     }
     let tally = tallies(&load_notes(st, ctx).await?, &[], None);
     let catalogue = crate::items::load_items(st, ctx).await?;
-    let mut out: HashMap<(Uuid, Option<Uuid>), Decimal> = HashMap::new();
+    let main = crate::inventory::main_location(&crate::inventory::load_locations(st, ctx).await?);
+    let mut out = crate::items::Units::new();
     for o in &orders {
-        let from = o.doc.input.location_id;
+        let from = o.doc.input.location_id.unwrap_or(main);
         for (i, l) in o.doc.input.lines.iter().enumerate() {
             let Some(item) = l.item_id.filter(|_| goods(l)) else { continue };
             let delivered = tally.get(&o.key(i)).map(|t| t.delivered).unwrap_or_default();
@@ -639,18 +633,6 @@ pub async fn reserved_at(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<(
         }
     }
     Ok(out)
-}
-
-/// An item's JSON with `stock.reserved` and `stock.available` (on hand less reserved).
-pub fn with_reserved(mut item: Value, reserved: &HashMap<Uuid, Decimal>, id: Uuid) -> Value {
-    if let Some(stock) = item.get_mut("stock").and_then(Value::as_object_mut) {
-        let held = reserved.get(&id).copied().unwrap_or_default();
-        let on_hand: Decimal =
-            stock.get("on_hand").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or_default();
-        stock.insert("reserved".into(), json!(held));
-        stock.insert("available".into(), json!(on_hand - held));
-    }
-    item
 }
 
 // ---------------------------------------------------------------------------

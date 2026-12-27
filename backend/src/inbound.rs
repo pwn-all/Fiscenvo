@@ -1728,7 +1728,7 @@ async fn convert(
     // The purchase order it bills is marked in the same commit: billed meanwhile, nothing is recorded.
     let mut held = false;
     if let (Some(po), Some(((lines, unordered), matching))) = (po.as_mut(), billing) {
-        held = crate::purchasing::claim_bill(&mut tx, ctx, po, &expense, lines, &unordered, &matching).await?;
+        held = crate::purchasing::claim_bill(st, &mut tx, ctx, po, &expense, lines, &unordered, &matching).await?;
     }
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;

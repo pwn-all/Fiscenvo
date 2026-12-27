@@ -2207,6 +2207,167 @@ async fn a_regrouped_bill_prices_no_later_receipt() {
     assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1200", "0", "60", "-1260"]));
 }
 
+/// Another wording of a bill's line in its place still bills the same goods: the supplier's price stays in stock, also for
+/// what arrives later, and nothing is unordered.
+#[tokio::test]
+async fn a_reworded_bill_line_keeps_its_price() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "reword").await;
+    for (n, reenter) in [("1", false), ("2", true)] {
+        let mut ids = Vec::new();
+        for name in ["A", "B"] {
+            let item = json!({ "name": format!("{name}{n}"), "item_type": "G", "unit_code": "H87", "price": "30",
+                               "track_stock": true });
+            ids.push(ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone());
+        }
+        let line = |i: usize, name: &str, quantity: &str, price: &str| {
+            json!({ "item_id": ids[i], "description": name, "quantity": quantity, "unit_code": "H87",
+                    "unit_price": price, "tax_category": "S" })
+        };
+        let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" },
+            "issue_date": "2026-11-01", "currency": "AED",
+            "lines": [line(0, "A", "100", "10"), line(1, "Bleu", "10", "20")] });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+        let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+        let some = json!({ "date": "2026-11-02", "lines": [{ "line": 0, "quantity": "50" }, { "line": 1, "quantity": "10" }] });
+        ceo.ok("POST", &format!("{po}/receive"), Some(some)).await;
+        let bill = json!({ "date": "2026-11-03", "document_number": format!("W-{n}"),
+            "lines": [{ "line": 0, "quantity": "100", "unit_price": "12" }, { "line": 1, "quantity": "10" }] });
+        let mut bill = ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
+        assert_eq!(bill["lines"][1]["description"], "Bleu");
+        bill["lines"][1]["description"] = json!("Blue");
+        let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+        if reenter {
+            ceo.ok("POST", &format!("{url}/reverse"), Some(json!({ "replacement": bill }))).await;
+        } else {
+            ceo.ok("PUT", &url, Some(bill)).await;
+        }
+        ceo.ok("POST", &format!("{po}/receive"), Some(json!({ "date": "2026-11-05", "receive_all": true }))).await;
+        let mut values = Vec::new();
+        for id in &ids {
+            let item = ceo.ok("GET", &format!("{base}/items/{}", id.as_str().unwrap()), None).await;
+            values.push(num(&item["stock"]["value"]));
+        }
+        assert_eq!(values, [1200.into(), 200.into()], "{n}: 100 at 12 and 10 at 20");
+        let billed = ceo.ok("GET", &po, None).await["bills"][0].clone();
+        let kinds: Vec<_> = billed["variances"].as_array().unwrap().iter().map(|v| v["kind"].clone()).collect();
+        assert_eq!((kinds, &billed["regrouped"]), (vec![json!("price")], &Value::Null), "only A's price differs");
+    }
+    // Twice 1,400 in stock and nothing in cost of sales; owed 2,800 and 5% VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["2800", "0", "140", "-2940"]));
+}
+
+/// A write-down states what a unit is worth: the supplier's bill entered later but dated before it changes the loss, not that
+/// value. Only a cost below it does, which the close checklist shows.
+#[tokio::test]
+async fn a_bill_dated_before_a_write_down_keeps_the_written_down_value() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "writedown").await;
+    // 100 at 10 written down by 800 to 200, then billed at 5, 12 and 1.
+    for (price, left) in [("5", 200), ("12", 200), ("1", 100)] {
+        let (po, item) = received(&mut ceo, &base).await;
+        let item = format!("{base}/items/{}", item.as_str().unwrap());
+        // The value per unit is the server's: one sent along is not taken.
+        let down = json!({ "kind": "value", "date": "2026-11-20", "quantity": "0", "value": "-800", "reason": "NRV",
+                           "written_to": "7" });
+        ceo.ok("POST", &format!("{item}/movements"), Some(down)).await;
+        let bill = json!({ "date": "2026-11-10", "document_number": format!("P-{price}"),
+                           "lines": [{ "line": 0, "quantity": "100", "unit_price": price }] });
+        ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+        let stock = ceo.ok("GET", &item, None).await["stock"].clone();
+        assert_eq!(num(&stock["value"]), left.into(), "{price}");
+    }
+    // Billed 500 + 1,200 + 100 and 5% VAT; 500 in stock, the other 300 + 1,000 + 0 written off.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["500", "0", "90", "-1890"]));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!(tb_amount(&tb, "5100"), 1300.into());
+    let close = ceo.ok("GET", &format!("{base}/close/2026-11-30"), None).await;
+    let check = find(&close["checks"], "key", "write_down_changed").unwrap();
+    assert_eq!((&check["count"], &check["blocking"]), (&json!(1), &json!(false)));
+}
+
+/// A company may file a quarter while an earlier one is open here (filed in its previous app). A bill dated in the open one
+/// changes neither the filed quarter's cost of sales nor its entries.
+#[tokio::test]
+async fn a_bill_in_an_open_quarter_keeps_a_later_filed_one() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "openquarter").await;
+    let mut goods = Vec::new();
+    for (name, day) in [("March", "2026-03-20"), ("April", "2026-04-05")] {
+        let item = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": true });
+        let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone();
+        let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" },
+            "issue_date": "2026-03-01", "currency": "AED", "lines": [{ "item_id": item, "description": name,
+            "quantity": "100", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+        let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+        ceo.ok("POST", &format!("{po}/receive"), Some(json!({ "date": day, "receive_all": true }))).await;
+        goods.push((po, item));
+    }
+    let buyer = json!({ "kind": "individual", "name": "Maryam",
+        "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    let sale = json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2026-04-10", "currency": "AED",
+        "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "March", "item_type": "G",
+        "quantity": "40", "unit_code": "H87", "unit_price": "30", "tax_category": "S", "item_id": goods[0].1 }] });
+    let sale = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q2}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{q2}/approve"), None).await;
+    ceo.ok("POST", &format!("{q2}/mark-filed"), Some(json!({ "reference": "FTA-VAT-Q2", "filed_at": "2026-07-20" })))
+        .await;
+    let books = async |b: &mut Browser| {
+        let l = format!("{base}/ledger/reports");
+        let pl = b.ok("GET", &format!("{l}/profit-and-loss?from=2026-04-01&to=2026-06-30"), None).await;
+        let tb = b.ok("GET", &format!("{l}/trial-balance?as_of=2026-09-30"), None).await;
+        (pl["lines"].clone(), ["1200", "5000"].map(|code| tb_amount(&tb, code)))
+    };
+    // 40 of 200 sold at 10.
+    let (filed, stock) = books(&mut ceo).await;
+    assert_eq!(stock, [1600.into(), 400.into()]);
+
+    let bill = |date: &str, number: &str, price: &str| {
+        json!({ "date": date, "document_number": number,
+                "lines": [{ "line": 0, "quantity": "100", "unit_price": price }] })
+    };
+    // March's goods at 12 would raise April's cost of sales from 400 to 480; April's would clear on 5 April at any price.
+    for (i, price) in [(0, "12"), (1, "12"), (1, "10")] {
+        let url = format!("{}/bill", goods[i].0);
+        let (status, err) = ceo.call("POST", &url, Some(bill("2026-03-28", "Q-1", price))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{i} {price}");
+    }
+    // At the order's price it moves nothing after March; the price cannot be edited into it.
+    let made = ceo.ok("POST", &format!("{}/bill", goods[0].0), Some(bill("2026-03-28", "Q-1", "10"))).await;
+    let made = made["expense"].clone();
+    let url = format!("{base}/expenses/{}", made["id"].as_str().unwrap());
+    let mut dearer = made;
+    (dearer["net_amount"], dearer["vat_amount"]) = (json!("1200"), json!("60"));
+    let (status, err) = ceo.call("PUT", &url, Some(dearer.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let again = async |b: &mut Browser, copy: &Value| {
+        b.call("POST", &format!("{url}/reverse"), Some(json!({ "replacement": copy }))).await
+    };
+    let (status, err) = again(&mut ceo, &dearer).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(books(&mut ceo).await, (filed.clone(), stock));
+    // Dated in the open third quarter both post there: 60 x 12 + 100 x 12 held, 40 sold for 80 more, booked in July.
+    (dearer["date"], dearer["due_date"]) = (json!("2026-07-10"), json!("2026-07-10"));
+    let (status, done) = again(&mut ceo, &dearer).await;
+    assert_eq!(status, StatusCode::CREATED, "{done}");
+    ceo.ok("POST", &format!("{}/bill", goods[1].0), Some(bill("2026-07-10", "Q-2", "12"))).await;
+    assert_eq!(books(&mut ceo).await, (filed, [1920.into(), 480.into()]));
+    // Without the bill the goods are back at the order's price, from July on.
+    let copy = format!("{base}/expenses/{}", done["replacement"]["id"].as_str().unwrap());
+    let (status, body) = ceo.call("DELETE", &copy, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(books(&mut ceo).await.1, [1800.into(), 400.into()]);
+}
+
 /// The member who entered a corrected bill never releases its hold, also when another member approved the correction.
 #[tokio::test]
 async fn a_corrected_bill_is_held_from_who_entered_it() {
@@ -2229,6 +2390,18 @@ async fn a_corrected_bill_is_held_from_who_entered_it() {
     layla.ok("POST", &format!("{base}/expenses/{id}/approve"), Some(seen)).await;
     let bill = ceo.ok("GET", &po, None).await["bills"][0].clone();
     assert_eq!((bill["expense_id"].as_str(), bill["hold"].as_str()), (Some(id), Some("pending")));
+    // The notice of the hold names Sara and goes to the two who can release it, Layla who approved the copy among them.
+    let mut mails = Vec::new();
+    for _ in 0..200 {
+        mails = inbox.lock().unwrap().iter().map(|m| common::decode_mail(m)).collect();
+        mails.retain(|m: &String| m.contains("Sara sent this for approval"));
+        if mails.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let to = |who: &str| mails.iter().filter(|m| m.contains(&format!("{who}-{run}@falcon.ae"))).count();
+    assert_eq!((mails.len(), to("layla"), to("sara")), (2, 1, 0), "{mails:?}");
     let release = json!({ "updated_at": bill["hold_request"]["updated_at"] });
     let approve = format!("{po}/bills/{id}/approve");
     let (status, err) = sara.call("POST", &approve, Some(release.clone())).await;

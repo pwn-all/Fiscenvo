@@ -121,7 +121,8 @@ type Movement = { date; kind: 'value' | 'opening' | 'receipt' | 'transfer' | 'mo
 `409 stock_not_tracked` when recording a movement for an item without stock tracking. A movement
 changes the average cost of every later sale, so it may not be dated in or before the end of the last
 closed period (a filed VAT period or closed books), even in an earlier period that is still open
-(`409 period_locked`).
+(`409 period_locked`). The same holds for the price a supplier's bill gives its receipts
+([PURCHASING.md](PURCHASING.md)).
 
 Stock tracking and the catalogue cost shape an item's stock postings back to its first movement:
 tracking cannot be turned off once the item has stock history (`409 stock_history`; archive it
@@ -165,8 +166,11 @@ the write-down still attached to stock (`422 value: exceeds_writedown`). Sales c
 dated back before a reversal can cut what that reversal restores; it never blocks a later entry (IAS 2.33 asks for a
 new assessment in each period). When the supplier's bill changes the price of units written down, they stay at the value
 written down to, and 5100 takes the change of the loss (IAS 2.9): ten units at 10 written down to 20 and then billed at 5
-keep 20, and 30 can still be reversed. Only a bill below that value lowers it further. A bill entered later but dated on
-or before the write-down comes before it: check the written-down value then.
+keep 20, and 30 can still be reversed. Units mix at one average, so a bill for one of several receipts changes the loss of
+all units written down together. Only a cost below that value lowers it further. A write-down keeps the value **per
+unit** it reached: a bill, receipt or sale entered later but dated on or before it changes the amount written off, not
+that value. Write-downs recorded by earlier versions keep their amount, as far as the cost goes. The close checklist counts
+the write-downs and reversals that no longer give the value recorded ([LEDGER.md](LEDGER.md#closing-a-period)).
 With location costing, select the location whose units lost value. Earlier valuations stay intact. A value
 change comes after the other movements of its day, so it values the units left at the end of that day.
 
@@ -375,7 +379,7 @@ Zero issues give no forecast trigger. Leaving lead time unset retains the ordina
 An item has an overall reorder point (`reorder_level`, on all its stock including transit) or points per
 location (`reorder`), which replace the overall one. An item is **low** when its available stock at the point's
 scope is at or below the level: on hand less what confirmed sales orders still have to deliver from there (an order
-that names no location ships from the main one). The quantity to suggest is the point's quantity (default: the level
+that names no location ships from the main one). `stock.low`, `low_stock` and the suggestions all use it. The quantity to suggest is the point's quantity (default: the level
 itself), and at least what brings available stock plus open orders back to the level; nothing when open purchase orders (drafts,
 sent, partly received, partly billed: what is still to arrive, at their delivery location) already do. Low items show in the
 notification bell and under Inventory → Reorder, grouped by preferred supplier.
