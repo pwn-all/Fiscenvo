@@ -1,4 +1,6 @@
 // Payroll API types (backend/src/payroll.rs).
+import { sumAmounts } from './calc.ts';
+
 export type EmployeeInput = {
 	name: string;
 	/** Tracking dimension values of their pay (B115): a run keeps the ones of the day it was made. */
@@ -88,6 +90,8 @@ export type RunLine = {
 	/** Typed deductions; `deductions` is their total with the pension share and attendance's half-pay days. */
 	deduction_items?: Deduction[];
 	pension?: Contribution | null;
+	/** Of the employee's pension share, what this pay could not take: the company pays it for them. Below 0: given back. */
+	pension_carried?: string;
 	/** Unused leave paid in cash with the run, and a contractual air ticket. */
 	leave_encashment?: { days: string; amount: string } | null;
 	air_ticket?: string;
@@ -98,7 +102,13 @@ export type RunLine = {
 	hours_ratio?: string | null;
 	temporary?: boolean;
 };
-export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number };
+export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the 20% limit left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string };
+
+/** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off. */
+export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance'>): string {
+	const carried = l.pension_carried ?? '0';
+	return sumAmounts([l.pension?.employee, carried.startsWith('-') ? carried.slice(1) : `-${carried}`, l.attendance?.deductions, l.attendance?.overpaid]);
+}
 export type Settlement = {
 	employee_id: string;
 	last_day: string;
@@ -115,6 +125,10 @@ export type Settlement = {
 	salary: string;
 	/** Pay also overpaid if the run's undated unpaid days fell before the last day: shown, never deducted. */
 	undated_overpayment?: string;
+	/** Overtime of the approved timesheets the settlement takes. */
+	overtime?: string;
+	/** What the pay could not cover of loans, notice, overpaid salary and pension shares: still owed. */
+	unrecovered?: string;
 };
 export type SettlementReason = 'resignation' | 'termination' | 'contract_expiry' | 'dismissal' | 'death';
 export type Run = {
@@ -128,12 +142,13 @@ export type Run = {
 	/** Wages are due on the 1st of the next month (WPS); a settlement 14 days after the last day. */
 	due_on: string;
 	late_days: number;
-	/** Employees transferred below 85% of the wage due: leaving lawful deductions out, and counting them. */
+	/** Employees transferred below 85% of the wage due. */
 	under_85: string[];
-	under_85_lawful: string[];
+	/** What the run transfers as a percentage of the wages due: the establishment complies from 85. */
+	wps_ratio?: string | null;
 	settlement?: Settlement | null;
 	minimum_wage_override?: { by: string; at: string; reason: string; employees: string[] } | null;
-	warnings?: { code: 'under_85' | 'under_85_lawful'; employee_id: string }[];
+	warnings?: { code: 'under_85' | 'run_under_85'; employee_id?: string }[];
 	paid_from?: string | null;
 	/** Expense claims paid with the run, outside the WPS file. */
 	reimbursements?: import('./claims.ts').RunReimbursement[];
@@ -231,7 +246,7 @@ export type WpsMonth = {
 	late_days?: number | null;
 	overdue_days: number;
 	under_85: string[];
-	under_85_lawful: string[];
+	wps_ratio?: string | null;
 	/** The ministry's own reading of the month, when the bank was asked. */
 	ministry?: { status: string; date?: string | null } | null;
 };

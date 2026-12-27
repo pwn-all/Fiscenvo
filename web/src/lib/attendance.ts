@@ -29,6 +29,8 @@ export type Person = {
 	user_id: string | null;
 	schedule_id: string | null;
 	probation_end: string | null;
+	/** The end set on the People profile: it counts when none is set here. */
+	people_probation_end?: string | null;
 	overtime_exempt: boolean;
 	annual_adjustment: string;
 };

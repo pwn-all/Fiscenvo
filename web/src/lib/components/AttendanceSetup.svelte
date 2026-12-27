@@ -261,7 +261,7 @@
 						<div class="grid c2">
 							<Picker id="pp-{p.employee_id}-user" label={t('att.signs_in_as')} value={p.user_id ?? ''} options={memberOptions} onchange={(v) => (p.user_id = v || null)} error={pe.user_id} />
 							<Picker id="pp-{p.employee_id}-sched" label={t('att.schedule')} value={p.schedule_id ?? ''} options={scheduleOptions} onchange={(v) => (p.schedule_id = v || null)} error={pe.schedule_id} />
-							<Field id="pp-{p.employee_id}-prob" label={t('att.probation_end')} type="date" bind:value={p.probation_end} optional hint={t('att.probation_hint')} error={pe.probation_end} />
+							<Field id="pp-{p.employee_id}-prob" label={t('att.probation_end')} type="date" bind:value={p.probation_end} optional hint={!p.probation_end && p.people_probation_end ? t('att.probation_people', { date: date(p.people_probation_end) }) : t('att.probation_hint')} error={pe.probation_end} />
 							<Field id="pp-{p.employee_id}-adj" label={t('att.adjustment')} inputmode="decimal" dir="ltr" bind:value={p.annual_adjustment} hint={t('att.adjustment_hint')} error={pe.annual_adjustment} />
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={p.overtime_exempt} />{t('att.exempt')}</label>

@@ -112,6 +112,10 @@ pub(crate) struct ServiceDates {
     joining: Date,
     end: Option<Date>,
     insured_from: Option<Date>,
+    /// The contract also promises a UAE national the gratuity (`pension::Pension.gratuity`). Runs approved without this
+    /// record provided none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gratuity: bool,
     /// A register reports the aggregate cost, but gratuity still stops at enrolment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     savings: Option<(Date, Option<Decimal>)>,
@@ -129,6 +133,7 @@ impl EmployeeData {
             joining: v::parse_date(&self.joining_date)?,
             end: self.end_date.as_deref().and_then(v::parse_date),
             insured_from: self.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on)),
+            gratuity: self.pension.as_ref().is_some_and(|p| p.gratuity),
             savings: self.eos.as_ref().map(|s| (s.from(), s.basic)),
         })
     }
@@ -147,6 +152,12 @@ impl EmployeeData {
         if let Some(s) = self.eos.as_mut().filter(|s| s.scheme == "dews") {
             s.basic = None;
         }
+    }
+
+    /// A UAE national has a pension instead of gratuity (Decree-Law 33/2021 Art. 51(1)), unless the contract promises
+    /// both (`pension::Pension.gratuity`).
+    pub(crate) fn pension_only(&self) -> bool {
+        self.nationality == "AE" && !self.pension.as_ref().is_some_and(|p| p.gratuity)
     }
 
     /// Contractual fixed monthly pay: basic plus fixed allowances.
@@ -362,6 +373,10 @@ pub struct RunLine {
     /// The month's pension contributions (docs/PAYROLL.md "Pensions").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pension: Option<pension::Contribution>,
+    /// Of the employee's pension share, what this pay could not take (Decree-Law 33/2021 Art. 25(2)): the company pays
+    /// it for them (1460). Below 0: what this pay gives back of the shares paid so before.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub pension_carried: Decimal,
     /// A part-time worker's hours as a share of a full-time week, which gratuity is pro rata to; none: full time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours_ratio: Option<Decimal>,
@@ -427,25 +442,73 @@ pub struct Applied {
     pub deductions: Decimal,
     /// Unpaid leave and unpaid absence days (added to `leave_days`).
     pub unpaid_days: u32,
+    /// Timesheets of earlier months are priced at those months' pay, and their unpaid days are in `overpaid` instead of
+    /// `unpaid_days`. Lines from before that have this unset.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_month: bool,
+    /// Pay of earlier months' unpaid and half-pay days, already paid then and taken back (added to `deductions`).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub overpaid: Decimal,
+    /// Those unpaid days: no gratuity service, though not unpaid days of this line's month.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub overpaid_days: u32,
+    /// What Art. 25(1)(b)'s 20% left out of `overpaid`: shown, to be deducted in later runs.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub unrecovered: Decimal,
     /// The hours behind the amounts, in minutes.
     pub overtime_minutes: u32,
     pub half_pay_days: u32,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The line of an employee in the approved regular run of `month`.
+fn paid_line(runs: &[Run], employee: Uuid, month: Date) -> Option<&RunLine> {
+    let mut lines = runs
+        .iter()
+        .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == month)
+        .flat_map(|r| &r.data.lines);
+    lines.find(|l| l.employee_id == employee)
+}
+
 /// What a line's approved timesheets suggest (Decree-Law 33/2021: overtime Art. 19, holidays Art. 28, sick
 /// pay Art. 31, maternity Art. 30). Half-pay days take half a day's wage off, a day being the fixed monthly
 /// wage / 30 (the "wage" of those articles includes allowances, unlike the basic wage of overtime).
-fn suggest(line: &RunLine, sheets: &[&crate::attendance::Sheet], rates: &crate::attendance::calc::Rates) -> Applied {
-    let mut a = Applied::default();
+/// Each month counts at its own pay, the approved run's (the line's where none is here): overtime follows the wage of
+/// the hours worked, and an earlier month's unpaid days are pay that month gave too much, unless its run left them
+/// unpaid already.
+fn suggest(
+    line: &RunLine,
+    sheets: &[&crate::attendance::Sheet],
+    rates: &crate::attendance::calc::Rates,
+    runs: &[Run],
+) -> Applied {
+    let mut a = Applied { by_month: true, ..Default::default() };
+    let month = month_bounds(line.period().0).0;
     for s in sheets {
         let t = &s.data.totals;
+        let paid = paid_line(runs, line.employee_id, s.month);
+        let (basic, fixed) = paid.map_or((line.basic, line.fixed), |l| (l.basic, l.fixed));
         a.timesheets.push(s.id);
         a.months.push(month_key(s.month));
-        a.overtime += crate::attendance::calc::overtime_pay(t, rates, line.basic, line.fixed, s.data.overtime_exempt);
-        a.deductions += round2(line.fixed * Decimal::from(t.half_pay_days) / Decimal::from(60));
-        a.unpaid_days += t.unpaid_leave_days + t.absent_days;
+        a.overtime += crate::attendance::calc::overtime_pay(t, rates, basic, fixed, s.data.overtime_exempt);
         a.overtime_minutes += t.overtime + t.night + t.rest_day + t.holiday;
         a.half_pay_days += t.half_pay_days;
+        let half = round2(fixed * Decimal::from(t.half_pay_days) / Decimal::from(60));
+        let days = t.unpaid_leave_days + t.absent_days;
+        if s.month == month {
+            a.deductions += half;
+            a.unpaid_days += days;
+            continue;
+        }
+        // Days typed on that month's run, not brought by a timesheet.
+        let typed = paid.map_or(0, |l| l.leave_days.saturating_sub(l.attendance.as_ref().map_or(0, |x| x.unpaid_days)));
+        let days = days.saturating_sub(typed);
+        let month_days = Decimal::from(month_bounds(s.month).1.day());
+        a.overpaid += half + round2(fixed * Decimal::from(days) / month_days);
+        a.overpaid_days += days;
     }
     a
 }
@@ -499,9 +562,52 @@ impl RunLine {
         self.deduction_items.iter().filter(|d| kinds.contains(&d.kind.as_str())).map(|d| d.amount).sum()
     }
 
-    /// The employee's pension share, deducted from pay into 2310.
-    pub fn pension_employee(&self) -> Decimal {
+    /// The employee's pension share, owed to the fund (2310).
+    pub fn pension_share(&self) -> Decimal {
         self.pension.as_ref().map_or(Decimal::ZERO, |p| p.employee)
+    }
+
+    /// What pay is reduced by for the pension: the share, less what is carried forward, or with what is given back.
+    pub fn pension_employee(&self) -> Decimal {
+        self.pension_share() - self.pension_carried
+    }
+
+    /// Takes the pension share off pay as far as `room` goes (the fund is owed it in full either way), then as much of
+    /// the shares the company paid for the employee before (`owed`) as the other deductions leave.
+    fn carry_pension(&mut self, owed: Decimal, room: Decimal) {
+        let share = self.pension_share();
+        let taken = share.min(room).max(Decimal::ZERO);
+        let others = self.deduction_items.iter().filter(|d| d.kind != "absence").map(|d| d.amount).sum::<Decimal>()
+            + self.overpaid();
+        let back = owed.min(room - taken - others).max(Decimal::ZERO);
+        self.pension_carried = share - taken - back;
+    }
+
+    /// `pct` of the wage due, to the fil below: the most Art. 25 lets a kind of deduction take.
+    fn wage_share(&self, pct: i64) -> Decimal {
+        (self.wage_due() * Decimal::from(pct) / Decimal::ONE_HUNDRED)
+            .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero)
+    }
+
+    /// Pay of earlier months' unpaid days that approved timesheets take back.
+    fn overpaid(&self) -> Decimal {
+        self.attendance.as_ref().map_or(Decimal::ZERO, |a| a.overpaid)
+    }
+
+    /// Takes the figures of approved timesheets back out.
+    fn take_attendance(&mut self) {
+        if let Some(old) = self.attendance.take() {
+            self.variable = (self.variable - old.overtime).max(Decimal::ZERO);
+            self.deductions = (self.deductions - old.deductions - old.overpaid).max(Decimal::ZERO);
+            self.leave_days = self.leave_days.saturating_sub(old.unpaid_days);
+        }
+    }
+
+    fn add_attendance(&mut self, a: Applied) {
+        self.variable += a.overtime;
+        self.deductions += a.deductions + a.overpaid;
+        self.leave_days += a.unpaid_days;
+        self.attendance = Some(a);
     }
 
     /// Loan and advance instalments recovered (credited to 1460).
@@ -522,7 +628,7 @@ impl RunLine {
     /// `deductions` from its parts, after a typed deduction, the pension or attendance changed.
     fn recompute(&mut self) {
         let typed: Decimal = self.deduction_items.iter().map(|d| d.amount).sum();
-        let attendance = self.attendance.as_ref().map_or(Decimal::ZERO, |a| a.deductions);
+        let attendance = self.attendance.as_ref().map_or(Decimal::ZERO, |a| a.deductions + a.overpaid);
         self.deductions = round2(typed + self.pension_employee() + attendance);
     }
 
@@ -533,18 +639,15 @@ impl RunLine {
         let wage = self.wage_due();
         let share = |pct: i64| wage * Decimal::from(pct) / Decimal::ONE_HUNDRED;
         self.deductions - self.not_earned() <= share(50)
-            && self.typed(&["overpayment"]) <= share(20)
+            && self.typed(&["overpayment"]) + self.overpaid() <= share(20)
             && self.typed(&["penalty"]) <= share(5)
             && self.typed(&["damage"]) <= self.fixed * Decimal::from(5) / Decimal::from(30)
     }
 
-    /// Ministerial Resolution No. 340 of 2026: a worker transferred less than 85% of the wage due counts as
-    /// unpaid. Returns (below with the pension share and loan instalments left out of the test, below counting
-    /// them): readings of how lawful deductions count differ (docs/PAYROLL.md "WPS payday and the 85% rule").
-    pub fn under_85(&self) -> (bool, bool) {
-        let due = self.wage_due() * Decimal::from(85) / Decimal::ONE_HUNDRED;
-        let net = self.net();
-        (net + self.pension_employee() + self.recovered() < due, net < due)
+    /// Ministerial Resolution No. 340 of 2026, Art. 2(2): a worker transferred less than 85% of the wage due counts as
+    /// unpaid; lawful deductions explain a gap down to 85%, no further.
+    pub fn under_85(&self) -> bool {
+        self.net() < self.wage_due() * Decimal::from(85) / Decimal::ONE_HUNDRED
     }
 
     /// The SIF's variable pay (`sif_amounts().1`) by the `EVP` record's columns: housing, conveyance, medical, annual
@@ -665,7 +768,6 @@ impl Run {
         let sum = |f: fn(&pension::Contribution) -> Decimal| {
             round2(self.data.lines.iter().filter_map(|l| l.pension.as_ref()).map(f).sum())
         };
-        let (under, lawful) = self.under_85();
         json!({
             "id": self.id, "month": month_key(self.month), "status": self.status, "kind": self.kind,
             "updated_at": rfc3339(self.updated_at),
@@ -683,7 +785,8 @@ impl Run {
             "approved_by": self.data.approved_by, "approved_at": self.data.approved_at,
             "paid_on": self.data.paid_on, "paid_by": self.data.paid_by, "paid_from": self.data.paid_from, "source": self.data.source,
             "employer_costs": round2(self.data.lines.iter().map(|l| l.employer_costs).sum()),
-            "due_on": self.due_on().to_string(), "late_days": self.late_days(), "under_85": under, "under_85_lawful": lawful,
+            "due_on": self.due_on().to_string(), "late_days": self.late_days(), "under_85": self.under_85(),
+            "wps_ratio": self.wps_ratio(),
             "settlement": self.data.settlement, "minimum_wage_override": self.data.minimum_wage_override,
             "bank_line": self.data.bank.as_ref().map(|b| b.line), "returns": self.data.returns,
             "sif_at": self.data.sif_at,
@@ -721,20 +824,20 @@ impl Run {
         paid.map_or(0, |p| (p - self.due_on()).whole_days().max(0))
     }
 
-    /// Employees transferred less than 85% of the wage due: leaving lawful deductions out of the test, and
-    /// counting them.
-    fn under_85(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+    /// Employees transferred less than 85% of the wage due.
+    fn under_85(&self) -> Vec<Uuid> {
         let lines = self.data.lines.iter().filter(|_| self.kind == "regular");
-        let (mut under, mut lawful) = (Vec::new(), Vec::new());
-        for l in lines {
-            let (a, b) = l.under_85();
-            if a {
-                under.push(l.employee_id);
-            } else if b {
-                lawful.push(l.employee_id);
-            }
-        }
-        (under, lawful)
+        lines.filter(|l| l.under_85()).map(|l| l.employee_id).collect()
+    }
+
+    /// The establishment's own test (Ministerial Resolution No. 340 of 2026, Art. 2(1)): what a regular run transfers,
+    /// as a percentage of the wages due, cut to two decimals; at least 85 is compliant.
+    fn wps_ratio(&self) -> Option<Decimal> {
+        let due: Decimal = self.data.lines.iter().map(RunLine::wage_due).sum();
+        let net: Decimal = self.data.lines.iter().map(RunLine::net).sum();
+        (self.kind == "regular" && due > Decimal::ZERO).then(|| {
+            (net * Decimal::ONE_HUNDRED / due).round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero)
+        })
     }
 }
 
@@ -1055,6 +1158,19 @@ fn check_attendance(lines: &[RunLine], covered: &HashSet<(Uuid, Date)>) -> AppRe
     Ok(())
 }
 
+/// The approved timesheets none of `runs` took and no register covers.
+fn unclaimed<'a>(
+    sheets: Vec<crate::attendance::Sheet>,
+    runs: impl Iterator<Item = &'a Run> + Clone,
+) -> Vec<crate::attendance::Sheet> {
+    let lines = runs.clone().flat_map(|r| r.data.lines.iter().map(move |l| (r, l)));
+    let covered: HashSet<(Uuid, Date)> =
+        lines.clone().filter(|(r, _)| imported(r)).map(|(r, l)| (l.employee_id, r.month)).collect();
+    let taken: HashSet<Uuid> =
+        lines.filter_map(|(_, l)| l.attendance.as_ref()).flat_map(|a| a.timesheets.iter().copied()).collect();
+    sheets.into_iter().filter(|s| !taken.contains(&s.id) && !covered.contains(&(s.employee_id, s.month))).collect()
+}
+
 /// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
 /// timesheets another of `runs` took. Nothing is added until an admin applies it.
 async fn attendance_suggestions(
@@ -1067,26 +1183,25 @@ async fn attendance_suggestions(
     if sheets.is_empty() {
         return Ok(Vec::new());
     }
-    let covered = imported_months(runs);
-    let taken: HashSet<Uuid> = runs
-        .iter()
-        .filter(|r| r.id != run.id)
-        .flat_map(|r| r.data.lines.iter().filter_map(|l| l.attendance.as_ref()).flat_map(|a| a.timesheets.clone()))
-        .collect();
+    let sheets = unclaimed(sheets, runs.iter().filter(|r| r.id != run.id));
     Ok(run
         .data
         .lines
         .iter()
         .filter_map(|l| {
-            let mine: Vec<&crate::attendance::Sheet> = sheets
-                .iter()
-                .filter(|s| {
-                    s.employee_id == l.employee_id
-                        && !taken.contains(&s.id)
-                        && !covered.contains(&(s.employee_id, s.month))
-                })
-                .collect();
-            (!mine.is_empty()).then(|| (l.employee_id, suggest(l, &mine, &rates)))
+            let mine: Vec<_> = sheets.iter().filter(|s| s.employee_id == l.employee_id).collect();
+            if mine.is_empty() {
+                return None;
+            }
+            let mut a = suggest(l, &mine, &rates, runs);
+            // Overpaid wages come back within 20% of the wage (Art. 25(1)(b)).
+            let mut with = l.clone();
+            with.take_attendance();
+            with.add_attendance(Applied { overpaid: Decimal::ZERO, ..a.clone() });
+            let room = (with.wage_share(20) - with.typed(&["overpayment"])).max(Decimal::ZERO);
+            a.unrecovered = (a.overpaid - room).max(Decimal::ZERO);
+            a.overpaid -= a.unrecovered;
+            Some((l.employee_id, a))
         })
         .collect())
 }
@@ -1143,7 +1258,16 @@ async fn update_settings(
 /// Unpaid leave days of a line, which are not gratuity service (Decree-Law 33/2021 Art. 51(4)); none count while a
 /// pension or a savings scheme covers the employee, whose service for gratuity has ended (`service_end`).
 fn not_service(l: &RunLine) -> u32 {
-    if covered(l) || l.savings().is_some() { 0 } else { l.leave_days }
+    if covered(l) || l.savings().is_some() {
+        return 0;
+    }
+    l.leave_days + l.attendance.as_ref().map_or(0, |a| a.overpaid_days)
+}
+
+/// Pension shares the company paid for an employee whose pay could not carry them, not given back yet.
+fn pension_owed(runs: &[Run], employee: Uuid) -> Decimal {
+    let lines = runs.iter().filter(|r| r.status != "draft").flat_map(|r| &r.data.lines);
+    lines.filter(|l| l.employee_id == employee).map(|l| l.pension_carried).sum()
 }
 
 /// The last day of gratuity service up to `until` with a savings scheme too: the day before the scheme started
@@ -1241,7 +1365,8 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
         ));
     }
     let (runs, loans) = (load_runs(st, ctx).await?, loans::load(st, ctx, None).await?);
-    let terms = provisions::Terms::load(st, ctx).await?;
+    let mut terms = provisions::Terms::load(st, ctx).await?;
+    terms.bases = pension::bases(st, ctx, &employees, &runs, start).await?;
     let mut lines: Vec<RunLine> = employees
         .iter()
         .filter_map(|e| {
@@ -1255,6 +1380,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     for l in &mut lines {
         // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
         l.deduction_items = loans::due(&loans, &runs, l.employee_id, start);
+        l.carry_pension(pension_owed(&runs, l.employee_id), l.wage_share(50));
         l.recompute();
     }
     let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
@@ -1296,15 +1422,19 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
         dims: e.data.dims.clone(),
         ..Default::default()
     };
-    set_pension(&mut l, e);
+    set_pension(&mut l, e, terms);
     l
 }
 
 /// The pension contributions of the line's days from the day the employee is insured, from their insurance as it
-/// is now; the savings-scheme contribution likewise.
-fn set_pension(l: &mut RunLine, e: &Employee) {
+/// is now; none for a month all on unpaid leave, which is no contribution time (Decree-Law 33/2021 Art. 33). The
+/// savings-scheme contribution likewise.
+fn set_pension(l: &mut RunLine, e: &Employee, terms: &provisions::Terms) {
     let (start, end) = l.period();
-    l.pension = e.data.pension.as_ref().and_then(|p| p.for_salary(&e.data, start, end, month_bounds(end).1));
+    l.pension = terms
+        .pension(e)
+        .filter(|_| l.leave_days < l.days())
+        .and_then(|p| p.for_salary(&e.data, start, end, month_bounds(end).1));
     l.scheme = provisions::contribution(&e.data, start, end);
 }
 
@@ -1375,12 +1505,15 @@ async fn approve_run(
     if let Some(s) = &run.data.settlement {
         let employee = employees.iter().find(|e| e.id == s.employee_id).ok_or_else(AppError::not_found)?;
         settlement::check_leave(st, ctx, s, employee, &runs).await?;
-        if run.data.lines[0].pension != s.pension(employee) {
+        let mut terms = provisions::Terms::load(st, ctx).await?;
+        terms.bases = pension::bases(st, ctx, std::slice::from_ref(employee), &runs, run.month).await?;
+        if run.data.lines[0].pension != s.pension(employee, &terms) {
             return Err(AppError::conflict(
                 "pension_changed",
                 "Check pension contributions and recreate the settlement",
             ));
         }
+        settlement::check_unchanged(st, ctx, s, &run.data.lines[0], employee, &runs, &terms).await?;
     }
     let mut e = Errors::default();
     loans::check(&loans::load(st, ctx, None).await?, &runs, &run, &mut e);
@@ -1391,6 +1524,10 @@ async fn approve_run(
         for (i, l) in run.data.lines.iter().enumerate() {
             if l.leave_encashment.is_some() && settled(&runs, l.employee_id).is_some() {
                 e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
+            }
+            // Another run gave the shares back since this draft was saved.
+            if -l.pension_carried > pension_owed(&runs, l.employee_id) {
+                e.add(format!("lines.{i}.deductions"), "exceeds_balance");
             }
             if !l.within_art25() {
                 e.add(format!("lines.{i}.deductions"), "exceeds_legal_limit");
@@ -1418,7 +1555,7 @@ async fn approve_run(
     let custom = crate::ledger::settings(st, ctx).await?.accounts;
     let any = |f: &dyn Fn(&RunLine) -> bool| run.data.lines.iter().any(f);
     let pension = any(&|l| l.pension.is_some());
-    let recovered = any(&|l| !l.recovered().is_zero());
+    let recovered = any(&|l| !l.recovered().is_zero() || !l.pension_carried.is_zero());
     let scheme = any(&|l| l.scheme.is_some());
     // A settlement pays the leave and ticket provisions of an employee an earlier approval measured.
     let measured = |f: fn(&provisions::Provision) -> bool| {
@@ -1624,7 +1761,7 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             // UAE nationals are covered by the pension scheme instead of gratuity (Art. 51(1)); a settled leaver
             // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)); someone not
             // on payroll (a partner, a contractor) is no worker the company pays (Art. 51 is a worker's).
-            let national = e.data.nationality == "AE";
+            let national = e.data.pension_only();
             let settled = settled(&runs, e.id).filter(|r| r.booked_on() <= as_of).map(|r| r.id);
             let temporary = terms.temporary.contains(&e.id);
             let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
@@ -1869,6 +2006,8 @@ fn run_postings(
         };
         let sum = |f: &dyn Fn(&RunLine) -> Decimal| round2(r.data.lines.iter().map(f).sum());
         let (pension, recovered) = (sum(&RunLine::pension_employee), sum(&RunLine::recovered));
+        // Shares the company pays for employees whose pay cannot carry them, less those given back: a claim on them.
+        let carried = sum(&|l| l.pension_carried);
         // Absence, penalties and other deductions reduce the salary cost; the pension share is owed to the fund,
         // loan instalments repay the loan.
         let other = deductions - pension - recovered;
@@ -1901,7 +2040,8 @@ fn run_postings(
                 // approval measured, else they are costs as before provisions.
                 let gratuity_held = held.gratuity(s.employee_id);
                 let (leave, ticket) = held.settle(s.employee_id);
-                let pay = s.notice_pay + s.salary + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
+                let pay =
+                    s.notice_pay + s.salary + s.overtime + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
                 let ticket_cost = if ticket.is_some() { roles.ticket_cost.as_str() } else { acct::TRAVEL };
                 lines.extend([
                     PostLine::debit(acct::GRATUITY_PROVISION, gratuity_held),
@@ -1930,7 +2070,8 @@ fn run_postings(
         lines.extend([
             PostLine::credit(acct::SALARIES_PAYABLE, net),
             PostLine::credit(acct::SALARIES, other),
-            PostLine::credit(&roles.pension, pension),
+            PostLine::credit(&roles.pension, pension + carried),
+            signed(&roles.advances, carried),
             PostLine::credit(&roles.advances, recovered),
         ]);
         out.push((accrual, posting(date, memo, lines)));
@@ -2399,7 +2540,9 @@ async fn update_run(
         ));
     }
     let (employees, loans) = (load_employees(&st, &ctx).await?, loans::load(&st, &ctx, None).await?);
-    let terms = provisions::Terms::load(&st, &ctx).await?;
+    let runs = load_runs(&st, &ctx).await?;
+    let mut terms = provisions::Terms::load(&st, &ctx).await?;
+    terms.bases = pension::bases(&st, &ctx, &employees, &runs, run.month).await?;
     let register = imported(&run);
     let booked_on = run.booked_on();
     // Encashing more leave than is left is refused where Attendance keeps the balance.
@@ -2466,7 +2609,7 @@ async fn update_run(
             if register {
                 (line.pension, line.scheme) = (None, None);
             } else {
-                set_pension(line, emp);
+                set_pension(line, emp, &terms);
             }
             (line.hours_ratio, line.temporary) = (terms.ratio(&emp.data), terms.temporary.contains(&emp.id));
         }
@@ -2476,6 +2619,9 @@ async fn update_run(
         }
         line.leave_encashment =
             (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(line.fixed, days) });
+        if !register {
+            line.carry_pension(pension_owed(&runs, line.employee_id), line.wage_share(50));
+        }
         line.recompute();
         if line.net() < Decimal::ZERO {
             e.add(f("deductions"), "exceeds_pay");
@@ -2520,8 +2666,8 @@ struct ApproveIn {
     minimum_wage_override: Option<String>,
 }
 
-/// Approves the reviewed revision of a draft run. The answer's `warnings` lists workers the WPS 85% rule may count
-/// as unpaid: `under_85` even leaving lawful deductions out, `under_85_lawful` only when they count.
+/// Approves the reviewed revision of a draft run. The answer's `warnings` lists the workers the WPS 85% rule counts as
+/// unpaid (`under_85`), and the run itself when it transfers less than 85% of the wages due (`run_under_85`).
 async fn post_approve(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -2535,10 +2681,9 @@ async fn post_approve(
     let reason = req.minimum_wage_override.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let run = approve_run(&st, &ctx, id, req.updated_at.as_deref(), reason).await?;
     let mut out = run_json(&st, &ctx, &run).await?;
-    let (under, lawful) = run.under_85();
-    let warn =
-        |code: &'static str, ids: Vec<Uuid>| ids.into_iter().map(move |e| json!({ "code": code, "employee_id": e }));
-    out["warnings"] = json!(warn("under_85", under).chain(warn("under_85_lawful", lawful)).collect::<Vec<_>>());
+    let below = run.wps_ratio().is_some_and(|r| r < Decimal::from(85));
+    let workers = run.under_85().into_iter().map(|e| json!({ "code": "under_85", "employee_id": e }));
+    out["warnings"] = json!(workers.chain(below.then(|| json!({ "code": "run_under_85" }))).collect::<Vec<_>>());
     Ok(Json(out))
 }
 
@@ -2589,21 +2734,24 @@ async fn post_attendance(
         ));
     }
     let suggested = attendance_suggestions(&st, &ctx, &run, &runs).await?;
+    let employees = load_employees(&st, &ctx).await?;
+    let mut terms = provisions::Terms::load(&st, &ctx).await?;
+    terms.bases = pension::bases(&st, &ctx, &employees, &runs, run.month).await?;
     let mut e = Errors::default();
     let mut changed = 0;
     for (i, line) in run.data.lines.iter_mut().enumerate().filter(|(_, l)| req.employee_ids.contains(&l.employee_id)) {
-        if let Some(old) = line.attendance.take() {
-            line.variable = (line.variable - old.overtime).max(Decimal::ZERO);
-            line.deductions = (line.deductions - old.deductions).max(Decimal::ZERO);
-            line.leave_days = line.leave_days.saturating_sub(old.unpaid_days);
-        }
+        line.take_attendance();
         if !req.remove {
             if let Some((_, a)) = suggested.iter().find(|(emp, _)| *emp == line.employee_id) {
-                line.variable += a.overtime;
-                line.deductions += a.deductions;
-                line.leave_days += a.unpaid_days;
-                line.attendance = Some(a.clone());
+                line.add_attendance(a.clone());
             }
+        }
+        // The unpaid days decide whether the month is contribution time, and the pay how much of the share it carries.
+        if let Some(emp) = employees.iter().find(|x| x.id == line.employee_id) {
+            let before = line.pension_employee();
+            set_pension(line, emp, &terms);
+            line.carry_pension(pension_owed(&runs, line.employee_id), line.wage_share(50));
+            line.deductions += line.pension_employee() - before;
         }
         if line.leave_days > line.days() {
             e.add(format!("lines.{i}.leave_days"), "out_of_range");
@@ -3107,14 +3255,14 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_final_settlement",
-        description: "An employee's end-of-service final settlement: gratuity, leave not taken, notice pay, ticket, loans deducted, net, due date (14 days after the last day, Labour Law Art. 53) and status.",
+        description: "An employee's end-of-service final settlement: gratuity, leave not taken, notice pay, ticket, overtime of approved timesheets, loans deducted, what the pay could not cover, net, due date (14 days after the last day, Labour Law Art. 53) and status.",
         access: Access::Read,
         min_role: Role::Admin,
         schema: || obj(json!({ "employee": { "type": "string", "description": "Name or id" } }), &["employee"]),
     },
     Tool {
         name: "create_final_settlement",
-        description: "Create the draft final settlement of a leaver for their last working day: gratuity (Art. 51), leave not taken on the basic wage from the attendance balance, notice pay, repatriation ticket, outstanding loans deducted. Approve and pay it like a pay run.",
+        description: "Create the draft final settlement of a leaver for their last working day: gratuity (Art. 51), leave not taken on the basic wage from the attendance balance, notice pay, repatriation ticket, approved timesheets no pay run took, outstanding loans deducted as far as the pay goes. Approve and pay it like a pay run.",
         access: Access::Critical,
         min_role: Role::Admin,
         schema: || {
@@ -3600,7 +3748,7 @@ mod tests {
                 ..line("10000", "0", "0", 0, &month.to_string(), &month_bounds(month).1.to_string())
             };
             if insured {
-                set_pension(&mut l, &employee);
+                set_pension(&mut l, &employee, &terms());
             }
             Run {
                 id: Uuid::now_v7(),
@@ -3629,6 +3777,36 @@ mod tests {
         let reported = |day| held_at(&runs, std::slice::from_ref(&employee), day).gratuity(id);
         assert_eq!(reported(date!(2026 - 11 - 30)), accrued(date!(2026 - 11 - 30)));
         assert_eq!(reported(date!(2026 - 12 - 31)), accrued(date!(2023 - 12 - 31)));
+    }
+
+    /// A UAE national whose contract promises the gratuity beside the pension accrues it: 365 days on 10,000 are 7,000.
+    /// Runs approved without that record provided none, and stay so.
+    #[test]
+    fn a_national_promised_gratuity_accrues_it() {
+        let id = Uuid::now_v7();
+        let data = EmployeeData {
+            joining_date: "2025-12-01".into(),
+            nationality: "AE".into(),
+            pension: Some(pension::Pension {
+                scheme: "gpssa".into(),
+                registered_on: "2025-12-01".into(),
+                gratuity: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let employee = Employee { id, data };
+        let provision = |recorded: bool| {
+            let run = run_of(id, date!(2026 - 11 - 01), "10000", |l| {
+                l.nationality = "AE".into();
+                l.pension = Some(pension::Contribution { gratuity: true, ..Default::default() });
+                l.service = employee.data.service().map(|s| ServiceDates { gratuity: recorded, ..s });
+            });
+            let b = balances(&run_postings(&[run], std::slice::from_ref(&employee), "1010", &roles()), Basis::Accrual);
+            b.get(acct::GRATUITY_PROVISION).copied().unwrap_or_default()
+        };
+        assert_eq!((provision(true), provision(false)), (d("-7000.00"), Decimal::ZERO));
+        assert!(!employee.data.pension_only());
     }
 
     #[test]
@@ -3670,6 +3848,10 @@ mod tests {
         // Pay not earned is no deduction: absence lowers the wage the limits are of.
         assert!(with(&mut l, vec![item("absence", "4000"), item("other", "3000")]));
         assert!(!with(&mut l, vec![item("absence", "4000"), item("other", "3000.01")]));
+        // Pay of earlier months taken back through a timesheet is overpaid wages too.
+        l.attendance = Some(Applied { overpaid: d("1500"), ..Default::default() });
+        assert!(with(&mut l, vec![item("overpayment", "500")]) && !with(&mut l, vec![item("overpayment", "500.01")]));
+        l.attendance = None;
         // The pension share counts (Art. 25(1)(c)).
         l.pension = Some(pension::Contribution { employee: d("1100"), ..Default::default() });
         assert!(!with(&mut l, vec![item("other", "3900.01")]));
@@ -3677,19 +3859,32 @@ mod tests {
     }
 
     #[test]
-    fn the_85_percent_rule_leaves_lawful_deductions_out() {
+    fn the_85_percent_rule_counts_every_deduction() {
         let mut l = line("10000", "0", "0", 0, "2026-11-01", "2026-11-30");
         l.deduction_items = vec![item("other", "2000")];
         l.recompute();
-        assert_eq!(l.under_85(), (true, true), "8,000 of 10,000 transferred");
+        assert!(l.under_85(), "8,000 of 10,000 transferred");
         l.deduction_items = vec![item("other", "1500")];
         l.recompute();
-        assert_eq!(l.under_85(), (false, false), "exactly 85%");
-        // The pension share and a consented loan's instalment: below 85% only if they count.
+        assert!(!l.under_85(), "exactly 85%");
+        // Lawful deductions explain a gap only down to 85%: the pension share and a loan's instalment leave 7,900.
         l.deduction_items = vec![item("loan", "1000")];
         l.pension = Some(pension::Contribution { employee: d("1100"), ..Default::default() });
         l.recompute();
-        assert_eq!(l.under_85(), (false, true));
+        assert!(l.under_85());
+        // The run: 7,900 and 10,000 of 20,000 due are 89.5%; alone, the first is 79%.
+        let run = |lines: Vec<RunLine>| Run {
+            id: Uuid::now_v7(),
+            month: date!(2026 - 11 - 01),
+            status: "draft".into(),
+            kind: "regular".into(),
+            data: RunData { lines, ..Default::default() },
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let full = line("10000", "0", "0", 0, "2026-11-01", "2026-11-30");
+        assert_eq!(run(vec![l.clone(), full]).wps_ratio(), Some(d("89.5")));
+        assert_eq!(run(vec![l]).wps_ratio(), Some(d("79")));
+        assert_eq!(run(Vec::new()).wps_ratio(), None);
     }
 
     #[test]

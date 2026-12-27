@@ -148,7 +148,8 @@ mod tests {
             islamic(2030),
             [
                 x("Ramadan", "2030-01-05", "2030-02-03"),
-                x("Eid Al Fitr", "2030-02-04", "2030-02-06"),
+                // Ramadan has 30 days: the 30th is a holiday too (Cabinet Resolution 27/2024 Art. 1).
+                x("Eid Al Fitr", "2030-02-03", "2030-02-06"),
                 x("Arafah Day", "2030-04-12", "2030-04-12"),
                 x("Eid Al Adha", "2030-04-13", "2030-04-15"),
                 x("Hijri New Year", "2030-05-04", "2030-05-04"),

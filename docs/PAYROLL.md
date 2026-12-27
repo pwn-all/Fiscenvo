@@ -63,7 +63,8 @@ record cannot be deleted. Set their last working day instead.
 
 **Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
 pay (variable pay), unpaid leave and absence (unpaid leave days, in the WPS file) and half-pay sick days
-(deductions). An admin adds them per employee with **Add to the run**; nothing is added silently, applying
+(deductions). A timesheet of an earlier month counts at that month's pay ([ATTENDANCE.md](ATTENDANCE.md#payroll)). An
+admin adds them per employee with **Add to the run**; nothing is added silently, applying
 again never counts twice, and **Take out** reverses them. Rules and legal sources:
 [ATTENDANCE.md → Payroll](ATTENDANCE.md#payroll). A run changed by someone else since it was opened (edited, approved, paid or
 replaced by an import) is not saved, approved or deleted: `409 run_changed`, reload it.
@@ -86,8 +87,8 @@ Federal Decree-Law No. 33 of 2021, Art. 25, checked at approval (`422 lines.N.de
 
 | Limit | Rule |
 | ----- | ---- |
-| All deductions together | at most 50% of the wage (Art. 25(2)); the pension share counts (Art. 25(1)(c)) |
-| Overpaid wages | at most 20% (Art. 25(1)(b)) |
+| All deductions together | at most 50% of the wage (Art. 25(2)); the pension share counts (Art. 25(1)(c)), and what it alone exceeds is [carried forward](#pensions) |
+| Overpaid wages | at most 20% (Art. 25(1)(b)), the pay of earlier months' unpaid days taken back through timesheets included |
 | Penalties | at most 5% (Art. 25(1)(f)) |
 | Damage | at most five days' wage a month (Art. 25(1)(h)) |
 
@@ -130,14 +131,14 @@ without interest.
   instalment withheld is salary cost on the payment date.
 - The balance is the amount less the instalments of approved and paid runs; `GET /payroll/loans?employee_id=`
   is the employee's statement (each loan, its instalments and the balance). The final settlement deducts what
-  is left in full for loans already paid out by the last working day (Art. 51(7)). Approval rechecks
+  is left, as far as the settlement pays, for loans already paid out by the last working day (Art. 51(7)). Approval rechecks
   the payout date and, for regular runs, the first recovery month (`422 …loan_id: not_due`). Neither a
   manual salary payment nor a bank match can recover an advance before disbursement.
 - A loan an approved run recovered from keeps its terms (`409 loan_recovered`); its consent and note stay
   editable. A loan any run takes instalments of cannot be deleted (`409 loan_in_run`), nor an employee with
   loans (`409 employee_has_loans`). Dates in closed periods are refused (`409 period_locked`).
-- The 85% WPS rule reads as capping deductions at about 15% of the wage: the run warns at that level
-  (`under_85_lawful`, see below).
+- The 85% WPS rule leaves about 15% of the wage for deductions, instalments included: the run warns below it
+  (`under_85`, see [below](#wps-payday-and-the-85-rule)).
 
 ## Pensions
 
@@ -151,29 +152,47 @@ share is deducted from pay, the employer's share is a cost, the government's sha
 | --------------- | -------- | -------- | ---------- | ------------------- |
 | GPSSA, first insured from 31 Oct 2023 (Federal Decree-Law No. 57 of 2023) | 11% | 15%, of which the government bears 2.5% while the contribution salary is below AED 20,000 (Art. 4) | 2.5% (below AED 20,000) | AED 3,000 to 70,000 (private sector) |
 | GPSSA, insured earlier (Federal Law No. 7 of 1999) | 5% | 12.5% | 2.5% | AED 1,000 to 50,000 |
-| ADPF (Abu Dhabi), first registered from 1 Dec 2023 | 11% | 15% | – | up to AED 100,000 |
-| ADPF, members before | 5% | 15% | – | up to AED 150,000 |
+| ADPF (Abu Dhabi, Law No. 2 of 2000 as amended by Law No. 18 of 2023), first registered from 1 Dec 2023 | 11% | 15% | – | AED 6,000 to 100,000 |
+| ADPF, members before | 5% | 15% | – | AED 6,000 to 150,000 |
 | GCC national's home scheme | entered | entered, at most 15% (what the employer bears for a UAE national); the employee pays the excess | – | as entered |
 
-- **Contribution salary**: the salary registered with the fund (set from the January salary each year,
-  Decree-Law 57/2023 Art. 10(2)), or the fixed pay components chosen (all by default), raised to the floor and
-  capped. For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
+- **Contribution salary**: the salary registered with the fund when it is typed on the employee, else the fixed pay
+  components chosen (all by default), raised to the floor and capped.
+- **GPSSA: January's pay counts all year** (Decree-Law 57/2023 Art. 10(2); Law 7/1999 Art. 10; GPSSA's clarification of
+  12 November 2026). Without a typed salary the components are those of the pay in force in January of the run's year,
+  or in the month of joining for who joined later in it: the pay of that month's approved run, else the employee as
+  saved at that month's end in the amendment history (else as first saved here). A raise from 15,000 to 17,000 in July
+  leaves the share at 1,650 until December; January counts 1,870. For a raise backdated to January, type the
+  contribution salary, and review typed salaries each January: they stay until changed.
+- **Part months and unpaid leave.** For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
   counts a partial month in full. [Law 7/1999, Art. 10(b)](https://gpssa.gov.ae/pages/en/laws-and-regulations/chapter-two-rules-calculation-subscriptions-article-10)
   counts the joining month in full and excludes a partial final month. Other funds use insured days in the month.
-  Unpaid leave does not reduce the salary base. If the settlement pays the last salary days, it carries their
+  Unpaid leave does not reduce the salary base, but a month (or the employed part of it) all on unpaid leave owes no
+  contribution (Decree-Law 33/2021 Art. 33). An insured person who asks the fund to continue during unpaid leave bears
+  the contributions: they are paid outside the run. If the settlement pays the last salary days, it carries their
   share of the contribution. Earlier days on the regular run carry the remainder. A settlement without salary
   days makes no second deduction. Where pension details changed, recreate the draft before approval.
+- **A share larger than half the pay** (a national who joins in the last days of a month, a month mostly on unpaid
+  leave): the fund is owed the share in full, half the wage comes off the pay (Art. 25(2)), and the company pays the
+  rest for the employee into 1460 (`lines[].pension_carried`). The next runs take it back beside the month's own share,
+  as far as half the wage and the other deductions leave room (`pension_carried` below 0); the final settlement takes
+  what is left. Joined on 28 October on 10,000: 1,290.32 of pay, 1,100 owed to the fund, 645.16 deducted, 454.84
+  carried into November. A draft that takes back more than is still owed is refused at approval
+  (`422 lines.N.deductions: exceeds_balance`): save it again.
 - **Rates** can be overridden per employee (the Cabinet may change them).
+- **GCC home rates** change: review them each January (Bahrain's employer rate rises by a point a year until 2028, Law
+  No. 14 of 2022) and each July (Saudi Arabia, not confirmed officially). Runs keep the rates typed.
 - Example: an Emirati first insured in 2024 with a contribution salary of AED 10,000: AED 1,100 deducted,
   AED 1,250 booked as the employer's cost, AED 250 paid by the government (shown, not booked).
 - **Gratuity**: a pension replaces it. Service for gratuity ends the day before the later of the joining day and
   the day first insured, so the provision does not grow while insured (`Pension.gratuity` keeps it accruing
-  when the employer decides otherwise). The books count it so from the first approved run that records the
+  when the contract promises both, for UAE nationals too: provision, entitlement and final settlement). The books count it so from the first approved run that records the
   pension: months booked before keep their provision, and that run releases what accrued since the day first
   insured, so a pension recorded late never moves a closed period. UAE nationals without a pension record keep
   no gratuity.
 - **Postings**: Dr 6300 gross, Cr 2200 net, Cr 2310 Pension contributions payable (employee's share); Dr 6305
-  Employer pension contributions, Cr 2310 (employer's share). The payment to the fund is a bank line categorised
+  Employer pension contributions, Cr 2310 (employer's share); Dr 1460 what the company pays for the employee, Cr 1460
+  when it is given back. The payment to the fund is a bank line categorised
   to 2310. On the cash basis contributions are a cost when 2310 is paid (to 6305, both shares).
 - **Schedule**: **Pension contributions (CSV)** on an approved run (`GET /payroll/runs/:id/pension`) lists each
   insured employee by scheme: contribution salary, the three shares and `payable` (employee's and employer's),
@@ -195,8 +214,8 @@ gives a reason (`minimum_wage_override`, 3 to 500 characters): it is kept with t
 own (`kind: "settlement"`) with one line, approved, paid and sent through WPS like any run. Inputs: the last
 working day, why the contract ended (resignation, termination, end of the contract term, dismissal under
 Art. 44, death), notice days not served and who owes them, unused leave days (default: the annual leave balance
-in Attendance; required when the company keeps no leave there, `422 leave_days: required`), the return ticket, unpaid days worked in the final month (only if no regular run pays them) and
-other amounts the worker owes. Federal Decree-Law No. 33 of 2021:
+in Attendance; required when the company keeps no leave there, `422 leave_days: required`), the return ticket, unpaid days worked in the final month (only if no regular run pays them), whether to
+take the approved timesheets no run took, and other amounts the worker owes. Federal Decree-Law No. 33 of 2021:
 
 | Item | Rule |
 | ---- | ---- |
@@ -204,13 +223,29 @@ other amounts the worker owes. Federal Decree-Law No. 33 of 2021:
 | Unused annual leave | days × basic / 30 (Art. 29(9); Executive Regulation Art. 19) |
 | Pay in lieu of notice | days × full monthly wage / 30 (Art. 43), paid by the employer or deducted when the worker did not serve it; none after an Art. 44 dismissal (`422 notice_days: not_due`) |
 | Return ticket | as entered, unless the worker caused the termination: refused after an Art. 44 dismissal (`422 ticket: not_due`, Art. 13(12)) |
-| Deductions | outstanding consented loans and advances in full, plus what is entered (Art. 51(7)) |
+| Overtime | of the approved timesheets no pay run took, at each month's pay (Art. 53) |
+| Savings scheme | the contribution for the salary days the settlement pays ([below](#end-of-service-savings-schemes)) |
+| Deductions | what is entered, in full; then, as far as the pay goes, outstanding consented loans and advances, notice not served and overpaid salary (Art. 51(7)) |
 | Due date | the last working day + 14 days (Art. 53), shown, in the bell and emailed 3 days before |
 
 Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused leave days, last day 31 Dec 2026,
 30 days' notice paid by the employer, an AED 3,000 advance outstanding: net = Art. 51 gratuity + 4,000 + 15,000 −
 3,000, due 14 Jan 2027.
 
+- **Owing more than the settlement pays** never stops it: the deductions worked out here end at a net of 0, and the rest
+  is shown on the settlement and its statement (`settlement.unrecovered`). A loan keeps that balance in 1460. 18 leave
+  days on 10,000 against a loan of 20,000: 6,000 recovered, net 0, 14,000 still owed. Amounts entered by hand are never
+  lowered (`422 deductions: exceeds_pay`).
+- **Approved timesheets no run took** are taken by the settlement (none is offered to a leaver's later run): their
+  overtime is paid, their unpaid days come off the service and, where a run paid them, off the pay. Days after the last
+  working day are left out. The last month's timesheet can be approved only once the month has ended: approve it first,
+  then create the settlement. Salary days above the days worked by it are refused (`422 salary_days:
+  exceeds_days_worked`). `without_timesheets` (a tick in the form) leaves them out, for time given back as days off.
+  Last day 31 October, October paid in full, then 16 hours on rest days and 5 unpaid days approved, on 10,000: 1,000.00
+  of overtime, 1,612.90 taken back, 5 days less of service (test `a_settlement_takes_the_timesheets_no_run_took`).
+- **Approval rechecks the draft.** When the pay, the unpaid days of a run approved since, the pension shares owed or the
+  approved timesheets differ from those it was worked out from, it is refused (`409 settlement_changed`): delete it and
+  create it again.
 - One settlement per employee (`409 settlement_exists`); a draft is changed by deleting it and creating it again
   (`409 settlement_run`). Approval sets the employee's end date to the last day if it is empty (a different one
   is refused: `422 last_day: end_date_differs`).
@@ -245,7 +280,7 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   `unpaid_days_lowered_below_the_timesheets_are_deducted_only_where_certain`).
 - In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
-  difference with the gratuity owed, Dr 6300 leave, notice and salary pay, Dr 6400 the ticket, Cr 1460 the loans
+  difference with the gratuity owed, Dr 6300 leave, notice, salary and overtime, Dr 6400 the ticket, Cr 1460 the loans
   recovered, Cr 6300 other deductions, Cr 2200 the net. The employee's provision is then 0 and stays so. On the
   cash basis the costs post on the payment date.
 - **Statement**: `GET /payroll/runs/:id/statement` is a bilingual PDF with every amount and a line for the
@@ -266,7 +301,8 @@ no_settlement`.
 ## Payslips and salary certificates
 
 **Salary slips.** Every employee of an approved or paid run has a bilingual salary slip (English and Arabic, PDF),
-made from the run line as booked, so nothing is stored twice: the period and days paid, unpaid leave days, the basic
+made from the run line as booked, so nothing is stored twice: the period and days paid (a settlement's: its salary days,
+left out when it pays none), unpaid leave days, the basic
 salary and each allowance (housing, transport, other, as the employee's pay splits the line while it is unchanged;
 the fixed allowances together otherwise), overtime with its hours, other variable pay, leave encashed and an air
 ticket, gross pay, each deduction with its type and note, the pension share, half-pay sick days, total deductions,
@@ -307,7 +343,7 @@ no leave in Attendance has no leave provision. Example: basic AED 6,000 and 10 u
 
 **Leave encashment.** By agreement, unused leave is paid in cash during the service at the wage of the time (Executive
 Regulation, Cabinet Resolution No. 1 of 2022, Art. 19(1)): a draft line's **Leave encashed (days)** pays days × (basic
-+ fixed allowances) / 30 with the run (`lines[].leave_encashment_days`). More than Attendance's balance is refused
++ fixed allowances) / 30 with the run (`lines[].leave_encashment_days`), on the contract's pay on an imported run too. More than Attendance's balance is refused
 (`422 …leave_encashment_days: exceeds_leave_balance`), when the line is saved and again at approval (leave booked in
 between lowers the balance). Once the run is approved, the days leave the balance
 (Attendance shows them as `encashed`, the runs are their history) and the payment comes out of 2330.
@@ -356,7 +392,10 @@ An employee's **end-of-service scheme** (`eos: { scheme, from, basic? }`) replac
 Each month in the scheme the run line carries the contribution: 5.83% of the basic salary for the days in the scheme
 during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6); the month
 the fifth year ends in pays 5.83% for its days before the fifth anniversary and 8.33% from it (the line's rate is what
-they average). Approval
+they average). A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
+the last month, DIFC Employment Law Art. 66(7)). For DEWS the basic salary counts as at least half the monthly pay
+(Art. 66(8)(b)): 30,000 of which 10,000 basic is 15,000 × 5.83% = 874.50. DEWS contributions are due by the 21st of the
+next month (Art. 66(17)). Approval
 books it Dr 6310 / Cr 2320 End-of-service scheme contributions payable; paying the scheme from the bank clears 2320
 (on the cash basis that payment is the cost). The gratuity provision stops growing from the first run with a
 contribution. **Gratuity and provisions** shows the frozen entitlement and the scheme's contributions so far
@@ -365,19 +404,34 @@ contributions download as CSV (`GET /payroll/runs/:id/scheme-contributions`: sch
 rate, basic, contribution). Example (DIFC): joined 1 January 2018, DEWS from 1 February 2020: the gratuity counts the
 service to 31 January 2020 on the final basic; contributions are 5.83% until December 2022 and 8.33% from January 2023.
 
-**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap.
+**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap; the top-up into
+a scheme for a UAE or GCC national whose employer pension contribution is AED 1,000 a month or more below what the scheme
+would cost (Art. 65(3)).
 
 ## WPS payday and the 85% rule
 
 Ministerial Resolution No. 340 of 2026 on the Wage Protection System (in force from 1 June 2026): a month's
-wages are due on the 1st of the next month without a grace period, and a worker transferred less than 85% of the
-wage due counts as unpaid.
+wages are due on the 1st of the next month without a grace period. The establishment complies when it transfers at least
+85% of the total wages due by then (Art. 2(1)). A worker who receives at least 85% of the wage due is not unpaid, provided
+the difference is lawful deductions (Art. 2(2)): deductions explain a gap down to 85%, no further.
 
 - Every run shows `due_on` (the 1st of the next month; a settlement's Art. 53 date) and, once paid,
   `late_days` (paid on 3 Dec for November: 2).
-- `under_85`: workers whose transfer is below 85% of the wage due even when the pension share and consented
-  loan instalments are left out; `under_85_lawful`: below it only when they count. Readings of how lawful
-  deductions count differ, so both are shown, and the approval answer lists them as `warnings`.
+- `under_85`: the workers whose transfer is below 85% of the wage due, whatever the deductions. `wps_ratio`: what the
+  whole run transfers, as a percentage of the wages due (cut to two decimals); below 85 the run warns. The wage due is
+  the gross pay less pay not earned (absence, half-pay sick days). The approval answer lists both as `warnings`
+  (`under_85` per employee, `run_under_85`).
+- **Excluded workers** (Art. 4): among others those with a wage claim in court, a valid absconding report, a mission
+  permit of up to three months, and those in detention or on approved unpaid leave, the last two only when the Ministry is
+  notified with the documents. Notify MoHRE of unpaid leave: otherwise the worker counts as unpaid. The app does not leave
+  excluded workers out of its lists.
+- **A payroll delegate** (another company paying the wages) must be notified to the Ministry; the employer stays liable
+  (Art. 5).
+- **After the due date** (Annex 1; the days count from the day after it, so day 5 is the 6th of the month): day 2 alerts;
+  day 5 no new work permits; day 11 the third category and the fines of Cabinet Resolution No. 21 of 2020, with a
+  condition of a repeat within six months; day 16 a labour dispute is opened and permits are suspended (25 workers or
+  more); day 21 an executive instrument, precautionary attachment, a travel ban and, on repeats, the Public Prosecution
+  (50 workers or more, or listed sectors).
 - **Bell**: owners and admins who reach payroll see wages due within 3 days, or late, while the month's regular run
   is not paid (once the company runs payroll here, for months with outstanding regular pay), and final settlements due
   within 3 days or late.
@@ -390,7 +444,7 @@ wage due counts as unpaid.
   status and due date and names no one and no amount. Without a run it can only ask to check any
   remaining wages. Each stage is sent once (`payroll_reminders`).
 - **WPS calendar** (`GET /payroll/wps-compliance?year=`): per month the due date, the run's status, payment date,
-  days late or overdue and the workers below 85%; the year's settlements likewise. Months before the first
+  days late or overdue, the workers below 85% and the run's ratio; the year's settlements likewise. Months before the first
   regular run are not counted as overdue. When the bank was asked for the ministry's WPS status ([Through the
   bank](#through-the-bank)), each month also shows the ministry's own reading (`ministry: { status, date }`).
 
@@ -484,7 +538,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    | Field | Notes |
    | ----- | ----- |
    | Employee | Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN; the exact name only when the row has none of these. A match is never a guess: an identifier or name shared by two employees is `ambiguous`, identifiers pointing at different employees are `conflicting_ids`, and a row whose identifiers match nobody is a new employee even if the name exists. An `employee_id` field (our id) is accepted through the API. |
-   | Basic, housing, transport, other allowances | The fixed pay as paid this month. It is already pro rata and net of unpaid leave, so it is not pro-rated again. |
+   | Basic, housing, transport, other allowances | The fixed pay as paid this month. It is already pro rata and net of unpaid leave, so it is not pro-rated again. The line keeps the contract's monthly pay beside it, for leave encashed, the leave provision and the minimum wage. |
    | Overtime | Overtime, bonus, commission and other variable pay. |
    | Deductions | Positive or negative in the file; always stored as a deduction. |
    | Net pay | Optional. Checked against `fixed + overtime − deductions` (±0.01). |
@@ -655,7 +709,8 @@ first. Previously approved pairs keep their original posting order.
 | Pension, employer's share (month end) | 6305 Employer pension contributions | 2310 Pension contributions payable |
 | Loan or advance paid (its date) | 1460 Employee advances and loans | the cash or bank account |
 | Loan instalment (month end) | (in 6300 gross) | 1460 Employee advances and loans |
-| Final settlement (last working day) | 2300 provision held, 6310 the rest of the gratuity, 6300 leave, notice and salary, 6400 ticket | 2200 net, 1460 loans, 6300 other deductions |
+| Pension share the pay cannot carry (month end); given back by a later run | 1460 Employee advances and loans; (in 6300 gross) | 2310 Pension contributions payable; 1460 |
+| Final settlement (last working day) | 2300 provision held, 6310 the rest of the gratuity, 6300 leave, notice, salary and overtime, 6400 ticket | 2200 net, 1460 loans, 6300 other deductions |
 | Leave salary provision rises (month end) | 6330 Leave salary | 2330 Leave salary provision |
 | Air ticket accrual (month end) | 6340 Air tickets | 2340 Air ticket provision |
 | Leave encashed, ticket paid (month end) | 2330, 2340 (or 6330, 6340 where not provided) | (in 2200 net) |
@@ -697,13 +752,13 @@ All routes require Owner or Admin.
 | POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested }]` |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
 | PUT | `/api/companies/:cid/payroll/runs/:id` | also `lines[].deduction_items: [{ kind, amount, loan_id?, note? }]` (every typed deduction; without it `deductions` is one `other` deduction) |
-| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| under_85_lawful, employee_id }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice) |
+| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| run_under_85, employee_id? }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice), `409 settlement_changed` (what a draft settlement was worked out from changed) |
 | GET | `/api/companies/:cid/payroll/runs/:id/pension` | CSV of the run's pension contributions by scheme |
 | GET, POST | `/api/companies/:cid/payroll/loans?employee_id=` | Loan: `{ employee_id, kind: loan \| advance, date, amount, instalment, start_month: "YYYY-MM", paid_from?, consent_file?, note? }` → with `balance`, `recovered`, `recoveries` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
-| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `422 salary_days: paid_by_run` (the month's approved run paid those days) |
+| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `422 salary_days: paid_by_run` (the month's approved run paid those days) \| `exceeds_days_worked` (more than its approved timesheet) |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
-| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, under_85_lawful, ministry? }], settlements: [...], ministry_checked_at? }` |
+| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, wps_ratio, ministry? }], settlements: [...], ministry_checked_at? }` |
 | GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
 | PUT | `/api/companies/:cid/payroll/bank/settings` | `{ connection: id \| null, account?, registration_number?, emirates_id? }` → as `GET`; `422 connection: invalid \| not_supported`, `account: invalid \| other_currency`, `registration_number`, `emirates_id: invalid`; tokens need `full` |
 | POST | `/api/companies/:cid/payroll/bank/wps-status`, `/api/companies/:cid/payroll/bank/employees` | asks the bank for the ministry's WPS status or worker list → as `GET`; `409 bank_not_configured`, `409 not_supported`, `bank_*` errors ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `429` after 20 an hour; tokens need `full` |
@@ -715,11 +770,12 @@ All routes require Owner or Admin.
 | POST | `/api/companies/:cid/payroll/runs/:id/payslips/send` | emails each employee an encrypted link to their slip → `{ sent, skipped: [{ employee_id, name }] }`; `409 not_approved`, `409 email_disabled`, `429` after 10 sends an hour; tokens need `full` |
 | GET | `/api/companies/:cid/payroll/runs/:id/scheme-contributions` | CSV of the run's savings-scheme contributions |
 
-Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`, `under_85_lawful`, the
+Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`, `wps_ratio` (percent, a string), the
 `pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line`, `returns` and `bank_file` (the latest file sent
 to the bank, as above); their lines `leave_encashment {
 days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
-from, rate, salary, amount }`, `hours_ratio` and `temporary`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
+from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered }`,
+`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered` and `pension_owed`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
 and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and
 `leave_salary_basis` (`basic` or `gross`); the gratuity report `hours_ratio`, `temporary`, `scheme`,
@@ -743,13 +799,13 @@ Assistant and MCP tools (Owner or Admin only):
   item); which employer Emirates ID the ministry expects for a company (the owner's or the authorised signatory's):
   ask the bank.
 
-- The AED 3,000 GPSSA floor (reported by the national press quoting GPSSA; the law's text could not be
-  retrieved), the ADPF rates and caps, and the GCC cap at the UAE employer's 15%: all are overridable per
-  employee.
+- The GCC cap at the UAE employer's 15%: GPSSA's notice of 2022 gave 12.5% for private employers and 15% for government
+  entities, before Decree-Law 57/2023. Ask GPSSA which applies now; the rates are typed per employee.
+- Whether the ADPF minimum of AED 6,000 (Law 18/2023, Art. 1) was changed since by its Board.
+- Day 11 of Annex 1 (Ministerial Resolution 340/2026): whether a first delay is fined, or only a repeat.
 - No legal text was found that GCC nationals insured by their home scheme earn no gratuity: that is the default,
   and `Pension.gratuity` keeps it.
 - Whether MOHRE's AED 6,000 minimum is the basic or the total salary (a setting).
-- How lawful deductions count in the 85% test (both readings are shown).
 - The Corporate Tax adjustment for pension contributions accrued and not paid at the year end is not fed from
   payroll: no rule making unpaid GPSSA contributions non-deductible was found (the 15% limit is for private
   pension funds); the manual `pension_excess` add-back stays.

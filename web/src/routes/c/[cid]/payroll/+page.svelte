@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, today } from '#lib/format.ts';
-	import { needsPay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type PayrollSettings, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
+	import { fixedDeductions, needsPay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type PayrollSettings, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -114,7 +114,7 @@
 		// A line saved before typed deductions has its total only: shown as one "other" deduction.
 		const items = (l: Run['lines'][number]) => {
 			const typed = l.deduction_items ?? [];
-			const rest = Number(l.deductions) - typed.reduce((s, d) => s + Number(d.amount), 0) - Number(l.pension?.employee ?? 0) - Number(l.attendance?.deductions ?? 0);
+			const rest = Number(l.deductions) - typed.reduce((s, d) => s + Number(d.amount), 0) - Number(fixedDeductions(l));
 			return rest > 0.004 ? [...typed, { kind: 'other' as const, amount: rest.toFixed(2), note: '' }] : typed.map((d) => ({ ...d }));
 		};
 		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l), encash: l.leave_encashment?.days ?? '', ticket: Number(l.air_ticket ?? 0) ? l.air_ticket! : '' }]));
@@ -150,7 +150,7 @@
 	function deductionsOf(l: Run['lines'][number]) {
 		const ed = edits[l.employee_id];
 		if (!ed) return Number(l.deductions);
-		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(l.pension?.employee ?? 0) + Number(l.attendance?.deductions ?? 0);
+		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(fixedDeductions(l));
 	}
 	function preview(l: Run['lines'][number]) {
 		if (!dirty) return Number(l.net);
@@ -567,7 +567,7 @@
 												{:else}<span class="muted">—</span>{/if}
 											</td>
 											{#if showMinistry}<td>{#if m.ministry}<span class="badge {m.ministry.status === 'paid' ? 'ok' : 'warn'}">{tc('pbk.mst', m.ministry.status)}</span>{#if m.ministry.date}<br /><span class="small muted">{date(m.ministry.date)}</span>{/if}{:else}<span class="muted">—</span>{/if}</td>{/if}
-											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else if m.under_85_lawful.length}<span class="badge">{m.under_85_lawful.length}*</span>{:else}0{/if}</td>
+											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else}0{/if}{#if m.wps_ratio && Number(m.wps_ratio) < 85}<br /><span class="small err">{t('wps.ratio', { pct: m.wps_ratio })}</span>{/if}</td>
 										</tr>
 									{/each}
 								</tbody>
@@ -627,7 +627,7 @@
 											</td>
 											<td class="num">{g.years}</td>
 											<td class="num">{money(g.basic)}</td>
-											<td class="num">{#if g.settlement_id}<span class="badge ok">{t('stl.settled')}</span>{:else if g.national || g.pension}<span class="badge">{t('prl.national')}</span>{:else}{money(g.entitlement)}{/if}</td>
+											<td class="num">{#if g.settlement_id}<span class="badge ok">{t('stl.settled')}</span>{:else if (g.national || g.pension) && !Number(g.entitlement)}<span class="badge">{t('prl.national')}</span>{:else}{money(g.entitlement)}{/if}</td>
 											<td class="num">{money(g.provision)}</td>
 											<td class="num">{money(g.leave_provision)}{#if g.leave_days}<br /><span class="small muted">{t('hx.days', { n: g.leave_days })}</span>{/if}</td>
 											<td class="num">{money(g.ticket_provision)}</td>
@@ -737,10 +737,12 @@
 						{#if Number(s.notice_pay)}<dt>{t('stl.notice_pay', { days: s.notice_days })}</dt><dd class="num">{money(s.notice_pay)}</dd>{/if}
 						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
 						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
-						{#if run.lines[0]?.pension}<dt>{t('pen.column')}</dt><dd class="num">−{money(run.lines[0].pension.employee)}</dd>{/if}
+						{#if Number(s.overtime ?? 0)}<dt>{t('stl.overtime', { months: (run.lines[0]?.attendance?.months ?? []).map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ') })}</dt><dd class="num">{money(s.overtime!)}</dd>{/if}
+						{#if run.lines[0]?.pension || run.lines[0]?.pension_carried}<dt>{t('pen.column')}</dt><dd class="num">−{money(fixedDeductions(run.lines[0]))}</dd>{/if}
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>
+					{#if s.unrecovered}<div class="alert warn" role="note">{t('stl.unrecovered', { amount: money(s.unrecovered) })}</div>{/if}
 					{#if s.undated_overpayment}<div class="alert warn" role="note">{t('stl.undated_overpayment', { amount: money(s.undated_overpayment) })}</div>{/if}
 					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
 					<div class="row wrap">
@@ -801,6 +803,7 @@
 												<Field id="tkt-{i}" field={`lines.${i}.air_ticket`} label={t('hx.ticket_paid')} bind:value={ed.ticket} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_paid_hint')} error={lineErrors[`lines.${i}.air_ticket`]} />
 											</div>
 											{#if l.pension}<p class="small muted">{t('pen.line', { scheme: l.pension.scheme, employee: amt(l.pension.employee), employer: amt(l.pension.employer), government: amt(l.pension.government) })}</p>{/if}
+											{#if l.pension_carried}<p class="small muted">{l.pension_carried.startsWith('-') ? t('pen.given_back', { amount: amt(l.pension_carried.slice(1)) }) : t('pen.carried', { amount: amt(l.pension_carried) })}</p>{/if}
 											{#if lineErrors[`lines.${i}.deductions`]}<p class="err small" role="alert">{tc('v', lineErrors[`lines.${i}.deductions`])}</p>{/if}
 										</div>
 									</td>
@@ -833,6 +836,8 @@
 								<span class="stack tight">
 									<span class="strong">{l.name} · {s.months.map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ')}</span>
 									<span class="small muted">{t('att.prl.line', { hours: hm(s.overtime_minutes), overtime: amt(s.overtime), days: s.unpaid_days, half: s.half_pay_days, deduction: amt(s.deductions) })}</span>
+									{#if s.overpaid}<span class="small muted">{t('att.prl.overpaid', { amount: amt(s.overpaid), days: s.overpaid_days ?? 0 })}</span>{/if}
+									{#if s.unrecovered}<span class="small">{t('att.prl.unrecovered', { amount: amt(s.unrecovered) })}</span>{/if}
 								</span>
 								<span class="row">
 									{#if l.attendance}<span class="badge ok">{t('att.prl.in_run')}</span>{/if}
@@ -860,10 +865,10 @@
 					<p class="small muted">{t('ecl.prl.hint')}</p>
 				</section>
 			{/if}
-			{#if run.under_85.length || run.under_85_lawful.length}
-				<div class="alert {run.under_85.length ? 'warn' : ''}" role="status">
-					{#if run.under_85.length}<p>{t('wps.below_85', { names: run.under_85.map(nameOf).join(', ') })}</p>{/if}
-					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
+			{#if run.under_85.length}
+				<div class="alert warn" role="status">
+					<p>{t('wps.below_85', { names: run.under_85.map(nameOf).join(', ') })}</p>
+					{#if run.wps_ratio && Number(run.wps_ratio) < 85}<p>{t('wps.run_below_85', { pct: run.wps_ratio })}</p>{/if}
 				</div>
 			{/if}
 			{#if dirty}<p class="alert warn small" role="status" dir="auto">{t('prl.unsaved')}</p>{/if}

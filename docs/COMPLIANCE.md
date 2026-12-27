@@ -355,7 +355,7 @@ The audit stores the kind and the record id, never the note.
 
 The practice row shows the next excise return, the WPS payday and a GPSSA date. Wages are due on the 1st of the next
 month (Ministerial Resolution 340/2026); on the 1st, that day. The GPSSA date is the 15th of this month, or of the next
-month once the 15th has passed: the pension fund's usual employer payment date, not a date in a statute.
+month once the 15th has passed: contributions are payable from the 1st of the month after, by the 15th (Federal Decree-Law No. 57 of 2023, Art. 12).
 
 `POST /api/practice/jobs` creates one task per company and kind for the next unfiled period
 (`practice:<kind>:<period>`), sealed with that company's key; generating again does not add a second task. The board

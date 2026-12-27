@@ -130,7 +130,8 @@ pub fn ratio(hours: Option<Decimal>, full_time: Decimal) -> Option<Decimal> {
 /// The savings-scheme contribution for the days `start`..`end` of a month (DIFC Employment Law Art. 66; Cabinet
 /// Resolution 96/2023 Art. 6): 5.83% of the basic wage for the first five years of service and 8.33% after, the
 /// service counted from the joining day (Art. 6(2)). Pro rata to the days in the scheme, like pension contributions;
-/// the month the fifth year ends in pays each rate for its own days, `rate` then being what they average.
+/// the month the fifth year ends in pays each rate for its own days, `rate` then being what they average. DIFC counts
+/// at least half the monthly pay as the basic wage (Art. 66(8)(b)).
 pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribution> {
     let s = e.eos.as_ref()?;
     let from = s.from().max(start);
@@ -143,8 +144,9 @@ pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribu
     let (low, high) = (Decimal::new(583, 2), Decimal::new(833, 2));
     // The days before the fifth anniversary and those from it.
     let split = five.clamp(from, end.next_day()?);
-    let before = round2(e.basic * days(from, split.previous_day()?) / month_days);
-    let after = round2(e.basic * days(split, end) / month_days);
+    let basic = if s.scheme == "dews" { e.basic.max(e.fixed() / Decimal::TWO) } else { e.basic };
+    let before = round2(basic * days(from, split.previous_day()?) / month_days);
+    let after = round2(basic * days(split, end) / month_days);
     let (salary, amount) =
         (before + after, round2(before * low / Decimal::ONE_HUNDRED) + round2(after * high / Decimal::ONE_HUNDRED));
     let rate = match (before.is_zero(), after.is_zero()) {
@@ -160,18 +162,26 @@ pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribu
 pub(crate) struct Terms {
     pub full_time: Decimal,
     pub temporary: HashSet<Uuid>,
+    /// GPSSA contribution salaries kept from January, or from the month of joining (`pension::bases`).
+    pub bases: HashMap<Uuid, Decimal>,
 }
 
 impl Default for Terms {
     fn default() -> Self {
-        Self { full_time: Decimal::from(48), temporary: HashSet::new() }
+        Self { full_time: Decimal::from(48), temporary: HashSet::new(), bases: HashMap::new() }
     }
 }
 
 impl Terms {
     pub(super) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
         let full_time = super::load_settings(st, ctx).await?.full_time();
-        Ok(Self { full_time, temporary: crate::people::short_temporary(st, ctx).await? })
+        Ok(Self { full_time, temporary: crate::people::short_temporary(st, ctx).await?, ..Default::default() })
+    }
+
+    /// The employee's pension with the contribution salary this run counts.
+    pub(super) fn pension(&self, e: &super::Employee) -> Option<super::pension::Pension> {
+        let p = e.data.pension.clone()?;
+        Some(super::pension::Pension { salary: p.salary.or_else(|| self.bases.get(&e.id).copied()), ..p })
     }
 
     pub(super) fn ratio(&self, e: &EmployeeData) -> Option<Decimal> {
@@ -239,7 +249,8 @@ impl Held {
         if l.nationality == "AE" && l.service.is_none() {
             return Decimal::ZERO; // Older runs skipped nationals entirely.
         }
-        g.balance = if l.temporary || l.nationality == "AE" {
+        let national = l.nationality == "AE" && !l.service.is_some_and(|s| s.gratuity);
+        g.balance = if l.temporary || national {
             Decimal::ZERO
         } else {
             super::gratuity(basic, dates.joining, until, g.unpaid, false, l.hours_ratio.unwrap_or(Decimal::ONE)).1
@@ -321,6 +332,22 @@ mod tests {
         assert_eq!((dec.rate, dec.amount), (d("5.83"), d("699.60")));
         let jan = contribution(&e, date!(2023 - 01 - 01), date!(2023 - 01 - 31)).unwrap();
         assert_eq!((jan.rate, jan.amount), (d("8.33"), d("999.60")));
+        // DIFC: the basic wage counts as at least half the monthly pay, 15,000 of 30,000; the savings scheme as it is.
+        let half = EmployeeData { basic: d("10000"), housing: d("20000"), ..e.clone() };
+        let in_scheme = |scheme: &str, from: &str| {
+            let eos = Some(Eos { scheme: scheme.into(), from: from.into(), basic: None });
+            let e = EmployeeData { joining_date: from.into(), eos, ..half.clone() };
+            contribution(&e, date!(2026 - 11 - 01), date!(2026 - 11 - 30)).unwrap()
+        };
+        let dews = in_scheme("dews", "2025-01-01");
+        assert_eq!((dews.salary, dews.amount), (d("15000.00"), d("874.50")));
+        assert_eq!(in_scheme("savings", "2025-01-01").amount, d("583.00"));
+        // A leaver's last month split between the month's run (1–10 December) and the settlement (11–15).
+        let leaver = EmployeeData { basic: d("20000"), joining_date: "2019-01-01".into(), ..e.clone() };
+        let part = |a, b| contribution(&leaver, a, b).unwrap().amount;
+        let (run, settled) =
+            (part(date!(2026 - 12 - 01), date!(2026 - 12 - 10)), part(date!(2026 - 12 - 11), date!(2026 - 12 - 15)));
+        assert_eq!((run, settled, run + settled), (d("537.42"), d("268.71"), d("806.13")));
         // A joiner's half month: half the basic wage.
         e.joining_date = "2026-11-16".into();
         let half = contribution(&e, date!(2026 - 11 - 16), date!(2026 - 11 - 30)).unwrap();

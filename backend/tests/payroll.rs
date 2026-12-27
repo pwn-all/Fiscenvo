@@ -582,6 +582,8 @@ async fn pensions_minimum_wage_and_the_wps_calendar() {
     let approved = ceo.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     assert_eq!(approved["warnings"], json!([{ "code": "under_85", "employee_id": ravi["id"] }]));
     assert_eq!(approved["due_on"], "2026-12-01", "wages are due on the 1st of the next month");
+    // The run itself: 88,500 due less 2,000 and 4,600 of pension shares, 81,900 transferred.
+    assert_eq!(dec(&approved["wps_ratio"]), d("92.54"));
 
     // The SIF carries the net pay (pension shares and deductions off); the pension schedule what 2310 is owed.
     ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
@@ -2840,4 +2842,319 @@ async fn settlement_releases_only_provisions_already_posted() {
         assert_eq!(t.get("2300").copied().unwrap_or_default(), Decimal::ZERO, "{day}");
         assert_eq!(t["6310"], dec(&s["settlement"]["gratuity"]));
     }
+}
+
+/// Records what a timesheet is made of (eight hours on each of `worked`, rest days as no schedule is set, and unpaid
+/// leave from `unpaid.0` to `unpaid.1`) and approves the month.
+async fn timesheet(b: &mut Browser, base: &str, employee: &Value, month: &str, worked: &[&str], unpaid: (&str, &str)) {
+    let id = employee["id"].as_str().unwrap();
+    for day in worked {
+        let punches = json!([{ "kind": "in", "at": format!("{day}T08:00:00+04:00") },
+                             { "kind": "out", "at": format!("{day}T16:00:00+04:00") }]);
+        let shift = json!({ "employee_id": id, "date": day, "punches": punches, "reason": "Paper timesheet" });
+        b.ok("POST", &format!("{base}/attendance/shifts"), Some(shift)).await;
+    }
+    let leave = json!({ "employee_id": id, "kind": "unpaid", "from": unpaid.0, "to": unpaid.1 });
+    b.ok("POST", &format!("{base}/attendance/leave"), Some(leave)).await;
+    let path = format!("{base}/attendance/timesheets/{id}/approve");
+    b.ok("POST", &path, Some(json!({ "month": month }))).await;
+}
+
+/// Eight hours on a rest day and 5 unpaid days of May (31 days), added to June's run, count at May's pay: Omar was
+/// raised from 10,000 to 12,000 since: 10,000 / 30 / 8 × 8 × 1.5 = 500.00 and 10,000 × 5 / 31 = 1,612.90. Sara, not
+/// raised, gives back the same though June has 30 days. Rana's 10 days are 3,225.81: 20% of her wage, 2,000, comes back
+/// now (Art. 25(1)(b)), the rest is shown.
+#[tokio::test]
+async fn earlier_months_timesheets_count_at_their_own_pay() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    w.ceo
+        .ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" })))
+        .await;
+    let staff = |name: &str, number: &str| person(name, number, "IN", "2024-01-01", "10000", "0", None);
+    let mut omar = staff("Omar", "341");
+    let o = w.ceo.ok("POST", &p("employees"), Some(omar.clone())).await;
+    let s = w.ceo.ok("POST", &p("employees"), Some(staff("Sara", "342"))).await;
+    let r = w.ceo.ok("POST", &p("employees"), Some(staff("Rana", "343"))).await;
+    approved_run(&mut w.ceo, &base, "2026-05").await;
+    omar["basic"] = json!("12000");
+    w.ceo.ok("PUT", &p(&format!("employees/{}", o["id"].as_str().unwrap())), Some(omar)).await;
+    timesheet(&mut w.ceo, &base, &o, "2026-05", &["2026-05-02"], ("2026-05-11", "2026-05-15")).await;
+    timesheet(&mut w.ceo, &base, &s, "2026-05", &[], ("2026-05-11", "2026-05-15")).await;
+    timesheet(&mut w.ceo, &base, &r, "2026-05", &[], ("2026-05-11", "2026-05-20")).await;
+    let june = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-06" }))).await;
+    let run = p(&format!("payroll/runs/{}", june["id"].as_str().unwrap()));
+    let all = |remove: bool| json!({ "employee_ids": [o["id"], s["id"], r["id"]], "remove": remove });
+    w.ceo.ok("POST", &format!("{run}/attendance"), Some(all(false))).await;
+    let out = w.ceo.ok("POST", &format!("{run}/attendance"), Some(all(true))).await;
+    assert_eq!(dec(&out["totals"]["net"]), Decimal::from(32_000), "taken out exactly: {out}");
+    let june = w.ceo.ok("POST", &format!("{run}/attendance"), Some(all(false))).await;
+    let of = |e: &Value| {
+        let l = line_of(&june, e).1;
+        assert_eq!(l["leave_days"], 0, "June itself was worked in full: {l}");
+        (dec(&l["attendance"]["overtime"]), dec(&l["attendance"]["overpaid"]), dec(&l["net"]))
+    };
+    assert_eq!(of(&o), (d("500.00"), d("1612.90"), d("10887.10")));
+    assert_eq!(of(&s), (d("0.00"), d("1612.90"), d("8387.10")));
+    assert_eq!(of(&r), (d("0.00"), d("2000.00"), d("8000.00")));
+    assert_eq!(dec(&line_of(&june, &r).1["attendance"]["unrecovered"]), d("1225.81"));
+    let june = w.ceo.approve_payroll(&run).await;
+    assert_eq!(june["under_85"], json!([r["id"], s["id"]]), "8,000 and 8,387.10 of 10,000: {june}");
+    let sif = w.ceo.ok("GET", &format!("{run}/sif"), None).await["content"].as_str().unwrap().to_string();
+    assert!(sif.contains(",2026-06-01,2026-06-30,30,10887.10,0.00,0\r\n"), "{sif}");
+    // The days are out of the service for gratuity all the same.
+    let g = w.ceo.ok("GET", &p("payroll/gratuity?as_of=2026-06-30"), None).await;
+    let unpaid = |e: &Value| {
+        g["employees"].as_array().unwrap().iter().find(|x| x["employee_id"] == e["id"]).unwrap()["unpaid_leave_days"]
+            .clone()
+    };
+    assert_eq!((unpaid(&o), unpaid(&r)), (json!(5), json!(10)));
+}
+
+fn gpssa(since: &str) -> Option<Value> {
+    Some(json!({ "scheme": "gpssa", "registered_on": since }))
+}
+
+/// A UAE national insured and joining on 28 October is paid 4 of 31 days, 1,290.32, and owes the fund a full month's
+/// 1,100 (Decree-Law 57/2023 Art. 11(3)): half the pay, 645.16, comes off (Art. 25(2)), the company pays the other
+/// 454.84 for him, and everyone is paid. November takes it back beside its own share.
+#[tokio::test]
+async fn a_pension_share_beyond_the_pay_is_carried_forward() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let new = person("Khalid", "351", "AE", "2026-10-28", "10000", "0", gpssa("2026-10-28"));
+    let khalid = w.ceo.ok("POST", &p("employees"), Some(new)).await;
+    w.ceo.ok("POST", &p("employees"), Some(person("Ravi", "352", "IN", "2024-01-01", "6000", "0", None))).await;
+    let october = approved_run(&mut w.ceo, &base, "2026-10").await;
+    let run = w.ceo.ok("GET", &p(&format!("payroll/runs/{october}")), None).await;
+    let l = line_of(&run, &khalid).1;
+    assert_eq!((dec(&l["gross"]), dec(&l["deductions"]), dec(&l["net"])), (d("1290.32"), d("645.16"), d("645.16")));
+    assert_eq!((dec(&l["pension"]["employee"]), dec(&l["pension_carried"])), (Decimal::from(1100), d("454.84")));
+    let t = tb_of(&mut w.ceo, &base, "2026-10-31", "accrual").await;
+    assert_eq!((t["2310"], t["1460"]), (Decimal::from(-2350), d("454.84")));
+    let november = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    // Drafted before November's approval, December would take the same amount back again.
+    let december = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let l = line_of(&november, &khalid).1;
+    assert_eq!((dec(&l["deductions"]), dec(&l["pension_carried"])), (d("1554.84"), d("-454.84")));
+    let path = |r: &Value| p(&format!("payroll/runs/{}", r["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&path(&november)).await;
+    w.ceo.ok("POST", &format!("{}/paid", path(&november)), Some(json!({ "date": "2026-12-01" }))).await;
+    let t = tb_of(&mut w.ceo, &base, "2026-12-01", "accrual").await;
+    assert_eq!((t["2310"], t.get("1460").copied().unwrap_or_default()), (Decimal::from(-4700), Decimal::ZERO));
+    tb_of(&mut w.ceo, &base, "2026-12-01", "cash").await;
+    let (i, _) = line_of(&december, &khalid);
+    let (status, err) = w.ceo.try_approve_payroll(&path(&december)).await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.deductions")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_balance")),
+        "{err}"
+    );
+    let saved = w.ceo.ok("PUT", &path(&december), Some(json!({ "lines": [{ "employee_id": khalid["id"] }] }))).await;
+    assert_eq!(dec(&line_of(&saved, &khalid).1["deductions"]), Decimal::from(1100));
+    w.ceo.approve_payroll(&path(&december)).await;
+}
+
+/// A whole month of unpaid leave is no contribution time (Decree-Law 33/2021 Art. 33): nothing is owed to the fund. With
+/// 25 of November's 30 days unpaid the pay is 1,666.67: 833.33 of the 1,100 comes off, 266.67 is carried forward.
+#[tokio::test]
+async fn a_month_of_unpaid_leave_owes_no_pension() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let new = person("Mariam", "353", "AE", "2024-03-01", "10000", "0", gpssa("2024-03-01"));
+    let mariam = w.ceo.ok("POST", &p("employees"), Some(new)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let days = |n: u32| json!({ "lines": [{ "employee_id": mariam["id"], "leave_days": n }] });
+    let l = w.ceo.ok("PUT", &run, Some(days(25))).await["lines"][0].clone();
+    assert_eq!((dec(&l["deductions"]), dec(&l["pension_carried"])), (d("833.33"), d("266.67")));
+    let l = w.ceo.ok("PUT", &run, Some(days(30))).await["lines"][0].clone();
+    assert!(l.get("pension").is_none() && dec(&l["net"]).is_zero(), "{l}");
+    w.ceo.approve_payroll(&run).await;
+    let t = tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await;
+    assert_eq!(t.get("2310").copied().unwrap_or_default(), Decimal::ZERO);
+}
+
+/// GPSSA counts January's pay for the whole calendar year (Decree-Law 57/2023 Art. 10(2)): a raise from 15,000 to 17,000
+/// leaves July's share at 1,650 (11%), and January 2027 counts 1,870.
+#[tokio::test]
+async fn a_raise_changes_the_gpssa_contribution_in_january() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut emp = person("Mariam", "354", "AE", "2024-03-01", "15000", "0", gpssa("2024-03-01"));
+    let e = w.ceo.ok("POST", &p("employees"), Some(emp.clone())).await;
+    approved_run(&mut w.ceo, &base, "2026-01").await;
+    emp["basic"] = json!("17000");
+    let path = p(&format!("employees/{}", e["id"].as_str().unwrap()));
+    w.ceo.ok("PUT", &path, Some(emp.clone())).await;
+    let mut share = async |month: &str| {
+        let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": month }))).await;
+        let l = &run["lines"][0];
+        (dec(&l["pension"]["salary"]), dec(&l["pension"]["employee"]), dec(&l["fixed_paid"]))
+    };
+    assert_eq!(share("2026-07").await, (Decimal::from(15_000), Decimal::from(1650), Decimal::from(17_000)));
+    assert_eq!(share("2027-01").await, (Decimal::from(17_000), Decimal::from(1870), Decimal::from(17_000)));
+    // A raise backdated to January: the contribution salary is typed.
+    emp["pension"]["salary"] = json!("17000");
+    w.ceo.ok("PUT", &path, Some(emp)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-08" }))).await;
+    assert_eq!(dec(&run["lines"][0]["pension"]["employee"]), Decimal::from(1870));
+}
+
+/// A settlement that pays salary days owes the savings scheme for them (DIFC Employment Law Art. 66(7)): basic 20,000,
+/// 15 of December's 31 days, 9,677.42 × 8.33% = 806.13.
+#[tokio::test]
+async fn a_settlements_salary_days_contribute_to_the_savings_scheme() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut emp = person("Lina", "361", "JO", "2019-01-01", "20000", "0", None);
+    emp["eos"] = json!({ "scheme": "dews", "from": "2020-02-01" });
+    let e = w.ceo.ok("POST", &p("employees"), Some(emp)).await;
+    let leaving = json!({ "employee_id": e["id"], "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0",
+                          "salary_days": 15 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!(dec(&s["lines"][0]["scheme"]["amount"]), d("806.13"), "{s}");
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    assert_eq!(tb_of(&mut w.ceo, &base, "2026-12-15", "accrual").await["2320"], d("-806.13"));
+}
+
+/// A leaver who owes more than the settlement pays is settled all the same (Arts. 51(7), 53): 18 days' leave on 10,000
+/// is 6,000, all of it repays the 20,000 loan, 14,000 stays owed. Notice not served likewise: 15,000 against 4,000.
+#[tokio::test]
+async fn a_leaver_who_owes_more_than_the_settlement_pays() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let emp = person("Omar", "362", "EG", "2026-03-01", "10000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(emp)).await;
+    let consent = json!({ "name": "Loan consent", "filename": "consent.pdf", "file": consent_pdf(),
+                          "links": [{ "kind": "employee", "id": e["id"] }] });
+    let consent = w.ceo.ok("POST", &p("files"), Some(consent)).await;
+    let loan = json!({ "employee_id": e["id"], "kind": "loan", "date": "2026-04-01", "amount": "20000",
+                       "instalment": "1000", "start_month": "2027-01", "consent_file": consent["id"] });
+    let loan = w.ceo.ok("POST", &p("payroll/loans"), Some(loan)).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation", "leave_days": "18" });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["totals"]["gross"]), dec(&s["totals"]["net"])), (Decimal::from(6000), Decimal::ZERO));
+    assert_eq!(dec(&s["settlement"]["unrecovered"]), Decimal::from(14_000), "{s}");
+    let run = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&run).await;
+    let loan = w.ceo.ok("GET", &p(&format!("payroll/loans/{}", loan["id"].as_str().unwrap())), None).await;
+    assert_eq!(dec(&loan["balance"]), Decimal::from(14_000));
+    assert_eq!(tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await["1460"], Decimal::from(14_000));
+    assert!(w.ceo.ok("GET", &format!("{run}/statement"), None).await.as_str().unwrap().starts_with("%PDF"));
+
+    let emp = person("Nour", "363", "JO", "2026-03-01", "10000", "5000", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(emp)).await;
+    let leaving = json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation", "leave_days": "12",
+                          "notice_days": 30, "notice_by_worker": true });
+    let mut more = leaving.clone();
+    more["deductions"] = json!([{ "kind": "other", "amount": "4000.01" }]);
+    let (status, err) = w.ceo.call("POST", &p("payroll/settlements"), Some(more)).await;
+    assert_eq!(
+        (status, err["fields"]["deductions"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_pay")),
+        "an amount typed is never lowered"
+    );
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["totals"]["net"]), dec(&s["settlement"]["unrecovered"])), (Decimal::ZERO, d("11000.00")));
+}
+
+/// A settlement drafted before December's run left 15 days unpaid is out of date: 2,922 days of service on 12,000 are
+/// 78,065.75, the 2,907 left are 77,572.60 (Art. 51(4)). So is one drafted before the pay changed.
+#[tokio::test]
+async fn a_drafted_settlement_is_rechecked_at_approval() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut emp = person("Ravi", "364", "IN", "2019-01-01", "12000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(emp.clone())).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-12-31", "reason": "resignation", "leave_days": "0" });
+    let settle = p("payroll/settlements");
+    let s = w.ceo.ok("POST", &settle, Some(leaving.clone())).await;
+    assert_eq!(dec(&s["settlement"]["gratuity"]), d("78065.75"));
+    let december = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let december = p(&format!("payroll/runs/{}", december["id"].as_str().unwrap()));
+    let unpaid = json!({ "lines": [{ "employee_id": e["id"], "leave_days": 15 }] });
+    w.ceo.ok("PUT", &december, Some(unpaid)).await;
+    w.ceo.approve_payroll(&december).await;
+    let path = |s: &Value| p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    let changed = (StatusCode::CONFLICT, Some("settlement_changed".to_string()));
+    let (status, err) = w.ceo.try_approve_payroll(&path(&s)).await;
+    assert_eq!((status, err["error"].as_str().map(str::to_string)), changed, "{err}");
+    assert!(w.ceo.call("DELETE", &path(&s), None).await.0.is_success());
+    let s = w.ceo.ok("POST", &settle, Some(leaving.clone())).await;
+    assert_eq!(dec(&s["settlement"]["gratuity"]), d("77572.60"));
+    emp["basic"] = json!("13000");
+    w.ceo.ok("PUT", &p(&format!("employees/{}", e["id"].as_str().unwrap())), Some(emp)).await;
+    let (status, err) = w.ceo.try_approve_payroll(&path(&s)).await;
+    assert_eq!((status, err["error"].as_str().map(str::to_string)), changed, "{err}");
+    assert!(w.ceo.call("DELETE", &path(&s), None).await.0.is_success());
+    let s = w.ceo.ok("POST", &settle, Some(leaving)).await;
+    w.ceo.approve_payroll(&path(&s)).await;
+}
+
+/// The last month's timesheet, approved after its run paid the month in full, reaches the leaver through the
+/// settlement: 16 hours on rest days (10,000 / 30 / 8 × 16 × 1.5 = 1,000.00); 5 unpaid days given back (10,000 × 5 / 31 =
+/// 1,612.90) and out of the 1,826 days of service (34,923.29 instead of 35,027.40).
+#[tokio::test]
+async fn a_settlement_takes_the_timesheets_no_run_took() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let settle = p("payroll/settlements");
+    let e =
+        w.ceo.ok("POST", &p("employees"), Some(person("Ravi", "365", "IN", "2021-11-01", "10000", "0", None))).await;
+    approved_run(&mut w.ceo, &base, "2026-10").await;
+    let leaving = |e: &Value, days: u32| {
+        json!({ "employee_id": e["id"], "last_day": "2026-10-31", "reason": "resignation",
+                                                "leave_days": "0", "salary_days": days })
+    };
+    let path = |s: &Value| p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    let early = w.ceo.ok("POST", &settle, Some(leaving(&e, 0))).await;
+    let unpaid = ("2026-10-12", "2026-10-16");
+    timesheet(&mut w.ceo, &base, &e, "2026-10", &["2026-10-03", "2026-10-04"], unpaid).await;
+    let (status, err) = w.ceo.try_approve_payroll(&path(&early)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("settlement_changed")), "{err}");
+    assert!(w.ceo.call("DELETE", &path(&early), None).await.0.is_success());
+    // Left out on purpose (time off given instead).
+    let mut without = leaving(&e, 0);
+    without["without_timesheets"] = json!(true);
+    let s = w.ceo.ok("POST", &settle, Some(without)).await;
+    assert_eq!((dec(&s["settlement"]["gratuity"]), dec(&s["totals"]["net"])), (d("35027.40"), d("35027.40")));
+    assert!(w.ceo.call("DELETE", &path(&s), None).await.0.is_success());
+
+    let s = w.ceo.ok("POST", &settle, Some(leaving(&e, 0))).await;
+    assert_eq!((dec(&s["settlement"]["gratuity"]), dec(&s["settlement"]["overtime"])), (d("34923.29"), d("1000.00")));
+    let items = &s["lines"][0]["deduction_items"];
+    assert_eq!((items[0]["kind"].as_str(), dec(&items[0]["amount"])), (Some("overpayment"), d("1612.90")), "{s}");
+    assert_eq!(dec(&s["totals"]["net"]), d("34310.39"));
+    let reopen = p(&format!("attendance/timesheets/{}/reopen", e["id"].as_str().unwrap()));
+    let (status, err) = w.ceo.call("POST", &reopen, Some(json!({ "month": "2026-10" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("in_payroll")));
+    w.ceo.approve_payroll(&path(&s)).await;
+    w.ceo.ok("POST", &format!("{}/paid", path(&s)), Some(json!({ "date": "2026-11-05" }))).await;
+    for basis in ["accrual", "cash"] {
+        tb_of(&mut w.ceo, &base, "2026-11-30", basis).await;
+    }
+
+    // No run paid October: the settlement pays the 26 days worked, never the 5 unpaid ones.
+    let e =
+        w.ceo.ok("POST", &p("employees"), Some(person("Nadia", "366", "IN", "2024-01-01", "10000", "0", None))).await;
+    timesheet(&mut w.ceo, &base, &e, "2026-10", &[], unpaid).await;
+    let (status, err) = w.ceo.call("POST", &settle, Some(leaving(&e, 27))).await;
+    assert_eq!(
+        (status, err["fields"]["salary_days"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_days_worked")),
+        "{err}"
+    );
+    let s = w.ceo.ok("POST", &settle, Some(leaving(&e, 26))).await;
+    assert_eq!(dec(&s["settlement"]["salary"]), d("8387.10"));
 }

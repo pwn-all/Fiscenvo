@@ -21,7 +21,7 @@
 		oncreated
 	}: { cid: string; employees: Employee[]; open: boolean; preset?: { employee_id: string; last_day?: string } | null; oncreated: (r: Run) => void } = $props();
 
-	let form = $state({ employee_id: '', last_day: today(), reason: 'resignation' as SettlementReason, notice_days: '0', notice_by_worker: false, leave_days: '', ticket: '', salary_days: '0' });
+	let form = $state({ employee_id: '', last_day: today(), reason: 'resignation' as SettlementReason, notice_days: '0', notice_by_worker: false, leave_days: '', ticket: '', salary_days: '0', timesheets: true });
 	let deductions = $state<Deduction[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -55,6 +55,7 @@
 				leave_days: form.leave_days || undefined,
 				ticket: dismissed ? undefined : form.ticket || undefined,
 				salary_days: Number(form.salary_days || 0),
+				without_timesheets: !form.timesheets,
 				deductions: deductions.filter((d) => d.amount)
 			};
 			const run = await post<Run>(`/api/companies/${cid}/payroll/settlements`, body);
@@ -85,6 +86,7 @@
 			<Field id="stl-ticket" label={t('stl.ticket')} bind:value={form.ticket} inputmode="decimal" dir="ltr" optional disabled={dismissed} hint={dismissed ? t('stl.ticket_dismissal') : t('stl.ticket_hint')} error={errors.ticket} />
 			<Field id="stl-days" label={t('stl.salary_days')} type="number" min="0" max="31" bind:value={form.salary_days} hint={t('stl.salary_days_hint')} error={errors.salary_days} />
 		</div>
+		<label class="check"><input type="checkbox" bind:checked={form.timesheets} /><span>{t('stl.timesheets')}</span></label>
 		<label class="check"><input type="checkbox" bind:checked={form.notice_by_worker} /><span>{t('stl.notice_by_worker')}</span></label>
 		<span class="section-title">{t('stl.owed')}</span>
 		<p class="small muted">{t('stl.owed_hint')}</p>

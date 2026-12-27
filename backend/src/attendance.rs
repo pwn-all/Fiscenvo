@@ -70,7 +70,7 @@ impl Default for Policy {
 pub struct Person {
     /// `None`: the company's first schedule.
     pub schedule_id: Option<Uuid>,
-    /// No paid sick leave until then (Decree-Law Art. 31(1)).
+    /// No paid sick leave until then (Decree-Law Art. 31(2)). `None`: the end set on the People profile.
     pub probation_end: Option<String>,
     /// Overtime shown but not paid. Executive Regulation Art. 15(4) exempts supervisors with the employer's
     /// authority (and others) from the maximum hours; whether overtime pay falls away too is the company's
@@ -712,8 +712,12 @@ impl Book {
     async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>, first: Date) -> AppResult<Self> {
         let (from, to) = month_bounds(first);
         let (shifts, deleted_shifts) = load_shifts(st, ctx, employee, from, to).await?;
+        let mut settings = load_settings(st, ctx).await?.0;
+        for (id, end) in crate::people::probation_ends(st, ctx, employee).await? {
+            settings.people.entry(id).or_default().probation_end.get_or_insert(end);
+        }
         Ok(Self {
-            settings: load_settings(st, ctx).await?.0,
+            settings,
             shifts,
             deleted_shifts,
             leaves: load_leave(st, ctx, employee).await?,
@@ -768,11 +772,11 @@ impl Book {
         };
         let joining = v::parse_date(&e.data.joining_date).unwrap_or(as_of);
         let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(as_of, |end| end.min(as_of));
-        // Art. 33(2) excludes unpaid leave from service. Count it and approved absences only
+        // Art. 33(2) excludes unpaid leave from service, also when recorded as `other` leave. Count it and approved absences only
         // inside the service interval used to earn this balance, even on a later approval.
         let leave = leave_by_day(&self.leaves, e, &person);
         let service = joining..=until;
-        let unpaid = leave.iter().filter(|(d, l)| service.contains(d) && l.kind == "unpaid").count();
+        let unpaid = leave.iter().filter(|(d, l)| service.contains(d) && l.without_pay()).count();
         let absent = self.absences.get(&e.id).into_iter().flatten().filter(|d| service.contains(d)).count();
         let unpaid = (unpaid + absent) as u32;
         // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
@@ -1310,6 +1314,11 @@ async fn settings_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             .await?
             .into_iter()
             .collect();
+    // The People profile's probation end counts where none is set here: shown to those who reach People.
+    let probation = match ctx.reaches(Area::People, false) {
+        true => crate::people::probation_ends(st, ctx, None).await?,
+        false => HashMap::new(),
+    };
     let people: Vec<Value> = employees(st, ctx)
         .await?
         .iter()
@@ -1320,6 +1329,7 @@ async fn settings_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             o["department"] = json!(e.data.department);
             o["end_date"] = json!(e.data.end_date);
             o["user_id"] = json!(links.get(&e.id));
+            o["people_probation_end"] = json!(probation.get(&e.id));
             o
         })
         .collect();
@@ -2287,8 +2297,8 @@ pub fn holidays(year: i32) -> Vec<Value> {
         let new_year = hijri::to_gregorian(h + 1, 1, 1);
         for (kind, name, from, to) in [
             ("ramadan", "Ramadan", g(9, 1), ramadan_end),
-            // 1–3 Shawwal, 9 Dhu al-Hijjah, 10–12 Dhu al-Hijjah, 1 Muharram, 12 Rabi al-Awwal (Art. 1).
-            ("holiday", "Eid Al Fitr", g(10, 1), g(10, 3)),
+            // 1–3 Shawwal, and 30 Ramadan when the month has 30 days (in a month of 29, that is 1 Shawwal), 9 Dhu al-Hijjah, 10–12 Dhu al-Hijjah, 1 Muharram, 12 Rabi al-Awwal (Art. 1).
+            ("holiday", "Eid Al Fitr", g(9, 30), g(10, 3)),
             ("holiday", "Arafah Day", g(12, 9), g(12, 9)),
             ("holiday", "Eid Al Adha", g(12, 10), g(12, 12)),
             ("holiday", "Hijri New Year", new_year, new_year),

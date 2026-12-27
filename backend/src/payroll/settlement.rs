@@ -6,8 +6,9 @@
 //! - notice pay in lieu of notice not served, by either side, on the full wage (Art. 43);
 //! - the repatriation ticket, unless the worker caused the termination (Art. 13(12)): never on a dismissal under
 //!   Art. 44;
-//! - loans and other amounts the worker owes, deducted from the end-of-service benefits (Art. 51(7); Executive
-//!   Regulation Art. 29), outside Art. 25's monthly limits;
+//! - loans and other amounts the worker owes, deducted from the end-of-service benefits as far as they go (Art. 51(7);
+//!   Executive Regulation Art. 29), outside Art. 25's monthly limits;
+//! - approved timesheets no pay run took: their overtime is paid, their unpaid days are neither pay nor service;
 //! - everything due within 14 days of the contract's end (Art. 53).
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -19,8 +20,9 @@ use serde_json::json;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{Deduction, Employee, Run, RunData, gratuity, loans, month_bounds, new_line, unpaid_days};
+use super::{Deduction, Employee, Run, RunData, RunLine, gratuity, loans, month_bounds, new_line, unpaid_days};
 use crate::AppState;
+use crate::attendance::{Sheet, calc};
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -63,6 +65,18 @@ pub struct Settlement {
     /// deducted; the user adds it as an `overpayment` deduction when they did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undated_overpayment: Option<Decimal>,
+    /// Overtime of the approved timesheets the settlement takes (its line's `attendance`), and that the user left them
+    /// out.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub overtime: Decimal,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub without_timesheets: bool,
+    /// Of loans, notice pay, overpaid salary and pension shares, what the settlement could not cover: still owed.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub unrecovered: Decimal,
+    /// Pension shares the company had paid for the worker (`RunLine.pension_carried`) at drafting.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub pension_owed: Decimal,
 }
 
 impl Settlement {
@@ -70,13 +84,26 @@ impl Settlement {
         v::parse_date(&self.last_day).expect("validated settlement")
     }
 
-    pub(super) fn pension(&self, employee: &Employee) -> Option<super::pension::Contribution> {
-        if self.salary_days == 0 {
-            return None;
-        }
+    /// The days its salary pays, the last ones of the service.
+    fn salary_period(&self) -> Option<(Date, Date)> {
         let last = self.last_day();
-        let start = last - Duration::days(i64::from(self.salary_days) - 1);
-        employee.data.pension.as_ref()?.for_salary(&employee.data, start, last, last)
+        (self.salary_days > 0).then(|| (last - Duration::days(i64::from(self.salary_days) - 1), last))
+    }
+
+    pub(super) fn pension(
+        &self,
+        employee: &Employee,
+        terms: &super::provisions::Terms,
+    ) -> Option<super::pension::Contribution> {
+        let (start, last) = self.salary_period()?;
+        terms.pension(employee)?.for_salary(&employee.data, start, last, last)
+    }
+
+    /// The savings scheme's contribution for those days: it is pro rata in the last month, not waived (DIFC Employment
+    /// Law Art. 66(7); Cabinet Resolution 96/2023 Art. 6).
+    fn scheme(&self, employee: &Employee) -> Option<super::provisions::Contribution> {
+        let (start, last) = self.salary_period()?;
+        super::provisions::contribution(&employee.data, start, last)
     }
 
     /// Art. 53: within 14 days of the contract's end.
@@ -97,12 +124,32 @@ pub(super) struct SettlementIn {
     pub leave_days: Option<Decimal>,
     pub ticket: Decimal,
     pub salary_days: u32,
+    /// Leaves out the approved timesheets no pay run took (overtime given back as time off, say).
+    pub without_timesheets: bool,
     pub deductions: Vec<Deduction>,
 }
 
 /// A day's wage: the monthly wage / 30 (Art. 67 counts a month as 30 days).
 pub(super) fn days_of(monthly: Decimal, days: Decimal) -> Decimal {
     round2(monthly * days / Decimal::from(30))
+}
+
+/// The leaver's approved timesheets no pay run took, up to the month of the last day.
+async fn timesheets(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    employee: Uuid,
+    runs: &[Run],
+    last: Date,
+) -> AppResult<(Vec<Sheet>, calc::Rates)> {
+    let (sheets, rates) = crate::attendance::approved_until(st, ctx, month_bounds(last).0).await?;
+    // A draft settlement is of this employee: its sheets are the ones asked about.
+    let others = runs.iter().filter(|r| r.data.settlement.as_ref().is_none_or(|s| s.employee_id != employee));
+    Ok((super::unclaimed(sheets, others).into_iter().filter(|s| s.employee_id == employee).collect(), rates))
+}
+
+fn unpaid(d: &calc::DayLine) -> bool {
+    d.absent || d.leave_pay == Some(calc::Pay::Unpaid)
 }
 
 /// Creates the draft settlement run of a leaver.
@@ -163,7 +210,8 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     err.finish()?;
     let last = last.expect("checked");
     crate::filings::ensure_unlocked(&st.db, ctx.id, last).await?;
-    let mut tx = ctx.begin(&st.db).await?;
+    // No pay run claims a timesheet meanwhile (`post_attendance`), and none is reopened.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     // One settlement per employee: a second request waits here, then sees the first one's.
     super::lock_employee(&mut tx, ctx, id).await?;
     let runs = super::load_runs(st, ctx).await?;
@@ -175,46 +223,86 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         .leave_days
         .or_else(|| balance.map(|d| d.max(Decimal::ZERO)))
         .ok_or_else(|| AppError::field("leave_days", "required"))?;
-    let terms = super::provisions::Terms::load(st, ctx).await?;
-    let mut s = compute(&e, &runs, &req, last, joining, leave_days, &terms);
-    s.leave_balance = balance;
     let first = month_bounds(last).0;
+    let mut terms = super::provisions::Terms::load(st, ctx).await?;
+    terms.bases = super::pension::bases(st, ctx, std::slice::from_ref(&e), &runs, first).await?;
     let mut line = new_line(&e, joining.max(first), last, &terms);
-    line.pension = s.pension(&e);
-    line.scheme = None;
-    line.paid_fixed = Some(s.salary);
-    line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket;
-    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id, last);
-    if s.notice_by_worker && s.notice_days > 0 {
-        let note = Some(format!("Notice not served: {} days (Art. 43)", s.notice_days));
-        line.deduction_items.push(Deduction {
-            kind: "other".into(),
-            amount: days_of(e.data.fixed(), s.notice_days.into()),
-            loan_id: None,
-            note,
-        });
+    let paid = super::paid_line(&runs, id, first).filter(|l| !l.fixed_paid().is_zero());
+    let (mut sheets, rates) = match req.without_timesheets {
+        true => Default::default(),
+        false => timesheets(st, ctx, id, &runs, last).await?,
+    };
+    // The last month's own timesheet dates its unpaid days: (to the last day, in all). Days after it are not counted.
+    let mut own = None;
+    for s in sheets.iter_mut().filter(|s| s.month == first) {
+        let days = |d: &[calc::DayLine]| u32::try_from(d.iter().filter(|d| unpaid(d)).count()).unwrap_or(u32::MAX);
+        let all = days(&s.data.days);
+        s.data.days.retain(|d| v::parse_date(&d.date).is_some_and(|d| d <= last));
+        s.data.totals = calc::totals(&s.data.days, s.data.totals.daily_normal);
+        own = Some((days(&s.data.days), all));
     }
-    line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
+    if let Some((dated, _)) = own.filter(|_| req.salary_days > 0) {
+        let by_run = paid.map_or(0, |l| l.days().saturating_sub(l.leave_days));
+        if req.salary_days > line.days().saturating_sub(dated + by_run) {
+            return Err(AppError::field("salary_days", "exceeds_days_worked"));
+        }
+    }
+    let mut applied = super::suggest(&line, &sheets.iter().collect::<Vec<_>>(), &rates, &runs);
+    // Unpaid days the month's run already left unpaid are out of the service through it.
+    applied.overpaid_days += own.map_or(0, |(dated, _)| dated.saturating_sub(paid.map_or(0, |l| l.leave_days)));
+    applied.unpaid_days = 0;
+    let mut s = compute(&e, &runs, &req, last, joining, leave_days, &terms, applied.overpaid_days);
+    s.leave_balance = balance;
+    s.overtime = applied.overtime;
+    line.pension = s.pension(&e, &terms);
+    line.scheme = s.scheme(&e);
+    line.paid_fixed = Some(s.salary);
+    line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket + s.overtime;
+    // The amounts entered come off in full; the rest is worked out here and comes off as far as the pay goes: more owed
+    // than paid never stops the settlement (Art. 51(7), Art. 53), it stays a debt (`unrecovered`).
+    line.deduction_items = req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }).collect();
+    s.pension_owed = super::pension_owed(&runs, id);
+    line.carry_pension(s.pension_owed, line.gross());
+    s.unrecovered = s.pension_owed + line.pension_carried;
+    line.recompute();
+    if line.net() < Decimal::ZERO {
+        return Err(AppError::field("deductions", "exceeds_pay"));
+    }
+    let item = |kind: &str, amount: Decimal, note: String| Deduction {
+        kind: kind.into(),
+        amount,
+        loan_id: None,
+        note: Some(note),
+    };
+    let half_pay = std::mem::take(&mut applied.deductions);
+    take(&mut line, &mut s, item("absence", half_pay, "Half-pay sick and maternity days of the last month".into()));
+    for d in loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id, last) {
+        take(&mut line, &mut s, d);
+    }
+    if s.notice_by_worker {
+        let note = format!("Notice not served: {} days (Art. 43)", s.notice_days);
+        take(&mut line, &mut s, item("other", days_of(e.data.fixed(), req.notice_days.into()), note));
+    }
+    let earlier = std::mem::take(&mut applied.overpaid);
+    take(&mut line, &mut s, item("overpayment", earlier, "Unpaid and half-pay days of earlier months".into()));
+    if !applied.timesheets.is_empty() {
+        line.attendance = Some(applied);
+    }
     // Wages the month's approved run paid beyond the days earned to the last day are overpaid (Art. 25(1)(b)) and come
     // off the final settlement (Art. 51(7)), as far as it pays: what is left is a debt to claim otherwise. The days
     // earned are those to the last day less the run's unpaid days before it. Approved timesheets date theirs; unpaid
     // days typed on the run have no date, so only what is overpaid wherever they fell is deducted (a deduction from a
     // leaver's pay needs its basis), and `undated_overpayment` says what more was overpaid if they fell before it.
-    let paid = runs
-        .iter()
-        .filter(|r| r.status != "draft" && r.kind == "regular" && r.month == first)
-        .flat_map(|r| &r.data.lines)
-        .find(|l| l.employee_id == id && !l.fixed_paid().is_zero());
     if let Some(l) = paid.filter(|_| req.salary_days == 0) {
-        let (before, undated) = match &l.attendance {
-            Some(a) if l.leave_days > 0 => {
+        let (before, undated) = match (&l.attendance, own) {
+            // The timesheet the settlement takes dates the month: only days typed beyond its own have no date.
+            (_, Some((dated, all))) => (dated, l.leave_days.saturating_sub(all)),
+            (Some(a), None) if l.leave_days > 0 => {
                 let (sheets, _) = crate::attendance::approved_until(st, ctx, first).await?;
-                let unpaid = |d: &crate::attendance::calc::DayLine| {
-                    d.absent || d.leave_pay == Some(crate::attendance::calc::Pay::Unpaid)
-                };
                 let dated = sheets
                     .iter()
-                    .filter(|x| a.timesheets.contains(&x.id))
+                    // Earlier months' unpaid days are in the line's own only where it was made so (`by_month`).
+                    .filter(|x| a.timesheets.contains(&x.id) && (x.month == first || !a.by_month))
                     .flat_map(|x| &x.data.days)
                     .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d <= last))
                     .count();
@@ -236,26 +324,13 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
         }
         if days > earned {
             s.overpaid_days = days - earned;
-            line.recompute();
             let owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
-            let amount = owed.min(line.net()).max(Decimal::ZERO);
-            if !amount.is_zero() {
-                let mut note = format!("Salary paid for {} days beyond those worked to the last day", s.overpaid_days);
-                if before > 0 {
-                    note.push_str(&format!(" ({before} unpaid days of the month counted before it)"));
-                }
-                line.deduction_items.push(Deduction {
-                    kind: "overpayment".into(),
-                    amount,
-                    loan_id: None,
-                    note: Some(note),
-                });
+            let mut note = format!("Salary paid for {} days beyond those worked to the last day", s.overpaid_days);
+            if before > 0 {
+                note.push_str(&format!(" ({before} unpaid days of the month counted before it)"));
             }
+            take(&mut line, &mut s, item("overpayment", owed, note));
         }
-    }
-    line.recompute();
-    if line.net() < Decimal::ZERO {
-        return Err(AppError::field("deductions", "exceeds_pay"));
     }
     let data = RunData { lines: vec![line], settlement: Some(s), ..Default::default() };
     if runs.iter().any(|r| r.status != "draft" && super::overlaps_salary(r, &data)) {
@@ -279,7 +354,20 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     Ok(Run { id: run_id, month: first, status: "draft".into(), kind: "settlement".into(), data, updated_at })
 }
 
-/// The entitlements, from the employee, the runs before and the request (pure, for the tests).
+/// Deducts what the pay still covers of `d`; the rest stays owed.
+fn take(line: &mut RunLine, s: &mut Settlement, mut d: Deduction) {
+    let owed = d.amount;
+    d.amount = owed.min(line.net()).max(Decimal::ZERO);
+    s.unrecovered += owed - d.amount;
+    if !d.amount.is_zero() {
+        line.deduction_items.push(d);
+        line.recompute();
+    }
+}
+
+/// The entitlements, from the employee, the runs before and the request (pure, for the tests). `unpaid`: days out of
+/// the service no run counted yet.
+#[allow(clippy::too_many_arguments)]
 fn compute(
     e: &Employee,
     runs: &[Run],
@@ -288,6 +376,7 @@ fn compute(
     joining: Date,
     leave_days: Decimal,
     terms: &super::provisions::Terms,
+    unpaid: u32,
 ) -> Settlement {
     // UAE nationals have a pension instead of gratuity (Art. 51); service ends where a pension or a savings scheme
     // covers the worker; part-time workers have their hours' share (Executive Regulation Art. 30(1)). A temporary
@@ -295,8 +384,10 @@ fn compute(
     // nothing; one the worker was kept on past is judged by the service actually given.
     let (end, basic) = super::gratuity_terms(&e.data, last);
     let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
-    let (years, gratuity) = gratuity(basic, joining, end, unpaid_days(runs, e.id, end), true, ratio);
-    let gratuity = if e.data.nationality == "AE" { round2(Decimal::ZERO) } else { gratuity };
+    // None of them count once a pension or a savings scheme ended the service before (`not_service`).
+    let unpaid = if end < last { 0 } else { unpaid };
+    let (years, gratuity) = gratuity(basic, joining, end, unpaid_days(runs, e.id, end) + unpaid, true, ratio);
+    let gratuity = if e.data.pension_only() { round2(Decimal::ZERO) } else { gratuity };
     let notice = days_of(e.data.fixed(), req.notice_days.into());
     let month_days = Decimal::from(month_bounds(last).1.day());
     Settlement {
@@ -315,8 +406,8 @@ fn compute(
         ticket: round2(req.ticket),
         salary_days: req.salary_days,
         salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
-        overpaid_days: 0,
-        undated_overpayment: None,
+        without_timesheets: req.without_timesheets,
+        ..Default::default()
     }
 }
 
@@ -345,6 +436,48 @@ pub(super) async fn check_leave(
     };
     if changed {
         return Err(AppError::conflict("leave_balance_changed", "Check unused leave and recreate the settlement"));
+    }
+    Ok(())
+}
+
+/// The rest of what a draft was worked out from, rechecked at approval likewise: the pay, the unpaid days of runs
+/// approved since (Art. 51(4)), the pension shares owed and the timesheets no run took.
+pub(super) async fn check_unchanged(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settlement,
+    line: &RunLine,
+    employee: &Employee,
+    runs: &[Run],
+    terms: &super::provisions::Terms,
+) -> AppResult<()> {
+    let req = SettlementIn {
+        notice_days: s.notice_days,
+        notice_by_worker: s.notice_by_worker,
+        ticket: s.ticket,
+        salary_days: s.salary_days,
+        ..Default::default()
+    };
+    let joining = v::parse_date(&employee.data.joining_date).expect("validated employee");
+    let (applied, unpaid) = match &line.attendance {
+        Some(a) => (a.timesheets.as_slice(), a.overpaid_days),
+        None => (&[][..], 0),
+    };
+    let now = compute(employee, runs, &req, s.last_day(), joining, s.leave_days, terms, unpaid);
+    let figures = |s: &Settlement| (s.gratuity, s.leave_pay, s.notice_pay, s.salary);
+    let mut same = figures(&now) == figures(s)
+        && (line.basic, line.fixed) == (employee.data.basic, employee.data.fixed())
+        && line.scheme == s.scheme(employee)
+        && s.pension_owed == super::pension_owed(runs, employee.id);
+    if same && !s.without_timesheets {
+        let (sheets, _) = timesheets(st, ctx, employee.id, runs, s.last_day()).await?;
+        same = sheets.iter().map(|x| x.id).eq(applied.iter().copied());
+    }
+    if !same {
+        return Err(AppError::conflict(
+            "settlement_changed",
+            "The pay, unpaid days or timesheets behind this settlement changed: create it again",
+        ));
     }
     Ok(())
 }
@@ -464,6 +597,12 @@ pub(super) fn entitlements(s: &Settlement) -> Vec<(String, String)> {
             aed(s.salary),
         ));
     }
+    if s.overtime > Decimal::ZERO {
+        rows.push((
+            bi("Overtime from approved timesheets", "ساعات العمل الإضافية من كشوف الدوام المعتمدة"),
+            aed(s.overtime),
+        ));
+    }
     rows
 }
 
@@ -492,7 +631,14 @@ async fn statement(
     ];
     rows.extend(entitlements(s));
     if let Some(p) = &l.pension {
-        rows.push((bi("Pension contribution", "مساهمات التقاعد"), format!("- {}", aed(p.employee))));
+        let taken = p.employee - l.pension_carried.max(Decimal::ZERO);
+        rows.push((bi("Pension contribution", "مساهمات التقاعد"), format!("- {}", aed(taken))));
+    }
+    if l.pension_carried < Decimal::ZERO {
+        rows.push((
+            bi("Earlier pension contributions paid by the employer", "مساهمات تقاعد سابقة دفعها صاحب العمل"),
+            format!("- {}", aed(-l.pension_carried)),
+        ));
     }
     for d in &l.deduction_items {
         let what = match d.kind.as_str() {
@@ -503,6 +649,12 @@ async fn statement(
         rows.push((what, format!("- {}", aed(d.amount))));
     }
     rows.push((bi("Net payable", "الصافي المستحق الدفع"), aed(l.net())));
+    if !s.unrecovered.is_zero() {
+        rows.push((
+            bi("Still owed by the employee, not covered by this settlement", "المتبقي على الموظف ولم تغطه هذه التسوية"),
+            aed(s.unrecovered),
+        ));
+    }
     let outro = [
         "I received the amount above in full and final settlement of my end-of-service entitlements.".to_string(),
         "لقد استلمت المبلغ المذكور أعلاه كسداد كامل ونهائي لمستحقاتي عند انتهاء الخدمة.".to_string(),
@@ -575,23 +727,29 @@ mod tests {
         let req = SettlementIn { reason: "termination".into(), notice_days: 30, ..Default::default() };
         let (joining, last) = (date!(2021 - 01 - 01), date!(2026 - 12 - 31));
         let terms = crate::payroll::provisions::Terms::default();
-        let s = compute(&e, &[], &req, last, joining, d("12"), &terms);
+        let s = compute(&e, &[], &req, last, joining, d("12"), &terms, 0);
         // Art. 51 on the basic wage; 12 days' leave on the basic wage; 30 days' notice on the full wage.
         assert_eq!(s.gratuity, gratuity(d("10000"), joining, last, 0, true, Decimal::ONE).1);
         assert_eq!((s.leave_pay, s.notice_pay, s.due_on()), (d("4000.00"), d("15000.00"), date!(2027 - 01 - 14)));
         // A UAE national has a pension instead of gratuity, and keeps the leave pay.
-        let s = compute(&leaver("AE"), &[], &req, last, joining, d("10"), &terms);
+        let s = compute(&leaver("AE"), &[], &req, last, joining, d("10"), &terms, 0);
         assert_eq!((s.gratuity, s.leave_pay), (d("0.00"), d("3333.33")));
+        // Unless the contract promises the gratuity beside the pension.
+        let mut both = leaver("AE");
+        let pension = crate::payroll::pension::Pension { gratuity: true, ..Default::default() };
+        both.data.pension = Some(pension);
+        let whole = compute(&both, &[], &req, last, joining, d("10"), &terms, 0).gratuity;
+        assert_eq!(whole, compute(&e, &[], &req, last, joining, d("10"), &terms, 0).gratuity);
         // 10 days on a basic wage of AED 3,000: AED 1,000.
         let mut low = leaver("IN");
         low.data.basic = d("3000");
-        assert_eq!(compute(&low, &[], &req, last, joining, d("10"), &terms).leave_pay, d("1000.00"));
+        assert_eq!(compute(&low, &[], &req, last, joining, d("10"), &terms, 0).leave_pay, d("1000.00"));
         // A resignation after less than a year: no gratuity (Art. 51 minimum).
-        let s = compute(&e, &[], &req, date!(2021 - 12 - 30), joining, Decimal::ZERO, &terms);
+        let s = compute(&e, &[], &req, date!(2021 - 12 - 30), joining, Decimal::ZERO, &terms, 0);
         assert_eq!(s.gratuity, d("0.00"));
         // The worker who did not serve the notice owes it: nothing is paid for it.
         let owes = SettlementIn { notice_by_worker: true, ..req };
-        assert_eq!(compute(&e, &[], &owes, last, joining, Decimal::ZERO, &terms).notice_pay, d("0.00"));
+        assert_eq!(compute(&e, &[], &owes, last, joining, Decimal::ZERO, &terms, 0).notice_pay, d("0.00"));
     }
 
     #[test]

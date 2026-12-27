@@ -325,6 +325,13 @@ pub struct LeaveDay {
     pub pay: Pay,
 }
 
+impl LeaveDay {
+    /// Leave taken without pay, whatever it is called (sick days past the paid ones are not).
+    pub fn without_pay(&self) -> bool {
+        self.pay == Pay::Unpaid && ["unpaid", "other"].contains(&self.kind.as_str())
+    }
+}
+
 /// A shift as the day's figures need it.
 pub struct ShiftIn<'a> {
     pub punches: &'a [Punch],

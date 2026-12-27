@@ -111,7 +111,7 @@ issued. Payroll still requires it for the WPS file.
 | Personal email, phone, address, emergency contact | Set by HR or by the employee (self-service). |
 | Contract type | The work patterns of the Labour Law: full-time, part-time, temporary and flexible (Federal Decree-Law No. 33 of 2021, Art. 7(1)), plus remote work and job sharing (Cabinet Resolution No. 1 of 2022, Art. 5). |
 | Start date, contract end | The contract end, if any, cannot be before the start date. Contracts are fixed-term but have had no maximum length since Federal Decree-Law No. 14 of 2022 amended Art. 8, so none is enforced. |
-| Probation end | At most six months after the start date (Art. 9). Otherwise `probation_too_long`. |
+| Probation end | At most six months after the start date (Art. 9). Otherwise `probation_too_long`. Attendance pays no sick leave until then ([ATTENDANCE.md](ATTENDANCE.md#leave)). |
 | Notice period | 30 to 90 days (Art. 43(1)). |
 | Last working day | The payroll end date. Once it is set, the employee's document reminders stop (see below). |
 | Login | A member of the company, linked to one employee at most (`user_id: taken`). |
@@ -261,6 +261,9 @@ for the current employees at that date (default today), shown as a card on Peopl
   yearly contribution per Emirati missing (default AED 120,000, MoHRE's 2026 figure). The answer gives `shortfall` and
   `fine` (shortfall × contribution).
 - Leavers and future joiners are left out. The bell reminds in May and November.
+- **Private healthcare facilities of 50 or more** must fill half of the yearly 2% with specialised healthcare professions
+  (MoHRE, June 2026; from the second half of 2026, checked from early 2027). The card does not check it: it knows only
+  skilled and other jobs.
 
 Example: 60 employees, 40 in skilled jobs, two Emiratis of whom one is paid AED 5,500: one counts, 4 are due by
 31 December 2026, 3 are missing. **Not verified** against the resolutions' text (secondary sources): the half-year

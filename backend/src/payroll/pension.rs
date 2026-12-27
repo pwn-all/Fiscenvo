@@ -5,19 +5,27 @@
 //!   (5% insured, 12.5% employer, 2.5% government; salary AED 1,000–50,000), Federal Decree-Law No. 57 of 2023
 //!   from then (11% insured, 15% employer, of which the government bears 2.5% while the contribution salary is
 //!   below AED 20,000, Art. 4; salary AED 3,000–70,000 in the private sector).
-//! - ADPF (Abu Dhabi Pension Fund, Law No. 2 of 2000 as amended): members first registered from 1 December 2023
-//!   11% and 15% (salary up to AED 100,000), earlier members 5% and 15% (up to AED 150,000).
+//!   The contribution salary is January's for the whole calendar year (`bases`).
+//! - ADPF (Abu Dhabi Pension Fund, Law No. 2 of 2000 as amended by Law No. 18 of 2023): members first registered from
+//!   1 December 2023 11% and 15% (salary AED 6,000–100,000), earlier members 5% and 15% (AED 6,000–150,000).
 //! - GCC nationals (the GCC insurance protection extension, paid through GPSSA): their home country's rates, which
 //!   the employer enters; the employer bears at most what it bears for a UAE national (15%), the insured the rest.
 //!
-//! Every rate can be overridden on the employee: the Cabinet may change them, and the AED 3,000 floor and the GCC
-//! cap could not be checked against the law's text.
+//! Every rate can be overridden on the employee: the Cabinet may change them, and the GCC cap could not be checked
+//! against the law's text.
+use std::collections::HashMap;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use time::Date;
-use time::macros::date;
+use time::macros::{date, offset};
+use time::{Date, Month, OffsetDateTime};
+use uuid::Uuid;
 
+use super::{Employee, EmployeeData, Run, RunLine, month_bounds};
+use crate::AppState;
 use crate::calc::round2;
+use crate::company::CompanyCtx;
+use crate::error::AppResult;
 use crate::validate::{self as v, Errors};
 
 pub const SCHEMES: &[&str] = &["gpssa", "adpf", "gcc"];
@@ -46,7 +54,7 @@ pub struct Pension {
     pub employer_rate: Option<Decimal>,
     pub government_rate: Option<Decimal>,
     /// The contribution salary registered with the fund (set from the January salary each year), instead of
-    /// the components below.
+    /// the components below (`bases`).
     pub salary: Option<Decimal>,
     /// The fixed pay components the contribution salary is made of; empty: all of them.
     pub components: Vec<String>,
@@ -157,7 +165,7 @@ impl Pension {
                     employer: pct(15, 0),
                     government: Decimal::ZERO,
                     support_below: None,
-                    floor: Decimal::ZERO,
+                    floor: Decimal::from(6_000),
                     cap: Some(Decimal::from(if new { 100_000 } else { 150_000 })),
                 }
             }
@@ -270,10 +278,52 @@ impl Pension {
     }
 }
 
+/// GPSSA contribution salaries a run for `month` keeps from an earlier month: January's pay counts for the whole calendar
+/// year, the pay of the month of joining for who joined later in it (Decree-Law 57/2023 Art. 10(2); Law 7/1999
+/// Art. 10). A salary typed on the employee is not looked up: it is how a raise backdated to January is entered.
+pub(super) async fn bases(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    employees: &[Employee],
+    runs: &[Run],
+    month: Date,
+) -> AppResult<HashMap<Uuid, Decimal>> {
+    let january = Date::from_calendar_date(month.year(), Month::January, 1).expect("a date");
+    let mut out = HashMap::new();
+    for e in employees {
+        let Some(p) = e.data.pension.as_ref().filter(|p| p.scheme == "gpssa" && p.salary.is_none()) else { continue };
+        let Some(joined) = v::parse_date(&e.data.joining_date) else { continue };
+        let (first, last) = month_bounds(joined.max(january));
+        if first >= month_bounds(month).0 {
+            continue;
+        }
+        let saved = crate::revisions::versions(st, ctx, "employees", e.id).await?;
+        // A register's line holds what it paid, not the pay in the contract.
+        let line = super::paid_line(runs, e.id, first).filter(|l| l.paid_fixed.is_none());
+        out.insert(e.id, p.base(base_pay(&saved, &e.data, line, last)));
+    }
+    Ok(out)
+}
+
+/// The version of an employee whose pay was in force in the month ending on `last`: the one its approved line was made
+/// from, else the one saved at its end, or first since when the employee was added here later.
+fn base_pay<'a>(
+    saved: &'a [(OffsetDateTime, EmployeeData)],
+    now: &'a EmployeeData,
+    line: Option<&RunLine>,
+    last: Date,
+) -> &'a EmployeeData {
+    let end = last.next_day().expect("a day").midnight().assume_offset(offset!(+4));
+    let versions = || saved.iter().map(|(until, d)| (Some(*until), d)).chain([(None, now)]);
+    line.and_then(|l| versions().find(|(_, d)| d.basic == l.basic && d.fixed() == l.fixed))
+        // People adds employees before their pay is set.
+        .or_else(|| versions().find(|(until, d)| until.is_none_or(|u| u > end) && !d.basic.is_zero()))
+        .map_or(now, |(_, d)| d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payroll::EmployeeData;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {
@@ -353,6 +403,10 @@ mod tests {
         assert_eq!((new.scheme.as_str(), shares(&new)), ("adpf_new", (d("1100"), d("1500"), d("0"))));
         let old = scheme("adpf", "2023-11-30").contribution(&pay("10000"), 30, 30).unwrap();
         assert_eq!((old.scheme.as_str(), old.employee), ("adpf_in_service", d("500.00")));
+        // Law 18/2023: at least AED 6,000 for both cohorts (5% is 300, 11% is 660).
+        let low = |since: &str| scheme("adpf", since).contribution(&pay("5000"), 30, 30).unwrap();
+        assert_eq!((low("2023-11-30").salary, low("2023-11-30").employee), (d("6000.00"), d("300.00")));
+        assert_eq!((low("2023-12-01").salary, low("2023-12-01").employee), (d("6000.00"), d("660.00")));
         // A Saudi national whose home employer rate (16%) exceeds the UAE employer's 15%: he pays the excess.
         let gcc = Pension {
             country: Some("SA".into()),
@@ -371,6 +425,28 @@ mod tests {
         // A rate override (the Cabinet changes the support): 3% of the employer's 15%.
         let p = Pension { government_rate: Some(d("3")), ..scheme("gpssa", "2024-01-01") };
         assert_eq!(shares(&p.contribution(&pay("10000"), 30, 30).unwrap()), (d("1100"), d("1200"), d("300")));
+    }
+
+    #[test]
+    fn the_january_pay_is_the_base_of_the_year() {
+        use time::macros::datetime;
+        let last = date!(2026 - 01 - 31);
+        // 15,000 until a raise saved on 2 July.
+        let saved = [(datetime!(2026-07-02 09:00 +4), pay("15000"))];
+        let now = pay("17000");
+        assert_eq!(base_pay(&saved, &now, None, last).basic, d("15000"));
+        // Saved on the last day of January (UAE time): in force; an hour into February: not.
+        let evening = [(datetime!(2026-01-31 23:59 +4), pay("15000"))];
+        assert_eq!(base_pay(&evening, &now, None, last).basic, d("17000"));
+        let february = [(datetime!(2026-02-01 01:00 +4), pay("15000"))];
+        assert_eq!(base_pay(&february, &now, None, last).basic, d("15000"));
+        // A raise from February saved in January, after January's run was made: the run's pay was January's.
+        let line = RunLine { basic: d("15000"), fixed: d("15000"), ..Default::default() };
+        assert_eq!(base_pay(&evening, &now, Some(&line), last).basic, d("15000"));
+        // Added here in June without pay, set two days later: the first pay known.
+        let late = [(datetime!(2026-06-03 09:00 +4), pay("0")), (datetime!(2026-09-01 09:00 +4), pay("12000"))];
+        assert_eq!(base_pay(&late, &now, None, last).basic, d("12000"));
+        assert_eq!(base_pay(&[], &now, None, last).basic, d("17000"));
     }
 
     #[test]
