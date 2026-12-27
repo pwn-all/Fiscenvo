@@ -34,12 +34,16 @@ Invoices must be issued, sales orders confirmed and delivery notes delivered (`/
 `PUBLIC_URL/s/{id}#{key}`. A quote's or order's proforma invoice has a link of its own (`?proforma=1`, snapshot
 `proforma: true`, `doc_kind` `proforma`; [SALES-ORDERS.md](SALES-ORDERS.md#proforma-invoices)).
 
-- The snapshot (document, seller, logo, pay-online URL) holds only what the page shows (`sales::for_customer`, a list of
-  fields; of the customer its names, TRN, TIN, address, email and phone). The contact's notes, credit limit and hold,
+- The snapshot (document, seller, logo, pay-online URL) holds only what the page shows (`sales::for_customer` and
+  `sales::seller_shown`, lists of fields; of the customer its names, TRN, TIN, address, email and phone; of the company its
+  names, TRN, address, email, phone and brand colour, and, unless it is a delivery note, its bank account, footer and
+  print options; no bank account on a deemed supply, which nobody pays). The contact's notes, credit limit and hold,
   credit checks and their reasons, reminder pauses, due diligence, the reasons and accounts of write-offs, the payment
   provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's purchase prices and
-  margin VAT (the buyer is shown no VAT, Executive Regulation Art. 29(7)) never leave the company. Older live links are
-  trimmed to the same fields by the company's next automation run, under the same key. The snapshot is
+  margin VAT (the buyer is shown no VAT, Executive Regulation Art. 29(7)) never leave the company, nor do the owner's
+  identity document, the Corporate Tax number, the tax agent or the company's settings. A live link made before that is
+  trimmed to the same fields by the company's next automation run, or by sharing the document again, under the same key and
+  URL. Until then `GET /api/share/:id` answers `503 share_updating` and its page says to try again later. The snapshot is
   encrypted with a random 256-bit key using AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved
   to another link.
 - The key exists only in the URL fragment, which browsers never send to servers, and sealed with the
@@ -70,7 +74,9 @@ statement of account): see [PORTAL.md](PORTAL.md).
   attach_xml?: boolean }                  // invoices: attach the PINT AE XML (default true)
 ```
 
-A credit note is announced as one ("Credit note CN-00003 …", the amount credited to the account, nothing to pay).
+A credit note is announced as one ("Credit note CN-00003 …", the amount credited to the account, nothing to pay). An
+invoice's message (email and WhatsApp) names the balance due today and the day it fell due: once only released retention is
+open, the day of its release ([SALES-ORDERS.md](SALES-ORDERS.md#retention)).
 
 The email carries the customer link, a **PDF copy** of the document (reminders too) and, when active,
 the Stripe pay-online link. The sender name is
@@ -171,7 +177,12 @@ before the next) and its billing frequency (IBT-008: weekly WKY, monthly MTH, qu
 YRL; other intervals none): [E-INVOICING.md](E-INVOICING.md#continuous-supplies-and-summary-invoices).
 
 A **summary tax invoice** schedule (flag 4) gives each invoice the calendar month of its run as its period, with the run's
-date as the date of supply (Executive Regulation Art. 59(6)).
+date as the date of supply (Executive Regulation Art. 59(6)). With both flags the period is the run's, so each must fall
+within one calendar month (a monthly schedule from the 1st); any other is refused (`422 frequency: not_same_month`).
+
+What belongs to one supply is never repeated: a customs declaration and clearance, scrap declarations, a tax-free tag. A
+schedule of invoices excluded as an import agent's (`import_agent`) makes drafts, each waiting for its own consignment's
+clearance; it cannot issue them on its own (`422 auto_issue: customs_per_supply`).
 
 Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Feb → 31 Mar).
 Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when

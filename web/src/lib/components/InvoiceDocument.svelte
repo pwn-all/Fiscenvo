@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
 	import { documentTitle } from '#lib/sales.ts';
-	import { fmtCents, parseDec, printedPrice } from '#lib/calc.ts';
+	import { categoryVat, fmtCents, parseDec, printedPrice } from '#lib/calc.ts';
 	import { display, fieldsOf, linkNames, loadFields, type FieldDef } from '#lib/custom.ts';
 	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
 	import { en } from '#lib/i18n/en.ts';
@@ -279,8 +279,9 @@
 				{/if}
 				<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
 				{#each invoice.totals.breakdown as b (b.category + b.rate)}
-					<dt class="muted small">{tc('tax', b.category)}{b.category === 'AE' && b.rate ? ` ${b.rate}%` : ''} ({b.category}) · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
+					<dt class="muted small">{tc('tax', b.category)}{b.category === 'AE' && b.rate ? ` ${b.rate}%` : ''} ({b.category}) · {amt(b.taxable)}</dt><dd class="muted small">{amt(categoryVat(b, invoice.totals.vat_rounding))}</dd>
 				{/each}
+				{#if invoice.totals.vat_rounding}<dt class="muted small">{@render L('p.vat_rounding')}</dt><dd class="muted small">{amt(invoice.totals.vat_rounding)}</dd>{/if}
 				<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
 				<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{mark(invoice.currency)} {amt(invoice.totals.tax_inclusive)}</dd>
 			{/if}

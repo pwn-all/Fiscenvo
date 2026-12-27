@@ -1649,13 +1649,28 @@ mod tests {
         let on = item(&inv, date!(2027 - 01 - 10));
         assert_eq!((on.open, on.days, on.bucket, on.due_date.as_deref()), (d("10000.00"), 0, 0, Some("2027-01-10")));
         assert_eq!(item(&inv, date!(2027 - 02 - 10)).days, 31);
-        let late = |s: &Stored, on: Date| s.overdue(&s.doc.totals(), on);
+        let late = |s: &Stored, on: Date| s.overdue(&s.doc.totals_on(on), on);
         assert_eq!([date!(2027 - 01 - 10), date!(2027 - 01 - 11)].map(|on| late(&inv, on)), [false, true]);
         // In two halves: a payment of 5,000 settles the older one, and the other counts from its own day.
         inv.doc.retention_events = vec![release("2027-01-10", "5000"), release("2027-06-10", "5000")];
         assert_eq!(item(&inv, date!(2027 - 06 - 10)).days, 151, "the older half is still open");
+        // The invoice asks for what the statement does: nothing the day before a release, its half from its day on.
+        for (on, open) in [
+            (date!(2027 - 01 - 09), "0.00"),
+            (date!(2027 - 01 - 10), "5000.00"),
+            (date!(2027 - 06 - 09), "5000.00"),
+            (date!(2027 - 06 - 10), "10000.00"),
+        ] {
+            assert_eq!((inv.doc.totals_on(on).due, invoice_open(&inv, on)), (d(open), d(open)), "{on}");
+        }
+        // The cash-flow forecast has each half on its own day.
+        assert_eq!(
+            crate::forecast::asked(&inv, date!(2027 - 01 - 18)),
+            [(Some(date!(2027 - 01 - 10)), d("5000.00")), (Some(date!(2027 - 06 - 10)), d("5000.00"))]
+        );
         inv.doc.payments.push(Payment { date: "2027-03-01".into(), amount: d("5000"), ..Default::default() });
         assert_eq!((item(&inv, date!(2027 - 06 - 10)).open, item(&inv, date!(2027 - 06 - 10)).days), (d("5000.00"), 0));
+        assert_eq!(inv.doc.totals_on(date!(2027 - 06 - 09)).due, d("0.00"), "paid between the releases");
         // While part of the invoice itself is unpaid, it is late since the invoice's own due date.
         inv.doc.payments.clear();
         assert_eq!(item(&inv, date!(2027 - 06 - 10)).due_date.as_deref(), Some("2026-02-09"));

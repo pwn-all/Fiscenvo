@@ -5713,8 +5713,11 @@ async fn issue_for_line(
         invoices::draft_inserted(st, ctx, &draft).await;
         draft
     };
-    let issued =
-        if draft.issued() { draft } else { Box::pin(invoices::issue_loaded(st, ctx, draft, None, None, None)).await? };
+    let issued = if draft.issued() {
+        draft
+    } else {
+        Box::pin(invoices::issue_loaded(st, ctx, draft, None, None, None, None)).await?
+    };
     Ok((t, a, issued))
 }
 

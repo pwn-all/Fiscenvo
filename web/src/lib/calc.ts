@@ -231,6 +231,17 @@ export function computeTotals(
 	};
 }
 
+/** A category's VAT at its rate, as its lines add up to it: a credit note's rounding difference has a row of its own. */
+export function categoryVat(b: Totals['breakdown'][number], rounding?: string): string {
+	return b.category === 'S' && rounding ? fmtCents(round2(parseDec(b.tax) ?? ZERO) - round2(parseDec(rounding) ?? ZERO)) : b.tax;
+}
+
+/** Whether a document's percentages are of its work before retention. The server marks them so; only a credit note of an
+ * invoice issued before that keeps them unmarked, of what the retention left. */
+export function beforeRetention(saved: { kind: string; lines: Line[]; adjustments?: Adjustment[] } | null | undefined): boolean {
+	return saved?.kind !== 'credit_note' || !saved.lines.some((l) => l.retention) || !saved.adjustments?.some((a) => a.percent && !a.before_retention);
+}
+
 /** `amount × pct / 100`, rounded half away from zero to 2 decimals ("" for invalid input). */
 export function percentOf(amount: string | undefined | null, pct: string | number): string {
 	const a = parseDec(amount);

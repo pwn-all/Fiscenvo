@@ -208,7 +208,9 @@ defects-liability period ends) and the VAT treatment:
   e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date
   (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice). Payments settle the invoice itself first, then its
   releases, oldest first: once only released retention is open, the invoice is late (ageing, statements, reminders,
-  *overdue*, cash flow forecast) from the oldest release not settled, never from its original due date.
+  *overdue*, messages to the customer, cash flow forecast) from the oldest release not settled, never from its original
+  due date. A release dated later is not asked for before its day: the invoice's *due*, reminders, statements, portal and
+  payment links leave it out, and the forecast shows it on that day.
 - **`on_release`** (a percentage discount on the document is of the work before retention: 5% of 100,000 with 10,000
   left off is 5,000; documents issued by versions that took it after the retention keep their figures): the tax invoice
   deducts retention separately for each tax category and exemption

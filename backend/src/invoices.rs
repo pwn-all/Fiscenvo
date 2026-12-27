@@ -667,10 +667,17 @@ impl InvoiceInput {
     }
 
     /// A percentage on the document is of the work, retention left off it included.
-    fn discount_before_retention(&mut self) {
+    pub(crate) fn discount_before_retention(&mut self) {
         let retained = self.lines.iter().any(|l| l.retention);
         for a in &mut self.adjustments {
             a.before_retention = retained && a.percent.is_some();
+        }
+    }
+
+    /// A note takes its percentages of what its invoice took them of (`calc::Adjustment::before_retention`).
+    fn percentages_as(&mut self, original: &Self) {
+        if original.adjustments.iter().any(|a| a.percent.is_some() && !a.before_retention) {
+            self.adjustments.iter_mut().for_each(|a| a.before_retention = false);
         }
     }
 
@@ -1068,7 +1075,8 @@ pub struct InvoiceDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_account: Option<String>,
     /// Set on issue of a credit note whose VAT is not 5% of its net to the fils: what it takes of the VAT left on the
-    /// invoices it credits (`credits::settle_vat`), so notes crediting an invoice in parts add up to its VAT.
+    /// invoices it credits (`credits::settle_vat`), or what the buyer that raised it states, so notes crediting an invoice
+    /// in parts add up to its VAT.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited_vat: Option<Decimal>,
 }
@@ -1282,9 +1290,16 @@ impl InvoiceDoc {
         self.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
     }
 
+    /// Its amounts as they stand today: a release of retention dated later is not due yet.
     pub fn totals(&self) -> Totals {
+        self.totals_on(today())
+    }
+
+    /// [`InvoiceDoc::totals`] with the retention released by the end of `day` due.
+    pub fn totals_on(&self, day: Date) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
         if let Some(vat) = self.credited_vat {
+            t.vat_rounding = vat - t.tax_total;
             for b in t.breakdown.iter_mut().filter(|b| b.category == "S") {
                 b.tax = vat;
             }
@@ -1297,10 +1312,10 @@ impl InvoiceDoc {
         t.paid -= self.overpayment_refunds().map(|r| r.amount).sum::<Decimal>();
         t.due = (t.tax_inclusive - t.paid).max(round2(Decimal::ZERO));
         // Retention withheld upfront is not due until released (B151), and never once written off.
-        let unreleased = self.retention_unreleased(&t, Date::MAX);
+        let unreleased = self.retention_unreleased(&t, day);
         if !unreleased.is_zero() {
             t.due = (t.due - unreleased).max(round2(Decimal::ZERO));
-            t.retention_held = self.retention_held(&t, Date::MAX);
+            t.retention_held = self.retention_held(&t, day);
         }
         // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
         if self.deemed {
@@ -1525,7 +1540,7 @@ impl Stored {
         self.issued()
             && self.kind == "invoice"
             && !t.due.is_zero()
-            && self.doc.due_on(t.due, Date::MAX).is_some_and(|d| d < today)
+            && self.doc.due_on(t.due, today).is_some_and(|d| d < today)
     }
 
     pub fn to_json(&self, live_customer: Option<&Customer>) -> Value {
@@ -1597,9 +1612,11 @@ impl Stored {
 
     pub fn summary(&self, customer_name: &str, today: Date) -> Value {
         let t = self.doc.totals();
+        // When what it still asks for fell due, as in statements; the document keeps its own due date.
+        let due = self.doc.due_on(t.due, today).map(|d| d.to_string());
         json!({
             "id": self.id, "kind": self.kind, "status": self.status, "payment_status": self.payment_status(&t),
-            "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
+            "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": due,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
             "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c, "principal_id": self.doc.input.principal_id,
@@ -2809,9 +2826,8 @@ pub(crate) async fn linked_original(
             note.original_issue_date = Some(o.doc.input.issue_date.clone());
             // An invoice in the books gives its value itself (`previous_aed` is for one issued elsewhere).
             note.previous_aed = None;
-            // A note takes its percentages of what its invoice took them of (`Adjustment::before_retention`).
-            if credit && o.doc.input.adjustments.iter().any(|a| a.percent.is_some() && !a.before_retention) {
-                input.adjustments.iter_mut().for_each(|a| a.before_retention = false);
+            if credit {
+                input.percentages_as(&o.doc.input);
             }
             Ok(Some(o))
         }
@@ -3004,15 +3020,37 @@ pub async fn issue(
 /// The approval threshold and the final write both use the same draft.
 pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: IssueIn) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    let draft = load_any(st, ctx, id, true).await?;
+    let mut draft = load_any(st, ctx, id, true).await?;
     if v::version(&req.updated_at)?.is_some_and(|version| version != draft.updated_at) {
         return Err(changed());
+    }
+    // The rules look at the amount issuing comes to, whatever the draft was saved with.
+    let mut seen = None;
+    if !draft.issued() && draft.kind != "self_billed" {
+        reprice(st, ctx, &mut draft, false).await?;
+        credits::preview(st, ctx, &mut draft).await?;
+        seen = Some(draft.doc.totals().tax_inclusive_aed);
     }
     let reason = req.credit_override_reason.as_deref();
     if crate::approvals::gate_invoice(st, ctx, &draft, reason).await? {
         return Ok(draft);
     }
-    Box::pin(issue_loaded(st, ctx, draft, None, reason, None)).await
+    Box::pin(issue_loaded(st, ctx, draft, None, reason, None, seen)).await
+}
+
+/// A draft's figures as issuing makes them, and the issued invoice it corrects: nothing frozen in it counts, a percentage
+/// is of the work before retention (or of what the original took it of), and the result is checked as on entry.
+async fn reprice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, issuing: bool) -> AppResult<Option<Stored>> {
+    s.doc.credited_vat = None;
+    s.doc.input.discount_before_retention();
+    if s.doc.input.credit() {
+        credits::resolve_number(st, ctx, &mut s.doc.input).await?;
+    }
+    let original = linked_original(st, ctx, &mut s.doc.input, issuing).await?;
+    if s.doc.input.adjustments.iter().any(|a| a.before_retention) {
+        validate(&s.doc.input)?;
+    }
+    Ok(original)
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
@@ -3088,10 +3126,11 @@ pub async fn issue_with(
     if approved.is_some_and(|v| v != rfc3339(draft.updated_at)) {
         return Err(changed());
     }
-    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None)).await
+    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None, None)).await
 }
 
-/// Issue the version the caller checked. The conditional update rejects an intervening edit.
+/// Issue the version the caller checked. The conditional update rejects an intervening edit. `seen`: the AED total the
+/// approval rules let through (an `approval` keeps its own).
 pub(crate) async fn issue_loaded(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3099,6 +3138,7 @@ pub(crate) async fn issue_loaded(
     number: Option<&str>,
     credit_override_reason: Option<&str>,
     approval: Option<&mut crate::approvals::Request>,
+    seen: Option<Decimal>,
 ) -> AppResult<Stored> {
     let id = s.id;
     if s.issued() {
@@ -3121,7 +3161,6 @@ pub(crate) async fn issue_loaded(
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
     crate::sanctions::hold_customer(st, ctx, customer.id).await?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
-    s.doc.input.discount_before_retention(); // a draft saved before it was kept (a note: `linked_original`)
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
     // The accounts and dimensions it posts to, as they stand now: the document keeps them (B115, B116).
     line_accounts(st, ctx, &mut s.doc.input, &customer, false).await?;
@@ -3144,10 +3183,7 @@ pub(crate) async fn issue_loaded(
     // A self-billed credit note corrects a self-billed invoice of the same supplier, and books against its purchase.
     let credit = s.doc.input.credit();
     let self_billed = s.kind == "self_billed";
-    if credit {
-        credits::resolve_number(st, ctx, &mut s.doc.input).await?;
-    }
-    let linked = linked_original(st, ctx, &mut s.doc.input, true).await?;
+    let linked = reprice(st, ctx, &mut s, true).await?;
     let original = linked.as_ref().map(|o| o.id);
     let mut inherited_b2c = None;
     let mut inherited_deemed = None;
@@ -3335,6 +3371,20 @@ pub(crate) async fn issue_loaded(
     // Retention it releases: within what is held (those invoices locked); where its retention waits (B151).
     credits::check(&mut tx, ctx, &mut s).await?;
     crate::retention::check_invoice(st, ctx, &mut tx, &mut s).await?;
+    // A note issued meanwhile can leave this one a fils more VAT: never more than the approval rules looked at.
+    let amount = s.doc.totals().tax_inclusive_aed;
+    if let Some(a) = &approval {
+        if amount > a.doc.amount_aed {
+            return Err(AppError::conflict(
+                "amount_changed",
+                format!("It now comes to AED {amount}, more than was submitted: submit it for approval again"),
+            ));
+        }
+    } else if seen.is_some_and(|x| amount > x)
+        && crate::approvals::needed(st, ctx, if credit { "credit_note" } else { "invoice" }, amount).await?
+    {
+        return Err(changed());
+    }
     // The tax invoices of the advances it deducts, which its e-invoice references (MoF guidelines App. 5 §17.1).
     s.doc.advances.clear();
     if s.kind == "invoice" {
@@ -3953,6 +4003,16 @@ pub async fn received_sale(
         ..Default::default()
     };
     doc.freeze_posting_dates();
+    // The VAT the buyer states, its rounding included: its notes crediting a sale in parts add up to the sale's VAT.
+    let (own, stated) = (doc.totals(), round2(p.tax));
+    if credit
+        && stated >= Decimal::ZERO
+        && stated != own.tax_total
+        && (stated - own.tax_total).abs() <= credits::ROUNDING
+        && own.breakdown.iter().any(|b| b.category == "S")
+    {
+        doc.credited_vat = Some(stated);
+    }
     let t = doc.totals();
     // The operator may supply a missing rate, but never override contradictory AED amounts.
     if !crate::inbound::matches_aed(p, doc.fx(), p.exchange_rate.is_some()) {
@@ -4208,6 +4268,7 @@ async fn note_draft(
     let mut input = note_input(&orig, debit, lines, reason_code, reason);
     let kind = input.kind.clone();
     normalize(&mut input);
+    input.percentages_as(&orig.doc.input);
     validate(&input)?;
     need_assets(ctx, &input)?;
     let new_id = Uuid::now_v7();

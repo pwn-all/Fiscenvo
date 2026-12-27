@@ -4,7 +4,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { isEdit } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
-	import { deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
+	import { beforeRetention, deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
@@ -266,12 +266,13 @@
 	const withheld = $derived(fmtCents(retained.reduce((s, p) => s + p.cents, 0n)));
 	// Left off the tax invoice: its lines, as the server will make them, are in the totals.
 	const retentionLines = $derived(
-		mode === 'invoice' && inv.retention?.vat === 'on_release'
+		(mode === 'invoice' || mode === 'template') && inv.retention?.vat === 'on_release'
 			? retained.map((p) => ({ description: '', item_type: 'S' as const, quantity: '-1', unit_code: 'C62', unit_price: fmtCents(p.cents), tax_category: p.category, exemption_code: p.exemption_code, retention: true }))
 			: []
 	);
 	// A percentage is of the work before retention, as the server sets it on saving; a credit note takes it as its invoice did.
-	const discounts = $derived((inv.adjustments ?? []).map((a) => (mode === 'invoice' ? { ...a, before_retention: true } : a)));
+	const ofWork = untrack(() => beforeRetention(invoice));
+	const discounts = $derived((inv.adjustments ?? []).map((a) => ({ ...a, before_retention: ofWork })));
 	const totals = $derived(computeTotals([...inv.lines, ...retentionLines], [], inv.exchange_rate, inv.currency, adjustable ? discounts : []));
 	function setRetention(on: boolean) {
 		inv.retention = on ? { percent: '10', vat: 'upfront', schedule: [] } : undefined;
@@ -1465,7 +1466,7 @@
 				<div class="row between"><span class="muted">{t('tot.vat')}</span><span class="num">{money(totals.tax_total, inv.currency)}</span></div>
 				<hr class="divider detail" style="margin: 4px 0" />
 				<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
-				{#if mode === 'invoice' && inv.retention && Number(withheld) > 0}
+				{#if (mode === 'invoice' || mode === 'template') && inv.retention && Number(withheld) > 0}
 					{#if inv.retention.vat === 'upfront'}
 						<!-- Amounts of calc.ts carry exactly two decimals: their digits are cents. -->
 						<div class="row between small"><span class="muted">{t('ret.held_row')}</span><span class="num">{money(`-${withheld}`, inv.currency)}</span></div>

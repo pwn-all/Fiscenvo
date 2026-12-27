@@ -955,7 +955,7 @@ fn dated_settlements<'a>(
 }
 
 pub(crate) fn invoice_values(s: &Stored, rules_from: Option<Date>) -> Vec<AmountsAed> {
-    let t = s.doc.totals();
+    let t = s.doc.totals_on(Date::MAX); // the rounding of what is settled never depends on the day it is read
     dated_settlements(
         s.doc
             .payments

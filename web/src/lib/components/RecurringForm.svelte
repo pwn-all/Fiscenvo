@@ -98,6 +98,7 @@
 			<input type="checkbox" bind:checked={s.auto_issue} onchange={() => (s.auto_send &&= s.auto_issue)} />
 			<span class="stack tiny"><span>{t('rec.auto_issue')}</span><span class="hint">{t('rec.auto_issue_hint')}</span></span>
 		</label>
+		{#if errors.auto_issue}<p class="err" role="alert">{tc('v', errors.auto_issue)}</p>{/if}
 		<label class="check">
 			<input type="checkbox" bind:checked={s.auto_send} disabled={!s.auto_issue} />
 			<span class="stack tiny"><span>{t('rec.auto_send')}</span><span class="hint">{t('rec.auto_send_hint')}</span></span>

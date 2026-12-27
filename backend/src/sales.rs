@@ -954,6 +954,24 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
     json
 }
 
+/// The company as the page of its document shows it, `kind` a link's snapshot kind: never its owner's identity document,
+/// Corporate Tax number, tax agent or settings, nor its bank where nothing is paid (a delivery note, a deemed supply).
+fn seller_shown(kind: &str, doc: &Value, mut seller: Value) -> Value {
+    let priced = kind != "delivery_note";
+    let deemed = doc["transaction_flags"].as_str().is_some_and(|f| f.as_bytes().get(1) == Some(&b'1'));
+    if let Some(o) = seller.as_object_mut() {
+        o.retain(|k, _| match k.as_str() {
+            "legal_name" | "legal_name_ar" | "trade_name" | "address" | "trn" | "phone" | "email" | "brand_color" => {
+                true
+            }
+            "vat_registered" | "dirham_sign" | "amount_in_words" | "invoice_footer" => priced,
+            "bank" => priced && !deemed,
+            _ => false,
+        });
+    }
+    seller
+}
+
 async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<DocView> {
     match kind {
         DocKind::Invoice => {
@@ -977,7 +995,8 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 currency: s.doc.input.currency.clone(),
                 total: t.tax_inclusive,
                 balance: (s.kind == "invoice").then_some(t.due),
-                date: s.doc.input.due_date.clone(),
+                // When what is still asked for fell due: released retention from its release.
+                date: s.doc.due_on(t.due, invoices::today()).map(|d| d.to_string()),
                 pay_url: print.pay_url.clone(),
                 print,
                 credit: s.kind == "credit_note",
@@ -1073,7 +1092,8 @@ fn share_url(st: &AppState, id: Uuid, key: &[u8; 32]) -> String {
 async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResult<ShareOut> {
     let kind = if doc.print.proforma { "proforma" } else { doc.kind.as_str() };
     let snapshot = json!({
-        "v": 1, "kind": doc.kind.as_str(), "doc": doc.json, "seller": doc.seller,
+        "v": 1, "kind": doc.kind.as_str(), "doc": doc.json,
+        "seller": seller_shown(doc.kind.as_str(), &doc.json, json!(doc.seller)),
         "logo": company_logo(st, ctx).await?, "pay_url": doc.pay_url, "created_at": now(),
         "proforma": doc.print.proforma,
     });
@@ -1142,8 +1162,8 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
     })
 }
 
-/// Live links whose snapshot was made before it held only what its page shows (`for_customer`): the same snapshot, the
-/// rest taken out, under the same key. Once per link.
+/// Live links whose snapshot was made before it held only what its page shows (`for_customer`, `seller_shown`): the same
+/// snapshot, the rest taken out, under the same key. Once per link; until then nobody gets it (`public_share`).
 async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     let rows = sqlx::query(
         "SELECT id, nonce, blob, key_enc FROM shares WHERE company_id = $1 AND trim_snapshot AND revoked_at IS NULL \
@@ -1154,14 +1174,19 @@ async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     .await?;
     for r in rows {
         let (id, old): (Uuid, Vec<u8>) = (r.get("id"), r.get("nonce"));
-        let key =
-            crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &r.get::<Vec<u8>, _>("key_enc"))?;
         let aad = format!("share:{id}");
+        let sealed = r.get::<Vec<u8>, _>("key_enc");
+        let Ok(key) = crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &sealed) else {
+            tracing::warn!("the key of share {id} does not open");
+            continue;
+        };
         let plain = open_share(&key, &old, aad.as_bytes(), r.get("blob"));
         let Some(mut snapshot) = plain.and_then(|p| serde_json::from_slice::<Value>(&p).ok()) else {
             tracing::warn!("share {id} does not open with its key");
             continue;
         };
+        let kind = snapshot["kind"].as_str().unwrap_or_default().to_string();
+        snapshot["seller"] = seller_shown(&kind, &snapshot["doc"], snapshot["seller"].clone());
         if snapshot["doc"].is_object() {
             snapshot["doc"] = for_customer(snapshot["doc"].take());
         }
@@ -1297,14 +1322,20 @@ async fn revoke_share(
 /// unreadable, so this needs no authentication.
 async fn public_share(State(st): State<AppState>, meta: ReqMeta, Path(id): Path<Uuid>) -> AppResult<Response> {
     st.guard.hit(&format!("share:{}", meta.ip), 120, 3600).await?;
-    let r = sqlx::query("SELECT doc_kind, nonce, blob, expires_at, revoked_at FROM shares WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(AppError::not_found)?;
+    let r =
+        sqlx::query("SELECT doc_kind, nonce, blob, expires_at, revoked_at, trim_snapshot FROM shares WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
     let expires: OffsetDateTime = r.get("expires_at");
     if r.get::<Option<OffsetDateTime>, _>("revoked_at").is_some() || expires <= OffsetDateTime::now_utc() {
         return Err(AppError::new(StatusCode::GONE, "share_gone", "This link has expired or was revoked"));
+    }
+    // Its snapshot may hold more than the page shows; only the company's key can take that out (`trim_shares`).
+    if r.get("trim_snapshot") {
+        let message = "This link is being updated. Try again later or ask the sender to share the document again";
+        return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "share_updating", message));
     }
     sqlx::query("UPDATE shares SET views = views + 1, last_viewed_at = now() WHERE id = $1")
         .bind(id)
@@ -1966,6 +1997,16 @@ fn summary_month(input: &mut InvoiceInput, day: Date) {
     }
 }
 
+/// Whether a run of a continuous supply's schedule bills a period of more than one calendar month, which a summary tax
+/// invoice cannot cover (Executive Regulation Art. 59(6)). A monthly schedule shows it in its first run, a weekly one
+/// within ten.
+fn crosses_months(d: &RecurringData) -> bool {
+    let runs = upcoming(d, next_after(d, None, 0), 0, 12);
+    runs.iter()
+        .filter_map(|r| v::parse_date(r))
+        .any(|from| period_end(d, from).is_none_or(|to| (to.year(), to.month()) != (from.year(), from.month())))
+}
+
 async fn checked_recurring(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2045,6 +2086,16 @@ async fn checked_recurring(
     }
     if let Some(start) = v::parse_date(&d.start_date) {
         summary_month(&mut d.template, start);
+    }
+    if d.template.flag(crate::pint_ae::FLAG_SUMMARY)
+        && d.template.flag(crate::pint_ae::FLAG_CONTINUOUS)
+        && crosses_months(&d)
+    {
+        return Err(AppError::field("frequency", "not_same_month"));
+    }
+    // The exclusion of an import (MD 243/2025 Art. 4(1)(i)) rests on each consignment's own clearance (`run_once`).
+    if d.auto_issue && d.template.einvoice_excluded.as_deref() == Some("import_agent") {
+        return Err(AppError::field("auto_issue", "customs_per_supply"));
     }
     invoices::normalize(&mut d.template);
     invoices::validate(&d.template)?;
@@ -2307,7 +2358,8 @@ async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, kind:
 
 fn recurring_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<RecurringRow> {
     let id: Uuid = r.get("id");
-    let data: RecurringData = open_doc(&ctx.dek, "recurring", id, &r.get::<Vec<u8>, _>("data"))?;
+    let mut data: RecurringData = open_doc(&ctx.dek, "recurring", id, &r.get::<Vec<u8>, _>("data"))?;
+    data.template.discount_before_retention(); // as each run makes its invoice, whenever the template was saved
     Ok(RecurringRow {
         id,
         kind: r.get("kind"),
@@ -2841,8 +2893,13 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                 input.supply_date = Some(date.to_string());
                 summary_month(&mut input, date);
             }
-            // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
+            // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration and clearance, a
+            // tax-free tag.
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
+            (input.customs_cleared_on, input.customs_value_aed) = (None, None);
+            if input.einvoice_excluded.as_deref() == Some("import_agent") {
+                input.exclusion_evidence = None; // the draft waits for this consignment's own
+            }
             input.issue_date_reason = None; // why one document kept another date
             input.due_date = Some(due_from(date).to_string());
             // A continuous supply's invoice states the period it bills and how often (IBT-008, B106).
@@ -3578,7 +3635,7 @@ async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) ->
     let mut by: BTreeMap<Uuid, Vec<Reached>> = BTreeMap::new();
     for s in all.iter().filter(|s| s.kind == "invoice" && s.issued()) {
         let open = s.doc.totals().due;
-        let (Some(due), Some(customer)) = (s.doc.due_on(open, Date::MAX), s.doc.input.customer_id) else {
+        let (Some(due), Some(customer)) = (s.doc.due_on(open, today), s.doc.input.customer_id) else {
             continue;
         };
         if open <= Decimal::ZERO || s.doc.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
@@ -4126,6 +4183,62 @@ mod tests {
         );
     }
 
+    /// The page of a link shows the seller's name, contacts and how to pay it: nothing else of its profile is in the link.
+    #[test]
+    fn customers_never_see_the_rest_of_the_company_profile() {
+        let x = || Some("secret".to_string());
+        let profile = crate::company::CompanyProfile {
+            legal_name: "Falcon Trading".into(),
+            legal_name_ar: Some("فالكون".into()),
+            trade_name: Some("Falcon".into()),
+            legal_id_type: "PAS".into(),
+            legal_id: "secret".into(),
+            legal_id_authority: x(),
+            passport_country: x(),
+            licence_expiry: x(),
+            vat_registered: true,
+            vat_expected_on: x(),
+            trn: Some("100123456700003".into()),
+            tin: x(),
+            ct_trn: x(),
+            lei: x(),
+            duns: x(),
+            phone: Some("+97141234567".into()),
+            email: Some("billing@falcon.ae".into()),
+            website: x(),
+            invoice_prefix: "secret".into(),
+            bank: Some(crate::company::Bank { iban: Some("AE07".into()), ..Default::default() }),
+            invoice_footer: Some("Thank you".into()),
+            brand_color: Some("#0e7c66".into()),
+            tax_agency_name: x(),
+            tan: x(),
+            tax_agent_name: x(),
+            taan: x(),
+            designated_zone: x(),
+            dirham_sign: true,
+            amount_in_words: true,
+            ..Default::default()
+        };
+        let shown = |kind: &str, flags: &str| {
+            let seller = seller_shown(kind, &json!({ "transaction_flags": flags }), json!(profile));
+            assert!(!seller.to_string().contains("secret"), "{kind}: {seller}");
+            assert_eq!(seller["trn"], "100123456700003");
+            seller.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+        };
+        let contacts = ["address", "brand_color", "email", "legal_name", "legal_name_ar", "phone", "trade_name", "trn"];
+        let priced = ["amount_in_words", "dirham_sign", "invoice_footer", "vat_registered"];
+        let sorted = |mut keys: Vec<String>| {
+            keys.sort();
+            keys
+        };
+        let of = |sets: &[&[&str]]| sorted(sets.concat().iter().map(|k| k.to_string()).collect());
+        for kind in ["invoice", "quote", "sales_order"] {
+            assert_eq!(sorted(shown(kind, "00000000")), of(&[&contacts, &priced, &["bank"]]), "{kind}");
+        }
+        assert_eq!(sorted(shown("invoice", "01000000")), of(&[&contacts, &priced]), "nobody pays a deemed supply");
+        assert_eq!(sorted(shown("delivery_note", "")), of(&[&contacts]));
+    }
+
     fn schedule(freq: &str, start: &str) -> RecurringData {
         RecurringData { frequency: freq.into(), start_date: start.into(), ..Default::default() }
     }
@@ -4163,6 +4276,23 @@ mod tests {
         assert_eq!(next_after(&w, Some(date!(2026 - 12 - 28)), 1), Some(date!(2027 - 01 - 04)));
         let y = schedule("yearly", "2024-02-29");
         assert_eq!(next_after(&y, Some(date!(2024 - 02 - 29)), 1), Some(date!(2025 - 02 - 28)));
+    }
+
+    /// A continuous supply billed by summary invoices: each run's period is within one calendar month, or the schedule
+    /// would stop at the first that is not.
+    #[test]
+    fn a_continuous_summary_schedule_stays_within_months() {
+        let runs = |freq: &str, start: &str, max_runs: Option<u32>| {
+            crosses_months(&RecurringData { max_runs, ..schedule(freq, start) })
+        };
+        assert!(runs("weekly", "2026-12-24", None), "31 December to 6 January");
+        assert!(!runs("weekly", "2026-12-24", Some(1)), "24 to 30 December only");
+        assert!(runs("weekly", "2027-02-01", None), "February 2027 is four weeks, March is not");
+        assert!(!runs("weekly", "2027-02-01", Some(8)), "the last ends on 28 March");
+        assert!(runs("weekly", "2028-02-01", Some(5)), "29 February to 6 March");
+        assert!(!runs("weekly", "2028-02-01", Some(4)));
+        assert!(!runs("monthly", "2027-01-01", None));
+        assert!(runs("monthly", "2027-01-15", None) && runs("quarterly", "2027-01-01", None));
     }
 
     #[test]

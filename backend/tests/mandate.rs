@@ -573,7 +573,34 @@ async fn exclusions_require_evidence_and_respect_customs_limits() {
     assert!(issued["einvoice_due"].is_null());
     body["customs_cleared_on"] = json!("2027-07-01");
     body["issue_date"] = json!("2027-07-01");
-    assert_eq!(refused(&mut b, body).await["einvoice_excluded"], "expired");
+    assert_eq!(refused(&mut b, body.clone()).await["einvoice_excluded"], "expired");
+
+    // A schedule repeats the sale, never the clearance of an earlier consignment: its drafts wait for their own.
+    let start = (time::OffsetDateTime::now_utc() + time::Duration::hours(4)).date().to_string();
+    body["customs_cleared_on"] = json!("2027-06-30");
+    let mut schedule = json!({ "template": body, "frequency": "weekly", "start_date": start, "max_runs": 1,
+                               "auto_issue": true });
+    let (code, err) = b.call("POST", &format!("{a}/recurring"), Some(schedule.clone())).await;
+    assert_eq!(
+        (code, err["fields"]["auto_issue"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("customs_per_supply"))
+    );
+    schedule["auto_issue"] = json!(false);
+    let r = b.ok("POST", &format!("{a}/recurring"), Some(schedule)).await;
+    b.ok("POST", &format!("{a}/automation/run"), None).await;
+    let detail = b.ok("GET", &format!("{a}/recurring/{}", r["id"].as_str().unwrap()), None).await;
+    let run = format!("{a}/invoices/{}", detail["history"][0]["invoice_id"].as_str().unwrap());
+    let made = b.ok("GET", &run, None).await;
+    assert_eq!(made["einvoice_excluded"], "import_agent");
+    for fact in ["customs_cleared_on", "customs_value_aed", "exclusion_evidence"] {
+        assert!(made[fact].is_null(), "{fact}: {made}");
+    }
+    let (code, err) = b.call("POST", &format!("{run}/issue"), None).await;
+    assert_eq!(
+        (code, err["fields"]["exclusion_evidence"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
 
     let profile = format!("{a}/einvoicing/profile");
     let mut claim = json!({"non_taxable_from":"2026-12-27"});

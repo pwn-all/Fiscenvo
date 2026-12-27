@@ -618,7 +618,8 @@ is used. A frequency sits in the invoice period, so it needs the dates (ibr-co-1
 contract takes, on issue, the contract's title as its reference and its value when in the invoice's currency
 (docs/CRM.md), unless the draft names one. A recurring schedule of a continuous supply gives each invoice the
 period from its run to the day before the next and the frequency of the schedule (weekly `WKY`, monthly `MTH`, every
-3 months `QTR`, 6 `HYR`, 12 or yearly `YRL`; other intervals none). The period stays as entered for VAT: the date of
+3 months `QTR`, 6 `HYR`, 12 or yearly `YRL`; other intervals none). When it is a summary invoice too, each period must
+fall within one calendar month. The period stays as entered for VAT: the date of
 supply of a continuous supply is still the earliest of its invoice, payment or due date (Decree-Law Art. 26).
 
 **Summary tax invoice** (flag 4): it covers the supplies to one person in one calendar month (the PINT AE
@@ -672,8 +673,16 @@ order, while credit is left.
 fils more or less than the invoice's VAT. On issue each credit note keeps 5% of its net unless the VAT then left on the
 invoices would be more than a fils away from 5% of the net left; the note that credits the rest of the net takes the VAT
 that is left (`credited_vat`): 2 × 10.50 with VAT 1.05 is credited as 0.53 and 0.52, and nothing stays open. The
-difference stays within the 0.02 PINT AE accepts (aligned-ibrp-s-09). In another currency each note's VAT in AED is its
-own VAT at the invoice's rate. A credit note the customer raises keeps its figures.
+difference stays within the 0.02 PINT AE accepts (aligned-ibrp-s-09). The lines keep their 5% (BTAE-08), and the document
+prints the difference as *VAT rounding difference* (`totals.vat_rounding`) between the category's VAT and the total.
+
+In another currency each note's VAT in AED (IBT-111) is its own VAT at the invoice's rate (Decree-Law Art. 69), and the VAT
+on the difference it states (Executive Regulation Art. 60(1)(e)) is the same amount. So the notes of one invoice can add
+up to slightly more or less than its VAT in AED: USD 1.00 of VAT at 3.6725 is AED 3.67, two notes of USD 0.50 are AED 1.84
+each. The books and the VAT return take what each document states, and the difference stays in output VAT.
+
+A credit note the customer raises under self-billing keeps the VAT it states, up to 0.02 from 5% of its net; a larger
+difference, or totals that do not add up, are refused (`409 totals_differ`).
 
 When issuing a credit note, the invoice ID determines the number and date printed on the note.
 If a request supplies just the number and date, an issued invoice of that customer with that number
@@ -1246,7 +1255,8 @@ or `import_agent`. There is no general override for (j). For (g)–(i), give the
 (`exclusion_evidence`) and confirm the conditions applied on the supply date. The automatic (h) choice
 uses the natural person's profile declaration. Board work excludes separate consulting. For (i) give
 `customs_value_aed` and `customs_cleared_on` for the goods, including when invoicing only the agent's fee.
-The clearance date controls the cut-off, even for an invoice dated later.
+The clearance date controls the cut-off, even for an invoice dated later. A recurring schedule never repeats these facts:
+each of its drafts needs the clearance of its own consignment ([SALES.md](SALES.md#recurring-invoices)).
 
 [MD 269/2026](https://mof.gov.ae/wp-content/uploads/2026/12/Ministerial-Decision-No.-269-of-2026-amending-MD-No.-243-of-2025-En.pdf)
 Art. 4 takes effect on Official Gazette publication. Confirm publication before applying the exclusion.

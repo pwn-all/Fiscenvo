@@ -153,7 +153,7 @@ fn days_late(all: &[invoices::Stored], today: Date) -> HashMap<Uuid, i64> {
     for s in all.iter().filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none()) {
         let t = s.doc.totals();
         // The last fils: retention released since the invoice was due is not paid late against the invoice's own date.
-        let (Some(c), Some(due)) = (s.doc.input.customer_id, s.doc.due_on(Decimal::new(1, 2), Date::MAX)) else {
+        let (Some(c), Some(due)) = (s.doc.input.customer_id, s.doc.due_on(Decimal::new(1, 2), today)) else {
             continue;
         };
         let paid = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).max();
@@ -163,6 +163,24 @@ fn days_late(all: &[invoices::Stored], today: Date) -> HashMap<Uuid, i64> {
         }
     }
     sums.into_iter().map(|(c, (days, n))| (c, days / n)).collect()
+}
+
+/// What an invoice asks for and since when: what is due today, then each release of its retention on its later day.
+pub(crate) fn asked(s: &invoices::Stored, today: Date) -> Vec<(Option<Date>, Decimal)> {
+    let due = s.doc.totals_on(today).due;
+    let mut out = vec![(s.doc.due_on(due, today), due)];
+    let releases = s.doc.retention_events.iter().filter(|e| e.kind == "release");
+    let mut later: Vec<Date> = releases.filter_map(|e| v::parse_date(&e.date)).filter(|d| *d > today).collect();
+    later.sort();
+    later.dedup();
+    let mut before = due;
+    for day in later {
+        let due = s.doc.totals_on(day).due;
+        out.push((Some(day), due - before));
+        before = due;
+    }
+    out.retain(|(_, amount)| !amount.is_zero());
+    out
 }
 
 /// The same cash accounts as the cash-flow statement. Recorded future payments
@@ -208,21 +226,18 @@ async fn flows(
         let all = books.invoices();
         let late = if q.delay { days_late(all, today) } else { HashMap::new() };
         for s in all.iter().filter(|s| s.issued() && ["invoice", "credit_note"].contains(&s.kind.as_str())) {
-            let t = s.doc.totals();
-            if t.due.is_zero() {
-                continue;
-            }
             let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-            let due = s.doc.due_on(t.due, Date::MAX);
             let lateness = s.doc.input.customer_id.and_then(|c| late.get(&c)).copied().unwrap_or(0);
             let who = s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
-            out.push(Flow {
-                date: at(s.id, due, lateness),
-                amount: sign * round2(t.due * s.doc.fx()),
-                source: "receivable",
-                label: format!("{} {who}", s.number.clone().unwrap_or_default()),
-                id: Some(s.id),
-            });
+            for (due, amount) in asked(s, today) {
+                out.push(Flow {
+                    date: at(s.id, due, lateness),
+                    amount: sign * round2(amount * s.doc.fx()),
+                    source: "receivable",
+                    label: format!("{} {who}", s.number.clone().unwrap_or_default()),
+                    id: Some(s.id),
+                });
+            }
         }
     }
     if ctx.reaches(crate::access::Area::Purchases, false) {

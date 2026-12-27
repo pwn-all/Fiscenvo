@@ -150,8 +150,8 @@ export type Snapshot = {
 export type PayslipSnapshot = { v: number; kind: 'payslip'; title: string; intro: string[]; rows: [string, string][]; created_at: string };
 
 export class ShareError extends Error {
-	code: 'gone' | 'bad';
-	constructor(code: 'gone' | 'bad') {
+	code: 'gone' | 'updating' | 'bad';
+	constructor(code: 'gone' | 'updating' | 'bad') {
 		super(code);
 		this.code = code;
 	}
@@ -166,6 +166,7 @@ export function b64uDecode(s: string): Uint8Array<ArrayBuffer> {
 export async function openShare(id: string, key: string): Promise<Snapshot> {
 	const res = await fetch(`/api/share/${encodeURIComponent(id)}`, { credentials: 'omit' });
 	if (res.status === 404 || res.status === 410) throw new ShareError('gone');
+	if (res.status === 503) throw new ShareError('updating');
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 	const body = (await res.json()) as { nonce: string; data: string };
 	try {
