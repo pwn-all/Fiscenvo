@@ -2107,9 +2107,10 @@ async fn an_unregistered_company_books_input_vat_as_cost() {
     let (cost, claimed) = ((Decimal::from(1050), Decimal::ZERO), (Decimal::from(1000), Decimal::from(50)));
     let at = |e: &Value| format!("{base}/expenses/{}", e["id"].as_str().unwrap());
     chairs["recoverable_percent"] = json!("100");
-    let mut chairs = b.ok("PUT", &at(&chairs), Some(chairs)).await;
-    assert_eq!((num(&chairs["recoverable_percent"]), tax(&mut b).await), (Decimal::ZERO, cost));
-    chairs["recoverable_percent"] = json!("100");
+    let (status, err) = b.call("PUT", &at(&chairs), Some(chairs.clone())).await;
+    let refused = (status, err["fields"]["recoverable_percent"].as_str());
+    assert_eq!(refused, (StatusCode::UNPROCESSABLE_ENTITY, Some("vat_date_needed")), "{err}");
+    assert_eq!(tax(&mut b).await, cost);
     let done = b.ok("POST", &format!("{}/reverse", at(&chairs)), Some(json!({ "replacement": chairs }))).await;
     assert_eq!(tax(&mut b).await, cost);
     b.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;

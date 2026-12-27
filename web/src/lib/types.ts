@@ -624,6 +624,8 @@ export type Invoice = InvoiceInput & {
 	issued_at?: string;
 	/** Retention released or written off, and what it withholds and still holds (upfront). */
 	retention_events?: RetentionEvent[];
+	/** What it asks for on each later day a release of retention falls due (`directdebits.ts` `dueOn`). */
+	due_later?: Record<string, string>;
 	retention_totals?: { withheld: string; held: string; releasable?: boolean };
 	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
 	write_offs?: WriteOff[];

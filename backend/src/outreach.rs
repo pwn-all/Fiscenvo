@@ -2276,7 +2276,7 @@ async fn facts(
             continue;
         }
         // A payment link for an overdue invoice, when online payments are set up (best effort).
-        if links && c.goal == "collect_overdue" && s.doc.online_payment.as_ref().is_none_or(|p| !p.active) {
+        if links && c.goal == "collect_overdue" && s.doc.online_payment.as_ref().is_none_or(|p| !p.asks(t.due)) {
             if let Ok(updated) = crate::payments::create_for(st, ctx, s.id).await {
                 s = updated;
             }
@@ -2286,7 +2286,7 @@ async fn facts(
             "number": s.number, "issue_date": s.doc.input.issue_date,
             "due_date": s.doc.due_on(t.due, today).map(|d| d.to_string()),
             "currency": s.doc.input.currency, "amount_due": t.due.to_string(), "overdue": s.overdue(&t, today),
-            "payment_link": s.doc.online_payment.as_ref().filter(|p| p.active).map(|p| p.url.clone()),
+            "payment_link": s.doc.online_payment.as_ref().filter(|p| p.asks(t.due)).map(|p| p.url.clone()),
         }));
     }
     Ok(json!({

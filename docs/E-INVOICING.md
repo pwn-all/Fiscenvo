@@ -683,7 +683,8 @@ on the difference it states (Executive Regulation Art. 60(1)(e)) is the same amo
 up to slightly more or less than its VAT in AED: USD 1.00 of VAT at 3.6725 is AED 3.67, two notes of USD 0.50 are AED 1.84
 each. The books and the VAT return take what each document states, and the difference stays in output VAT.
 
-A credit note the customer raises under self-billing keeps the VAT it states, up to 0.02 from 5% of its net; a larger
+A credit note the customer raises under self-billing keeps the VAT it states, up to 0.02 from 5% of its net (and as much
+beyond the VAT its invoice has left: it stays a credit); a larger
 difference, or totals that do not add up, are refused (`409 totals_differ`).
 
 When issuing a credit note, the invoice ID determines the number and date printed on the note.

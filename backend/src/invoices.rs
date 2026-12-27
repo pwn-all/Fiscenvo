@@ -3,7 +3,7 @@
 
 pub(crate) mod credits;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -1285,6 +1285,19 @@ impl InvoiceDoc {
         self.totals_on(today())
     }
 
+    /// What it asks for on the day money dated `day` arrives, never less than today: a release of retention dated later
+    /// may be paid on its day.
+    pub fn due_by(&self, day: Date) -> Decimal {
+        self.totals_on(day.max(today())).due
+    }
+
+    /// Each later release of its retention: its day → what it asks for then.
+    fn due_later(&self) -> BTreeMap<String, Decimal> {
+        let releases = self.retention_events.iter().filter(|e| e.kind == "release");
+        let days = releases.filter_map(|e| v::parse_date(&e.date)).filter(|d| *d > today());
+        days.map(|d| (d.to_string(), self.totals_on(d).due)).collect()
+    }
+
     /// [`InvoiceDoc::totals`] with the retention released by the end of `day` due.
     pub fn totals_on(&self, day: Date) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
@@ -1304,7 +1317,12 @@ impl InvoiceDoc {
         // Retention withheld upfront is not due until released (B151), and never once written off.
         let unreleased = self.retention_unreleased(&t, day);
         if !unreleased.is_zero() {
-            t.due = (t.due - unreleased).max(round2(Decimal::ZERO));
+            // Money dated after `day` settles the releases dated after it first, not what is asked for by then.
+            let later = |date: &str| v::parse_date(date).is_some_and(|d| d > day);
+            let coming: Decimal = self.payments.iter().filter(|p| later(&p.date)).map(|p| p.amount).sum();
+            let releases = self.retention_events.iter().filter(|e| e.kind == "release" && later(&e.date));
+            let coming = coming.min(releases.map(|e| e.amount).sum()).max(Decimal::ZERO);
+            t.due = (t.due - unreleased + coming).max(round2(Decimal::ZERO));
             t.retention_held = self.retention_held(&t, day);
         }
         // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
@@ -1586,6 +1604,10 @@ impl Stored {
         }
         if goods_export(self) {
             obj.insert("export_deadline".into(), json!(export_deadline(self).map(|d| d.to_string())));
+        }
+        let later = self.doc.due_later();
+        if self.issued() && !later.is_empty() {
+            obj.insert("due_later".into(), json!(later));
         }
         // Retention withheld (B151), and upfront what is still held; on release, `GET /reports/retention` has the rest.
         let withheld = self.doc.input.retention_withheld(&totals);
@@ -4482,9 +4504,11 @@ async fn record_payment_to(
     }
     // A credit note's refunds waiting for their payment provider hold part of its credit; a payment may also bring
     // back what was written off as a bad debt.
-    let due = s.doc.totals().due - crate::payments::held_by_refunds(st, ctx, &s).await? + s.doc.bad_debts().unrecovered;
+    let day = v::parse_date(&req.date);
+    let due = s.doc.due_by(day.unwrap_or(Date::MIN)) - crate::payments::held_by_refunds(st, ctx, &s).await?
+        + s.doc.bad_debts().unrecovered;
     let mut e = Errors::default();
-    if v::parse_date(&req.date).is_none() {
+    if day.is_none() {
         e.add("date", "invalid_date");
     }
     if req.amount <= Decimal::ZERO || req.amount > due {
@@ -4660,16 +4684,17 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         return Err(AppError::field("invoice_id", "invalid"));
     }
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
-    let open = (cn.doc.totals().due - held).min(inv.doc.totals().due);
-    let amount = round2(req.amount.unwrap_or(open));
     // Automatic settlement can only start once both documents exist, even for a future-dated sale.
     let date = if on_issue {
         a.issue_date.as_str().max(&b.issue_date).to_owned()
     } else {
         req.date.unwrap_or_else(|| today().to_string())
     };
+    let day = v::parse_date(&date);
+    let open = (cn.doc.totals().due - held).min(inv.doc.due_by(day.unwrap_or(Date::MIN)));
+    let amount = round2(req.amount.unwrap_or(open));
     let mut e = Errors::default();
-    match v::parse_date(&date) {
+    match day {
         None => e.add("date", "invalid_date"),
         // As for a payment: a document brought over at a cut-over is settled after it (its opening balance
         // holds what came before), and neither side's opening settlement could be undone later.

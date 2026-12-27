@@ -1717,6 +1717,11 @@ mod tests {
         inv.doc.payments.push(Payment { date: "2027-03-01".into(), amount: d("5000"), ..Default::default() });
         assert_eq!((item(&inv, date!(2027 - 06 - 10)).open, item(&inv, date!(2027 - 06 - 10)).days), (d("5000.00"), 0));
         assert_eq!(inv.doc.totals_on(date!(2027 - 06 - 09)).due, d("0.00"), "paid between the releases");
+        // Dated on the day of the second release, it leaves the first one open until then.
+        inv.doc.payments.last_mut().unwrap().date = "2027-06-10".into();
+        for on in [date!(2027 - 01 - 10), date!(2027 - 06 - 09), date!(2027 - 06 - 10)] {
+            assert_eq!((inv.doc.totals_on(on).due, invoice_open(&inv, on)), (d("5000.00"), d("5000.00")), "{on}");
+        }
         // While part of the invoice itself is unpaid, it is late since the invoice's own due date.
         inv.doc.payments.clear();
         assert_eq!(item(&inv, date!(2027 - 06 - 10)).due_date.as_deref(), Some("2026-02-09"));

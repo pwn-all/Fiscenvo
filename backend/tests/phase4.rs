@@ -982,3 +982,77 @@ async fn stripe_checkout_session_rejects_mismatched_and_missing_currency() {
     assert_eq!(paid2["payments"][0]["reference"], "pi_noccy");
     assert!(paid2["online_payment"]["last_error"].is_null());
 }
+
+/// A fixed payment link asks for the amount it was made for: once released retention changes what is due, it is offered no
+/// more and switched off, by the automation run on the day of the release or by the release itself.
+#[tokio::test]
+async fn a_fixed_link_is_not_offered_for_another_amount() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (stripe_url, stripe) = fake_stripe().await;
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = stripe_url;
+    cfg.plugins.key = None; // fixed links
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("fixed-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    let settings = json!({ "provider": "stripe", "secret_key": "rk_test_123" });
+    ceo.ok("PUT", &format!("{base}/payment-settings"), Some(settings)).await;
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let off = |link: &str| {
+        let path = format!("/v1/payment_links/{link}");
+        stripe.lock().unwrap().requests.iter().any(|r| r.0 == path && r.2 == "active=false")
+    };
+    let mut paths = Vec::new();
+    for link in ["test_1", "test_2"] {
+        // 1,050 with 100 retained: the link is for 950.
+        let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-11-30", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
+            "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+        let id = ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+        let path = format!("{base}/invoices/{id}");
+        ceo.ok("POST", &format!("{path}/issue"), None).await;
+        let made = ceo.ok("POST", &format!("{path}/payment-link"), None).await;
+        assert_eq!(made["online_payment"]["amount"], "950.00", "{made}");
+        let sent = ceo.ok("POST", &format!("{path}/whatsapp"), None).await;
+        assert_eq!(sent["pay_url"], format!("https://buy.stripe.com/{link}"));
+        paths.push((id, path));
+    }
+    // Released today: switched off at once.
+    let released = ceo.ok("POST", &format!("{}/retention/release", paths[0].1), Some(json!({ "amount": "100" }))).await;
+    let link = &released["online_payment"];
+    assert_eq!((released["totals"]["due"].as_str(), link["active"].as_bool()), (Some("1050.00"), Some(false)));
+    assert!(off("plink_1") && !off("plink_2"));
+    // Released on a later day, the link still asks for what is due; then that day comes.
+    let (id, path) = &paths[1];
+    let later = json!({ "amount": "100", "date": (today + time::Duration::days(30)).to_string() });
+    let released = ceo.ok("POST", &format!("{path}/retention/release"), Some(later)).await;
+    assert_eq!(released["online_payment"]["active"], true);
+    common::edit_sealed(&db, &base, company["recovery_key"].as_str().unwrap(), "invoices", id, |d| {
+        d["retention_events"][0]["date"] = json!(today.to_string());
+    })
+    .await;
+    let sent = ceo.ok("POST", &format!("{path}/whatsapp"), None).await;
+    assert_eq!((sent["amount"].as_str(), &sent["pay_url"]), (Some("1050.00"), &Value::Null), "{sent}");
+    assert!(!off("plink_2"));
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert!(off("plink_2"));
+    ceo.ok("POST", &format!("{path}/payment-link"), None).await;
+    let sent = ceo.ok("POST", &format!("{path}/whatsapp"), None).await;
+    assert_eq!(sent["pay_url"], "https://buy.stripe.com/test_3");
+}

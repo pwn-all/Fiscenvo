@@ -1232,7 +1232,7 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    progress certificate block (contract value, certified to date, previously certified, this certificate).
 3. **Add variation** adds an approved variation's lines to the confirmed order.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
-   VAT due from that day (no VAT again; with a later date, the customer is asked for it from then); for retention invoiced when released, **Invoice the release** drafts its tax
+   VAT due from that day (no VAT again; with a later date, the customer is asked for it from then, and a payment dated from then may settle it); for retention invoiced when released, **Invoice the release** drafts its tax
    invoice with VAT. **Write off** books what will never be paid as a bad debt.
 
 Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work
@@ -1405,7 +1405,8 @@ before booking. Select the original fee expense for a partial credit or when mor
 mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
 summary invoices of the same emirate, up to what is left on them; anything more stays in the clearing account and the
 preview warns you. After a retry, check the amount
-still to book before reconciling the payout. See [Marketplace settlements](../MARKETPLACES.md).
+still to book before reconciling the payout. After deregistering for VAT, keep **VAT registered** ticked in the company
+profile until the reports of the final VAT period are booked. See [Marketplace settlements](../MARKETPLACES.md).
 
 ### 4.15 Projects and time
 

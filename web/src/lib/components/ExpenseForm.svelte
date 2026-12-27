@@ -187,10 +187,12 @@
 				employee_benefit: benefit,
 				dims: more.dims
 			}),
-			lineForm()
+			newLine()
 		];
 		split = true;
 	}
+	/** On an edit, a line of a day without registration recovers nothing unless the user claims it (`vat_date_needed`). */
+	const newLine = () => lineForm(expense && unregistered ? { recoverable_percent: '0' } : {});
 	const mergedProject = $derived(purchaseProject(lines, more.project_id));
 	function oneLine() {
 		if (mergedProject === null) return;
@@ -588,10 +590,11 @@
 		}))
 	);
 	// Not registered for VAT: the server books the VAT of a new purchase as cost (docs/PURCHASING.md "Lines").
-	const noRecovery = $derived(!expense && !registeredForPurchase(
+	const unregistered = $derived(!registeredForPurchase(
 		!!app.company?.profile.vat_registered, calendar, x.date, x.supply_date || '', more.received_on,
 		more.vat_later && more.doc !== 'credit_note' ? more.vat_date : ''
 	));
+	const noRecovery = $derived(!expense && unregistered);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
 	const imported = $derived(split ? lines.some((l) => l.treatment === 'import_goods') : x.treatment === 'import_goods');
@@ -788,7 +791,7 @@
 						</div>
 					{/each}
 					<div class="row between wrap">
-						{#if !frozen}<button type="button" class="btn sm" onclick={() => (lines = [...lines, lineForm()])}><Icon name="plus" size={16} />{t('bill.add_line')}</button>{:else}<span></span>{/if}
+						{#if !frozen}<button type="button" class="btn sm" onclick={() => (lines = [...lines, newLine()])}><Icon name="plus" size={16} />{t('bill.add_line')}</button>{:else}<span></span>{/if}
 						<span class="small">{t('bill.lines_total')}: <span class="num strong">{money(lineNet, x.currency)}</span> + <span class="num">{money(lineVat, x.currency)}</span></span>
 					</div>
 				</div>

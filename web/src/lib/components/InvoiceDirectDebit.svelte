@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { atBank, debitCounts, dueTotal, plan, type DdCollection, type DdOverview, type Mandate } from '#lib/directdebits.ts';
+	import { askedFrom, atBank, debitCounts, dueOn, dueTotal, plan, type DdCollection, type DdOverview, type Mandate } from '#lib/directdebits.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -17,7 +17,7 @@
 		cid,
 		invoice,
 		onchange
-	}: { cid: string; invoice: { id: string; customer_id?: string | null; currency: string; totals: { due: string }; customer?: { name?: string } | null }; onchange?: () => void } = $props();
+	}: { cid: string; invoice: { id: string; customer_id?: string | null; currency: string; totals: { due: string }; due_later?: Record<string, string>; customer?: { name?: string } | null }; onchange?: () => void } = $props();
 	const base = $derived(`/api/companies/${cid}/direct-debits`);
 	let o = $state<DdOverview | null>(null);
 	let list = $state<DdCollection[]>([]);
@@ -48,7 +48,8 @@
 	// Only those the collection account's bank can collect under now (its provider and sandbox or live).
 	const active = $derived(sameCurrency ? mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency && m.collectable) : []);
 	const open = $derived(list.some((c) => c.status === 'pending_approval' || c.status === 'approved'));
-	const owed = $derived(Number(invoice.totals.due) > 0);
+	const owedFrom = $derived(askedFrom(invoice, uaeToday()));
+	const owed = $derived(!!owedFrom);
 
 	// --- Asking to collect -----------------------------------------------------------------------------------------
 	let asking = $state(false);
@@ -57,17 +58,18 @@
 	let first = $state('');
 	let errs = $state<Record<string, string>>({});
 	const mandate = $derived(active.find((m) => m.id === mandateId));
-	const earliest = $derived(mandate && mandate.start_date > today ? mandate.start_date : today);
-	const counts = $derived(mandate ? debitCounts(invoice.totals.due, mandate) : []);
+	const earliest = $derived([mandate?.start_date ?? '', owedFrom ?? '', today].reduce((a, b) => (a > b ? a : b)));
+	const total = $derived(dueOn(invoice, first > earliest ? first : earliest));
+	const counts = $derived(mandate ? debitCounts(total, mandate) : []);
 	const several = $derived(counts.filter((n) => n > 1));
 	let how = $state('once');
 	let count = $state(1);
-	const instalments = $derived(mandate && first >= earliest ? plan(invoice.totals.due, how === 'once' ? 1 : count, first, mandate) : []);
+	const instalments = $derived(mandate && first >= earliest ? plan(total, how === 'once' ? 1 : count, first, mandate) : []);
 
 	function resetPlan() {
+		first = earliest;
 		how = counts.includes(1) ? 'once' : 'plan';
 		count = several[0];
-		first = earliest;
 		errs = {};
 	}
 

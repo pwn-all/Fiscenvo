@@ -1664,6 +1664,25 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         }
     }
     assert_eq!(num(&ceo.ok("GET", &sale, None).await["totals"]["due"]), dec("0"));
+
+    // The same sale credited by two notes of 0.53, 1.06 in all: both are booked as stated, and the fils stays a credit.
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":small.replace("SB-L", "SB-M")}))).await;
+    let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let sale = ceo.ok("POST", &url, Some(json!({"allow_duplicate":true}))).await["invoice"]["id"].clone();
+    let sale = format!("{copper}/invoices/{}", sale.as_str().unwrap());
+    for (n, left) in [(0, "0"), (1, "0.01")] {
+        let unit = cn_xml.replace("SBCN-00001", &format!("SBCN-M{n}")).replace("SB-00001", "SB-M");
+        let unit = put(&unit, &[("3000.00", "10.50"), ("3150.00", "11.03"), ("150.00", "0.53")]);
+        let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":unit}))).await;
+        let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+        let body = json!({"confirm":"Agreement extended","allow_duplicate":true});
+        let out = ceo.ok("POST", &url, Some(body)).await;
+        let note = format!("{copper}/invoices/{}", out["invoice"]["id"].as_str().unwrap());
+        let note = ceo.ok("GET", &note, None).await;
+        assert_eq!((num(&note["totals"]["tax_total"]), num(&note["totals"]["due"])), (dec("0.53"), dec(left)), "{n}");
+        assert_eq!(num(&note["credit_note"]["values"][0]["vat_aed"]), dec("0.53"));
+    }
+    assert_eq!(num(&ceo.ok("GET", &sale, None).await["totals"]["due"]), dec("0"));
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a

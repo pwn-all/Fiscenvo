@@ -1002,8 +1002,14 @@ fn next_debit(last: time::Date, frequency: &str) -> time::Date {
 }
 
 /// The instalments a mandate allows for what the invoice still owes: 1 to 24, from today, at most as often as its
-/// frequency (`422 instalments.<n>.date: too_frequent`), within its dates and limits, adding up to no more than `due`.
-fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today: time::Date) -> Errors {
+/// frequency (`422 instalments.<n>.date: too_frequent`), within its dates and limits, adding up on each day to no more
+/// than is `due` then (retention released on a later day is owed from that day).
+fn check_instalments(
+    list: &[InstalmentIn],
+    m: &MandateData,
+    due: impl Fn(time::Date) -> Decimal,
+    today: time::Date,
+) -> Errors {
     let mut e = Errors::default();
     if list.is_empty() || list.len() > MAX_INSTALMENTS {
         e.add("instalments", "out_of_range");
@@ -1012,6 +1018,7 @@ fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today
     let start = v::parse_date(&m.start_date).unwrap_or(today);
     let expiry = m.expiry_date.as_deref().and_then(v::parse_date);
     let mut total = Decimal::ZERO;
+    let mut above = false;
     let mut last = None;
     for (n, i) in list.iter().enumerate() {
         let f = |k: &str| format!("instalments.{n}.{k}");
@@ -1033,8 +1040,9 @@ fn check_instalments(list: &[InstalmentIn], m: &MandateData, due: Decimal, today
         };
         e.decimal(&f("amount"), a, min, max, 2);
         total = total.saturating_add(a); // an amount beyond the limit is refused above and must not overflow first
+        above |= total > due(last.unwrap_or(today));
     }
-    if total > due {
+    if above {
         e.add("instalments", "above_due");
     }
     e
@@ -1085,8 +1093,7 @@ async fn create_collection(
     if account_currency.as_deref() != Some(inv.doc.input.currency.as_str()) {
         return Err(AppError::conflict("other_currency", "The collection account is in another currency"));
     }
-    let due = inv.doc.totals().due;
-    check_instalments(&req.instalments, &m.data, due, invoices::today()).finish()?;
+    check_instalments(&req.instalments, &m.data, |day| inv.doc.due_by(day), invoices::today()).finish()?;
     crate::sanctions::hold_customer(&st, &ctx, m.customer_id).await?;
     let instalments: Vec<Instalment> = req
         .instalments
@@ -1855,11 +1862,22 @@ mod tests {
         let today = date!(2026 - 12 - 15);
         let m = mandate_data("variable");
         let ok = plan(&[("2026-12-15", "1000"), ("2027-01-15", "1000"), ("2027-02-15", "500.50")]);
-        assert!(fields(check_instalments(&ok, &m, d("2500.50"), today)).is_empty());
-        assert_eq!(fields(check_instalments(&ok, &m, d("2500.49"), today)), ["instalments:above_due"], "a cent over");
+        assert!(fields(check_instalments(&ok, &m, |_| d("2500.50"), today)).is_empty());
+        assert_eq!(
+            fields(check_instalments(&ok, &m, |_| d("2500.49"), today)),
+            ["instalments:above_due"],
+            "a cent over"
+        );
+        // 1,000 due now and 1,500.50 of retention released on 15 February.
+        let later = |days: &[(&str, &str)]| {
+            let due = |day| if day < date!(2027 - 02 - 15) { d("1000") } else { d("2500.50") };
+            fields(check_instalments(&plan(days), &m, due, today))
+        };
+        assert!(later(&[("2026-12-15", "1000"), ("2027-02-15", "1000")]).is_empty());
+        assert_eq!(later(&[("2026-12-15", "1000"), ("2027-02-14", "1000")]), ["instalments:above_due"], "a day early");
         let bad = plan(&[("2026-12-14", "99.99"), ("2027-07-01", "1000.01"), ("2027-01-01", "100")]);
         assert_eq!(
-            fields(check_instalments(&bad, &m, d("5000"), today)),
+            fields(check_instalments(&bad, &m, |_| d("5000"), today)),
             [
                 "instalments.0.date:out_of_range",
                 "instalments.0.amount:out_of_range",
@@ -1869,18 +1887,18 @@ mod tests {
             "yesterday, after the expiry, outside the limits"
         );
         let back = plan(&[("2027-01-15", "100"), ("2026-12-20", "100")]);
-        assert_eq!(fields(check_instalments(&back, &m, d("5000"), today)), ["instalments.1.date:out_of_range"]);
+        assert_eq!(fields(check_instalments(&back, &m, |_| d("5000"), today)), ["instalments.1.date:out_of_range"]);
         let fixed = mandate_data("fixed");
-        assert!(fields(check_instalments(&plan(&[("2026-12-20", "1000")]), &fixed, d("1000"), today)).is_empty());
+        assert!(fields(check_instalments(&plan(&[("2026-12-20", "1000")]), &fixed, |_| d("1000"), today)).is_empty());
         assert_eq!(
-            fields(check_instalments(&plan(&[("2026-12-20", "999.99")]), &fixed, d("1000"), today)),
+            fields(check_instalments(&plan(&[("2026-12-20", "999.99")]), &fixed, |_| d("1000"), today)),
             ["instalments.0.amount:out_of_range"],
             "a fixed mandate takes its amount only"
         );
-        assert_eq!(fields(check_instalments(&[], &m, d("1000"), today)), ["instalments:out_of_range"]);
+        assert_eq!(fields(check_instalments(&[], &m, |_| d("1000"), today)), ["instalments:out_of_range"]);
         let many: Vec<InstalmentIn> =
             (0..25).map(|_| InstalmentIn { date: "2026-12-20".into(), amount: Some(d("100")) }).collect();
-        assert_eq!(fields(check_instalments(&many, &m, d("1000000"), today)), ["instalments:out_of_range"]);
+        assert_eq!(fields(check_instalments(&many, &m, |_| d("1000000"), today)), ["instalments:out_of_range"]);
     }
 
     #[test]
@@ -1889,7 +1907,7 @@ mod tests {
         let check = |frequency: &str, dates: &[&str]| {
             let m = MandateData { frequency: frequency.into(), expiry_date: None, ..mandate_data("variable") };
             let list: Vec<(&str, &str)> = dates.iter().map(|d| (*d, "100")).collect();
-            fields(check_instalments(&plan(&list), &m, d("5000"), today))
+            fields(check_instalments(&plan(&list), &m, |_| d("5000"), today))
         };
         let soon = ["instalments.1.date:too_frequent"];
         for (frequency, too_soon, fine) in [

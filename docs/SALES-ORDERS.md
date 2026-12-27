@@ -210,7 +210,8 @@ defects-liability period ends) and the VAT treatment:
   releases, oldest first: once only released retention is open, the invoice is late (ageing, statements, reminders,
   *overdue*, messages to the customer, cash flow forecast) from the oldest release not settled, never from its original
   due date. A release dated later is not asked for before its day: the invoice's *due*, reminders, statements, portal and
-  payment links leave it out, and the forecast shows it on that day.
+  payment links leave it out, and the forecast shows it on that day. A payment, a credit applied or a direct debit
+  instalment dated on that day or after may settle it (`due_later` on the invoice: day → what it asks for then).
 - **`on_release`** (a percentage discount on the document is of the work before retention: 5% of 100,000 with 10,000
   left off is 5,000; documents issued by versions that took it after the retention keep their figures): the tax invoice
   deducts retention separately for each tax category and exemption

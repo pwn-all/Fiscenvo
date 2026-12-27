@@ -690,8 +690,18 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         .ok_or_else(|| AppError::field("supplier_name", "required"))?;
     let company = ctx.profile(&st.db).await?;
     let registered = company.vat_registered;
+    let registered_on = crate::filings::purchase_registration(st, ctx).await?;
     let plugin = req.marketplace == "amazon" && amazon_plugin(st, ctx).await?;
     let orders_mode = req.orders_invoiced || plugin;
+    // Sales made while registered are taxable whenever they are booked, and a summary with VAT is issued only while the
+    // profile says registered. A report already booked is only shown.
+    if !registered
+        && !orders_mode
+        && duplicate.as_ref().is_none_or(|s| s.status != "booked")
+        && rows.iter().zip(&dates).any(|(r, d)| r.kind == "sale" && !r.amount.is_zero() && registered_on(*d))
+    {
+        return Err(AppError::field("rows", "final_vat_period"));
+    }
     if registered && !orders_mode {
         let split = crate::filings::ecommerce_dates(st, ctx).await?;
         for (i, (r, d)) in rows.iter().zip(&dates).enumerate() {
@@ -704,7 +714,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     if plugin {
         warnings.push("plugin".into());
     }
-    if !registered {
+    let fee_registered = registered_on(sums.end.expect("rows"));
+    if !registered && !fee_registered {
         warnings.push("not_vat_registered".into());
     }
     let (start, end) = (sums.start.expect("rows").to_string(), sums.end.expect("rows").to_string());
@@ -815,7 +826,6 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         if same { profile.supplier_trn.clone() } else { None }
     });
     let supplier = FeeSupplier { name: &supplier_name, trn: supplier_trn.as_deref() };
-    let fee_registered = crate::filings::purchase_registration(st, ctx).await?(sums.end.expect("rows"));
     let mut recoverable = fee_registered && fee_invoice.is_some() && supplier.trn.is_some();
     let mut percent = None;
     let mut credited = FeeCredits::default();

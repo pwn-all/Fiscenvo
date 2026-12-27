@@ -335,6 +335,8 @@ or allocated when the guarantee is called on (it then waits like any cheque).
   the cheque), an issued one bills. It records a payment on each: the invoice or bill shows it paid by the cheque, and
   the payment cannot be deleted there (`409 cheque_payment`); the register changes it. A cheque can be recorded without
   documents (rent cheques before their invoices) and **allocated** later; then it posts nothing until allocated. A
+  received cheque posts on the day it is received, so one for retention released on a later day
+  (`422 links.N.amount: released_later`) is recorded without the invoice and allocated on the day of the release. A
   **security cheque** (a tenant's, an employee's guarantee) is `held`: it settles and posts nothing, is never reminded of
 and never counted in what is held or outstanding; it is returned at the end, or allocated to the documents a called
 guarantee pays.

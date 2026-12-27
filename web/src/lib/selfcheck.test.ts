@@ -52,6 +52,12 @@ test('Purchase eligibility follows the registration dates including the final da
 	assert.equal(registeredForPurchase(true, cal, '2026-01-14'), false);
 	assert.equal(registeredForPurchase(true, cal, '2026-01-15'), true);
 	assert.equal(registeredForPurchase(false, { vat_first_period_start: '2026-01-01' }, '2026-11-20'), false);
+	assert.equal(registeredForPurchase(true, { vat_first_period_start: '2026-12-01' }, '2026-11-20'), true, 'an anchor alone');
+	assert.equal(registeredForPurchase(true, undefined, '2026-11-20'), true);
+	// Switched off in the profile without a last day of registration.
+	const open = { vat_first_period_start: '2026-01-15', vat_first_period_end: '2026-03-31' };
+	assert.equal(registeredForPurchase(false, open, '2026-12-10'), false);
+	assert.equal(registeredForPurchase(true, open, '2026-12-10'), true);
 });
 
 test('Purchase edits keep each line’s VAT use, tax treatment and supporting details', () => {
@@ -2652,7 +2658,15 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 	assert.deepEqual(checkLinks('bank_income', ['b1', 'b2'], member), ['/c/c1/bank?line=b1', '/c/m2/bank?line=b2']);
 });
 
-import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
+import { askedFrom, debitCounts, dueOn, dueTotal, plan, type DdCollection } from './directdebits.ts';
+
+test('Released retention is collected from the day of its release', () => {
+	const inv = { totals: { due: '0.00' }, due_later: { '2027-06-10': '10000.00', '2027-03-10': '5000.00' } };
+	assert.equal(askedFrom(inv, '2027-01-18'), '2027-03-10');
+	assert.deepEqual(['2027-03-09', '2027-03-10', '2027-06-09', '2027-06-10'].map((d) => dueOn(inv, d)), ['0.00', '5000.00', '5000.00', '10000.00']);
+	assert.equal(askedFrom({ ...inv, totals: { due: '95000.00' } }, '2027-01-18'), '2027-01-18');
+	assert.equal(askedFrom({ totals: { due: '0.00' } }, '2027-01-18'), undefined);
+});
 import * as calendar from './dates.ts';
 import { dashboardPeriods, quarterStart, uaeToday } from './dates.ts';
 import type { FilingSummary } from './types.ts';

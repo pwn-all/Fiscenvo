@@ -37,6 +37,7 @@
 	import FxRate from '#lib/components/FxRate.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import InvoiceDirectDebit from '#lib/components/InvoiceDirectDebit.svelte';
+	import { askedFrom, dueOn } from '#lib/directdebits.ts';
 	import type { Provider } from '#lib/plugins.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -244,8 +245,11 @@
 		refundOnline();
 	}
 
+	// Released retention falls due on a later day: a payment of it is dated then.
+	const payDay = $derived(inv && inv.kind === 'invoice' ? askedFrom(inv, today()) : undefined);
 	async function openPay() {
-		pay = { date: today(), amount: credit ? creditLeft.toFixed(2) : (inv?.totals.due ?? ''), method: inv?.payment_means ?? '30', reference: '', account: '', rate: '' };
+		const day = payDay ?? today();
+		pay = { date: day, amount: credit ? creditLeft.toFixed(2) : inv ? dueOn(inv, day) : '', method: inv?.payment_means ?? '30', reference: '', account: '', rate: '' };
 		deposits = await get<{ code: string; name: string }[]>(`/api/companies/${cid}/invoices/deposit-accounts`).catch(() => []);
 		payError = '';
 		refundTo = '';
@@ -628,7 +632,7 @@
 							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
 							<button class="btn" onclick={() => note('debit')} disabled={!!busy}><Icon name="plus" size={18} />{t('dn.create')}</button>
 							<a class="btn" href="/c/{cid}/justify?invoice={inv.id}"><Icon name="file" size={18} />{t('crm.justify')}</a>
-							{#if inv.payment_status !== 'paid'}
+							{#if inv.payment_status !== 'paid' || payDay}
 								<button class="btn" onclick={openPay} disabled={!!busy}>{t('view.record_payment')}</button>
 							{/if}
 						{/if}

@@ -293,7 +293,7 @@ fn allocate(note: &Stored, balances: &mut Balances, debits: &Debits) -> bool {
     request.available.iter().all(|(k, v)| {
         *v <= Decimal::ZERO
             || (*k == standard && note.doc.fx() != Decimal::ONE)
-            || (buyer && *k == Limit::Tax && *v <= ROUNDING)
+            || (buyer && (*k == Limit::Tax || *k == standard) && *v <= ROUNDING)
     })
 }
 

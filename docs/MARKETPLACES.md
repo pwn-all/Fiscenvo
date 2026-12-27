@@ -228,6 +228,10 @@ is booked with a journal once it is known.
   at a time (`409 busy`).
 - **Filed periods.** A report with a document or a payment (orders mode) dated in a filed VAT period or
   closed books is refused before anything is stored or booked (`409 period_locked`).
+- **The final VAT period.** Sales up to the last day of VAT registration are taxable, also when their report arrives
+  once *VAT registered* is off in the company profile. Such a report is refused (`422 rows: final_vat_period`): tick
+  *VAT registered*, book the reports of the final period, then clear it again. A report that goes on after the last day
+  is split at it, and its later part booked with *VAT registered* off.
 
 ## Security
 
@@ -249,7 +253,7 @@ All under `/api/companies/:cid/marketplaces`.
 | --- | --- | --- | --- |
 | GET | `` | – | `{ settlements: Settlement[], profiles: { noon, amazon, other: { supplier_name, supplier_trn, orders_invoiced, customer_id, mapping } }, amazon_plugin }` |
 | POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `duplicate`, `overlaps`; nothing is written |
-| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `supplier_trn: invalid_trn`, …) |
+| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, …) |
 
 `ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
 Notes on the fields:
@@ -265,7 +269,7 @@ Warnings:
 | Warning | Meaning |
 | --- | --- |
 | `plugin` | Orders mode beside the Amazon.ae plugin |
-| `not_vat_registered` | The company is not registered for VAT |
+| `not_vat_registered` | The company is not registered for VAT (on the report's last day) |
 | `no_fee_vat` | The report has no VAT on its fees |
 | `fee_vat_not_recoverable` | The VAT on fees is a cost |
 | `refunds_without_invoice` | Refunds beyond what is left to credit on the summaries of their destination; the excess is in `unbooked` |

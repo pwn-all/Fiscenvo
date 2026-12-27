@@ -62,7 +62,8 @@ choose another mandate or payment method.
 
 Each debit must stay within the mandate: its dates and limits (a fixed mandate takes its amount only), never sooner
 after the debit before than its frequency allows (`422 instalments.<n>.date: too_frequent`; two on one day never), and
-together they never exceed what the invoice owes (`422 instalments: above_due`). One collection per invoice is in progress at a
+together, on the day of each, they never exceed what the invoice owes by then (`422 instalments: above_due`): retention
+released on a later day can be collected from that day. One collection per invoice is in progress at a
 time (`409 collection_open`).
 
 **Approval.** The request is a `dd_collection` in **Approvals → Documents** when the company's rule asks for one; an
