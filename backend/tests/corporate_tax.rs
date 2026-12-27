@@ -2713,7 +2713,8 @@ async fn small_error_removing_relief() {
 async fn legacy_loss_survives_two_disclosures() {
     let Some(mut b) = owner("ct-legacy-loss").await else { return };
     let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01","ct_year_end_month":12});
-    let base = company(&mut b, "Falcon Trading", calendar).await;
+    let base = company(&mut b, "Falcon Trading", calendar.clone()).await;
+    let other = company(&mut b, "Falcon Services", calendar).await;
     let id = base.rsplit('/').next().unwrap();
     let cid = id.parse::<uuid::Uuid>().unwrap();
     let ct = |y| format!("{base}/filings/ct/{y}-01-01");
@@ -2762,7 +2763,8 @@ async fn legacy_loss_survives_two_disclosures() {
 
     let vd = disclose(&mut b, &base, &ct(2025), "-200000", "2026-04-01").await;
     assert_eq!(vd["after"]["losses"]["carried_forward"], "150000.00");
-    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[id]}))).await;
+    let members = json!([id, other.rsplit('/').next().unwrap()]);
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":members}))).await;
     let url =
         format!("/api/groups/{}/tax-group/pre-grouping?company={id}&joined_on=2026-01-01", g["id"].as_str().unwrap());
     assert_eq!(b.ok("GET", &url, None).await["amount"], "150000.00");

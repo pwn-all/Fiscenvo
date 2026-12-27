@@ -1852,7 +1852,9 @@ async fn an_assistants_link_keeps_to_the_limit_and_the_folders() {
     cfg.smtp_url = Some(smtp);
     let app = app(AppState::new(db.clone(), cfg));
     let mut ceo = Browser::new(&app);
-    ceo.register("Aisha", &format!("limit-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let owner = format!("limit-{}@falcon.ae", Uuid::new_v4());
+    ceo.register("Aisha", &owner, PW).await;
+    verify_email(&mut ceo, &inbox, &owner).await;
     let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
     let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
                           "legal_id_authority": "DET", "vat_registered": false, "address": address });

@@ -1159,7 +1159,8 @@ async fn credits_of_invoices_stored_without_an_emirate() {
     let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let profile = json!({ "legal_name": "Falcon Services LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
         "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
-        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
     let company = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let base = format!("/api/companies/{}", id(&company["company"]));
     let recovery = company["recovery_key"].as_str().unwrap();
