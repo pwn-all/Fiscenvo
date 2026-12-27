@@ -99,7 +99,8 @@ They are never paid without pay details, and never paid zero:
   marked so).
 
 The labour card (MOHRE person) number is optional in People, because it exists only once the work permit is
-issued. Payroll still requires it for the WPS file.
+issued. Payroll still requires it for the WPS file. A number or an Emirates ID that another current employee has is refused
+(`person_id: taken`, `emirates_id: taken`).
 
 ## Profile
 

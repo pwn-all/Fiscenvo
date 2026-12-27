@@ -428,6 +428,7 @@ async fn sale(
             "POST",
             &format!("{seller}/customers"),
             Some(json!({ "kind": "business", "name": format!("Buyer {trn}"), "legal_name": format!("Buyer {trn} LLC"), "trn": trn,
+                         "allow_duplicate": true,
                          "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "DED",
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
         )

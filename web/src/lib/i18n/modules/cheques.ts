@@ -213,7 +213,8 @@ export const en = {
 	'vch.amount_in_words_hint': 'On tax invoices, credit and debit notes, quotes and sales orders. Receipt and payment vouchers and cheques always show it.',
 	'p.in_words': 'Amount in words',
 	'portal.kind_cheque': 'Cheque received',
-	'portal.kind_cheque_returned': 'Cheque returned unpaid'
+	'portal.kind_cheque_returned': 'Cheque returned unpaid',
+	'chq.duplicate': 'An open cheque with this number, bank, party and amount is already in the register. Record it again only if it is another cheque.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -430,4 +431,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.in_words': 'المبلغ بالحروف',
 	'portal.kind_cheque': 'شيك مستلم',
 	'portal.kind_cheque_returned': 'شيك مرفوض',
+	'chq.duplicate': 'يوجد في السجل شيك مفتوح بالرقم والبنك والطرف والمبلغ نفسها. لا تسجّله مرة أخرى إلا إذا كان شيكًا آخر.',
 };

@@ -697,7 +697,7 @@ async fn current_members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value
 /// Validates links that need the database: the customer and the members.
 async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppResult<()> {
     if let Some(c) = p.customer_id {
-        customers::load(&st.db, ctx, c).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
+        customers::of_document(&st.db, ctx, c).await?;
     }
     let ids: Vec<Uuid> = p.members.iter().map(|m| m.user_id).collect();
     let known: Vec<Uuid> = sqlx::query_scalar(

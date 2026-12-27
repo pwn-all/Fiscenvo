@@ -47,6 +47,7 @@ async fn company(b: &mut Browser, name: &str, year_end: u8) -> String {
 
 async fn customer(b: &mut Browser, base: &str, name: &str, extra: Value) -> String {
     let mut c = json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+                        "allow_duplicate": true,
                         "legal_id_type": "TL", "legal_id": "CN-1234567", "legal_id_authority": "ADDED",
                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

@@ -176,7 +176,7 @@
 		{#if ready}
 			{#each preview.warnings as w}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
 			{#if preview.errors.length && preview.errors[0].problem !== 'mapping_required'}
-				<p class="small muted">{t('bank.rows_skipped', { n: preview.errors.length })}</p>
+				<div class="alert warn" role="status">{t('bank.rows_skipped', { n: preview.errors.length })}</div>
 			{/if}
 		{:else if !busy}
 			<p class="alert warn" role="status">{t('bank.preview_stale')}</p>

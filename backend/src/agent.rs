@@ -174,7 +174,8 @@ pub const TOOLS: &[Tool] = &[
                     "email": { "type": "string" }, "phone": { "type": "string", "description": "E.164, e.g. +97141234567" },
                     "street": { "type": "string" }, "city": { "type": "string" },
                     "emirate": { "type": "string", "enum": ["AUH", "DXB", "SHJ", "AJM", "UAQ", "RAK", "FUJ"] },
-                    "region": { "type": "string" }, "country": { "type": "string", "description": "ISO alpha-2, default AE" }
+                    "region": { "type": "string" }, "country": { "type": "string", "description": "ISO alpha-2, default AE" },
+                    "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that another customer with this TRN is meant (error duplicate)" }
                 }),
                 &["name", "street", "city"],
             )
@@ -260,7 +261,8 @@ pub const TOOLS: &[Tool] = &[
                     "invoice": { "type": "string", "description": "id or number" }, "amount": { "type": "string" },
                     "date": { "type": "string", "description": "default today" },
                     "method": { "type": "string", "enum": ["10", "30", "42", "48", "49", "54", "55"], "description": "10 cash, 30 bank transfer, 48/54/55 card" },
-                    "reference": { "type": "string" }
+                    "reference": { "type": "string" },
+                    "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that this is another payment than the recorded one with the same date, amount and reference (error duplicate)" }
                 }),
                 &["invoice", "amount"],
             )
@@ -366,7 +368,8 @@ pub const TOOLS: &[Tool] = &[
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "customer_id": { "type": "string" }, "changes": { "type": "object" } }),
+                json!({ "customer_id": { "type": "string" }, "changes": { "type": "object" },
+                    "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that another customer with this TRN is meant (error duplicate)" } }),
                 &["customer_id", "changes"],
             )
         },
@@ -411,7 +414,8 @@ pub const TOOLS: &[Tool] = &[
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "kind": { "type": "string", "enum": ["customer", "invoice", "expense", "document"] }, "id": { "type": "string" } }),
+                json!({ "kind": { "type": "string", "enum": ["customer", "invoice", "expense", "document"] }, "id": { "type": "string" },
+                    "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that the record is wanted beside the one entered meanwhile (error duplicate)" } }),
                 &["kind", "id"],
             )
         },
@@ -723,6 +727,10 @@ pub fn failure(e: AppError) -> Value {
             json!({ "error": "validation_failed", "fields": fields,
                     "hint": "Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged." })
         }
+        AppError::Api { code: code @ "duplicate", message, .. } => {
+            json!({ "error": code, "message": message,
+                    "hint": "Ask the user. Only if they confirm that it is another one, repeat the call with allow_duplicate: true where the tool takes it." })
+        }
         AppError::Api { message, .. } => json!({ "error": message }),
         AppError::Internal(_) => json!({ "error": "internal error" }),
     }
@@ -904,7 +912,8 @@ pub(crate) async fn call(
                 data.address.region = s(&input, "region");
                 data.address.country = s(&input, "country").unwrap_or_else(|| "AE".into());
                 crate::custom_fields::check(st, ctx, "customer", None, &mut data.custom_fields).await?;
-                let c = Box::pin(customers::insert(st, ctx, data)).await?;
+                let again = input["allow_duplicate"] == json!(true);
+                let c = Box::pin(customers::insert(st, ctx, data, again)).await?;
                 Ok((json!({ "created": { "id": c.id, "name": c.data.name } }), action(true, format!("Customer {}", c.data.name), Some(format!("{base}/customers")))))
             }
             "create_invoice_draft" => {
@@ -956,6 +965,7 @@ pub(crate) async fn call(
                     amount: tool_amount(&input)?.ok_or_else(|| AppError::field("amount", "required"))?,
                     method: s(&input, "method").unwrap_or_else(|| "30".into()),
                     reference: s(&input, "reference"),
+                    allow_duplicate: input["allow_duplicate"] == json!(true),
                     ..Default::default()
                 };
                 let amount = req.amount;
@@ -1081,7 +1091,11 @@ pub(crate) async fn call(
                 stringify_numbers(&mut input);
                 let id = uuid_of(&input, "customer_id")?;
                 let c = customers::load(&st.db, ctx, id).await?;
-                let body = customers::CustomerIn { data: patched(&c.data, &input["changes"])?, updated_at: Some(c.updated_at) };
+                let body = customers::CustomerIn {
+                    data: patched(&c.data, &input["changes"])?,
+                    updated_at: Some(c.updated_at),
+                    allow_duplicate: input["allow_duplicate"] == json!(true),
+                };
                 let c = Box::pin(customers::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "name": c.data.name } }),
@@ -1119,7 +1133,8 @@ pub(crate) async fn call(
             "list_trash" => Ok((json!({ "items": Box::pin(crate::trash::list(State(st.clone()), ctx.clone())).await?.0 }), None)),
             "restore_from_trash" => {
                 let (kind, id) = (s(&input, "kind").unwrap_or_default(), uuid_of(&input, "id")?);
-                Box::pin(crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id)), InputOr(Default::default()))).await?;
+                let req = crate::trash::RestoreIn { allow_duplicate: input["allow_duplicate"] == json!(true) };
+                Box::pin(crate::trash::restore(State(st.clone()), ctx.clone(), Path((ctx.id, kind.clone(), id)), InputOr(req))).await?;
                 Ok((json!({ "restored": { "kind": kind, "id": id } }), action(true, format!("Restored {kind}"), None)))
             }
             "request_tax_review" | "approve_tax_return" => {

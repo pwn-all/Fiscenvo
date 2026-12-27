@@ -76,7 +76,7 @@ fn address() -> Value {
 }
 
 fn customer(name: &str, custom: Value) -> Value {
-    json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+    json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003", "allow_duplicate": true,
             "email": format!("{}@example.ae", name.to_lowercase().replace(' ', "")), "address": address(),
             "custom_fields": custom })
 }

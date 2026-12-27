@@ -116,7 +116,8 @@ export const en = {
 	'err.in_payment_batch': 'A payment batch pays this purchase: wait for it, or cancel the batch first.',
 	'v.has_payments': 'Payments or credit are recorded on it: remove them first to change this',
 	'v.below_paid': 'Less than what was already paid',
-	'v.not_applicable': 'Not an open credit note or advance of this supplier in this currency'
+	'v.not_applicable': 'Not an open credit note or advance of this supplier in this currency',
+	'chk.expense_dated_ahead': 'Purchases dated after today (a mistyped year leaves them out of every return)',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -235,5 +236,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.in_payment_batch': 'تقوم دفعة الدفع هذه بتسديد قيمة هذا الشراء: انتظر حتى يتم ذلك، أو قم بإلغاء الدفعة أولاً.',
 	'v.has_payments': 'يتم تسجيل المدفوعات أو الأرصدة الدائنة عليها: قم بإزالتها أولاً لتغيير هذا',
 	'v.below_paid': 'أقل مما تم دفعه بالفعل',
-	'v.not_applicable': 'ليست إشعار دائن مفتوح أو سلفة من هذا المورد بهذه العملة'
+	'v.not_applicable': 'ليست إشعار دائن مفتوح أو سلفة من هذا المورد بهذه العملة',
+	'chk.expense_dated_ahead': 'مشتريات بتاريخ لاحق لليوم (السنة المكتوبة خطأً تُبقيها خارج كل الإقرارات)',
 };

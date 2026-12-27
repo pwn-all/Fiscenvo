@@ -226,6 +226,16 @@ async fn load_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Quot
     decode_quote(ctx, &r)
 }
 
+/// How many open quotes and running recurring invoices name this customer.
+pub(crate) async fn open_with(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<usize> {
+    let open = |q: &&Quote| ["draft", "sent", "accepted"].contains(&q.status.as_str());
+    let quotes = load_quotes(st, ctx).await?;
+    let quotes = quotes.iter().filter(open).filter(|q| q.doc.input.customer_id == Some(customer)).count();
+    let recurring = load_recurring(st, ctx, None, "invoice").await?;
+    let running = |r: &&RecurringRow| !r.paused && r.next_run.is_some();
+    Ok(quotes + recurring.iter().filter(running).filter(|r| r.data.template.customer_id == Some(customer)).count())
+}
+
 async fn load_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Quote>> {
     let rows = sqlx::query(
         "SELECT id, number, status, invoice_id, data, created_at, updated_at FROM quotes WHERE company_id = $1 \
@@ -322,9 +332,7 @@ async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: Invoice
     input.lines.retain(|l| !l.retention);
     input.certificate = None;
     invoices::validate(&input)?;
-    customers::load(&st.db, ctx, input.customer_id.unwrap())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    customers::of_document(&st.db, ctx, input.customer_id.unwrap()).await?;
     Ok(input)
 }
 
@@ -2115,9 +2123,7 @@ async fn checked_recurring(
     invoices::validate(&d.template)?;
     // The invoices it makes carry the template's custom fields: checked as an invoice's.
     invoices::sales_fields(st, ctx, None, &mut d.template).await?;
-    let customer = customers::load(&st.db, ctx, d.template.customer_id.unwrap())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let customer = customers::of_document(&st.db, ctx, d.template.customer_id.unwrap()).await?;
     if d.name.trim().is_empty() {
         d.name = customer.data.name;
     }

@@ -3639,3 +3639,57 @@ async fn registration_counts_net_zero_rated_bank_supplies_only() {
     let f = b.ok("GET", &format!("{base}/filings"), None).await;
     assert_eq!(f["registration"]["supplies"], "375000.01");
 }
+
+/// The same movements as CSV and then as OFX: the bank's CSV has no reference, the OFX line only its id, so it is the
+/// line already imported. Two identical coffees stay two.
+#[tokio::test]
+async fn an_ofx_of_imported_csv_lines_adds_nothing() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("csv-then-ofx").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}/import");
+    let csv = "Date,Description,Amount\n10/12/2026,COFFEE,-15.00\n10/12/2026,COFFEE,-15.00\n11/12/2026,RENT,-900.00\n";
+    let r = b.ok("POST", &path, Some(json!({ "content": csv }))).await;
+    assert_eq!(r["imported"], 3);
+    let line = |day: &str, amount: &str, id: &str, name: &str| {
+        format!("<STMTTRN><DTPOSTED>{day}<TRNAMT>{amount}<FITID>{id}<NAME>{name}</STMTTRN>")
+    };
+    let ofx = |lines: &[String]| format!("<OFX><STMTRS><CURDEF>AED{}</STMTRS></OFX>", lines.concat());
+    let same = [
+        line("20261210", "-15.00", "F1", "COFFEE"),
+        line("20261210", "-15.00", "F2", "COFFEE"),
+        line("20261211", "-900.00", "F3", "RENT"),
+    ];
+    let r = b.ok("POST", &path, Some(json!({ "content": ofx(&same) }))).await;
+    assert_eq!((r["imported"].as_u64(), r["duplicates"].as_u64()), (Some(0), Some(3)), "{r}");
+    // A third coffee is a new movement.
+    let more = [same.as_slice(), &[line("20261210", "-15.00", "F4", "COFFEE")]].concat();
+    let r = b.ok("POST", &path, Some(json!({ "content": ofx(&more) }))).await;
+    assert_eq!((r["imported"].as_u64(), r["duplicates"].as_u64()), (Some(1), Some(3)), "{r}");
+}
+
+/// A file that proves its own date order and decimal sign is read by them, whatever the account's first file left open;
+/// a PDF is no statement.
+#[tokio::test]
+async fn a_statement_is_read_by_its_own_notation() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("notation").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}");
+    let first = "Date;Description;Amount\n02/12/2026;FEE;-25.00\n";
+    b.ok("POST", &format!("{path}/import"), Some(json!({ "content": first }))).await;
+    let read = async |b: &mut Browser, content: &str| {
+        let p = b.ok("POST", &format!("{path}/preview"), Some(json!({ "content": content }))).await;
+        assert_eq!(p["errors"], json!([]), "{p}");
+        let lines = p["lines"].as_array().unwrap().iter();
+        lines
+            .map(|l| format!("{} {:.2}", l["date"].as_str().unwrap(), dec(l["amount"].as_str().unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let american = "Date;Description;Amount\n12/02/2026;RENT;-900.00\n12/23/2026;SALE;50.00\n";
+    assert_eq!(read(&mut b, american).await, ["2026-12-02 -900.00", "2026-12-23 50.00"]);
+    let german = "Date;Description;Amount\n03/12/2026;SALE;1.234,50\n04/12/2026;FEE;-15,00\n";
+    assert_eq!(read(&mut b, german).await, ["2026-12-03 1234.50", "2026-12-04 -15.00"]);
+    let (status, err) =
+        b.call("POST", &format!("{path}/preview"), Some(json!({ "content": "%PDF-1.4\n1 0 obj" }))).await;
+    assert_eq!(
+        (status, err["fields"]["content"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_a_statement"))
+    );
+}

@@ -198,6 +198,7 @@ async fn customer(b: &mut Browser, base: &str, name: &str) -> String {
         &format!("{base}/customers"),
         Some(json!({
             "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+            "allow_duplicate": true,
             "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "Abu Dhabi DED",
             "address": { "street": "Khalifa Street", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
         })),

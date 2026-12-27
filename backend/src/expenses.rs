@@ -2060,6 +2060,19 @@ pub async fn pending_ids(
     .await?)
 }
 
+/// Purchases dated after `day`, in the books or waiting for approval, neither reversed nor brought over (a filing check).
+pub(crate) async fn dated_after(st: &AppState, ctx: &CompanyCtx, day: Date) -> AppResult<Vec<Uuid>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND date > $2 \
+         AND imported_cutover IS NULL AND (approval IS NULL OR approval = 'pending') ORDER BY date"
+    )))
+    .bind(ctx.id)
+    .bind(day)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().filter_map(|r| decode(ctx, r).ok()).filter(|e| e.data.reversal.is_none()).map(|e| e.id).collect())
+}
+
 /// A bill, credit note and debit note can use separate numbering series.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Document<'a> {
@@ -3267,6 +3280,8 @@ struct PaymentIn {
     /// AED per unit of a foreign-currency bill's currency (`BillPayment::rate`, B063); unsaid, the day's rate of the
     /// company's provider, else the bill's own.
     rate: Option<Decimal>,
+    /// The user confirmed that a payment with the date, amount and reference of a recorded one is another one.
+    allow_duplicate: bool,
 }
 
 /// Records a payment of a bill made outside the bank reconciliation (a cheque handed over, cash): docs/API.md "Bill
@@ -3323,6 +3338,12 @@ async fn add_payment(
         ensure_payable_on(b, date)?;
         if req.amount > b.open_balance() {
             return Err(AppError::field("amount", "amount_exceeds_due"));
+        }
+        let new = (req.date.as_str(), req.amount, req.reference.as_deref());
+        let recorded =
+            |p: &BillPayment| crate::invoices::same_payment((&p.date, p.amount, p.reference.as_deref()), new);
+        if !req.allow_duplicate && list.iter().any(recorded) {
+            return Err(crate::invoices::repeated_payment());
         }
         list.push(BillPayment {
             id: pid,

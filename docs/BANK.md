@@ -8,16 +8,17 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 
 | Format | Notes |
 | ------ | ----- |
-| CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or directional debit and/or credit columns (each column has one role), balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names such as `01-OCT-2026`, ISO dates with or without a time, `1.234,56`, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. A Unicode minus or `-100 DR` denotes a debit. Contradictory signs such as `-100 CR` flag a row error. Preview settings are remembered per account only for identical column headers in the same order. A changed layout or an older mapping without a header fingerprint triggers fresh detection. Map unrecognised columns manually. |
+| CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or directional debit and/or credit columns (each column has one role), balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names such as `01-OCT-2026`, ISO dates with or without a time, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. A decimal comma (`1.234,56`, `15,00`) is detected when the amounts can only be read that way; an amount that contradicts the decimal sign in use is a row error, never read without its separator. Thousands may be grouped in India's way (`1,00,000.00`). A Unicode minus or `-100 DR` denotes a debit. Contradictory signs such as `-100 CR` flag a row error. Preview settings are remembered per account only for identical column headers in the same order; the remembered date order and decimal sign give way to what a file itself proves. A changed layout or an older mapping without a header fingerprint triggers fresh detection. Map unrecognised columns manually. |
 | MT940 | Separate files per account and currency. `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
 | CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit (a reversal, `RvslInd`, keeps the direction `CdtDbtInd` gives: a returned payment is money in), end-to-end reference, remittance text, counterparty; running balance from `OPBD`. Statements in one file must name the same account and currency. An aggregate entry stays one movement (`aggregate: true`) with the bank entry reference and transaction details for manual allocation. Rules and automatic matching skip it. |
-| OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
+| OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate: the same movement imported before from the bank's CSV (same date, amount and text; the ID shown for want of a reference is left aside). A CSV of days already imported as OFX adds its lines again, so keep to one format for an account. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
 | QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
 
 Changing any CSV option clears the parsed rows. Choose **Update preview** and check the amounts before importing.
 The preview shows what will be imported, flags lines that are already in the account and warns when
 the file names another IBAN or currency. CAMT files containing different accounts or currencies are rejected
-at preview and import (`422 content: mixed_statement`). A CAMT currency must match the selected account
+at preview and import (`422 content: mixed_statement`). A PDF, an Excel workbook, a picture or another file that is no text
+is refused (`422 content: not_a_statement`). A CAMT currency must match the selected account
 (`422 content: other_currency`). Duplicates are detected with a hash of date, amount,
 description, reference and the occurrence number of identical lines in the file, salted with a secret
 kept inside the encrypted account, so the hash reveals nothing. Overlapping statements only add new
@@ -343,6 +344,8 @@ guarantee pays.
 - **Schedules.** `count` cheques of one amount, numbered on from the first (000101, 000102…), dated every
   `every_months` from the first date, sharing one invoice or bill in date order; all or none are recorded, and
   together they may not settle more than the document asks.
+- **Once.** A cheque typed again while one with the same number, bank, party, currency and amount is open is questioned
+  (`409 duplicate`; `allow_duplicate: true` records it), alone or in a schedule.
 - **Never before its date.** A cheque is not presented before the date written on it (Federal Decree-Law 50/2022
   Art. 648): depositing, clearing, bouncing or a part payment before it is refused (`422 date: before_cheque_date`), and
   bank suggestions never offer it before then. Clearing or returning a cheque cannot predate the payment it
@@ -627,7 +630,7 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `/api/companies/:cid/cheques?direction&status` | – | `{ items: Cheque[], summary: { received, issued } }`. Each side gives counts and `currencies[]` with amount, buckets, by_bank and by_month. Only single-currency lists have an overall monetary total. (the member's areas: received with sales, issued with purchases) |
-| POST | `/cheques` | `{ direction, number?, bank?, party?, contact_id?, amount, currency?, date?, cheque_date, security?, memo?, links?: [{ id, amount? }], account_id? (issued), book_id?, payee_only? }` | `201` `Cheque` |
+| POST | `/cheques` | `{ direction, number?, bank?, party?, contact_id?, amount, currency?, date?, cheque_date, security?, memo?, links?: [{ id, amount? }], account_id? (issued), book_id?, payee_only?, allow_duplicate? }` | `201` `Cheque` |
 | POST | `/cheques/schedule` | the same with `count` (2–60) and `every_months` (1–12), one link at most | `201` `Cheque[]` |
 | GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
 | POST | `/cheques/:id/{deposit,clear,bounce,partial,undo_partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |

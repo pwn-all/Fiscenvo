@@ -836,9 +836,7 @@ async fn correct_held(
     }
     invoices::payment_fields(input); // as on issue: a deemed supply is paid by no means, and the UAE list's codes
     invoices::validate(input)?;
-    let mut customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let mut customer = crate::customers::of_document(&st.db, ctx, input.customer_id.unwrap_or_default()).await?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
     let mut seller = invoices::seller(st, ctx, &s).await?;
     let group = crate::vat_group::load(st, ctx).await?;

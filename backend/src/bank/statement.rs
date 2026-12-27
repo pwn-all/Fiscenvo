@@ -74,8 +74,17 @@ pub fn detect(text: &str) -> &'static str {
     }
 }
 
+/// A PDF, an Excel workbook, a picture or another file read as text: a statement has no NUL, those have one in their
+/// first bytes (a PDF names itself).
+fn binary(text: &str) -> bool {
+    text.trim_start().starts_with("%PDF") || text.chars().take(1000).any(|c| c == '\0')
+}
+
 pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Parsed, String> {
     let text = text.trim_start_matches('\u{feff}');
+    if binary(text) {
+        return Err("not_a_statement".into());
+    }
     match format {
         "camt053" => camt053(text),
         "mt940" => mt940(text),
@@ -92,6 +101,40 @@ pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Pa
 /// Beyond 10^13 (no real statement) an amount is unreadable, so running balances cannot overflow.
 fn bounded(d: Decimal) -> Option<Decimal> {
     (d.abs() <= Decimal::from(10_000_000_000_000_i64)).then_some(d)
+}
+
+/// Digits as a plain decimal: at most one `point`, and `group` only between thousands (or as India groups them,
+/// `1,00,000.00`). `None` when the notation is another one: a separator is never just dropped, or `15,00` is 1500.
+fn plain(digits: &str, point: char, group: char) -> Option<String> {
+    let (whole, part) = digits.split_once(point).map_or((digits, None), |(w, p)| (w, Some(p)));
+    let groups: Vec<&str> = whole.split(group).collect();
+    let last = groups.len() - 1;
+    let grouped = groups.iter().enumerate().all(|(i, g)| match i {
+        _ if last == 0 => true,
+        0 => (1..=3).contains(&g.len()),
+        i if i == last => g.len() == 3,
+        _ => (2..=3).contains(&g.len()),
+    });
+    let whole = groups.concat();
+    match part {
+        _ if !grouped => None,
+        Some(p) if p.contains([point, group]) => None,
+        Some(p) => Some(format!("{whole}.{p}")),
+        None => Some(whole),
+    }
+}
+
+/// Whether amounts are written `1.234,56` (`true`) or `1,234.56` (`false`), when the cells prove it: some can only be
+/// read one way, and none only the other way.
+fn decimal_comma<'a>(cells: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let (mut comma, mut point) = (false, false);
+    for raw in cells {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
+        let (c, p) = (plain(&digits, ',', '.').is_some(), plain(&digits, '.', ',').is_some());
+        comma |= c && !p;
+        point |= p && !c;
+    }
+    (comma != point).then_some(comma)
 }
 
 /// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `AED 1,234.56`.
@@ -137,8 +180,8 @@ fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<
     if digits.contains(['+', '-', '(', ')']) || sign.zip(direction).is_some_and(|(a, b)| a != b) {
         return None;
     }
-    let s = if decimal_comma { digits.replace('.', "").replace(',', ".") } else { digits.replace(',', "") };
-    if s.is_empty() || s.matches('.').count() > 1 {
+    let s = if decimal_comma { plain(digits, ',', '.')? } else { plain(digits, '.', ',')? };
+    if s.is_empty() {
         return None;
     }
     let d = bounded(s.parse().ok()?)?;
@@ -201,17 +244,22 @@ pub fn date(raw: &str, format: &str) -> Option<Date> {
 
 /// Day-first unless some date only makes sense month-first (UAE banks write day first).
 fn guess_date_format<'a>(cells: impl Iterator<Item = &'a str>) -> &'static str {
+    proven_date_format(cells).unwrap_or("dmy")
+}
+
+/// The order of the date parts, when some date can only be read that way.
+fn proven_date_format<'a>(cells: impl Iterator<Item = &'a str>) -> Option<&'static str> {
     let mut first_big = false;
     let mut second_big = false;
     for raw in cells {
         let Some(p) = date_parts(raw) else { continue };
         if p[0].len() == 4 {
-            return "ymd";
+            return Some("ymd");
         }
         first_big |= p[0].parse::<u32>().is_ok_and(|v| v > 12);
         second_big |= p[1].parse::<u32>().is_ok_and(|v| v > 12);
     }
-    if second_big && !first_big { "mdy" } else { "dmy" }
+    (first_big != second_big).then_some(if second_big { "mdy" } else { "dmy" })
 }
 
 // ---------------------------------------------------------------------------
@@ -327,11 +375,37 @@ pub fn suggest_mapping(rows: &[Vec<String>]) -> Option<CsvMapping> {
     None
 }
 
+/// What the file itself proves about its dates and numbers replaces the notation in `m`.
+fn learn_notation(rows: &[Vec<String>], m: &mut CsvMapping) {
+    let body = || rows.iter().skip(m.header_row.saturating_add(1));
+    let format = proven_date_format(body().filter_map(|r| cell(r, m.date)));
+    let columns = [m.amount, m.debit, m.credit, m.balance];
+    let comma = decimal_comma(body().flat_map(|r| columns.into_iter().filter_map(move |c| cell(r, c))));
+    if let Some(f) = format {
+        m.date_format = f.into();
+    }
+    if let Some(c) = comma {
+        m.decimal_comma = c;
+    }
+}
+
+/// The mapping an account remembers from an earlier file, for this one: the columns, and the date order and decimal
+/// sign only where this file does not prove its own.
+pub fn remembered(text: &str, mut m: CsvMapping) -> CsvMapping {
+    learn_notation(&rows(text.trim_start_matches('\u{feff}')), &mut m);
+    m
+}
+
 fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
     let rows = rows(text);
     let mut out = Parsed { format: "csv", ..Default::default() };
     out.sample = rows.iter().take(12).cloned().collect();
-    let Some(mut m) = mapping.or_else(|| suggest_mapping(&rows)) else {
+    let detected = || {
+        let mut m = suggest_mapping(&rows)?;
+        learn_notation(&rows, &mut m);
+        Some(m)
+    };
+    let Some(mut m) = mapping.or_else(detected) else {
         out.errors.push((0, "mapping_required".into()));
         return out;
     };
@@ -846,6 +920,75 @@ mod tests {
         assert_eq!(amount("1.234,56", true), Some(d("1234.56")));
         assert_eq!(amount("", false), None);
         assert_eq!(amount("1.2.3", false), None);
+    }
+
+    /// A separator that cannot be a thousands separator is never dropped: `15,00` is 15 or unreadable, never 1500.
+    #[test]
+    fn a_decimal_comma_is_not_a_thousands_separator() {
+        for raw in ["15,00", "1.234,50", "1234,5", "1234,567", "1,2345", ",500", "1.234.567,00"] {
+            assert_eq!(amount(raw, false), None, "{raw}");
+        }
+        for raw in ["15.00", "1,234.50", "1234.5", "1,234,567", "1,00,000.00"] {
+            assert_eq!(amount(raw, true), None, "{raw}");
+        }
+        assert_eq!(amount("-15,00", true), Some(d("-15")));
+        assert_eq!(amount("1.234.567,8", true), Some(d("1234567.8")));
+        assert_eq!(amount("1000,", true), Some(d("1000")), "MT940 writes a whole amount so");
+        assert_eq!(amount("1,00,000.50", false), Some(d("100000.50")), "Indian grouping");
+        assert_eq!(amount("1,234", false), Some(d("1234")));
+        assert_eq!(amount("1,234", true), Some(d("1.234")));
+    }
+
+    #[test]
+    fn the_decimal_sign_is_detected_from_the_file() {
+        let read = |text: &str| {
+            let p = parse(text, "csv", None).unwrap();
+            let amounts: Vec<Decimal> = p.lines.iter().map(|l| l.amount).collect();
+            (p.mapping.unwrap().decimal_comma, amounts, p.errors.len())
+        };
+        let comma =
+            "Date;Description;Amount\n01/12/2026;Sale;1.234,50\n02/12/2026;Fee;-15,00\n03/12/2026;Rent;-2.000\n";
+        assert_eq!(read(comma), (true, vec![d("1234.50"), d("-15"), d("-2000")], 0));
+        let point =
+            "Date;Description;Amount\n01/12/2026;Sale;1,234.50\n02/12/2026;Fee;-15.00\n03/12/2026;Rent;-2,000\n";
+        assert_eq!(read(point), (false, vec![d("1234.50"), d("-15"), d("-2000")], 0));
+        let mixed = "Date;Description;Amount\n01/12/2026;Sale;1.234,50\n02/12/2026;Fee;-15.00\n";
+        assert_eq!(read(mixed), (false, vec![d("-15")], 1), "the contradicting row is an error, not a guess");
+        // The balance proves it too.
+        let balance = "Date;Description;Amount;Balance\n01/12/2026;Sale;1.234;1.234,00\n";
+        assert_eq!(read(balance), (true, vec![d("1234")], 0));
+    }
+
+    /// A remembered mapping keeps the columns; the date order and the decimal sign follow the file that proves its own.
+    #[test]
+    fn a_remembered_notation_gives_way_to_the_file() {
+        let first = parse("Date,Details,Amount\n02/12/2026,Fee,-25.00\n", "csv", None).unwrap();
+        assert_eq!(first.lines[0].date, day(2026, 12, 2), "day first when nothing proves otherwise");
+        let kept = first.mapping.unwrap();
+        let next = "Date,Details,Amount\n12/02/2026,Fee,-25.00\n12/23/2026,Refund,10\n";
+        let p = parse(next, "csv", Some(remembered(next, kept.clone()))).unwrap();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(p.lines.iter().map(|l| l.date).collect::<Vec<_>>(), [day(2026, 12, 2), day(2026, 12, 23)]);
+        // And stays month first for a later file that proves nothing.
+        let quiet = "Date,Details,Amount\n12/05/2026,Fee,-1\n";
+        let p = parse(quiet, "csv", Some(remembered(quiet, p.mapping.unwrap()))).unwrap();
+        assert_eq!(p.lines[0].date, day(2026, 12, 5));
+        let comma = "Date;Details;Amount\n02/12/2026;Fee;-25,00\n";
+        assert!(remembered(comma, kept).decimal_comma);
+    }
+
+    #[test]
+    fn files_that_are_no_statement_are_refused() {
+        for (name, bytes) in [
+            ("PDF", &b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj"[..]),
+            ("Excel workbook", b"PK\x03\x04\x14\x00\x06\x00\x08\x00[Content_Types].xml"),
+            ("old Excel workbook", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00"),
+            ("PNG", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            ("JPEG", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01"),
+        ] {
+            let text = String::from_utf8_lossy(bytes);
+            assert_eq!(parse(&text, detect(&text), None).unwrap_err(), "not_a_statement", "{name}");
+        }
     }
 
     #[test]

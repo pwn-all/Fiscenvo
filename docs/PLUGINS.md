@@ -442,7 +442,9 @@ latter into `Err`.
 | `notify` | `email.send` | `{ subject, message }` → `null`: emails the company's owners and admins under the plugin's name (10 an hour) |
 
 `read` and `write` call the same functions as the app and the assistant (their input is the assistant
-tool's input, as MCP `tools/list` describes it), so validation, roles and the audit apply:
+tool's input, as MCP `tools/list` describes it), so validation, roles and the audit apply. A payment, customer or cheque like
+one already recorded is refused with `duplicate`: a call repeated after a timeout records nothing twice. Pass
+`allow_duplicate: true` only for a record known to be another one:
 
 | Permission | Operations |
 | --- | --- |

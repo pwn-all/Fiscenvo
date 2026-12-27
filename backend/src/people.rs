@@ -630,6 +630,7 @@ pub(crate) async fn store_profile(
     id: Option<Uuid>,
     p: &ProfileIn,
 ) -> AppResult<Person> {
+    let everyone = crate::payroll::lock_people(&mut *conn, ctx).await?;
     if let Some(manager) = p.hr.manager_id {
         // Manager links are sealed. Read the chart under ordered locks before locking a single
         // profile, in the same order as payroll. A concurrent change is visible after waiting.
@@ -670,6 +671,7 @@ pub(crate) async fn store_profile(
     };
     data.preserve_service();
     p.apply(&mut data);
+    crate::payroll::ensure_one_person(&everyone, existing.then_some(id), &data)?;
     if existing {
         // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).
         crate::revisions::track(&mut *conn, ctx, "employees", id, &data).await?;

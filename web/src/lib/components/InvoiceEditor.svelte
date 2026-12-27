@@ -480,7 +480,7 @@
 	async function ourselves() {
 		const p = app.company?.profile;
 		if (!p) return;
-		const own = customers.find((c) => c.tin && c.tin === p.tin);
+		const own = customers.find((c) => (c.tin && c.tin === p.tin) || (c.trn && c.trn === p.trn));
 		if (own) return selectCustomer(own.id);
 		try {
 			const body = { kind: 'business', name: `${p.legal_name} (${t('dm.self_name')})`.slice(0, 200), legal_name: p.legal_name, trn: p.trn, tin: p.tin,

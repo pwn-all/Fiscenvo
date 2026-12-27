@@ -1016,7 +1016,7 @@ async fn sandbox_queue_and_bulk() {
     assert_eq!(bell["einvoices"], json!({ "refused": 0, "queued": 0, "late": 0 }), "{bell}");
 
     // --- A buyer outside e-invoicing (predefined endpoint 9900000098): reported to the FTA, nobody to deliver to ------
-    let outside = json!({ "kind": "business", "name": "Mission", "legal_name": "Mission LLC", "trn": "100765432100003",
+    let outside = json!({ "kind": "business", "name": "Mission", "legal_name": "Mission LLC", "trn": "100765432100003", "allow_duplicate": true,
         "peppol_endpoint": "9900000098", "address": { "street": "Embassies", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let outside = ceo.ok("POST", &format!("{base}/customers"), Some(outside)).await["id"].as_str().unwrap().to_string();
     let only = issue(&mut ceo, &outside).await["id"].as_str().unwrap().to_string();

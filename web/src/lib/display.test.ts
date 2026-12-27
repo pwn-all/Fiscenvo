@@ -2,6 +2,7 @@
 // theme.svelte.ts, reports.ts, ledger.ts, settings.ts, dialog.svelte.ts, unsaved.ts, overcredit.ts, receivables.ts).
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { guards, visits } from '../../scripts/test-app.mjs';
 import { browser } from '../../scripts/test-browser.mjs';
 
@@ -272,4 +273,44 @@ test('A document goes by WhatsApp in the tab opened on the click, else by the sh
 	browser({ ...globals(), window: popup(false), navigator: nav(async () => { throw new Error('cancelled'); }) });
 	assert.equal(await receivables.openWhatsapp(null, '+971501234567', 'Copy me'), 'copied');
 	assert.equal(copied, 'Copy me');
+});
+
+test('Every field that keeps an invoice from being issued is named in words', async () => {
+	const { problemLabel } = await import('./problems.ts');
+	// The fields the pre-issue check names, and those of the issue itself.
+	const source = readFileSync(new URL('../../../backend/src/pint_ae.rs', import.meta.url), 'utf8').split('#[cfg(test)]')[0];
+	const checked = [...source.matchAll(/e\.add\((?:format!\()?"([^"]+)"/g)].map((m) => m[1].replace('{i}', '0'));
+	assert.ok(checked.includes('customer.trn') && checked.includes('lines.0.hs_code'), `the scan broke: ${checked}`);
+	const issue = ['customer_id', 'issue_date', 'supply_date', 'due_date', 'exchange_rate', 'emirate', 'lines.0.unit_price', 'lines.0.quantity', 'credit_note.original_invoice_id', 'debit_note.original_invoice_id'];
+	for (const locale of ['en', 'ar'] as const) {
+		applyLocale(locale);
+		for (const field of [...checked, ...issue]) assert.doesNotMatch(problemLabel(field), /_|\.\w/, `${locale}: ${field}`);
+	}
+	applyLocale('en');
+	assert.equal(problemLabel('customer_id'), 'Customer');
+	assert.equal(problemLabel('customer.trn'), 'Customer · TRN (VAT)');
+	assert.equal(problemLabel('lines.1.hs_code'), 'Item 2 · HS code');
+});
+
+test('A record the server questions as repeated is sent again only once the user confirms it', async () => {
+	const { askDuplicate } = await import('./duplicate.ts');
+	const sent: (true | undefined)[] = [];
+	const server = async (confirmed?: true) => {
+		sent.push(confirmed);
+		if (!confirmed) throw new ApiError(409, 'duplicate', 'Already recorded');
+		return 'saved';
+	};
+	const answer = async (yes: boolean) => {
+		dialog.current = null;
+		const result = askDuplicate(server, 'Another payment?');
+		while (!dialog.current) await new Promise((r) => setTimeout(r));
+		assert.equal(dialog.current.body, 'Another payment?');
+		dialog.current.resolve(yes);
+		return result;
+	};
+	assert.equal(await answer(false), null);
+	assert.deepEqual(sent.splice(0), [undefined]);
+	assert.equal(await answer(true), 'saved');
+	assert.deepEqual(sent, [undefined, true]);
+	await assert.rejects(askDuplicate(async () => Promise.reject(new ApiError(422, 'validation_failed', 'No')), ''), { status: 422 });
 });

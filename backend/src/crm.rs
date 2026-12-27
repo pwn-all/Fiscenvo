@@ -929,7 +929,7 @@ pub async fn insert_note(st: &AppState, ctx: &CompanyCtx, req: NoteIn) -> AppRes
         customer_id = customer_id.or(d.data.customer_id);
     }
     if let Some(c) = customer_id {
-        customers::load(&st.db, ctx, c).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
+        customers::of_document(&st.db, ctx, c).await?;
     }
     let data = NoteData {
         customer_id,

@@ -280,7 +280,7 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 pub struct RestoreIn {
-    allow_duplicate: bool,
+    pub allow_duplicate: bool,
 }
 
 pub async fn restore(
@@ -331,6 +331,16 @@ pub async fn restore(
     }
     if kind == "invoice" {
         crate::projects::check_sources(&mut tx, &ctx, id).await?;
+    }
+    if kind == "customer" && !req.allow_duplicate {
+        // Entered again while it was in the trash: two customers with one TRN split its balance.
+        let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM customers WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let customer: CustomerData = open_doc(&ctx.dek, "customers", id, &data.ok_or_else(AppError::not_found)?)?;
+        crate::customers::refuse_same_trn(&mut tx, &ctx, id, &customer).await?;
     }
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {

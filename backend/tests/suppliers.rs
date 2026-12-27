@@ -2008,6 +2008,7 @@ async fn payment_terms_set_due_dates() {
     let (mut ceo, base, _) = bills_company(&app, "terms").await;
     let customer = |name: &str, terms: Value| {
         json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+                "allow_duplicate": true,
                 "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
                 "payment_terms": terms })
     };

@@ -495,6 +495,7 @@ with box 1 as a whole.
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
+| `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
 | `income_outside_documents` | Manual journals (a member's, the assistant's or MCP's) credit an income account in the period: no box reads them. A standard-rated sale needs a tax invoice; opening balances, accruals and reclassifications are fine (warning; the references are the journals). |
 | `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers), or box 6 itself (`6`) when none is recorded (customs reported an import no purchase holds). A warning until box 7 makes up the difference, then information. |
 

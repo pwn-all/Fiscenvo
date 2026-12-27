@@ -188,6 +188,7 @@ export const en = {
 	'p.written_off': 'Written off (bad debt)',
 	'rcd.given_title': 'Reverse charge declarations given',
 	'rcd.given_hint': 'The written declarations you gave this supplier before buying under the reverse charge: that you are registered and buy to resell or to use in production. Metal scrap: one for each purchase.',
+	'v.before_vat': 'UAE VAT started on 1 January 2018: check the date',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -377,4 +378,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'p.written_off': 'مشطوب (ديون معدومة)',
 	'rcd.given_title': 'إقرارات الاحتساب العكسي المقدمة',
 	'rcd.given_hint': 'الإقرارات المكتوبة التي قدمتها لهذا المورد قبل الشراء بموجب آلية الاحتساب العكسي: تفيد بأنك مسجل وتشتري بغرض إعادة البيع أو للاستخدام في الإنتاج. الخردة المعدنية: إقرار واحد لكل عملية شراء.',
+	'v.before_vat': 'بدأ تطبيق ضريبة القيمة المضافة في الدولة في 1 يناير 2018: تحقق من التاريخ',
 };

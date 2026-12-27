@@ -197,6 +197,8 @@ export type Customer = {
 	whatsapp_consent?: { phone: string; date: string; language: 'en' | 'ar' };
 	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
 	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
+	/** Drafts, open quotes and orders and running recurring invoices that name it. */
+	open_documents?: number;
 	id: string;
 	created_at: string;
 	updated_at: string;

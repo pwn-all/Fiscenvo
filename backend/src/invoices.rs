@@ -2795,15 +2795,15 @@ async fn insert_with_source(
     need_assets(ctx, &input)?;
     // On the caller's connection: asking the pool for a second one while holding the run's row lock can
     // starve the pool when many companies automate at once.
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM customers WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
-    )
-    .bind(input.customer_id)
-    .bind(ctx.id)
-    .fetch_one(&mut *db)
-    .await?;
-    if !exists {
-        return Err(AppError::field("customer_id", "invalid"));
+    let deleted: Option<bool> =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM customers WHERE id = $1 AND company_id = $2")
+            .bind(input.customer_id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if deleted != Some(false) {
+        let code = if deleted.is_some() { "in_trash" } else { "invalid" };
+        return Err(AppError::field("customer_id", code));
     }
     let id = Uuid::now_v7();
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
@@ -2911,9 +2911,7 @@ pub(crate) async fn insert_draft_tx(
     linked_original(st, ctx, &mut input, false).await?;
     let fx_source = vat_rate(st, ctx, &mut input).await?;
     validate(&input)?;
-    let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let customer = customers::of_document(&st.db, ctx, input.customer_id.unwrap()).await?;
     line_accounts(st, ctx, &mut input, &customer, member).await?;
     let id = Uuid::now_v7();
     let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
@@ -2981,9 +2979,7 @@ pub async fn update(
     if input.kind != s.kind || input.credit() != s.doc.input.credit() {
         return Err(AppError::field("kind", "invalid"));
     }
-    let customer = customers::load(&st.db, &ctx, input.customer_id.unwrap())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    let customer = customers::of_document(&st.db, &ctx, input.customer_id.unwrap()).await?;
     line_accounts(&st, &ctx, &mut input, &customer, true).await?;
     s.doc.input = input;
     s.doc.fx_source = fx_source;
@@ -3172,13 +3168,12 @@ pub(crate) async fn issue_loaded(
     }
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;
-    let mut customer = customers::load(
+    let mut customer = customers::of_document(
         &st.db,
         ctx,
         s.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?,
     )
-    .await
-    .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    .await?;
     crate::sanctions::hold_customer(st, ctx, customer.id).await?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
@@ -3373,6 +3368,14 @@ pub(crate) async fn issue_loaded(
     crate::projects::check_sources(&mut tx, ctx, id).await?;
     // Price and reserve each linked purchase under its row lock until issue commits (Executive Regulation Art. 29(5)).
     crate::vat_records::margin_prices(&mut tx, ctx, &mut s).await?;
+    // No supply before 1 January 2018 bears UAE VAT (Federal Decree-Law 8/2017 Art. 85): most likely a mistyped year.
+    let t = s.doc.totals();
+    if !(t.tax_total + t.margin_vat).is_zero()
+        && crate::filings::tax_date(&s).is_some_and(|d| d < time::macros::date!(2018 - 01 - 01))
+    {
+        let field = if s.doc.input.supply_date.is_some() { "supply_date" } else { "issue_date" };
+        return Err(AppError::field(field, "before_vat"));
+    }
     pint_ae::check(&s.doc)?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
@@ -4428,6 +4431,8 @@ pub struct PaymentIn {
     /// Recorded by a bank reconciliation: its account and rate are the line's (any rate, also on an AED document).
     #[serde(skip)]
     pub reconciled: bool,
+    /// The user confirmed that a payment with the date, amount and reference of a recorded one is another one.
+    pub allow_duplicate: bool,
 }
 
 async fn add_payment(
@@ -4439,10 +4444,30 @@ async fn add_payment(
     Ok(Json(record_payment(&st, &ctx, id, req).await?.to_json(None)))
 }
 
-/// Records a manual payment (used by the API and the AI agent).
+/// Whether two payments of a document look like one entered twice: the same day, amount and (non-empty) reference.
+pub(crate) fn same_payment(a: (&str, Decimal, Option<&str>), b: (&str, Decimal, Option<&str>)) -> bool {
+    let reference = |r: Option<&str>| r.map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty());
+    (a.0, a.1) == (b.0, b.1) && reference(a.2).is_some_and(|r| reference(b.2) == Some(r))
+}
+
+/// `409 duplicate` for a payment that repeats a recorded one ([`same_payment`]).
+pub(crate) fn repeated_payment() -> AppError {
+    AppError::conflict("duplicate", "A payment with this date, amount and reference is already recorded here")
+}
+
+/// Records a manual payment (used by the API, the AI agent and plugins): a repeated one is refused unless
+/// `allow_duplicate`. Payments the app records by itself (bank matches, direct debits, marketplaces) check their own
+/// source and take [`record_payment_on`].
 pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: PaymentIn) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
-    record_payment_on(st, ctx, load(st, ctx, id).await?, req).await
+    let s = load(st, ctx, id).await?;
+    let new = (req.date.as_str(), req.amount, req.reference.as_deref());
+    let recorded = |p: &Payment| same_payment((&p.date, p.amount, p.reference.as_deref()), new);
+    // More than is still due is refused as such, not questioned.
+    if !req.allow_duplicate && req.amount <= s.doc.totals().due && s.doc.payments.iter().any(recorded) {
+        return Err(repeated_payment());
+    }
+    record_payment_on(st, ctx, s, req).await
 }
 
 /// `record_payment` on the version `s` the caller loaded and checked: 409 `invoice_changed` if the invoice changed
@@ -4511,8 +4536,10 @@ async fn record_payment_to(
     if day.is_none() {
         e.add("date", "invalid_date");
     }
-    if req.amount <= Decimal::ZERO || req.amount > due {
+    if req.amount <= Decimal::ZERO {
         e.add("amount", "out_of_range");
+    } else if req.amount > due {
+        e.add("amount", "amount_exceeds_due");
     } else {
         e.decimal("amount", req.amount, Decimal::ZERO, due, 2);
     }

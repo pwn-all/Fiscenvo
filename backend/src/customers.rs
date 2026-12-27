@@ -495,7 +495,7 @@ fn from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Customer> 
 }
 
 /// All live (not trashed) customers of the company.
-pub async fn load_all(db: &PgPool, ctx: &CompanyCtx) -> AppResult<Vec<Customer>> {
+pub async fn load_all(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Customer>> {
     let rows = sqlx::query(
         "SELECT id, data, created_at, updated_at FROM customers WHERE company_id = $1 AND deleted_at IS NULL",
     )
@@ -515,6 +515,23 @@ pub async fn load(db: &PgPool, ctx: &CompanyCtx, id: Uuid) -> AppResult<Customer
     from_row(ctx, &r)
 }
 
+/// The customer a document names: `422 customer_id: in_trash` when it was deleted (restore it or choose another), else
+/// `invalid`.
+pub async fn of_document(db: &PgPool, ctx: &CompanyCtx, id: Uuid) -> AppResult<Customer> {
+    match load(db, ctx, id).await {
+        Err(AppError::Api { code: "not_found", .. }) => {
+            let deleted: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM customers WHERE id = $1 AND company_id = $2)")
+                    .bind(id)
+                    .bind(ctx.id)
+                    .fetch_one(db)
+                    .await?;
+            Err(AppError::field("customer_id", if deleted { "in_trash" } else { "invalid" }))
+        }
+        other => other,
+    }
+}
+
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Customer>>> {
     let rows = sqlx::query(
         "SELECT id, data, created_at, updated_at FROM customers WHERE company_id = $1 AND deleted_at IS NULL",
@@ -531,14 +548,50 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
 async fn create(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(mut data): Input<CustomerData>,
+    Input(body): Input<CustomerIn>,
 ) -> AppResult<(StatusCode, Json<Customer>)> {
+    let mut data = body.data;
     crate::custom_fields::check(&st, &ctx, "customer", None, &mut data.custom_fields).await?;
-    Ok((StatusCode::CREATED, Json(insert(&st, &ctx, data).await?)))
+    Ok((StatusCode::CREATED, Json(insert(&st, &ctx, data, body.allow_duplicate).await?)))
 }
 
-/// Validates and stores a customer (used by the API and the AI agent).
-pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> AppResult<Customer> {
+/// The customers, read in a transaction that keeps every other writer of a customer's TRN waiting.
+pub(crate) async fn lock_all(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<Customer>> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("customer_identity:{}", ctx.id))
+        .execute(&mut *conn)
+        .await?;
+    load_all(conn, ctx).await
+}
+
+/// `409 duplicate` when another customer has this TRN: its invoices, balance and credit limit would be split. Branches
+/// of one registration may each be a customer, so the user can confirm it (`allow_duplicate`); members of a VAT group
+/// share its TRN and have a TIN each.
+pub(crate) async fn refuse_same_trn(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &CustomerData,
+) -> AppResult<()> {
+    if data.trn.is_none() {
+        return Ok(());
+    }
+    let members = |c: &CustomerData| c.tin.is_some() && data.tin.is_some() && c.tin != data.tin;
+    let same = |c: &Customer| c.id != id && c.data.trn == data.trn && !members(&c.data);
+    match lock_all(conn, ctx).await?.into_iter().find(same) {
+        Some(c) => Err(AppError::conflict("duplicate", format!("The customer {} already has this TRN", c.data.name))),
+        None => Ok(()),
+    }
+}
+
+/// Validates and stores a customer (used by the API, the AI agent and plugins). `allow_duplicate`: past another
+/// customer with the same TRN.
+pub async fn insert(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut data: CustomerData,
+    allow_duplicate: bool,
+) -> AppResult<Customer> {
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
@@ -546,6 +599,9 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     crate::dimensions::check_default(st, ctx, &data.dims, "dims").await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    if !allow_duplicate {
+        refuse_same_trn(&mut tx, ctx, id, &data).await?;
+    }
     let now: OffsetDateTime =
         sqlx::query_scalar("INSERT INTO customers (id, company_id, data) VALUES ($1, $2, $3) RETURNING created_at")
             .bind(id)
@@ -561,7 +617,8 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
 }
 
 /// The customer, with `overpaid`: invoices paid beyond their total and not refunded (a credit on them), and `credit`:
-/// its limit, hold and what it owes (`statements::credit_json`).
+/// its limit, hold and what it owes (`statements::credit_json`); `open_documents`: how many drafts, open quotes and
+/// orders and running recurring invoices name it, which could not go on without it.
 async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -581,6 +638,9 @@ async fn read(
         })
         .collect();
     out["overpaid"] = serde_json::json!(overpaid);
+    let drafts = all.iter().filter(|s| s.status == "draft" && s.doc.input.customer_id == Some(id)).count();
+    out["open_documents"] =
+        json!(drafts + crate::sales::open_with(&st, &ctx, id).await? + crate::orders::open_with(&st, &ctx, id).await?);
     out["credit"] = crate::statements::credit_json(&st, &ctx, &customer, &all).await?;
     Ok(Json(out))
 }
@@ -592,7 +652,7 @@ pub async fn set_credit_hold(st: &AppState, ctx: &CompanyCtx, id: Uuid, on: bool
         return Ok(());
     }
     c.data.credit_hold = on;
-    store(st, ctx, id, c.data, v::version(&Some(c.updated_at))?).await?;
+    store(st, ctx, id, c.data, v::version(&Some(c.updated_at))?, false).await?;
     ctx.audit(&st.db, "customer.credit_hold", json!({ "customer_id": id, "on": on })).await;
     Ok(())
 }
@@ -605,6 +665,9 @@ pub struct CustomerIn {
     pub data: CustomerData,
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// The user confirmed that another customer with this TRN is meant (a branch of the same registration).
+    #[serde(default)]
+    pub allow_duplicate: bool,
 }
 
 pub async fn update(
@@ -637,21 +700,27 @@ pub async fn update(
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at.or(Some(current.updated_at)))?;
-    let saved = store(&st, &ctx, id, data, version).await?;
+    let new_trn = !body.allow_duplicate && data.trn != stored.trn;
+    let saved = store(&st, &ctx, id, data, version, new_trn).await?;
     ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
     crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
     Ok(Json(saved))
 }
 
 /// Writes a customer, only over the version `version` (`409 customer_changed` otherwise), or over any without one.
+/// `new_trn`: refused when another customer has its TRN ([`refuse_same_trn`]).
 async fn store(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     data: CustomerData,
     version: Option<OffsetDateTime>,
+    new_trn: bool,
 ) -> AppResult<Customer> {
     let mut tx = ctx.begin(&st.db).await?;
+    if new_trn {
+        refuse_same_trn(&mut tx, ctx, id, &data).await?;
+    }
     crate::revisions::track(&mut tx, ctx, "customers", id, &data).await?;
     let r = sqlx::query(
         "UPDATE customers SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
@@ -720,7 +789,7 @@ async fn peppol_check(
     }
     data.normalize();
     // Over the version read: an edit saved while the provider answered is not overwritten (409).
-    let saved = store(&st, &ctx, id, data, version).await?;
+    let saved = store(&st, &ctx, id, data, version, false).await?;
     ctx.audit(&st.db, "customer.peppol_checked", json!({ "customer_id": id, "registered": registered })).await;
     let mut out = json!(saved);
     out["registered"] = json!(registered);

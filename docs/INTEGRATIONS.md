@@ -120,6 +120,9 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   Supply a decimal such as `"100.00"` for a partial application. Both this and `record_payment`
   reject null, blank or malformed amounts, currency labels and fractions smaller than one fil.
   A comma can group thousands, as in `"1,000.50"`.
+- `record_payment`, `create_customer`, `update_customer`, `record_cheque` and `restore_from_trash` answer the error
+  `duplicate` for a record like one already there; ask the user, then repeat the call with `allow_duplicate: true`
+  ([API.md](API.md#repeated-records)).
 - Document lines (`create_invoice_draft`, `update_invoice_draft`, `create_credit_note_draft`, `create_quote`,
   `create_recurring_invoice`, `create_sales_order`) take `quantity`, `unit_price`, `discount_percent`,
   `purchase_price` and the document's `exchange_rate` as plain numbers (commas only group thousands). A value

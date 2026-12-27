@@ -332,6 +332,15 @@ async fn tokens_oauth_mcp_and_confirmations() {
     )
     .await;
     assert_eq!(created["result"]["isError"], false, "{created}");
+    // A customer whose TRN is known is questioned; the assistant repeats the call once its user confirmed.
+    let mut branch = json!({ "name": "Oasis Deira", "trn": "100765432100003", "street": "Al Rigga", "city": "Dubai",
+                             "emirate": "DXB", "country": "AE" });
+    for (confirmed, refused) in [(false, true), (true, false)] {
+        branch["allow_duplicate"] = json!(confirmed);
+        let r = mcp(&app, &write, "tools/call", json!({ "name": "create_customer", "arguments": branch })).await;
+        assert_eq!(r["result"]["isError"], refused, "{r}");
+        assert_eq!(r.to_string().contains("duplicate"), refused, "{r}");
+    }
     let d2 = draft(&mut ceo, &base, &customer).await;
     let blocked =
         mcp(&app, &write, "tools/call", json!({ "name": "issue_invoice", "arguments": { "invoice": d2 } })).await;

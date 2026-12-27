@@ -189,7 +189,8 @@ export const en = {
 	'bank.income_vat.exempt': 'Exempt (box 5), e.g. deposit interest',
 	'bank.income_vat.zero': 'Zero-rated (box 4)',
 	'bank.income_vat.out_of_scope': 'Out of scope (not in the return), e.g. dividends',
-	'bank.income_vat_hint': 'A standard-rated supply needs a tax invoice: issue one and match this line to it.'
+	'bank.income_vat_hint': 'A standard-rated supply needs a tax invoice: issue one and match this line to it.',
+	'v.not_a_statement': 'This is a PDF, an Excel workbook, a picture or another file, not a statement. Download the statement from your bank as CSV, MT940, CAMT.053, OFX or QIF.',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -378,5 +379,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.income_vat.exempt': 'معفاة (الخانة 5)، على سبيل المثال: فوائد الودائع',
 	'bank.income_vat.zero': 'خاضع لنسبة الصفر (الخانة 4)',
 	'bank.income_vat.out_of_scope': 'خارج النطاق (غير مدرجة في الإقرار)، على سبيل المثال: توزيعات الأرباح',
-	'bank.income_vat_hint': 'تتطلب التوريدات الخاضعة للمعدل القياسي فاتورة ضريبية: قم بإصدار فاتورة ضريبية وقم بمطابقة هذا البند معها.'
+	'bank.income_vat_hint': 'تتطلب التوريدات الخاضعة للمعدل القياسي فاتورة ضريبية: قم بإصدار فاتورة ضريبية وقم بمطابقة هذا البند معها.',
+	'v.not_a_statement': 'هذا ملف PDF أو مصنف Excel أو صورة أو ملف آخر، وليس كشف حساب. نزّل كشف الحساب من البنك بصيغة CSV أو MT940 أو CAMT.053 أو OFX أو QIF.',
 };

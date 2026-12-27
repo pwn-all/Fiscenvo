@@ -155,7 +155,8 @@
 	}
 
 	async function removeCustomer() {
-		if (!(await ask({ title: t('cust.delete_title'), body: t('cust.delete_body'), confirm: t('trash.move'), danger: true }))) return;
+		const open = customer?.open_documents ? `${t('cust.delete_open', { n: customer.open_documents })} ` : '';
+		if (!(await ask({ title: t('cust.delete_title'), body: `${open}${t('cust.delete_body')}`, confirm: t('trash.move'), danger: true }))) return;
 		try {
 			await del(`/api/companies/${cid}/customers/${id}`);
 			toast(t('cust.deleted'));

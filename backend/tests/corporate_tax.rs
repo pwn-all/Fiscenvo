@@ -270,7 +270,7 @@ async fn customer(b: &mut Browser, base: &str, name: &str) -> String {
     b.ok(
         "POST",
         &format!("{base}/customers"),
-        Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": "100765432100003",
+        Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": "100765432100003", "allow_duplicate": true,
                      "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
     )
     .await["id"]

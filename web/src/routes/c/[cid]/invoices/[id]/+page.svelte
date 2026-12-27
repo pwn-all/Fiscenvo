@@ -4,6 +4,8 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { askDuplicate } from '#lib/duplicate.ts';
+	import { problemLabel } from '#lib/problems.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
@@ -318,18 +320,28 @@
 		e.preventDefault();
 		if (!isDecimal(pay.amount, 2) || Number(pay.amount) <= 0) return (payError = 'invalid_decimal');
 		if (credit && refundTo) return refundOnline();
-		const ok = await act(
-			'pay',
-			() =>
-				post<Invoice>(`${base}/payments`, {
-					...pay,
-					reference: pay.reference.trim() || undefined,
-					account: pay.account || undefined,
-					rate: inv?.currency !== 'AED' && pay.rate ? decimalInput(pay.rate).trim() : undefined
-				}),
-			t(credit ? 'cr.refunded' : 'pay.recorded')
-		);
-		if (ok) payOpen = false;
+		const body = {
+			...pay,
+			reference: pay.reference.trim() || undefined,
+			account: pay.account || undefined,
+			rate: inv?.currency !== 'AED' && pay.rate ? decimalInput(pay.rate).trim() : undefined
+		};
+		payError = '';
+		busy = 'pay';
+		try {
+			const saved = await askDuplicate((allow_duplicate) => post<Invoice>(`${base}/payments`, { ...body, allow_duplicate }), t('pay.duplicate'));
+			if (!saved) return;
+			await setInv(saved);
+			payOpen = false;
+			toast(t(credit ? 'cr.refunded' : 'pay.recorded'));
+		} catch (e) {
+			if (!(e instanceof ApiError && e.fields.amount)) return toastError(e);
+			payError = e.fields.amount;
+			// Someone else recorded a payment meanwhile: the page and the hint show what is still due.
+			if (payError === 'amount_exceeds_due') await get<Invoice>(base).then(setInv, () => {});
+		} finally {
+			busy = null;
+		}
 	}
 
 	// Credit notes: apply the credit left to an open invoice of the same customer and currency ---------
@@ -565,8 +577,6 @@
 		}
 	}
 
-	const fieldLabel = (path: string) =>
-		tc('fld', path) !== path ? tc('fld', path) : path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', queued: 'warn', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
 	// A "submitted" without a provider reference never reached the provider (older versions): send it again. A
 	// sandbox or test transmission is none: it goes again once a live provider is set up. A refused one goes again
@@ -678,7 +688,7 @@
 			<div class="alert danger stack tight no-print" role="alert" style="margin-bottom: 16px">
 				<strong>{t('view.problems')}</strong>
 				<ul>
-					{#each problems.filter(([f, c]) => !(f === 'issue_date' && c === 'must_be_today')) as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
+					{#each problems.filter(([f, c]) => !(f === 'issue_date' && c === 'must_be_today')) as [field, code] (field)}<li><strong>{problemLabel(field)}</strong> — {tc('v', code)}</li>{/each}
 				</ul>
 			</div>
 		{/if}
@@ -992,7 +1002,7 @@
 		{#if Object.keys(fixErrors).some((f) => !f.startsWith('lines.') && !['purchase_order', 'buyer_reference'].includes(f))}
 			<div class="alert danger small" role="alert">
 				<ul>
-					{#each Object.entries(fixErrors) as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
+					{#each Object.entries(fixErrors) as [field, code] (field)}<li><strong>{problemLabel(field)}</strong> — {tc('v', code)}</li>{/each}
 				</ul>
 			</div>
 		{/if}
@@ -1053,6 +1063,7 @@
 					<FxRate {cid} id="pay-rate" label={t('mny.rate', { currency: inv.currency })} currency={inv.currency} date={pay.date} vat={false} bind:value={pay.rate} />
 				{/if}
 			</div>
+			{#if payError === 'amount_exceeds_due' && inv}<p class="small strong" role="status">{t('pay.still_due', { amount: money(credit ? creditLeft.toFixed(2) : dueOn(inv, pay.date), inv.currency) })}</p>{/if}
 			{#if !credit}<p class="small muted">{t('mny.into_hint')}</p>{/if}
 			{#if inv && inv.currency !== 'AED'}<p class="small muted">{t('mny.rate_hint')}</p>{/if}
 		{/if}
