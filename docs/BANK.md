@@ -38,17 +38,18 @@ audit entry `bank.import_undone` lists the kept lines' ids (`kept`), whose histo
 The dashboard's **Bank accounts** card and the Bank page show every account in use with the same figures and totals
 (`GET /bank/balances`):
 
-- **Balance**: the opening balance plus the account's lines, as on the Bank page, in the account's currency. An account
-  in another currency also shows its value in AED at today's rate ([FX-RATES.md](FX-RATES.md)), or at the account's own
-  rate when none was published in the last week (IAS 21.23(a)). A cash float holds what the books say, and so does an
-  AED account without any line (no statement imported) once something is booked on it.
+- **Balance**: the opening balance plus the account's lines up to today, in the account's currency; a line dated ahead
+  counts from its day. An account in another currency also shows its value in AED at today's rate
+  ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
+  currency (IAS 21.23(a)). A cash float holds what the books say, and so does an AED account without any line (no
+  statement imported) once something is booked on it.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
   shows where it differs from the balance: lines to reconcile, payments recorded by hand that no statement has brought
   yet, an opening balance without its [opening journal](#ledger), or an exchange difference not revalued yet.
   A [reconciliation statement](#reconciliation-statements) names each item. Payments recorded without an account are on
-  1010; when no account has that code they are listed as *Recorded without an account*.
+  1010; when no account has that code, an archived one included, they are listed as *Recorded without an account*.
 - Book figures are for members who see the whole ledger: the accounting area, and payroll totals once the company runs
   payroll ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 

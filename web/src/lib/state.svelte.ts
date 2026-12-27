@@ -6,11 +6,17 @@ import type { Company, Me } from './types';
 import { modals } from './dialog.svelte';
 import { namesFields } from './refusal';
 
-export const app = $state<{ me: Me | null; company: Company | null; online: boolean }>({
+export const app = $state<{ me: Me | null; company: Company | null; online: boolean; worked: number }>({
 	me: null,
 	company: null,
-	online: typeof navigator === 'undefined' ? true : navigator.onLine
+	online: typeof navigator === 'undefined' ? true : navigator.onLine,
+	/** Automatic runs that changed something since the app was opened: a page of figures loads them again. */
+	worked: 0
 });
+
+/** Whether an automatic run did anything (`POST /automation/run`): a count above zero, or `true`, anywhere in its answer. */
+export const didWork = (r: unknown): boolean =>
+	r === true || (typeof r === 'number' ? r > 0 : !!r && typeof r === 'object' && Object.values(r).some(didWork));
 
 onUnauthorized(() => {
 	app.me = null;

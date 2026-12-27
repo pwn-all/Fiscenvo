@@ -280,7 +280,7 @@ pub(crate) fn purchase_item(
         number: d.document_number.as_deref().unwrap_or_default(),
         date,
         booked: date,
-        due: d.due_date.as_deref().and_then(v::parse_date).filter(|_| !negative),
+        due: e.due_on(open, as_of).filter(|_| !negative),
         currency: &d.currency,
         fx: d.fx(),
         total: if negative { -total } else { total },
@@ -622,6 +622,19 @@ pub fn summarize(items: &[Item], buckets: &[u32]) -> (Vec<AgingRow>, Vec<Decimal
     (by.into_values().collect(), totals, total)
 }
 
+/// Documents in another currency at what `account` carries for them: their rate, less the AED their settlements took.
+pub(crate) fn at_carrying(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]) {
+    let sign = if account == ledger::acct::PAYABLES { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+    if items.iter().any(|i| i.currency != "AED") {
+        let balances = books.foreign_balances(as_of, account);
+        for item in items {
+            if let Some(balance) = balances.get(&item.doc_id) {
+                item.aed = sign * *balance;
+            }
+        }
+    }
+}
+
 /// A stock receipt or landed cost whose supplier's bill is not in the books yet, whole or in part.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 struct Unbilled {
@@ -643,14 +656,7 @@ struct Unbilled {
 fn control(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]) -> (Decimal, Vec<Unbilled>, Decimal) {
     let sign = if account == ledger::acct::PAYABLES { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
     let zero = round2(Decimal::ZERO);
-    if items.iter().any(|i| i.currency != "AED") {
-        let balances = books.foreign_balances(as_of, account);
-        for item in items {
-            if let Some(balance) = balances.get(&item.doc_id) {
-                item.aed = sign * *balance;
-            }
-        }
-    }
+    at_carrying(books, account, as_of, items);
     let (mut all, mut revalued) = (zero, zero);
     // A receipt and what its bills clear carry its id, the receipt first (`items::postings`).
     let (mut stock, mut at): (Vec<Unbilled>, HashMap<Uuid, usize>) = Default::default();

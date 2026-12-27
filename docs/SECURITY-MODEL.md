@@ -162,20 +162,22 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   actuals, consolidation and management packs, when `access::split` says so: always for an owner or an
   admin (also with payroll restricted: they approve returns, whose figures must be complete), and for an
   accountant or a viewer only with the grant.
-- **Time and attendance.** Everyone's attendance holds sick leave and lateness, personal data like pay, so
-  the area is the owner's and admins' only, like payroll (an accountant's or a viewer's role closes it,
-  which is not a restriction for whole-company copies). A member's own clock (`attendance/me`) belongs to
-  no area, so no restriction removes it. Overtime amounts are payroll's: the attendance report fills its
-  cost column only for members who also reach payroll ([ATTENDANCE.md](ATTENDANCE.md#access-area)).
-  Without them those figures leave salaries out: the dashboard, Accounting, the cash forecast and the Corporate Tax
-  return say so above the figures (`payroll_hidden` of `GET /companies/:cid`), downloads and packs under the title, the
-  FAF with `payroll_not_included`. The grant
+  Without them those figures leave out the salaries and the money lent to employees: the dashboard, Accounting, the
+  cash forecast and the Corporate Tax return say so above the figures (`payroll_hidden` of `GET /companies/:cid` and of
+  the dashboard), downloads and packs under the title, the FAF with `payroll_not_included`. A cash float's balance
+  counts everything paid from it for whoever sees the bank area, as a bank account's statement shows its salary
+  payments: a cash count against less would post a shortage nobody has. The grant
   opens no payroll page: employees, individual pay, runs and their lines, WPS files and the `payroll`
   report source stay owner and admin only, and the member's menu keeps payroll closed. It is not a
   restriction (the member still receives management packs and runs automation), it is audited like any
   access change, applies from the next request and is revoked by setting payroll back to **none**. With
   one or two employees the totals can reveal a person's salary; the access editor says so. Plugins are
   capped at accountant and never see payroll postings, whoever granted them.
+- **Time and attendance.** Everyone's attendance holds sick leave and lateness, personal data like pay, so
+  the area is the owner's and admins' only, like payroll (an accountant's or a viewer's role closes it,
+  which is not a restriction for whole-company copies). A member's own clock (`attendance/me`) belongs to
+  no area, so no restriction removes it. Overtime amounts are payroll's: the attendance report fills its
+  cost column only for members who also reach payroll ([ATTENDANCE.md](ATTENDANCE.md#access-area)).
 - **One central map, checked first.** `access::route_scope` maps every company route to its area and the
   other areas whose records it shows. The `CompanyCtx` extractor checks it before any handler runs: reads
   (`GET`, `HEAD`) need view, every other method needs full, and the other areas need view. A few POSTs are

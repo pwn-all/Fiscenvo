@@ -717,6 +717,8 @@ export type Dashboard = {
 	payable: { total: string; credits: string; overdue: string; overdue_count: number; due_soon: string };
 	/** `books`: the profit and loss's figures; `documents`: sales and purchases, for a member without the accounting area. */
 	source: 'books' | 'documents';
+	/** The books of this member leave out the salaries and advances paid. */
+	payroll_hidden: boolean;
 	revenue_month: string;
 	vat_month: string;
 	revenue_year: string;

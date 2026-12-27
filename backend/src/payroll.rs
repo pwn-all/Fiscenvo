@@ -1931,12 +1931,13 @@ pub fn sif(settings: &PayrollSettings, month: Date, lines: &[RunLine], created: 
 // Ledger
 // ---------------------------------------------------------------------------
 
-/// The company's payroll is left out of this member's books (`postings`): it has runs in them, and nobody granted the
-/// member payroll totals (`access::split`). Reports made from those books must say so.
+/// The company's payroll is left out of this member's books (`postings`): it has runs or employee loans in them, and
+/// nobody granted the member payroll totals (`access::split`). Reports made from those books must say so.
 pub(crate) async fn hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
     Ok(!ctx.payroll_totals
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
+            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft') \
+             OR EXISTS (SELECT 1 FROM employee_loans WHERE company_id = $1)",
         )
         .bind(ctx.id)
         .fetch_one(&st.db)

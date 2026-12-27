@@ -310,6 +310,51 @@ async fn foreign_bill(co: &mut Co, currency: &str, rate: &str, net: &str) -> Str
     co.p(&format!("expenses/{}", id(&b)))
 }
 
+/// On the dashboard a part-paid document in another currency is what the books still carry for it, and retention released on
+/// a bill is due from its release, as in the aged reports of the day.
+#[tokio::test]
+async fn the_dashboard_ages_foreign_documents_and_released_retention() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let bill = foreign_bill(&mut co, "USD", "3.6725", "2").await;
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let day = |n: i64| (today() + time::Duration::days(n)).to_string();
+    let u = &mut co.owner;
+    // 2.00 at 3.6725 is 7.35; one dollar settled takes 3.67 and leaves 3.68, not the 3.67 of another conversion.
+    let one = |method: &str| json!({ "amount": "1", "date": "2026-01-10", "method": method });
+    u.post(&format!("{bill}/payments"), one("bank_transfer")).await;
+    let buyer = json!({ "kind": "business", "name": "Bavaria", "legal_name": "Bavaria GmbH",
+        "address": { "street": "Leopoldstr. 1", "city": "Munich", "region": "Bavaria", "country": "DE" } });
+    let buyer = u.post(&p("customers"), buyer).await;
+    let sale = json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2026-01-05", "currency": "USD",
+        "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000001", "due_date": "2026-01-31",
+        "lines": [{ "description": "Study", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "2", "tax_category": "Z" }] });
+    let sale = id(&u.post(&p("invoices"), sale).await);
+    u.post(&p(&format!("invoices/{sale}/issue")), json!({})).await;
+    u.post(&p(&format!("invoices/{sale}/payments")), one("30")).await;
+    // 1,050 due a month ago: 100 held back, the rest paid.
+    let held = json!({ "date": day(-60), "supplier_name": "Fit-out Co", "description": "Partitions", "category": "other",
+        "currency": "AED", "net_amount": "1050", "vat_amount": "0", "treatment": "out_of_scope", "due_date": day(-30) });
+    let held = p(&format!("expenses/{}", id(&u.post(&p("expenses"), held).await)));
+    u.post(&format!("{held}/retention"), json!({ "amount": "100" })).await;
+    let rest = json!({ "amount": "950", "date": day(-30), "method": "bank_transfer" });
+    u.post(&format!("{held}/payments"), rest).await;
+    let seen = async |u: &mut User| {
+        let dash = u.get(&p("dashboard")).await;
+        for (shown, report) in [(&dash["receivable"], "aged-receivables"), (&dash["payable"]["total"], "aged-payables")]
+        {
+            assert_eq!(d(shown), d(&u.get(&p(&format!("ledger/reports/{report}"))).await["total"]), "{report}");
+        }
+        [&dash["receivable"], &dash["payable"]["total"], &dash["payable"]["overdue"], &dash["payable"]["due_soon"]]
+            .map(d)
+    };
+    assert_eq!(seen(u).await, ["3.68", "3.68", "3.68", "0"].map(dec));
+    u.post(&format!("{held}/retention/release"), json!({ "date": day(0) })).await;
+    assert_eq!(seen(u).await, ["3.68", "103.68", "3.68", "100"].map(dec));
+}
+
 #[tokio::test]
 async fn revalue_supplier_retention_until_released() {
     let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {

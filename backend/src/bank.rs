@@ -1449,6 +1449,7 @@ fn statement_balance(lines: &[&Tx]) -> Option<Decimal> {
 }
 
 fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx], books: Option<Decimal>) -> Value {
+    let today = crate::filings::today();
     let statement = statement_balance(lines);
     let unmatched = lines.iter().filter(|t| t.data.status() == "unmatched").count();
     let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
@@ -1457,11 +1458,28 @@ fn account_json(id: Uuid, a: &AccountData, lines: &[&Tx], books: Option<Decimal>
         "fee_tax_invoice": a.fee_tax_invoice, "bank": a.bank, "iban": a.iban,
         "bic": a.bic, "currency": a.currency, "ledger_code": a.ledger_code, "custodian": a.custodian,
         "opening_balance": a.opening_balance, "opening_date": a.opening_date, "exchange_rate": a.exchange_rate,
-        "balance": books.unwrap_or_else(|| balance(a, lines)), "statement_balance": statement,
-        "last_date": lines.first().map(|t| t.date.to_string()),
+        "balance": books.unwrap_or_else(|| balance(a, lines, today)), "statement_balance": statement,
+        "last_date": last_date(lines, today),
         "counts": { "unmatched": unmatched, "total": lines.len() },
         "has_mapping": a.csv.is_some(), "archived": a.archived,
     })
+}
+
+/// The day of the newest line up to `to` (lines come newest first).
+fn last_date(lines: &[&Tx], to: Date) -> Option<String> {
+    lines.iter().find(|t| t.date <= to).map(|t| t.date.to_string())
+}
+
+/// What cash floats hold at the end of `day`: everything paid from them, salaries and advances to employees too, whoever
+/// asks. A count against less would post a shortage nobody has; a bank account's statement shows its salary payments the
+/// same way (docs/SECURITY-MODEL.md "Payroll totals in the books").
+async fn float_balances(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    codes: &[String],
+    day: Date,
+) -> AppResult<HashMap<String, Decimal>> {
+    ledger_balances(st, &CompanyCtx { payroll_totals: true, ..ctx.clone() }, codes, day).await
 }
 
 /// The ledger balance (debit less credit, AED) of each of `codes` at the end of `day`, on the company's basis: what a
@@ -1525,7 +1543,7 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     let custom = ledger::settings(st, ctx).await?.accounts;
     let txs = load_txs(st, ctx, None, None).await?;
     let floats: Vec<String> = accounts.iter().filter(|(_, a)| a.cash()).map(|(_, a)| a.ledger_code.clone()).collect();
-    let books = ledger_balances(st, ctx, &floats, crate::filings::today()).await?;
+    let books = float_balances(st, ctx, &floats, crate::filings::today()).await?;
     let comparison = if accounts.iter().any(|(_, a)| a.provider.as_deref() == Some("stripe")) {
         stripe_comparison(st, ctx, None).await?
     } else {
@@ -1554,40 +1572,45 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
 /// payroll totals the salaries paid would be missing from it.
 async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let today = crate::filings::today();
-    let accounts: Vec<_> = load_accounts(&st, &ctx).await?.into_iter().filter(|(_, a)| !a.archived).collect();
+    let mut accounts = load_accounts(&st, &ctx).await?;
+    // Payments recorded without an account post to 1010: an account's own, also of an archived one, or nobody's.
+    let owned = accounts.iter().any(|(_, a)| a.ledger_code == acct::BANK);
+    accounts.retain(|(_, a)| !a.archived);
     let txs = load_txs(&st, &ctx, None, None).await?;
     let whole = ctx.reaches(Area::Accounting, false) && !crate::payroll::hidden(&st, &ctx).await?;
-    // Payments recorded without an account post to 1010, whether or not an account has that code.
-    let unassigned = whole && !accounts.iter().any(|(_, a)| a.ledger_code == acct::BANK);
+    let unassigned = whole && !owned;
     let codes: Vec<String> = accounts
         .iter()
         .filter(|(_, a)| whole || a.cash())
         .map(|(_, a)| a.ledger_code.clone())
         .chain(unassigned.then(|| acct::BANK.into()))
         .collect();
-    let books = ledger_balances(&st, &ctx, &codes, today).await?;
-    let mut rates: HashMap<&str, Option<Decimal>> = HashMap::new();
+    // Only the floats when the member's books are not whole.
+    let books = float_balances(&st, &ctx, &codes, today).await?;
+    // One rate per currency: today's, else the first account's own.
+    let mut rates: HashMap<&str, Decimal> = HashMap::new();
     let mut totals: BTreeMap<&str, Decimal> =
         ["bank", "cash", "clearing", "card"].into_iter().map(|k| (k, round2(Decimal::ZERO))).collect();
     let mut in_books = totals.clone();
     let mut rows = Vec::with_capacity(accounts.len());
     for (id, a) in &accounts {
         if a.currency != AED && !rates.contains_key(a.currency.as_str()) {
-            rates.insert(&a.currency, crate::fx::settlement_rate(&st, &ctx, &a.currency, today).await);
+            let rate = crate::fx::settlement_rate(&st, &ctx, &a.currency, today).await;
+            rates.insert(&a.currency, rate.unwrap_or_else(|| a.rate()));
         }
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
         let booked = books.get(&a.ledger_code).copied();
         // Nothing imported yet: what the books say, once something is booked on the account.
         let unseen = lines.is_empty() && whole && a.currency == AED && booked.is_some_and(|b| !b.is_zero());
-        let held = booked.filter(|_| a.cash() || unseen).unwrap_or_else(|| balance(a, &lines));
-        let aed = round2(held * rates.get(a.currency.as_str()).copied().flatten().unwrap_or_else(|| a.rate()));
+        let held = booked.filter(|_| a.cash() || unseen).unwrap_or_else(|| balance(a, &lines, today));
+        let aed = round2(held * rates.get(a.currency.as_str()).copied().unwrap_or(Decimal::ONE));
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
         *totals.entry(kind).or_default() += aed;
         *in_books.entry(kind).or_default() += booked.unwrap_or_default();
         rows.push(json!({
             "id": id, "name": a.name, "kind": kind, "bank": a.bank, "iban": a.iban, "currency": a.currency,
             "balance": held, "balance_aed": aed, "books": booked.filter(|_| whole),
-            "from_books": a.cash() || unseen, "last_date": lines.first().map(|t| t.date.to_string()),
+            "from_books": a.cash() || unseen, "last_date": last_date(&lines, today),
             "unmatched": lines.iter().filter(|t| t.data.status() == "unmatched").count(),
         }));
     }
@@ -2368,7 +2391,7 @@ async fn take_over(
 pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Decimal, String)> {
     let a = load_account(st, ctx, id).await?;
     let txs = load_txs(st, ctx, Some(id), None).await?;
-    Ok((balance(&a, &txs.iter().collect::<Vec<_>>()), a.currency))
+    Ok((balance(&a, &txs.iter().collect::<Vec<_>>(), crate::filings::today()), a.currency))
 }
 
 /// The date of the newest line on a bank account, if any: where a live feed takes over. A notified line does not
@@ -2546,10 +2569,13 @@ pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<
         .collect())
 }
 
-fn balance(a: &AccountData, lines: &[&Tx]) -> Decimal {
+fn balance(a: &AccountData, lines: &[&Tx], to: Date) -> Decimal {
     let since = a.opening_date.as_deref().and_then(v::parse_date);
-    a.opening_balance
-        + lines.iter().filter(|t| since.is_none_or(|s| t.date >= s)).map(|t| t.data.amount).sum::<Decimal>()
+    if since.is_some_and(|s| s > to) {
+        return Decimal::ZERO;
+    }
+    let counted = lines.iter().filter(|t| t.date <= to && since.is_none_or(|s| t.date >= s));
+    a.opening_balance + counted.map(|t| t.data.amount).sum::<Decimal>()
 }
 
 #[derive(Deserialize)]
@@ -5466,7 +5492,7 @@ async fn count_cash(
         .await?
         .ok_or_else(|| AppError::conflict("busy", "This float is being counted right now"))?;
     let done: AppResult<Value> = async {
-        let book = ledger_balances(&st, &ctx, std::slice::from_ref(&a.ledger_code), date).await?[&a.ledger_code];
+        let book = float_balances(&st, &ctx, std::slice::from_ref(&a.ledger_code), date).await?[&a.ledger_code];
         let difference = req.counted - book;
         let mut line = Value::Null;
         if !difference.is_zero() {

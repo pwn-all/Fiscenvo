@@ -1683,6 +1683,16 @@ impl StoredExpense {
         round2(self.payable_amount() - self.data.paid().iter().map(|p| p.amount).sum::<Decimal>())
     }
 
+    /// The day `open`, what is still owed at the end of `as_of`, fell due: retention from its release
+    /// (`invoices::fell_due`), the rest on the bill's due date.
+    pub(crate) fn due_on(&self, open: Decimal, as_of: Date) -> Option<Date> {
+        let due = self.data.due_date.as_deref().and_then(v::parse_date)?;
+        let paid = self.data.paid();
+        let released = paid.iter().filter(|p| p.method == "retention" && p.amount < Decimal::ZERO);
+        let released = released.filter_map(|p| Some((v::parse_date(&p.date).filter(|d| *d <= as_of)?, -p.amount)));
+        Some(crate::invoices::fell_due(due, released.collect(), open))
+    }
+
     /// The day a bill was settled: its last payment once nothing is left; a purchase paid when bought, `paid_at`.
     pub fn settled_on(&self) -> Option<Date> {
         if !self.is_bill() {

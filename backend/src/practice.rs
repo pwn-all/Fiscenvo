@@ -101,7 +101,7 @@ async fn summary(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Value> {
         return Err(crate::access::restricted());
     }
     audit_read(st, &ctx, "/api/practice").await;
-    let dash = invoices::receivables(&invoices::load_all(st, &ctx).await?, invoices::today());
+    let dash = invoices::receivables(&invoices::load_all(st, &ctx).await?, None, invoices::today());
     let tax = filings::overview_data(st, &ctx).await?;
     // Expenses waiting for a decision only matter to those who decide (owners and admins).
     let approvals: i64 = if ctx.role >= Role::Admin {

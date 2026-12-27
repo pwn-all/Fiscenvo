@@ -5,7 +5,7 @@
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
-	import { app, canWrite, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
+	import { app, canWrite, didWork, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
 	import { areaOf, areasOf } from '#lib/access.ts';
 	import { i18n, t, tc, type Key } from '#lib/i18n/index.svelte.ts';
 	import { en } from '#lib/i18n/dicts.ts';
@@ -61,7 +61,7 @@
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
-			if (!readOnly(app.company.role)) post(`/api/companies/${id}/automation/run`).catch(() => {});
+			if (!readOnly(app.company.role)) automate(id);
 			refreshApprovals(id);
 			if (app.me?.companies.find((c) => c.id === id)?.has_logo) {
 				const url = await logoUrl(id);
@@ -95,6 +95,9 @@
 		}
 	}
 
+	const automate = (id: string) =>
+		post(`/api/companies/${id}/automation/run`).then((r) => void (id === cid && didWork(r) && app.worked++), () => {});
+
 	// A company restored from a backup sends and issues nothing on its own until someone says it is the live one.
 	let resuming = $state(false);
 	async function resumeAutomation() {
@@ -104,7 +107,7 @@
 			await post(`/api/companies/${id}/automation/resume`);
 			if (id === cid && app.company) app.company.automation_paused = false;
 			toast(t('bk.resumed'));
-			post(`/api/companies/${id}/automation/run`).catch(() => {});
+			automate(id);
 		} catch (e) {
 			toast(errorText(e), 'err');
 		} finally {

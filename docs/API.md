@@ -1272,7 +1272,7 @@ key rotation.
 ```ts
 { receivable: string; credits: string; overdue: string; overdue_count: number; draft_count: number;
   payable: { total: string; credits: string; overdue: string; overdue_count: number; due_soon: string }; // open bills
-  source: "books" | "documents";
+  source: "books" | "documents"; payroll_hidden: boolean;
   revenue_month: string; expenses_month: string; profit_month: string | null; vat_month: string;
   revenue_year: string; profit_year: string | null;                // the financial year to date
   previous: { revenue: string; expenses: string };                 // the same days of last month
@@ -1287,8 +1287,9 @@ key rotation.
 Every figure is a report's as of today. `receivable`, `overdue` and `aging` are the open items of aged receivables
 (STATEMENTS.md); that report's total is `receivable` less `credits`, what customers are owed. `payable` is the same of
 aged payables; `due_soon` falls due within 7 days. With the accounting area (`source: "books"`), revenue, expenses (cost
-of sales and operating expenses) and profit before tax are the profit and loss's, on the company's basis, payroll as far
-as the member sees it. Without it (`"documents"`) they are the member's sales and purchases net of VAT by date of supply or
+of sales and operating expenses) and profit before tax are the profit and loss's, on the company's basis; with
+`payroll_hidden` they leave out the salaries and advances this member may not see. `vat` is the VAT summary's sales VAT,
+by date of supply. Without the accounting area (`"documents"`) they are the member's sales and purchases net of VAT by date of supply or
 service period: no deposits before the final invoice, supplier advances, capitalised purchases or lease settlements, and
 no profit. A deemed supply contributes only VAT.
 

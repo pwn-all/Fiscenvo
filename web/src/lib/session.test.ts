@@ -33,6 +33,14 @@ test('A browser without a device key sends requests unsigned, with its fingerpri
 	assert.equal(sent[0].credentials, 'same-origin');
 });
 
+test('An automatic run did something when any count of its answer is above zero', () => {
+	const idle = { sales: { recurring: { issued: 0, failed: 0 }, reminders: { sent: 0 } }, bank: { matched: 0 }, rotated: false, note: 'none', packs: null };
+	assert.equal(state.didWork(idle), false);
+	assert.equal(state.didWork({ ...idle, bank: { matched: 2 } }), true);
+	assert.equal(state.didWork({ rotated: true }), true);
+	assert.equal(state.didWork({ skipped: 'role' }), false);
+});
+
 test('Signing in registers a new device key, and every later request is signed over time, method, path and body', async () => {
 	const log = server((r) => (r.path === '/api/auth/login' ? { user: { id: 'u1' } } : new Response(null, { status: 204 })));
 	assert.deepEqual(await auth.authenticate('/api/auth/login', { email: 'a@b.ae' }), { id: 'u1' });

@@ -37,40 +37,51 @@
 			filings = null;
 			deadline = undefined;
 			vat = null;
-			// Deadlines and the VAT estimate are bonus cards: a failure there must not hide the dashboard.
-			get<FilingsOverview>(`/api/companies/${id}/filings`).then(async (f) => {
-				if (id !== cid) return;
-				filings = f;
-				const periods = dashboardPeriods(f);
-				deadline = periods.deadline;
-				if (periods.estimate) {
-					const current = await get<Filing>(`/api/companies/${id}/filings/vat/${periods.estimate.period_start}`).catch(() => null);
-					if (id === cid) vat = current;
-				}
-			}, () => {});
 			bank = null;
-			if (level('bank') !== 'none') get<Balances>(`/api/companies/${id}/bank/balances`).then((b) => id === cid && (bank = b), () => {});
 			forecast = null;
-			if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => (forecast = f), () => {});
-			await loadDashboard(id);
+			await figures(id);
 			// Card payments made through payment links since the last visit (best effort).
 			post<{ recorded: number }>(`/api/companies/${id}/payments/sync`).then(
 				(r) => {
 					if (r.recorded > 0) {
 						toast(t('olp.synced', { n: r.recorded }));
-						loadDashboard(id);
+						if (id === cid) figures(id);
 					}
 				},
 				() => {}
 			);
 		});
 	});
+	// What ran on its own meanwhile (recurring invoices, bank feeds) changes every card at once.
+	let worked = app.worked;
+	$effect(() => {
+		if (app.worked === worked) return;
+		worked = app.worked;
+		untrack(() => figures(cid));
+	});
 
-	async function loadDashboard(id: string) {
+	let asked = 0; // the newest request wins: no card keeps an older answer beside newer ones
+	async function figures(id: string) {
+		const n = ++asked;
+		const now = () => n === asked && id === cid;
+		// Deadlines, the VAT estimate, the bank and the forecast are bonus cards: a failure there must not hide the dashboard.
+		get<FilingsOverview>(`/api/companies/${id}/filings`).then(async (f) => {
+			if (!now()) return;
+			filings = f;
+			const periods = dashboardPeriods(f);
+			deadline = periods.deadline;
+			if (periods.estimate) {
+				const current = await get<Filing>(`/api/companies/${id}/filings/vat/${periods.estimate.period_start}`).catch(() => null);
+				if (now()) vat = current;
+			}
+		}, () => {});
+		if (level('bank') !== 'none') get<Balances>(`/api/companies/${id}/bank/balances`).then((b) => now() && (bank = b), () => {});
+		if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => now() && (forecast = f), () => {});
 		try {
-			data = await get<Dashboard>(`/api/companies/${id}/dashboard`);
+			const d = await get<Dashboard>(`/api/companies/${id}/dashboard`);
+			if (now()) data = d;
 		} catch (e) {
-			error = errorText(e);
+			if (now()) error = errorText(e);
 		}
 	}
 
@@ -114,7 +125,7 @@
 			href: `/c/${cid}/expenses?open=${e.id}`
 		}));
 		const all = feed === 'invoices' ? inv : feed === 'expenses' ? exp : [...inv, ...exp];
-		return all.sort((a, b) => b.date.localeCompare(a.date)).slice(0, 6);
+		return all.sort((a, b) => b.date.localeCompare(a.date));
 	});
 	const initials = (s: string) =>
 		s
@@ -165,7 +176,7 @@
 		</div>
 	</div>
 
-	<PayrollLeftOut />
+	<PayrollLeftOut hidden={data?.payroll_hidden ?? false} />
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>
 	{:else if !data}
@@ -253,6 +264,7 @@
 						<span class="small muted">
 							{#if data.payable.overdue_count}<span class="late">{t('dash.payable_overdue', { amount: money(data.payable.overdue) })}</span>{' · '}{/if}{t('dash.payable_soon', { amount: money(data.payable.due_soon) })}
 						</span>
+						{#if Number(data.payable.credits)}<span class="small muted">{t('dash.less_credit', { amount: money(data.payable.credits) })}</span>{/if}
 					</a>
 				</div>
 
@@ -441,9 +453,18 @@
 			'rev hero act'
 			'exp hero act'
 			'bank bank act'
-			'due due vat'
+			'due due act'
 			'age flow vat'
 			'top flow vat';
+	}
+	/* Six entries; ten where the column stands beside the bank card. */
+	.feed li:nth-child(n + 7) {
+		display: none;
+	}
+	@media (min-width: 1200px) {
+		.banked .feed li:nth-child(n + 7) {
+			display: list-item;
+		}
 	}
 	.rest {
 		display: contents;

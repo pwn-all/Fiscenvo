@@ -37,7 +37,7 @@
 {/snippet}
 
 {#if compact}
-	<section class="card" aria-label={t('dash.bank')}>{@render sums()}</section>
+	<section class="card compact" aria-label={t('dash.bank')}>{@render sums()}</section>
 {:else}
 	<section class="card bank rise" style="--i: 3" aria-labelledby="dash-bank">
 		<div class="card-top">
@@ -56,12 +56,12 @@
 							<span class="icon"><Icon name={ICONS[a.kind]!} size={18} /></span>
 							<span class="stack tiny grow">
 								<span class="name">{a.name}</span>
-								<span class="small muted name">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t(a.from_books ? 'dash.bank_from_books' : 'dash.bank_no_statement')].filter(Boolean).join(' · ')}</span>
+								<span class="small muted">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t(a.from_books ? 'dash.bank_from_books' : 'dash.bank_no_statement')].filter(Boolean).join(' · ')}</span>
 							</span>
 							<span class="stack tiny figures">
 								<span class="strong">{money(owed(a.kind, a.balance), a.currency)}</span>
-								{#if a.kind === 'card'}<span class="small muted">{t('bank.card_owed')}</span>
-								{:else if a.currency !== 'AED'}<span class="small muted">≈ {money(a.balance_aed)}</span>{/if}
+								{#if a.kind === 'card'}<span class="small muted">{t('bank.card_owed')}</span>{/if}
+								{#if a.currency !== 'AED'}<span class="small muted">≈ {money(owed(a.kind, a.balance_aed))}</span>{/if}
 								{#if a.books && !equalDecimals(a.books, a.balance_aed)}<span class="small muted">{t('dash.bank_books', { amount: money(owed(a.kind, a.books)) })}</span>{/if}
 							</span>
 						</a>
@@ -90,6 +90,9 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--s2);
+	}
+	.compact {
+		margin-block-end: var(--s2);
 	}
 	.card-top {
 		display: flex;
