@@ -863,6 +863,48 @@ async fn three_way_matching() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
     );
     assert_eq!(ceo.ok("GET", &po5, None).await["status"], "sent", "not billed by it");
+
+    // PO5 is an exact amount match, but IBT-013 names the cheaper order.
+    ceo.ok("PUT", &settings, Some(json!({"matching":{"bill_on":"received","price_tolerance_pct":"0"}}))).await;
+    let mut cheaper = paper.clone();
+    cheaper[0]["unit_price"] = json!("9.95");
+    let a = open(&mut omar, &cheaper).await;
+    receive(&mut omar, &a, "100").await;
+    let order_a = omar.ok("GET", &a, None).await;
+    let named = xml.replace("GP-E-1", "GP-E-2").replace(
+        "<cac:TaxTotal>",
+        &format!(
+            "<cac:OrderReference><cbc:ID>{}</cbc:ID></cac:OrderReference><cac:TaxTotal>",
+            order_a["number"].as_str().unwrap()
+        ),
+    );
+    let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":named}))).await;
+    let path = format!("{base}/inbound/{}", up["id"].as_str().unwrap());
+    assert_eq!(omar.ok("GET", &path, None).await["purchase_order"]["id"], order_a["id"]);
+    let bill = format!("{path}/convert");
+    let wrong = json!({"purchase_order_id":po5.rsplit('/').next().unwrap(),"allow_duplicate":true});
+    assert_eq!(omar.call("POST", &bill, Some(wrong)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    omar.ok("POST", &bill, Some(json!({"purchase_order_id":order_a["id"],"allow_duplicate":true}))).await;
+    let posted = omar.ok("GET", &a, None).await;
+    assert_eq!(posted["bills"][0]["variances"][0]["kind"], "price");
+    assert_eq!(num(&posted["bills"][0]["variances"][0]["expected"]), Decimal::from(995));
+    assert_eq!(omar.ok("GET", &po5, None).await["status"], "sent");
+
+    receive(&mut omar, &po5, "100").await;
+    let freight = xml.replace("GP-E-1","GP-E-3").replace("<cac:TaxTotal>", r#"
+        <cac:AllowanceCharge><cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:Amount currencyID="AED">75.00</cbc:Amount>
+        <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:TaxCategory></cac:AllowanceCharge>
+        <cac:TaxTotal>"#).replace(">50.00<",">53.75<").replace(">1050.00<",">1128.75<")
+        .replace(">1000.00</cbc:TaxableAmount>",">1075.00</cbc:TaxableAmount>")
+        .replace(">1000.00</cbc:TaxExclusiveAmount>",r#">1075.00</cbc:TaxExclusiveAmount><cbc:ChargeTotalAmount currencyID="AED">75.00</cbc:ChargeTotalAmount>"#);
+    let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":freight}))).await;
+    let path = format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap());
+    omar.ok("POST", &path, Some(json!({"purchase_order_id":po5.rsplit('/').next().unwrap()}))).await;
+    let posted = omar.ok("GET", &po5, None).await;
+    let bill = &posted["bills"][0];
+    assert_eq!(bill["hold"], "pending");
+    assert_eq!(bill["variances"][0]["kind"], "unordered");
+    assert_eq!(num(&bill["variances"][0]["actual"]), Decimal::from(75));
 }
 
 fn tb_amount(tb: &Value, code: &str) -> Decimal {

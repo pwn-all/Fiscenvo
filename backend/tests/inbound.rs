@@ -280,7 +280,7 @@ async fn inbound_e_invoices() {
     ceo.ok("GET", &format!("{third}/inbound"), None).await;
     let mut kept = Value::Null;
     common::edit_sealed(&db, &third, &recovery, "inbound_invoices", &doc, |d| kept = d["parsed"].clone()).await;
-    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(1), Some("S")), "{kept}");
+    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(2), Some("S")), "{kept}");
 }
 
 /// What the fake providers hold for the buyer: A-Cube's incoming documents (its id and the XML), Flick's incoming
@@ -299,6 +299,7 @@ struct Received {
     pending: Vec<String>,
     broken: bool,
     bridge_down: bool,
+    receipt: Option<String>,
 }
 type Shared = Arc<Mutex<Received>>;
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
@@ -405,7 +406,7 @@ fn providers(fake: Shared) -> axum::Router {
                     }
                     let from: usize = after.trim_start_matches('b').parse().unwrap_or(0);
                     let docs: Vec<Value> =
-                        f.bridge.iter().skip(from).map(|(id, xml)| json!({ "id": id, "xml": xml })).collect();
+                        f.bridge.iter().skip(from).map(|(id, xml)| json!({ "id": id, "xml": (id != "pending").then_some(xml), "received_at": f.receipt })).collect();
                     Json(json!({ "documents": docs, "next": format!("b{}", f.bridge.len().max(from)) })).into_response()
                 }
             }),
@@ -553,17 +554,25 @@ async fn received_from_the_provider_and_checked_before_booking() {
 
     // --- The bridge: GET /inbox?after= ------------------------------------------------------------------------
     let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
-    // A reference longer than 1 KB (the stored, indexed one) is skipped.
+    // No partial acknowledgement when a reference exceeds the index limit.
     let long = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Lead", "150", "S")]).await;
     fake.lock().unwrap().bridge = vec![("ac-in-3".into(), d), ("x".repeat(1025), long)];
     let bridge =
         json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
     ceo.ok("PUT", &einv, Some(bridge)).await;
-    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 1);
+    let fetch = format!("{buyer}/inbound/fetch");
+    assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
+    fake.lock().unwrap().bridge[1].0 = "pending".into();
+    assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
+    fake.lock().unwrap().bridge[1].0 = "lead".into();
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 2);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     // Read on to the end of the inbox, then from where it ended.
-    assert_eq!(fake.lock().unwrap().asked[4..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
-    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 8);
+    assert_eq!(
+        fake.lock().unwrap().asked[4..],
+        ["bridge:", "bridge:", "bridge:", "bridge:b2", "bridge:b2"].map(String::from)
+    );
+    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 9);
     let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
     assert_eq!(ceo.ok("PUT", &einv, Some(sandbox)).await["fetch_inbound"], false, "the sandbox receives nothing");
     assert_eq!(ceo.call("POST", &format!("{buyer}/inbound/fetch"), None).await.0, StatusCode::CONFLICT);
@@ -682,7 +691,9 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("lines-{run}@inbound.ae"), "correct horse battery staple").await;
@@ -709,6 +720,19 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
         ceo.ok("POST", &format!("{path}/convert"), Some(json!({"treatment":"reverse_charge","category":"rent"}))).await;
     assert_eq!(shown["preview"][0]["vat_amount"], "500.00");
     assert_eq!(shown["preview"][0]["vat_amount"], recorded["expense"]["vat_amount"]);
+    let usd = sale(&mut ceo, &seller, ours, "2027-05-01", "USD", &[("Services", "100.09", "O")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":usd}))).await;
+    received(up["id"].as_str().unwrap(), "2027-05-01T10:00:00+04:00").await;
+    ceo.ok(
+        "POST",
+        &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()),
+        Some(json!({"treatment":"reverse_charge"})),
+    )
+    .await;
+    let may = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-05-01"), None).await;
+    for id in ["3", "10"] {
+        assert_eq!(box_of(&may, id), ("367.58".into(), "18.38".into()));
+    }
     // A documented advance settles only its own share. Applying it does not pay it a second time.
     let advance = json!({
         "date":"2026-10-02", "supplier_name":"Falcon Trading LLC", "supplier_trn":"100123456700003",
@@ -824,7 +848,17 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     ceo.ok("POST", &format!("{seller}/invoices/{cn_id}/issue"), None).await;
     let cn_xml = ceo.ok("GET", &format!("{seller}/invoices/{cn_id}/xml"), None).await.as_str().unwrap().to_string();
     let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": cn_xml }))).await;
-    received(up["id"].as_str().unwrap(), "2026-11-02T08:00:00+04:00").await;
+    received(up["id"].as_str().unwrap(), "2026-12-02T08:00:00+04:00").await;
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config = json!({"provider":"http","endpoint_url":url,"api_key":"bridge-key","fetch_inbound":true});
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(config)).await;
+    fake.lock().unwrap().bridge.push(("credit".into(), cn_xml.clone()));
+    fake.lock().unwrap().receipt = Some("2026-11-02T08:00:00+04:00".into());
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     let done =
         ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
     let credit = &done["expense"];
@@ -836,6 +870,12 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     assert_eq!(box_of(&ceo.ok("GET", &oct, None).await, "9"), ("2000.00".into(), "100.00".into()), "filed: unchanged");
     let nov = ceo.ok("GET", &format!("{buyer}/filings/vat/2026-11-01"), None).await;
     assert_eq!(box_of(&nov, "9"), ("-2000.00".into(), "-100.00".into()));
+    fake.lock().unwrap().bridge.push(("earlier-credit".into(), cn_xml));
+    fake.lock().unwrap().receipt = Some("2026-10-31T21:00:00+04:00".into());
+    ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await;
+    let detail = ceo.ok("GET", &format!("{buyer}/inbound/{}", up["id"].as_str().unwrap()), None).await;
+    assert!(detail["checks"].as_array().unwrap().contains(&json!("earlier_receipt")));
+    assert_eq!(box_of(&ceo.ok("GET", &oct, None).await, "9"), ("2000.00".into(), "100.00".into()));
 
     // A reverse-charge purchase converted before the recipient's VAT was computed (VAT 0) is listed for correction.
     let old = json!({ "date": "2027-03-10", "supplier_name": "Gulf Metals", "supplier_trn": "100111222333003",

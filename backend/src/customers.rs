@@ -75,7 +75,7 @@ pub struct CustomerData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<PaymentTerms>,
     /// A member of the same VAT Tax Group as the company: its invoices until 31 December 2028 are excluded from
-    /// e-invoicing (`mandate::EXCLUSIONS`, MD 243/2025 Art. 4(1)(f) as replaced by MD 197/2026).
+    /// e-invoicing (`mandate::EXCLUSIONS`, MD 243/2025 Art. 4(1)(f) as replaced by MD 269/2026).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub same_vat_group: bool,
     /// Its written declarations for the domestic reverse charge: registered, and buying the goods to resell or to use
@@ -289,6 +289,13 @@ impl CustomerData {
         self.legal_name.as_deref().unwrap_or(&self.name)
     }
 
+    // Reporting addresses are transaction-specific, never participant identifiers.
+    pub(crate) fn discard_predefined(&mut self) {
+        if self.peppol_endpoint.as_deref().is_some_and(crate::pint_ae::predefined) {
+            self.peppol_endpoint = None;
+        }
+    }
+
     pub fn normalize(&mut self) {
         if self.kind.is_empty() {
             self.kind = "business".into();
@@ -303,6 +310,7 @@ impl CustomerData {
             .map(|p| p.trim_start_matches("ISO6523-ACTORID-UPIS::").to_string())
             .map(|p| p.strip_prefix("0235:").map(str::to_string).unwrap_or(p))
             .filter(|p| !p.is_empty());
+        self.discard_predefined();
         if self.einvoicing_status.as_deref() != Some("not_onboarded") {
             self.einvoicing_from = None;
         }
@@ -684,22 +692,24 @@ async fn peppol_check(
     {
         return Err(customer_changed());
     }
-    let participant = match (c.data.peppol_endpoint.as_deref().map(crate::pint_ae::participant), &c.data.tin) {
-        // A predefined endpoint is nobody's participant id.
-        (Some((crate::pint_ae::EAS_UAE_TIN, v)), _) if v.starts_with("99") => {
-            return Err(AppError::field("peppol_endpoint", "invalid"));
-        }
+    let mut data = c.data;
+    data.discard_predefined();
+    let participant = match (data.peppol_endpoint.as_deref().map(crate::pint_ae::participant), &data.tin) {
         (Some((scheme, v)), _) => format!("{scheme}:{v}"),
         (None, Some(tin)) => format!("{}:{tin}", crate::pint_ae::EAS_UAE_TIN),
         (None, None) => return Err(AppError::field("tin", "required")),
     };
     let registered = crate::asp::lookup(&st, &crate::company::load_asp(&st, &ctx).await?, &participant).await?;
-    let mut data = c.data;
     data.einvoicing_status = Some(match (registered, data.einvoicing_status.as_deref()) {
         (true, _) => "on_peppol".into(),
         (false, Some("not_subject")) => "not_subject".into(),
         (false, _) => "not_onboarded".into(),
     });
+    if !registered
+        && data.einvoicing_from.as_deref().and_then(v::parse_date).is_some_and(|d| d <= crate::invoices::today())
+    {
+        data.einvoicing_from = None;
+    }
     data.normalize();
     // Over the version read: an edit saved while the provider answered is not overwritten (409).
     let saved = store(&st, &ctx, id, data, version).await?;

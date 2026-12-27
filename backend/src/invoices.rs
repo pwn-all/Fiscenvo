@@ -475,9 +475,16 @@ pub struct InvoiceInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beneficiary: Option<Beneficiary>,
     /// Why the transaction is excluded from e-invoicing (`mandate::EXCLUSIONS`, MD 243/2025 Art. 4(1) as replaced by
-    /// MD 197/2026): chosen on the draft, or found on issue (`mandate::on_issue`).
+    /// MD 269/2026): chosen on the draft, or found on issue (`mandate::on_issue`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub einvoice_excluded: Option<String>,
+    /// Confirmation of the conditions of MD 269/2026, including its commencement for this transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customs_value_aed: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customs_cleared_on: Option<String>,
     /// Metal scrap sold under the reverse charge: when the buyer's declarations for this supply were received (FTA
     /// VATP047: one for each supply; docs/TAX-FILING.md "Domestic reverse charge").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -564,6 +571,9 @@ impl Default for InvoiceInput {
             delivery: None,
             beneficiary: None,
             einvoice_excluded: None,
+            exclusion_evidence: None,
+            customs_value_aed: None,
+            customs_cleared_on: None,
             rc_declared_on: None,
             customs_declaration: None,
             incoterms: None,
@@ -790,6 +800,8 @@ pub struct EInvoiceState {
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// Peppol delivery to the buyer (corner 4): `pending`, `delivered`, `accepted`, `rejected` or `not_required`
     /// (a predefined endpoint: reported only). `None`: the provider has not said.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -819,6 +831,7 @@ impl Default for EInvoiceState {
             updated_at: None,
             provider: None,
             environment: None,
+            service: None,
             exchange: None,
             reporting: None,
             sent_at: None,
@@ -1902,6 +1915,8 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
     }
     let trimmed = |x: &mut Option<String>| *x = x.take().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     for x in [
+        &mut input.exclusion_evidence,
+        &mut input.customs_cleared_on,
         &mut input.rc_declared_on,
         &mut input.customs_declaration,
         &mut input.incoterms,
@@ -2073,8 +2088,17 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     if input.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
         e.add("emirate", "invalid");
     }
-    if input.einvoice_excluded.as_deref().is_some_and(|x| !crate::mandate::EXCLUSIONS.contains(&x)) {
+    if input
+        .einvoice_excluded
+        .as_deref()
+        .is_some_and(|x| !crate::mandate::EXCLUSIONS.contains(&x) && !crate::mandate::EVIDENCED.contains(&x))
+    {
         e.add("einvoice_excluded", "invalid");
+    }
+    e.opt_text("exclusion_evidence", &input.exclusion_evidence, 500);
+    opt_date(&mut e, "customs_cleared_on", &input.customs_cleared_on);
+    if let Some(value) = input.customs_value_aed {
+        e.decimal("customs_value_aed", value, Decimal::ZERO, Decimal::from(1000), 2);
     }
     match input.exchange_rate {
         None if input.currency != "AED" => e.add("exchange_rate", "required"),
@@ -2706,7 +2730,7 @@ async fn insert_with_source(
 /// The preceding document in the XML and printed note must be the one settled
 /// (Executive Regulation Art. 60(1)(g)). A draft can still be moved between buyers,
 /// but a mismatched reference cannot be issued or supply another buyer's details.
-async fn linked_original(
+pub(crate) async fn linked_original(
     st: &AppState,
     ctx: &CompanyCtx,
     input: &mut InvoiceInput,
@@ -3131,13 +3155,7 @@ pub(crate) async fn issue_loaded(
             seller.trn = Some(g.trn.clone());
         }
     }
-    let trn = customer.data.trn.as_deref();
-    s.doc.intra_group =
-        crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &s.doc.input, corrected.as_ref(), trn);
-    // The dated registration takes precedence over the customer's standing checkbox.
-    if g.is_some() || s.doc.intra_group {
-        customer.data.same_vat_group = s.doc.intra_group;
-    }
+    s.doc.intra_group = group_sale(g.as_ref(), &seller, ctx.id, &s.doc.input, corrected.as_ref(), &mut customer)?;
     if s.doc.intra_group {
         if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
             return Err(AppError::field("customer_id", "invalid"));
@@ -3401,15 +3419,24 @@ pub(crate) async fn issue_loaded(
     // A credit note first settles what the customer still owes on the invoice it corrects; whatever
     // is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its purchase above.)
     // A credit note for several invoices settles them in order, the original first, while credit is left.
-    let others = s.doc.input.credit_note.iter().flat_map(|c| c.references.iter().filter_map(|r| r.invoice_id));
-    let targets: Vec<Uuid> = original.into_iter().chain(others).collect();
-    for target in targets.into_iter().filter(|_| credit && !self_billed) {
+    if credit && !self_billed {
+        settle_references(st, ctx, &mut s).await;
+    }
+    crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
+    // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
+    Box::pin(crate::einvoices::on_issue(st, ctx, &mut s)).await;
+    Ok(s)
+}
+
+async fn settle_references(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
+    let id = s.id;
+    for target in credits::references(s) {
         // The invoice may be written meanwhile (a payment page): each try reloads both documents.
         for _ in 0..3 {
             let auto = ApplyIn { invoice_id: Some(target), ..Default::default() };
             match settle_credit(st, ctx, id, auto, true).await {
                 Ok(applied) => {
-                    s = applied;
+                    *s = applied;
                     break;
                 }
                 Err(AppError::Api { code: "invoice_changed", .. }) => continue,
@@ -3420,10 +3447,6 @@ pub(crate) async fn issue_loaded(
             }
         }
     }
-    crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
-    // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
-    Box::pin(crate::einvoices::on_issue(st, ctx, &mut s)).await;
-    Ok(s)
 }
 
 /// The account a self-billed invoice paid by credit transfer names (ibr-192-ae): the IBAN of the supplier's profile
@@ -3565,10 +3588,28 @@ async fn embed(st: &AppState, ctx: &CompanyCtx, input: &InvoiceInput) -> AppResu
     Ok(out)
 }
 
+pub(crate) fn group_sale(
+    g: Option<&crate::vat_group::Group>,
+    seller: &crate::company::CompanyProfile,
+    id: Uuid,
+    input: &InvoiceInput,
+    original: Option<&Stored>,
+    customer: &mut Customer,
+) -> AppResult<bool> {
+    customer.data.discard_predefined();
+    let internal = crate::vat_group::internal_new(g, seller, id, input, original, customer.data.trn.as_deref());
+    // The dated registration takes precedence over the customer's standing checkbox.
+    if g.is_none() && original.is_none() && customer.data.same_vat_group && !internal {
+        return Err(AppError::field("customer_id", "group_trn_mismatch"));
+    }
+    customer.data.same_vat_group = internal;
+    Ok(internal)
+}
+
 /// Without the buyer's declarations and a verified registration a reverse-charge supply is standard rated (Decree-Law
 /// Art. 48(4); VATP047): refused on issue (or booked from the buyer's self-billed invoice), unless the company chose
 /// to be warned in its VAT return instead.
-async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+pub(crate) async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
     let unmet = rc_unmet(&s.doc, crate::filings::tax_date(s), None);
     if !unmet.is_empty() && crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse" {
         let mut e = Errors::default();
@@ -3740,16 +3781,17 @@ pub async fn received_sale(
     exchange_rate: Option<Decimal>,
 ) -> AppResult<Stored> {
     let credit = p.kind == "credit_note";
-    let original = match p.preceding.as_deref().filter(|_| credit) {
-        Some(n) => load_all(st, ctx).await?.into_iter().find(|x| {
+    let sales = if credit && p.preceding.is_some() { load_all(st, ctx).await? } else { Vec::new() };
+    let find_sale = |n: &str| {
+        sales.iter().find(|x| {
             x.issued()
                 && x.kind == "invoice"
                 && x.doc.input.customer_id == Some(customer.id)
                 && x.doc.raised_by_buyer.as_ref().is_some_and(|r| r.number == n)
-        }),
-        None => None,
+        })
     };
-    let mut input = received_input(p, customer.id, original.as_ref(), exchange_rate)?;
+    let original = if credit { p.preceding.as_deref().and_then(find_sale) } else { None };
+    let mut input = received_input(p, customer.id, original, exchange_rate)?;
     // A VAT group member's sale carries the group's TRN on its date of supply, as issuing sets it (`seller`).
     let on = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date))
         .ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
@@ -3763,7 +3805,33 @@ pub async fn received_sale(
     // books it (a note as the invoice it corrects); one the buyer taxed is for it to correct.
     let g = crate::vat_group::load(st, ctx).await?;
     let trn = customer.data.trn.as_deref();
-    let intra_group = crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, original.as_ref(), trn);
+    let intra_group = crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, original, trn);
+    if credit && !p.additional_references.is_empty() {
+        let invalid = || AppError::field("credit_note.references", "invalid");
+        let first = original.ok_or_else(invalid)?;
+        if p.additional_references.len() > 50 || first.doc.input.currency != input.currency {
+            return Err(invalid());
+        }
+        let mut refs = Vec::new();
+        for r in &p.additional_references {
+            let sale = find_sale(&r.number).ok_or_else(invalid)?;
+            if sale.id == first.id
+                || sale.doc.input.currency != input.currency
+                || (!r.issue_date.is_empty() && r.issue_date != sale.doc.input.issue_date)
+                || crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, Some(sale), trn) != intra_group
+            {
+                return Err(invalid());
+            }
+            ensure_creditable(sale, &input)?;
+            refs.push(InvoiceRef {
+                invoice_id: Some(sale.id),
+                number: r.number.clone(),
+                issue_date: sale.doc.input.issue_date.clone(),
+            });
+        }
+        input.credit_note.as_mut().ok_or_else(invalid)?.references = refs;
+        validate(&input)?;
+    }
     let mut categories =
         input.lines.iter().map(|l| &l.tax_category).chain(input.adjustments.iter().map(|a| &a.tax_category));
     if intra_group && categories.any(|c| c != "O") {
@@ -3797,6 +3865,10 @@ pub async fn received_sale(
     };
     doc.freeze_posting_dates();
     let t = doc.totals();
+    // The operator may supply a missing rate, but never override contradictory AED amounts.
+    if !crate::inbound::matches_aed(p, doc.fx(), p.exchange_rate.is_some()) {
+        return Err(AppError::conflict("totals_differ", "The buyer's AED totals disagree with the exchange rate"));
+    }
     if (round2(t.tax_inclusive), round2(t.tax_total)) != (round2(p.tax_inclusive), round2(p.tax)) {
         return Err(AppError::conflict(
             "totals_differ",
@@ -3877,13 +3949,8 @@ pub async fn insert_received(
 
 /// After a received sale is stored, a credit note settles the sale it corrects.
 pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, mut s: Stored) -> Stored {
-    let original = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
-    if let Some(original) = original.filter(|_| s.kind == "credit_note") {
-        let auto = ApplyIn { invoice_id: Some(original), ..Default::default() };
-        match settle_credit(st, ctx, s.id, auto, true).await {
-            Ok(applied) => s = applied,
-            Err(e) => tracing::info!("received credit note {} not applied: {e:?}", s.id),
-        }
+    if s.kind == "credit_note" {
+        settle_references(st, ctx, &mut s).await;
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
     s
@@ -4642,7 +4709,7 @@ pub async fn submit(
     if q.voluntary {
         let mut s = load_any(&st, &ctx, id, true).await?;
         if s.issued() && s.doc.excluded().is_some() {
-            s.doc.einvoice_voluntary = true;
+            crate::mandate::elect_voluntary(&st, &ctx, &mut s).await?;
             save(&st, &ctx, &mut s).await?;
             ctx.audit(&st.db, "einvoice.voluntary", json!({ "invoice_id": id })).await;
         }

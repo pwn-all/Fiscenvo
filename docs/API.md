@@ -44,7 +44,7 @@ Each module documents its own endpoints and behaviour:
 | Full backup and restore: encrypted zip parts, restore into a new company | [BACKUP.md](BACKUP.md) ([endpoints](#full-backup): `/backup`, `/backup/export`, `/backup/restore`, `/backup/jobs/:id`, `/backup/jobs/:id/parts/:n`, `/backup/jobs/:id/chunks`, `/backup/jobs/:id/run`) |
 | FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`, the companion master files and cross-reference `GET /api/companies/:cid/faf/master-files`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
 | Excise Tax: registration, excise goods, designated zones, EX200 return, digital tax stamps | [EXCISE.md](EXCISE.md) (`GET/PUT /excise/settings`, `GET/POST /excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf`, `POST /excise/stamps/override`; returns under `/filings/excise/:start`) |
-| Incoming e-invoices | [INBOUND.md](INBOUND.md) covers preview overrides and applying an existing supplier advance with `advance_id` on conversion. |
+| Incoming e-invoices | [INBOUND.md](INBOUND.md) covers `parsed.order_reference`, `parsed.additional_references`, conflicting orders (`422 purchase_order_id: invalid`), earlier receipt evidence (`checks: earlier_receipt`), inconsistent AED totals (`409 totals_differ` on buyer-issued sales), preview overrides and applying an existing supplier advance with `advance_id` on conversion. |
 | Purchase orders (partial receipts and bills matched by line, matching on changes), approval rules (`updated_at` to change existing rules), approvals of expenses, invoices, credit notes, orders, journals and held bills, recurring bills, bills by email | [PURCHASING.md](PURCHASING.md) (`/purchase-orders/:id/{receive,bill,close,approve,reject}`, `/purchase-orders/:id/bills/:bill/{approve,reject}`, `/approvals`, `/approvals/settings`, `/invoices/:id/{approve,reject}`, `/ledger/journals/:id/{approve,reject}`, `/recurring-bills`, `/expenses/:id/confirm`, `/smtp/bills-mailbox`, `/inbound/mailbox/fetch`; recurring journals `/ledger/recurring-journals` in [LEDGER.md](LEDGER.md#recurring-journals)) |
 | Employee expense claims (`/claims`, receipts with optional `reverse_charge` or `import_goods`, approval (`allow_duplicates` for confirmed repeated documents) or rejection with the submitted claim’s `updated_at`, reimbursement by bank match or payroll) | [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#api) |
 | Bank reconciliation: find and match with a difference written off, split lines, rules with conditions, priority and splits (`/rules/test`), cash floats with entries by hand and counts, reconciliation statements signed against a `preview_hash` and reopened, zero-rated income after the e-invoicing go-live | [BANK.md](BANK.md#api) (`/bank/transactions/:id/candidates`, `/bank/transactions/:id/invoice/issue`, `/bank/accounts/:id/entries`, `/bank/accounts/:id/count`, `/bank/accounts/:id/reconciliation`, `/bank/accounts/:id/reconciliations`, `/bank/reconciliations[/:id[/reopen]]`) |
@@ -551,10 +551,10 @@ phone, consent day through today and `en` or `ar`. Clear it with null. Customer 
 `POST /api/companies/:cid/customers/:id/peppol-check` (accountant; API tokens need `full`) asks the company's
 e-invoicing provider whether the customer is on Peppol (its `peppol_endpoint`, else `0235:` and its TIN) and saves
 the answer as its `einvoicing_status` (`on_peppol`, else `not_onboarded`; `not_subject` stays): `200 Customer &
-{ registered: boolean }`. `422 tin: required` without a TIN or participant id, `422 peppol_endpoint: invalid` for a
-predefined endpoint, `409 no_lookup` when the provider has none (the sandbox, A-Cube), `424 asp_error` when it does
+{ registered: boolean }`. `422 tin: required` without a TIN or participant id, `409 no_lookup` when the provider has none (the sandbox, A-Cube), `424 asp_error` when it does
 not answer. The optional body `{updated_at}` binds the lookup to the editing form’s original version.
-The lookup returns `409 customer_changed` if another edit landed before the lookup or while the provider answered ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
+A negative lookup clears an elapsed expected start date. Reporting endpoints 9900000097–99 are derived on issue,
+omitted on contact save and ignored for lookup. The lookup returns `409 customer_changed` if another edit landed before the lookup or while the provider answered ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
 
 Every record people edit (customers, items, invoices, credit notes, quotes, expenses, purchase orders,
 projects, deals, employees) carries `custom_fields`, its values of the company's custom fields
@@ -793,9 +793,13 @@ type Invoice = {
                   event_date?: string };  // credit notes: the day of the event it records (Art. 61(1)), not after
                                   // issue_date (422 credit_note.event_date: out_of_range); it is due 14 days later
   einvoice_excluded?: "sovereign" | "airline_ticket" | "airline_ancillary" | "airway_bill" | "financial_services"
-                  | "tax_group";  // excluded from e-invoicing (MD 243/2025 Art. 4(1)); checked and, when not given,
+                  | "tax_group" | "board_duties" | "non_taxable_individual" | "import_agent";
+                                  // MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026. Checked and, when not given,
                                   // found on issue (E-INVOICING.md "Excluded transactions"): 422
                                   // einvoice_excluded: invalid | expired
+  exclusion_evidence?: string;   // up to 500 characters, required for explicit (g), (h) and (i)
+  customs_value_aed?: string;    // import_agent only, 0 to 1000 inclusive, two decimals
+  customs_cleared_on?: string;   // import_agent only, through 2027-06-30
   debit_note?: { original_invoice_id?: string; original_number: string; original_issue_date: string;
                  reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string; event_date?: string };
                                   // only on kind "invoice": a debit note (see below); supply_date is dropped
@@ -821,14 +825,14 @@ type Invoice = {
   replaces?: string;              // credit and re-issue: the invoice this draft replaces,
   reissued_as?: string;           // and on that invoice its replacement
   reissue_blocked?: boolean;      // delivery or asset disposal linked to this invoice
-  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN, Peppol endpoint or tax
-                                  // number abroad, not a deemed supply): a simplified tax invoice, never an e-invoice
+  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN, or Peppol endpoint,
+                                  // excluding deemed supplies, regardless of personal foreign tax ID): a simplified tax invoice, never an e-invoice
                                   // (E-INVOICING.md "Sales to consumers"); frozen on issue, on a draft what issuing
                                   // would make it
   buyer_endpoint?: string;        // where its e-invoice goes, "scheme:value"; "0235:99000000xx": reported to the FTA
                                   // only (97 deemed supply, 98 buyer not on Peppol, 99 export), send the PDF
   deemed?: boolean;               // a deemed supply (flag 2) booked as VAT only: totals.due is 0, nothing to collect
-  einvoice_due?: string;          // set on issue when e-invoicing applies to it: the last day to issue and transmit
+  einvoice_due?: string;          // last day to issue and transmit, set on issue or voluntary election from go-live
                                   // it (E-INVOICING.md "Deadlines and penalties")
   issued_late_days?: number;      // set on issue: days a tax invoice or credit note came after the VAT law's period
   pint_version?: string;          // set on issue (and on correcting a refused e-invoice): the PINT AE release its XML
@@ -1076,13 +1080,18 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | PUT | `/outreach/contacts/:customer` | `Partial<Contact>` | `Contact` (as stored). Owner/admin; only the flags sent change |
 | POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps (none while the assistant or AI is off). Owner/admin; `409 busy` |
 
+A VAT-group claim inconsistent with the seller's group TRN blocks issue (`422 customer_id: group_trn_mismatch`).
+Correction checks the buyer's reverse-charge eligibility and refuses changes to intra-group treatment
+(`409 group_treatment_changed`). Refresh checks the stored service identity (provider, URL and account)
+when present and rejects a conflicting bridge reference or UUID (`424 asp_error`) without updating status.
+
 ## E-invoicing settings
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key, auto_submit, fetch_inbound, environment}` |
 | PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?, auto_submit?, fetch_inbound?}` | same as GET. `422 endpoint_url: invalid_url` unless a public `https` address without a user name, password, query or fragment |
-| GET | `/api/companies/:cid/einvoicing/profile` | – | `{profile: EinvoicingProfile, scope: {phase: "large" \| "standard" \| "government" \| "b2c_only", revenue?: {amount_aed, from?, to, source: "books" \| "books_12_months" \| "entered"}, asp_by?, mandatory_from?, live_from?}, threshold_aed, pint_versions: {current: "1.0.5", legacy: "1.0.4"}}`; the books' `revenue` only for members with the accounting area |
+| GET | `/api/companies/:cid/einvoicing/profile` | – | `{profile: EinvoicingProfile, scope: {phase: "large" \| "standard" \| "government" \| "b2c_only" \| "non_taxable_individual", revenue?: {amount_aed, from?, to, source: "books" \| "books_12_months" \| "entered"}, asp_by?, mandatory_from?, live_from?}, threshold_aed, pint_versions: {current: "1.0.5", legacy: "1.0.4"}}`; the books' `revenue` only for members with the accounting area |
 | PUT | `/api/companies/:cid/einvoicing/profile` | `EinvoicingProfile` (without `changes`) | same as GET. Owner/admin; API tokens need `full`; audited `einvoicing.profile_updated`. A retail-only choice conflicting with business sales, or issuing a business sale under it, returns `409 business_transaction`. `422 phase: invalid`, `pint_rules: invalid`, `revenue_year_end: required` (with `revenue_aed`), `voluntary_from: out_of_range` (before 1 Jul 2026), `voluntary_from: required` (with `pilot`) |
 | GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access; an item's `missing`: `hs_code`, `unit`, and under the legacy PINT AE release `service_code` for S and B) |
 | PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}` (`exposure_aed`: CD 173/2026 item 4 for the days late from the mandatory date, none for a `b2c_only` company). Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed (the dates given checked against those already recorded) |
@@ -1763,6 +1772,8 @@ type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSu
 
 type EinvoicingProfile = {
   phase: "auto" | "government" | "b2c_only";  // auto: a business phased by its Revenue
+  non_taxable_from?: string;       // auto only, confirms natural person under MD 243/2025 Art. 4(1)(h)
+  vat_due_from?: string;           // first day VAT registration is required or effective, ending the exclusion
   revenue_aed?: string;            // Revenue from the financial statements when the books here lack that year
   revenue_year_end?: string;       // its financial year end (required with revenue_aed)
   evidence?: string;               // where it comes from (up to 500)

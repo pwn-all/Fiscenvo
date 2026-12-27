@@ -139,7 +139,6 @@ pub fn consumer(input: &InvoiceInput, buyer: &CustomerData) -> bool {
         && buyer.trn.is_none()
         && buyer.tin.is_none()
         && buyer.peppol_endpoint.is_none()
-        && buyer.foreign_tax_id.is_none()
         && !input.deemed()
 }
 
@@ -147,6 +146,10 @@ pub fn consumer(input: &InvoiceInput, buyer: &CustomerData) -> bool {
 /// bare value under the UAE scheme 0235.
 pub fn participant(endpoint: &str) -> (&str, &str) {
     endpoint.split_once(':').unwrap_or((EAS_UAE_TIN, endpoint))
+}
+
+pub(crate) fn predefined(endpoint: &str) -> bool {
+    matches!(participant(endpoint), (EAS_UAE_TIN, ENDPOINT_DEEMED_SUPPLY | ENDPOINT_EXPORT | ENDPOINT_NOT_ON_PEPPOL))
 }
 
 /// A participant id the Schematron takes: ten digits under 0235 (a TIN, or a predefined endpoint), else a scheme of
@@ -196,11 +199,14 @@ pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<(String,
     if flag(doc, FLAG_DEEMED) {
         return reported(ENDPOINT_DEEMED_SUPPLY);
     }
-    let own = buyer.peppol_endpoint.as_deref().map(participant);
-    // A predefined endpoint typed as the buyer's before its e-invoicing status was kept stays as chosen.
-    if let Some((EAS_UAE_TIN, v)) = own.filter(|(_, v)| v.starts_with("99")) {
-        return reported(v);
+    // Preserve the address frozen in old issued documents. New snapshots omit predefined addresses.
+    let own = buyer.peppol_endpoint.as_deref();
+    if doc.issued_at.is_some()
+        && let Some(v) = own.filter(|v| predefined(v))
+    {
+        return reported(participant(v).1);
     }
+    let own = own.filter(|v| !predefined(v)).map(participant);
     if on_peppol(buyer, &doc.input.issue_date) {
         if let Some((scheme, v)) = own.or(buyer.tin.as_deref().map(|t| (EAS_UAE_TIN, t))) {
             return Some((scheme.into(), v.into()));
@@ -243,6 +249,10 @@ pub fn beneficiary_id<'a>(input: &'a InvoiceInput, buyer: &'a CustomerData) -> O
 
 /// Pre-issue compliance check. Field names match the client form (`company.*`, `customer.*`, `lines.N.*`).
 pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
+    check_document(doc, false)
+}
+
+fn check_document(doc: &InvoiceDoc, for_xml: bool) -> AppResult<()> {
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("seller snapshot missing"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("customer snapshot missing"))?.data;
     if doc.input.kind == "self_billed" {
@@ -251,14 +261,17 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     let code = doc.type_code.as_deref().unwrap_or_default();
     let vat_document = code == "380" || code == "381";
     let mut e = Errors::default();
-    // A consumer's document is not an e-invoice: no release's rules apply to it.
-    let legacy = legacy(doc) && !doc.b2c;
+    // A natural person's excluded commercial sale may have no TIN or participant details.
+    // Always check VAT. Voluntary transmission checks the complete PINT document.
+    let electronic = !doc.b2c
+        && (for_xml || vat_document || !matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")));
+    let legacy = legacy(doc) && electronic;
     if legacy {
         check_legacy(doc, &mut e);
     }
 
     // The seller's Peppol endpoint (IBT-034) is for e-invoices only.
-    if seller.tin.is_none() && !doc.b2c {
+    if seller.tin.is_none() && electronic {
         e.add("company.tin", "required");
     }
     if vat_document && seller.trn.is_none() {
@@ -270,7 +283,7 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
         }
         // Goods carry a customs tariff (HS) code on an e-invoice (ibr-184/186-ae); a consumer's simplified tax
         // invoice is not an e-invoice (Executive Regulation Art. 59(2) asks only for a description).
-        if !doc.b2c && (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
+        if electronic && (l.item_type == "G" || l.item_type == "B") && l.hs_code.is_none() {
             e.add(format!("lines.{i}.hs_code"), "required");
         }
         // The margin is the selling price less the purchase price (Executive Regulation Art. 29(4)): without
@@ -318,8 +331,7 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
             e.add(field, "invalid");
         }
     }
-    // A consumer's document is not an e-invoice: none of the PINT AE buyer and payment rules apply.
-    if !doc.b2c {
+    if electronic {
         let uae_buyer = buyer.address.country == "AE";
         match buyer_endpoint(doc, buyer) {
             None => e.add("customer.tin", "required"),
@@ -948,6 +960,9 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
 
 /// `to_xml` with the files it embeds (IBG-24: `InvoiceDoc::embedded`, the invoice's PDF).
 pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppResult<String> {
+    if matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")) {
+        check_document(doc, true)?;
+    }
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("not issued"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("not issued"))?.data;
     let input = &doc.input;
@@ -2432,6 +2447,10 @@ pub mod tests {
         assert!(!consumer(&input, &person), "a TRN makes it a business sale");
         (person.trn, person.tin, person.legal_id) = (None, None, None);
         assert!(consumer(&input, &person));
+        person.foreign_tax_id = Some("TIN12345".into());
+        assert!(consumer(&input, &person));
+        assert!(!consumer(&input, &CustomerData { kind: "business".into(), ..person.clone() }));
+        person.foreign_tax_id = None;
         assert!(!consumer(&InvoiceInput { transaction_flags: "01000000".into(), ..Default::default() }, &person));
         assert!(!consumer(&input, &CustomerData { peppol_endpoint: Some("1234567890".into()), ..person.clone() }));
         assert!(!consumer(&input, &CustomerData { kind: "business".into(), ..person.clone() }));
@@ -2539,10 +2558,20 @@ pub mod tests {
         no_type.customer.as_mut().unwrap().data.einvoicing_status = Some("not_subject".into());
         assert_eq!(endpoint(&no_type), "0235:9900000098");
         assert_eq!(refused(&no_type), ["customer.legal_id_type=required"]);
-        // A predefined endpoint typed by hand before the status existed is kept.
-        let legacy =
-            doc_for(CustomerData { peppol_endpoint: Some("9900000099".into()), ..buyer().data }, "00000000", s());
-        assert_eq!(endpoint(&legacy), "0235:9900000099");
+        let mut legacy = doc_for(
+            CustomerData {
+                peppol_endpoint: Some("9900000099".into()),
+                einvoicing_status: Some("on_peppol".into()),
+                ..buyer().data
+            },
+            "00000000",
+            s(),
+        );
+        assert_eq!(endpoint(&legacy), "0235:1007654321");
+        legacy.issued_at = Some("2026-07-01T10:00:00Z".into());
+        assert_eq!(endpoint(&legacy), "0235:9900000099", "frozen legacy snapshot");
+        legacy.customer.as_mut().unwrap().data.normalize();
+        assert_eq!(endpoint(&legacy), "0235:1007654321");
     }
 
     #[test]

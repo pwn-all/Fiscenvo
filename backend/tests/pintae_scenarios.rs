@@ -727,12 +727,20 @@ async fn buyers_not_on_peppol_and_abroad() {
     assert!(xml_of(&mut ceo, &base, &second).await.contains(">1007654321</cbc:EndpointID>"));
     assert!(xml_of(&mut ceo, &base, &first).await.contains(">9900000098</cbc:EndpointID>"), "frozen on issue");
     // A buyer Flick does not find is not onboarded yet.
-    let gulf = add_contact(&mut ceo, &base, contact("Gulf Build", Some("100222333400003"))).await;
+    let mut gulf = contact("Gulf Build", Some("100222333400003"));
+    gulf["einvoicing_status"] = json!("not_onboarded");
+    gulf["einvoicing_from"] = json!(fiscenvo::invoices::today().to_string());
+    let gulf = add_contact(&mut ceo, &base, gulf).await;
     let missing = ceo.ok("POST", &format!("{base}/customers/{gulf}/peppol-check"), None).await;
     assert_eq!(
         (missing["registered"].as_bool(), missing["einvoicing_status"].as_str()),
         (Some(false), Some("not_onboarded"))
     );
+    assert_eq!(missing["einvoicing_from"], Value::Null);
+    let next = draft(&mut ceo, &base, invoice(&gulf, "2027-01-21", "00000000", work("1000"))).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!(issued["buyer_endpoint"], "0235:9900000098");
+    assert!(xml_of(&mut ceo, &base, &next).await.contains(">9900000098</cbc:EndpointID>"));
     // Looking up a stale form must not give it the revision of a credit hold another member added.
     let path = format!("{base}/customers/{gulf}");
     let mut contact_edit = ceo.ok("GET", &path, None).await;
@@ -1565,6 +1573,45 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         ceo.ok("GET", &format!("{copper}/invoices/{}", corrected["invoice"]["id"].as_str().unwrap()), None).await;
     assert_eq!(credit["credit_note"]["original_invoice_id"], s["id"]);
     assert_eq!(credit["credit_note"]["original_number"], long_number);
+
+    let stated = usd.replace(&long_number, "SB-USD").replace(
+        "</Invoice>",
+        r#"
+        <cac:TaxExchangeRate><cbc:CalculationRate>3.6725</cbc:CalculationRate></cac:TaxExchangeRate>
+        <cac:TaxTotal><cbc:TaxAmount currencyID="AED">2160</cbc:TaxAmount></cac:TaxTotal>
+        <cac:AdditionalDocumentReference><cbc:DocumentTypeCode>aedtotal-incl-vat</cbc:DocumentTypeCode>
+        <cbc:DocumentDescription>45360</cbc:DocumentDescription></cac:AdditionalDocumentReference></Invoice>"#,
+    );
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":stated}))).await;
+    let url = format!("{copper}/inbound/{}", up["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &format!("{url}/convert"), Some(json!({"allow_duplicate":true}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_differ")));
+    assert_eq!(ceo.ok("GET", &url, None).await["status"], "ready");
+
+    // One 3,150 credit clears the first 2,100 and half the second.
+    let mut booked = Vec::new();
+    for number in ["SB-A", "SB-B"] {
+        let small = xml
+            .replace("SB-00001", number)
+            .replace(">12000", ">2000")
+            .replace(">12600", ">2100")
+            .replace(">600", ">100");
+        let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":small}))).await;
+        let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+        let done = ceo.ok("POST", &url, Some(json!({"allow_duplicate":true}))).await;
+        booked.push(done["invoice"]["id"].as_str().unwrap().to_string());
+    }
+    let multi = cn_xml.replace("SBCN-00001","SBCN-00011").replace("SB-00001","SB-A")
+        .replace("</cac:BillingReference>", "</cac:BillingReference><cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>SB-B</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference>");
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":multi}))).await;
+    let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let done = ceo.ok("POST", &url, Some(json!({"confirm":"Agreement extended","allow_duplicate":true}))).await;
+    let credit = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(credit["credit_note"]["references"][0]["invoice_id"], booked[1]);
+    for (id, due) in booked.iter().zip(["0", "1050"]) {
+        let original = ceo.ok("GET", &format!("{copper}/invoices/{id}"), None).await;
+        assert_eq!(num(&original["totals"]["due"]), dec(due));
+    }
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a

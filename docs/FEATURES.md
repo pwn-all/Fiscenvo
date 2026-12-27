@@ -135,11 +135,13 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   and the penalties at stake under Cabinet Decision 173/2026; the ASP appointment and go-live dates of your phase
   are reminded on the dashboard and by email 90, 30 and 7 days before
   ([details](E-INVOICING.md#your-phase-and-go-live)).
-- **Excluded transactions** (MD 197/2026: within your VAT group until 2028, exempt financial services, airline
-  and sovereign cases) are not sent unless you choose to, and changes of registered data get their FTA and ASP
+- **Excluded transactions** (MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026, including VAT groups
+  through 2028, financial services, airline and sovereign cases, board duties, qualifying natural persons
+  and qualifying imports through agents) are not sent unless you choose to, and changes of registered data get their FTA and ASP
   deadlines ([details](E-INVOICING.md#excluded-transactions-and-vat-groups)).
 - **Incoming supplier e-invoices** ([details](INBOUND.md)):
-  - received e-invoices fetched from your ASP (A-Cube, Flick or the bridge), stored once each;
+  - received e-invoices fetched from your ASP (A-Cube, Flick or the bridge), stored once each,
+    with earlier receipt evidence, purchase order references and checks for unordered charges,
   - UBL / PINT AE import with arithmetic and buyer checks (a failed one is booked only with a reason) and
     duplicate detection;
   - converted line by line, each line in the VAT box of its category, with the recipient's VAT on reverse-charge

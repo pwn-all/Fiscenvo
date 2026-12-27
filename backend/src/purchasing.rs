@@ -1713,29 +1713,30 @@ async fn close(
     Ok(Json(with_holds(&st, &ctx, &po).await?))
 }
 
-/// The open order (sent, received or partly billed) that a supplier invoice most likely bills: same supplier (TRN,
-/// else name) and currency, net amount within 1% (at least 1.00) of what is still billable on it.
-pub async fn match_for(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    trn: Option<&str>,
-    name: &str,
-    currency: &str,
-    net: Decimal,
-) -> AppResult<Option<Value>> {
-    let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
-    let same = |s: &Supplier| match (trn, s.trn.as_deref()) {
+/// IBT-013 identifies the order before any comparison of amounts.
+pub(crate) fn matches_invoice(po: &Po, invoice: &crate::inbound::Parsed) -> bool {
+    let supplier = &po.doc.input.supplier;
+    let same = match (&invoice.supplier.trn, &supplier.trn) {
         (Some(a), Some(b)) => a == b,
-        _ => s.name.trim().eq_ignore_ascii_case(name.trim()),
+        _ => supplier.name.trim().eq_ignore_ascii_case(invoice.supplier.name.trim()),
     };
+    same && po.doc.input.currency == invoice.currency
+        && allowed(&po.status, "bill")
+        && invoice.order_reference.as_ref().is_none_or(|n| n == &po.number)
+}
+
+/// Without a reference suggest the nearest billable net within 1% (at least 1.00).
+pub async fn match_for(st: &AppState, ctx: &CompanyCtx, invoice: &crate::inbound::Parsed) -> AppResult<Option<Value>> {
+    let net = invoice.tax_exclusive;
+    let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
     let best = load_all(st, ctx)
         .await?
         .into_iter()
-        .filter(|p| allowed(&p.status, "bill") && same(&p.doc.input.supplier) && p.doc.input.currency == currency)
+        .filter(|p| matches_invoice(p, invoice))
         .filter_map(|p| {
             let target: Decimal = p.doc.billable().iter().map(|b| b.net).sum();
             let gap = (target - net).abs();
-            (gap <= tolerance).then_some((gap, p))
+            (invoice.order_reference.is_some() || gap <= tolerance).then_some((gap, p))
         })
         .min_by_key(|(gap, _)| *gap);
     Ok(best.map(|(_, p)| json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status })))

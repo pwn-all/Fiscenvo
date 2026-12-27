@@ -503,6 +503,9 @@ export type InvoiceInput = {
 	beneficiary?: { name?: string; id: string };
 	/** Why the transaction is excluded from e-invoicing (MD 243/2025 Art. 4(1)); set on issue when found. */
 	einvoice_excluded?: EinvoiceExclusion | null;
+	exclusion_evidence?: string | null;
+	customs_value_aed?: string | null;
+	customs_cleared_on?: string | null;
 	/** Metal scrap under the reverse charge: when the buyer's declarations for this supply were received. */
 	rc_declared_on?: string;
 	/** An export's customs declaration (BTAE-21) and Incoterms rule (BTAE-22). */
@@ -548,7 +551,7 @@ export type ExportEvidence = {
 };
 
 /** Excluded Transactions (MD 243/2025 Art. 4(1) as replaced by MD 197/2026). */
-export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_ancillary', 'airway_bill', 'financial_services', 'tax_group'] as const;
+export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_ancillary', 'airway_bill', 'financial_services', 'tax_group', 'board_duties', 'non_taxable_individual', 'import_agent'] as const;
 export type EinvoiceExclusion = (typeof EINVOICE_EXCLUSIONS)[number];
 
 export type Invoice = InvoiceInput & {

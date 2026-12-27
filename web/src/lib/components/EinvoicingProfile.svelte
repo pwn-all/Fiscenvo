@@ -29,6 +29,8 @@
 		revenue_aed?: string | null;
 		revenue_year_end?: string | null;
 		evidence?: string | null;
+		non_taxable_from?: string | null;
+		vat_due_from?: string | null;
 		voluntary_from?: string | null;
 		pilot: boolean;
 		asp_appointed_on?: string | null;
@@ -38,7 +40,7 @@
 		changes: Change[];
 	};
 	type Scope = {
-		phase: 'large' | 'standard' | 'government' | 'b2c_only';
+		phase: 'large' | 'standard' | 'government' | 'b2c_only' | 'non_taxable_individual';
 		revenue?: { amount_aed: string; from?: string | null; to: string; source: string } | null;
 		asp_by?: string | null;
 		mandatory_from?: string | null;
@@ -52,7 +54,7 @@
 	let scope = $state<Scope | null>(null);
 	let changes = $state<Change[]>([]);
 	let ready = $state<Readiness | null>(null);
-	let form = $state({ phase: 'auto', revenue: '', yearEnd: '', evidence: '', voluntary: '', pilot: false, asp: '', emaratax: '', participant: false, pintRules: 'current' });
+	let form = $state({ phase: 'auto', nonTaxable: '', vatDue: '', revenue: '', yearEnd: '', evidence: '', voluntary: '', pilot: false, asp: '', emaratax: '', participant: false, pintRules: 'current' });
 	// The PINT AE releases the server supports (`pint_ae::VERSIONS`): { current: '1.0.5', legacy: '1.0.4' }.
 	let versions = $state<Record<string, string>>({});
 	let errs = $state<Record<string, string>>({});
@@ -66,6 +68,8 @@
 		changes = p.changes;
 		form = {
 			phase: p.phase,
+			nonTaxable: p.non_taxable_from ?? '',
+			vatDue: p.vat_due_from ?? '',
 			revenue: p.revenue_aed ?? '',
 			yearEnd: p.revenue_year_end ?? '',
 			evidence: p.evidence ?? '',
@@ -101,6 +105,8 @@
 			const revenue = decimalInput(form.revenue).trim();
 			const body = {
 				phase: form.phase,
+				non_taxable_from: form.phase === 'auto' ? opt(form.nonTaxable) : undefined,
+				vat_due_from: form.phase === 'auto' && form.nonTaxable ? opt(form.vatDue) : undefined,
 				revenue_aed: form.phase === 'auto' ? revenue || undefined : undefined,
 				revenue_year_end: form.phase === 'auto' && revenue ? opt(form.yearEnd) : undefined,
 				evidence: form.phase === 'auto' && revenue ? opt(form.evidence) : undefined,
@@ -183,6 +189,10 @@
 			{#if form.phase === 'auto'}
 				<fieldset class="stack tight" disabled={!isAdmin()}>
 					<legend class="label">{t('mnd.revenue_title')}</legend>
+					<Field id="mnd-natural" label={t('mnd.natural')} type="date" bind:value={form.nonTaxable} optional hint={t('mnd.natural_hint')} error={errs.non_taxable_from} />
+					{#if form.nonTaxable}
+						<Field id="mnd-vat-due" label={t('mnd.vat_due')} type="date" bind:value={form.vatDue} optional error={errs.vat_due_from} />
+					{/if}
 					<p class="hint">{t('mnd.revenue_hint')}</p>
 					<div class="grid c3">
 						<Field id="mnd-revenue" label={t('mnd.revenue_aed')} bind:value={form.revenue} inputmode="decimal" dir="ltr" optional error={errs.revenue_aed} />

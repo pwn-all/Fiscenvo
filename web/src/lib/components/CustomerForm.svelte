@@ -5,7 +5,7 @@
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { clean, isTrn, length, normalizePhone, optEmail, optPhone, optTin, optTrn } from '#lib/validators.ts';
+	import { clean, consumerContact, isTrn, length, normalizePhone, optEmail, optPhone, optTin, optTrn } from '#lib/validators.ts';
 	import { EINVOICING_STATUSES, LEGAL_ID_TYPES, type Customer, type CustomerInput, type Delivery } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import AddressFields from './AddressFields.svelte';
@@ -104,9 +104,9 @@
 	}
 
 	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
-	// The server's rule (pint_ae::consumer): an individual without TRN, TIN, Peppol ID or tax number abroad is a consumer.
+	// The server's rule (pint_ae::consumer): an individual without TRN, TIN, or Peppol ID is a consumer.
 	const registrationChanged = $derived(!!customer?.trn && customer.trn !== opt(c.trn));
-	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint) && !opt(c.foreign_tax_id));
+	const consumer = $derived(consumerContact(c));
 
 	// Due diligence (AML): only the fields filled in; nothing at all when none is.
 	const cddBody = () => {

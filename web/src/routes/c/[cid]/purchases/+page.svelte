@@ -410,6 +410,9 @@
 									<span>{t('wf.in.replaces', { date: date(detail.expected_bill.date), amount: money(detail.expected_bill.net_amount, detail.expected_bill.currency) })}</span>
 								</label>
 							{/if}
+							{#if p.order_reference && !detail.purchase_order}
+								<p class="small">{t('po.unmatched', { number: p.order_reference })}</p>
+							{/if}
 							{#if detail.purchase_order}
 								<label class="check">
 									<input type="checkbox" bind:checked={conv.bill_po} />

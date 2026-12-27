@@ -793,6 +793,9 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                 let b = b2.clone();
                 async move {
                     let mut v = json!({ "id": id, "status": "accepted" });
+                    if let Some(uuid) = b.lock().unwrap().holds.clone() {
+                        v["uuid"] = json!(uuid);
+                    }
                     if b.lock().unwrap().report {
                         v["exchange_status"] = json!("accepted");
                         v["reporting_status"] = json!("reported");
@@ -1176,6 +1179,27 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     // A bridge that keeps one reference for every version of a number: a correction is no earlier version.
     (fake.lock().unwrap().refuse, fake.lock().unwrap().by_number) = (true, true);
 
+    let mut metals = json!({"kind":"business","name":"Gold","legal_name":"Gold LLC","trn":"100666666600003",
+        "trn_verified_on":"2026-12-01","rc_declarations":[{"goods_types":["DL8.48.8.1"],"received_on":"2026-12-01"}],
+        "legal_id_type":"TL","legal_id":"TL-99","legal_id_authority":"DET",
+        "address":{"street":"SZR","city":"Dubai","emirate":"DXB","country":"AE"}});
+    let metal_id = customer(&mut ceo, metals.clone()).await;
+    let rc = refused(
+        &mut ceo,
+        json!({"kind":"invoice","customer_id":metal_id,"issue_date":"2027-01-05",
+        "currency":"AED","payment_means":"30","lines":[{"description":"Gold jewellery","item_type":"G",
+        "unit_code":"C62","hs_code":"711319","gtin":"04012345123456","quantity":"1","unit_price":"10000",
+        "tax_category":"AE","rc_goods_type":"DL8.48.8.1"}]}),
+    )
+    .await;
+    metals["trn"] = json!("100888888800003");
+    ceo.ok("PUT", &format!("{base}/customers/{metal_id}"), Some(metals)).await;
+    let attempts = fake.lock().unwrap().filed.len();
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{rc}/einvoice/correct"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["fields"]["lines.0.tax_category"], "rc_conditions_unmet");
+    assert_eq!(fake.lock().unwrap().filed.len(), attempts);
+
     // A VAT group member's sale carries the group's TRN, the corrected one too (not the member's own of before).
     let sale = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2027-01-05", "currency": "AED",
         "payment_means": "30", "lines": line });
@@ -1204,7 +1228,18 @@ async fn a_corrected_einvoice_takes_the_records_again() {
         assert_eq!(done["einvoice"]["status"], "submitted", "{done}");
         done
     };
+    let sale_url = format!("{base}/invoices/{sale}");
+    let old = ceo.ok("GET", &sale_url, None).await;
     correct(&mut ceo, &sale, json!({})).await;
+    fake.lock().unwrap().holds = Some(old["uuid"].as_str().unwrap().to_string());
+    fake.lock().unwrap().report = true;
+    let (status, err) = ceo.call("POST", &format!("{sale_url}/refresh"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")));
+    let pending = ceo.ok("GET", &sale_url, None).await;
+    assert_eq!(pending["einvoice"]["status"], "submitted");
+    assert!(pending["einvoice"]["reporting"].is_null());
+    fake.lock().unwrap().holds = None;
+    fake.lock().unwrap().report = false;
     let xml = fake.lock().unwrap().last.clone();
     assert!(xml.contains(">100444444400003<") && !xml.contains("100123456700003"), "{xml}");
     let gift = correct(&mut ceo, &gift, json!({ "payment_means": "30" })).await;
@@ -1241,6 +1276,21 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     assert_eq!(file, xml);
     let versions = ceo.ok("GET", &format!("{purchase}/attachments"), None).await;
     assert_eq!(versions.as_array().unwrap().len(), 3);
+
+    fake.lock().unwrap().refuse = true;
+    let external = refused(
+        &mut ceo,
+        json!({"kind":"invoice","customer_id":oasis,"issue_date":"2027-01-05",
+        "currency":"AED","payment_means":"30","lines":line}),
+    )
+    .await;
+    let path = format!("{base}/customers/{oasis}");
+    let mut member = ceo.ok("GET", &path, None).await;
+    member["trn"] = json!("100765432100003");
+    ceo.ok("PUT", &path, Some(member)).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{external}/einvoice/correct"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("group_treatment_changed")));
 }
 
 /// Status webhooks (docs/E-INVOICING.md "Checks"): with the owner's grant, Flick's signed events and A-Cube's

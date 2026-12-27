@@ -161,10 +161,10 @@ pub(crate) fn segment(r: &str) -> AppResult<String> {
     Ok(url::form_urlencoded::byte_serialize(r.as_bytes()).collect::<String>().replace('+', "%20"))
 }
 
-/// Reads a bridge protocol response (`bridge_answer`).
-async fn read_state(res: reqwest::Response, polled: Option<&str>) -> AppResult<EInvoiceState> {
-    let code = res.status();
-    bridge_answer(code, &crate::json_capped(res, 1024 * 1024).await, polled)
+/// A provider's references belong to one service and account. Key rotation leaves them intact.
+pub(crate) fn feed(s: &AspSettings) -> String {
+    let identity = json!([s.provider, s.endpoint_url, s.account]).to_string();
+    format!("feed:{}:", crate::crypto::hex(&crate::crypto::sha256(identity.as_bytes())))
 }
 
 /// Maps the bridge protocol response `{ "id", "status", "message" }` (and the optional `exchange_status`,
@@ -257,6 +257,7 @@ pub async fn status(
     st: &AppState,
     s: &AspSettings,
     asp_ref: &str,
+    uuid: Option<Uuid>,
     tdd: bool,
 ) -> AppResult<(EInvoiceState, Option<String>)> {
     match s.provider.as_str() {
@@ -271,7 +272,16 @@ pub async fn status(
                 req = req.bearer_auth(key);
             }
             let res = req.send().await.map_err(offline)?;
-            Ok((read_state(res, Some(asp_ref)).await?, None))
+            let code = res.status();
+            let body = crate::json_capped(res, 1024 * 1024).await;
+            if body.get("id").is_some_and(|id| id.as_str().map(str::trim) != Some(asp_ref))
+                || body
+                    .get("uuid")
+                    .is_some_and(|id| uuid.is_none() || id.as_str().and_then(|v| v.trim().parse().ok()) != uuid)
+            {
+                return Err(asp_error("The provider returned a different document or version"));
+            }
+            Ok((bridge_answer(code, &body, Some(asp_ref))?, None))
         }
         _ => Err(AppError::conflict("conflict", "No e-invoicing provider is configured")),
     }
@@ -357,7 +367,12 @@ async fn bridge_incoming(
             return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
         };
         for d in docs {
-            let (Some(id), Some(xml)) = (reference(&d["id"]), d["xml"].as_str()) else { continue };
+            // Acknowledging the page lets the bridge discard every record on it.
+            let id = reference(&d["id"]).ok_or_else(|| asp_error("Invalid inbox document reference"))?;
+            let xml = d["xml"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| asp_error("Missing inbox document XML"))?;
             if !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
                 let xml = Some(xml.to_string()).filter(|x| x.len() <= INBOX_XML_MAX);
                 out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });

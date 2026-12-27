@@ -570,7 +570,9 @@ Under **E-invoicing** you record whether the customer receives e-invoices: leave
 business on Peppol with its TIN; choose **Not on e-invoicing yet** (with its start date: 1 July 2027 for most
 businesses, 1 October 2027 for government entities) or **Outside UAE e-invoicing** otherwise. For such a buyer
 the e-invoice is only reported to the FTA, so also send it the PDF tax invoice (**Send**). On a saved customer,
-**Check on Peppol** asks your e-invoicing provider and sets the status for you. For a buyer abroad, enter its
+**Check on Peppol** asks your e-invoicing provider and sets the status for you. A negative result clears a
+start date already reached. Let the app choose reporting addresses. A tourist buying privately can have a
+foreign tax number. Choose Business for someone buying as a sole trader. For a buyer abroad, enter its
 **Peppol participant ID** if it has one (for example `0088:5790000435951`), else its **tax number abroad**.
 **Delivery addresses** are the places you deliver this customer's goods to, offered on its invoices.
 
@@ -672,6 +674,14 @@ mandatory date. Record the day you appointed your provider and the day you onboa
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
 
+**Natural persons.** If you are neither VAT registered nor required to register, enter the first eligible
+day under the Revenue option after confirming MD 269/2026 is in force. Enter the first day VAT registration
+is required or effective as soon as you know it. The exclusion ends that day even if a TRN is pending.
+Companies, including one-person LLCs, cannot claim this exclusion.
+
+Providers commit to 100 free exchanges and reports per customer per year from signing. Check the MoF
+provider list at renewal. Accreditation lasts two years (MD 168/2026 Arts. 9 and 13).
+
 **PINT AE version.** Fiscenvo writes e-invoices under the current PINT AE release (1.0.5) or, for a provider that
 still validates the previous one, the legacy release (1.0.4). In **Settings → E-invoicing → PINT AE rules version**,
 choose the version your service provider validates (ask it if unsure) and save. Invoices and credit notes you issue
@@ -762,13 +772,20 @@ each, at most AED 5,000 a month for invoices and as much for credit notes, from 
 excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
 credit notes issued more than 14 days late (AED 2,500 each).
 
-**Excluded transactions.** Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tick **Member of the
+**Excluded transactions.** MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026 covers board duties
+performed personally and qualifying imports through a VAT-registered agent, including related fees.
+Record the supporting evidence and confirm Gazette publication by the supply date. Use the goods'
+customs value (up to AED 1,000) and clearance date (through 30 June 2027), even on a later fee invoice.
+Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
 and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of
 a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
 your TIN comes from it, not from the group's TRN. Until the group is set up under **Consolidation**, a sale to a
-customer with the group's TRN is then issued out of scope as a sale inside the group.
+customer with the group's TRN is then issued out of scope as a sale inside the group. Resolve mismatched
+TRNs before issue. If a rejected invoice's group treatment changes, credit and reissue it. Correcting a
+reverse-charge buyer requires the declarations and verification for that buyer. Voluntary sending puts
+the deadline on the invoice list and in late reminders after go-live, without penalty exposure.
 
 **When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
 in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
@@ -1612,6 +1629,12 @@ with active content is refused. If the mailbox is busy, wait for the check to fi
 its settings. A new account or folder starts at its oldest message.
 
 ### 5.6 Incoming e-invoices
+
+Check the supplier's order reference before booking. A conflicting order is left unselected and extra freight
+can place a bill on hold. Check blocked costs in the preview, including their share of discounts.
+An earlier provider receipt governs an unbooked copy. After booking, review the VAT period if an earlier
+receipt is flagged. Buyer-issued credits apply to the referenced sales in order. Ask the buyer to correct
+inconsistent AED totals before booking.
 
 Supplier e-invoices in UBL or PINT AE format arrive in **Purchases → Incoming e-invoices**: fetched from your
 provider (4.4; **Check the provider** fetches now), uploaded, or delivered to your inbox address. Fiscenvo

@@ -112,3 +112,8 @@ export function clean(errors: Record<string, Code>): Record<string, string> {
 	for (const [k, v] of Object.entries(errors)) if (v) out[k] = v;
 	return out;
 }
+
+// A foreign personal tax number does not establish a business purchase (MD 244/2025, Art. 1).
+export function consumerContact(c: { kind?: string; trn?: string | null; tin?: string | null; peppol_endpoint?: string | null }): boolean {
+	return c.kind === 'individual' && !c.trn?.trim() && !c.tin?.trim() && !c.peppol_endpoint?.trim();
+}
