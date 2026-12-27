@@ -1322,7 +1322,7 @@ impl InvoiceDoc {
             let coming: Decimal = self.payments.iter().filter(|p| later(&p.date)).map(|p| p.amount).sum();
             let releases = self.retention_events.iter().filter(|e| e.kind == "release" && later(&e.date));
             let coming = coming.min(releases.map(|e| e.amount).sum()).max(Decimal::ZERO);
-            t.due = (t.due - unreleased + coming).max(round2(Decimal::ZERO));
+            t.due = (t.due - unreleased + coming).max(Decimal::ZERO) + round2(Decimal::ZERO);
             t.retention_held = self.retention_held(&t, day);
         }
         // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
@@ -1629,7 +1629,8 @@ impl Stored {
         if self.issued() && !ahead.is_zero() {
             // As the aged reports count it: a payment dated ahead has not come yet.
             let open = statements::invoice_open(self, today);
-            t.due = (if self.kind == "credit_note" { -open } else { open }).max(round2(Decimal::ZERO));
+            let open = if self.kind == "credit_note" { -open } else { open };
+            t.due = open.max(Decimal::ZERO) + round2(Decimal::ZERO);
             t.paid -= ahead;
         }
         // When what it still asks for fell due, as in statements; the document keeps its own due date.

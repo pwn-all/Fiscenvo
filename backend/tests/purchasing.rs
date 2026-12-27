@@ -1335,7 +1335,9 @@ async fn nobody_who_left_is_written_to() {
         .await
         .unwrap();
     for path in &submitted {
-        ceo.ok("POST", &format!("{base}/{path}/reject"), Some(json!({ "comment": "Customer is insolvent" }))).await;
+        let seen = ceo.ok("GET", &format!("{base}/{path}"), None).await["updated_at"].clone();
+        let no = json!({ "comment": "Customer is insolvent", "updated_at": seen });
+        ceo.ok("POST", &format!("{base}/{path}/reject"), Some(no)).await;
     }
     assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["files"]["reminded"], 1);
     let letters = |name: &str| {
@@ -2516,8 +2518,8 @@ async fn a_corrected_bill_is_held_from_who_entered_it() {
     // The notice of the hold names Sara and goes to the two who can release it, Layla who approved the copy among them.
     let mut mails = Vec::new();
     for _ in 0..200 {
-        mails = inbox.lock().unwrap().iter().map(|m| common::decode_mail(m)).collect();
-        mails.retain(|m: &String| m.contains("Sara sent this for approval"));
+        mails = inbox.lock().unwrap().clone();
+        mails.retain(|m| common::decode_mail(m).contains("Sara sent this for approval"));
         if mails.len() >= 2 {
             break;
         }

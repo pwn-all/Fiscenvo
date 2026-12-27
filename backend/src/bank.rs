@@ -1555,18 +1555,23 @@ fn code_balances(postings: &[Posting], codes: &[String], day: Date) -> HashMap<S
 /// What the books moved on an account up to `to` on top of its opening balance: from its opening day on, without the
 /// journal that brought the opening balance itself. An account opened with nothing holds all the books have on it.
 fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
-    let mut opening = a.opening_balance;
-    let since = a.opening_date.as_deref().and_then(v::parse_date).filter(|_| !opening.is_zero());
-    let mut sum = Decimal::ZERO;
+    let since = a.opening_date.as_deref().and_then(v::parse_date).filter(|_| !a.opening_balance.is_zero());
+    let (mut sum, mut opened) = (Decimal::ZERO, false);
     for p in postings.iter().filter(|p| p.date <= to) {
         let x: Decimal = p.lines.iter().filter(|l| l.account == a.ledger_code).map(|l| l.debit - l.credit).sum();
-        if p.source == "journal" && x == opening {
-            opening = Decimal::ZERO;
+        if !opened && opens(a, p, x, since) {
+            opened = true;
         } else if since.is_none_or(|s| p.date >= s) {
             sum += x;
         }
     }
     sum
+}
+
+/// Whether `p` is the journal that brought the account's opening balance into the books (`x` on its code): dated the opening
+/// day it stands for the balance the day began with, not for money of that day.
+fn opens(a: &AccountData, p: &Posting, x: Decimal, since: Option<Date>) -> bool {
+    p.source == "journal" && !x.is_zero() && x == a.opening_balance && since.is_none_or(|s| p.date <= s)
 }
 
 /// Compare only the same account, currency and Dubai day. An absent observation

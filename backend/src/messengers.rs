@@ -1380,6 +1380,11 @@ pub async fn rotate_if_requested(st: &AppState, ctx: &CompanyCtx) -> AppResult<b
     if ctx.role < Role::Admin || ctx.auth.token.is_some() {
         return Ok(false);
     }
+    // Every visit asks: the row is locked only when it is wanted, or a visit would wait for each write under way.
+    let asked = "SELECT rotate_requested FROM companies WHERE id = $1";
+    if !sqlx::query_scalar::<_, bool>(asked).bind(ctx.id).fetch_one(&st.db).await? {
+        return Ok(false);
+    }
     let mut tx = st.db.begin().await?;
     let wanted: bool = sqlx::query_scalar("SELECT rotate_requested FROM companies WHERE id = $1 FOR UPDATE")
         .bind(ctx.id)

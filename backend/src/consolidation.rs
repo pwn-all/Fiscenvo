@@ -753,7 +753,7 @@ fn account_name(members: &[Member], code: &str) -> String {
 }
 
 fn kind_in(members: &[Member], code: &str) -> AccountType {
-    if code == DIFFERENCES { AccountType::Asset } else { members[0].books.account(code).kind }
+    members[0].books.account(code).kind
 }
 
 /// Lines of the matrix whose account passes `keep`, signed so balances read naturally.
@@ -775,9 +775,7 @@ fn section(members: &[Member], m: &Matrix, key: &'static str, keep: impl Fn(&str
 }
 
 fn profit_and_loss(members: &[Member], m: &Matrix) -> Statement {
-    let group = |code: &str| {
-        if code == DIFFERENCES { None } else { ledger::pl_group(&members[0].books.account(code)) }
-    };
+    let group = |code: &str| ledger::pl_group(&members[0].books.account(code));
     let neg = Decimal::NEGATIVE_ONE;
     let keys = ["revenue", "cost_of_sales", "operating_expenses", "other_income", "tax"];
     let sections: Vec<Section> = keys
@@ -1247,7 +1245,7 @@ impl Eliminations {
             .iter()
             .filter(|p| (from..=to).contains(&p.date))
             .flat_map(|p| &p.lines)
-            .filter(|l| l.account != DIFFERENCES && ledger::kind_by_code(&l.account) == kind)
+            .filter(|l| ledger::kind_by_code(&l.account) == kind)
             .map(|l| l.credit - l.debit)
             .sum()
     }

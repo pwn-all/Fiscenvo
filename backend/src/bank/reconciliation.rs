@@ -14,7 +14,7 @@ use sqlx::Row;
 use time::Date;
 use uuid::Uuid;
 
-use super::{AED, Tx, load_account, load_txs};
+use super::{AED, Tx, load_account, load_txs, opens};
 use crate::AppState;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -192,9 +192,13 @@ async fn compute(
             }
         }
     }
-    let mut outstanding = Vec::new();
+    let (mut outstanding, mut opened) = (Vec::new(), false);
     for ((p, amount), linked) in entries.into_iter().zip(linked) {
         if start.is_some_and(|s| p.date < s) || linked {
+            continue;
+        }
+        if !opened && opens(&a, p, amount, start) {
+            opened = true;
             continue;
         }
         outstanding.push(Item {

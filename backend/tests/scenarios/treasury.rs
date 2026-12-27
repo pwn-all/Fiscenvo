@@ -356,7 +356,8 @@ async fn the_dashboard_ages_foreign_documents_and_released_retention() {
     // The purchase itself and the bills to pay give the same day.
     let bill = u.get(&held).await;
     assert_eq!((&bill["overdue"], d(&bill["open_balance"])), (&json!(false), dec("100")), "{bill}");
-    let bills = u.get(&p("payment-batches/bills")).await;
+    let current = id(&u.post(&p("bank/accounts"), json!({ "name": "Current" })).await);
+    let bills = u.get(&p(&format!("payment-batches/bills?account_id={current}"))).await;
     let bill = bills.as_array().unwrap().iter().find(|b| held.ends_with(b["id"].as_str().unwrap())).unwrap();
     assert_eq!((bill["due_date"].as_str(), &bill["overdue"]), (Some(day(0).as_str()), &json!(false)), "{bill}");
 }

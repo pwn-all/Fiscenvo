@@ -542,8 +542,8 @@ the numbers used elsewhere stay valid.
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
     yet. The vendor asked the FTA for the test data on 15 December 2026.
-15. **Arabic manual.** Closed: `docs/manual/ar.md` is a machine translation of the English manual with the UAE tax
-    glossary. A native speaker's terminology review is advisable before the manual is sent.
+15. **Arabic manual.** Closed: `docs/manual/ar.md` follows the English manual section by section with the terms of the UAE tax
+    laws. A native speaker's terminology review is advisable before the manual is sent.
 16. **Partial exemption (test case 1, item 14).** Closed. Each purchase says what its input
     tax is used for; the VAT return computes the standard-method percentage per period (Executive Regulation
     Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024 and 149/2026), the yearly correction
