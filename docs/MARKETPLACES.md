@@ -82,7 +82,11 @@ flag and the destination, if supplied. For each calendar month and destination t
   customer and destination (in AED) up to its date, the newest first, each up to what earlier credit notes left on it:
   the first is the credit note's original, the others its further references (at most 50). A summary stands for many
   sales, so its credit notes are limited by value and VAT, never by its one unit. What no summary can take stays in the
-  clearing account and a warning says so; the rest of the report is booked. It is worked out again when the credit note
+  clearing account and a warning says so; the rest of the report is booked. One credit note corrects one establishment
+  (Executive Regulation Art. 72): when the summaries differ in the emirate of the establishment, the e-commerce flag or
+  their e-invoicing treatment, the refund makes a credit note for each, and so it does beyond 51 summaries. The VAT is
+  the one the credit note is issued with, so the last refund of a summary takes the VAT left on it: 52.61 refunded as
+  26.30 and 26.31 leaves nothing. It is worked out again when the credit note
   is issued, so an interrupted import whose summary was credited meanwhile books what is left.
 
 A month, rather than the whole report, keeps the output tax in the VAT period of the supplies: VAT

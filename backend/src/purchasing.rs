@@ -246,8 +246,20 @@ pub struct PoBill {
     /// Differences from the order beyond the company's tolerances: the bill is held from payment batches until an
     /// admin approves it (`approvals`, kind `bill`).
     pub variances: Vec<Variance>,
+    /// An edit regrouped the purchase's lines (`rematch`): they no longer say what each order line cost.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regrouped: bool,
     pub by: String,
     pub at: String,
+}
+
+impl PoBill {
+    /// Whether its lines still name their purchase lines. A bill entered from the order has no line outside it, so
+    /// such a difference tells one regrouped before `regrouped` was recorded.
+    fn mapped(&self) -> bool {
+        let entered_here = self.lines.iter().all(|l| l.purchase_line.is_none());
+        !self.regrouped && !(entered_here && self.variances.iter().any(|v| v.kind == "unordered"))
+    }
 }
 
 /// What a bill charged for one order line, in the order's currency.
@@ -561,6 +573,22 @@ pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Po>> {
     .fetch_all(&st.db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+/// Every order `keep` takes, whatever its age, newest first; read one by one, so a long history is never held at once.
+pub async fn load_where(st: &AppState, ctx: &CompanyCtx, keep: impl Fn(&Po) -> bool) -> AppResult<Vec<Po>> {
+    use futures_util::TryStreamExt;
+    let mut rows = sqlx::query(
+        "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders \
+         WHERE company_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .fetch(&st.db);
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        out.extend(Some(decode(ctx, &row)?).filter(&keep));
+    }
+    Ok(out)
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Po> {
@@ -1339,6 +1367,9 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
     data.vat_rate(st, ctx).await?;
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
+    if !crate::filings::purchase_registration(st, ctx).await?(day) {
+        data.recover_nothing();
+    }
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second
     // click waits for the first and finds the quantities billed.
     let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, req.allow_duplicate).await?;
@@ -1376,6 +1407,7 @@ pub async fn claim_bill(
         document_number: expense.data.document_number.clone(),
         lines: bill,
         variances: found.clone(),
+        regrouped: false,
         by: ctx.auth.name.clone(),
         at: now(),
     });
@@ -1386,7 +1418,7 @@ pub async fn claim_bill(
     if found.is_empty() {
         return Ok(false);
     }
-    submit_bill(db, ctx, po, expense.id, &expense.data, found).await?;
+    submit_bill(db, ctx, po, expense.id, &expense.data, found, Some(ctx.auth.user_id)).await?;
     Ok(true)
 }
 
@@ -1397,6 +1429,7 @@ async fn submit_bill(
     expense_id: Uuid,
     data: &ExpenseData,
     variances: Vec<Variance>,
+    by: Option<Uuid>,
 ) -> AppResult<crate::approvals::Submitted> {
     let doc = crate::approvals::Submitted {
         label: format!("{} · {}", po.number, po.doc.input.supplier.name),
@@ -1406,7 +1439,7 @@ async fn submit_bill(
         variances,
         ..Default::default()
     };
-    crate::approvals::submit(db, ctx, "bill", expense_id, &doc).await?;
+    crate::approvals::submit_as(db, ctx, by, "bill", expense_id, &doc).await?;
     Ok(doc)
 }
 
@@ -1447,7 +1480,8 @@ pub(crate) async fn replace_bill(
     old: &StoredExpense,
     copy: &StoredExpense,
 ) -> AppResult<Option<crate::approvals::Submitted>> {
-    let held = rematch(st, &mut *db, ctx, old, &copy.data, copy.id).await?;
+    // Who entered the copy never releases its hold, also when another member's approval of the copy brought it here.
+    let held = rematch(st, &mut *db, ctx, old, &copy.data, copy.id, copy.submitted_by).await?;
     // An order billed once by an earlier version names its bill here only.
     sqlx::query("UPDATE purchase_orders SET expense_id = $3 WHERE company_id = $1 AND expense_id = $2")
         .bind(ctx.id)
@@ -1460,7 +1494,7 @@ pub(crate) async fn replace_bill(
 
 /// Match the edited purchase while its row is locked. The original quantities still clear the same
 /// receipts. Only this bill's money and its decision change, never quantities on later bills. `id` is the purchase
-/// that bills the order from now on: `old` itself, or its corrected copy (`replace_bill`).
+/// that bills the order from now on: `old` itself, or its corrected copy (`replace_bill`), entered by `by`.
 pub(crate) async fn rematch(
     st: &AppState,
     db: &mut sqlx::PgConnection,
@@ -1468,6 +1502,7 @@ pub(crate) async fn rematch(
     old: &StoredExpense,
     data: &ExpenseData,
     id: Uuid,
+    by: Option<Uuid>,
 ) -> AppResult<Option<crate::approvals::Submitted>> {
     let copied = id != old.id;
     let (parts, before) = (data.parts(), old.data.parts());
@@ -1521,9 +1556,10 @@ pub(crate) async fn rematch(
         }
     }
     let bill = &mut po.doc.bills[pos];
+    bill.regrouped = !bill.mapped() || !same_lines;
     let mut unordered = Vec::new();
-    if parts.len() == bill.lines.len()
-        && same_lines
+    if !bill.regrouped
+        && parts.len() == bill.lines.len()
         && (parts.len() == 1 || bill.lines.iter().zip(&before).all(|(b, l)| b.net == l.net_amount))
     {
         for (b, p) in bill.lines.iter_mut().zip(parts) {
@@ -1564,7 +1600,7 @@ pub(crate) async fn rematch(
         .execute(&mut *db)
         .await?;
     }
-    Ok(Some(submit_bill(db, ctx, &po, id, data, found).await?))
+    Ok(Some(submit_bill(db, ctx, &po, id, data, found, by).await?))
 }
 
 /// Notify approvers after committing a bill held by its matching.
@@ -1612,7 +1648,8 @@ struct Billed {
     /// The purchase's line.
     part: usize,
     left: Decimal,
-    /// All the units that line bills; `None` when it covers other goods too, so it does not say what these cost.
+    /// All the units that line bills; `None` when it covers other goods too, or the bill's lines were regrouped, so it
+    /// does not say what these cost.
     of: Option<Decimal>,
 }
 
@@ -1623,7 +1660,7 @@ fn bill_queues(po: &Po) -> Vec<VecDeque<Billed>> {
         let parts: Vec<usize> = b.lines.iter().enumerate().map(|(i, l)| l.purchase_line.unwrap_or(i)).collect();
         for (line, part) in b.lines.iter().zip(&parts) {
             if line.quantity > Decimal::ZERO {
-                let alone = parts.iter().filter(|p| *p == part).count() == 1;
+                let alone = b.mapped() && parts.iter().filter(|p| *p == part).count() == 1;
                 let of = alone.then_some(line.quantity);
                 queues[line.line].push_back(Billed { expense: b.expense_id, part: *part, left: line.quantity, of });
             }

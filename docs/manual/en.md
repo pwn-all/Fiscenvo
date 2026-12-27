@@ -1972,7 +1972,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
 ### 5.10 Stock: batches, serial numbers, bins, landed costs and assembly
 
 - **Stock value.** In the item's Stock tab choose **Stock write-down or reversal**. Enter a reason and
-  negative AED change for a loss. Reverse only the amount still carried on remaining units.
+  negative AED change for a loss. Reverse only the amount still carried on remaining units. A supplier's bill that comes
+  later at another price changes that loss, not the value you wrote the units down to.
 - **Planning purchases.** Enter lead and safety days on the item. **Inventory → Reorder** uses 90 days
   of demand and incoming orders to show when to order. Review quantities before creating draft orders.
 - **Duty-paid purchases.** Save the supplier declaration in Files. Select it on the receipt (or on opening stock)

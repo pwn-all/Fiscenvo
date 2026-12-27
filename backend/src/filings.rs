@@ -137,6 +137,14 @@ impl Settings {
     }
 }
 
+/// The first assigned VAT period and the final one bound registration.
+/// An anchor alone only sets the stagger, including for a CT-only company.
+pub(crate) async fn purchase_registration(st: &AppState, ctx: &CompanyCtx) -> AppResult<impl Fn(Date) -> bool + use<>> {
+    let cal = settings(&st.db, ctx.id).await?.filter(|s| s.vat_first_end.is_some() || s.vat_final.is_some());
+    let current = cal.is_none() && ctx.profile(&st.db).await?.vat_registered;
+    Ok(move |day| cal.as_ref().map_or(current, |s| s.registered(day)))
+}
+
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
         "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, ct_year_end_month, reminders, ct_first_period_start, \

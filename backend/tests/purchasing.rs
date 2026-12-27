@@ -2017,8 +2017,128 @@ async fn an_unregistered_company_books_input_vat_as_cost() {
     let close = format!("{base}/close/2026-11-30");
     let claims = |c: &Value| find(&c["checks"], "key", "input_vat_not_registered").unwrap()["count"].clone();
     assert_eq!(claims(&b.ok("GET", &close, None).await), 0);
+    // Neither an edit, a corrected copy nor the approval of one claims what a new purchase may not.
+    let tax = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+        (tb_amount(&tb, "7900"), tb_amount(&tb, "1300"))
+    };
+    let (cost, claimed) = ((Decimal::from(1050), Decimal::ZERO), (Decimal::from(1000), Decimal::from(50)));
+    let at = |e: &Value| format!("{base}/expenses/{}", e["id"].as_str().unwrap());
     chairs["recoverable_percent"] = json!("100");
-    let url = format!("{base}/expenses/{}", chairs["id"].as_str().unwrap());
-    b.ok("PUT", &url, Some(chairs)).await;
+    let mut chairs = b.ok("PUT", &at(&chairs), Some(chairs)).await;
+    assert_eq!((num(&chairs["recoverable_percent"]), tax(&mut b).await), (Decimal::ZERO, cost));
+    chairs["recoverable_percent"] = json!("100");
+    let done = b.ok("POST", &format!("{}/reverse", at(&chairs)), Some(json!({ "replacement": chairs }))).await;
+    assert_eq!(tax(&mut b).await, cost);
+    b.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut omar = member(&app, &mut b, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let mut copy = done["replacement"].clone();
+    copy["recoverable_percent"] = json!("100");
+    let done = omar.ok("POST", &format!("{}/reverse", at(&copy)), Some(json!({ "replacement": copy }))).await;
+    let copy = &done["replacement"];
+    assert_eq!(copy["approval"], "pending");
+    let seen = json!({ "updated_at": copy["updated_at"] });
+    b.ok("POST", &format!("{}/approve", at(copy)), Some(seen)).await;
+    assert_eq!(tax(&mut b).await, cost);
+    assert_eq!(claims(&b.ok("GET", &close, None).await), 0);
+    // Registered: input tax paid before is claimed by editing the purchase (Art. 56).
+    let mut chairs = b.ok("GET", &at(copy), None).await;
+    let register = |yes: bool| {
+        let mut p = profile.clone();
+        (p["vat_registered"], p["trn"]) = (json!(yes), if yes { json!("100123456700003") } else { Value::Null });
+        json!({ "profile": p })
+    };
+    b.ok("PUT", &base, Some(register(true))).await;
+    chairs["recoverable_percent"] = json!("100");
+    let mut chairs = b.ok("PUT", &at(&chairs), Some(chairs)).await;
+    assert_eq!(tax(&mut b).await, claimed);
+    // A share recorded before stays through another edit, and is counted.
+    b.ok("PUT", &base, Some(register(false))).await;
+    chairs["notes"] = json!("Reception");
+    b.ok("PUT", &at(&chairs), Some(chairs)).await;
+    assert_eq!(tax(&mut b).await, claimed);
     assert_eq!(claims(&b.ok("GET", &close, None).await), 1);
+}
+
+/// A bill whose lines an edit or a corrected copy put in another order no longer says what each good cost: goods that
+/// arrive later come in at the order's prices, like those already here.
+#[tokio::test]
+async fn a_regrouped_bill_prices_no_later_receipt() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "regroup").await;
+    let value = async |b: &mut Browser, item: &Value| {
+        let item = b.ok("GET", &format!("{base}/items/{}", item.as_str().unwrap()), None).await;
+        num(&item["stock"]["value"])
+    };
+    // Ten A at 10 and ten B at 20, billed on the 3rd; `first` of each here before the bill is regrouped.
+    for (n, first, reenter) in [("1", "0", false), ("2", "5", false), ("3", "0", true), ("4", "5", true)] {
+        let mut ids = Vec::new();
+        for name in ["A", "B"] {
+            let item = json!({ "name": format!("{name}{n}"), "item_type": "G", "unit_code": "H87", "price": "30",
+                               "track_stock": true });
+            ids.push(ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone());
+        }
+        let line = |i: usize, name: &str, price: &str| {
+            json!({ "item_id": ids[i], "description": name, "quantity": "10", "unit_code": "H87", "unit_price": price,
+                    "tax_category": "S" })
+        };
+        let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" },
+            "issue_date": "2026-11-01", "currency": "AED", "lines": [line(0, "A", "10"), line(1, "B", "20")] });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+        let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+        let receive = |day: &str, q: &str| json!({ "date": day, "lines": [{ "line": 0, "quantity": q }, { "line": 1, "quantity": q }] });
+        if first != "0" {
+            ceo.ok("POST", &format!("{po}/receive"), Some(receive("2026-11-02", first))).await;
+        }
+        let bill = json!({ "date": "2026-11-03", "document_number": format!("G-{n}"),
+            "lines": [{ "line": 0, "quantity": "10" }, { "line": 1, "quantity": "10" }] });
+        let mut bill = ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
+        bill["lines"].as_array_mut().unwrap().reverse();
+        assert_eq!(
+            (num(&bill["lines"][0]["net_amount"]), num(&bill["lines"][1]["net_amount"])),
+            (200.into(), 100.into())
+        );
+        let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+        if reenter {
+            ceo.ok("POST", &format!("{url}/reverse"), Some(json!({ "replacement": bill }))).await;
+        } else {
+            ceo.ok("PUT", &url, Some(bill)).await;
+        }
+        let rest = if first == "0" { "10" } else { "5" };
+        ceo.ok("POST", &format!("{po}/receive"), Some(receive("2026-11-05", rest))).await;
+        assert_eq!((value(&mut ceo, &ids[0]).await, value(&mut ceo, &ids[1]).await), (100.into(), 200.into()), "{n}");
+    }
+    // 4 x (100 + 200) in stock and nothing in cost of sales; owed 1,200 and 5% VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1200", "0", "60", "-1260"]));
+}
+
+/// The member who entered a corrected bill never releases its hold, also when another member approved the correction.
+#[tokio::test]
+async fn a_corrected_bill_is_held_from_who_entered_it() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "corrector").await;
+    let mut sara = member(&app, &mut ceo, &base, &inbox, ("Sara", "admin", &run)).await;
+    let mut layla = member(&app, &mut ceo, &base, &inbox, ("Layla", "admin", &run)).await;
+    let rules = json!({ "enabled": true, "threshold_aed": "1000" });
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(rules)).await;
+    let (po, _) = received(&mut ceo, &base).await;
+    // 110 billed of 100 ordered: 1,100 and 55 VAT, held.
+    let over = json!({ "date": "2026-11-10", "document_number": "GP-1", "lines": [{ "line": 0, "quantity": "110" }] });
+    let mut copy = ceo.ok("POST", &format!("{po}/bill"), Some(over)).await["expense"].clone();
+    let reverse = format!("{base}/expenses/{}/reverse", copy["id"].as_str().unwrap());
+    copy["document_number"] = json!("GP-10");
+    let copy = sara.ok("POST", &reverse, Some(json!({ "replacement": copy }))).await["replacement"].clone();
+    assert_eq!(copy["approval"], "pending");
+    let id = copy["id"].as_str().unwrap();
+    let seen = json!({ "updated_at": copy["updated_at"] });
+    layla.ok("POST", &format!("{base}/expenses/{id}/approve"), Some(seen)).await;
+    let bill = ceo.ok("GET", &po, None).await["bills"][0].clone();
+    assert_eq!((bill["expense_id"].as_str(), bill["hold"].as_str()), (Some(id), Some("pending")));
+    let release = json!({ "updated_at": bill["hold_request"]["updated_at"] });
+    let approve = format!("{po}/bills/{id}/approve");
+    let (status, err) = sara.call("POST", &approve, Some(release.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_document")));
+    layla.ok("POST", &approve, Some(release)).await;
+    assert_eq!(ceo.ok("GET", &po, None).await["bills"][0]["hold"], "approved");
 }

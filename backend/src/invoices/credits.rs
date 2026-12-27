@@ -217,15 +217,21 @@ fn settle_vat(note: &mut Stored, balances: &Balances, debits: &Debits) {
     let left = |limit: Limit| -> Decimal {
         sales.iter().filter_map(|b| b.available.get(&limit)).filter(|v| **v > Decimal::ZERO).sum()
     };
-    let after = left(Limit::Net("S".into())) - net;
-    if after < Decimal::ZERO {
-        return; // refused by `allocate`
-    }
-    let due = round2(after * calc::charged_rate("S") / Decimal::ONE_HUNDRED);
-    let vat = round2(vat_share(t.tax_total, left(Limit::Tax), due, after.is_zero()));
-    if vat != t.tax_total && vat >= Decimal::ZERO && (vat - t.tax_total).abs() <= ROUNDING {
+    let vat = settled_vat(t.tax_total, net, (left(Limit::Net("S".into())), left(Limit::Tax)));
+    if vat != t.tax_total {
         note.doc.credited_vat = Some(vat);
     }
+}
+
+/// The VAT a note of `net`, whose lines carry `own`, is issued with when its invoices have `left` net and VAT to credit.
+pub(crate) fn settled_vat(own: Decimal, net: Decimal, left: (Decimal, Decimal)) -> Decimal {
+    let after = left.0 - net;
+    if after < Decimal::ZERO {
+        return own; // refused by `allocate`
+    }
+    let due = round2(after * calc::charged_rate("S") / Decimal::ONE_HUNDRED);
+    let vat = round2(vat_share(own, left.1, due, after.is_zero()));
+    if vat >= Decimal::ZERO && (vat - own).abs() <= ROUNDING { vat } else { own }
 }
 
 /// Take each category and each returned item in reference order, the original first. Amounts are

@@ -183,6 +183,18 @@ pub async fn submit(
     record: Uuid,
     doc: &Submitted,
 ) -> AppResult<Uuid> {
+    submit_as(db, ctx, Some(ctx.auth.user_id), kind, record, doc).await
+}
+
+/// `submit` for the member `by`, whose document another member's approval brings here.
+pub(crate) async fn submit_as(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    by: Option<Uuid>,
+    kind: &str,
+    record: Uuid,
+    doc: &Submitted,
+) -> AppResult<Uuid> {
     if matches!(kind, "invoice" | "credit_note") {
         check_draft(db, ctx, record, doc).await?;
     }
@@ -205,7 +217,7 @@ pub async fn submit(
         .bind(id)
         .bind(ctx.id)
         .bind(sealed)
-        .bind(ctx.auth.user_id)
+        .bind(by)
         .execute(&mut *db)
         .await
     } else {
@@ -217,7 +229,7 @@ pub async fn submit(
         .bind(ctx.id)
         .bind(kind)
         .bind(record)
-        .bind(ctx.auth.user_id)
+        .bind(by)
         .bind(sealed)
         .execute(&mut *db)
         .await

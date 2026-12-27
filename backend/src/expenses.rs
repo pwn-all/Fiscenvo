@@ -650,6 +650,11 @@ pub(crate) fn self_assessed_vat(net: Decimal, currency: &str) -> Decimal {
     if currency != "AED" && vat.scale() > 2 { vat } else { round2(vat) }
 }
 
+/// VAT paid to a supplier or Customs, not self-assessed.
+fn vat_charged(treatment: &str, customs: &str) -> bool {
+    treatment == "standard" || (treatment == "import_goods" && customs == "paid_at_customs")
+}
+
 impl ExpenseData {
     pub fn fx(&self) -> Decimal {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
@@ -674,15 +679,24 @@ impl ExpenseData {
     /// is cost (IAS 2.11). Self-assessed VAT is no charge: its two sides stay equal. Input tax paid before registering
     /// (Art. 56) is claimed by editing the purchase once registered.
     pub(crate) fn recover_nothing(&mut self) {
-        let charged = |treatment: &str, customs: &str| {
-            treatment == "standard" || (treatment == "import_goods" && customs == "paid_at_customs")
-        };
-        if charged(&self.treatment, &self.customs) {
-            self.recoverable_percent = Decimal::ZERO;
+        self.recover_at_most(Decimal::ZERO);
+    }
+
+    fn recover_at_most(&mut self, percent: Decimal) {
+        if vat_charged(&self.treatment, &self.customs) {
+            self.recoverable_percent = self.recoverable_percent.min(percent);
         }
-        for l in self.lines.iter_mut().filter(|l| charged(&l.treatment, &l.customs)) {
-            l.recoverable_percent = Decimal::ZERO;
+        for l in self.lines.iter_mut().filter(|l| vat_charged(&l.treatment, &l.customs)) {
+            l.recoverable_percent = l.recoverable_percent.min(percent);
         }
+    }
+
+    /// The largest share it recovers of VAT a supplier or Customs charged.
+    fn recovers(&self) -> Decimal {
+        let own = std::iter::once((&self.treatment, &self.customs, self.recoverable_percent));
+        let lines = self.lines.iter().map(|l| (&l.treatment, &l.customs, l.recoverable_percent));
+        let charged = own.chain(lines).filter(|(treatment, customs, _)| vat_charged(treatment, customs));
+        charged.map(|(_, _, percent)| percent).max().unwrap_or_default()
     }
 
     fn vat_precision(&self) -> u32 {
@@ -2520,6 +2534,10 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    // A share recorded before stays, and Accounting > Close counts it.
+    if !may_recover(&st, &ctx, &data).await? {
+        data.recover_at_most(e.data.recovers());
+    }
     // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
     // supplier's bad-debt notice.
     (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
@@ -2721,7 +2739,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
     crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
-    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data, id).await?;
+    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data, id, Some(ctx.auth.user_id)).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
@@ -4019,6 +4037,16 @@ pub(crate) async fn reverse_tx(
     Ok((reversed, held))
 }
 
+/// Whether an edit or a corrected copy may recover the VAT a supplier or Customs charged: the company is registered now
+/// (input tax paid before, Decree-Law Art. 56), or was on the purchase's day.
+async fn may_recover(st: &AppState, ctx: &CompanyCtx, data: &ExpenseData) -> AppResult<bool> {
+    if ctx.profile(&st.db).await?.vat_registered {
+        return Ok(true);
+    }
+    let registered = filings::purchase_registration(st, ctx).await?;
+    Ok(data.tax_point().is_some_and(registered))
+}
+
 /// The corrected copy of `e` as a new purchase, checked as `create` checks one: `(data, date, approval,
 /// allow_duplicate)`. It keeps the bank account that paid `e` while the payment stays, and the supplier profile
 /// while the supplier does.
@@ -4032,6 +4060,9 @@ async fn corrected(
     data.normalize();
     data.vat_rate(st, ctx).await?;
     let date = data.validate()?;
+    if !may_recover(st, ctx, &data).await? {
+        data.recover_nothing();
+    }
     crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     let same_supplier =
