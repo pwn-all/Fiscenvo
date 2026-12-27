@@ -169,9 +169,7 @@ pub(crate) async fn tax_recipients(
     .await?)
 }
 
-/// True only on completion of a stage. Record each SMTP acceptance immediately,
-/// so a retry after a transient failure only goes to members still waiting. Never
-/// hold a transaction open across SMTP or store addresses in the reminder log.
+/// [`send_reminder`] to those who handle the company's tax ([`tax_recipients`]).
 pub(crate) async fn send_tax_reminder(
     st: &AppState,
     company: Uuid,
@@ -179,6 +177,22 @@ pub(crate) async fn send_tax_reminder(
     start: time::Date,
     stage: &str,
     accountants: bool,
+    message: (String, String),
+) -> AppResult<bool> {
+    let recipients = tax_recipients(&st.db, company, accountants).await?;
+    send_reminder(st, company, kind, start, stage, recipients, message).await
+}
+
+/// True only on completion of a stage. Record each SMTP acceptance immediately,
+/// so a retry after a transient failure only goes to members still waiting. Never
+/// hold a transaction open across SMTP or store addresses in the reminder log.
+pub(crate) async fn send_reminder(
+    st: &AppState,
+    company: Uuid,
+    kind: &str,
+    start: time::Date,
+    stage: &str,
+    recipients: Vec<(Uuid, String)>,
     (subject, body): (String, String),
 ) -> AppResult<bool> {
     let Some(mailer) = &st.mailer else { return Ok(false) };
@@ -196,14 +210,13 @@ pub(crate) async fn send_tax_reminder(
         .fetch_optional(&st.db)
         .await?;
         let Some(delivered) = delivered else { return Ok(false) };
-        let recipients = tax_recipients(&st.db, company, accountants).await?;
         let mut complete = !recipients.is_empty();
         for (user, address) in recipients {
             if delivered.contains(&user) {
                 continue;
             }
             if mailer.send(&address, &subject, body.clone()).await.is_err() {
-                tracing::warn!(%company, %user, "SMTP declined a tax reminder, will retry");
+                tracing::warn!(%company, %user, "SMTP declined a reminder, will retry");
                 complete = false;
                 continue;
             }

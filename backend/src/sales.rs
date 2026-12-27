@@ -1094,6 +1094,7 @@ pub(crate) async fn new_share(
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(snapshot).expect("snapshot serialises"));
     let (id, key, nonce) = (Uuid::new_v4(), crypto::random_key(), crypto::random_bytes::<12>());
     let blob = seal_share(&key, &nonce, format!("share:{id}").as_bytes(), &plain);
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO shares (id, company_id, doc_kind, doc_id, nonce, blob, key_enc, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -1106,8 +1107,9 @@ pub(crate) async fn new_share(
     .bind(blob)
     .bind(crypto::encrypt(&ctx.dek, format!("shares-key:{id}").as_bytes(), key.as_ref()))
     .bind(OffsetDateTime::now_utc() + Duration::days(SHARE_DAYS))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(share_url(st, id, &key))
 }
 

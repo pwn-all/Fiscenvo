@@ -299,9 +299,10 @@ pub(crate) fn list_row(columns: &[&str], row: &Value) -> String {
 // Tax archive (B099)
 // ---------------------------------------------------------------------------
 
-/// Minimum for ordinary VAT and Excise records (Cabinet Decision 74/2023 Art. 3(1)(a)).
+/// The least the archive keeps: the same records support the Corporate Tax return, kept 7 years after the Tax Period
+/// (Decree-Law 47/2022 Art. 56(1)); VAT and Excise alone ask for 5 (Cabinet Decision 74/2023 Art. 3(1)(a)).
 /// For longer duties, e.g. 15 years for real estate VAT, extend the folder's retention.
-pub const ARCHIVE_YEARS: u32 = 5;
+pub const ARCHIVE_YEARS: u32 = 7;
 
 /// The period's audit file with its seal, the return's sealed files and the period's audit trail, kept in Files →
 /// "Tax archive/<return>" when a VAT or Excise return is filed (FTA Requirements Document 3.1.3: the FAF when data is

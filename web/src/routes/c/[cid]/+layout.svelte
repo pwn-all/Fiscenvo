@@ -95,6 +95,23 @@
 		}
 	}
 
+	// A company restored from a backup sends and issues nothing on its own until someone says it is the live one.
+	let resuming = $state(false);
+	async function resumeAutomation() {
+		const id = cid;
+		resuming = true;
+		try {
+			await post(`/api/companies/${id}/automation/resume`);
+			if (id === cid && app.company) app.company.automation_paused = false;
+			toast(t('bk.resumed'));
+			post(`/api/companies/${id}/automation/run`).catch(() => {});
+		} catch (e) {
+			toast(errorText(e), 'err');
+		} finally {
+			resuming = false;
+		}
+	}
+
 	function refreshApprovals(id: string) {
 		// A cashier reaches the till only; everyone else has their own claims at least.
 		if (app.company?.role !== 'cashier')
@@ -478,6 +495,14 @@
 				</div>
 			</div>
 		{:else if !offLimits}
+			{#if app.company?.automation_paused && !readOnly(app.company.role)}
+				<div class="page no-print">
+					<div class="alert warn row between wrap" role="status">
+						<span class="grow">{t('bk.paused')}</span>
+						{#if isAdmin() && canWrite('settings')}<button type="button" class="btn sm" disabled={resuming} onclick={resumeAutomation}>{t('bk.resume')}</button>{/if}
+					</div>
+				</div>
+			{/if}
 			{#key mount}{@render children()}{/key}
 		{/if}
 	</main>

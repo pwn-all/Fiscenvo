@@ -376,7 +376,8 @@ async fn connect(
     e.finish()?;
     st.guard.hit(&format!("crm-import:{}", ctx.id), 20, 3600).await?;
     // One connection at a time per company.
-    sqlx::query("DELETE FROM crm_imports WHERE company_id = $1").bind(ctx.id).execute(&st.db).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("DELETE FROM crm_imports WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
     let id = Uuid::now_v7();
     let oauth = req.source == "salesforce";
     let state = crypto::b64u(&crypto::random_bytes::<32>());
@@ -394,8 +395,9 @@ async fn connect(
     .bind(if oauth { "connecting" } else { "fetching" })
     .bind(oauth.then(|| crypto::sha256(state.as_bytes()).to_vec()))
     .bind(seal_doc(&ctx.dek, AAD, id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "crm.import_connected", json!({ "source": req.source })).await;
     let job = Job { id, source: req.source.clone(), status: "fetching".into(), state_hash: None, data };
     let authorize_url = if oauth {

@@ -840,3 +840,58 @@ async fn an_import_never_gives_a_code_twice() {
     let petty = if added == StatusCode::CREATED { "1601" } else { "1600" };
     assert_eq!((tb_row(&tb, petty), tb_row(&tb, "3300")), ((d("100"), Decimal::ZERO), (Decimal::ZERO, d("100"))));
 }
+
+/// A search of the archive reaches every document: here the oldest of 5,001, all newer ones not matching.
+#[tokio::test]
+async fn the_archive_search_reaches_the_oldest_document() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("archive-{}@falcon.ae", uuid::Uuid::new_v4()), PW).await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                          "legal_id_authority": "DET", "vat_registered": false,
+                          "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid: uuid::Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    use fiscenvo::{company, crypto};
+    let raw = crypto::parse_recovery_key(made["recovery_key"].as_str().unwrap()).unwrap();
+    let dek =
+        crypto::open_sealed_key(&crypto::recovery_secret(&raw), &company::recovery_aad(cid, 1), &wrapped).unwrap();
+    let (mut ids, mut data) = (Vec::new(), Vec::new());
+    for n in 0..5001 {
+        let id = uuid::Uuid::now_v7();
+        let doc = json!({ "number": format!("OLD-{n:05}"), "contact": "Oasis", "kind": "invoice" });
+        data.push(company::seal_doc(&dek, "archived_documents", id, &doc));
+        ids.push(id);
+    }
+    // OLD-00000 is the oldest, a day apart from the next.
+    sqlx::query(
+        "INSERT INTO archived_documents (id, company_id, source, kind, date, data) \
+         SELECT x.id, $1, 'zoho', 'invoice', date '2010-01-01' + (x.n::int - 1), x.data \
+         FROM unnest($2::uuid[], $3::bytea[]) WITH ORDINALITY AS x(id, data, n)",
+    )
+    .bind(cid)
+    .bind(&ids)
+    .bind(&data)
+    .execute(&db)
+    .await
+    .unwrap();
+    let archive = format!("/api/companies/{cid}/archive");
+    let found = ceo.ok("GET", &format!("{archive}?q=old-00000"), None).await;
+    assert_eq!((found.as_array().unwrap().len(), found[0]["number"].as_str()), (1, Some("OLD-00000")));
+    // The newest 200, with or without a search that every document matches.
+    for path in [archive.clone(), format!("{archive}?q=oasis")] {
+        let list = ceo.ok("GET", &path, None).await;
+        assert_eq!((list.as_array().unwrap().len(), list[0]["number"].as_str()), (200, Some("OLD-05000")), "{path}");
+    }
+}

@@ -626,6 +626,19 @@ fn reencrypt(old: &[u8; 32], new: &[u8; 32], aad: &str, data: &[u8]) -> AppResul
     Ok(crypto::encrypt(new, aad.as_bytes(), &crypto::decrypt(old, aad.as_bytes(), data)?))
 }
 
+/// Bytes of sealed values a rotation holds at a time.
+const ROTATE_BATCH: i64 = 8 << 20;
+
+/// How many of the next values (id, size) a rotation reads at once: up to `ROTATE_BATCH` bytes, and at least one.
+fn batch_len(sizes: &[(Uuid, i32)]) -> usize {
+    let mut bytes = 0;
+    let fits = sizes.iter().take_while(|(_, size)| {
+        bytes += i64::from(*size);
+        bytes <= ROTATE_BATCH
+    });
+    fits.count().max(1)
+}
+
 /// Replaces the company key: re-encrypts every record, re-seals it to the remaining members, their
 /// tokens and the recovery key, and drops pending invitations (they carry the old key).
 // shortcut: re-encrypts everything in one transaction; fine for SME volumes, batch it for very large tenants.
@@ -657,11 +670,26 @@ pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult
 
     // Every encrypted column is listed in `registry` (a test checks the schema against it).
     for r in crate::registry::rotated() {
-        let rows = sqlx::query(r.select).bind(cid).fetch_all(&mut *tx).await?;
-        for row in rows {
-            let id: Uuid = row.get("id");
-            let data = reencrypt(old, &new, &format!("{}:{id}", r.aad), row.get::<Vec<u8>, _>("data").as_slice())?;
-            sqlx::query(r.update).bind(id).bind(data).execute(&mut *tx).await?;
+        // The ids and sizes first, then the values a batch at a time: a company's files never fit in memory at once.
+        let sizes: Vec<(Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT q.id, coalesce(octet_length(q.data), 0) FROM ({}) q",
+            r.select
+        )))
+        .bind(cid)
+        .fetch_all(&mut *tx)
+        .await?;
+        let batch = format!("SELECT q.id, q.data FROM ({}) q WHERE q.id = ANY($2)", r.select);
+        let mut left = sizes.as_slice();
+        while !left.is_empty() {
+            let (now, later) = left.split_at(batch_len(left));
+            left = later;
+            let ids: Vec<Uuid> = now.iter().map(|(id, _)| *id).collect();
+            let rows = sqlx::query(sqlx::AssertSqlSafe(batch.as_str())).bind(cid).bind(ids).fetch_all(&mut *tx).await?;
+            for row in rows {
+                let id: Uuid = row.get("id");
+                let data = reencrypt(old, &new, &format!("{}:{id}", r.aad), row.get::<Vec<u8>, _>("data").as_slice())?;
+                sqlx::query(r.update).bind(id).bind(data).execute(&mut *tx).await?;
+            }
         }
     }
     let filings = sqlx::query("SELECT kind, period_start, data FROM filings WHERE company_id = $1")
@@ -968,4 +996,20 @@ async fn audit_export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Que
         crate::return_file::sealed_list(&st, &ctx, (format, &name, "audit_log"), dates, AUDIT_COLUMNS, rows).await?;
     ctx.audit(&st.db, "audit.exported", json!({ "format": format })).await;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rotation holds at most 8 MiB of sealed values at a time, or one value larger than that.
+    #[test]
+    fn a_rotation_reads_a_few_values_at_a_time() {
+        const MIB: i32 = 1 << 20;
+        let of = |sizes: &[i32]| batch_len(&sizes.iter().map(|s| (Uuid::nil(), *s)).collect::<Vec<_>>());
+        assert_eq!(of(&[4 * MIB, 4 * MIB, 1]), 2);
+        assert_eq!(of(&[5 * MIB, 5 * MIB]), 1);
+        assert_eq!(of(&[64 * MIB, 1]), 1, "a file larger than a batch goes alone");
+        assert_eq!(of(&[100; 1000]), 1000);
+    }
 }

@@ -133,3 +133,57 @@ async fn key_changes_that_race() {
     let (status, err) = changing.await.unwrap();
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("account_changed")), "{err}");
 }
+
+/// A sanctions list screened over the contacts while the company key rotates: no hit is written with the old key, so
+/// every hit opens, the next rotation works, and the same list loaded again screens whoever was not reached.
+#[tokio::test]
+async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("race-screen-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let profile = json!({ "legal_name": "Race Screening LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                          "legal_id_authority": "DET", "vat_registered": false, "address": address });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    const CONTACTS: usize = 5;
+    for _ in 0..CONTACTS {
+        let c = json!({ "kind": "individual", "name": "Ivan Petrov", "address": address });
+        ceo.ok("POST", &format!("{base}/customers"), Some(c)).await;
+    }
+    let xml = "<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>Ivan</FIRST_NAME><SECOND_NAME>Petrov</SECOND_NAME></INDIVIDUAL></CONSOLIDATED_LIST>";
+    let file = format!("data:application/xml;base64,{}", data_encoding::BASE64.encode(xml.as_bytes()));
+    let list = json!({ "version": "2026-12-20", "filename": "un.xml", "file": file });
+
+    // The first hit waits to be written while an owner rotates the key.
+    let mut hold = db.begin().await.unwrap();
+    common::lock_table(&mut hold, "LOCK TABLE screening_hits IN SHARE MODE").await;
+    let (mut tab, path, body) = (ceo.clone(), format!("{base}/screening/lists"), list.clone());
+    let loading = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await });
+    common::wait_blocked(&db, 1, "INSERT INTO screening_hits").await;
+    let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
+    let rotation = tokio::spawn(async move { owner.call("POST", &path, None).await.0 });
+    tokio::time::sleep(HOLD).await;
+    hold.commit().await.unwrap();
+    assert_eq!(rotation.await.unwrap(), StatusCode::OK);
+    let (status, answer) = loading.await.unwrap();
+    assert!(
+        status == StatusCode::CREATED
+            || (status, answer["error"].as_str()) == (StatusCode::CONFLICT, Some("key_rotated")),
+        "{status} {answer}"
+    );
+
+    let hits =
+        async |b: &mut Browser| b.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len();
+    assert!(hits(&mut ceo).await <= CONTACTS, "each opens with the new key");
+    ceo.ok("POST", &format!("{base}/screening/lists"), Some(list)).await;
+    assert_eq!(hits(&mut ceo).await, CONTACTS);
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(hits(&mut ceo).await, CONTACTS);
+}

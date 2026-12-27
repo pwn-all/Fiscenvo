@@ -446,7 +446,7 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
     let critical = *method == Method::DELETE
         || (*method == Method::POST
             && (CRITICAL_VERBS.contains(&last)
-                || tail == "automation/run"
+                || first == "automation"
                 || tail == "inbox"
                 || tail == "hooks"
                 || tail == "einvoicing/test"
@@ -1429,6 +1429,7 @@ mod tests {
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),
+            (Method::POST, "/automation/resume"),
             (Method::POST, "/inbox"),
             (Method::POST, "/hooks"),
             (Method::PUT, "/attendance/settings"),

@@ -274,32 +274,39 @@ fn cell_text(c: roxmltree::Node, shared: &[String]) -> String {
     }
 }
 
+/// A loaded list: its version's name and the people on it, `ids[i]` the entry of `people[i]`.
+struct List {
+    version: String,
+    ids: Vec<Uuid>,
+    people: Vec<Listed>,
+}
+
 /// The list this company loaded, when screening is on. Only its own upload counts: a list another company loaded
 /// never screens or holds this company's contacts.
-async fn company_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<(Uuid, String)>> {
-    let row = sqlx::query(
-        "SELECT l.id, l.version FROM screening_settings s JOIN sanctions_lists l ON l.version = s.list_version \
+async fn company_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<List>> {
+    let Some(row) = sqlx::query(
+        "SELECT l.id, l.version FROM screening_settings s JOIN sanctions_lists l ON l.id = s.list_id \
          WHERE s.company_id = $1 AND s.enabled",
     )
     .bind(ctx.id)
     .fetch_optional(&st.db)
-    .await?;
-    Ok(row.map(|r| (r.get("id"), r.get("version"))))
-}
-
-async fn list_entries(st: &AppState, list: Uuid) -> AppResult<Vec<(Uuid, Listed)>> {
+    .await?
+    else {
+        return Ok(None);
+    };
     let rows = sqlx::query("SELECT id, name, dob, kind FROM sanctions_entries WHERE list_id = $1")
-        .bind(list)
+        .bind(row.get::<Uuid, _>("id"))
         .fetch_all(&st.db)
         .await?;
     // The key from the name as `name_key` spells it now: a list imported before it changed matches the same way.
-    Ok(rows
+    let people = rows
         .iter()
         .map(|r| {
             let name: String = r.get("name");
-            (r.get("id"), Listed { name_key: name_key(&name), name, dob: r.get("dob"), kind: r.get("kind") })
+            Listed { name_key: name_key(&name), name, dob: r.get("dob"), kind: r.get("kind") }
         })
-        .collect())
+        .collect();
+    Ok(Some(List { version: row.get("version"), ids: rows.iter().map(|r| r.get("id")).collect(), people }))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -311,6 +318,9 @@ struct HitData {
     /// was (none on hits made before they were kept: the next screening opens those again).
     name_key: Option<String>,
     dob: Option<String>,
+    /// Who it matched, name and date of birth as on the list then: another server has no copy of the list itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listed: Option<(String, Option<String>)>,
 }
 
 /// Screens one contact against the current list when this company has screening on. A new list version, another name
@@ -324,43 +334,73 @@ pub async fn screen(
     name: &str,
     dob: Option<Date>,
 ) -> AppResult<()> {
-    let Some((list, version)) = company_list(st, ctx).await? else { return Ok(()) };
-    let entries = list_entries(st, list).await?;
-    let listed: Vec<Listed> = entries.iter().map(|(_, e)| e.clone()).collect();
-    let found = best_match(name, dob, &listed);
+    match company_list(st, ctx).await? {
+        Some(list) => screen_against(st, ctx, &list, kind, contact, name, dob).await,
+        None => Ok(()),
+    }
+}
+
+async fn screen_against(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    List { version, ids, people }: &List,
+    kind: &str,
+    contact: Uuid,
+    name: &str,
+    dob: Option<Date>,
+) -> AppResult<()> {
+    let found = best_match(name, dob, people);
     let (key, born) = (name_key(name), dob.map(|d| d.to_string()));
+    let person = |p: &Listed| (p.name_key.clone(), p.dob.map(|d| d.to_string()));
+    let mut tx = ctx.begin(&st.db).await?;
     let existing = sqlx::query(
-        "SELECT h.id, h.status, h.list_version, h.entry_id, h.deadline, h.data, e.name, e.dob FROM screening_hits h \
-         LEFT JOIN sanctions_entries e ON e.id = h.entry_id WHERE h.company_id = $1 AND h.kind = $2 AND h.contact_id = $3",
+        "SELECT h.id, h.status, h.list_version, h.deadline, h.data, e.name, e.dob FROM screening_hits h \
+         LEFT JOIN sanctions_entries e ON e.id = h.entry_id \
+         WHERE h.company_id = $1 AND h.kind = $2 AND h.contact_id = $3 FOR UPDATE OF h",
     )
     .bind(ctx.id)
     .bind(kind)
     .bind(contact)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
+    let prev: HitData = existing
+        .as_ref()
+        .and_then(|r| open_doc(&ctx.dek, "screening_hits", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice()).ok())
+        .unwrap_or_default();
+    // Who the hit was about: hits made before the name was kept in them say it through their list's entry.
+    let matched: Option<(String, Option<String>)> =
+        prev.listed.as_ref().map(|(n, d)| (name_key(n), d.clone())).or_else(|| {
+            let r = existing.as_ref()?;
+            let name: String = r.get::<Option<String>, _>("name")?;
+            Some((name_key(&name), r.get::<Option<Date>, _>("dob").map(|d| d.to_string())))
+        });
+    let same_contact = prev.name_key.as_deref() == Some(key.as_str()) && prev.dob == born;
     let Some((entry, score)) = found else {
         if let Some(row) = existing {
-            let (k, d): (Option<String>, Option<Date>) =
-                (row.get::<Option<String>, _>("name").map(|n| name_key(&n)), row.get("dob"));
-            if !entries.iter().any(|(_, e)| Some(&e.name_key) == k.as_ref() && e.dob == d) {
+            let delisted = match &matched {
+                Some(m) => !people.iter().any(|p| person(p) == *m),
+                // Unknown (its list stayed on another server): the same contact no longer matches anyone, or an admin
+                // decides.
+                None => same_contact,
+            };
+            if delisted {
                 sqlx::query("DELETE FROM screening_hits WHERE id = $1")
                     .bind(row.get::<Uuid, _>("id"))
-                    .execute(&st.db)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
             }
         }
         return Ok(());
     };
-    let entry_id = entries.iter().find(|(_, e)| e.name_key == entry.name_key && e.dob == entry.dob).map(|(id, _)| *id);
+    let entry_id = people.iter().position(|p| person(p) == person(entry)).map(|i| ids[i]);
     let deadline = business_days(crate::invoices::today(), 5);
+    let listed = Some((entry.name.clone(), entry.dob.map(|d| d.to_string())));
     if let Some(row) = existing {
         let id: Uuid = row.get("id");
         let status: String = row.get("status");
-        let prev: HitData =
-            open_doc(&ctx.dek, "screening_hits", id, row.get::<Vec<u8>, _>("data").as_slice()).unwrap_or_default();
-        let same_version = row.get::<String, _>("list_version") == version;
-        let same_entry = same_version && row.get::<Option<Uuid>, _>("entry_id") == entry_id;
-        let same_contact = prev.name_key.as_deref() == Some(key.as_str()) && prev.dob == born;
+        let same_version = row.get::<String, _>("list_version") == *version;
+        let same_entry = same_version && matched == Some(person(entry));
         if same_version && (status == "confirmed" || (same_entry && same_contact)) {
             return Ok(());
         }
@@ -368,54 +408,59 @@ pub async fn screen(
         // An open hit following its contact keeps the report's deadline; a reopened or new match starts it again.
         let deadline =
             if same_entry && status == "potential" { row.get::<Option<Date>, _>("deadline") } else { Some(deadline) };
-        let data = HitData { reason: prev.reason, score: format!("{score:.3}"), name_key: Some(key), dob: born };
+        let data =
+            HitData { reason: prev.reason, score: format!("{score:.3}"), name_key: Some(key), dob: born, listed };
         sqlx::query(
             "UPDATE screening_hits SET list_version = $2, entry_id = $3, status = $4, deadline = $5, data = $6 WHERE id = $1",
         )
         .bind(id)
-        .bind(&version)
+        .bind(version)
         .bind(entry_id)
         .bind(new_status)
         .bind(deadline)
         .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         if status == "false_positive" {
             ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
         }
         return Ok(());
     }
     let id = Uuid::now_v7();
-    let data = HitData { score: format!("{score:.3}"), name_key: Some(key), dob: born, ..Default::default() };
-    sqlx::query(
+    let data = HitData { reason: None, score: format!("{score:.3}"), name_key: Some(key), dob: born, listed };
+    let made = sqlx::query(
         "INSERT INTO screening_hits (id, company_id, kind, contact_id, list_version, entry_id, status, deadline, data) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'potential', $7, $8)",
+         VALUES ($1, $2, $3, $4, $5, $6, 'potential', $7, $8) ON CONFLICT (company_id, kind, contact_id) DO NOTHING",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(kind)
     .bind(contact)
-    .bind(&version)
+    .bind(version)
     .bind(entry_id)
     .bind(deadline)
     .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
-    ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
+    tx.commit().await?;
+    if made.rows_affected() > 0 {
+        ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
+    }
     Ok(())
 }
 
+/// A stored hit holds on its own while screening is on: also in a company restored on a server without its list.
 async fn blocking(st: &AppState, ctx: &CompanyCtx, kind: &str, contact: Uuid, confirmed_only: bool) -> AppResult<bool> {
-    if company_list(st, ctx).await?.is_none() {
-        return Ok(false);
-    }
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM screening_hits WHERE company_id = $1 AND kind = $2 AND contact_id = $3")
-            .bind(ctx.id)
-            .bind(kind)
-            .bind(contact)
-            .fetch_optional(&st.db)
-            .await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT h.status FROM screening_hits h JOIN screening_settings s ON s.company_id = h.company_id AND s.enabled \
+         WHERE h.company_id = $1 AND h.kind = $2 AND h.contact_id = $3",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(contact)
+    .fetch_optional(&st.db)
+    .await?;
     Ok(match status.as_deref() {
         Some("confirmed") => true,
         Some("potential") => !confirmed_only,
@@ -477,8 +522,7 @@ async fn upload(
         .bind(&version)
         .bind(if req.filename.to_ascii_lowercase().ends_with(".xlsx") { "xlsx" } else { "un" })
         .execute(&mut *tx)
-        .await
-        .map_err(|_| AppError::conflict("version_exists", "That list version is already loaded"))?;
+        .await?;
     for e in &listed {
         sqlx::query(
             "INSERT INTO sanctions_entries (id, list_id, name, name_key, dob, kind) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -493,11 +537,13 @@ async fn upload(
         .await?;
     }
     sqlx::query(
-        "INSERT INTO screening_settings (company_id, enabled, list_version) VALUES ($1, true, $2) \
-         ON CONFLICT (company_id) DO UPDATE SET enabled = true, list_version = EXCLUDED.list_version",
+        "INSERT INTO screening_settings (company_id, enabled, list_version, list_id) VALUES ($1, true, $2, $3) \
+         ON CONFLICT (company_id) DO UPDATE SET enabled = true, list_version = EXCLUDED.list_version, \
+         list_id = EXCLUDED.list_id",
     )
     .bind(ctx.id)
     .bind(&version)
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -508,14 +554,29 @@ async fn upload(
 
 /// Screens every customer and supplier again against the company's list (after a new version is loaded).
 async fn rescreen_company(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    let Some(list) = company_list(st, ctx).await? else { return Ok(()) };
     for c in crate::customers::load_all(&st.db, ctx).await? {
         let dob = c.data.cdd.as_ref().and_then(|d| d.dob.as_deref()).and_then(v::parse_date);
-        screen(st, ctx, "customer", c.id, &c.data.name, dob).await?;
+        screen_against(st, ctx, &list, "customer", c.id, &c.data.name, dob).await?;
     }
     for p in crate::suppliers::load_all(st, ctx).await? {
-        screen(st, ctx, "supplier", p.id, &p.data.name, None).await?;
+        screen_against(st, ctx, &list, "supplier", p.id, &p.data.name, None).await?;
     }
     Ok(())
+}
+
+/// The company's list: `loaded` is false when screening is on without its list (a company restored from a backup, which
+/// holds the decisions but not the public list), so nobody new is screened until an admin loads it again.
+async fn current(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let row: Option<(bool, Option<String>, bool)> = sqlx::query_as(
+        "SELECT enabled, list_version, list_id IS NOT NULL FROM screening_settings WHERE company_id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?;
+    let (enabled, version, loaded) = row.unwrap_or_default();
+    Ok(Json(json!({ "enabled": enabled, "version": version, "loaded": loaded })))
 }
 
 async fn list_hits(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
@@ -540,7 +601,7 @@ async fn list_hits(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
         let name = if kind == "supplier" { suppliers.get(&contact) } else { customers.get(&contact) };
         out.push(json!({
             "id": id, "kind": kind, "contact_id": contact, "name": name,
-            "listed_name": r.get::<Option<String>, _>("listed"),
+            "listed_name": r.get::<Option<String>, _>("listed").or(data.listed.map(|(n, _)| n)),
             "list_version": r.get::<String, _>("list_version"), "status": r.get::<String, _>("status"),
             "deadline": r.get::<Option<Date>, _>("deadline").map(|d| d.to_string()),
             "reason": data.reason,
@@ -572,10 +633,11 @@ async fn decide(
     if req.reason.trim().chars().count() > 2000 {
         return Err(AppError::field("reason", "too_long"));
     }
-    let row = sqlx::query("SELECT data FROM screening_hits WHERE id = $1 AND company_id = $2")
+    let mut tx = ctx.begin(&st.db).await?;
+    let row = sqlx::query("SELECT data FROM screening_hits WHERE id = $1 AND company_id = $2 FOR UPDATE")
         .bind(id)
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(AppError::not_found)?;
     let mut data: HitData = open_doc(&ctx.dek, "screening_hits", id, row.get::<Vec<u8>, _>("data").as_slice())?;
@@ -585,8 +647,9 @@ async fn decide(
         .bind(ctx.id)
         .bind(&req.decision)
         .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "screening.decision", json!({ "hit_id": id, "decision": req.decision })).await;
     Ok(Json(json!({ "id": id, "status": req.decision })))
 }
@@ -600,7 +663,7 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/companies/{cid}/screening/lists", axum::routing::post(upload))
+        .route("/api/companies/{cid}/screening/lists", get(current).post(upload))
         .route("/api/companies/{cid}/screening/hits", get(list_hits))
         .route("/api/companies/{cid}/screening/hits/{id}", axum::routing::put(decide))
 }

@@ -146,9 +146,17 @@ async fn suppliers_portal_and_payments() {
     let supplier = s["id"].as_str().unwrap();
     ceo.ok("POST", &format!("{base}/suppliers/{supplier}/checks"), Some(check(-340, true))).await;
     assert_eq!(due(&adm.ok("GET", &notices, None).await), 1);
+    // The mail server refuses one of the two: the reminder is not done, and the next run writes to that one only.
+    let (refusing, first) = common::smtp_rejecting(Some(adm_email.clone())).await;
+    let mut cfg = test_config(std::env::var("DATABASE_URL_TEST").unwrap());
+    cfg.smtp_url = Some(refusing);
+    let mut early = ceo.clone();
+    early.app = fiscenvo::app(AppState::new(db.clone(), cfg));
+    assert_eq!(early.ok("POST", &format!("{base}/automation/run"), None).await["supplier_check_reminders"], 0);
     for count in [1, 0] {
         assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["supplier_check_reminders"], count);
     }
+    inbox.lock().unwrap().extend(first.lock().unwrap().drain(..));
     assert_eq!(due(&ceo.ok("GET", &notices, None).await), 1);
     let supplier_link = format!("/c/{cid}/suppliers/{supplier}");
     for email in [&ceo_email, &adm_email] {

@@ -587,6 +587,41 @@ mod tests {
         assert_eq!(body.as_ref(), br#"{"error":"internal","message":"Internal server error"}"#);
     }
 
+    /// A value sealed with the company key is written in a transaction of `CompanyCtx::begin`, which holds the key's
+    /// version until the commit (docs/SECURITY-MODEL.md): one written on the pool while the key rotates stays sealed
+    /// with the old key, unreadable, and fails every later rotation.
+    #[test]
+    fn sealed_values_are_written_under_the_key_version() {
+        let mut files = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            // Every statement run on the pool, back to its `sqlx::query`.
+            for (end, _) in text.match_indices("(&st.db)") {
+                let head = &text[..end];
+                let run = [".execute", ".fetch_one", ".fetch_optional", ".fetch_all"].iter().any(|f| head.ends_with(f));
+                let Some(start) = head.rfind("sqlx::query").filter(|_| run) else { continue };
+                let statement = &head[start..];
+                let sealed = ["seal_doc(", "chain::seal("].iter().any(|s| statement.contains(s))
+                    || (statement.contains("encrypt(") && statement.contains(".dek"));
+                // Written only over the very bytes it was read from: a rotation meanwhile leaves nothing to match.
+                let compared = statement.contains("AND data = $");
+                assert!(
+                    !sealed || compared,
+                    "{}:{}: sealed outside `CompanyCtx::begin`",
+                    p.display(),
+                    head.lines().count()
+                );
+            }
+        }
+    }
+
     /// A lease only dropped is released in the background, so a request right after could still find it held (B166):
     /// every holder awaits `release` or runs under `with_lease`, so no lease is bound to an unused name.
     #[test]

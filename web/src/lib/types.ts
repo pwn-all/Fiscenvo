@@ -185,6 +185,8 @@ export type Company = {
 	clocks?: boolean;
 	/** This member is an auditor: they read, the audit log included, and change nothing. */
 	auditor?: boolean;
+	/** Restored from a backup: nothing is sent or issued on its own until an owner or admin resumes it. */
+	automation_paused?: boolean;
 };
 
 export type Customer = {

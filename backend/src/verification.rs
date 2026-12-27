@@ -284,42 +284,52 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
 }
 
 /// The automation step (`registry::automate`): one email per expiring check to owners and admins with Purchases,
-/// once (`supplier_checks.reminded`, claimed before it is queued).
+/// once each (`mail::send_reminder`): who the mail server refused is tried again at the next run, then the check is
+/// marked `reminded`.
 pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     if st.mailer.is_none() {
         return Ok(0);
     }
-    let due = expiring(st, ctx).await?;
+    let mut due = expiring(st, ctx).await?;
+    let done: std::collections::HashSet<Uuid> =
+        sqlx::query_scalar("SELECT id FROM supplier_checks WHERE company_id = $1 AND reminded")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?
+            .into_iter()
+            .collect();
+    due.retain(|(c, _)| !done.contains(&c.id));
     if due.is_empty() {
         return Ok(0);
     }
-    let to: Vec<String> = sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+    let to: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
          AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'purchases' IS DISTINCT FROM 'none')",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    if to.is_empty() {
-        return Ok(0);
-    }
     let mut sent = 0;
     for (c, until) in due {
-        let claimed = sqlx::query(
-            "UPDATE supplier_checks SET reminded = true WHERE company_id = $1 AND id = $2 AND updated_at = $3 AND NOT reminded"
-        ).bind(ctx.id).bind(c.id).bind(c.updated_at).execute(&st.db).await?;
-        if claimed.rows_affected() == 0 {
-            continue;
-        }
         let (name, link) =
             (&c.data.supplier_name, format!("{}/c/{}/suppliers/{}", st.cfg.public_url, ctx.id, c.supplier_id));
         let body = format!(
             "The supplier check for {name} expires on {until}. Review the supplier and record a new check if you still \
-             buy from them.\n\nتنتهي صلاحية شيك المورد {name} في {until}. راجع المورد وسجل شيكًا جديدًا إذا كنت لا تزال تشتري منه.\n\n{link}{}",
+             buy from them.\n\nتنتهي صلاحية التحقق من المورد {name} في {until}. راجع المورد وسجّل عملية تحقق جديدة إذا كنت لا تزال تشتري منه.\n\n{link}{}",
             crate::mail::FOOTER
         );
-        let subject = "Supplier check expiring / انتهاء صلاحية شيك المورد".to_string();
-        crate::mail::send_later(st, to.clone(), subject, body);
+        let subject = "Supplier check expiring / انتهاء صلاحية التحقق من المورد".to_string();
+        let stage = c.id.to_string();
+        let message = (subject, body);
+        if !crate::mail::send_reminder(st, ctx.id, "supplier_check", until, &stage, to.clone(), message).await? {
+            continue;
+        }
+        sqlx::query("UPDATE supplier_checks SET reminded = true WHERE company_id = $1 AND id = $2 AND updated_at = $3")
+            .bind(ctx.id)
+            .bind(c.id)
+            .bind(c.updated_at)
+            .execute(&st.db)
+            .await?;
         ctx.audit(&st.db, "supplier.check_reminder", json!({"check_id":c.id})).await;
         sent += 1;
     }

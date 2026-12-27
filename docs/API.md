@@ -62,6 +62,10 @@ Each module documents its own endpoints and behaviour:
 | Registers of shareholders and beneficial owners (personal particulars, dated exports, Corporate Tax loss continuity and retention after `dissolved_on`), review queue, AML for dealers and brokers (case retention dates and legal holds), sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/count`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`; token writes need the `full` scope) |
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
+`POST /api/companies/:cid/automation/resume` (owner or admin with the settings area, `204`) starts the automatic work of a
+company restored from a backup, which begins paused (`automation_paused: true` on `GET /api/companies/:cid`; the run below
+then answers `{skipped: "restored"}`, [BACKUP.md](BACKUP.md#restoring)).
+
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices, bills and
 journals (`sales.recurring`), reminders, monthly statements (`sales: {recurring, reminders, statements}`,
 [STATEMENTS.md](STATEMENTS.md)) and bank rules, the mailbox for bills (`bills_mailbox: {messages, documents,
@@ -2090,7 +2094,7 @@ The last counts each registered VAT period or Excise month ending in the interva
 
 `GET /api/companies/:cid/certification` (owners and admins): `{items: [{key, ok, href}], conforming, build: {product,
 official, binary_sha256}}` with `adjusting_entries_only`, `official_build`, `vendor_metadata`, `tax_calendar`, `trn`,
-`recent_backup` (a full backup in the last 31 days) and `books_closed`; `conforming` only when every item is met.
+`recent_backup` (a full backup, every part of it downloaded, in the last 31 days) and `books_closed`; `conforming` only when every item is met.
 
 ## AI assistant settings
 
@@ -2265,7 +2269,7 @@ token_not_allowed`). Jobs run in the background and belong to the member who sta
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
 | GET | `/api/companies/:cid/backup` | – | admin+ | `{empty: boolean, jobs: BackupJob[]}`: whether this company may receive a restore, and this member's jobs here |
-| POST | `/api/companies/:cid/backup/export` | `{password, zip_password, part_size_mb}` | admin+ | `202 BackupJob` (`kind: "export"`). `password` is the account password (`422 password: invalid`); `zip_password` encrypts the parts (12–256 characters, not a common or guessable password: `422 zip_password: too_short \| too_common`); `part_size_mb` 1–4096 (the app offers 100, 250, 500, 1000); a backup that would need more than 256 parts fails with `too_many_parts` (choose a larger part size). Audited as `data.exported` (`format: "full"`). `409 backup_running` while another job of the company runs (also when two requests start one at once) |
+| POST | `/api/companies/:cid/backup/export` | `{password, zip_password, part_size_mb}` | admin+ | `202 BackupJob` (`kind: "export"`). `password` is the account password (`422 password: invalid`); `zip_password` encrypts the parts (12–256 characters, not a common or guessable password: `422 zip_password: too_short \| too_common`); `part_size_mb` 1–4096 (the app offers 100, 250, 500, 1000); a backup that would need more than 256 parts fails with `too_many_parts` (choose a larger part size). Audited as `data.export_started`, and as `data.exported` (`format: "full"`) once every part was downloaded. `409 backup_running` while another job of the company runs (also when two requests start one at once) |
 | GET | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `BackupJob` |
 | GET | `/api/companies/:cid/backup/jobs/:id/parts/:n` | – | admin+ | The part (`application/zip`, named `<company>-<date>-part-01-of-NN.zip`). Deleted once sent completely: `410 part_downloaded` afterwards |
 | DELETE | `/api/companies/:cid/backup/jobs/:id` | – | admin+ | `204`; a running job stops |
@@ -2349,7 +2353,7 @@ Spreadsheet open items use the same date (`409 cutover_fixed` on a mismatch).
 | POST | `…/migrate/:id/tally` | `{xml}` | `MoveStatus`; `422 xml: invalid` |
 | GET / DELETE | `…/migrate/:id` | – | `MoveStatus` / `204` |
 | POST | `…/migrate/:id/import` | `{dry_run?, accounts?: {source_id: code \| "new"}, taxes?: {label: "S"\|"Z"\|"E"\|"O"}}` | dry run: `{dry_run: true, report}`; otherwise `{dry_run: false, result: counts}`; `409 cannot_import` while the report has blocking problems, `409 not_ready` before the data is read, `409 chart_changed` when an account added meanwhile holds a code the import planned for a new account (run it again) |
-| GET | `/api/companies/:cid/archive?q=&from=&to=` | – | Settled documents from the old app, newest first, up to 200: `[{id, source, kind, number, date, contact, currency, total, tax, balance, status, lines}]` |
+| GET | `/api/companies/:cid/archive?q=&from=&to=` | – | Settled documents from the old app, newest first, up to 200; `q` searches all of them by number or name: `[{id, source, kind, number, date, contact, currency, total, tax, balance, status, lines}]` |
 
 ```ts
 type MoveStatus = {
@@ -2594,7 +2598,7 @@ Errors as above, with the fields named `target_url` and `event`; `403 insufficie
 | GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
 | POST | `/api/practice/jobs` | `{companies: uuid[], kinds: ("vat"\|"ct"\|"excise"\|"wps"\|"gpssa"\|"reconciliation"\|"close"\|"pack")[]}` | `{tasks: [{id, company_id, kind, due_date, source}]}`: one task per company and kind for the next unfiled period (accountant in each company). A second call returns the same tasks |
 | GET | `/api/practice/board` | – | `{companies: [{id, name, available, tasks?}]}`: the practice tasks, each company read with that membership's key (`available: false` without a key) |
-| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). The copy skips existing account codes including bank and card accounts, and existing custom fields. Restore a trashed destination folder before copying new subfolders into it (`409 folder_in_trash`). [Field edits](CUSTOMIZATION.md#custom-fields) require the current `updated_at` after a merge. Copied rules arrive switched off |
+| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}` copies onto the target and re-seals with its key (admin of both, audited in both). Each part needs its own area in both companies, as its routes do: `accounts` accounting, `folders` files, `fields` and `rules` settings, `packs` every area (`403 area_restricted`, nothing copied). Folders closed to the member are left out. The copy skips existing account codes including bank and card accounts, and existing custom fields. Restore a trashed destination folder before copying new subfolders into it (`409 folder_in_trash`). [Field edits](CUSTOMIZATION.md#custom-fields) require the current `updated_at` after a merge. Copied rules arrive switched off |
 | POST | `/api/practice/requests` | `{companies: uuid[], title, message?, name?, email?}` | `{requests: [{company_id, id}]}`: the same document request in each company (admin of each), as `POST /files/requests` |
 
 ```ts

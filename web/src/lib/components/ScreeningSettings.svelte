@@ -12,10 +12,14 @@
 	let version = $state('');
 	let file = $state<File | null>(null);
 	let hits = $state<Hit[]>([]);
+	// Screening is on, but this server holds no list for the company (after a restore).
+	let missing = $state(false);
 	let reason = $state('');
 	let busy = $state(false);
 
 	async function load() {
+		const list = await get<{ enabled: boolean; loaded: boolean }>(`/api/companies/${cid}/screening/lists`);
+		missing = list.enabled && !list.loaded;
 		hits = await get<Hit[]>(`/api/companies/${cid}/screening/hits`);
 	}
 	onMount(() => load().catch(toastError));
@@ -63,6 +67,7 @@
 <section class="card stack">
 	<h2>{t('scr.title')}</h2>
 	<p class="small muted">{t('scr.sub')}</p>
+	{#if missing}<div class="alert warn" role="status">{t('scr.reload')}</div>{/if}
 	<form class="stack" onsubmit={upload}>
 		<Field id="scr-version" label={t('scr.version')} bind:value={version} dir="ltr" />
 		<label class="stack tight">

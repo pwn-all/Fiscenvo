@@ -479,6 +479,8 @@ async fn supplier_payments_through_the_bank() {
     let kept = kept.as_array().unwrap();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0]["folder"], "Tax archive / Bank files", "{kept:?}");
+    let until = format!("{}-12-31", fiscenvo::invoices::today().year() + 7);
+    assert_eq!(kept[0]["keep_until"], until.as_str(), "a payment file supports the Corporate Tax return: 7 years");
     assert!(kept[0]["name"].as_str().unwrap().ends_with(".csv"));
     assert_eq!(
         acc.ok("GET", &format!("{base}/files?link=payment_batch:{b5}"), None).await,

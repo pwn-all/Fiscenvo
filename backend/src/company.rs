@@ -737,6 +737,10 @@ pub struct CompanyOut {
     /// This member is an auditor (B161): the app shows the audit log and hides every write.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     auditor: bool,
+    /// Restored from a backup and not yet said to be the live company: nothing is sent or issued on its own
+    /// (`registry::automate`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    automation_paused: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -942,6 +946,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
         access,
         clocks: false,
         auditor: false,
+        automation_paused: false,
     };
     Ok((
         StatusCode::CREATED,
@@ -957,8 +962,10 @@ fn profile_version(data: &[u8]) -> String {
 }
 
 async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<CompanyOut>> {
-    let row =
-        sqlx::query("SELECT data, created_at FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
+    let row = sqlx::query("SELECT data, created_at, automation_paused FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
     let data: &[u8] = row.get("data");
     let mut profile: CompanyProfile = open_doc(&ctx.dek, "companies", ctx.id, data)?;
     if ctx.role == Role::Employee {
@@ -976,6 +983,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         access: crate::access::effective(ctx.role, &ctx.limits),
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,
+        automation_paused: row.get("automation_paused"),
     }))
 }
 
@@ -1018,8 +1026,8 @@ async fn update(
     crate::mandate::on_profile_saved(&mut tx, &ctx, &before, &req.profile).await?;
     crate::revisions::track(&mut tx, &ctx, "companies", ctx.id, &req.profile).await?;
     let data = seal_doc(&ctx.dek, "companies", ctx.id, &req.profile);
-    let created_at: OffsetDateTime =
-        sqlx::query_scalar("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at")
+    let (created_at, automation_paused): (OffsetDateTime, bool) =
+        sqlx::query_as("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at, automation_paused")
             .bind(ctx.id)
             .bind(&data)
             .fetch_one(&mut *tx)
@@ -1037,6 +1045,7 @@ async fn update(
         access,
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,
+        automation_paused,
     }))
 }
 

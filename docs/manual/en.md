@@ -1308,7 +1308,8 @@ matter is pending. Clear it only after confirming that the hold has been lifted.
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
-supplier in a payment batch. A new name or date of birth on a cleared contact asks the admin again; editing a
+supplier in a payment batch. The same list can be loaded again if screening was interrupted. A company restored from a
+backup keeps its matches, but asks you to load the list again before it screens anyone new. A new name or date of birth on a cleared contact asks the admin again; editing a
 contact never lifts a hold.
 
 ### 4.13 Point of sale: loyalty points and card refunds
@@ -2867,7 +2868,7 @@ Some of the recorded actions:
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
 | Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
 | Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `faf.master_files_exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed`, `verification.policy_updated` |
-| Data | `data.exported`, `data.imported` |
+| Data | `data.export_started`, `data.exported`, `data.imported`, `automation.resumed` |
 | Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
 
 ### 9.2 Where to see it
@@ -3064,7 +3065,8 @@ contains the files: the logo, receipts and attachments, inbox documents, contrac
 It does **not** contain the passwords and keys of connected services (e-invoicing provider, AI, payment
 providers, mail server, bank feeds, phone, API tokens, webhooks, messenger bots, the e-invoice inbox
 address), the members, public share and portal links, or the audit log, which stays on the server. Each
-backup is recorded in the audit log as `data.exported`.
+backup is recorded in the audit log: `data.export_started` when you ask for it, `data.exported` once every part
+was downloaded.
 
 If a till is still issuing a sale or refund, finish that transaction on the till and start a
 fresh backup. The export stops while a register still has an unissued document.
@@ -3095,6 +3097,12 @@ The restored company has every record and file of the backup, with the same docu
 details and XML; the ledger and the VAT figures are the same as in the original. Numbering continues
 after the restored documents. Afterwards enter the passwords of connected services again (Settings) and
 invite the members.
+
+**Automatic work starts paused** in the restored company: recurring invoices, payment reminders, statements,
+rules, report packs and bank updates wait, so that your customers never hear from two copies of one company. If
+this is now the company you work in, choose **Resume automatic work** in the notice at the top (owner or admin
+with the settings area). If you restored only to check the backup, leave it paused. If you screen against a
+sanctions list, load it again in **Settings → Compliance**; earlier matches keep holding meanwhile.
 
 A returned cheque brings back both the receipt and its reversal. When restoring a full backup made
 before the app tracked bill payments separately, check the open bills. Planned bank transfers still

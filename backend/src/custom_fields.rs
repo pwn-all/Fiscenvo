@@ -820,6 +820,12 @@ pub async fn set_values(
     if let Some(kind) = o.history {
         crate::revisions::record(&mut tx, ctx, kind, id, Some(&before), &doc).await?;
     }
+    // A posted record's every version enters the integrity chain (docs/SECURITY-MODEL.md "Integrity chain").
+    let sealed = if issued || o.table == "expenses" {
+        crate::chain::seal(&mut tx, ctx, o.table, id, &doc).await?
+    } else {
+        seal_doc(&ctx.dek, o.table, id, &doc)
+    };
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {} SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2",
@@ -827,7 +833,7 @@ pub async fn set_values(
     )))
     .bind(id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, o.table, id, &doc))
+    .bind(sealed)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

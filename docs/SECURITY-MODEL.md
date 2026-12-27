@@ -74,7 +74,7 @@ flowchart TD
 | **An authenticated request** | The cookie's session key decrypts the user secret; it opens the member's sealed DEK; the DEK decrypts the records the request touches. Keys are zeroised when dropped. |
 | **A member is invited** | The DEK is encrypted with a key derived from a random 256-bit token. Only `SHA-256(token)` is stored. The token travels in the link's URL fragment (`/invite#token`), so it never appears in server logs or `Referer` headers. It is single-use and expires after 7 days. Accepting requires being signed in with the invited email address. |
 | **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
-| **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version; rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. |
+| **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version (`CompanyCtx::begin`; a test over the source refuses a sealed value written outside it); rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. Rotation reads at most 8 MB of records, or one file, at a time. |
 | **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). It also clears a change an owner or admin required. |
 | **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
 
@@ -113,7 +113,7 @@ the key rotates at the next owner's or admin's visit (`companies.rotate_requeste
 refused before its handler (`403 auditor_read_only`; the read-only POSTs `access::reads_only` lists, such as
 checking a return file, pass), they read the audit trail, its export, the amendments and the integrity check
 without the admin role (`CompanyCtx::require_audit_reader`), and each read is in the company's audit log
-(`auditor.read` with the path; the app's own polling of badge counts, the bell, plugin widgets and the company's
+(`auditor.read` with the path, the practice view's included; the app's own polling of badge counts, the bell, plugin widgets and the company's
 name is left out). Payroll and HR stay closed, as for every accountant, unless an owner grants payroll totals. A
 new role makes an auditor an ordinary member of that role; making a member owner clears their end date, so a company
 never loses its last owner to a date.
@@ -705,16 +705,21 @@ in by the host, not trusted:
   saved until a person confirms it.
 - **Chat agent** uses the same provider and consent. What it reads through its tools (customers,
   invoices, expenses, VAT figures) is sent to the provider, as the chat panel says.
-  - It acts with the permissions of the user chatting: viewers get read-only tools. It cannot issue,
-    delete, file, change settings or manage the team; those actions have no tool.
+  - It acts with the permissions of the user chatting: viewers get read-only tools. Settings, the team and
+    filing on EmaraTax have no tool. Actions that reach outside or are hard to undo (issuing an invoice,
+    submitting an e-invoice, deleting a record or a payment, approving a tax return) are critical tools: an admin
+    chooses in Settings → AI assistant whether they are not offered, wait for the member's *Confirm* (the
+    default) or run at once ([INTEGRATIONS.md](INTEGRATIONS.md#in-app-assistant-critical-actions)).
   - Every tool input goes through the same validation as the HTTP API. Every conversation turn is
     audited (`ai.agent`), and records it creates appear in the normal audit trail.
   - Chats belong to one user (other members, owners included, cannot read them). They are encrypted
     with the company key, re-encrypted on key rotation, and purged 90 days after the last message.
   - Prompt injection: text inside customer names or receipts could try to steer the model. The blast
-    radius is limited to the write tools: new customers, invoice drafts and expenses, recorded payments
-    and payment links. Each appears as an action card in the chat and in the audit trail, and none can
-    issue an invoice or delete anything.
+    radius is what the member's own role and areas allow through the tools offered. With *Prepare only* and
+    *Ask before critical actions* that is the write tools (customers, drafts, expenses, recorded payments, payment
+    links): a critical action does nothing until the member confirms its card. With **Act without
+    asking** nobody confirms: such a text could make the assistant issue or submit an invoice, delete records or
+    approve a return in that member's name. Every action appears as a card in the chat and in the audit trail.
 - **Online payments (Stripe)**: the company's Stripe key is stored encrypted with the company key. A
   restricted key is recommended, with only *Prices: write*, *Payment Links: write* and
   *Checkout Sessions: read* (and *Balance transactions: read* for a Stripe clearing account, whose statement

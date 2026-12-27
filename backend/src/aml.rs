@@ -363,6 +363,7 @@ async fn put_settings(
     e.opt_text("mlro", &mlro, 200);
     e.finish()?;
     let data = SettingsData { mlro };
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO aml_settings (company_id, profile, window_days, enabled_on, data) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (company_id) DO UPDATE SET profile = EXCLUDED.profile, window_days = EXCLUDED.window_days, \
@@ -373,8 +374,9 @@ async fn put_settings(
     .bind(window)
     .bind(enabled)
     .bind(seal_doc(&ctx.dek, "aml_settings", ctx.id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "aml.settings", json!({ "profile": profile })).await;
     Ok(Json(json!({ "profile": profile, "window_days": window, "enabled_on": enabled.to_string() })))
 }
