@@ -662,6 +662,21 @@ impl ExpenseData {
         self.treatment == "reverse_charge" || (self.treatment == "import_goods" && self.customs == "reverse_charge")
     }
 
+    /// A company not registered for VAT recovers none (Decree-Law Arts. 54, 55(1)): what a supplier or Customs charged
+    /// is cost (IAS 2.11). Self-assessed VAT is no charge: its two sides stay equal. Input tax paid before registering
+    /// (Art. 56) is claimed by editing the purchase once registered.
+    pub(crate) fn recover_nothing(&mut self) {
+        let charged = |treatment: &str, customs: &str| {
+            treatment == "standard" || (treatment == "import_goods" && customs == "paid_at_customs")
+        };
+        if charged(&self.treatment, &self.customs) {
+            self.recoverable_percent = Decimal::ZERO;
+        }
+        for l in self.lines.iter_mut().filter(|l| charged(&l.treatment, &l.customs)) {
+            l.recoverable_percent = Decimal::ZERO;
+        }
+    }
+
     fn vat_precision(&self) -> u32 {
         if self.currency != "AED" && self.self_assessed() { 4 } else { 2 }
     }
@@ -2173,6 +2188,9 @@ pub async fn insert_tx(
     ensure_open(st, ctx, &data, None).await?;
     crate::ledger::check_accounts(st, ctx, &mut data).await?;
     (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy
+    if !ctx.profile(&st.db).await?.vat_registered {
+        data.recover_nothing();
+    }
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     if !allow_duplicate {
@@ -2593,7 +2611,8 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     }
     // Landed costs moved part of its cost into stock: it keeps at least that cost once approved.
     let next = StoredExpense { data: data.clone(), approval: None, ..e.clone() };
-    crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next).await?;
+    let now = StoredExpense { approval: None, ..e.clone() };
+    crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next, Some(&now)).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     crate::review::consider_in(&mut tx, &ctx, "expense", id, None).await?;
     let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
@@ -2621,7 +2640,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
     }
     crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
-    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data).await?;
+    let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data, id).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
@@ -3787,8 +3806,9 @@ async fn reverse(
     // the purchase then (`purchasing::decide`): neither is ever out of the books together, and approvals still apply.
     let reversed = match &copy {
         Some(c) if c.approval.is_some() => None,
-        _ => Some(reverse_tx(&st, &ctx, &mut tx, &e, version, copy.as_ref().map(|c| c.id)).await?),
+        _ => Some(reverse_tx(&st, &ctx, &mut tx, &e, version, copy.as_ref()).await?),
     };
+    let (reversed, held) = reversed.map_or((None, None), |(r, held)| (Some(r), held));
     if let (Some(c), Some(lines)) = (copy.as_ref(), lines) {
         let label = format!("{} · {}", c.data.supplier_name, c.data.date);
         crate::bank::move_expense_link(&mut tx, &ctx, lines, e.id, c.id, &label).await?;
@@ -3806,6 +3826,9 @@ async fn reverse(
     tx.commit().await?;
     if let Some(c) = &copy {
         inserted(&st, &ctx, c).await;
+    }
+    if let Some(doc) = held {
+        crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
     }
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let none = Default::default();
@@ -3868,21 +3891,31 @@ async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
     Ok(())
 }
 
-/// Reverses `e`, still the version read at `version`, inside the caller's transaction; `replaced_by` is its
-/// corrected copy. Call `ensure_reversible` first.
+/// Reverses `e`, still the version read at `version`, inside the caller's transaction; `copy`, its corrected copy,
+/// takes over its receipts and its order (`purchasing::replace_bill`), with the hold submitted again if it has one.
+/// Call `ensure_reversible` first.
 pub(crate) async fn reverse_tx(
     st: &AppState,
     ctx: &CompanyCtx,
     tx: &mut sqlx::PgConnection,
     e: &StoredExpense,
     version: time::OffsetDateTime,
-    replaced_by: Option<Uuid>,
-) -> AppResult<StoredExpense> {
+    copy: Option<&StoredExpense>,
+) -> AppResult<(StoredExpense, Option<crate::approvals::Submitted>)> {
     // Landed costs took part of its cost into stock: they are cancelled first.
     let out_of_books = StoredExpense { approval: Some("reversed".into()), ..e.clone() };
-    crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &out_of_books).await?;
+    crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &out_of_books, None).await?;
+    let held = match copy {
+        Some(c) => {
+            // The copy must cover the receipts as an edit of the bill would.
+            let next = StoredExpense { data: c.data.clone(), approval: None, ..e.clone() };
+            crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &next, Some(e)).await?;
+            purchasing::replace_bill(st, &mut *tx, ctx, e, c).await?
+        }
+        None => None,
+    };
     let mut reversed = e.clone();
-    reversed.data.reversal = Some(crate::ledger::Reversal::now(ctx, replaced_by));
+    reversed.data.reversal = Some(crate::ledger::Reversal::now(ctx, copy.map(|c| c.id)));
     crate::revisions::track(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;
     reversed.updated_at = sqlx::query_scalar(
@@ -3901,7 +3934,7 @@ pub(crate) async fn reverse_tx(
     if e.data.capitalize {
         crate::ledger::ensure_not_sold_id(tx, ctx, e.id).await?;
     }
-    Ok(reversed)
+    Ok((reversed, held))
 }
 
 /// The corrected copy of `e` as a new purchase, checked as `create` checks one: `(data, date, approval,

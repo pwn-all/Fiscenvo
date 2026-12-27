@@ -2562,6 +2562,7 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 	assert.deepEqual(checkLinks('input_tax_recovered_late', ['e1'], c), ['/c/c1/expenses?open=e1']);
 	assert.deepEqual(checkLinks('box6_differs_from_customs', ['6'], c), ['/c/c1/expenses'], 'box 6 itself: the purchases');
 	assert.deepEqual(checkLinks('excise_deduction_evidence_missing', ['i1', 'i1'], c), ['/c/c1/invoices/i1'], 'one link per document');
+	assert.deepEqual(checkLinks('excise_foreign_receipts', ['o1'], c), ['/c/c1/purchase-orders/o1']);
 	assert.deepEqual(checkLinks('income_outside_documents', ['j1', 'j2'], c), ['/c/c1/accounting?tab=journal']);
 	assert.equal(checkLinks('drafts_in_period', Array.from({ length: 12 }, (_, i) => `s${i}`), c).length, 10);
 	// A VAT group's return: a member's document opens in the member's company.

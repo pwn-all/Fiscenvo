@@ -186,6 +186,16 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
     let missing_rates = books.missing_closing_rates(to);
     let unfiled = crate::filings::unfiled_returns(st, ctx, from, to).await?;
+    // Purchases of a company not registered for VAT that still claim input tax (Decree-Law Arts. 54, 55(1)).
+    let claimed = if ctx.profile(&st.db).await?.vat_registered {
+        0
+    } else {
+        let purchases = crate::expenses::load_range(st, ctx, Some(from), Some(to)).await?;
+        purchases
+            .iter()
+            .filter(|e| e.data.parts().iter().any(|p| !p.self_assessed() && !p.claimable_vat_aed().is_zero()))
+            .count()
+    };
     let base = format!("/c/{c}");
     list.extend([
         item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
@@ -193,6 +203,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("negative_stock", negative, false, format!("{base}/items")),
         item("fx_not_revalued", missing_rates, false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled, false, format!("{base}/tax")),
+        item("input_vat_not_registered", claimed, false, format!("{base}/expenses")),
     ]);
     let on_bank = crate::bank::clearing_on_bank_code(st, ctx).await?;
     let mut check = item("clearing_on_bank_code", on_bank.len(), false, format!("{base}/bank"));

@@ -571,7 +571,7 @@ async fn order_billed_in_parts_with_matching_and_approvals() {
     u.post(&format!("{po}/bill"), json!({ "date": "2026-11-04", "document_number": "GN-1" })).await;
     check_books(u, &base, "2026-11-04", "40 billed", Expect::default()).await;
 
-    // Phase 2: 35 more, billed 1% above the order's price (within the 2% tolerance: matched); the difference is a cost.
+    // Phase 2: 35 more, billed 1% above the order's price (within the 2% tolerance: matched); the difference goes to the units.
     u.post(&format!("{po}/receive"), receive("35", "2026-11-10")).await;
     let b2 = u
         .post(&format!("{po}/bill"), json!({ "date": "2026-11-11", "document_number": "GN-2", "lines": [{ "line": 0, "quantity": "35", "unit_price": "10.10" }] }))
@@ -580,8 +580,8 @@ async fn order_billed_in_parts_with_matching_and_approvals() {
     let t = check_books(u, &base, "2026-11-11", "75 billed", Expect::default()).await;
     assert_eq!(
         (t.get("1200"), t.get("5000")),
-        (dec("750"), dec("3.50")),
-        "stock at the order's price, 3.50 above it a cost"
+        (dec("753.50"), dec("0")),
+        "40 at 10 and 35 at the 10.10 billed for them, all still held"
     );
 
     // Phase 3: 25 arrive, the supplier bills 30: held from payment, but in the books like any bill.
@@ -597,7 +597,7 @@ async fn order_billed_in_parts_with_matching_and_approvals() {
         (Some("billed"), Some("pending"))
     );
     let t = check_books(u, &base, "2026-11-30", "100 received, 105 billed", Expect::default()).await;
-    assert_eq!((t.get("1200"), t.get("2000")), (dec("1000"), dec("-1106.18")));
+    assert_eq!((t.get("1200"), t.get("2000")), (dec("1003.50"), dec("-1106.18")));
     let held = b3["expense"]["id"].as_str().unwrap().to_string();
     let decided = sara
         .post(&format!("{po}/bills/{held}/reject"), json!({ "comment": "5 units not delivered: credit note asked", "updated_at": b3["purchase_order"]["bills"][2]["hold_request"]["updated_at"] }))

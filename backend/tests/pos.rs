@@ -1720,3 +1720,58 @@ async fn a_sale_issued_between_the_two_reads_counts_once() {
     let (status, body) = reading.await.unwrap();
     assert_eq!((status, body["points"].as_str()), (StatusCode::OK, Some("105")), "once: {body}");
 }
+
+/// A sale that earns points defers their share of its price (IFRS 15.74), and the till offers no more than the points
+/// left pay for, to the fils.
+#[tokio::test]
+async fn points_take_their_share_of_the_price_and_round_down() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("loy3-{run}@falcon.ae"), "correct horse battery staple").await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let profile = json!({ "legal_name": "Falcon Coffee LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003", "address": address });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let pos = format!("{base}/pos");
+    // 96.19 + 4.81 VAT = 101.00 paid: 101 points.
+    let item = json!({ "name": "Beans", "item_type": "S", "unit_code": "C62", "price": "96.19", "currency": "AED",
+                       "tax_category": "S" });
+    let beans = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone();
+    let person = json!({ "kind": "individual", "name": "Maryam", "address": address });
+    let maryam = ceo.ok("POST", &format!("{base}/customers"), Some(person)).await["id"].clone();
+    let deferred = async |b: &mut Browser| {
+        let to = fiscenvo::invoices::today() + time::Duration::days(1);
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={to}"), None).await;
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "2400").cloned();
+        row.map(|r| r["credit"].as_str().unwrap().to_string())
+    };
+    let settings = |value: &str| {
+        json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true,
+                "loyalty": { "earn": "1", "value": value } })
+    };
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("0.005"))).await;
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "d1" }))).await;
+    let sale = |payments: Value| json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "customer_id": maryam, "payments": payments, "device": "d1" });
+    let cash = |amount: &str| json!({ "method": "cash", "amount": amount });
+    ceo.ok("POST", &format!("{pos}/sales"), Some(sale(json!([cash("101")])))).await;
+    let balance = format!("{pos}/loyalty?customer={}", maryam.as_str().unwrap());
+    let left = ceo.ok("GET", &balance, None).await;
+    assert_eq!((left["points"].as_str(), left["worth"].as_str()), (Some("101"), Some("0.50")), "0.505 at 0.005 each");
+    // 96.19 x 0.505 / 96.695 = 0.50.
+    assert_eq!(deferred(&mut ceo).await.as_deref(), Some("0.50"));
+    let offered = json!([{ "method": "loyalty", "amount": left["worth"] }, cash("100.50")]);
+    ceo.ok("POST", &format!("{pos}/sales"), Some(sale(offered))).await;
+    // The first award is released with the points used; the second sale's 100 points took 96.19 x 0.50 / 96.69 = 0.50.
+    // At AED 0.10 a point the third's 101 points are worth 10.10 and take 96.19 x 10.10 / 106.29 = 9.14.
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("0.1"))).await;
+    ceo.ok("POST", &format!("{pos}/sales"), Some(sale(json!([cash("101")])))).await;
+    assert_eq!(deferred(&mut ceo).await.as_deref(), Some("9.64"));
+}

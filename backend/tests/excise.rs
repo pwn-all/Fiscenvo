@@ -2087,3 +2087,76 @@ async fn excise_faf_follows_the_release_and_its_active_payment() {
         content.contains(",DZ-JAN,31-01-2026,31-12-9999,") && content.contains(",DZ-JAN,01-02-2026,31-12-9999,");
     assert_eq!((receipt_paid, removed), (true, true), "both legs must use the release period's current payment");
 }
+
+/// Excise goods ordered abroad: the receipt says whether the company imports them (box 1, due with the month's return)
+/// or their excise is paid; those received without an answer are listed by the return.
+#[tokio::test]
+async fn an_order_from_abroad_says_who_pays_the_excise() {
+    let Some(mut w) = warehouse("2026-10-01").await else { return };
+    let order = json!({ "supplier": { "name": "Kraft Getraenke GmbH", "country": "DE" }, "issue_date": "2026-09-01",
+        "currency": "AED", "lines": [{ "item_id": w.energy, "description": "Energy", "quantity": "1300",
+        "unit_code": "H87", "unit_price": "2", "tax_category": "S" }] });
+    let po = w.b.ok("POST", &format!("{}/purchase-orders", w.base), Some(order)).await;
+    let id = po["id"].as_str().unwrap().to_string();
+    let url = format!("{}/purchase-orders/{id}", w.base);
+    w.b.ok("POST", &format!("{url}/mark-sent"), None).await;
+    let receive = format!("{url}/receive");
+    let line = |date: &str, qty: &str, excise: Option<&str>| {
+        json!({ "date": date, "location_id": w.main,
+                "lines": [{ "line": 0, "quantity": qty, "excise": excise, "permit_no": excise.map(|_| "IMP-9") }] })
+    };
+    // Before the registration nothing is asked.
+    let (early, bare) = (line("2026-09-20", "100", None), line("2026-11-03", "1000", None));
+    let (odd, import) = (line("2026-11-03", "1000", Some("production")), line("2026-11-03", "1000", Some("import")));
+    let paid = line("2026-11-04", "200", Some("duty_paid"));
+    w.b.ok("POST", &receive, Some(early)).await;
+    for (body, code) in [(bare, "required"), (odd, "invalid")] {
+        let (status, err) = w.b.call("POST", &receive, Some(body)).await;
+        assert_eq!((status, err["fields"]["lines.0.excise"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)));
+    }
+    w.b.ok("POST", &receive, Some(import)).await;
+    w.b.ok("POST", &receive, Some(paid)).await;
+    // 1,000 cans at a designated price of AED 10: half of it is excise.
+    let november = w.period("2026-11").await;
+    assert_eq!(boxed(&november, "1"), (d("10000"), d("5000")));
+    let listed = |f: &Value| {
+        let checks = f["checks"].as_array().unwrap();
+        checks.iter().find(|c| c["code"] == "excise_foreign_receipts").map(|c| c["refs"].clone())
+    };
+    assert_eq!(listed(&november), None);
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-09-01",
+        "activities": ["importer", "warehouse_keeper"], "export_evidence": true });
+    w.b.ok("PUT", &format!("{}/excise/settings", w.base), Some(settings)).await;
+    assert_eq!(listed(&w.period("2026-09").await), Some(json!([id])));
+}
+
+/// A batch a producer makes is owed to nobody: its cost is absorbed in 5180, against the materials in 5100.
+#[tokio::test]
+async fn production_is_not_owed_to_a_supplier() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let juice = json!({ "category": "sweetened", "retail_price": "3", "volume_l": "1", "sugar_g": "9" });
+    let juice = item(&mut w.b, &w.base, "Nectar 1 l", "N1", juice).await;
+    let sugar = json!({ "name": "Sugar", "item_type": "G", "unit_code": "KGM", "price": "9", "track_stock": true });
+    let sugar = w.b.ok("POST", &format!("{}/items", w.base), Some(sugar)).await["id"].as_str().unwrap().to_string();
+    let used = json!({ "kind": "adjustment", "date": "2026-10-03", "quantity": "-100", "reason": "Batch 7" });
+    let opening = json!({ "kind": "opening", "date": "2026-10-01", "quantity": "100", "unit_cost": "8" });
+    for body in [opening, used] {
+        w.b.ok("POST", &format!("{}/items/{sugar}/movements", w.base), Some(body)).await;
+    }
+    let batch = json!({ "kind": "receipt", "date": "2026-10-03", "quantity": "1000", "unit_cost": "1",
+                        "excise": "production", "location_id": w.main });
+    let mut billed = batch.clone();
+    billed["expense_id"] = json!(w.main);
+    let path = format!("{}/items/{juice}/movements", w.base);
+    let (status, err) = w.b.call("POST", &path, Some(billed)).await;
+    assert_eq!((status, err["fields"]["expense_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    w.b.ok("POST", &path, Some(batch)).await;
+    let tb = w.b.ok("GET", &format!("{}/ledger/reports/trial-balance?as_of=2026-10-31", w.base), None).await;
+    let of = |code: &str| {
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+        row.map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
+    };
+    // Stock: 1,000 and the excise of 1,000 litres at AED 1.09.
+    assert_eq!((of("2000"), of("5100"), of("5180")), (d("0"), d("800"), d("-1000")), "{tb}");
+    assert_eq!((of("1200"), of("2150"), of("5150")), (d("2090"), d("-1090"), d("0")), "{tb}");
+}

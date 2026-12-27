@@ -2978,6 +2978,9 @@ async fn run_bill(
     b.fx_source = crate::fx::vat_rate(st, ctx, &b.currency, &b.date, &mut b.exchange_rate).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;
+    if !ctx.profile(&st.db).await?.vat_registered {
+        b.recover_nothing();
+    }
     crate::ledger::check_accounts(st, ctx, &mut b).await?;
     let approval = if d.book {
         crate::expenses::ensure_open(st, ctx, &b, None).await?;

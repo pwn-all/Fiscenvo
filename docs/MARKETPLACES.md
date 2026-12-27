@@ -78,9 +78,12 @@ flag and the destination, if supplied. For each calendar month and destination t
   ([E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It counts in the VAT return in the period of
   its date;
 - **one credit note** for the month's refunds: a tax credit note (Decree-Law Art. 70, Executive
-  Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the latest summary the same report makes for that month or an earlier one, else the
-  latest earlier summary of the same customer and destination (in AED). With no summary to correct, the refunds stay in the
-  clearing account and a warning says so.
+  Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the summaries of the same
+  customer and destination (in AED) up to its date, the newest first, each up to what earlier credit notes left on it:
+  the first is the credit note's original, the others its further references (at most 50). A summary stands for many
+  sales, so its credit notes are limited by value and VAT, never by its one unit. What no summary can take stays in the
+  clearing account and a warning says so; the rest of the report is booked. It is worked out again when the credit note
+  is issued, so an interrupted import whose summary was credited meanwhile books what is left.
 
 A month, rather than the whole report, keeps the output tax in the VAT period of the supplies: VAT
 periods always start on the first of a month. Customer money is netted **per order, month and destination** before it
@@ -261,7 +264,7 @@ Warnings:
 | `not_vat_registered` | The company is not registered for VAT |
 | `no_fee_vat` | The report has no VAT on its fees |
 | `fee_vat_not_recoverable` | The VAT on fees is a cost |
-| `refunds_without_invoice` | Refunds with no summary to credit |
+| `refunds_without_invoice` | Refunds beyond what is left to credit on the summaries of their destination; the excess is in `unbooked` |
 | `orders_unbooked` | Order money with no open invoice here |
 | `no_payout` | No payout was given |
 | `period_locked:<date>` | A document or payment would be dated in a filed VAT period or closed books |

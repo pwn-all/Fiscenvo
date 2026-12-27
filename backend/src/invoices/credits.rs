@@ -36,6 +36,7 @@ impl Balance {
             if crate::excise::moves_goods(s)
                 && l.quantity > Decimal::ZERO
                 && l.asset_id.is_none()
+                && !l.summary
                 && (l.item_id.is_some() || l.item_type != "S")
             {
                 let code = if l.item_id.is_none() { l.hs_code.clone() } else { None };
@@ -297,6 +298,17 @@ fn history(docs: &[Stored], customer: Option<Uuid>, debits: &Debits) -> Balances
         allocate(note, &mut balances, debits);
     }
     balances
+}
+
+/// What credit notes left of each invoice issued to `customer` in one VAT category: net and VAT, in its currency.
+pub(crate) fn left(docs: &[Stored], customer: Uuid, category: &str) -> HashMap<Uuid, (Decimal, Decimal)> {
+    history(docs, Some(customer), &debit_notes(docs))
+        .into_iter()
+        .map(|(id, b)| {
+            let room = |k| b.available.get(&k).copied().unwrap_or_default().max(Decimal::ZERO);
+            (id, (room(Limit::Net(category.into())), room(Limit::Tax).min(room(Limit::VatAed("S".into())))))
+        })
+        .collect()
 }
 
 /// One original margin line. Reducing the price leaves the purchase cost in place.

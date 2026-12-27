@@ -96,6 +96,10 @@ pub struct Line {
     /// commencing after 1 October 2027 (`recovery::Docs::supplies`). Nothing else reads it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub would_be_taxable: bool,
+    /// The total of many sales (or refunds) kept elsewhere: its quantity counts no goods, so a credit note of it is
+    /// limited by value only (`credits::Balance`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
@@ -2030,6 +2034,7 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
             l.rc_goods_type = None;
         }
         l.would_be_taxable &= l.tax_category == "O" && input.kind != "self_billed";
+        l.summary &= l.item_id.is_none();
         l.origin_country = l.origin_country.take().map(|c| c.trim().to_ascii_uppercase()).filter(|c| !c.is_empty());
         // A credit note takes nothing back from the stock book: the purchase stays the sale's.
         if l.tax_category != calc::MARGIN || input.kind != "invoice" || input.debit_note.is_some() {

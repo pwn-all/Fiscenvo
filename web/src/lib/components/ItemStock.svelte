@@ -127,7 +127,7 @@
 				value: mode === 'value' ? decimalInput(f.quantity) : undefined,
 				supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file, version_id: files.find((f) => f.id === file)?.version_id } : undefined,
 				unit_cost: mode === 'value' || mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
-				expense_id: mode === 'receipt' && f.expense_id ? f.expense_id : undefined,
+				expense_id: mode === 'receipt' && f.excise !== 'production' && f.expense_id ? f.expense_id : undefined,
 				reason: f.reason.trim() || undefined,
 				location_id: f.location_id || undefined,
 				excise: item.excise && mode !== 'opening' && mode !== 'move' ? f.excise || undefined : undefined,
@@ -248,7 +248,7 @@
 					{errors}
 				/>
 			{/if}
-			{#if mode === 'receipt' && expenses.length}
+			{#if mode === 'receipt' && f.excise !== 'production' && expenses.length}
 				<Field
 					id="mv-expense"
 					label={t('items.expense')}

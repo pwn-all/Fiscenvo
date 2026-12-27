@@ -1136,3 +1136,34 @@ async fn an_old_bill_can_still_be_linked_to_a_receipt() {
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of=2026-10-31"), None).await;
     assert_eq!((line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")), (d("30000"), d("0")), "{bs}");
 }
+
+/// IAS 2.33: each period is assessed anew. A sale dated back between a write-down and its reversal cuts what that
+/// reversal restores, and a later write-down is still accepted.
+#[tokio::test]
+async fn a_backdated_sale_does_not_block_later_write_downs() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "nrv").await;
+    let item = json!({ "name": "Coats", "item_type": "G", "unit_code": "H87", "price": "100", "hs_code": "300490",
+                       "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let moves = format!("{base}/items/{item}/movements");
+    let opening = json!({ "kind": "opening", "date": "2026-03-01", "quantity": "10", "unit_cost": "50" });
+    ceo.ok("POST", &moves, Some(opening)).await;
+    let value = |date: &str, amount: &str| json!({ "kind": "value", "date": date, "quantity": "0", "value": amount, "reason": "NRV" });
+    ceo.ok("POST", &moves, Some(value("2026-03-31", "-120"))).await;
+    ceo.ok("POST", &moves, Some(value("2026-04-15", "120"))).await;
+    let main = ceo.ok("GET", &format!("{base}/stock/locations"), None).await["default_location_id"].clone();
+    let cust = customer(&mut ceo, &base).await;
+    let sale =
+        draft(&mut ceo, &base, &cust, "2026-04-10", main.as_str().unwrap(), (item.as_str(), "5", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    // 5 left of the 10 carried at 380: 190, and 60 of the loss restored: 250. Then 30 off.
+    let after = ceo.ok("POST", &moves, Some(value("2026-06-30", "-30"))).await;
+    assert_eq!(num(&after["stock"]["value"]), d("220"), "{after}");
+    let (status, err) = ceo.call("POST", &moves, Some(value("2026-07-31", "31"))).await;
+    assert_eq!(
+        (status, err["fields"]["value"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_writedown")),
+        "the entry itself is still checked"
+    );
+}

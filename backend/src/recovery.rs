@@ -1992,6 +1992,7 @@ mod tests {
             project_id: None,
             asset_id: None,
             would_be_taxable: false,
+            summary: false,
             purchase_price: purchase_price.map(d),
             order_line: None,
             deposit_id: None,
