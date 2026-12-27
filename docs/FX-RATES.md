@@ -24,7 +24,7 @@ What the app does:
 
 - Tax documents (invoices, debit notes, self-billed invoices, expenses, and quotes and templates that become
   invoices) **always default to the CBUAE rate**, whatever provider the company chose for the rest. The date is
-  the date of supply (an invoice's supply date, else its issue date; an expense's date).
+  the date of supply (the supply date on the invoice or purchase, falling back to the document date).
 - A day without a publication takes **the latest publication on or before it**, up to a week back: a weekend,
   a public holiday, or today before 18:00. A day ahead takes today's (nothing is published ahead). The form
   says which day the rate is from ("CBUAE, 15 Mar 2019 (latest before 17 Mar 2019)").
@@ -33,6 +33,13 @@ What the app does:
   form then shows the CBUAE rate with a button to use it and a note that VAT needs the CBUAE rate of the date
   of supply. The app cannot tell whether a different rate is justified, so it asks, and does not refuse.
 - A credit note keeps its invoice's rate (the issue check refuses another), so it is not pre-filled.
+
+## Digital currency
+
+Digital currencies have no automatic rate or invoice currency here. Enter AED manually. Under FTA Directive
+3/2026 (14 July), select three platforms from the FTA list and keep the same three for the calendar year.
+Use the simple average of their rates at the applicable date and time of supply or receipt of consideration.
+Attach proof of all three quotes. If three quotes are unavailable, seek FTA guidance.
 
 ## Providers
 
@@ -138,7 +145,7 @@ uses a new rate.
 | Where | Rate | Recorded |
 | --- | --- | --- |
 | Invoice, debit note, self-billed invoice, quote, recurring template, won deal → document | CBUAE, date of supply (supply date, else issue date) | `fx_source` on the invoice |
-| Expense (purchase) | CBUAE, the expense's date | `fx_source` on the expense |
+| Expense (purchase) | CBUAE, supply date or else the expense date | `fx_source` on the expense |
 | Purchase order | CBUAE, its date. The bill uses its own date | `fx_source` on the bill |
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |

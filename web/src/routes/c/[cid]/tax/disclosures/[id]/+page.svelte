@@ -13,6 +13,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Account } from '#lib/ledger.ts';
 	import type { Disclosure, DisclosureRow, Filing } from '#lib/types.ts';
+	import DisclosureAssessment from '#lib/components/DisclosureAssessment.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -32,6 +33,7 @@
 	let accounts = $state<Account[]>([]);
 	let form = $state({ rows: [] as DisclosureRow[], reason: '', refund_id: '', aware_on: uaeToday(), audit_notified: false, assessment_on: '', notes: '', book_to: '7900' });
 	let submitOpen = $state(false);
+	let assessment = $state<ReturnType<typeof DisclosureAssessment>>();
 	let sub = $state({ reference: '', submitted_on: uaeToday() });
 
 	const BOXES: Record<string, string[]> = {
@@ -160,7 +162,7 @@
 		try {
 			// The version and figures this screen shows (`409 disclosure_changed` otherwise): approved as shown, submitted as
 			// approved.
-			const body = what === 'submit' ? { ...sub, revision: d?.revision } : { revision: d?.revision };
+			const body = what === 'submit' ? { ...sub, tax_assessment: assessment?.answer(), revision: d?.revision } : { revision: d?.revision };
 			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, body);
 			form = formOf(d);
 			submitOpen = false;
@@ -181,7 +183,7 @@
 
 	// The penalty as recording the submission on the day entered would book it (its rule, months and whether it is an
 	// estimate), shown before it is recorded; the latest day asked wins over a slower earlier answer.
-	let preview = $state<{ on: string; penalty: Disclosure['penalty'] } | null>(null);
+	let preview = $state<{ on: string; assessment_required: boolean; penalty: Disclosure['penalty'] } | null>(null);
 	let previewSeq = 0;
 	$effect(() => {
 		if (!submitOpen || d?.status !== 'approved') return;
@@ -190,7 +192,7 @@
 		untrack(async () => {
 			try {
 				const x = await get<Disclosure>(`/api/companies/${cid}/disclosures/${id}?submitted_on=${encodeURIComponent(on)}`);
-				if (n === previewSeq) [preview, errors] = [{ on, penalty: x.penalty }, {}];
+				if (n === previewSeq) [preview, errors] = [{ on, assessment_required: x.assessment_required, penalty: x.penalty }, {}];
 			} catch (e) {
 				if (n === previewSeq) [preview, errors] = [null, fieldErrors(e)];
 			}
@@ -430,6 +432,9 @@
 		{/if}
 		<Field min={d?.aware_on} max={d?.last_submission && d.last_submission < uaeToday() ? d.last_submission : uaeToday()} id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
 		{#if preview?.on === sub.submitted_on}
+			{#if preview.assessment_required}
+				<DisclosureAssessment bind:this={assessment} {errors} />
+			{/if}
 			<div class="stack tight" role="status">
 				<span class="label">{t('vd.penalty_on', { date: date(preview.on) })}</span>
 				<span>{@render penaltyLine(preview.penalty)}</span>

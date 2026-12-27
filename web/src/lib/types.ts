@@ -736,6 +736,7 @@ export type Dashboard = {
 };
 
 export type VatReport = {
+	internal_vat: string[];
 	from: string;
 	to: string;
 	emirate: Emirate;
@@ -1066,6 +1067,7 @@ export type Registration = {
 	supplies: string;
 	expenses: string;
 	upcoming: string;
+	upcoming_expenses: string;
 	status: 'required' | 'expected' | 'voluntary' | 'deregistration_due' | null;
 	since?: string;
 	apply_by?: string;
@@ -1158,6 +1160,7 @@ export type TaxAccount = {
 /** `company`: a Corporate Tax `losses_received` row's transferor (its line of return schedule 17.2). */
 export type DisclosureRow = { box: string; online?: boolean; amount: string; vat: string; note: string; company?: string };
 export type Disclosure = {
+	assessment_required: boolean;
 	unsupported?: boolean;
 	reporting_start?: string;
 	reporting_end?: string;

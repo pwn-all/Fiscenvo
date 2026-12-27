@@ -323,6 +323,11 @@ recorded. If removal finishes first, the purchase is refused with `422 lease_id:
 
 ### Selling a fixed asset
 
+**Total loss handed to an insurer.** Without separate consideration this transfer is outside VAT
+(FTA Directive 6/2026, 18 November). Neither the insurance compensation nor the insurer's valuation is a sale price.
+Write off the asset with no proceeds, record the payout on the bank line as `out_of_scope` and attach the loss
+and settlement evidence. Invoice only a separate sale. The insurer accounts for its own subsequent sale.
+
 A sale of a business asset is a supply (Federal Decree-Law No. 8 of 2017 Art. 5): it needs a tax invoice and
 its VAT. It is made on an invoice line that names the asset (`asset_id`, the register's id: a manual asset or
 a capitalised purchase), standard-rated, zero-rated or exempt (a residential building, bare land). **Sell on an
@@ -484,7 +489,9 @@ of 900 with a 7% municipality fee of 63 (standard-rated) and a Tourism Dirham of
 ### Deemed supplies
 
 A deemed supply (Decree-Law Art. 11, transaction flag 2, [E-INVOICING.md](E-INVOICING.md#deemed-supplies)) owes
-output VAT on what the goods or services cost (Art. 37) but is no sale: nobody pays it. Issuing books only the VAT,
+output VAT on goods at cost (Art. 37). For services use market or comparable value divided by (1 + last year's
+net profit margin, sector average if unavailable) times last year's share of direct and indirect costs bearing
+input tax (FTA Directive 5/2026, 20 July). Nobody pays the invoice. Issuing books only the VAT,
 the same on both bases, on the issue date: Dr **7900 Other expenses** (the cost of a gift or a sample), or Dr
 **3200 Owner drawings** when the recipient is the company itself (its own TIN: private use, goods held at
 deregistration) / Cr 2100. No revenue (4000), no receivable (1100): its balance is zero, so it never reaches
@@ -859,7 +866,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | DELETE | `/fx-revaluations/:id` | accountant | `204`; `409 period_locked` when its day or the next is closed |
 
 `capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
-first_use?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal?, transferred?, continues? }`.
+first_use?, first_use_year?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal?, transferred?, continues? }`.
 `input_tax` (W) and `initial_percent` (X, a whole number) default to the capitalised purchase's (X: 100 or 0 for a
 purchase used only for taxable or only for exempt supplies) and are required for a manual asset; X is also required
 for a purchase used for both. `uses.N.year` is 2 to 10 (buildings) or 5, each year once; `disposal` (`taxable`,

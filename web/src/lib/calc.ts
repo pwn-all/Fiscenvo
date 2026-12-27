@@ -79,6 +79,11 @@ export function divRound4(a: string, b: string): string {
 	return `${str.slice(0, -4)}.${str.slice(-4)}`;
 }
 
+/** Deemed goods use cost. A service, including a mixed line, needs the VAT-bearing costs calculation. */
+export function deemedPrice(type: Line['item_type'], cost: string | null | undefined, currency: string, rate?: string | null): string {
+	return type === 'G' ? catalogueCost(cost, currency, rate) : '';
+}
+
 /** The catalogue holds cost in AED, even when its selling price uses another currency. */
 export function catalogueCost(cost: string | null | undefined, currency: string, rate?: string | null): string {
 	if (!cost) return '';

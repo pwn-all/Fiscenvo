@@ -4,7 +4,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { isEdit } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
-	import { catalogueCost, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
+	import { deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
@@ -190,7 +190,7 @@
 				prices.cancel(line);
 				const item = defaults.get(line);
 				if (!item) continue;
-				if (deemed) line.unit_price = catalogueCost(item.cost, currency, rate);
+				if (deemed) line.unit_price = deemedPrice(line.item_type, item.cost, currency, rate);
 				else listPrice(line, customer_id, issue_date);
 			}
 		});
@@ -222,7 +222,7 @@
 		if (item.dims && Object.keys(item.dims).length && !Object.keys(line.dims ?? {}).length) line.dims = { ...item.dims };
 		defaults.set(line, item);
 		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
-		line.unit_price = flags[DEEMED] ? catalogueCost(item.cost, inv.currency, inv.exchange_rate) : item.currency === inv.currency ? item.price : '';
+		line.unit_price = flags[DEEMED] ? deemedPrice(line.item_type, item.cost, inv.currency, inv.exchange_rate) : item.currency === inv.currency ? item.price : '';
 		onCategory(line);
 		listPrice(line);
 	}
@@ -1050,7 +1050,9 @@
 							{/if}
 							<div class="field">
 								<label for="l{i}-type">{t('line.item_type')}</label>
-								<select id="l{i}-type" bind:value={line.item_type}>
+								<select id="l{i}-type" bind:value={line.item_type} onchange={(e) => {
+									if (flags[DEEMED] && defaults.has(line) && e.currentTarget.value !== 'G') line.unit_price = '';
+								}}>
 									{#each ITEM_TYPES as it (it)}<option value={it}>{tc('item', it)}</option>{/each}
 								</select>
 							</div>

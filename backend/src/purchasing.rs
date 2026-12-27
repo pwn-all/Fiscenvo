@@ -1336,7 +1336,7 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
     }
     data.normalize();
     // The supplier bill has its own date of supply (VAT Law Art. 69).
-    data.fx_source = crate::fx::vat_rate(st, ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    data.vat_rate(st, ctx).await?;
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second

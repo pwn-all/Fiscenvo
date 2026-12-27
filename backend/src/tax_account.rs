@@ -1135,20 +1135,13 @@ async fn refund_documents(
         return Err(AppError::not_found());
     }
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
-    let mut docs: Vec<(Decimal, crate::expenses::StoredExpense)> =
-        crate::expenses::load_range(&st, &ctx, Some(p.start), Some(p.end))
-            .await?
-            .into_iter()
-            .filter(|e| e.imported.is_none() && !e.data.credit_note)
-            .map(|e| (e.data.claimable_vat_aed(), e))
-            .filter(|(vat, _)| *vat > Decimal::ZERO)
-            .collect();
+    let mut docs = Box::pin(filings::refund_purchases(&st, &ctx, p)).await?;
     docs.sort_by_key(|d| std::cmp::Reverse(d.0));
     docs.truncate(limit);
     let rows: Vec<Vec<String>> = docs
         .iter()
         .enumerate()
-        .map(|(i, (vat, e))| {
+        .map(|(i, (vat, company, e))| {
             let t = e.data.totals();
             vec![
                 (i + 1).to_string(),
@@ -1158,12 +1151,14 @@ async fn refund_documents(
                 e.data.supplier_trn.clone().unwrap_or_default(),
                 t.net_aed.to_string(),
                 vat.to_string(),
+                company.to_string(),
             ]
         })
         .collect();
-    let header = ["#", "Date", "Tax invoice", "Supplier", "Supplier TRN", "Net (AED)", "Input tax claimed (AED)"]
-        .map(String::from)
-        .to_vec();
+    let header =
+        ["#", "Date", "Tax invoice", "Supplier", "Supplier TRN", "Net (AED)", "Input tax claimed (AED)", "Company ID"]
+            .map(String::from)
+            .to_vec();
     let notes =
         vec![format!("VAT period {} – {} · the {} purchases with the most input tax", p.start, p.end, docs.len())];
     let key = crate::return_file::key(&st.db).await?;

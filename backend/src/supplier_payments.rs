@@ -556,6 +556,7 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                     cheque: None,
                     reverse_settlement: false,
                     cash_funded: false,
+                    credited_vat: None,
                     cleared: None,
                     voucher: None,
                 };
@@ -563,12 +564,18 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                 // The credit note first: at another exchange rate its rate goes on the bill's entry, and the bill books
                 // the difference (B063, `ledger::applied_bill_fx`).
                 let mut rate = None;
+                let mut note = None;
                 for (id, mut p) in [(*credit, other), (bill, applied)] {
                     expenses::change_payments(st, &mut *tx, ctx, id, false, |e, list| {
                         if p.amount > e.open_balance() || !e.booked() {
                             return Err(batch_changed());
                         }
                         expenses::ensure_payable_on(e, day)?;
+                        if let Some(credit) = &note {
+                            p.credited_vat = e.data.credited_vat(credit, p.amount);
+                        } else {
+                            note = Some(e.data.clone());
+                        }
                         p.rate = rate.filter(|r| *r != e.data.fx());
                         rate = Some(e.data.fx());
                         list.push(p);

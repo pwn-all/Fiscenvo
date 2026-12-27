@@ -2448,6 +2448,7 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
             Some(crate::recovery::CapitalAsset {
                 id: a.id,
                 name: a.name.clone(),
+                acquired: a.acquired,
                 first_use: opt_day(&scheme.first_use).unwrap_or(a.acquired),
                 input_tax: scheme.input_tax.unwrap_or_default(),
                 purchase: purchase.map(|e| Box::new(e.data.clone())),
@@ -4819,6 +4820,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
         a.paid_from = acct::BANK.into();
     }
     (a.reversal, a.corrects, a.sale) = (None, None, None);
+    scheme_calendar(&mut a, None);
     a.prepare(st, ctx).await?;
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     ensure_scrapped(&a, None)?;
@@ -4852,8 +4854,21 @@ async fn create_asset(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Inp
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
 }
 
+/// Preserve the calendar of an existing scheme on a partial edit. New schemes use Art. 58(3).
+fn scheme_calendar(a: &mut AssetData, stored: Option<&AssetData>) {
+    if let Some(s) = &mut a.capital_scheme {
+        let prior = stored.and_then(|d| d.capital_scheme.as_ref());
+        if s.first_use_year.is_none() {
+            s.first_use_year = prior.map_or(Some(false), |c| c.first_use_year);
+        } else if s.first_use_year == Some(true) && prior.is_some_and(|c| c.first_use_year.is_none()) {
+            s.first_use_year = None;
+        }
+    }
+}
+
 /// The sale an invoice recorded stays as it is (server-only), and so do the disposal fields under it.
 fn kept_sale(a: &mut AssetData, stored: Option<&AssetData>) {
+    scheme_calendar(a, stored);
     a.sale = stored.and_then(|s| s.sale.clone());
     if a.sale.as_ref().is_some_and(|s| s.returned.is_none()) {
         (a.disposed, a.proceeds) = stored.map(|s| (s.disposed.clone(), s.proceeds)).unwrap_or_default();
@@ -5127,6 +5142,7 @@ async fn reverse_asset(
                 r.paid_from = s.data.paid_from.clone();
             }
             (r.reversal, r.corrects, r.sale) = (None, Some(id), None);
+            scheme_calendar(&mut r, None);
             r.prepare(&st, &ctx).await?;
             validate_asset(&r, &Chart::load(&st, &ctx).await?, None)?;
             // As an edit: the asset it replaces may keep its disposal; a new sale for a price is made on an invoice.

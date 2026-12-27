@@ -172,7 +172,7 @@ impl Membership {
 
     /// The days of VAT period `p` its own return reports: `p` without those its representative's reports (`theirs`);
     /// `None` when that is all of them. Joining and leaving within one period would leave two pieces: `409`.
-    pub fn own(&self, p: &filings::Period) -> AppResult<Option<filings::Period>> {
+    pub fn own(&self, p: &filings::Period, holidays: &filings::Holidays) -> AppResult<Option<filings::Period>> {
         let mut pieces = Vec::new();
         let mut from = Some(p.start);
         for (a, b) in &self.others {
@@ -190,7 +190,11 @@ impl Membership {
         }
         match pieces[..] {
             [] => Ok(None),
-            [(start, end)] => Ok(Some(filings::Period { start, end, due: p.due })),
+            [(start, end)] => Ok(Some(filings::Period {
+                start,
+                end,
+                due: if end == p.end { p.due } else { filings::vat_due(holidays, end) },
+            })),
             _ => Err(AppError::conflict(
                 "vat_group_membership_changed",
                 "This company joined and left the VAT group within one VAT period: its return is not modelled",
@@ -215,7 +219,7 @@ impl Membership {
 // shortcut: a restored company registered in another VAT group from the day after its old group's last filed day is one
 // run (the year end between, Art. 55(4)(b)-(c), is not made: both years are a group's, washed up by neither its own
 // returns nor books); a year end entered by hand (Settings → Tax) makes it, until a group's identity is kept per run.
-fn runs(mut days: Vec<(Date, Date)>) -> Vec<(Date, Date)> {
+pub(crate) fn runs(mut days: Vec<(Date, Date)>) -> Vec<(Date, Date)> {
     days.sort();
     let mut out: Vec<(Date, Date)> = Vec::new();
     for (a, b) in days {
@@ -710,7 +714,7 @@ mod tests {
             group_id: Uuid::nil(),
             members: vec![member(rep, "2026-04-01", None), member(east, joined, left)],
         };
-        let own = |m: &Membership| m.own(&q3).map(|p| p.map(|p| (p.start, p.end)));
+        let own = |m: &Membership| m.own(&q3, &filings::Holidays::default()).map(|p| p.map(|p| (p.start, p.end)));
         let ends = |m: &Membership| m.year_ends().into_iter().map(|y| (y.date, y.reason)).collect::<Vec<_>>();
         let cut = |d: &str, r: &str| (d.to_string(), r.to_string());
         // East left on 15 August, a day the FTA set: the group's return reported Q2 and 1 July to 15 August for it.

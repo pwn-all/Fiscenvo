@@ -2032,7 +2032,10 @@ for a UAE business. One item per distinct product or service; skip totals, taxes
 Prices exclude VAT; when a price is shown including 5% VAT, divide by 1.05. When the source is a supplier invoice or a cost \
 list, put what the business pays in 'cost' and leave 'price' null unless a selling price is given. \
 tax_category: S (standard 5%) for almost all goods and services in the UAE; Z (zero-rated) only for exports, international \
-transport, certain education, healthcare and investment precious metals; E (exempt) only for bare land, residential leases, \
+transport, certain education, healthcare and investment precious metals. From 1 October 2026, for standalone medical products \
+use Z only with an Emirates Drug Establishment import permit or marketing approval (including conditional, emergency use \
+or exclusive approval). Use S for cosmetics, nutritional supplements and products with no medical effect. \
+If evidence is missing, flag for review in notes. E (exempt) only for bare land, residential leases, \
 local passenger transport and certain financial services; O (out of scope) for things outside UAE VAT; AE (domestic reverse \
 charge) only for gold, diamonds, mobile phones, tablets, computers, crude oil and electronic devices sold to a VAT-registered \
 reseller. Never invent an HS code or a price you cannot read: use null and lower the confidence.";
@@ -3239,6 +3242,11 @@ mod tests {
         let fields: Vec<String> = bad.errors().into_iter().map(|e| e.0).collect();
         assert_eq!(fields, vec!["name", "hs_code", "track_stock"]);
 
+        assert!(SUGGEST_SYSTEM.contains("1 October 2026"));
+        assert!(
+            SUGGEST_SYSTEM.contains("Z only with an Emirates Drug Establishment import permit or marketing approval")
+        );
+        assert!(SUGGEST_SYSTEM.contains("Use S for cosmetics, nutritional supplements"));
         let raw = json!({ "items": [
             { "name": "MacBook Pro 14", "description": null, "sku": "MBP14", "item_type": "g", "unit_code": "H87", "price": "8,999.00",
               "currency": "aed", "tax_category": "S", "hs_code": "8471.30.00", "cost": null, "confidence": "high" },

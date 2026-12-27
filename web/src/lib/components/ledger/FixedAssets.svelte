@@ -75,7 +75,7 @@
 	});
 
 	// Add / edit ------------------------------------------------------------------------------
-	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; dims: Record<string, string>; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string; transferred: string; continues: string };
+	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; dims: Record<string, string>; cas: boolean; building: boolean; first_use: string; first_use_year: boolean; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string; transferred: string; continues: string };
 	let open = $state(false);
 	let editing = $state<FixedAsset | null>(null);
 	let f = $state<Form>(blank());
@@ -85,7 +85,7 @@
 		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '', dims: {}, ...scheme(null) };
 	}
 	function scheme(c: CapitalScheme | null | undefined) {
-		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '', transferred: c?.transferred ?? '', continues: c?.continues ? String(c.continues) : '' };
+		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', first_use_year: c?.first_use_year ?? !!c, input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '', transferred: c?.transferred ?? '', continues: c?.continues ? String(c.continues) : '' };
 	}
 	let correcting = $state(false);
 	const frozen = $derived(adjusting && !!editing && !correcting);
@@ -143,6 +143,7 @@
 				? {
 						building: f.building,
 						first_use: f.first_use || null,
+						first_use_year: f.first_use_year,
 						input_tax: f.input_tax || null,
 						initial_percent: f.initial_percent || null,
 						uses: f.uses.filter((u) => u.year <= intervals),
@@ -320,6 +321,9 @@
 			<label class="check"><input type="checkbox" bind:checked={f.cas} /><span>{t('vr.cas.on')}</span></label>
 			{#if f.cas}
 				<p class="small muted">{t('vr.cas.how')}</p>
+				{#if !f.continues}
+					<label class="check"><input type="checkbox" bind:checked={f.first_use_year} /><span>{t('vr.cas.first_use_year')}</span></label>
+				{/if}
 				<label class="check"><input type="checkbox" bind:checked={f.building} /><span>{t('vr.cas.building')}</span></label>
 				<div class="grid c2">
 					<Field id="fa-first-use" label={t('vr.cas.first_use')} type="date" bind:value={f.first_use} optional hint={t('vr.cas.first_use_hint')} error={errors['capital_scheme.first_use']} />

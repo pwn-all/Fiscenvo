@@ -722,6 +722,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
             by: None,
             cheque: None,
             reverse_settlement: false,
+            credited_vat: None,
             cleared: None,
             voucher: None,
             ..p.clone()
@@ -730,7 +731,11 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
     d.payments = Some(kept);
     d.plan_as_bill(crate::invoices::today());
     let single_date = restore && d.supply_date.is_none();
+    let credit_on_receipt = d.credit_on_receipt;
     d.normalize();
+    if restore {
+        d.credit_on_receipt = credit_on_receipt;
+    }
     // Before purchases had a separate liability date, their VAT was posted
     // on the claim date. A document merge must not split that historical entry.
     if single_date {

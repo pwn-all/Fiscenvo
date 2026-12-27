@@ -256,8 +256,14 @@ declaration included, is recorded after issue ([TAX-FILING.md](TAX-FILING.md#exp
 ## Deemed supplies
 
 A deemed supply (Federal Decree-Law 8/2017 Art. 11: goods or services given away, put to private use, or still
-held when the registration is cancelled) is invoiced with flag 2 (*Deemed supply* in the editor), valued at cost
-(Art. 37; picking a catalogue item fills in its cost). MoF guidelines §10.4 scenario 2:
+held when the registration is cancelled) is invoiced with flag 2 (*Deemed supply* in the editor). Goods use cost
+(Art. 37). For services use direct and indirect costs bearing input tax (FTA Directive 5/2026, 20 July).
+Divide the open market value or comparable service value by (1 + net profit margin from last year's accounts,
+or the sector average if unavailable), then multiply by last year's share of costs bearing input tax.
+AED 10,000 ÷ 1.25 × 60% gives AED 4,800 and AED 240 VAT at 5%. Only goods receive the catalogue cost.
+Keep the calculation in Files.
+
+MoF guidelines §10.4 scenario 2:
 
 - the buyer endpoint is always `0235:9900000097`, whatever the recipient's own endpoint: the e-invoice is reported
   to the FTA only;

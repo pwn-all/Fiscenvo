@@ -32,6 +32,59 @@ fn document(supplier: &str, trn: Option<&str>, country: &str, number: &str, date
     e
 }
 
+#[tokio::test]
+async fn credit_cancels_the_taxable_part_of_an_unpaid_bill() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let now = today();
+    let old = (now - time::Duration::days(240)).to_string();
+    let day = now.to_string();
+    let first = now.replace_day(1).unwrap();
+    let last = first.replace_day(first.month().length(first.year())).unwrap();
+    u.put(
+        &format!("{base}/tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":first.to_string(),"ct_year_end_month":12}),
+    )
+    .await;
+    let path = format!("{base}/expenses");
+    let bill = u
+        .post(
+            &path,
+            document(
+                "Gulf",
+                Some(TRN_GULF),
+                "AE",
+                "G1",
+                &old,
+                json!({"due_date":old,
+        "lines":[line("Work","1000","50","standard",json!({})),line("Transport","1050","0","zero",json!({}))]}),
+            ),
+        )
+        .await;
+    let note = u
+        .post(
+            &path,
+            document(
+                "Gulf",
+                Some(TRN_GULF),
+                "AE",
+                "CN1",
+                &day,
+                json!({"due_date":day,
+        "credit_note":true,"original_document":"G1","net_amount":"1000","vat_amount":"50"}),
+            ),
+        )
+        .await;
+    let applied = u.post(&format!("{path}/{}/apply-credit", id(&bill)), json!({"credit_note_id":id(&note)})).await;
+    assert_eq!(d(&applied["open_balance"]), dec("1050"));
+    let tb = check_books(u, &base, &day, "only zero-rated outstanding", Expect::default()).await;
+    assert_eq!(tb.get("1310"), Decimal::ZERO);
+    assert_eq!(tb.get("1300"), Decimal::ZERO);
+    let ret = check_vat(u, &base, &first.to_string(), &last.to_string(), "credited").await;
+    assert_eq!(vat_box(&ret, "9"), (dec("-1000"), dec("-50"), dec("50")));
+}
+
 async fn opening_bill(u: &mut User, base: &str, cut: &str) -> Value {
     u.post(
         &format!("{base}/ledger/journals"),

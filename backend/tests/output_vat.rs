@@ -919,6 +919,8 @@ async fn relief_uses_the_tax_left_after_a_mixed_sale_credit() {
     note["lines"] = json!([standard]);
     b.ok("PUT", &path, Some(note)).await;
     b.ok("POST", &format!("{path}/issue"), None).await;
+    let notice = b.ok("POST", &format!("{base}/invoices/{sale}/bad-debt-notice"), Some(json!({"amount":"1000"}))).await;
+    assert_eq!(notice["vat_aed"], "0.00");
     let off = b
         .ok(
             "POST",
@@ -951,6 +953,25 @@ async fn unapplied_multi_invoice_credit_keeps_the_secondary_supply_credited() {
         .call("POST", &format!("{sale}/write-offs"), Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})))
         .await;
     assert_eq!(field(&off, "amount").as_deref(), Some("credited"));
+}
+
+#[tokio::test]
+async fn credit_cannot_mix_reporting_emirates() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]));
+    body["emirate"] = json!("DXB");
+    let a = id(&issued(&mut b, &base, body.clone()).await);
+    body["emirate"] = json!("AUH");
+    let second = id(&issued(&mut b, &base, body).await);
+    let mut note = b.ok("POST", &format!("{base}/invoices/{a}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-04-02");
+    note["credit_note"]["references"] = json!([{"invoice_id":second}]);
+    note["lines"][0]["unit_price"] = json!("2000");
+    b.ok("PUT", &path, Some(note)).await;
+    let res = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(field(&res, "credit_note.references.0.invoice_id").as_deref(), Some("credit_location"));
 }
 
 #[tokio::test]

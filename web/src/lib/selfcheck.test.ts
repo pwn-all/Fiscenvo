@@ -2487,7 +2487,7 @@ test('ageing buckets and open items from a spreadsheet', () => {
 });
 
 import { DIRHAM, withDirham } from './dirham.ts';
-import { catalogueCost, printedPrice, retentionParts } from './calc.ts';
+import { catalogueCost, deemedPrice, printedPrice, retentionParts } from './calc.ts';
 
 test('printed unit prices keep up to four decimals and amounts keep two', () => {
 	assert.equal(printedPrice('0.0040'), '0.004');
@@ -2497,6 +2497,12 @@ test('printed unit prices keep up to four decimals and amounts keep two', () => 
 	assert.ok(withDirham(0.004, 'en-AE', 4).includes('0.004'));
 	assert.ok(withDirham(40, 'en-AE', 4).includes('40.00'));
 	assert.ok(withDirham(0.004, 'en-AE').includes('0.00'));
+});
+
+test('deemed services need a separate valuation even when the catalogue has a cost', () => {
+	assert.equal(deemedPrice('S', '8000', 'AED'), '');
+	assert.equal(deemedPrice('B', '8000', 'AED'), '');
+	assert.equal(deemedPrice('G', '367.25', 'USD', '3.6725'), '100.0000');
 });
 
 test('purchase and deemed supply costs are converted from AED at the document rate', () => {

@@ -824,6 +824,30 @@ async fn download(b: &Browser, path: &str) -> Vec<u8> {
     axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()
 }
 
+#[tokio::test]
+async fn refund_support_ranks_recovered_tax() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    for (number, net, vat, usage) in [
+        ("NO-VAT", "160000", "8000", "exempt"),
+        ("DIRECT", "40000", "2000", "taxable"),
+        ("MIXED", "100000", "5000", "residual"),
+    ] {
+        let mut d = expense("2026-02-10", "Office Mart", Some("100111222333003"), Some(number));
+        d["attribution"] = json!(usage);
+        d["net_amount"] = json!(net);
+        d["vat_amount"] = json!(vat);
+        b.ok("POST", &format!("{base}/expenses"), Some(d)).await;
+    }
+    let path = format!("{base}/filings/vat/2026-01-01/refund-documents?format=csv");
+    let csv = String::from_utf8(download(&b, &path).await).unwrap();
+    assert!(!csv.contains("NO-VAT"));
+    assert!(csv.find("DIRECT").unwrap() < csv.find("MIXED").unwrap());
+    assert!(csv.lines().any(|l| l.contains("MIXED") && l.contains("1000.00")), "{csv}");
+    let top = String::from_utf8(download(&b, &format!("{path}&limit=1")).await).unwrap();
+    assert!(top.contains("DIRECT") && top.contains("2000.00") && !top.contains("MIXED"));
+}
+
 /// Every VAT return file is sealed (RD section 5): the check tells an exported file from an edited one, the XML
 /// is the VAT 201 return, and the vendor's FTA registration number is in every file once it is set.
 #[tokio::test]
@@ -2581,6 +2605,36 @@ async fn voluntary_disclosures_from_the_filed_return() {
     assert_eq!(b.ok("GET", &format!("{theirs}/disclosures"), None).await, json!([]));
 }
 
+#[tokio::test]
+async fn disclosure_respects_assessed_payable_from_10_november() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "100000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let body = json!({"rows":[{"box":"1b","amount":"-2000","vat":"-100"}],
+                      "reason":"Credit note omitted","aware_on":"2026-11-09"});
+    let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+    let path = format!("{base}/disclosures/{}", id(&vd));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    for (day, required) in [("09", false), ("10", true)] {
+        let view = b.ok("GET", &format!("{path}?submitted_on=2026-11-{day}"), None).await;
+        assert_eq!(view["assessment_required"], required);
+    }
+    let submit = format!("{path}/submit");
+    let mut req = json!({"reference":"VD-A","submitted_on":"2026-11-10"});
+    for (answer, field, error) in [
+        (Value::Null, "tax_assessment", "required"),
+        (json!({"issued":true}), "assessed_payable", "required"),
+        (json!({"issued":true,"payable":"4900.01"}), "assessed_payable", "assessment_review"),
+    ] {
+        req["tax_assessment"] = answer;
+        assert_eq!(refused(b.call("POST", &submit, Some(req.clone())).await, field).1.as_deref(), Some(error));
+    }
+    req["tax_assessment"] = json!({"issued":true,"payable":"4900.00"});
+    let recorded = b.ok("POST", &submit, Some(req)).await;
+    assert_eq!(recorded["after"]["payable"], "4900.00");
+    assert_eq!(recorded["tax_assessment"]["payable"], "4900.00");
+}
+
 /// A disclosure in the taxpayer's favour (optional, Decision 8/2024): what it checks, the lists and the record, an
 /// approved disclosure changed goes back to draft, one that changes nothing is refused, a submitted one stays; its
 /// refund side posts the payable account against the account named and is an FTA credit; a later one that owes tax is
@@ -3013,6 +3067,12 @@ async fn expected_registration_and_deregistration_are_noticed() {
     b.ok("POST", &format!("{unreg}/automation/run"), None).await;
     let mail = common::wait_mail(&inbox, "the next 30 days passing AED 375,000").await;
     assert!(mail.contains(&by), "{mail}");
+
+    let (small, buyer) = company(&mut b, false).await;
+    b.ok("POST", &format!("{small}/invoices"), Some(sale(&buyer, &soon, "200000", "O"))).await;
+    let forecast = b.ok("GET", &format!("{small}/filings"), None).await;
+    assert_eq!(forecast["registration"]["status"], "voluntary");
+    assert_eq!(forecast["registration"]["upcoming"], "200000.00");
 
     // Registered, one sale of 1,000 fourteen months ago and nothing since: deregistration due.
     let (reg, walk_in) = company(&mut b, true).await;

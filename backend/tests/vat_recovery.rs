@@ -1509,6 +1509,24 @@ fn check_refs(filing: &Value, code: &str) -> Option<(String, Vec<String>)> {
 }
 
 #[tokio::test]
+async fn supplier_notice_runs_from_supply() {
+    let Some((mut b, base)) = setup().await else { return };
+    let id = post(
+        &mut b,
+        &base,
+        purchase("2026-04-05", "1000", "50", "taxable", json!({"supply_date":"2026-03-25","due_date":"2026-04-30"})),
+    )
+    .await;
+    let path = format!("{base}/expenses/{id}/bad-debt-notice");
+    let early = b.call("POST", &path, Some(json!({"date":"2026-09-25","amount":"1050"}))).await;
+    assert_eq!(early.1["fields"]["date"], "too_early");
+    b.ok("POST", &path, Some(json!({"date":"2026-09-30","amount":"1050"}))).await;
+    let q = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&q, "9").2, "-50");
+    assert_eq!(balance(&mut b, &base, "1310", "2026-09-30").await, dec("50"));
+}
+
+#[tokio::test]
 async fn a_filed_month_counts_equal_bill_payments_separately() {
     let Some((mut b, base)) = setup().await else { return };
     let extra = json!({ "document_number": "U-0", "due_date": "2027-03-31", "treatment": "zero" });
@@ -2216,6 +2234,43 @@ async fn import_vat_includes_excise_without_increasing_the_supplier_bill() {
 }
 
 #[tokio::test]
+async fn reverse_charge_credit_adjusts_both_sides_on_receipt() {
+    let Some((mut b, base)) = setup().await else { return };
+    post(
+        &mut b,
+        &base,
+        purchase("2026-03-15", "10000", "500", "taxable", json!({"document_number":"R1","treatment":"reverse_charge"})),
+    )
+    .await;
+    approve_and_file(&mut b, &base, "2026-01-01").await;
+    let q1 = format!("{base}/filings/vat/2026-01-01");
+    let before = b.ok("GET", &q1, None).await;
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2026-04-02",
+            "2000",
+            "100",
+            "taxable",
+            json!({"credit_note":true,"original_document":"R1","document_number":"RC1",
+            "supply_date":"2026-03-15","treatment":"reverse_charge"}),
+        ),
+    )
+    .await;
+    assert_eq!(b.ok("GET", &q1, None).await["vat"], before["vat"]);
+    let q = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    for id in ["3", "10"] {
+        let row = vat_box(&q, id);
+        assert_eq!((row.0.as_str(), row.1.as_str()), ("-2000", "-100"));
+    }
+    assert_eq!(q["vat_accounts"]["ok"], true);
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(n(&faf["reverse_charge"]["listed"]), "-100");
+    assert_eq!(faf["ok"], true);
+}
+
+#[tokio::test]
 async fn reverse_charge_is_due_before_deferred_input_recovery() {
     let Some((mut b, base)) = setup().await else { return };
     let goods = import("2026-03-31", "10000", "500", "reverse_charge", "IMP-1", json!({"vat_date": "2026-04-01"}));
@@ -2475,6 +2530,36 @@ async fn released_residual_input_enters_the_years_wash_up() {
 }
 
 #[tokio::test]
+async fn capital_year_one_follows_acquisition_unless_first_use_applies() {
+    let Some((mut b, base)) = setup().await else { return };
+    let asset = post(
+        &mut b,
+        &base,
+        purchase(
+            "2026-03-20",
+            "6000000",
+            "300000",
+            "taxable",
+            json!({"capitalize":true,"useful_life_months":120,"description":"Machine"}),
+        ),
+    )
+    .await;
+    let path = format!("{base}/ledger/fixed-assets/{asset}");
+    let mut scheme = json!({"capital_scheme":{"first_use":"2026-04-01","uses":[{"year":3,"attribution":"exempt"}]}});
+    b.ok("PUT", &path, Some(scheme.clone())).await;
+    let ret = format!("{base}/filings/vat/2028-04-01");
+    let q = b.ok("GET", &ret, None).await;
+    assert_eq!(q["vat"]["recovery"]["capital_assets"][0]["year"], 3);
+    assert_eq!(vat_box(&q, "9").2, "-60000");
+    assert_eq!(n(&q["vat_accounts"]["input"]["books"]), "-60000");
+    scheme["capital_scheme"]["first_use_year"] = json!(true);
+    b.ok("PUT", &path, Some(scheme)).await;
+    let q = b.ok("GET", &ret, None).await;
+    assert_eq!(q["vat"]["recovery"]["capital_assets"][0]["year"], 2);
+    assert_eq!(vat_box(&q, "9").2, "0");
+}
+
+#[tokio::test]
 async fn asset_scheme_uses_the_recovery_of_all_purchase_lines() {
     let Some((mut b, base)) = setup().await else { return };
     let part = |attribution: &str| {
@@ -2668,4 +2753,33 @@ async fn paying_an_old_bill_in_cash_can_trigger_the_aggregate_review() {
     assert_eq!(first["vat"], filed["vat"]);
     assert!(check_refs(&first, check).is_none());
     assert!(check_refs(&ret(&mut b, "2027-07-01").await, check).is_none());
+}
+
+#[tokio::test]
+async fn late_cash_invoice_triggers_aggregate_review() {
+    let Some((mut b, base)) = setup().await else { return };
+    for n in 1..=10 {
+        let cash = purchase(
+            "2027-03-31",
+            "100000",
+            "5000",
+            "taxable",
+            json!({"document_number":format!("C-{n}"),"payment_method":"cash",
+                   "supplier_name":format!("Supplier {n}"),"supplier_trn":null}),
+        );
+        post(&mut b, &base, cash).await;
+    }
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    let late = purchase(
+        "2027-04-02",
+        "50000",
+        "2500",
+        "taxable",
+        json!({"document_number":"Late","payment_method":"cash","supply_date":"2027-03-25",
+               "supplier_name":"Workshop","supplier_trn":null}),
+    );
+    let bill = post(&mut b, &base, late).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    assert_eq!(check_refs(&q2, "input_tax_cash_over_aggregate"), Some(("error".into(), vec![bill])));
+    assert!(q2["checklist"].as_array().unwrap().iter().any(|i| i["item"] == "cash_aggregate_reviewed"));
 }

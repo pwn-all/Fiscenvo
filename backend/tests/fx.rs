@@ -176,6 +176,31 @@ async fn exchange_rates() {
     assert_eq!(exp["exchange_rate"], "3.976719", "{exp}");
     assert_eq!(exp["fx_source"], json!({ "provider": "cbuae", "date": "2019-03-15" }), "Sunday: Friday's publication");
 
+    // A domestic purchase uses the supply's rate even when recovery belongs to the next quarter.
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES
+        ('cbuae','2019-03-28','EUR','AED',4), ('cbuae','2019-04-02','EUR','AED',4.1)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2019-01-01","ct_year_end_month":12});
+    owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let domestic = json!({"date":"2019-04-02","supply_date":"2019-03-28","supplier_name":"Gulf",
+        "supplier_country":"AE","supplier_trn":"100222333444003","description":"Office supplies",
+        "category":"office","currency":"EUR","net_amount":"10000","vat_amount":"500",
+        "treatment":"standard","recoverable_percent":"100","document_number":"G-44"});
+    let bill = owner.ok("POST", &format!("{base}/expenses"), Some(domestic)).await;
+    assert_eq!(bill["exchange_rate"], "4");
+    assert_eq!(bill["fx_source"]["date"], "2019-03-28");
+    let ret = owner.ok("GET", &format!("{base}/filings/vat/2019-04-01"), None).await;
+    let nine = ret["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap();
+    assert_eq!(nine["amount"], "40000.00");
+    assert_eq!(nine["vat"], "2000.00");
+    assert_eq!(ret["vat_accounts"]["input"]["books"], "2000.00");
+    let faf = owner.ok("GET", &format!("{base}/faf/check?from=2019-04-01&to=2019-06-30"), None).await;
+    assert_eq!(faf["purchases"]["vat"], "2000.00");
+
     // Generated tax documents use the publication for the new supply (VAT Law Art. 69).
     let mut template = invoice(Some("4"));
     template["currency"] = json!("EUR");
@@ -189,7 +214,7 @@ async fn exchange_rates() {
     let bills = format!("{base}/recurring-bills");
     let bill = owner.ok("POST", &bills, Some(json!({
         "frequency":"monthly","start_date":"2019-03-17","max_runs":1,"book":true,
-        "bill":{"supplier_name":"Gulf Paper","supplier_trn":"100222333444003","description":"Paper",
+        "bill":{"supply_date":"2019-03-13","supplier_name":"Gulf Paper","supplier_trn":"100222333444003","description":"Paper",
         "category":"office","currency":"EUR","exchange_rate":"4","net_amount":"1000","vat_amount":"50","treatment":"standard"}
     }))).await;
     owner.ok("POST", &format!("{base}/automation/run"), None).await;
@@ -203,6 +228,7 @@ async fn exchange_rates() {
     };
     let issued = generated(&mut owner, &recurring, &sale, "invoices").await;
     let booked = generated(&mut owner, &bills, &bill, "expenses").await;
+    assert!(booked["supply_date"].is_null(), "a recurring bill has its own date of supply");
     let paused = detail(&mut owner, &recurring, &missing).await;
     let po = owner
         .ok(
