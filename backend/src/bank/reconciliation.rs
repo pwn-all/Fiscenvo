@@ -14,7 +14,7 @@ use sqlx::Row;
 use time::Date;
 use uuid::Uuid;
 
-use super::{AED, Tx, load_account, load_txs};
+use super::{AED, Tx, load_account, load_txs, opens};
 use crate::AppState;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
