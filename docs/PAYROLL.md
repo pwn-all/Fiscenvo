@@ -370,15 +370,20 @@ in English and Arabic together (no language choice).
 
 **Leave salary provision** (IAS 19.13–16, accumulating paid absences): when a regular run is approved, each line keeps
 the unused annual leave Attendance counts at the month end ([ATTENDANCE.md](ATTENDANCE.md#leave); leave approved for a
-later month is still unused then), less what the run encashes, and its value at a day's basic salary (default: what is owed for it at the end of the service, Decree-Law
+later month is still unused then, and unpaid days typed on the runs, this one included, earn none), less what the run encashes, and its value at a day's basic salary (default: what is owed for it at the end of the service, Decree-Law
 33/2021 Art. 29(9)) or full salary (**WPS settings → Leave salary provision valued at**). The approval re-measures
 2330 Leave salary provision to that value against 6330 Leave salary, as the gratuity provision is. A company that keeps
 no leave in Attendance has no leave provision. Example: basic AED 6,000 and 10 unused days at the month end: 2330 =
 2,000; 5 days taken the next month: re-measured to the new balance.
 
+The provision counts leave from the first month of service, two days for each completed month (Art. 29(1)(b)), though the
+balance shows none before six months: the obligation arises as the work is done, also while it cannot be taken yet
+(IAS 19.13(a), 19.15). Joined 1 July on 10,000: 10 days, 3,333.33, at 30 November. The salary slip shows a balance once
+the six months are over; a settlement within them releases the provision unless leave days are entered.
+
 **Leave encashment.** By agreement, unused leave is paid in cash during the service at the wage of the time (Executive
 Regulation, Cabinet Resolution No. 1 of 2022, Art. 19(1)): a draft line's **Leave encashed (days)** pays days × (basic
-+ fixed allowances) / 30 with the run (`lines[].leave_encashment_days`), on the contract's pay on an imported run too. More than Attendance's balance is refused
++ fixed allowances) / 30 (a [part-time](#part-time-and-temporary-work) worker's at the full-time wage) with the run (`lines[].leave_encashment_days`), on the contract's pay on an imported run too. More than Attendance's balance is refused
 (`422 …leave_encashment_days: exceeds_leave_balance`), when the line is saved and again at approval (leave booked in
 between lowers the balance). Once the run is approved, the days leave the balance
 (Attendance shows them as `encashed`, the runs are their history) and the payment comes out of 2330.
@@ -403,18 +408,25 @@ lists each employee's `leave_days`, `leave_provision` and `ticket_provision` wit
 
 The employee's **contracted hours a week** (`hours_per_week`) against the company's full-time week (**WPS settings →
 Full-time hours a week**, default 48, the Labour Law's maximum, Art. 17(1)) give the share of a part-time worker:
-- end-of-service gratuity: that share of the full-time gratuity (Executive Regulation Art. 30(1)): 20 of 40 hours,
-  3 years, basic 8,000: 8,400, half of 16,800;
+- end-of-service gratuity: that share of "the value of the end of service pay under a full-time employment contract"
+  (Executive Regulation Art. 30(1)). The basic salary on the employee is what is paid for the contracted hours, already
+  that share of a full-time salary, so the gratuity on it is the worker's share and nothing more comes off: 20 of 40
+  hours on 4,000, half of 8,000, give 8,400 for 3 years, half of a full-timer's 16,800. Do not enter the full-time salary
+  for a part-time worker: the runs would pay it;
 - annual leave: that share of the 30 days, part of a day counted as a day, never below five days a year (Art. 18):
-  15 days a year at 20 of 40 hours ([ATTENDANCE.md](ATTENDANCE.md#leave)).
+  15 days a year at 20 of 40 hours ([ATTENDANCE.md](ATTENDANCE.md#leave)). These are days of up to 8 hours (Art. 18(2)):
+  paid in cash (settlement, encashment, the leave salary provision), each is worth a full-time day, the salary paid
+  × full-time hours / contracted hours / 30. A year's 15 days on 4,000 are 15 × 8,000 / 30 = 4,000, half of a
+  full-timer's 8,000. Leave taken uses whole days of the balance, also when the worker's day is shorter: correct the
+  balance with the adjustment in Time where the contract counts hours.
 
 A **temporary contract of less than a year** (People: contract type temporary, contract end under a year after the
 joining date) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. The service
 actually given decides: a worker kept on past the contract end (a later end date, or still employed) who reaches a
 year earns gratuity (Art. 51(1)), and the final settlement always judges by its last day. Each run line
 keeps the share and the temporary flag it was made with, so a later change moves no booked month. **Not modelled:**
-a worker who moved between full and part time: the share of their hours as they are now applies to their whole
-service (the provision is re-measured in the month the hours change).
+a worker who moved between full and part time: the salary and hours as they are now apply to their whole
+service (the provision is re-measured in the month they change).
 
 ## End-of-service savings schemes
 
@@ -426,8 +438,10 @@ An employee's **end-of-service scheme** (`eos: { scheme, from, basic? }`) replac
 
 Each month in the scheme the run line carries the contribution: 5.83% of the basic salary for the days in the scheme
 during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6); the month
-the fifth year ends in pays 5.83% for its days before the fifth anniversary and 8.33% from it (the line's rate is what
-they average). A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
+the fifth year ends in pays each rate for its own days (the line's rate is what they average). DIFC applies the lower
+rate "up to and including the day of the five (5) year anniversary" (Employment Law Art. 66(8)(c)(ii)): joined 16 November
+2021, basic 20,000, November 2026 is 16 days at 5.83% and 14 at 8.33%, 1,399.33. Resolution 96/2023 has no such words, so
+the savings scheme changes on the anniversary: 15 and 15 days, 1,416.00. A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
 the last month, DIFC Employment Law Art. 66(7)). For DEWS the basic salary counts as at least half the monthly pay
 (Art. 66(8)(b)): 30,000 of which 10,000 basic is 15,000 × 5.83% = 874.50. DEWS contributions are due by the 21st of the
 next month (Art. 66(17)). Approval
@@ -439,7 +453,14 @@ contributions download as CSV (`GET /payroll/runs/:id/scheme-contributions`: sch
 rate, basic, contribution). Example (DIFC): joined 1 January 2018, DEWS from 1 February 2020: the gratuity counts the
 service to 31 January 2020 on the final basic; contributions are 5.83% until December 2022 and 8.33% from January 2023.
 
-**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap; the top-up into
+**Less than a year before the scheme.** The gratuity of the time before the scheme is due once the whole service, scheme
+included, reaches a year: DIFC Employment Law Art. 66(1) gives it to whoever completes a year "before or after the
+Qualifying Scheme Commencement Date"; Decree-Law 33/2021 Art. 51(2)–(3) asks for a year of continuous service with the
+employer, and Resolution 96/2023 Art. 5(3) for the gratuity "before implementing the alternative scheme", paid when the
+employment ends. Joined 1 February 2025, enrolled 1 January 2026, left 30 November 2026, basic 10,000: 334 days,
+7,000 × 334 / 365 = 6,405.48. A pension that takes over within the first year is treated alike (Art. 51(2)–(3)).
+
+**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365) and its 50% basic floor (Art. 66(3)); the top-up into
 a scheme for a UAE or GCC national whose employer pension contribution is AED 1,000 a month or more below what the scheme
 would cost (Art. 65(3)).
 
@@ -710,12 +731,17 @@ Federal Decree-Law No. 33 of 2021, Article 51, as implemented:
 - **Rate.** 21 days' wage for each of the first five years of service, and 30 days' wage for each
   further year.
 - **Part-years** count pro rata: years = days of service / 365.
-- **Minimum service.** Nothing is due before one year of continuous service.
+- **Minimum service.** Nothing is due before one year of continuous service with the employer (Art. 51(2)–(3)). The time
+  in a [savings scheme](#end-of-service-savings-schemes) or insured by a pension counts towards the year, not towards the
+  amount.
 - **Unpaid leave** is not counted as service. Unpaid leave days come from approved and paid runs. Once a pension or a
   savings scheme covers the employee, a day dated by a timesheet still counts when it fell before the cover, whichever run
-  takes the timesheet: a year's service less an unpaid December day is 364 days, below the one-year minimum, also when
+  takes the timesheet: a scheme from January after a year's service less an unpaid December day freezes 364 days, also when
   January's run records it.
-- **Cap.** The total is capped at two years' wage (24 × monthly basic).
+- **Cap.** The total does not exceed two years' wage (Art. 51(6)). Article 1 defines the wage as the basic wage with the cash
+  allowances and benefits in kind, and names the basic wage apart, which paragraphs (2) and (5) use for the amount. So the cap
+  is 24 × (basic + fixed allowances): on a basic of 10,000 and allowances of 5,000 it is 360,000. The settlement, the provision
+  and the report apply it alike. DIFC caps at two times the annual wage (Employment Law Art. 66(2)).
 - **UAE nationals** are covered by the pension scheme instead. They are shown as "Pension" and have
   no gratuity; so are employees with a [pension](#pensions) for the time it insures them. A contract that promises both
   keeps it (`Pension.gratuity`).
@@ -728,7 +754,8 @@ the last basic wage, so after a pay cut the provision falls: the excess is relea
 
 Approval freezes the joining, leaving and pension coverage dates used by that run. Older approvals
 retain the service dates in force before the first subsequent edit. A correction in People or Payroll
-affects the live entitlement estimate immediately. The next open run posts the resulting difference.
+affects the live entitlement estimate immediately. The next open run posts the resulting difference. Approved runs keep
+the provision they booked for part-time workers and at the cap; the next approved run re-measures it.
 The as-of report shows the provision actually held in 2300 from approved runs through that date.
 
 A final settlement releases gratuity, leave and ticket provisions held on its posting date. A later

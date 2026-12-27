@@ -551,12 +551,15 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 7. **Leave salary and air tickets**: with leave kept in **Time**, each approved run measures the unused leave and
    books the leave salary provision; a contractual air ticket (on the employee) accrues monthly. In a draft run,
    open an employee's line to pay **Leave encashed (days)** or an **Air ticket paid** out of these provisions.
-   **Gratuity and provisions** shows them per employee.
+   **Gratuity and provisions** shows them per employee. Leave is provided for from the first month, though it can be taken
+   only after six.
 8. **Part-time and savings schemes**: on the employee, set the contracted hours a week of a part-time worker
-   (gratuity and leave follow their share of the full-time week, set in **WPS settings**) or the end-of-service
+   and the salary paid for them (gratuity and leave are then the share of a full-timer's; the full-time week is set in
+   **WPS settings**) or the end-of-service
    scheme (DIFC DEWS or the savings scheme) with its start: runs then book the monthly contribution instead of the
-   gratuity provision (5.83% of the basic wage for the first five years of service, 8.33% from the fifth anniversary
-   day, the month it falls in split at that day); download it per run as CSV.
+   gratuity provision (5.83% of the basic wage for the first five years of service, then 8.33%: from the fifth anniversary
+   day, with DEWS from the day after it, the month split there). The gratuity earned before the scheme stays due once the whole
+   service reaches a year; download it per run as CSV.
 9. **Through the bank**: when your bank is connected in **Bank → Bank feeds** and offers it, set it up in
    **Payroll → WPS settings → Through the bank** (the connection, the AED account salaries are paid from, and the
    employer's WPS registration number and Emirates ID at MOHRE). An approved run then shows **Send to the bank**:

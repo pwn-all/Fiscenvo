@@ -10426,7 +10426,7 @@ export const es: Record<string, string> = {
   "hx.scheme_csv": "Aportaciones a planes de ahorro (CSV)",
   "hx.section_terms": "Términos",
   "hx.hours": "Horas semanales contratadas (a tiempo parcial)",
-  "hx.hours_hint": "Déjelo en blanco para jornada completa. La indemnización por fin de servicio y las vacaciones anuales se calculan en función de la proporción de la semana laboral a tiempo completo (Reglamento de Ejecución, artículos 18 y 30).",
+  "hx.hours_hint": "Déjelo en blanco para jornada completa. Indique el salario base y los complementos tal como se pagan por estas horas: la indemnización por fin de servicio calculada sobre ellos es la parte que corresponde al trabajador de la indemnización a tiempo completo, y los días de vacaciones anuales siguen la misma proporción; al pagarse en efectivo, cada uno vale un día a tiempo completo (Reglamento de Ejecución, artículos 18 y 30).",
   "hx.scheme": "Plan de fin de servicio",
   "hx.scheme_none": "Indemnización según la Ley de Trabajo",
   "hx.scheme_dews": "DIFC DEWS",

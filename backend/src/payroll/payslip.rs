@@ -171,7 +171,10 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
     }
     let account = l.iban.get(l.iban.len().saturating_sub(4)..).unwrap_or_default();
     r.push((bi("Paid to", "مدفوع إلى"), format!("{} · ****{account}", l.routing_code)));
-    if let Some(days) = l.provision.as_ref().and_then(|p| p.leave_days) {
+    // Days earned in the first six months are provided for, but are no balance yet (Decree-Law 33/2021 Art. 29(1)(b)).
+    let half_year = l.service.and_then(|s| crate::sales::add_months(s.joining, 6));
+    let balance = half_year.is_none_or(|d| l.period().1.next_day().is_some_and(|next| d <= next));
+    if let Some(days) = l.provision.as_ref().and_then(|p| p.leave_days).filter(|_| balance) {
         r.push((
             bi("Annual leave balance at the month end, days", "رصيد الإجازة السنوية في نهاية الشهر، بالأيام"),
             days.to_string(),
@@ -380,6 +383,12 @@ mod tests {
         assert!(rows[at("Unemployment insurance (ILOE) fine")].0.ends_with(": MoHRE 2026/123"));
         assert_eq!(rows[at("Paid to")].1, "803320101 · ****3456");
         assert_eq!(rows[at("Annual leave balance")].1, "12.5");
+        // Joined 1 June: a balance from six months on. A day later the days are provided for only.
+        for (joined, shown) in [("2026-06-01", true), ("2026-06-02", false)] {
+            let service = EmployeeData { joining_date: joined.into(), ..Default::default() }.service();
+            let rows = super::rows("Falcon Trading LLC", &run, &RunLine { service, ..l.clone() }, Some(&e));
+            assert_eq!(rows.iter().any(|(k, _)| k.starts_with("Annual leave balance")), shown, "{joined}");
+        }
         // The SIF pays the net: its fixed and variable amounts add up to the payslip's net pay.
         let (fixed, variable) = l.sif_amounts();
         assert_eq!(fixed + variable, amount(&rows[net].1));

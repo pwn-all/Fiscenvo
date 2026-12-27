@@ -20,7 +20,7 @@ use serde_json::json;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{Deduction, Employee, Run, RunData, RunLine, gratuity, loans, month_bounds, new_line, unpaid_days};
+use super::{Deduction, Employee, Run, RunData, RunLine, gratuity_due, loans, month_bounds, new_line};
 use crate::AppState;
 use crate::attendance::{Sheet, calc};
 use crate::calc::round2;
@@ -467,16 +467,9 @@ fn compute(
     terms: &super::provisions::Terms,
     unpaid: &[Date],
 ) -> Settlement {
-    // UAE nationals have a pension instead of gratuity (Art. 51); service ends where a pension or a savings scheme
-    // covers the worker; part-time workers have their hours' share (Executive Regulation Art. 30(1)). A temporary
-    // contract under a year (Art. 30(2)) is service under a year to the last day, which the one-year minimum pays
-    // nothing; one the worker was kept on past is judged by the service actually given.
-    let (end, basic) = super::gratuity_terms(&e.data, last);
-    let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
-    // Those after a pension or a savings scheme ended the service are not taken off it (`not_service`).
-    let unpaid = unpaid.iter().filter(|d| **d <= end).count() as u32;
-    let (years, gratuity) = gratuity(basic, joining, end, unpaid_days(runs, e.id, end) + unpaid, true, ratio);
-    let gratuity = if e.data.pension_only() { round2(Decimal::ZERO) } else { gratuity };
+    // A temporary contract under a year (Executive Regulation Art. 30(2)) is service under a year to the last day, which
+    // the one-year minimum pays nothing; one the worker was kept on past is judged by the service actually given.
+    let (years, gratuity, _) = gratuity_due(e, joining, last, runs, unpaid);
     let notice = days_of(e.data.fixed(), req.notice_days.into());
     let month_days = Decimal::from(month_bounds(last).1.day());
     Settlement {
@@ -486,7 +479,7 @@ fn compute(
         years,
         gratuity,
         leave_days: round2(leave_days),
-        leave_pay: days_of(e.data.basic, leave_days),
+        leave_pay: days_of(super::provisions::leave_wage(e.data.basic, &e.data, terms.full_time), leave_days),
         leave_balance: None,
         already_encashed: Some(encashed(runs, e.id)),
         notice_days: req.notice_days,
@@ -817,7 +810,8 @@ mod tests {
         let terms = crate::payroll::provisions::Terms::default();
         let s = compute(&e, &[], &req, last, joining, d("12"), &terms, &[]);
         // Art. 51 on the basic wage; 12 days' leave on the basic wage; 30 days' notice on the full wage.
-        assert_eq!(s.gratuity, gratuity(d("10000"), joining, last, 0, true, Decimal::ONE).1);
+        // 2,191 days: 10,000 / 30 × (21 × 5 + 30 × 366 / 365).
+        assert_eq!(s.gratuity, d("45027.40"));
         assert_eq!((s.leave_pay, s.notice_pay, s.due_on()), (d("4000.00"), d("15000.00"), date!(2027 - 01 - 14)));
         // A UAE national has a pension instead of gratuity, and keeps the leave pay.
         let s = compute(&leaver("AE"), &[], &req, last, joining, d("10"), &terms, &[]);
@@ -832,6 +826,12 @@ mod tests {
         let mut low = leaver("IN");
         low.data.basic = d("3000");
         assert_eq!(compute(&low, &[], &req, last, joining, d("10"), &terms, &[]).leave_pay, d("1000.00"));
+        // 24 of 48 hours on 5,000, half of 10,000: a year's 15 days of up to 8 hours (Executive Regulation Art. 18) are
+        // half of a full-timer's 10,000, and so is the gratuity.
+        let mut half = leaver("IN");
+        (half.data.basic, half.data.hours_per_week) = (d("5000"), Some(d("24")));
+        let s = compute(&half, &[], &req, last, joining, d("15"), &terms, &[]);
+        assert_eq!((s.leave_pay, s.gratuity), (d("5000.00"), d("22513.70")));
         // A resignation after less than a year: no gratuity (Art. 51 minimum).
         let s = compute(&e, &[], &req, date!(2021 - 12 - 30), joining, Decimal::ZERO, &terms, &[]);
         assert_eq!(s.gratuity, d("0.00"));

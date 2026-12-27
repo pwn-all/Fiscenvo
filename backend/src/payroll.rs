@@ -119,6 +119,10 @@ pub(crate) struct ServiceDates {
     /// A register reports the aggregate cost, but gratuity still stops at enrolment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     savings: Option<(Date, Option<Decimal>)>,
+    /// Gratuity is worked out on the wage as it is paid (`gratuity`). Lines approved without this mark took a part-time
+    /// worker's share off it once more and capped it at two years of the basic wage: their months stay as booked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    on_wage: bool,
 }
 
 impl ServiceDates {
@@ -135,6 +139,7 @@ impl EmployeeData {
             insured_from: self.pension.as_ref().filter(|p| !p.gratuity).and_then(|p| v::parse_date(&p.registered_on)),
             gratuity: self.pension.as_ref().is_some_and(|p| p.gratuity),
             savings: self.eos.as_ref().map(|s| (s.from(), s.basic)),
+            on_wage: true,
         })
     }
 
@@ -381,7 +386,7 @@ pub struct RunLine {
     /// it for them (1460). Below 0: what this pay gives back of the shares paid so before.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub pension_carried: Decimal,
-    /// A part-time worker's hours as a share of a full-time week, which gratuity is pro rata to; none: full time.
+    /// A part-time worker's hours as a share of a full-time week; none: full time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours_ratio: Option<Decimal>,
     /// A temporary contract of less than a year: no end-of-service gratuity (Executive Regulation Art. 30(2)).
@@ -956,34 +961,30 @@ fn uae_now() -> OffsetDateTime {
     OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4))
 }
 
-/// End-of-service gratuity for `basic` monthly wage and the service between `joining` and `as_of`
-/// (inclusive), minus unpaid leave days. `statutory`: apply the one-year minimum (the legal
-/// entitlement); otherwise the pro-rata accrual used for the accounting provision. `ratio`: a part-time worker's
-/// contracted hours as a share of full time, applied to the full-time gratuity (Executive Regulation, Cabinet
-/// Resolution No. 1 of 2022, Art. 30(1)); 1 for full time.
-/// Returns (years of service, amount).
-pub fn gratuity(
-    basic: Decimal,
-    joining: Date,
-    as_of: Date,
-    unpaid_days: u32,
-    statutory: bool,
-    ratio: Decimal,
-) -> (Decimal, Decimal) {
-    let zero = round2(Decimal::ZERO);
-    if as_of < joining {
-        return (zero, zero);
-    }
-    let days = ((as_of - joining).whole_days() + 1 - i64::from(unpaid_days)).max(0);
+/// Days from `joining` to `as_of`, both counted, less the unpaid days.
+fn service_days(joining: Date, as_of: Date, unpaid_days: u32) -> i64 {
+    ((as_of - joining).whole_days() + 1 - i64::from(unpaid_days)).max(0)
+}
+
+/// 21 days' `basic` for each of the first five years and 30 for each further one, up to two years of `wage`, unrounded.
+fn accrued(basic: Decimal, wage: Decimal, days: i64) -> Decimal {
     let years = Decimal::from(days) / Decimal::from(365);
-    if statutory && years < Decimal::ONE {
-        return (round2(years), zero);
-    }
     let five = Decimal::from(5);
     let day_wage = basic / Decimal::from(30);
     let amount =
         day_wage * (Decimal::from(21) * years.min(five) + Decimal::from(30) * (years - five).max(Decimal::ZERO));
-    (round2(years), round2(amount.min(basic * Decimal::from(24)) * ratio.min(Decimal::ONE)))
+    amount.min(wage * Decimal::from(24))
+}
+
+/// End-of-service gratuity earned between `joining` and `as_of` (inclusive), minus unpaid leave days, pro rata from the
+/// first day; whether it is due is `gratuity_due`'s. `basic` and `wage` are what the employee is paid a month. A part-time
+/// worker's are their hours' share of the full-time ones, so what they give is the share of the full-time gratuity the
+/// Executive Regulation (Cabinet Resolution No. 1 of 2022) Art. 30(1) asks for. The cap is two years of the wage with
+/// its allowances (Decree-Law 33/2021 Arts. 1, 51(6); DIFC Employment Law Art. 66(2)).
+/// Returns (years of service, amount).
+pub fn gratuity(basic: Decimal, wage: Decimal, joining: Date, as_of: Date, unpaid_days: u32) -> (Decimal, Decimal) {
+    let days = service_days(joining, as_of, unpaid_days);
+    (round2(Decimal::from(days) / Decimal::from(365)), round2(accrued(basic, wage.max(basic), days)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,23 +1090,38 @@ pub(crate) async fn cost_by_employee(
         .collect())
 }
 
-pub(crate) type Encashments = std::collections::HashMap<Uuid, Vec<(Date, Decimal)>>;
+/// What annual leave balances need from payroll (`attendance`).
+pub(crate) struct LeaveFacts {
+    pub full_time: Decimal,
+    /// Days approved and paid runs encashed, per employee, with the day they are booked on.
+    pub encashed: std::collections::HashMap<Uuid, Vec<(Date, Decimal)>>,
+    /// Unpaid days of the runs' lines per employee: the month, all of them, and those the line's timesheets brought.
+    pub unpaid: std::collections::HashMap<Uuid, Vec<(Date, u32, u32)>>,
+}
 
-/// What annual leave balances need from payroll (`attendance`): the full-time week, and per employee the days
-/// approved and paid runs encashed.
-pub(crate) async fn leave_facts(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Decimal, Encashments)> {
-    let mut encashed = Encashments::new();
-    for r in load_runs(st, ctx).await?.iter().filter(|r| r.status != "draft") {
-        if let Some(s) = &r.data.settlement {
-            encashed.entry(s.employee_id).or_default().push((r.booked_on(), s.leave_days));
+/// `approving`: a run about to be approved, whose unpaid days count already (it takes off what it encashes itself).
+pub(crate) async fn leave_facts(st: &AppState, ctx: &CompanyCtx, approving: Option<Uuid>) -> AppResult<LeaveFacts> {
+    let full_time = load_settings(st, ctx).await?.full_time();
+    let mut facts = LeaveFacts { full_time, encashed: Default::default(), unpaid: Default::default() };
+    for r in load_runs(st, ctx).await? {
+        let approved = r.status != "draft";
+        if !approved && approving != Some(r.id) {
+            continue;
+        }
+        if let Some(s) = r.data.settlement.as_ref().filter(|_| approved) {
+            facts.encashed.entry(s.employee_id).or_default().push((r.booked_on(), s.leave_days));
         }
         for l in &r.data.lines {
-            if let Some(x) = &l.leave_encashment {
-                encashed.entry(l.employee_id).or_default().push((r.booked_on(), x.days));
+            if let Some(x) = l.leave_encashment.as_ref().filter(|_| approved) {
+                facts.encashed.entry(l.employee_id).or_default().push((r.booked_on(), x.days));
+            }
+            if l.leave_days > 0 {
+                let brought = l.attendance.as_ref().map_or(0, |a| a.unpaid_days);
+                facts.unpaid.entry(l.employee_id).or_default().push((r.month, l.leave_days, brought));
             }
         }
     }
-    Ok((load_settings(st, ctx).await?.full_time(), encashed))
+    Ok(facts)
 }
 
 /// Every run line with its month (first day) and the run's status, for custom reports. Admins only.
@@ -1396,28 +1412,33 @@ async fn update_settings(
     Ok(s)
 }
 
-/// Days of a line up to `until` that are not gratuity service (Decree-Law 33/2021 Art. 51(4)): its month's unpaid days,
-/// and those of earlier months its timesheets dated. Where a pension or a savings scheme covers the employee the service
-/// for gratuity has ended (`service_end`), so only days dated before the cover count.
+/// The dated unpaid days of a line's timesheets up to `by`: of its own month, or of earlier ones.
+fn dated(l: &RunLine, own: bool, by: Date) -> u32 {
+    let month = month_bounds(l.period().0).0;
+    let dates = l.attendance.iter().flat_map(|a| &a.unpaid_on).filter_map(|d| v::parse_date(d));
+    dates.filter(|d| (*d >= month) == own && *d <= by).count() as u32
+}
+
+/// Unpaid days of a line up to `until`: its month's, and those of earlier months its timesheets dated.
+fn unpaid_in(l: &RunLine, until: Date) -> u32 {
+    let own = if month_bounds(l.period().0).0 <= until { l.leave_days } else { 0 };
+    own + dated(l, false, until)
+}
+
+/// Days of a line up to `until` that are not gratuity service (Decree-Law 33/2021 Art. 51(4)): its unpaid days. Where a
+/// pension or a savings scheme covers the employee the service for gratuity has ended (`service_end`), so only days
+/// dated before the cover count.
 fn not_service(l: &RunLine, until: Date) -> u32 {
-    let (start, end) = l.period();
-    let month = month_bounds(start).0;
+    let end = l.period().1;
     let covers = [l.savings().map(|(from, _)| from), l.service.and_then(|s| s.insured_from)];
-    let cover = covers.into_iter().flatten().filter(|from| *from <= end).min();
-    if cover.is_none() && covered(l) {
-        return 0;
+    match covers.into_iter().flatten().filter(|from| *from <= end).min() {
+        Some(from) => {
+            let by = until.min(from.previous_day().expect("valid date"));
+            dated(l, true, by).min(l.leave_days) + dated(l, false, by)
+        }
+        None if covered(l) => 0,
+        None => unpaid_in(l, until),
     }
-    let by = cover.map_or(until, |from| until.min(from.previous_day().expect("valid date")));
-    let dated = |own: bool| {
-        let dates = l.attendance.iter().flat_map(|a| &a.unpaid_on).filter_map(|d| v::parse_date(d));
-        dates.filter(|d| (*d >= month) == own && *d <= by).count() as u32
-    };
-    let own = match cover {
-        Some(_) => dated(true).min(l.leave_days),
-        None if month <= until => l.leave_days,
-        None => 0,
-    };
-    own + dated(false)
 }
 
 /// Pension shares the company paid for an employee whose pay could not carry them that pay booked on `on` can give
@@ -1457,14 +1478,22 @@ pub(crate) fn service_end(d: &EmployeeData, until: Date) -> Date {
     d.service().map_or(until, |dates| dates.before_pension(until))
 }
 
-/// Days that are not gratuity service per employee up to and including `until`, from approved and paid runs.
-fn unpaid_days(runs: &[Run], employee: Uuid, until: Date) -> u32 {
-    runs.iter()
-        .filter(|r| r.status != "draft")
-        .flat_map(|r| r.data.lines.iter())
-        .filter(|l| l.employee_id == employee)
-        .map(|l| not_service(l, until))
-        .sum()
+/// The gratuity due to an employee whose service ends on `until`: (years it counts, amount, unpaid days left out of them).
+/// `waiting`: unpaid days no run counted yet. The one year of service it asks for is the whole time with the employer,
+/// also where a savings scheme or a pension took over within it (Decree-Law 33/2021 Art. 51(2)-(3); DIFC Employment Law
+/// Art. 66(1): "before or after" the scheme starts); the amount counts the days before that (Cabinet Resolution 96/2023
+/// Art. 5(3)). UAE nationals have a pension instead (Art. 51(1)).
+fn gratuity_due(e: &Employee, joining: Date, until: Date, runs: &[Run], waiting: &[Date]) -> (Decimal, Decimal, u32) {
+    let (end, basic) = gratuity_terms(&e.data, until);
+    let unpaid = |by: Date, of: fn(&RunLine, Date) -> u32| -> u32 {
+        let approved = runs.iter().filter(|r| r.status != "draft").flat_map(|r| &r.data.lines);
+        approved.filter(|l| l.employee_id == e.id).map(|l| of(l, by)).sum::<u32>()
+            + waiting.iter().filter(|d| **d <= by).count() as u32
+    };
+    let left_out = unpaid(end, not_service);
+    let (years, amount) = gratuity(basic, e.data.fixed(), joining, end, left_out);
+    let due = !e.data.pension_only() && service_days(joining, until, unpaid(until, unpaid_in)) >= 365;
+    (years, if due { amount } else { round2(Decimal::ZERO) }, left_out)
 }
 
 /// A salary after the final month is never due. In the final month the settlement only pays its last
@@ -1785,7 +1814,8 @@ async fn approve_run(
 
 /// Measures a regular run's leave-salary and air-ticket provisions at its month end, kept on each line so the books
 /// never move afterwards: the unused annual leave Attendance counts (none when the company keeps no leave there), less
-/// what this run encashes, at a day's basic or full wage (`leave_salary_basis`); the month's share of a contractual
+/// what this run encashes, at a day's basic or full wage (`leave_salary_basis`), also the days earned in the first six
+/// months, before they can be taken (IAS 19.13(a), 19.15); the month's share of a contractual
 /// ticket. Encashing more than is left is refused here too: leave approved since the line was edited lowers it.
 async fn measure_provisions(
     st: &AppState,
@@ -1796,7 +1826,7 @@ async fn measure_provisions(
     e: &mut Errors,
 ) -> AppResult<()> {
     let month_end = month_bounds(run.month).1;
-    let balances = crate::attendance::annual_balances(st, ctx, employees, month_end).await?;
+    let balances = crate::attendance::annual_balances(st, ctx, employees, month_end, Some(run.id)).await?;
     let gross = settings.leave_salary_basis.as_deref() == Some("gross");
     for (i, l) in run.data.lines.iter_mut().enumerate() {
         let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.days);
@@ -1806,8 +1836,9 @@ async fn measure_provisions(
         }
         // Leave approved for later months is still unused at this month end.
         let days = left.map(|b| round2((b.unused - encashed).max(Decimal::ZERO)));
-        let leave = days.map(|d| settlement::days_of(if gross { l.fixed } else { l.basic }, d));
         let employee = employees.iter().find(|x| x.id == l.employee_id).ok_or_else(AppError::not_found)?;
+        let day = provisions::leave_wage(if gross { l.fixed } else { l.basic }, &employee.data, settings.full_time());
+        let leave = days.map(|d| settlement::days_of(day, d));
         l.service = employee.data.service();
         let ticket = employee
             .data
@@ -1928,16 +1959,13 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRes
             let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(as_of, |l| l.min(as_of));
             // The entitlement ends where a pension or a savings scheme covers the employee; the provision as the books
             // count it.
-            let (legal, basic) = gratuity_terms(&e.data, until);
-            let unpaid = unpaid_days(&runs, e.id, legal);
+            let (years, entitlement, unpaid) = gratuity_due(&e, joining, until, &runs, &[]);
             // UAE nationals are covered by the pension scheme instead of gratuity (Art. 51(1)); a settled leaver
             // was paid it; a temporary contract under a year earns none (Executive Regulation Art. 30(2)); someone not
             // on payroll (a partner, a contractor) is no worker the company pays (Art. 51 is a worker's).
             let national = e.data.pension_only();
             let settled = settled(&runs, e.id).filter(|r| r.booked_on() <= as_of).map(|r| r.id);
             let temporary = terms.temporary.contains(&e.id);
-            let ratio = terms.ratio(&e.data).unwrap_or(Decimal::ONE);
-            let (years, entitlement) = gratuity(basic, joining, legal, unpaid, true, ratio);
             let zero = round2(Decimal::ZERO);
             let none = national || settled.is_some() || temporary || e.data.off_payroll;
             let provision = round2(held.gratuity(e.id));
@@ -2737,7 +2765,7 @@ async fn update_run(
     // Encashing more leave than is left is refused where Attendance keeps the balance.
     let encashing = req.lines.iter().any(|l| !l.leave_encashment_days.is_zero());
     let balances = match encashing {
-        true => crate::attendance::annual_balances(&st, &ctx, &employees, month_bounds(run.month).1).await?,
+        true => crate::attendance::annual_balances(&st, &ctx, &employees, month_bounds(run.month).1, None).await?,
         false => None,
     };
     let mut e = Errors::default();
@@ -2792,8 +2820,10 @@ async fn update_run(
         } else {
             line.leave_days = input.leave_days;
         }
+        let mut leave_wage = line.fixed;
         // The contributions and the terms the gratuity follows are the employee's as they are now.
         if let Some(emp) = employees.iter().find(|x| x.id == line.employee_id) {
+            leave_wage = provisions::leave_wage(line.fixed, &emp.data, terms.full_time);
             // A register's aggregate deductions and employer costs already include its contributions.
             if register {
                 (line.pension, line.scheme) = (None, None);
@@ -2807,7 +2837,7 @@ async fn update_run(
             continue;
         }
         line.leave_encashment =
-            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(line.fixed, days) });
+            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(leave_wage, days) });
         line.recompute();
         if !register {
             line.allocate(pension_owed(&runs, line.employee_id, booked_on), Decimal::ZERO);
@@ -3751,28 +3781,103 @@ mod tests {
     #[test]
     fn gratuity_follows_article_51() {
         let basic = d("10000");
-        // Under one year: no entitlement, but the provision accrues.
-        assert_eq!(gratuity(basic, date!(2026 - 01 - 01), date!(2026 - 06 - 30), 0, true, Decimal::ONE).1, d("0"));
-        assert!(
-            gratuity(basic, date!(2026 - 01 - 01), date!(2026 - 06 - 30), 0, false, Decimal::ONE).1 > Decimal::ZERO
-        );
+        let earned = |from, to, unpaid| gratuity(basic, basic, from, to, unpaid);
+        // 181 days accrue from the first one: 7,000 × 181 / 365.
+        assert_eq!(earned(date!(2026 - 01 - 01), date!(2026 - 06 - 30), 0).1, d("3471.23"));
         // 3 years: 3 × 21 days × 10,000 / 30 = 21,000.
-        let three = gratuity(basic, date!(2023 - 01 - 01), date!(2025 - 12 - 30), 0, true, Decimal::ONE); // 1,095 days
-        assert_eq!((three.0, three.1), (d("3.00"), d("21000.00")));
+        assert_eq!(earned(date!(2023 - 01 - 01), date!(2025 - 12 - 30), 0), (d("3.00"), d("21000.00"))); // 1,095 days
         // 7 years: 5 × 21 + 2 × 30 = 165 days → 55,000.
-        assert_eq!(
-            gratuity(basic, date!(2019 - 01 - 01), date!(2025 - 12 - 29), 0, true, Decimal::ONE).1,
-            d("55000.00")
-        ); // 2,555 days
-        // Capped at two years' basic wage.
-        assert_eq!(
-            gratuity(basic, date!(1990 - 01 - 01), date!(2025 - 12 - 31), 0, true, Decimal::ONE).1,
-            d("240000.00")
-        );
-        // Unpaid leave is not service.
-        assert!(
-            gratuity(basic, date!(2023 - 01 - 01), date!(2025 - 12 - 30), 30, true, Decimal::ONE).1 < d("21000.00")
-        );
+        assert_eq!(earned(date!(2019 - 01 - 01), date!(2025 - 12 - 29), 0).1, d("55000.00")); // 2,555 days
+        // Unpaid leave is not service: 21,000 × 1,065 / 1,095.
+        assert_eq!(earned(date!(2023 - 01 - 01), date!(2025 - 12 - 30), 30).1, d("20424.66"));
+        // Capped at two years' wage: 24 × 10,000, and with 5,000 of allowances 24 × 15,000 (Arts. 1, 51(6)). 13,149 days
+        // on 10,000 are (105 + 30 × 11,324 / 365) × 10,000 / 30, below the second cap.
+        let since = |year: i32, wage: &str| {
+            let joined = Date::from_calendar_date(year, Month::January, 1).unwrap();
+            gratuity(basic, d(wage), joined, date!(2025 - 12 - 31), 0).1
+        };
+        assert_eq!((since(1990, "10000"), since(1990, "15000")), (d("240000.00"), d("345246.58")));
+        assert_eq!(since(1985, "15000"), d("360000.00"));
+    }
+
+    /// The year of service the gratuity asks for is the whole time with the employer; the amount counts the days before
+    /// a savings scheme or a pension: 7,000 × days / 365 on a basic wage of 10,000.
+    #[test]
+    fn the_year_of_service_counts_the_time_in_a_scheme() {
+        let of = |joined: &str, nationality: &str, eos: Option<(&str, &str)>, insured: Option<&str>| Employee {
+            id: Uuid::now_v7(),
+            data: EmployeeData {
+                joining_date: joined.into(),
+                nationality: nationality.into(),
+                basic: d("10000"),
+                eos: eos.map(|(scheme, from)| provisions::Eos {
+                    scheme: scheme.into(),
+                    from: from.into(),
+                    basic: (scheme == "savings").then(|| d("10000")),
+                }),
+                pension: insured.map(|on| pension::Pension {
+                    scheme: "gcc".into(),
+                    registered_on: on.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let last = date!(2026 - 11 - 30);
+        let due = |e: &Employee, runs: &[Run], waiting: &[Date]| {
+            let joining = v::parse_date(&e.data.joining_date).unwrap();
+            gratuity_due(e, joining, last, runs, waiting)
+        };
+        let dews = of("2019-06-01", "IN", Some(("dews", "2020-02-01")), None);
+        assert_eq!(due(&dews, &[], &[]), (d("0.67"), d("4698.63"), 0), "245 days before DEWS");
+        let savings = of("2025-02-01", "IN", Some(("savings", "2026-01-01")), None);
+        assert_eq!(due(&savings, &[], &[]).1, d("6405.48"), "334 days");
+        let saudi = of("2024-06-01", "SA", None, Some("2025-03-01"));
+        assert_eq!(due(&saudi, &[], &[]).1, d("5235.62"), "273 days");
+        // 364 days in all, scheme included: nothing; 365, of them 212 before it: 7,000 × 212 / 365.
+        let short = of("2025-12-02", "IN", Some(("savings", "2026-07-01")), None);
+        assert_eq!(due(&short, &[], &[]).1, d("0.00"));
+        let year = of("2025-12-01", "IN", Some(("savings", "2026-07-01")), None);
+        assert_eq!(due(&year, &[], &[]).1, d("4065.75"));
+        // An unpaid day in the scheme leaves 364 days, typed on a run or waiting in a timesheet.
+        let october = run_of(year.id, date!(2026 - 10 - 01), "10000", |l| {
+            l.leave_days = 1;
+            l.scheme = provisions::contribution(&year.data, date!(2026 - 10 - 01), date!(2026 - 10 - 31));
+        });
+        assert_eq!(due(&year, &[october], &[]), (d("0.58"), d("0.00"), 0));
+        assert_eq!(due(&year, &[], &[date!(2026 - 10 - 05)]).1, d("0.00"));
+        // UAE nationals have a pension instead.
+        assert_eq!(due(&of("2020-01-01", "AE", None, None), &[], &[]).1, d("0.00"));
+    }
+
+    /// 1,095 days on half the pay for half the hours, 4,000 of 8,000: half of 16,800 (Executive Regulation Art. 30(1)).
+    /// The cap with 5,000 of allowances is 24 × 15,000. A run approved without the mark of `ServiceDates::on_wage` keeps
+    /// what it booked, and the next one posts the difference.
+    #[test]
+    fn a_provision_changes_from_the_first_run_approved_on_the_wage() {
+        let id = Uuid::now_v7();
+        let held = |joined: &str, basic: &str, on_wage: &[bool], f: &dyn Fn(&mut RunLine)| {
+            let data = EmployeeData { joining_date: joined.into(), nationality: "IN".into(), ..Default::default() };
+            let runs: Vec<Run> = on_wage
+                .iter()
+                .zip([date!(2026 - 11 - 01), date!(2026 - 12 - 01)])
+                .map(|(on_wage, month)| {
+                    run_of(id, month, basic, |l| {
+                        f(l);
+                        l.service = data.service().map(|s| ServiceDates { on_wage: *on_wage, ..s });
+                    })
+                })
+                .collect();
+            let employee = Employee { id, data: data.clone() };
+            [date!(2026 - 11 - 30), date!(2026 - 12 - 31)]
+                .map(|day| held_at(&runs, std::slice::from_ref(&employee), day).gratuity(id))
+        };
+        let half = |l: &mut RunLine| l.hours_ratio = Some(d("0.5"));
+        assert_eq!(held("2023-12-02", "4000", &[true], &half)[0], d("8400.00"));
+        // 31 December: 1,126 days, 8,400 × 1,126 / 1,095.
+        assert_eq!(held("2023-12-02", "4000", &[false, true], &half), [d("4200.00"), d("8637.81")]);
+        let allowances = |l: &mut RunLine| l.fixed = d("15000");
+        assert_eq!(held("1985-01-01", "10000", &[false, true], &allowances), [d("240000.00"), d("360000.00")]);
     }
 
     #[test]
@@ -3941,8 +4046,7 @@ mod tests {
             balances.push(provision);
         }
         // The provision always equals the accrual on the last basic wage, also after the cut.
-        let accrued =
-            |basic: &str, until: Date| gratuity(d(basic), date!(2024 - 01 - 01), until, 0, false, Decimal::ONE).1;
+        let accrued = |basic: &str, until: Date| gratuity(d(basic), d(basic), date!(2024 - 01 - 01), until, 0).1;
         assert_eq!(
             balances,
             [
@@ -4015,7 +4119,7 @@ mod tests {
                 .map(|l| l.credit - l.debit)
                 .sum()
         };
-        let accrued = |until: Date| gratuity(d("10000"), date!(2022 - 01 - 01), until, 0, false, Decimal::ONE).1;
+        let accrued = |until: Date| gratuity(d("10000"), d("10000"), date!(2022 - 01 - 01), until, 0).1;
         assert_eq!(provision(&runs, "2026-10"), accrued(date!(2026 - 10 - 31)), "October as it was booked");
         assert_eq!(provision(&runs, "2026-11"), accrued(date!(2026 - 11 - 30)) - accrued(date!(2026 - 10 - 31)));
         assert_eq!(provision(&runs, "2026-12"), accrued(date!(2023 - 12 - 31)) - accrued(date!(2026 - 11 - 30)));
@@ -4066,10 +4170,7 @@ mod tests {
         // Insured before joining (with another employer): no gratuity service at all.
         e.pension.as_mut().unwrap().registered_on = "2015-06-01".into();
         assert_eq!(service_end(&e, until), date!(2021 - 12 - 31));
-        assert_eq!(
-            gratuity(d("6000"), date!(2022 - 01 - 01), service_end(&e, until), 0, false, Decimal::ONE).1,
-            d("0.00")
-        );
+        assert_eq!(gratuity(d("6000"), d("6000"), date!(2022 - 01 - 01), service_end(&e, until), 0).1, d("0.00"));
         // The employer chose to keep the gratuity as well.
         e.pension.as_mut().unwrap().gratuity = true;
         assert_eq!(service_end(&e, until), until);
@@ -4226,7 +4327,7 @@ mod tests {
             data: RunData { lines: vec![month(dec)], paid_on: Some("2026-12-28".into()), ..Default::default() },
             updated_at: OffsetDateTime::UNIX_EPOCH,
         };
-        let gratuity = gratuity(d("10000"), date!(2021 - 01 - 01), date!(2026 - 12 - 31), 0, true, Decimal::ONE).1;
+        let gratuity = gratuity(d("10000"), d("10000"), date!(2021 - 01 - 01), date!(2026 - 12 - 31), 0).1;
         let s = settlement::Settlement {
             employee_id: id,
             last_day: "2026-12-31".into(),
@@ -4369,10 +4470,6 @@ mod tests {
     /// B138: part-time and temporary work, and the savings schemes that replace gratuity.
     #[test]
     fn part_time_temporary_and_savings_schemes() {
-        // 20 of 40 hours, 3 years, basic 8,000: half the full-time 16,800 (Executive Regulation Art. 30(1)).
-        let (from, to) = (date!(2023 - 01 - 01), date!(2025 - 12 - 30)); // 1,095 days
-        assert_eq!(gratuity(d("8000"), from, to, 0, true, Decimal::ONE).1, d("16800.00"));
-        assert_eq!(gratuity(d("8000"), from, to, 0, true, d("0.5")).1, d("8400.00"));
         // A temporary contract of 10 months: no gratuity, and no provision either (Art. 30(2)).
         let id = Uuid::now_v7();
         let employee = Employee { id, data: EmployeeData { joining_date: "2026-01-01".into(), ..Default::default() } };
@@ -4403,7 +4500,7 @@ mod tests {
             [d("5.83"), d("8.33")]
         );
         let b = balances(&run_postings(&runs, std::slice::from_ref(&e), "1010", &roles()), Basis::Accrual);
-        let frozen = gratuity(d("15000"), date!(2018 - 01 - 01), date!(2020 - 01 - 31), 0, false, Decimal::ONE).1;
+        let frozen = gratuity(d("15000"), d("15000"), date!(2018 - 01 - 01), date!(2020 - 01 - 31), 0).1;
         assert_eq!(b["2300"], -frozen, "frozen at the scheme's start, on the last basic wage");
         assert_eq!(b["2320"], -(d("699.60") + d("1249.50")));
         assert_eq!(b["6310"], frozen + d("699.60") + d("1249.50"));
@@ -4424,7 +4521,7 @@ mod tests {
             }),
         ];
         let b = balances(&run_postings(&runs, std::slice::from_ref(&e), "1010", &roles()), Basis::Accrual);
-        let at_enrolment = gratuity(d("8000"), date!(2020 - 01 - 01), date!(2024 - 12 - 31), 0, false, Decimal::ONE).1;
+        let at_enrolment = gratuity(d("8000"), d("8000"), date!(2020 - 01 - 01), date!(2024 - 12 - 31), 0).1;
         assert_eq!((b["2300"], b["2320"]), (-at_enrolment, d("-999.60")), "8.33% of 12,000: the sixth year of service");
         assert_eq!(gratuity_terms(&e.data, date!(2026 - 12 - 31)), (date!(2024 - 12 - 31), d("8000")));
         assert_eq!(gratuity_terms(&e.data, date!(2025 - 01 - 01)), (date!(2024 - 12 - 31), d("8000")));
