@@ -28,6 +28,9 @@ export function uaeToday(now = new Date()): string {
 	return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(now);
 }
 
+/** The last UAE day of something that ends at this moment: a membership's `valid_until` is the midnight after it. */
+export const lastDay = (until: string) => uaeToday(new Date(Date.parse(until) - 1));
+
 /** The first day of the calendar quarter `ymd` (YYYY-MM-DD) falls in: of `uaeToday()`, the UAE VAT quarter running now. */
 export function quarterStart(ymd: string): string {
 	const month = Math.floor((Number(ymd.slice(5, 7)) - 1) / 3) * 3 + 1;

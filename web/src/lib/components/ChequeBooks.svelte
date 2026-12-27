@@ -159,7 +159,7 @@
 			{#if editing.voided.length}
 				<ul class="list">
 					{#each editing.voided as v (v.number)}
-						<li class="row between wrap item"><span class="mono">{v.number}</span><span class="small muted">{v.reason} · {v.by} · {date(v.at.slice(0, 10))}</span></li>
+						<li class="row between wrap item"><span class="mono">{v.number}</span><span class="small muted">{v.reason} · {v.by} · {date(v.at)}</span></li>
 					{/each}
 				</ul>
 			{/if}

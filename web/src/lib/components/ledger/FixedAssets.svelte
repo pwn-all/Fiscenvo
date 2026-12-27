@@ -263,7 +263,7 @@
 
 <Modal bind:open title={editing ? editing.name : t('lg.assets.new')} wide>
 	<form class="stack" onsubmit={save} novalidate>
-		{#if editing?.reversal}<div class="alert">{t('exp.reversed_on', { date: date(editing.reversal.at.slice(0, 10)) })}</div>
+		{#if editing?.reversal}<div class="alert">{t('exp.reversed_on', { date: date(editing.reversal.at) })}</div>
 		{:else if correcting}<div class="alert warn">{t('lg.assets.correcting_banner')}</div>
 		{:else if frozen}<div class="alert">{t('lg.assets.adjusting_banner')}</div>{/if}
 		<fieldset class="stack" disabled={!canWrite() || !!editing?.reversal}>

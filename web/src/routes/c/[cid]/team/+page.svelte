@@ -5,7 +5,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, isAdmin, isOwner, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, lastDay, today } from '#lib/format.ts';
 	import { isEmail } from '#lib/validators.ts';
 	import type { Company, Invitation, Member, Role } from '#lib/types.ts';
 	import AuditTrail from '#lib/components/AuditTrail.svelte';
@@ -120,6 +120,24 @@
 		}
 	}
 
+	// The last day of their access moves, or is lifted; an auditor's is always for a time.
+	async function moveEnd(m: Member) {
+		const day = await ask({
+			title: t('ig.until_title', { name: m.name }),
+			body: m.auditor ? undefined : t('ig.until_hint'),
+			confirm: t('common.save'),
+			date: { label: t('ig.until'), value: m.valid_until ? lastDay(m.valid_until) : '', min: today(), optional: !m.auditor }
+		});
+		if (day === false) return;
+		try {
+			await put(`/api/companies/${cid}/members/${m.user_id}/until`, { valid_until: day || null });
+			toast(t('ig.until_saved'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
 	// After a suspected compromise: their sessions end and the next sign-in asks for a new password first.
 	async function requirePassword(m: Member) {
 		const ok = await ask({ title: t('team.pw_title', { name: m.name }), body: t('team.pw_body'), confirm: t('team.pw_require'), danger: true });
@@ -223,7 +241,7 @@
 									{#if restricted(m)}<span class="badge info"><Icon name="lock" size={12} />{t('acc.custom')}</span>{/if}
 									{#if m.password_change_required}<span class="badge warn">{t('team.pw_pending')}</span>{/if}
 									{#if m.auditor}<span class="badge info"><Icon name="search" size={12} />{t('ig.badge_auditor')}</span>{/if}
-									{#if m.valid_until}<span class="badge">{t('ig.badge_until', { date: date(m.valid_until) })}</span>{/if}
+									{#if m.valid_until}<span class="badge">{t('ig.badge_until', { date: date(lastDay(m.valid_until)) })}</span>{/if}
 								</span>
 							</div>
 							<div class="row">
@@ -232,6 +250,9 @@
 								{/if}
 								{#if canRestrict(m)}
 									<button class="btn sm" onclick={() => (accessFor = m)}><Icon name="shield" size={16} />{t('acc.button')}</button>
+								{/if}
+								{#if canRevoke(m) && m.role !== 'owner'}
+									<button class="btn sm" onclick={() => moveEnd(m)}><Icon name="clock" size={16} />{t('ig.until')}</button>
 								{/if}
 								{#if canRevoke(m) && !m.password_change_required}
 									<button class="btn sm" onclick={() => requirePassword(m)}>{t('team.pw_require')}</button>
@@ -284,7 +305,7 @@
 									<span>
 										{inv.email} <span class="badge">{tc('role', inv.role)}</span>
 										{#if inv.auditor}<span class="badge info">{t('ig.badge_auditor')}</span>{/if}
-										{#if inv.valid_until}<span class="badge">{t('ig.badge_until', { date: date(inv.valid_until) })}</span>{/if}
+										{#if inv.valid_until}<span class="badge">{t('ig.badge_until', { date: date(lastDay(inv.valid_until)) })}</span>{/if}
 									</span>
 									<span class="small muted">{t('team.invited_by', { name: inv.invited_by })} · {t('team.expires', { date: date(inv.expires_at) })}</span>
 								</span>

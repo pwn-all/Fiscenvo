@@ -223,7 +223,7 @@
 				</span>
 				<span class="num strong">{money(r.amount_aed)}</span>
 			</div>
-			<span class="small muted">{date(r.created_at.slice(0, 10))}{#if r.submitted_by_name}{' · '}{t('apr.by', { name: r.submitted_by_name })}{/if}</span>
+			<span class="small muted">{date(r.created_at)}{#if r.submitted_by_name}{' · '}{t('apr.by', { name: r.submitted_by_name })}{/if}</span>
 			{#if r.kind === 'bill' && !r.variances?.length}<span class="small" dir="auto">{t('wf.revised')}</span>{/if}
 			{#each r.variances ?? [] as v, i (i)}<span class="small warn-text">{variance(v)}</span>{/each}
 			{#if r.credit_override_reason}<span class="small warn-text">{t('wf.credit_override', { reason: r.credit_override_reason })}</span>{/if}

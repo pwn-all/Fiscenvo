@@ -3,6 +3,8 @@
 // uploads. `ar` must cover every key of `en`.
 export const en = {
 	'ig.until': 'Access until',
+	'ig.until_title': 'Access of {name}',
+	'ig.until_saved': 'End date saved',
 	'ig.until_hint': 'The membership ends after this day (UAE time). Leave it empty to keep it until revoked.',
 	'ig.auditor': 'Auditor (read-only)',
 	'ig.auditor_hint': 'An accountant who reads every area, the audit trail and the integrity check, and changes nothing. Each read is in the audit trail, and the access needs an end date.',
@@ -58,6 +60,8 @@ export const en = {
 
 export const ar: Record<keyof typeof en, string> = {
 	'ig.until': 'الوصول حتى',
+	'ig.until_title': 'وصول {name}',
+	'ig.until_saved': 'تم حفظ تاريخ الانتهاء',
 	'ig.until_hint': 'تنتهي العضوية بعد هذا اليوم (بتوقيت الإمارات العربية المتحدة). اترك الحقل فارغًا للاحتفاظ بها حتى يتم إلغاؤها.',
 	'ig.auditor': 'المراجع (للقراءة فقط)',
 	'ig.auditor_hint': 'محاسب يقرأ كل قسم، وسجل التدقيق، وفحص السلامة، ولا يُجري أي تغييرات. تُسجَّل كل عملية قراءة في سجل التدقيق، ويجب تحديد تاريخ انتهاء صلاحية الوصول.',

@@ -85,6 +85,9 @@ test('Dates: a calendar date is the same day in every time zone, and what is no 
 			process.env.TZ = tz;
 			assert.equal(format.date('2026-12-01'), '1 Dec 2026', tz);
 			assert.equal(format.monthLabel('2026-01'), 'Jan', tz);
+			// A moment is on its UAE day: 00:30 in Dubai is still the day before in UTC. Access until the end of a day names it.
+			assert.equal(format.date('2026-12-01T20:30:00Z'), '2 Dec 2026', tz);
+			assert.equal(format.date(format.lastDay('2026-12-31T20:00:00Z')), '31 Dec 2026', tz);
 		}
 		assert.match(plain(format.dateTime('2026-12-01T20:30:00Z')), /^2 Dec 2026.* 12:30 am$/i);
 		assert.match(plain(format.clock('2026-12-01T12:00:00Z')), /^4:00 pm$/i);

@@ -684,7 +684,7 @@
 				{#if inv.approval.status === 'rejected'}
 					{t('wf.approval.rejected', { name: inv.approval.decision?.by_name ?? '', comment: inv.approval.decision?.comment ?? '' })}
 				{:else if inv.approval.status === 'pending'}
-					{t('wf.approval.pending', { date: date(inv.approval.created_at.slice(0, 10)) })}
+					{t('wf.approval.pending', { date: date(inv.approval.created_at) })}
 				{/if}
 			</p>
 		{/if}

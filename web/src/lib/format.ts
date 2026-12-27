@@ -30,10 +30,11 @@ export function num(value: string | number, maxDp = 4): string {
 
 export function date(value: string | null | undefined): string {
 	if (!value) return '';
-	// Plain dates are calendar dates: format at UTC noon so time zones can't shift the day.
-	const d = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(value + 'T12:00:00Z') : new Date(value);
+	// A calendar date at UTC noon, so no time zone shifts it; a moment on its UAE day, as the server books it.
+	const plain = /^\d{4}-\d{2}-\d{2}$/.test(value);
+	const d = new Date(plain ? value + 'T12:00:00Z' : value);
 	if (Number.isNaN(d.getTime())) return value;
-	return new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeZone: 'UTC' }).format(d);
+	return new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeZone: plain ? 'UTC' : 'Asia/Dubai' }).format(d);
 }
 
 /** A date in the Umm al-Qura Hijri calendar ("Shawwal 1, 1449 AH"), shown beside the Gregorian one where Islamic
@@ -63,7 +64,7 @@ export function monthLabel(ym: string): string {
 }
 
 /** Today as YYYY-MM-DD: the UAE day the server books by, not the browser's (`dates.ts`). */
-export { addDays, uaeToday as today } from './dates.ts';
+export { addDays, lastDay, uaeToday as today } from './dates.ts';
 
 /** Time of day of a moment in the user's time zone ("16:00"). */
 export function clock(value: string): string {

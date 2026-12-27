@@ -5,7 +5,7 @@
 	import { logout } from '#lib/auth.ts';
 	import { app, errorText, loadMe, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, lastDay } from '#lib/format.ts';
 	import AuthShell from '#lib/components/AuthShell.svelte';
 	import type { Role } from '#lib/types.ts';
 
@@ -94,7 +94,7 @@
 			{#if preview.auditor || preview.valid_until}
 				<p class="row">
 					{#if preview.auditor}<span class="badge info">{t('ig.badge_auditor')}</span>{/if}
-					{#if preview.valid_until}<span class="badge">{t('ig.badge_until', { date: date(preview.valid_until) })}</span>{/if}
+					{#if preview.valid_until}<span class="badge">{t('ig.badge_until', { date: date(lastDay(preview.valid_until)) })}</span>{/if}
 				</p>
 				{#if preview.auditor}<p class="small muted">{t('ig.auditor_hint')}</p>{/if}
 			{/if}

@@ -277,7 +277,7 @@
 		<div class="row between wrap">
 			<div class="row wrap">
 				{#if editing.reversal}
-					<span class="small muted">{t('exp.reversed_on', { date: date(editing.reversal.at.slice(0, 10)) })}</span>
+					<span class="small muted">{t('exp.reversed_on', { date: date(editing.reversal.at) })}</span>
 					{#if editing.reversal.replaced_by}<button class="btn sm ghost" onclick={() => openById(editing!.reversal!.replaced_by!)}>{t('exp.open_correction')}</button>{/if}
 				{:else if editing.corrects}
 					<button class="btn sm ghost" onclick={() => openById(editing!.corrects!)}>{t('exp.open_reversed')}</button>

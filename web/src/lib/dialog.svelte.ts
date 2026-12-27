@@ -8,8 +8,8 @@ export type Ask = {
 	password?: boolean;
 	/** Ask for a reason (this label, at least 3 characters); resolves with it. */
 	reason?: string;
-	/** Ask for a date (this label, `value` proposed, none before `min`); resolves with it. */
-	date?: { label: string; value: string; min?: string };
+	/** Ask for a date (this label, `value` proposed, none before `min`); resolves with it, `''` for none when `optional`. */
+	date?: { label: string; value: string; min?: string; optional?: boolean };
 };
 
 type Pending = Ask & { resolve: (v: string | boolean) => void };

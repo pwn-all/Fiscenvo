@@ -50,7 +50,7 @@
 		{:else if cur?.date}
 			<div class="field">
 				<label for="confirm-date">{cur.date.label}</label>
-				<input id="confirm-date" type="date" min={cur.date.min} bind:value={day} required />
+				<input id="confirm-date" type="date" min={cur.date.min} bind:value={day} required={!cur.date.optional} />
 			</div>
 		{/if}
 		<div class="row end">

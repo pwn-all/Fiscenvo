@@ -293,7 +293,7 @@
 		{#if po.approval && po.status === 'draft'}
 			<div class="alert {po.approval.status === 'rejected' ? 'danger' : po.approval.status === 'approved' ? 'ok' : 'warn'}" role="status">
 				{#if po.approval.status === 'pending'}
-					<strong>{t('wf.approval.pending', { date: date(po.approval.created_at.slice(0, 10)) })}</strong>
+					<strong>{t('wf.approval.pending', { date: date(po.approval.created_at) })}</strong>
 				{:else if po.approval.status === 'approved'}
 					<strong>{t('wf.approval.approved', { name: po.approval.decision?.by_name ?? '' })}</strong> {t('wf.po_approved_hint')}
 				{:else}
