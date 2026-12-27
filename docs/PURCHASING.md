@@ -403,7 +403,7 @@ bank, carries no VAT (treatment out of scope) and no cost, and is applied to the
 Decision 114/2023 Art. 1), like a prepaid rent: Dr 7900 Other expenses / Cr the bank. Applied to a bill, that cost comes back
 (Dr 1450 / Cr 7900) and the bill's own accounts and input VAT take its share (Cr 1450), so 40,000 paid in December is a cost
 of that year and the January bill of 50,000 adds 10,000. A bank line booked straight to 1450 is a cost, and money a
-supplier gives back less cost, the same way; a journal posts as written. An advance paid before `ledger_rules_from` stays in
+supplier gives back less cost, the same way; a journal posts as written. An advance paid before `ledger_rules2_from` stays in
 1450 until it is applied. An advance that is itself a supply (the supplier's
 tax invoice for it, imported services paid ahead) is entered as a purchase, and the final bill deducts it on a
 negative line.

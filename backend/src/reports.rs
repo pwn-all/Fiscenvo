@@ -917,7 +917,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
         }
         "payments" => {
             let customers = invoices::customer_map(st, ctx).await?;
-            let rules_from = ledger::rules_from(st, ctx).await?;
+            let rules_from = ledger::rules(st, ctx).await?.settled;
             let mut out = Vec::new();
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued() && s.kind == "invoice") {
                 // Use the money leg including settlement FX and rounding (IAS 21.28). Applications

@@ -4971,7 +4971,7 @@ async fn sell_asset(
 
 /// The books of `company` up to the day before `from` are closed under the earlier ledger rules.
 async fn ledger_rules(db: &sqlx::PgPool, company: &str, from: Option<&str>) {
-    sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date WHERE id = $1::text::uuid")
+    sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date, ledger_rules2_from = $2::text::date WHERE id = $1::text::uuid")
         .bind(company)
         .bind(from)
         .execute(db)

@@ -177,7 +177,7 @@ async fn group_closing_fx() {
     let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     for (seller, buyer) in [(false, false), (true, false), (false, true), (true, true)] {
         for (base, closed) in [(&a, seller), (&b, buyer)] {
-            sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date WHERE id = $1::text::uuid")
+            sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date, ledger_rules2_from = $2::text::date WHERE id = $1::text::uuid")
                 .bind(base.strip_prefix("/api/companies/").unwrap())
                 .bind(closed.then_some("2026-07-01"))
                 .execute(&db)

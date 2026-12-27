@@ -121,7 +121,7 @@ partial exemption and to the goods its payments clear ([ITEMS.md](ITEMS.md#ledge
 invoice of 1,000 standard-rated and 1,000 zero-rated (2,050) with the zero-rated line credited: the 1,050 received is
 sales of 1,000 and VAT of 50. Credit applied after a receipt or a payment moves the difference on the day it is applied;
 credit that settles a document alone books only what its accounts and VAT differ by. In a company with
-`ledger_rules_from`, entries before that day keep the split in the whole document's proportion; the first entry from
+`ledger_rules2_from`, entries before that day keep the split in the whole document's proportion; the first entry from
 that day on takes the difference. A note brought over from another app counts in the document's own proportion.
 
 When one journal clears several provisions, the cash books allocate the net payment once, in
@@ -257,7 +257,7 @@ of a day, what the books hold in other currencies (IAS 21.23 monetary items): wh
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
 retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
 retention still payable (2010), and purchases paid on a later day than bought (a credit card settled since), unless an
-employee paid (runs from `ledger_rules_from` on). The carrying value is the posted AED amount less the actual settlement
+employee paid (runs from `ledger_rules2_from` on). The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing

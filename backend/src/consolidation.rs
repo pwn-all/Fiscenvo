@@ -1046,7 +1046,7 @@ impl Eliminations {
                 let Some(sale) = &a.sale else { continue };
                 let Some(&(j, true)) = self.links[i].get(&sale.invoice_id) else { continue };
                 let Some(date) = v::parse_date(&sale.date) else { continue };
-                // Never a member's `rules_from`: its return is closed, not the group's, and the depreciation on the
+                // Never a member's own rules (`ledger::Rules`): its return is closed, not the group's, and the depreciation on the
                 // group's cost needs the seller's disposal out, whatever the day of the sale.
                 let start = since[i].max(since[j]);
                 if date <= to && start.is_none_or(|d| d <= date) {

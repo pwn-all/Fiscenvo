@@ -1203,7 +1203,7 @@ pub(crate) async fn deferrals(
     };
     let setting_at = |d: Date| if in_group(d) { rep_on } else { own_on };
     let from = crate::verification::in_force();
-    let rules_from = crate::ledger::rules_from(st, ctx).await?;
+    let rules_from = crate::ledger::rules(st, ctx).await?.credited;
     let calendar = crate::vat_group::Membership::default();
     let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
     let assessor = crate::verification::Assessor::load_in(st, ctx, from, group.map(|g| g.2)).await?;

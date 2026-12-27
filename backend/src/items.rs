@@ -1979,7 +1979,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
             }
         }
     }
-    out.extend(clearings(costs, &bills, ledger::rules_from(st, ctx).await?));
+    out.extend(clearings(costs, &bills, ledger::rules(st, ctx).await?.credited));
     Ok(out)
 }
 

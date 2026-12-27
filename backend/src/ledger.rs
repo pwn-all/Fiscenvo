@@ -1117,21 +1117,16 @@ pub fn advance_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> D
 }
 
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
-    invoice_postings_since(s, basis, None, &HashMap::new())
+    invoice_postings_since(s, basis, Rules::default(), &HashMap::new())
 }
 
 /// `notes`: the credit notes by id, whose credit applied to `s` leaves less of it to receive (`Mix`).
-fn invoice_postings_since(
-    s: &Stored,
-    basis: Basis,
-    rules_from: Option<Date>,
-    notes: &HashMap<Uuid, &Stored>,
-) -> Vec<Posting> {
+fn invoice_postings_since(s: &Stored, basis: Basis, rules: Rules, notes: &HashMap<Uuid, &Stored>) -> Vec<Posting> {
     if s.doc.deemed {
         return deemed_postings(s);
     }
-    let values = invoice_values(s, rules_from);
-    let mut out = document_postings(s, basis, rules_from, &values, notes);
+    let values = invoice_values(s, rules.settled);
+    let mut out = document_postings(s, basis, rules, &values, notes);
     if basis == Basis::Accrual || s.imported.is_some() {
         out.extend(applied_fx(s, &values));
     }
@@ -1289,12 +1284,12 @@ impl Mix {
 fn document_postings(
     s: &Stored,
     basis: Basis,
-    rules_from: Option<Date>,
+    rules: Rules,
     values: &[AmountsAed],
     notes: &HashMap<Uuid, &Stored>,
 ) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
-        return imported_invoice_postings(s, cutover, values, rules_from);
+        return imported_invoice_postings(s, cutover, values, rules.credited);
     }
     let Some(booked) = booked_on(s) else { return Vec::new() };
     let t = s.doc.totals();
@@ -1447,7 +1442,7 @@ fn document_postings(
             // up to the sales of the whole.
             let (mut received, mut booked, mut other_booked) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
             let mut held_booked = Decimal::ZERO;
-            let current = |day: Date| rules_from.is_none_or(|from| day >= from);
+            let current = |day: Date| rules.credited.is_none_or(|from| day >= from);
             // A credit note applied took its own lines, accounts and VAT off the invoice: what is received pays for the rest.
             // An opening journal holds what a note brought over from another app credits.
             let mut credits: Vec<(Date, Decimal, &Stored)> = s
@@ -1478,7 +1473,7 @@ fn document_postings(
                 // A chargeback consumes the customer's excess first. Only the change in receipts
                 // retained against this sale changes its cash revenue (MD 114/2023 Art. 1).
                 collected += aed;
-                let earned = if !current(day) {
+                let earned = if rules.settled.is_some_and(|from| day < from) {
                     aed.min(limit - received)
                 } else {
                     collected.clamp(Decimal::ZERO, limit) - received
@@ -1685,7 +1680,7 @@ fn imported_invoice_postings(
     s: &Stored,
     cutover: Date,
     values: &[AmountsAed],
-    rules_from: Option<Date>,
+    currency_from: Option<Date>,
 ) -> Vec<Posting> {
     let reference = s.number.clone().unwrap_or_default();
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
@@ -1695,7 +1690,7 @@ fn imported_invoice_postings(
         .filter(|m| m.date > cutover)
         .map(|m| {
             let currency =
-                if rules_from.is_none_or(|from| m.date >= from) { s.doc.input.currency.as_str() } else { "AED" };
+                if currency_from.is_none_or(|from| m.date >= from) { s.doc.input.currency.as_str() } else { "AED" };
             let (kind, memo, mut lines) = if refund {
                 (
                     "refund",
@@ -1747,7 +1742,7 @@ pub(crate) fn part_cost(d: &crate::expenses::ExpenseData, part: usize) -> Decima
 }
 
 /// What the cash basis reads beside a purchase: the purchases by id (what a credit note applied to a bill took back, the
-/// advance that paid it), and the day the rules on both start (`Sources::rules_from`).
+/// advance that paid it), and the day the rules on both start (`Rules::credited`).
 pub(crate) struct Credits<'a> {
     pub from: Option<Date>,
     pub purchase: &'a dyn Fn(Uuid) -> Option<&'a StoredExpense>,
@@ -2072,7 +2067,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     expense_with_suspension(e, basis, acct::VAT_SUSPENDED, None, &Credits::NONE)
 }
 
-/// `rules_from`: earlier postings keep the rules in force when their books or returns were closed (migration 0540).
+/// `rules_from`: `Rules::settled`.
 fn expense_with_suspension(
     e: &StoredExpense,
     basis: Basis,
@@ -2139,7 +2134,7 @@ fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>, 
                     e,
                     m,
                     &d.supplier_name,
-                    if rules_from.is_none_or(|from| m.day >= from) { &d.currency } else { "AED" },
+                    if credits.current(m.day) { &d.currency } else { "AED" },
                 );
                 paid.extend(advance_applied(e, m, credits).filter(|_| basis == Basis::Cash));
                 paid
@@ -3315,14 +3310,29 @@ pub(crate) async fn insert_journal_in(
 // All postings
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn rules_from(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
-    Ok(sqlx::query_scalar("SELECT ledger_rules_from FROM companies WHERE id=$1").bind(ctx.id).fetch_one(&st.db).await?)
+/// From which day each set of posting rules holds: entries are derived again on each read, so those before it keep the
+/// rules in force when their books were closed or their returns approved. `None`: always.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Rules {
+    /// Migration 0540: settlements, chargebacks, provisions paid and leases.
+    pub settled: Option<Date>,
+    /// Migration 0990: credit notes and advances on the cash basis, the currency of documents brought over, purchases paid
+    /// on a later day, input VAT deferred by a VAT group's periods.
+    pub credited: Option<Date>,
+}
+
+pub(crate) async fn rules(st: &AppState, ctx: &CompanyCtx) -> AppResult<Rules> {
+    let (settled, credited) =
+        sqlx::query_as("SELECT ledger_rules_from, ledger_rules2_from FROM companies WHERE id = $1")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    Ok(Rules { settled, credited })
 }
 
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
-    /// Earlier postings keep the rules in force when their books or returns were closed.
-    rules_from: Option<Date>,
+    rules: Rules,
     filing_day: Date,
     residual: crate::recovery::Residual,
     /// `residual` is a VAT group return's (`InGroup`).
@@ -3382,7 +3392,7 @@ pub(crate) async fn sources_in_group(
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
-        rules_from: rules_from(st, ctx).await?,
+        rules: rules(st, ctx).await?,
         filing_day: (st.filing_day)(),
         residual: Default::default(),
         group: false,
@@ -3522,14 +3532,14 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
 fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
     let notes = src.invoices.iter().filter(|s| s.kind == "credit_note").map(|s| (s.id, s)).collect();
     let mut out: Vec<Posting> =
-        src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules_from, &notes)).collect();
+        src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules, &notes)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let purchases: HashMap<Uuid, &StoredExpense> = src.expenses.iter().map(|e| (e.id, e)).collect();
-    let credits = Credits { from: src.rules_from, purchase: &|id| purchases.get(&id).copied() };
+    let credits = Credits { from: src.rules.credited, purchase: &|id| purchases.get(&id).copied() };
     let with_vat = |e: &StoredExpense| {
-        let mut p = expense_with_suspension(e, basis, &suspended, src.rules_from, &credits);
+        let mut p = expense_with_suspension(e, basis, &suspended, src.rules.settled, &credits);
         if basis == Basis::Accrual {
-            p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id), src.rules_from));
+            p.extend(input_vat_postings_with(e, &suspended, src.residual.of(e.id), src.rules.settled));
         }
         p
     };
@@ -3583,7 +3593,7 @@ fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
             src.filing_day,
             match basis {
                 Basis::Accrual => crate::recovery::PostingBasis::Accrual(&capitalised),
-                Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules_from.unwrap_or(Date::MIN)),
+                Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules.settled.unwrap_or(Date::MIN)),
             },
             &src.residual,
             src.group,
@@ -3597,14 +3607,14 @@ fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
     if basis == Basis::Cash {
         // Each payment can clear gratuity, pension, savings contributions and loan interest once.
         let role = |c: &str| role_code(&src.custom, c).unwrap_or_else(|| c.into());
-        bank_advances(&mut out, &role(acct::SUPPLIER_ADVANCES), src.rules_from);
+        bank_advances(&mut out, &role(acct::SUPPLIER_ADVANCES), src.rules.credited);
         let accounts = [
             (acct::GRATUITY_PROVISION.into(), acct::GRATUITY.into()),
             (role(acct::PENSION_PAYABLE), role(acct::PENSION_EMPLOYER)),
             (role(acct::SCHEME_PAYABLE), acct::GRATUITY.into()),
             (role(acct::ACCRUED_INTEREST), role(acct::INTEREST_EXPENSE)),
         ];
-        cash_provisions(&mut out, accounts, src.rules_from);
+        cash_provisions(&mut out, accounts, src.rules.settled);
         let roles = [acct::PENSION_PAYABLE, acct::PENSION_EMPLOYER, acct::EMPLOYEE_ADVANCES].map(role);
         pension_claims(&mut out, &src.module, &roles);
     }
@@ -3832,7 +3842,7 @@ impl Sources {
             if s.doc.payments.is_empty() {
                 continue;
             }
-            for m in payments_aed(s, &invoice_values(s, self.rules_from)) {
+            for m in payments_aed(s, &invoice_values(s, self.rules.settled)) {
                 let money = if s.kind == "invoice" { m.money } else { -m.money };
                 out.payments.insert((s.id, Some(m.id)), money);
                 if s.doc.input.currency != "AED"
@@ -3864,7 +3874,7 @@ impl Sources {
             let t = e.data.totals();
             if e.is_bill() {
                 let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
-                for m in bill_payments_aed(e, &bill_values(e, total, self.rules_from)) {
+                for m in bill_payments_aed(e, &bill_values(e, total, self.rules.settled)) {
                     out.payments.insert((e.id, Some(m.id)), sign * m.money);
                     if e.data.currency != "AED"
                         && !m.cheque
@@ -3910,7 +3920,7 @@ impl Sources {
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::at`). Deemed supplies hold no receivable.
 fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) -> Vec<Open> {
-    let current = src.rules_from.is_none_or(|from| day >= from);
+    let current = src.rules.settled.is_none_or(|from| day >= from);
     let mut out = Vec::new();
     for s in src.invoices.iter().filter(|s| s.doc.input.currency != "AED" && !s.doc.deemed) {
         if !["invoice", "credit_note"].contains(&s.kind.as_str())
@@ -3923,7 +3933,7 @@ fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) ->
         let retention = s.doc.retention_account.as_deref().unwrap_or(acct::RETENTION_RECEIVABLE);
         let open = crate::statements::invoice_open(s, day);
         let (ar, retained) = if current {
-            invoice_carried(s, day, src.rules_from)
+            invoice_carried(s, day, src.rules.settled)
         } else {
             (round2(open * s.doc.fx()), round2(held * s.doc.fx()))
         };
@@ -3942,7 +3952,7 @@ fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) ->
         if !e.is_bill() {
             // Bought and paid on a later day (a credit card settled since): owed in 2000 until then, at what its entry
             // booked. What an employee paid is owed in dirhams.
-            let owed = current
+            let owed = src.rules.credited.is_none_or(|from| day >= from)
                 && e.data.payment_method.as_deref() != Some("employee")
                 && e.data.tax_point().is_some_and(|d| d <= day)
                 && e.data.paid_date().is_some_and(|d| d > day);
@@ -3962,7 +3972,7 @@ fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) ->
         }
         let t = e.data.totals();
         let gross = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
-        let values = bill_values(e, gross, src.rules_from);
+        let values = bill_values(e, gross, src.rules.settled);
         let mut open = e.payable_amount();
         let mut carried = gross.abs();
         for (p, (aed, _)) in e.data.paid().iter().zip(&values) {
@@ -4018,7 +4028,7 @@ fn revaluations(src: &Sources, group: bool) -> Vec<Posting> {
             if let Some(rate) = run.data.rates.get(&o.currency) {
                 let diff = round2(o.fcy * rate) - o.carried;
                 // Keep the run intact in the member's ledger. In group reports keep
-                // the source of each monetary balance through the next-day reversal, whatever `rules_from`:
+                // the source of each monetary balance through the next-day reversal, whatever `rules`:
                 // it only names the documents, and one member's date would leave the other's side alone.
                 if group && let Some(id) = o.document {
                     if !diff.is_zero() {
@@ -4069,7 +4079,7 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
         src.invoices.iter().filter(|s| s.doc.input.currency != "AED" || s.doc.payments.iter().any(|p| p.rate.is_some()))
     {
         let cash = basis == Basis::Cash && s.imported.is_none();
-        let values = invoice_values(s, src.rules_from);
+        let values = invoice_values(s, src.rules.settled);
         let (currency, number) = (s.doc.input.currency.clone(), s.number.clone().unwrap_or_default());
         let invoice = s.kind == "invoice";
         if !cash && s.doc.input.lines.iter().any(|l| l.retention_of.is_some()) {
@@ -4083,7 +4093,7 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
                 .filter(|(l, _)| l.retention_of.is_some())
                 .map(|(_, x)| x.net)
                 .sum();
-            for p in document_postings(s, basis, src.rules_from, &values, &HashMap::new())
+            for p in document_postings(s, basis, src.rules, &values, &HashMap::new())
                 .into_iter()
                 .filter(|p| matches!(p.source, "invoice" | "credit_note"))
             {
@@ -4126,7 +4136,7 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
         let (currency, number) = (e.data.currency.clone(), e.data.document_number.clone().unwrap_or_default());
         let t = e.data.totals();
         let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
-        let values = bill_values(e, total, src.rules_from);
+        let values = bill_values(e, total, src.rules.settled);
         let payments = if cash { bill_cash_money(e, &values) } else { bill_payments_aed(e, &values) };
         for m in payments.into_iter().filter(|m| e.imported.is_none_or(|cut| m.day > cut)) {
             let gain = if e.data.credit_note { m.money - m.aed } else { m.aed - m.money };
@@ -7231,7 +7241,7 @@ mod tests {
         all_balanced(&ps);
         assert_eq!((at(&ps, "2026-12-09"), at(&ps, "2026-12-10")), (split, right));
         // Both in periods closed before the rule: they stay as they were.
-        later.rules_from = Some(day("2027-01-01"));
+        later.rules.credited = Some(day("2027-01-01"));
         assert_eq!(at(&derive(&later, Basis::Cash), "2027-01-31"), split);
         // The rest received since: the first open day takes what the earlier receipt split differently.
         let mut rest = docs("2026-11-20", "2026-11-25");
@@ -7243,7 +7253,7 @@ mod tests {
             method: "30".into(),
             ..Default::default()
         });
-        rest.rules_from = Some(day("2027-01-01"));
+        rest.rules.credited = Some(day("2027-01-01"));
         let ps = derive(&rest, Basis::Cash);
         all_balanced(&ps);
         // 500 of 2,050: 487.80 of sales.
@@ -7308,7 +7318,7 @@ mod tests {
         let ps = derive(&later, Basis::Cash);
         all_balanced(&ps);
         assert_eq!((at(&ps, "2027-02-09"), at(&ps, "2027-02-10")), (split, right));
-        later.rules_from = Some(day("2027-03-01"));
+        later.rules.credited = Some(day("2027-03-01"));
         assert_eq!(at(&derive(&later, Basis::Cash), "2027-03-31"), split, "closed before the rule");
     }
 
@@ -7379,14 +7389,16 @@ mod tests {
         assert_eq!(at(&ps, Some("2027-01-01"), "2027-01-31"), ["-40000", "50000", "2500", "0", "-12500"].map(d));
         // The bill's Corporate Tax tag is on its whole cost, the advance's comes back under its own.
         let tax = |ps: &[Posting]| {
-            tax_summary(ps, &chart0(), &tags(&src), |_| true, day("2026-12-01"), day("2027-12-31")).by_deductibility
+            let none = (&Gaps::default(), &HashMap::new());
+            tax_summary(ps, &chart0(), &tags(&src), none, |_| true, day("2026-12-01"), day("2027-12-31"))
+                .by_deductibility
         };
         assert_eq!((tax(&ps)["fine_penalty"], tax(&ps)["normal"]), (d("50000"), Decimal::ZERO));
         let accrual = derive(&src, Basis::Accrual);
         assert_eq!(at(&accrual, None, "2026-12-31"), ["0", "0", "0", "40000", "-40000"].map(d));
         assert_eq!(at(&accrual, None, "2027-01-31"), ["0", "50000", "2500", "0", "-52500"].map(d));
         // Paid in a year closed before the rule, it stays an asset there and leaves 1450 with the bill.
-        src.rules_from = Some(day("2027-01-01"));
+        src.rules.credited = Some(day("2027-01-01"));
         let ps = derive(&src, Basis::Cash);
         all_balanced(&ps);
         assert_eq!(at(&ps, None, "2026-12-31"), ["0", "0", "0", "40000", "-40000"].map(d));
@@ -7407,7 +7419,7 @@ mod tests {
             line("2027-01-05", "1450", "1010", "1000"),
             line("2027-01-20", "1010", "1450", "1500"),
         ];
-        src.rules_from = Some(day("2027-01-01"));
+        src.rules.credited = Some(day("2027-01-01"));
         let ps = derive(&src, Basis::Cash);
         all_balanced(&ps);
         let at = |to: &str| {
@@ -7539,7 +7551,7 @@ mod tests {
         src.runs = vec![run("2026-11-30")];
         assert_eq!(revalued(&derive(&src, Basis::Accrual), acct::PAYABLES), Decimal::ZERO, "owed in dirhams");
         let mut closed = sources_of(vec![], vec![card(false)]);
-        (closed.runs, closed.rules_from) = (vec![run("2026-11-30")], Some(day("2027-01-01")));
+        (closed.runs, closed.rules.credited) = (vec![run("2026-11-30")], Some(day("2027-01-01")));
         assert_eq!(revalued(&derive(&closed, Basis::Accrual), acct::PAYABLES), Decimal::ZERO, "a run closed before");
 
         let bought = expense("2026-06-30", "96.40", "office", |e| {
@@ -8265,7 +8277,7 @@ mod tests {
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
-            rules_from: None,
+            rules: Rules::default(),
             filing_day: crate::filings::today(),
             residual: Default::default(),
             group: false,
