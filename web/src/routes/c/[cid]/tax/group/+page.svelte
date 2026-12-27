@@ -13,6 +13,7 @@
 	import type { Group } from '#lib/reporting.ts';
 	import { memberRow, periodLoader, trueUpNotes, trueUpShare, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
+	import DisclosureAssessment from '#lib/components/DisclosureAssessment.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
@@ -346,6 +347,7 @@
 
 	// --- A voluntary disclosure of a filed group return: worked out, then recorded as submitted (TPL Art. 10) ------
 	type VdRow = { company: string; amount: string; note: string };
+	let assessment = $state<ReturnType<typeof DisclosureAssessment>>();
 	let vd = $state<{ rows: VdRow[]; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
 	let vdErrs = $state<Record<string, string>>({});
 	let vdBusy = $state(false);
@@ -366,7 +368,7 @@
 		const key = vdKey;
 		// Recorded only as previewed: the preview's revision goes back (`409 changed` once the figures differ).
 		const revision = record ? vd.view?.revision : undefined;
-		const body = { ...vd, start: r.period.start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
+		const body = { ...vd, tax_assessment: record ? assessment?.answer() : undefined, start: r.period.start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
 		try {
 			const view = await post<GroupDisclosureView>(`/api/groups/${r.group.id}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
 			if (r !== report) return;
@@ -394,7 +396,7 @@
 				return;
 			}
 			vdErrs = fieldErrors(err);
-			if (vd && Object.keys(vdErrs).some((k) => !['reference', 'submitted_on'].includes(k))) vd.view = null;
+			if (vd && Object.keys(vdErrs).some((k) => !['reference', 'submitted_on', 'assessed_payable', 'tax_assessment'].includes(k))) vd.view = null;
 			toastError(err);
 		} finally {
 			vdBusy = false;
@@ -809,6 +811,9 @@
 			{/if}
 			<p class="small muted">{t('tg.vd_books')}</p>
 			<div class="grid c2">
+				{#if x.assessment_required}
+					<DisclosureAssessment bind:this={assessment} errors={vdErrs} />
+				{/if}
 				<Field id="tgvd-ref" label={t('vd.reference')} bind:value={vd.reference} maxlength={60} dir="ltr" error={vdErrs.reference} />
 				<Field id="tgvd-on" label={t('vd.submitted_on')} type="date" bind:value={vd.submitted_on} error={vdErrs.submitted_on} />
 			</div>

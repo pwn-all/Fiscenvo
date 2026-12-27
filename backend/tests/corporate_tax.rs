@@ -1184,7 +1184,7 @@ async fn disclose(b: &mut Browser, base: &str, ct: &str, amount: &str, on: &str)
     b.ok(
         "POST",
         &format!("{base}/disclosures/{id}/submit"),
-        Some(json!({ "reference": format!("VD-{on}"), "submitted_on": on })),
+        Some(json!({ "reference": format!("VD-{on}"), "submitted_on": on, "tax_assessment":{"issued": false} })),
     )
     .await
 }

@@ -92,10 +92,13 @@ supplier payments go has changed, so confirm it with the supplier through a cont
 
 Since 1 October 2026, FTA Decision 13/2026 (made under Decree-Law 8/2017 Art. 54 (bis), added by Federal Decree-Law
 16/2025) sets the checks a registrant makes of its suppliers and of the supplies it receives before it deducts their
-input tax. The FTA may deny input tax a registrant did not verify; the law does not stop the purchase. So Fiscenvo
+input tax. Where tax evasion is established in the supply chain, the FTA may deny recovery if the buyer
+should have known. The checks are evidence of what the buyer could reasonably have known. They are not a
+blanket condition for all purchases ([FTA VATP048, 11 November 2026](https://tax.gov.ae/datafolder/Files/Guides/VAT/PublicClarifications/VATP048%20Verification%20of%20the%20Validity%20and%20Integrity%20of%20Supplies.pdf)).
+Fiscenvo
 never refuses one: it says what each purchase needs, records the checks with their evidence, and the VAT return
 warns about the input tax not verified yet (`input_tax_supplier_unverified`, with `unverified_input_tax`, the input
-tax at risk). Deferring that input tax until it is verified is a separate company choice (not built yet).
+tax at risk). Deferring that input tax until it is verified is a separate company choice ([Settings → Tax](TAX-FILING.md#deferring-unverified-input-vat)).
 
 **What a purchase needs** (from the purchase's own date; earlier purchases are never assessed):
 
@@ -115,14 +118,14 @@ before the recovery percentage); the reverse charge and import VAT are the compa
 **A supplier check** (Purchases → Suppliers → the supplier → **Supplier checks → Record a check**, five steps;
 accountants and above; the profile needs its address first, `409 supplier_address_missing`):
 
-1. *Identity* (Art. 3(1)): a company's incorporation verified in official databases or against its certificate, its
+1. *Identity* (Art. 3(1)): a company's incorporation verified in official databases or against its certificate or trade licence, its
    name, address and staff matching, and a valid Emirates ID or passport of its representative; an individual's ID
-   or passport, and a meeting in person or by video before the supply.
-2. *Place of business* (Art. 3(2)): verified electronically or by a visit, and fit for its activities.
+   or passport, and a meeting in person, by phone or by video before the supply.
+2. *Place of business* (Art. 3(2)): verified electronically (including web maps) or by a visit, and fit for its activities.
 3. *Risks* (Art. 3(3)): its address or its key staff changed more than twice in the previous 12 months, or
    transactions out of proportion with its business; each needs a written explanation. The app counts the changes
    of the profile's address and representative in its history and ticks those indicators itself.
-4. *Bank and public sources* (Art. 3(4)): a written confirmation from a UAE bank that it holds an account, and a
+4. *Bank and public sources* (Art. 3(4)): a written confirmation from a UAE bank that it holds an account (such as an IBAN letter), and a
    review of public reviews and media.
 5. *Review*: what the check achieves (incomplete, standard, enhanced). An incomplete check can be saved and
    completed later.

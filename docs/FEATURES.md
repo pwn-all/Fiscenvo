@@ -382,7 +382,9 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
     only with the buyer's declarations and a verified TRN; exports with their evidence and 90-day deadline (and the
     excise deduction per export); the margin scheme's purchases, stock book and purchase invoice; designated zones
     and tourist tax-free tags; all in **VAT registers** ([details](TAX-FILING.md#bad-debt-relief)).
-- A VAT 201 helper for output-tax boxes for any period.
+- A VAT summary by tax point and emirate, with a list of internal group invoices carrying VAT to review.
+- VAT311 support lists purchases by VAT recovered across the filing members.
+- Voluntary disclosures reducing tax from 10 November 2026 check the corrected amount against FTA assessments.
 - **Input VAT that follows the payments**: six months after the due date or on a supplier's bad-debt notice, a bill
   gives back the VAT recovered on its unpaid share, including apportioned VAT. Payment restores that credit.
   From 1 January 2027 a supply of more than AED 100,000 paid in cash recovers none. The app tracks the
@@ -407,7 +409,7 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   million are reported per emirate of receipt. Members with other owners can grant the representative a revocable
   access for the group return, so it is prepared without every owner signed in
   ([details](TAX-FILING.md#vat-groups)).
-- **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months, the Exempt Person's
+- **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months and 30-day forecasts of supplies and taxable expenses, the Exempt Person's
   application date, and an optional hold on input VAT until the supplier and the supply are verified (FTA Decision
   13/2026).
 

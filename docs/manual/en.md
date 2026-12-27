@@ -577,6 +577,10 @@ the e-invoice is only reported to the FTA, so also send it the PDF tax invoice (
 Deleting a customer moves it to the trash. Issued invoices are not affected: each one keeps a frozen
 copy of the customer's details from the day it was issued.
 
+**Medical products.** Check catalogue suggestions against the Emirates Drug Establishment approval or
+import permit. Review items zero-rated under Cabinet Decision 56/2017 and sales from 1 October 2026.
+Standalone cosmetics and nutritional supplements normally carry 5% (Cabinet Decision 195/2026).
+
 ### 4.1.1 Price lists
 
 **Items → Price lists → New price list** sets trade, wholesale, branch or negotiated prices: a markup or markdown of
@@ -817,9 +821,10 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
   If you already paid it, the supplier owes you the credit: when the money arrives, open the credit note's
   purchase (**Open the purchase**) and record the refund for the amount received.
 
-- **Deemed supply** (goods given away, taken for private use, or held when your VAT registration is
-  cancelled). Tick **Deemed supply** in the editor; price each line at what it cost (a catalogue item fills in
-  its cost). Use **The company itself (private use)** when you are the recipient. The invoice is titled
+- **Deemed supply** (goods or services given away, taken for private use, or held when your VAT registration is
+  cancelled). Tick **Deemed supply** in the editor. For goods use cost. For services divide market value by
+  (1 + last year's net profit margin, using the sector average if unavailable), then multiply by last year's
+  proportion of costs bearing input VAT. Enter this value manually and keep the calculation in Files. Use **The company itself (private use)** when you are the recipient. The invoice is titled
   *Tax Invoice · Deemed Supply*, has no due date, and is only reported to the FTA. Nobody pays it: the app books
   only its VAT (as a cost, or as owner drawings for private use) and puts its value and VAT in box 1.
 - **Deliver to.** Under **More options → Deliver to** choose the buyer's address, one of its delivery
@@ -859,6 +864,7 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   this invoice's PDF too** if your buyer wants it. They travel inside the e-invoice as they were when you issued it.
 - **One credit note for several invoices.** In a credit note, **Also credits** lists the customer's other issued
   invoices: tick those the credit note corrects too. The credit settles the original invoice first, then the others.
+  Issue separate credits by establishment emirate and for online sales by delivery emirate. Keep online and other sales separate.
   Keep your sales separate from each principal's sales. Enter only the remaining amounts and quantities.
   A previous credit still counts if you undo its application.
   Bad-debt relief uses the VAT left after these credits.
@@ -1720,9 +1726,15 @@ from the document's date or from the end of its month. A bill to pay later is th
 invoice on the customer's (else the company's). Details:
 [SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
 
+For a foreign-currency purchase, enter the supply date to obtain its Central Bank rate. Check the AED tax against the supplier’s invoice and enter its rate if needed.
+
+For a supplier credit correcting a mixed bill, enter the original document number and apply the credit to that bill so the remaining VAT follows the lines still owed.
+
+For a price reduction under reverse charge, record the credit note’s receipt date. Both sides of the VAT adjustment follow receipt, even when you enter the original supply date.
+
 **Bills left unpaid.** A bill still unpaid six months after its due date gives back its input VAT in the VAT return
 holding the first day after those six months, and recovers it in the return of the day it is paid (Executive
-Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
+Regulation Art. 54(2)). The six months for a supplier’s bad-debt notice run from the date of supply. When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
 bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use
@@ -2073,7 +2085,7 @@ Fiscenvo checks the period's data and lists what it finds:
 | Corrections that need a voluntary disclosure, or found late | See **Corrections of earlier returns** (6.3). |
 | Bills whose input VAT this return takes back or recovers | Information: unpaid six months after their due date, written off by the supplier, paid later or paid in cash above the limit (5.8). The amounts are in box 9's adjustment column (box 10 has none) and in **Unpaid bills and cash payments**. |
 | Input VAT not recovered: paid in cash above AED 100,000 | Check how the purchase was paid; if it was paid by bank, record that payment (5.8). |
-| Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. An earlier bill paid in cash can trigger review in the payment period. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
+| Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. An earlier bill paid in cash can trigger review in the payment period. A late invoice can trigger review on receipt if its supply takes a prior twelve-month total over the limit. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
 | Input VAT without the tax invoice on file, typed in instead of the e-invoice received, or a reverse charge or import without its documents | Attach the supplier's invoice (and the customs declaration number for imports), or convert the e-invoice received. |
 
 ### 6.5 Review and approval
@@ -2215,7 +2227,7 @@ a balance brought forward, enter the date the credit actually arose and indicate
 The account shows a separate refund date when it differs and emails you 90 and 30 days before expiry. Choose **Record** (owner or admin) for a
 payment, a penalty the FTA charged, a credit from before Fiscenvo, a credit the FTA used elsewhere, or a refund
 applied for, decided or received. For a refund application, **Largest input tax** on the return exports the
-purchases with the most input tax. Each offset or refund needs available credit on its own date. If an
+largest positive claims after allocation and bill adjustments. A group schedule identifies each member by company ID. Each offset or refund needs available credit on its own date. If an
 entry is wrong, correct dependent refunds and offsets before removing their source.
 
 Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
@@ -2256,13 +2268,16 @@ outputs, leave the percentage empty and Fiscenvo divides the year's taxable supp
 differ by more than AED 250,000 (less for a shorter year), Fiscenvo adds the difference to box 9's adjustment with
 the yearly correction, and the **Partial exemption** card shows both.
 
+For a VAT group joining date inside a period, the separate return through the day before joining is due 28 days after that day, adjusted for weekends and holidays. Check any specific deadline given by the FTA.
+
 **Capital assets scheme.** A business asset that costs AED 5,000,000 or more without VAT and lasts 5 years or more
 (10 for a building) is a capital asset: its VAT recovery is corrected each tax year for 5 years (10 for a building)
 when its use changes.
 
 1. Record it as a capital purchase (or add it in **Accounting → Fixed assets**), then open it in the fixed asset
    register and tick **Under the VAT capital assets scheme**. The register suggests it when the cost and life
-   qualify. Tick **A building** for 10 years.
+   qualify. Tick **A building** for 10 years. Year 1 normally follows acquisition. Choose first use for
+   internally developed assets or those owned before VAT registration. Check the selected basis on existing assets.
 2. Fiscenvo combines the VAT on all lines of the asset purchase and includes eligible bank payments
    made in its first year. A building used equally for taxable and exempt supplies by input VAT starts
    with 50% recovery. For an asset added by hand, enter both the input VAT and the first-year percentage.
@@ -2293,7 +2308,7 @@ months after the date of supply, once the return of that supply's period is file
 the liability settled. A pending submission does not qualify.
 
 1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
-   makes a notice in English and Arabic with the invoice number and date and the amount written off, keeps it in
+   makes a notice in English and Arabic with the invoice number, date, amount written off and VAT in AED after credits, keeps it in
    **Files** with the invoice and emails it through your mail server.
 2. **Write off.** Choose **2. Write off and claim the VAT**, give the date (also the date of the claim), the amount
    (all that is owed, or part of it), the day you told the customer (on or before the write-off) and a reason. What a
@@ -2355,6 +2370,9 @@ group member reported separately. If the time has passed, check the original fil
 application before proceeding. The exception for an overclaimed refund requires an eligible application
 on which the FTA has yet to decide. Select the application on the saved draft and check the new deadline.
 If you are recording a disclosure already submitted, use its actual submission date.
+For reductions from 10 November 2026, confirm whether the FTA assessed the return and enter the assessed
+Payable Tax if so. A disclosure cannot take the tax below that amount. Check whether to seek an assessment
+review within 40 business days of notification (Tax Procedures Law Art. 28).
 
 On the filed return choose **Prepare a voluntary disclosure**.
 
@@ -2412,10 +2430,16 @@ only in the register appears among the excluded amounts and leaves your other su
 The **Tax** page compares your taxable supplies of the last 12 months, including zero-rated bank income less refunds,
 with the VAT thresholds: above AED 375,000 a
 company not registered must apply within 30 days, above AED 187,500 it may register voluntarily, and a registered
-company below AED 187,500 for 12 months applies to deregister within 20 business days. The forecast
+company below AED 187,500 for 12 months checks deregistration within 20 business days. Supplies or taxable
+expenses expected above AED 187,500 in the following 30 days qualify for voluntary registration and exclude
+mandatory deregistration on low turnover. The forecast
 counts sales recorded for the next 30 days, including draft invoices. If a commitment such as a signed contract
 established the expectation earlier, record the date in the company's tax details. The registration deadline
 runs from the first trigger, even once the sale date passes.
+
+Supplier checks help show that you could not have known of tax evasion in the supply chain.
+For an individual you can record a phone call before supply. A trade licence, online map and bank
+IBAN letter can support the company, premises and account checks respectively (FTA VATP048).
 
 **Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
@@ -2485,7 +2509,7 @@ seller's margin out of profit until the goods are resold outside the group.
 open **Settings → Tax & filing → Input VAT recovery** and, in the first step, add that year: the date it was passed,
 the amount and the Qualifying Registrant confirmation. For the next two years your e-commerce invoices are reported
 in the emirate of the delivery address, and each emirate's box shows e-commerce and other supplies separately. Check
-**E-commerce invoices without a UAE delivery emirate** before you approve. The VAT summary also uses the delivery
+**E-commerce invoices without a UAE delivery emirate** before you approve. The VAT summary excludes sales between members from their effective group dates and lists any such documents with VAT for correction. It also uses the delivery
 emirate for sales in these reporting periods. For a correction or voluntary disclosure in boxes 1a to 1g, tick
 **E-commerce supply** for online sales. Enter in-store sales separately.
 

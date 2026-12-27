@@ -4083,6 +4083,7 @@ async fn record_links(
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
+            credited_vat: None,
             cleared: None,
             voucher: None,
         };

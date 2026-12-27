@@ -174,6 +174,7 @@ export type FixedAsset = {
 export type CapitalScheme = {
 	building: boolean;
 	first_use?: string | null;
+	first_use_year?: boolean;
 	input_tax?: string | null;
 	initial_percent?: string | null;
 	uses: { year: number; attribution: 'taxable' | 'exempt' | 'residual' }[];

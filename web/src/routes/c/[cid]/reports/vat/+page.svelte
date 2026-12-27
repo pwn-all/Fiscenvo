@@ -55,6 +55,9 @@
 			<div class="alert danger" role="alert">{error}</div>
 		{:else if report}
 			<div class="stack loose">
+				{#if report.internal_vat.length}
+					<div class="alert warn">{t('vr.internal_vat')} {report.internal_vat.join(', ')}</div>
+				{/if}
 				<section class="card flush">
 					{#if report.rows.length}
 						<div class="table-wrap">

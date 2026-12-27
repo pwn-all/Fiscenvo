@@ -174,6 +174,10 @@ pub struct Period {
     pub due: Date,
 }
 
+pub(crate) fn vat_due(h: &Holidays, end: Date) -> Date {
+    business_day(h, end + Duration::days(28))
+}
+
 /// VAT period containing `d`. Returns are due 28 days after the period ends.
 pub fn vat_period(s: &Settings, d: Date) -> Period {
     // ER Art. 62. A legacy anchor only fixes the stagger. An assigned end also fixes registration.
@@ -193,7 +197,7 @@ pub fn vat_period(s: &Settings, d: Date) -> Period {
     if let Some(last) = s.vat_final {
         if d <= last { end = end.min(last) } else { start = start.max(last.next_day().unwrap_or(d)) }
     }
-    Period { start, end, due: business_day(&s.holidays, end + Duration::days(28)) }
+    Period { start, end, due: vat_due(&s.holidays, end) }
 }
 
 /// Financial year containing `d` (or the company's first Tax Period, 6 to 18 months). Corporate Tax
@@ -3597,7 +3601,11 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
             if kind == "vat" && !cal.registered(date) {
                 return Err(AppError::not_found());
             }
-            let period = period_of(kind, &cal, date);
+            let mut period = period_of(kind, &cal, date);
+            // The calendar start remains the filing key. The standalone period can end at joining.
+            if kind == "vat" && crate::vat_group::participants(st, ctx, period.start, period.end).await?.is_none() {
+                period.due = Box::pin(own_days(st, ctx, &period)).await?.due;
+            }
             if kind == "ct" {
                 // Older installations could move the calendar across a frozen period. Keep the
                 // original reachable and never offer another assessment covering the same days.
@@ -3646,10 +3654,6 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, kind: &str, start: &str) -> Ap
         }
         _ => return Err(AppError::not_found()),
     };
-    // A member's period in its group is the representative's to file, also restored or registered again (`own_days`).
-    if kind == "vat" && crate::vat_group::participants(st, ctx, p.start, p.end).await?.is_none() {
-        Box::pin(own_days(st, ctx, &p)).await?;
-    }
     if p.start != date {
         return Err(AppError::not_found());
     }
@@ -4151,6 +4155,45 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     Ok((fig, checks, inp))
 }
 
+/// VAT311 support. Use the reporting population, allocated residual VAT and the same dated changes
+/// as VAT 201. Released tax may belong to a purchase from an earlier period.
+pub(crate) async fn refund_purchases(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: Period,
+) -> AppResult<Vec<(Decimal, Uuid, StoredExpense)>> {
+    let filing = load(st, ctx, "vat", p).await?;
+    let (live, _, inp) = Box::pin(figures(st, ctx, &filing)).await?;
+    let shown = frozen_figures(&filing).unwrap_or(&live);
+    let mut tax = BTreeMap::<Uuid, Decimal>::new();
+    for e in &inp.expenses {
+        let mut vat = e.data.totals().recoverable_vat_aed;
+        if !e.data.cash_blocked()
+            && let Some((nine, ten)) = inp.residual.recovered.get(&e.id)
+        {
+            vat += *nine + *ten;
+        }
+        tax.insert(e.id, vat);
+    }
+    for change in shown["input_vat"]["changes"].as_array().into_iter().flatten() {
+        let Some(id) = change["expense_id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) else { continue };
+        for key in ["box9", "box10"] {
+            if let Some(value) = change[key].as_str().and_then(|s| s.parse::<Decimal>().ok()) {
+                *tax.entry(id).or_default() += value;
+            }
+        }
+    }
+    Ok(inp
+        .history
+        .into_iter()
+        .filter_map(|e| {
+            let vat = tax.remove(&e.id)?;
+            let company = inp.ref_companies.get(&e.id).copied().unwrap_or(ctx.id);
+            (vat > Decimal::ZERO && !e.data.credit_note).then_some((round2(vat), company, e))
+        })
+        .collect())
+}
+
 /// The days of VAT period `p` a company's own return reports: all of them, but those its VAT group's representative's
 /// return reports (`vat_group::Membership::own`: a member's periods in the group, and of one it joined or left within
 /// on a day the FTA set, those days), live, restored or registered again; once filed, the days it reported, kept with
@@ -4165,7 +4208,11 @@ pub(crate) async fn own_days(st: &AppState, ctx: &CompanyCtx, p: &Period) -> App
     .fetch_optional(&st.db)
     .await?;
     let kept = kept.filter(|k| k.0 == "filed").map(|k| (k.1, k.2));
-    reported_days(kept, &crate::vat_group::Membership::load(st, ctx).await?, p)?
+    let membership = crate::vat_group::Membership::load(st, ctx).await?;
+    if kept.is_none() && membership.others.is_empty() {
+        return Ok(*p);
+    }
+    reported_days(kept, &membership, p, &holidays(&st.db, ctx.id).await?)?
         .ok_or_else(|| AppError::conflict("vat_representative", "The VAT group's representative files this period"))
 }
 
@@ -4175,10 +4222,11 @@ fn reported_days(
     filed: Option<(Option<Date>, Option<Date>)>,
     membership: &crate::vat_group::Membership,
     p: &Period,
+    h: &Holidays,
 ) -> AppResult<Option<Period>> {
     match filed {
         Some((from, until)) => Ok(Some(Period { start: from.unwrap_or(p.start), end: until.unwrap_or(p.end), ..*p })),
-        None => membership.own(p),
+        None => membership.own(p, h),
     }
 }
 
@@ -5126,6 +5174,7 @@ pub(crate) struct Thresholds {
     /// The first month with a sale: 12 months of history are known from 11 months after it.
     pub first: Option<i32>,
     forecast: BTreeMap<Date, Decimal>,
+    expense_forecast: BTreeMap<Date, Decimal>,
 }
 
 /// What a sales document adds to the taxable supplies of the thresholds, in AED (`Thresholds`).
@@ -5165,12 +5214,16 @@ impl Thresholds {
     /// Use the same signed supplies for both tests under VAT Arts. 13 and 19.
     /// Each enters the forecast when both known and within 30 days, then
     /// leaves it on the supply day. Only actual supplies count historically.
-    fn supply(&mut self, known: Date, supply: Date, amount: Decimal, actual: bool) {
+    fn forecast(map: &mut BTreeMap<Date, Decimal>, known: Date, supply: Date, amount: Decimal) {
         let start = known.max(supply.saturating_sub(Duration::days(30)));
         if start < supply {
-            *self.forecast.entry(start).or_default() += amount;
-            *self.forecast.entry(supply).or_default() -= amount;
+            *map.entry(start).or_default() += amount;
+            *map.entry(supply).or_default() -= amount;
         }
+    }
+
+    fn supply(&mut self, known: Date, supply: Date, amount: Decimal, actual: bool) {
+        Self::forecast(&mut self.forecast, known, supply, amount);
         if actual {
             *self.supplies.entry(month_index(supply)).or_default() += amount;
         }
@@ -5220,12 +5273,14 @@ impl Thresholds {
                 // Goods under a customs suspension are not imported yet (Executive Regulation Art. 47(1)): their
                 // release, an import of its own, counts.
                 let imported = d.treatment == "import_goods" && d.customs != "suspended";
+                let known = e.created_at.to_offset(time::macros::offset!(+4)).date();
                 if d.treatment == "reverse_charge" || imported {
-                    t.supply(e.created_at.to_offset(time::macros::offset!(+4)).date(), day, net, true);
-                    *t.expenses.entry(month).or_default() += net;
-                } else if d.treatment == "standard" {
-                    *t.expenses.entry(month).or_default() += net;
+                    t.supply(known, day, net, true);
+                } else if d.treatment != "standard" {
+                    continue;
                 }
+                Self::forecast(&mut t.expense_forecast, known, d.supply_day().unwrap_or(day), net);
+                *t.expenses.entry(month).or_default() += net;
             }
         }
         t
@@ -5249,13 +5304,14 @@ pub(crate) fn registration(
     h: &Holidays,
 ) -> Value {
     let (upcoming, expected) = forecast;
+    let upcoming_expenses = |on: Date| t.expense_forecast.range(..=on).map(|(_, v)| *v).sum::<Decimal>();
     let last = month_index(today) - 1; // the last month that has ended
     let window = |m: i32| (first_of(m - 11).to_string(), last_of(m).to_string());
     let (from, to) = window(last);
     let mut out = json!({
         "registered": registered, "from": from, "to": to,
         "supplies": round2(Thresholds::rolling(&t.supplies, last)), "expenses": round2(Thresholds::rolling(&t.expenses, last)),
-        "upcoming": round2(upcoming), "status": null,
+        "upcoming": round2(upcoming), "upcoming_expenses": round2(upcoming_expenses(today)), "status": null,
     });
     if !registered {
         if let Some(m) = (last - 23..=last).find(|m| Thresholds::rolling(&t.supplies, *m) > MANDATORY_THRESHOLD) {
@@ -5265,7 +5321,9 @@ pub(crate) fn registration(
         } else if let Some(since) = expected {
             (out["status"], out["since"]) = (json!("expected"), json!(since.to_string()));
             out["apply_by"] = json!((since + Duration::days(30)).to_string());
-        } else if Thresholds::rolling(&t.supplies, last) > VOLUNTARY_THRESHOLD
+        } else if upcoming > VOLUNTARY_THRESHOLD
+            || upcoming_expenses(today) > VOLUNTARY_THRESHOLD
+            || Thresholds::rolling(&t.supplies, last) > VOLUNTARY_THRESHOLD
             || Thresholds::rolling(&t.expenses, last) > VOLUNTARY_THRESHOLD
         {
             out["status"] = json!("voluntary");
@@ -5277,6 +5335,9 @@ pub(crate) fn registration(
         t.first.is_some_and(|f| f <= m - 11)
             && Thresholds::rolling(&t.supplies, m) < VOLUNTARY_THRESHOLD
             && Thresholds::rolling(&t.expenses, m) <= VOLUNTARY_THRESHOLD
+            // Arts. 21(1)(b), 17(2). Use only commitments known at this candidate month end.
+            && t.forecast.range(..=last_of(m)).map(|(_, v)| *v).sum::<Decimal>() <= VOLUNTARY_THRESHOLD
+            && upcoming_expenses(last_of(m)) <= VOLUNTARY_THRESHOLD
     };
     if below(last) {
         let mut m = last;
@@ -5537,22 +5598,23 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
             // Its periods in the group are the representative's; one it joined or left within has a return of its own
             // days (`own_days`).
             let days = match kind {
-                "vat" => reported_days(reported.get(&p.start).copied(), &membership, &p),
+                "vat" => reported_days(reported.get(&p.start).copied(), &membership, &p, &s.holidays),
                 _ => Ok(Some(p)),
             };
             if matches!(days, Ok(None)) {
                 continue;
             }
+            let mut effective = days.ok().flatten().unwrap_or(p);
             let stored = statuses.get(&(kind.to_string(), p.start));
-            if stored.is_none() && p.due < started.date() {
+            if stored.is_none() && effective.due < started.date() {
                 continue;
             }
-            p.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), p.due);
+            effective.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), effective.due);
             let owed = crate::tax_account::outstanding(&account, kind, p.start);
-            let mut row = summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed);
-            if let Ok(Some(days)) = days {
-                reporting_days(&mut row, &p, &days);
-            }
+            let mut row = summary(kind, &effective, stored.map_or("open", |(status, _)| status.as_str()), today, owed);
+            row["period_start"] = json!(p.start.to_string());
+            row["period_end"] = json!(p.end.to_string());
+            reporting_days(&mut row, &p, &effective);
             out.push(row);
         }
         out
@@ -5685,7 +5747,15 @@ pub async fn filing_data(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Opt
         Some(s) => s.to_string(),
         None => {
             let s = require_settings(st, ctx).await?;
-            period_of(kind, &s, last_ended(kind, &s, today())).start.to_string()
+            let mut last = last_ended(kind, &s, today());
+            if kind == "vat" && s.registered(today()) {
+                let current = vat_period(&s, today());
+                let membership = crate::vat_group::Membership::load(st, ctx).await?;
+                if matches!(membership.own(&current,&s.holidays)?,Some(days) if days.end < today()) {
+                    last = today();
+                }
+            }
+            period_of(kind, &s, last).start.to_string()
         }
     };
     let p = resolve(st, ctx, kind, &start).await?;
@@ -7541,12 +7611,17 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                 .bind(cid)
                 .fetch_one(&st.db)
                 .await?;
-        let group_filed: Vec<(Date, Date)> = sqlx::query_as(
+        let mut group_filed: Vec<(Date, Date)> = sqlx::query_as(
             "SELECT period_start, period_end FROM vat_group_periods WHERE company_id = $1 AND NOT representative",
         )
         .bind(cid)
         .fetch_all(&st.db)
         .await?;
+        if let Some(first) = group_from {
+            group_filed.push((first, group_until.unwrap_or(Date::MAX)));
+        }
+        let membership =
+            crate::vat_group::Membership { others: crate::vat_group::runs(group_filed), ..Default::default() };
         // An excise-registered company's months: its registration is sealed, its excise returns are not.
         let excise: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'excise')")
@@ -7560,6 +7635,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
             // The period that just ended (returns are prepared after the period) and the one before it.
             let mut cursor =
                 if kind == "excise" { of(kind, today).start - Duration::days(1) } else { last_ended(kind, &s, today) };
+            if kind == "vat" && s.registered(today) {
+                let current = vat_period(&s, today);
+                if matches!(membership.own(&current,&s.holidays),Ok(Some(days)) if days.end < today) {
+                    cursor = today;
+                }
+            }
             for _ in 0..2 {
                 if kind == "vat" && !s.registered(cursor) {
                     break;
@@ -7569,10 +7650,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                     break;
                 }
                 cursor = p.start - Duration::days(1);
-                let registered = group_from.is_some_and(|d| d <= p.start) && group_until.is_none_or(|d| p.end <= d);
-                if kind == "vat" && (registered || group_filed.iter().any(|(a, b)| *a <= p.start && p.end <= *b)) {
-                    continue;
-                }
+                let days = if kind == "vat" {
+                    let Ok(Some(days)) = membership.own(&p, &s.holidays) else { continue };
+                    days
+                } else {
+                    p
+                };
                 let status: Option<String> = sqlx::query_scalar(
                     "SELECT status FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3",
                 )
@@ -7584,16 +7667,22 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
                 if status.as_deref() == Some("filed") {
                     continue;
                 }
-                if status.is_none() && p.due < started.date() {
+                if status.is_none() && days.due < started.date() {
                     continue; // due before the company joined: filed outside the app
                 }
-                let Some(stage) = stage(kind, &p, today) else { continue };
-                if stage == "overdue" && (today - p.due).whole_days() > 60 {
+                let Some(stage) = stage(kind, &days, today) else { continue };
+                if stage == "overdue" && (today - days.due).whole_days() > 60 {
                     continue; // stop nagging about long-overdue periods
                 }
                 let link = format!("{}/c/{cid}/tax/{kind}/{}", st.cfg.public_url, p.start);
-                let (subject, body) =
-                    mail::reminder(kind, &stage, &p.start.to_string(), &p.end.to_string(), &p.due.to_string(), &link);
+                let (subject, body) = mail::reminder(
+                    kind,
+                    &stage,
+                    &days.start.to_string(),
+                    &days.end.to_string(),
+                    &days.due.to_string(),
+                    &link,
+                );
                 if !mail::send_tax_reminder(st, cid, kind, p.start, &stage, true, (subject, body)).await? {
                     continue;
                 }
@@ -7909,6 +7998,13 @@ mod tests {
 
     #[test]
     fn reminder_stages() {
+        let q = Period { start: date!(2026 - 10 - 01), end: date!(2026 - 12 - 31), due: date!(2027 - 01 - 28) };
+        let m = crate::vat_group::Membership { others: vec![(date!(2026 - 11 - 15), Date::MAX)], ..Default::default() };
+        let part = m.own(&q, &Holidays::default()).unwrap().unwrap();
+        assert_eq!(part.due, date!(2026 - 12 - 14));
+        assert_eq!(stage("vat", &part, date!(2026 - 11 - 15)).as_deref(), Some("closed"));
+        assert_eq!(stage("vat", &part, date!(2026 - 12 - 07)).as_deref(), Some("due_7"));
+        assert_eq!(summary("vat", &part, "open", date!(2026 - 12 - 27), None)["state"], "overdue");
         let p = Period { start: date!(2026 - 08 - 01), end: date!(2026 - 10 - 31), due: date!(2026 - 11 - 28) };
         assert_eq!(stage("vat", &p, date!(2026 - 11 - 01)).as_deref(), Some("closed"));
         assert_eq!(stage("vat", &p, date!(2026 - 11 - 10)), None);
@@ -8115,6 +8211,31 @@ mod tests {
         assert_eq!(integrator_answer(&Value::Null, &rec).unwrap()["reference"], "FTA-42");
         assert_eq!(integrator_answer(&json!({"status":"filed"}), &rec).unwrap()["reference"], "FTA-42");
         assert_eq!(rec.reference.as_deref(), Some("job-1"));
+    }
+
+    #[test]
+    fn registration_uses_forward_voluntary_threshold() {
+        let h = Holidays::default();
+        let today = date!(2026 - 12 - 27);
+        let known = date!(2026 - 11 - 25);
+        let supply = date!(2026 - 12 - 29);
+        for expense in [true, false] {
+            for (amount, qualifies) in [("187500.00", false), ("187500.01", true), ("200000", true)] {
+                let mut t = Thresholds::default();
+                t.first = Some(month_index(date!(2025 - 12 - 01)));
+                for m in 0..12 {
+                    t.supplies.insert(t.first.unwrap() + m, Decimal::from(12500));
+                }
+                if expense {
+                    Thresholds::forecast(&mut t.expense_forecast, known, supply, amount.parse().unwrap());
+                } else {
+                    t.supply(known, supply, amount.parse().unwrap(), false);
+                }
+                let check = |reg| registration(&t, reg, t.expected(today, None), today, &h);
+                assert_eq!(check(false)["status"] == "voluntary", qualifies);
+                assert_eq!(check(true)["status"].is_null(), qualifies);
+            }
+        }
     }
 
     /// B097: the registration thresholds, to the fils.

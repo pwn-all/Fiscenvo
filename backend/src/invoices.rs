@@ -3180,6 +3180,17 @@ pub(crate) async fn issue_loaded(
         }
     }
     if credit && !self_billed {
+        // One credit has one VAT 201 reporting location. A missing establishment inherits the sale's.
+        if let Some(original) = &corrected
+            && s.doc.input.credit_note.as_ref().is_some_and(|c| !c.references.is_empty())
+        {
+            if s.doc.input.emirate.is_none() {
+                s.doc.input.emirate.clone_from(&original.doc.input.emirate);
+            }
+            if !same_credit_location(&s, original) {
+                return Err(AppError::field("credit_note.original_invoice_id", "credit_location"));
+            }
+        }
         // The customer issues the credit notes of the sales it raised while its agreement covers them (as above).
         let buyer_issues =
             customer.data.self_billed_by.as_ref().is_some_and(|a| a.covers(&s.doc.input.issue_date, true));
@@ -3529,6 +3540,9 @@ async fn credit_references(
         {
             return Err(invalid());
         }
+        if !same_credit_location(s, &o) {
+            return Err(AppError::field(format!("credit_note.references.{i}.invoice_id"), "credit_location"));
+        }
         let number = o.original_number().unwrap_or_default();
         out.push(InvoiceRef { invoice_id: Some(o.id), number, issue_date: o.doc.input.issue_date.clone() });
     }
@@ -3604,6 +3618,14 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
         out.push(("customer.trn_verified_on".into(), "required"));
     }
     out
+}
+
+// ER Art. 72. Both the establishment and the destination split must fit one reporting row.
+fn same_credit_location(note: &Stored, original: &Stored) -> bool {
+    let online = |s: &Stored| s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
+    note.doc.input.emirate == original.doc.input.emirate
+        && online(note) == online(original)
+        && (!online(note) || crate::filings::delivery(note) == crate::filings::delivery(original))
 }
 
 // Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
@@ -3962,6 +3984,7 @@ async fn book_self_billed(
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
+            credited_vat: b.data.credited_vat(&credit.data, amount),
             cleared: None,
             voucher: None,
         };
@@ -4818,6 +4841,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     // A summary may span the start or end of the destination reporting window.
     let split = crate::filings::ecommerce_dates(&st, &ctx).await?;
     let mut box1: std::collections::BTreeMap<String, (Decimal, Decimal)> = Default::default();
+    let group = crate::vat_group::load(&st, &ctx).await?;
+    let mut internal_vat = Vec::new();
     // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
     for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
         let Some(date) = crate::filings::tax_date(s) else { continue };
@@ -4826,6 +4851,12 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
         }
         let fx = s.doc.fx();
         let t = s.doc.totals();
+        if group.as_ref().is_some_and(|g| g.internal_sale(ctx.id, s)) {
+            if !t.tax_total_aed.is_zero() || !t.margin_vat_aed.is_zero() {
+                internal_vat.push(s.number.clone().unwrap_or_else(|| s.id.to_string()));
+            }
+            continue;
+        }
         for b in t.breakdown {
             // Margin-scheme sales: the price less the VAT on the margins, and that VAT (FTA guide VATGPM1 6.2).
             let margin_vat = if b.category == calc::MARGIN { t.margin_vat_aed } else { zero };
@@ -4846,6 +4877,7 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let (s_base, s_vat) = (s_base + n_base, s_vat + n_vat);
     Ok(Json(json!({
         "from": from.to_string(), "to": to.to_string(), "emirate": profile.address.emirate,
+        "internal_vat": internal_vat,
         "rows": rows.iter().filter(|r| r.4 > 0).map(|r| json!({
             "category": r.0, "rate": r.1, "taxable_aed": r.2, "tax_aed": r.3, "documents": r.4,
         })).collect::<Vec<_>>(),

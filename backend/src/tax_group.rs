@@ -345,6 +345,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
                 l.pre_grouping_continuity.get_or_insert(!dlost);
             }
             d.result = Default::default();
+            d.tax_assessment = None;
             d.prior_disclosures.clear();
             d.prior_filings = None;
             d.balances.retain(|c, _| *c == company);
@@ -2159,6 +2160,8 @@ pub struct GroupRow {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct GroupDisclosure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_assessment: Option<crate::disclosures::TaxAssessment>,
     pub rows: Vec<GroupRow>,
     pub reason: String,
     pub aware_on: String,
@@ -4651,6 +4654,8 @@ fn disclosure_json(
         "deadline": deadline,
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
         "before": figures_of(before), "after": figures_of(&d.result), "lines": d.lines,
+        "assessment_required": crate::disclosures::assessment_required(on, difference),
+        "tax_assessment": d.tax_assessment,
         "difference": difference, "route": route,
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.audit_notified,
                      "amount": penalty.amount },
@@ -4660,6 +4665,7 @@ fn disclosure_json(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DisclosureIn {
+    tax_assessment: Option<crate::disclosures::TaxAssessment>,
     start: String,
     rows: Vec<GroupRow>,
     reason: String,
@@ -4764,7 +4770,8 @@ async fn disclose(
         req.rows.into_iter().map(|r| GroupRow { amount: round2(r.amount), note: r.note.trim().into(), ..r }).collect();
     let before = f.latest();
     let (result, lines, balances) = group_corrected(&l.ms, before, &rows, p, carry.as_ref());
-    let d = GroupDisclosure {
+    let mut d = GroupDisclosure {
+        tax_assessment: None,
         rows,
         reason: req.reason.trim().into(),
         aware_on: req.aware_on,
@@ -4795,6 +4802,13 @@ async fn disclose(
         return Ok(Json(view));
     }
     consolidation::unchanged(&auth, &previewed, &read, Some(&shown))?;
+    d.tax_assessment = crate::disclosures::check_assessment(
+        on.expect("validated"),
+        round2(d.result.payable - before.0.payable),
+        d.result.payable,
+        req.tax_assessment,
+    )?;
+    view["tax_assessment"] = json!(d.tax_assessment);
     // Taxes paid by credits, losses, pre-grouping losses or R&D credits carried into later periods change without a
     // difference.
     let changed = d.result.tax != before.0.tax

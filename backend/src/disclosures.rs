@@ -97,6 +97,8 @@ pub struct Data {
     pub approved_at: Option<String>,
     /// The figures approved (`reviewed`), as a digest: submitted only while they are still those (`submit`).
     pub approved_figures: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_assessment: Option<crate::disclosures::TaxAssessment>,
     pub submitted_by: Option<String>,
     /// The FTA's reference of the submission.
     pub reference: Option<String>,
@@ -800,6 +802,8 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.data.audit_notified,
                      "amount": penalty.amount, "provisional": penalty.provisional },
         "assessment_on": d.data.assessment_on,
+        "assessment_required": assessment_required(on, difference),
+        "tax_assessment": d.data.tax_assessment,
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
         "rd_overused": rd_overused,
         "transfers_reduced": transfers_reduced(&before, &after),
@@ -1267,10 +1271,47 @@ async fn approve(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SubmitIn {
+    tax_assessment: Option<TaxAssessment>,
     reference: String,
     submitted_on: String,
     /// The `revision` the member submitted from; left out: whatever is approved now.
     revision: Option<String>,
+}
+
+/// TPL Art. 10(3), as amended by Decree-Law 15/2026. Independent of
+/// assessment_on, which dates an audit penalty.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TaxAssessment {
+    issued: bool,
+    payable: Option<Decimal>,
+}
+
+pub(crate) fn assessment_required(on: Date, difference: Decimal) -> bool {
+    on >= time::macros::date!(2026 - 11 - 10) && difference < Decimal::ZERO
+}
+
+pub(crate) fn check_assessment(
+    on: Date,
+    difference: Decimal,
+    corrected: Decimal,
+    answer: Option<TaxAssessment>,
+) -> AppResult<Option<TaxAssessment>> {
+    if !assessment_required(on, difference) {
+        return Ok(None);
+    }
+    let mut a = answer.ok_or_else(|| AppError::field("tax_assessment", "required"))?;
+    if a.issued {
+        let amount = a.payable.ok_or_else(|| AppError::field("assessed_payable", "required"))?;
+        let mut errors = Errors::default();
+        errors.decimal("assessed_payable", amount, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+        errors.finish()?;
+        if corrected < amount {
+            return Err(AppError::field("assessed_payable", "assessment_review"));
+        }
+    } else {
+        a.payable = None;
+    }
+    Ok(Some(a))
 }
 
 /// Records the submission on EmaraTax: final from now on, booked on its day, and in the FTA account.
@@ -1366,6 +1407,7 @@ async fn submit(
     if difference.is_zero() && !ct_change && route(&d.kind, difference, &d.data.rows, true) != "required" {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }
+    d.data.tax_assessment = check_assessment(on, difference, num(&after["payable"]), req.tax_assessment)?;
     (d.data.figures, d.data.reference, d.data.submitted_by) =
         (Some(after), Some(req.reference.trim().to_string()), Some(ctx.auth.name.clone()));
     (d.status, d.submitted_on) = ("submitted".into(), Some(on));

@@ -553,7 +553,11 @@ pub struct Docs<'a> {
 pub struct CapitalScheme {
     /// A building or part of one: adjusted over 10 tax years, other assets over 5 (Art. 58(1)).
     pub building: bool,
-    /// The day the asset is first used in the business; Year 1 is the tax year holding it (Art. 58(1), (14), (17)).
+    /// Year 1 follows first use for internally developed or pre-registration assets (Art. 58(14),(17)).
+    /// An absent marker on a stored scheme preserves its first-use calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_use_year: Option<bool>,
+    /// Day monitoring begins (Art. 58(1)).
     /// Default: the acquisition date.
     pub first_use: Option<String>,
     /// W, the input tax on the asset (Art. 58(4)). Default: the capitalised purchase's, blocked tax left out.
@@ -656,6 +660,7 @@ pub struct CapitalAsset {
     pub id: Uuid,
     pub name: String,
     pub scheme: CapitalScheme,
+    pub acquired: Date,
     pub first_use: Date,
     /// W for an asset added by hand or transferred from another owner.
     pub input_tax: Decimal,
@@ -1334,7 +1339,9 @@ pub fn capital_adjustments(
             None => (s, false),
         };
         let n = a.scheme.intervals();
-        let mut y = tax_year(s, cal, a.first_use);
+        // The acquisition tax year is Year 1 (Art. 58(3)). A transferee continues the seller's scheme.
+        let acquisition = a.scheme.first_use_year == Some(false) && a.scheme.continues.is_none();
+        let mut y = tax_year(s, cal, if acquisition { a.acquired } else { a.first_use });
         // W and X use the final Year 1 position. Ignore later payments. A residual
         // use records its final percentage after the wash-up. Explicit register
         // values, including those carried over in a transfer, always take priority.
@@ -1400,7 +1407,7 @@ pub fn capital_adjustments(
             };
             // A sale a credit note took back settled this year too: that stays, reversed on the day it came back.
             let back = a.returned.as_ref().filter(|(d, _, _)| *d < y.0 && held(*d));
-            if k == 1 || (deemed.is_none() && back.is_none() && !held(y.0)) {
+            if k == 1 || y.1 < a.first_use || (deemed.is_none() && back.is_none() && !held(y.0)) {
                 continue;
             }
             // The interval ends with the transfer or the joining: its own use up to that day, in that day's return.
@@ -2373,6 +2380,7 @@ mod tests {
             id,
             name: "Tower".into(),
             scheme,
+            acquired: day(first_use),
             first_use: day(first_use),
             input_tax: d(w),
             purchase: None,

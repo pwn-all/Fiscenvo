@@ -1,7 +1,7 @@
 //! Checks of suppliers and supplies before input tax is deducted: FTA Decision 13/2026 (in force 1 October 2026),
 //! made under Decree-Law 8/2017 Art. 54 (bis) as Federal Decree-Law 16/2025 added it (docs/SUPPLIERS.md
-//! "Verification"). The law lets the FTA deny a deduction the buyer did not verify; it never stops a purchase, so
-//! nothing here refuses one: the VAT return warns (`input_tax_supplier_unverified`) with the input tax at risk.
+//! "Verification"). The FTA may refuse input tax if the buyer should have known of evasion in the supply chain.
+//! Checks help prove otherwise (VATP048). The VAT return warns (`input_tax_supplier_unverified`) with the input tax at risk.
 //!
 //! - Supplier checks (Art. 3), at first dealing and again once the last is 12 months old (Art. 5(1)): identity, place
 //!   of business, risk indicators with their explanation; above AED 375,000 a UAE bank's confirmation of its account

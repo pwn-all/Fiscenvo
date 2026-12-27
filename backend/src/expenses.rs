@@ -282,6 +282,9 @@ pub struct BillPayment {
     /// The application uses 1450 in the ledger. For the cash limit the advance's original funding still counts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cash_funded: bool,
+    /// Applied share of a credit correcting this bill. Direct and residual VAT by box, in AED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credited_vat: Option<[[Decimal; 2]; 2]>,
     /// When and from which bank account the bank paid the cheque: by a statement line, or marked by hand (`line` nil).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared: Option<crate::invoices::Deposit>,
@@ -305,6 +308,7 @@ impl Default for BillPayment {
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
+            credited_vat: None,
             cleared: None,
             voucher: None,
         }
@@ -546,6 +550,9 @@ pub struct ExpenseData {
     /// document (PINT AE IBT-111 and BTAE-20). Older purchases retain their line-by-line amounts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) document_fx: bool,
+    /// Art. 61 price reductions reverse both sides on receipt. Unmarked credits keep their booked dates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) credit_on_receipt: bool,
     /// Supplier gross and VAT preceding this line in document currency, set only by `split`.
     #[serde(skip)]
     pub(crate) fx_before: (Decimal, Decimal),
@@ -618,6 +625,7 @@ impl Default for ExpenseData {
             late_recovery: None,
             voucher: None,
             document_fx: false,
+            credit_on_receipt: false,
             fx_before: Default::default(),
             part: false,
         }
@@ -819,6 +827,37 @@ impl ExpenseData {
         ((cash + open) / total).min(Decimal::ONE)
     }
 
+    /// VAT Decree-Law Art. 69. Receipt may move recovery without changing the supply's rate.
+    pub(crate) async fn vat_rate(&mut self, st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+        let day = self.supply_date.as_deref().unwrap_or(&self.date);
+        self.fx_source = crate::fx::vat_rate(st, ctx, &self.currency, day, &mut self.exchange_rate).await?;
+        Ok(())
+    }
+
+    /// Art. 63(2). Only a credit naming this bill reduces the underlying supply.
+    /// Applying another supplier credit is ordinary settlement.
+    pub(crate) fn credited_vat(&self, credit: &Self, amount: Decimal) -> Option<[[Decimal; 2]; 2]> {
+        if !credit.credit_note || credit.original_document.as_ref()? != self.document_number.as_ref()? {
+            return None;
+        }
+        let gross = credit.gross();
+        if gross <= Decimal::ZERO {
+            return None;
+        }
+        Some(credit.credit_tax().map(|row| row.map(|v| v * amount / gross)))
+    }
+
+    fn credit_tax(&self) -> [[Decimal; 2]; 2] {
+        let mut vat = [[Decimal::ZERO; 2]; 2];
+        for p in self.split() {
+            let b = usize::from(p.self_assessed());
+            let t = p.totals();
+            vat[0][b] -= t.recoverable_vat_aed;
+            vat[1][b] -= t.residual_vat_aed;
+        }
+        vat
+    }
+
     /// MD 256/2026 dates a supply by its tax point, independent of receipt of the invoice.
     pub(crate) fn supply_day(&self) -> Option<Date> {
         v::parse_date(self.supply_date.as_deref().unwrap_or(&self.date))
@@ -983,6 +1022,9 @@ impl ExpenseData {
     pub(crate) fn liability_day(&self) -> Option<Date> {
         if !self.has_reverse_charge() {
             return None;
+        }
+        if self.credit_note && self.credit_on_receipt {
+            return self.tax_point();
         }
         self.supply_date.as_deref().and_then(v::parse_date).or_else(|| self.tax_point())
     }
@@ -1179,7 +1221,12 @@ impl ExpenseData {
         if self.supply_date.as_deref().is_some_and(|d| d == self.date) {
             self.supply_date = None;
         }
-        if self.has_reverse_charge() && self.supply_date.is_none() && self.tax_point() != v::parse_date(&self.date) {
+        self.credit_on_receipt = self.credit_note && self.has_reverse_charge();
+        if !self.credit_note
+            && self.has_reverse_charge()
+            && self.supply_date.is_none()
+            && self.tax_point() != v::parse_date(&self.date)
+        {
             self.supply_date = Some(self.date.clone());
         }
         // Received on its date, or claimed when received: nothing to keep.
@@ -1505,7 +1552,11 @@ pub(crate) fn cash_review(
         if earlier && d.cash_value_aed(start.previous_day()) >= mine || !d.claims_input_tax() {
             continue;
         }
-        if over.contains(&day) || earlier && over.range(day..).next().is_some_and(|end| add_months(*end, -12) < day) {
+        // A bill first recovered this period can also change a window
+        // ending in a previous period when its supply predates receipt.
+        if over.contains(&day)
+            || (earlier || day < start) && over.range(day..).next().is_some_and(|end| add_months(*end, -12) < day)
+        {
             review.aggregate.push(e.id);
         }
         if mine > CASH_LIMIT {
@@ -1689,10 +1740,26 @@ impl StoredExpense {
         let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
         let notice = d.bad_debt_notice.as_ref().and_then(|n| Some((v::parse_date(&n.date)?, n.amount)));
         // The share of the input tax taken back on `t`, and whether the cash limit takes it then.
+        let corrections: Vec<_> =
+            d.paid().iter().filter_map(|p| Some((p.money_day()?, p.amount, p.credited_vat?))).collect();
+        let original_residual = d.residual_by_box();
         let unpaid_share = |t: Date| {
             let six = if reduced_on.is_some_and(|r| t >= r) { unpaid(t, true) } else { Decimal::ZERO };
             let written_off = notice.filter(|(on, _)| t >= *on).map_or(Decimal::ZERO, |(_, a)| a.min(unpaid(t, false)));
-            six.max(written_off) / payable
+            let mut gross = payable;
+            let mut remaining = vat;
+            for (_, amount, tax) in corrections.iter().filter(|(on, _, _)| *on <= t) {
+                gross -= *amount;
+                for b in 0..2 {
+                    remaining[b] -= tax[0][b];
+                    if !original_residual[b].is_zero() {
+                        remaining[b] -= tax[1][b] * [residual.0, residual.1][b] / original_residual[b];
+                    }
+                    remaining[b] = remaining[b].max(Decimal::ZERO);
+                }
+            }
+            let share = if gross > Decimal::ZERO { six.max(written_off) / gross } else { Decimal::ZERO };
+            (remaining, share)
         };
         let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
         let at_tax_point = recovers(tp);
@@ -1722,11 +1789,14 @@ impl StoredExpense {
         let (mut held, mut moved) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
         let mut out = Vec::new();
         for t in days {
-            let (k, f) = (recovers(t), unpaid_share(t));
+            let k = recovers(t);
+            let ([left9, left10], f) = unpaid_share(t);
             // Verification concerns only supplier tax. Customs VAT follows the
             // ordinary rules even while the supplier's share is suspended.
-            let held9 = if deferred(t) { supplier + (v9 - supplier) * f } else { v9 * f };
-            let now_held = (round2(held9 * k), round2(v10 * k * f));
+            // The supplier can defer only the VAT left after a linked credit.
+            let supplier = if left9 < v9 { supplier.min(left9) } else { supplier };
+            let held9 = if deferred(t) { supplier + (left9 - supplier) * f } else { left9 * f };
+            let now_held = (round2(held9 * k), round2(left10 * k * f));
             let now_moved = (v9 * (k - at_tax_point), v10 * (k - at_tax_point));
             let (cost9, cost10) = (now_moved.0 - moved.0, now_moved.1 - moved.1);
             let (susp9, susp10) = (now_held.0 - held.0, now_held.1 - held.1);
@@ -2317,7 +2387,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.document_fx = false;
     data.normalize();
     let float = data.paid_account.take();
-    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    data.vat_rate(&st, &ctx).await?;
     data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
@@ -2410,8 +2480,16 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     let mut data = body.data;
     let default_supply = data.supply_date.is_none();
     data.normalize();
-    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let mut e = load_one(&st, &ctx, id).await?;
+    // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
+    let same_supplier =
+        data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
+    data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    // The date of supply its supplier's e-invoice gave (`supply_date`) stays, while before the invoice's date.
+    if data.supply_date.is_none() {
+        data.supply_date = e.data.supply_date.clone().filter(|d| same_supplier && *d < data.date);
+    }
+    data.vat_rate(&st, &ctx).await?;
     // Editing a note or an account on a legacy bill must not move VAT to a previous return.
     if default_supply
         && e.data.supply_date.is_none()
@@ -2430,6 +2508,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     data.stock_by_payment = e.data.stock_by_payment;
     data.late_recovery = e.data.late_recovery.clone();
     data.document_fx = e.data.document_fx;
+    if e.data.credit_note && e.data.has_reverse_charge() && data.credit_note {
+        data.credit_on_receipt = e.data.credit_on_receipt;
+    }
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }
@@ -2508,19 +2589,19 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
             "Reset the bank match before changing this purchase's settlement",
         ));
     }
-    // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
-    let same_supplier =
-        data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
-    data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
-    // The date of supply its supplier's e-invoice gave (`supply_date`) stays, while before the invoice's date.
-    if data.supply_date.is_none() {
-        data.supply_date = e.data.supply_date.clone().filter(|d| same_supplier && *d < data.date);
-    }
     // Each side keeps the other's reference. Only the bill holds the rate
     // of the other side (IAS 21.28), so a change requires reapplying both.
     if e.data.has_application() {
         if data.fx() != e.data.fx() {
             return Err(AppError::field("exchange_rate", "has_payments"));
+        }
+        // The bill holds the credit's tax split as applied. Undo it before changing the credit.
+        if e.data.credit_note
+            && (data.original_document != e.data.original_document
+                || data.gross() != e.data.gross()
+                || data.credit_tax() != e.data.credit_tax())
+        {
+            return Err(AppError::field("vat_amount", "has_payments"));
         }
         if !same_supplier || data.supplier_country != e.data.supplier_country {
             return Err(AppError::field("supplier_name", "has_payments"));
@@ -2686,7 +2767,7 @@ async fn confirm(
     }
     data.received_on = req.received_on.filter(|d| !d.is_empty());
     data.normalize();
-    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    data.vat_rate(&st, &ctx).await?;
     let date = data.validate()?;
     ensure_open(&st, &ctx, &data, None).await?;
     crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
@@ -3438,6 +3519,7 @@ pub(crate) async fn apply_in(
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
         cash_funded: advance && c.cash_share(None) > Decimal::ZERO,
+        credited_vat: b.credited_vat(c, amount),
         reference: c.document_number.clone(),
         account,
         applied_with: Some(credit_id),
@@ -3508,7 +3590,7 @@ async fn record_notice(
         }
         // Art. 64(1)(c): the supplier writes off more than six months after the date of supply; the input tax was
         // claimed first (64(2)(b)).
-        let supplied = v::parse_date(&d.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+        let supplied = d.supply_day().ok_or_else(|| AppError::field("date", "invalid_date"))?;
         if date <= add_months(supplied, 6) {
             return Err(AppError::field("date", "too_early"));
         }
@@ -3915,7 +3997,7 @@ async fn corrected(
 ) -> AppResult<(ExpenseData, Date, Option<String>, bool)> {
     let mut data = body.data;
     data.normalize();
-    data.fx_source = crate::fx::vat_rate(st, ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    data.vat_rate(st, ctx).await?;
     let date = data.validate()?;
     crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
@@ -4698,6 +4780,11 @@ mod tests {
         let mut credit = ExpenseData { credit_note: true, received_on: Some("2027-04-02".into()), ..e.clone() };
         credit.date = "2027-03-31".into();
         assert_eq!(credit.validate().ok(), v::parse_date("2027-04-02"));
+        credit.treatment = "reverse_charge".into();
+        credit.supply_date = Some("2027-03-15".into());
+        assert_eq!(credit.liability_day(), v::parse_date("2027-03-15"), "stored credit without receipt marker");
+        credit.normalize();
+        assert_eq!(credit.liability_day(), v::parse_date("2027-04-02"));
         credit.vat_date = Some("2027-05-01".into());
         assert!(credit.validate().is_err(), "a credit note reduces input tax when received");
         // Received on its date, or claimed when received: nothing is kept, the purchase is as before.
@@ -5031,6 +5118,29 @@ mod tests {
         let mut received = unpaid_bill("1000", "2027-01-31", &[]);
         received.data.received_on = Some("2027-09-10".into());
         assert_eq!(changes(&received), [("2027-09-10".into(), "unpaid", d("-50.00"))]);
+    }
+
+    #[test]
+    fn only_a_linked_credit_reduces_the_unpaid_tax_base() {
+        let mut bill = unpaid_bill("2000", "2027-01-31", &[("2027-09-01", "1050", "credit_note")]);
+        bill.data.document_number = Some("B".into());
+        bill.data.vat_amount = d("50");
+        bill.data.net_amount = d("2050");
+        let mut credit = ExpenseData {
+            credit_note: true,
+            original_document: Some("A".into()),
+            net_amount: d("1050"),
+            treatment: "zero".into(),
+            ..Default::default()
+        };
+        assert_eq!(bill.data.credited_vat(&credit, d("1050")), None);
+        // Unmarked applications, including historical ones, settle half.
+        assert_eq!(changes(&bill)[1].2, d("25"));
+        credit.original_document = Some("B".into());
+        // A cancellation of the zero-rated line leaves all 50 outstanding.
+        let tax = bill.data.credited_vat(&credit, d("1050"));
+        bill.data.payments.as_mut().unwrap()[0].credited_vat = tax;
+        assert_eq!(changes(&bill), [("2027-08-01".into(), "unpaid", d("-50"))]);
     }
 
     /// B151: retention held back on a bill is not due until released, so the six months run from its release.

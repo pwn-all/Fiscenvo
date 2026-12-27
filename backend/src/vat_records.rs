@@ -262,7 +262,8 @@ async fn notice(
     ctx.require(Role::Accountant)?;
     let s = invoices::load(&st, &ctx, id).await?;
     writable(&s)?;
-    let open = invoices::credits::consideration(&st.db, &ctx, &s).await?.open;
+    let c = invoices::credits::consideration(&st.db, &ctx, &s).await?;
+    let open = c.open;
     let due = s.doc.totals().due;
     let mut e = Errors::default();
     let amount = amount_check(&mut e, req.amount, due, open);
@@ -277,7 +278,24 @@ async fn notice(
     e.finish()?;
     let amount = round2(amount);
     let today = invoices::today();
-    let pdf = notice_pdf(&s, amount, today).map_err(AppError::internal)?;
+    // Preview the same cumulative AED relief as a write-off, including prior credits and recoveries.
+    let mut preview = s.doc.clone();
+    let wid = Uuid::now_v7();
+    preview.write_offs.push(WriteOff {
+        id: wid,
+        date: today.to_string(),
+        amount,
+        after_credits: Some((c.gross, c.vat_aed)),
+        ..Default::default()
+    });
+    let vat_aed = preview
+        .bad_debts()
+        .events
+        .into_iter()
+        .find(|e| e.id == wid)
+        .ok_or_else(|| AppError::internal("missing write-off preview"))?
+        .vat;
+    let pdf = notice_pdf(&s, amount, vat_aed, today).map_err(AppError::internal)?;
     let number = s.number.clone().unwrap_or_default();
     let name = format!("Bad debt notice {number}.pdf");
     let customer = s.doc.customer.as_ref();
@@ -321,18 +339,18 @@ async fn notice(
     let file = crate::files::store_generated(&st, &ctx, &name, &pdf, "application/pdf", links).await?;
     ctx.audit(&st.db, "invoice.bad_debt_notice", json!({ "invoice_id": id, "file_id": file, "emailed": req.email }))
         .await;
-    Ok(Json(json!({ "file_id": file, "notified_on": today.to_string(), "amount": amount, "emailed": req.email })))
+    Ok(Json(
+        json!({ "file_id": file, "notified_on": today.to_string(), "amount": amount, "vat_aed": vat_aed, "emailed": req.email }),
+    ))
 }
 
 /// The notice as a bilingual letter.
-fn notice_pdf(s: &Stored, amount: Decimal, today: Date) -> Result<Vec<u8>, String> {
+fn notice_pdf(s: &Stored, amount: Decimal, vat_aed: Decimal, today: Date) -> Result<Vec<u8>, String> {
     use crate::pdf::bi;
     let d = &s.doc;
     let (seller, buyer) = (d.seller.as_deref(), d.customer.as_ref().map(|c| &c.data));
     let trn = |t: Option<&str>| t.map(|t| format!(" · TRN {t}")).unwrap_or_default();
     let t = d.totals();
-    let vat = t.tax_total + t.margin_vat;
-    let included = if t.tax_inclusive.is_zero() { Decimal::ZERO } else { round2(amount * vat / t.tax_inclusive) };
     let cur = &d.input.currency;
     let intro = vec![
         format!(
@@ -356,7 +374,7 @@ fn notice_pdf(s: &Stored, amount: Decimal, today: Date) -> Result<Vec<u8>, Strin
         (bi("Amount written off", "المبلغ المشطوب"), format!("{cur} {amount}")),
         (
             bi("VAT included in the amount written off", "ضريبة القيمة المضافة مشمولة في المبلغ المشطوب"),
-            format!("{cur} {included}"),
+            format!("AED {vat_aed:.2}"),
         ),
     ];
     let outro = vec![String::new(), format!("{}: ____________________", bi("Authorised signatory", "المفوض بالتوقيع"))];

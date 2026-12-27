@@ -334,6 +334,7 @@ export type DisclosedCt = {
 
 /** A voluntary disclosure of a filed group return, worked out or as submitted (backend tax_group.rs `disclosure_json`). */
 export type GroupDisclosureView = {
+	assessment_required: boolean;
 	rows: { company: string; amount: string; note: string }[];
 	reason: string;
 	aware_on: string;

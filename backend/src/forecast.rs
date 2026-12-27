@@ -333,12 +333,17 @@ async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppRes
     while day <= to {
         let p = crate::filings::vat_period(&cal, day);
         let assessed = account.obligation("vat", p.start).is_some();
-        let represented = matches!(membership.own(&p), Ok(None));
-        if p.due >= today && p.due <= to && !assessed && p.start <= today && cal.registered(p.start) && !represented {
+        if let Some(days) = membership.own(&p, &cal.holidays)?
+            && days.due >= today
+            && days.due <= to
+            && !assessed
+            && p.start <= today
+            && cal.registered(p.start)
+        {
             let payable = crate::filings::forecast_vat(st, ctx, p).await?;
             if payable > Decimal::ZERO {
-                let label = format!("VAT return to {} (as it stands)", p.end);
-                out.push(Flow { date: p.due, amount: -payable, source: "tax", label, id: None });
+                let label = format!("VAT return to {} (as it stands)", days.end);
+                out.push(Flow { date: days.due, amount: -payable, source: "tax", label, id: None });
             }
         }
         day = p.end + Duration::DAY;

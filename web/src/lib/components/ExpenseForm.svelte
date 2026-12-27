@@ -722,7 +722,7 @@
 			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen || !!bankKind} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
-					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
+					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.supply_date || x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
 				</div>
 			{/if}
 			{#if split}

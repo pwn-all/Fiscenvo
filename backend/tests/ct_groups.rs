@@ -809,6 +809,28 @@ async fn the_representative_decides_deferral_for_members() {
     assert_eq!((&own["defer_unverified_vat"], own.get("defer_set_by_group")), (&json!(false), None));
 }
 
+#[tokio::test]
+async fn group_refund_includes_members_in_value_order() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_, mut b, [a, c, _], _) = vat_group_of_two("vat-refund").await;
+    for (company, number, net, vat) in [(&a, "REP-1", "2000", "100"), (&c, "MEM-1", "100000", "5000")] {
+        let d = json!({"date":"2026-05-10","supplier_name":"Office Mart","supplier_trn":"100111222333003",
+            "supplier_country":"AE","description":"Office supplies","category":"office","currency":"AED",
+            "net_amount":net,"vat_amount":vat,"treatment":"standard","recoverable_percent":"100","document_number":number});
+        b.ok("POST", &format!("/api/companies/{company}/expenses"), Some(d)).await;
+    }
+    let path = |id: &str| format!("/api/companies/{id}/filings/vat/2026-04-01/refund-documents?format=csv");
+    let res = b.app.clone().oneshot(b.request("GET", &path(&a), "", true)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let csv = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(csv.find("MEM-1").unwrap() < csv.find("REP-1").unwrap());
+    assert!(csv.lines().any(|l| l.contains(&c) && l.contains("5000.00")));
+    assert!(csv.lines().any(|l| l.contains(&a) && l.contains("100.00")));
+    assert_eq!(b.call("GET", &path(&c), None).await.1["error"], "vat_representative");
+}
+
 /// A company joins a registered VAT group later: added to the consolidation group (a member stays), then registered
 /// from its first day; the group's return of that period takes its documents.
 #[tokio::test]
@@ -933,8 +955,14 @@ async fn a_member_joining_on_a_day_the_fta_set_brings_only_its_days() {
         "{}",
         r["vat"]
     );
+    let short = b.ok("GET", &own, None).await;
+    assert_eq!(short["reporting_end"], "2026-11-14");
+    assert_eq!(short["due_date"], "2026-12-14");
     // The quarter is still open, but East's own period ended on 14 November.
     file(&mut b, &own, "2026-11-15").await;
+    let due:time::Date=sqlx::query_scalar("SELECT due_on FROM tax_account_entries WHERE company_id=$1 AND kind='vat' AND entry='assessed' AND period_start='2026-10-01'")
+        .bind(c.parse::<uuid::Uuid>().unwrap()).fetch_one(&db).await.unwrap();
+    assert_eq!(due, time::macros::date!(2026 - 12 - 14));
     let r = b.ok("GET", &q4, None).await;
     assert_eq!(adjustment(&r), "-600.00", "East's own filed return decides only its own days: {}", r["vat"]);
     // Its own return filed closes its own days only: the group's are open until the group's return is filed.
@@ -958,6 +986,31 @@ async fn a_member_leaving_within_a_quarter_keeps_it_in_its_calendar() {
     };
     let own = b.ok("GET", &format!("/api/companies/{c}/filings"), None).await;
     assert!(starts(&own).contains(&"2026-10-01".to_string()), "{}", own["vat"]);
+
+    // Directive 2/2026: the group declared both supplies. After leaving on
+    // 15 November the member takes both reductions on its own return.
+    let buyer = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    let sale = sell(&mut b, &c, &buyer, "2026-04-10", &[("S", "1000")]).await;
+    let debt = sell(&mut b, &c, &buyer, "2026-04-12", &[("S", "2000")]).await;
+    let q2 = format!("/api/companies/{a}/filings/vat/2026-04-01");
+    file(&mut b, &q2, "2026-07-20").await;
+    let pay = json!({"entry":"payment","kind":"vat","amount":"150","on_date":"2026-07-25","period_start":"2026-04-01"});
+    b.ok("POST", &format!("/api/companies/{a}/tax-account/entries"), Some(pay)).await;
+    let docs = format!("/api/companies/{c}/invoices");
+    let mut cn = b.ok("POST", &format!("{docs}/{sale}/credit-note"), None).await;
+    let path = format!("{docs}/{}", cn["id"].as_str().unwrap());
+    cn["issue_date"] = json!("2026-11-16");
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    b.ok("PUT", &path, Some(cn)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let off = json!({"date":"2026-11-17","notified_on":"2026-11-17","reason":"Customer insolvent"});
+    b.ok("POST", &format!("{docs}/{debt}/write-offs"), Some(off)).await;
+    let own = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2026-10-01"), None).await;
+    let rep = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(vat_box(&own, "1b"), ("-1000.00".into(), "-50.00".into()));
+    assert_eq!(own["vat"]["bad_debt_relief"]["1b"], "-100.00");
+    assert_eq!(vat_box(&own, "12").1, "-150.00");
+    assert_eq!(vat_box(&rep, "12").1, "0.00");
 }
 
 /// A member leaves on a day the FTA set within a period (Executive Regulation Art. 11(2)(b)): the group's return takes
@@ -1786,6 +1839,24 @@ fn vat_box(f: &Value, id: &str) -> (String, String) {
     (row["amount"].as_str().unwrap().into(), row["vat"].as_str().unwrap_or_default().into())
 }
 
+#[tokio::test]
+async fn vat_summary_excludes_sales_inside_effective_membership() {
+    let Some((mut b, _)) = owner("vg-summary").await else { return };
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let base = format!("/api/companies/{a}");
+    let buyer = customer(&mut b, &a, "Falcon East LLC", "100765432100003").await;
+    let id = sell(&mut b, &a, &buyer, "2026-04-10", &[("S", "1000")]).await;
+    let invoice = b.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+    assert_eq!(invoice["totals"]["tax_total_aed"], "50.00");
+    vat_group(&mut b, &a, &c, "2026-04-01").await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let report = b.ok("GET", &format!("{base}/reports/vat?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(vat_box(&q2, "8").1, "0.00");
+    assert_eq!(report["boxes"]["box1_standard"], json!({"taxable":"0.00","vat":"0.00"}));
+    assert_eq!(report["internal_vat"], json!([invoice["number"]]));
+}
+
 /// Supplies between members are disregarded from the day they join (Decree-Law Art. 14(4)), by the date of supply: one
 /// made before stays taxable on both sides whatever day its invoice is received or its note issued.
 #[tokio::test]
@@ -2262,7 +2333,7 @@ async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
     ceo.ok(
         "POST",
         &format!("/api/companies/{s}/disclosures/{did}/submit"),
-        Some(json!({ "reference": "VD-S-24", "submitted_on": "2026-12-01" })),
+        Some(json!({ "reference": "VD-S-24", "submitted_on": "2026-12-01", "tax_assessment":{"issued":false} })),
     )
     .await;
     let r26 = ceo.ok("GET", &report, None).await;
@@ -2427,7 +2498,7 @@ async fn a_filed_group_return_must_use_pre_grouping_losses_restored_since() {
     let Some((mut ceo, _)) = owner("ctg-pre").await else { return };
     let (_, s, _, report) = filed_group(&mut ceo, &[]).await;
     assert_eq!(ceo.ok("GET", &report, None).await["losses_changed"], json!([]));
-    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale", "tax_assessment":{"issued":false},
                      "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
     ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
     let r26 = ceo.ok("GET", &report, None).await;
@@ -2450,7 +2521,7 @@ async fn filed_group_returns_keep_their_members_lines_in_another_order() {
         r25["members"]
     );
     assert_eq!(line(&r25, &p, "name").as_deref(), Some("Falcon Holding LLC"));
-    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale", "tax_assessment":{"issued":false},
                      "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
     ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
     let r26 = ceo.ok("GET", &report, None).await;
@@ -2718,7 +2789,7 @@ async fn a_removed_subsidiary_keeps_its_pre_grouping_losses_in_the_filed_returns
     let x = company(&mut ceo, "Falcon Retail LLC", "100456456400003").await;
     let (p, s, gid, report) = filed_group(&mut ceo, &[&x]).await;
     ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
-    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale", "tax_assessment":{"issued":false},
                      "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
     ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
     let r26 = ceo.ok("GET", &report, None).await;
@@ -3343,7 +3414,7 @@ async fn a_disclosure_of_a_re_admitted_members_first_return_keeps_the_losses_dec
 async fn a_tax_group_outlives_its_creators_key() {
     let Some((mut ceo, db)) = owner("ctg-keep").await else { return };
     let (p, s, gid, report) = filed_group(&mut ceo, &[]).await;
-    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale", "tax_assessment":{"issued":false},
                      "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
     ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
     let r24 = ceo.ok("GET", &format!("{report}?start=2024-01-01"), None).await;
@@ -3822,7 +3893,7 @@ async fn a_group_disclosure_is_recorded_as_previewed() {
     let Some((mut ceo, _)) = owner("ctg-rev").await else { return };
     let (_, s, _, report) = filed_group(&mut ceo, &[]).await;
     let body = |amount: &str| {
-        json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": amount }], "reason": "Duplicate sale",
+        json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": amount }], "reason": "Duplicate sale", "tax_assessment":{"issued":false},
                 "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" })
     };
     let preview = ceo.ok("POST", &format!("{report}/disclosures?preview=true"), Some(body("-50000"))).await;

@@ -2850,10 +2850,11 @@ async fn run_bill(
 ) -> AppResult<crate::expenses::StoredExpense> {
     let mut b = d.bill.clone().ok_or_else(|| AppError::field("bill", "required"))?;
     b.date = date.to_string();
+    b.supply_date = None; // The template's supply date belongs to the original bill.
     (b.service_start, b.service_end) = (Some(date.to_string()), period_end(d, date).map(|e| e.to_string()));
     b.normalize();
     b.exchange_rate = None; // The template's rate belongs to a different supply (VAT Law Art. 69).
-    b.fx_source = crate::fx::vat_rate(st, ctx, &b.currency, &b.date, &mut b.exchange_rate).await?;
+    b.vat_rate(st, ctx).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;
     crate::ledger::check_accounts(st, ctx, &mut b).await?;

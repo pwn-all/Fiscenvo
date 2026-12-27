@@ -19,14 +19,14 @@
 		<dd class="num">{money(r.supplies)}</dd>
 		<dt>{t('reg.expenses')}</dt>
 		<dd class="num">{money(r.expenses)}</dd>
-		{#if !r.registered}
-			{#if r.since}
-				<dt>{t('reg.since')}</dt>
-				<dd>{date(r.since)}</dd>
-			{/if}
-			<dt>{t('reg.upcoming')}</dt>
-			<dd class="num">{money(r.upcoming)}</dd>
+		{#if !r.registered && r.since}
+			<dt>{t('reg.since')}</dt>
+			<dd>{date(r.since)}</dd>
 		{/if}
+		<dt>{t('reg.upcoming')}</dt>
+		<dd class="num">{money(r.upcoming)}</dd>
+		<dt>{t('reg.upcoming_expenses')}</dt>
+		<dd class="num">{money(r.upcoming_expenses)}</dd>
 	</dl>
 	{#if r.status === 'required' || r.status === 'deregistration_due'}<p class="small">{t('reg.penalty')}</p>{/if}
 </section>

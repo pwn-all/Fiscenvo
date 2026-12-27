@@ -299,7 +299,9 @@ simultaneous data editing)?"**
   need a voluntary disclosure (more than AED 10,000 of payable tax either way, or no tax difference under FTA
   Decision 8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
   from the filed return, with its deadline, penalty and sealed exports, and its rows reach the FAF on the day it was
-  submitted ([TAX-FILING.md → Voluntary disclosures](../TAX-FILING.md#voluntary-disclosures)).
+  submitted. From 10 November 2026 a disclosure lowering tax checks the corrected amount against any tax
+  assessed by the FTA for that return (Tax Procedures Law Art. 10(3), Federal Decree-Law 15/2026)
+  ([TAX-FILING.md → Voluntary disclosures](../TAX-FILING.md#voluntary-disclosures)).
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
   Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`,
   `verify_excise`), tests `backend/tests/fta_faf.rs`, `backend/tests/excise.rs`.
