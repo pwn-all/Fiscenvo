@@ -147,13 +147,13 @@ SHA-256 of the proof is stored, so an id alone opens nothing. Whatever arrives t
 the visitor's browser with the same key, so the server cannot read it either; the next request of a member
 holding the company key (opening Files, the links list, or the company's automation) turns it into files.
 Revoked or expired links answer `410`; unknown ids and wrong proofs answer `404` alike. Public endpoints are
-rate limited per address.
+rate limited per address (an IPv6 network of 64 bits counts as one).
 
 ### Share a file or a folder
 
 Expiry (7, 30, 90 days or a year), an optional **password** (at least 8 characters; an Argon2id verifier is
 stored, the page sends it in `X-Link-Password` with every request; 10 wrong tries per address and link per
-hour, a right one clears the count; Argon2id runs within the server's KDF concurrency like logins), a
+hour and 200 a day per link from everywhere, a right one clears the count; Argon2id runs within the server's KDF concurrency like logins), a
 **download count**, and **revocation**. A folder link holds the files directly in the folder when it was made
 (not its subfolders; at most 50 files and 100 MB), except files linked to an employee or an applicant: those
 are personal data, shared one by one. Files added later need a new link, because the server cannot re-encrypt

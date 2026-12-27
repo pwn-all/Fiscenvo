@@ -23,6 +23,10 @@ use crate::validate::{Errors, Input, is_email};
 use crate::{AppState, rfc3339};
 
 const INVITE_DAYS: i64 = 7;
+/// Invitations of one company a day.
+const INVITES_A_DAY: u32 = 200;
+/// Invitation letters to one mailbox a day, from all companies together.
+const INVITES_TO_ONE_A_DAY: u32 = 10;
 
 fn invite_aad(id: Uuid, version: i32) -> Vec<u8> {
     format!("invite:{id}:{version}").into_bytes()
@@ -138,6 +142,14 @@ fn ends(last: Option<&str>, auditor: bool, e: &mut Errors) -> Option<OffsetDateT
     None
 }
 
+/// The limit key of the letters to one mailbox over all companies: `name+anything@` reaches `name@`. A hash, as an address
+/// invited is nobody's account yet.
+fn invite_mailbox(email: &str) -> String {
+    let (name, domain) = email.rsplit_once('@').unwrap_or((email, ""));
+    let name = name.split('+').next().unwrap_or(name);
+    format!("invite-to:{}", crypto::hex(&crypto::sha256(format!("{name}@{domain}").as_bytes())))
+}
+
 /// The company key is encrypted with a key derived from a random token. Only the token's hash is
 /// stored; the token itself travels in the invite link's URL fragment.
 async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<InviteIn>) -> AppResult<Response> {
@@ -167,6 +179,8 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     if already {
         return Err(AppError::conflict("conflict", "This person is already a member"));
     }
+    // The letter goes out through the operator's server, whose reputation every company shares: no bulk mail.
+    st.guard.hit(&format!("invite-email:{}", ctx.id), INVITES_A_DAY, 86_400).await?;
 
     let token: [u8; 32] = crypto::random_bytes();
     let id = Uuid::now_v7();
@@ -193,12 +207,15 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     let until = valid_until.map(rfc3339);
     let details = json!({ "email": email, "role": role.as_str(), "auditor": req.auditor, "valid_until": until });
     ctx.audit(&st.db, "member.invited", details).await;
-    let emailed = st.mailer.is_some() && {
-        let company = ctx.profile(&st.db).await?;
-        let link = format!("{}/invite#{}", st.cfg.public_url, crypto::b64u(&token));
-        let (subject, body) = crate::mail::invitation(company.display_name(), &ctx.auth.name, role.as_str(), &link);
-        crate::mail::send_later(&st, vec![email.clone()], subject, body)
-    };
+    // Above the address's own limit the invitation stands without its letter: whoever fills an address up from other
+    // companies floods nobody and keeps nobody from being invited (the inviter passes the link on).
+    let emailed =
+        st.mailer.is_some() && st.guard.hit(&invite_mailbox(&email), INVITES_TO_ONE_A_DAY, 86_400).await.is_ok() && {
+            let company = ctx.profile(&st.db).await?;
+            let link = format!("{}/invite#{}", st.cfg.public_url, crypto::b64u(&token));
+            let (subject, body) = crate::mail::invitation(company.display_name(), &ctx.auth.name, role.as_str(), &link);
+            crate::mail::send_later(&st, vec![email.clone()], subject, body)
+        };
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -296,7 +313,7 @@ async fn preview(
     meta: ReqMeta,
     Input(req): Input<TokenIn>,
 ) -> AppResult<Json<serde_json::Value>> {
-    st.guard.hit(&format!("invite:{}", meta.ip), 30, 900).await?;
+    st.guard.hit(&format!("invite:{}", meta.network()), 30, 900).await?;
     let inv = open_invite(&st, &req.token).await?;
     let data: Vec<u8> =
         sqlx::query_scalar("SELECT data FROM companies WHERE id = $1").bind(inv.company_id).fetch_one(&st.db).await?;

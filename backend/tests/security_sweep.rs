@@ -2634,6 +2634,65 @@ async fn public_rate_limits() {
     assert!(n <= 10, "password reset mails: {n}");
 }
 
+/// The routes that mail an address given in the request, through the operator's server when the company has none of its
+/// own, stop at a limit; one person is not flooded by several companies either.
+#[tokio::test]
+async fn letters_to_addresses_somebody_typed_are_limited() {
+    let Some(w) = world().await else { return };
+    let (mut owner, cid) = w.owner("Mailer", "Falcon Letters LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let used_up = async |key: &str| {
+        sqlx::query(
+            "INSERT INTO rate_limits (key, hits, expires_at) VALUES ($1, 200, now() + interval '1 hour') \
+             ON CONFLICT (key) DO UPDATE SET hits = 200, expires_at = EXCLUDED.expires_at",
+        )
+        .bind(key)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    };
+    let victim = format!("victim-{}+", w.run);
+    let letters = || w.inbox.lock().unwrap().iter().filter(|m| m.contains(&victim)).count();
+
+    // One mailbox (its +tags are the same person): ten letters, then the invitation is made without one.
+    let mut emailed = 0;
+    for i in 0..12 {
+        let body = json!({ "email": format!("{victim}{i}@sweep.ae"), "role": "viewer" });
+        let made = owner.ok("POST", &format!("{base}/invitations"), Some(body)).await;
+        assert!(made["token"].is_string(), "{made}");
+        emailed += usize::from(made["emailed"] == true);
+    }
+    assert_eq!(emailed, 10);
+    for _ in 0..100 {
+        if letters() >= 10 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(letters(), 10);
+
+    // A company's day of invitations.
+    used_up(&format!("invite-email:{cid}")).await;
+    let body = json!({ "email": format!("late-{}@sweep.ae", w.run), "role": "viewer" });
+    let (status, err) = owner.call("POST", &format!("{base}/invitations"), Some(body)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")));
+
+    // Letters to applicants share the hourly limit of the other letters to outsiders; without a letter nothing stops.
+    let applicant = json!({ "name": "Lina", "email": format!("lina-{}@sweep.ae", w.run) });
+    let made = owner.ok("POST", &format!("{base}/recruitment/applicants"), Some(applicant)).await;
+    let applicant = format!("{base}/recruitment/applicants/{}", made["id"].as_str().unwrap());
+    used_up(&format!("customer-email:{cid}")).await;
+    let interview = |notify: bool| Some(json!({ "at": "2027-03-01T10:00", "minutes": 30, "notify": notify }));
+    let (status, _) = owner.call("POST", &format!("{applicant}/interviews"), interview(true)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(owner.ok("GET", &applicant, None).await["interviews"], json!([]), "refused before anything was saved");
+    owner.ok("POST", &format!("{applicant}/interviews"), interview(false)).await;
+    let (status, _) = owner.call("POST", &format!("{applicant}/reject"), Some(json!({ "notify": true }))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(owner.ok("GET", &applicant, None).await["status"], "rejected");
+    owner.ok("POST", &format!("{applicant}/reject"), Some(json!({ "notify": false }))).await;
+}
+
 /// Single-use tokens refuse a second use: an invitation, a password reset link, an OAuth authorization code.
 #[tokio::test]
 async fn single_use_tokens() {

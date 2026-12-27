@@ -195,10 +195,12 @@ export function accountName(a: { code: string; name: string; role?: string }): s
 	return s === key ? a.name : s;
 }
 
-/** RFC 4180 CSV with a BOM so spreadsheet apps open UTF-8 (Arabic) correctly. */
+/** RFC 4180 CSV with a BOM so spreadsheet apps open UTF-8 (Arabic) correctly. A text a spreadsheet would run as a
+ * formula (a supplier chooses its own name) gets a leading `'`, as in the server's files; signed numbers stay numbers. */
 export function toCsv(rows: (string | number | null | undefined)[][]): Blob {
 	const cell = (v: string | number | null | undefined) => {
-		const s = v == null ? '' : String(v);
+		let s = v == null ? '' : String(v);
+		if (/^[=+\-@\t\r]/.test(s) && !/^[+-](\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) s = `'${s}`;
 		return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 	};
 	return new Blob(['﻿' + rows.map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });

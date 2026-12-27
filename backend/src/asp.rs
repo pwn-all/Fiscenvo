@@ -64,6 +64,9 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || o[0] == 0
                 || (o[0] == 100 && (o[1] & 0xC0) == 64) // carrier-grade NAT 100.64.0.0/10
+                || (o[0], o[1], o[2]) == (192, 0, 0) // IETF protocol assignments, some clouds' inner services
+                || (o[0], o[1], o[2]) == (192, 88, 99) // the former 6to4 relays
+                || (o[0] == 198 && (o[1] & 0xFE) == 18) // benchmark networks 198.18.0.0/15
                 || o[0] >= 224)
         }
         IpAddr::V6(v6) => {
@@ -1191,6 +1194,12 @@ mod tests {
             "169.254.169.254",
             "192.168.1.1",
             "100.64.0.1",
+            "192.0.0.1",
+            "192.0.0.255",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "::ffff:198.18.0.1",
             "::1",
             "fd00::1",
             "fe80::1",
@@ -1206,7 +1215,15 @@ mod tests {
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be blocked");
         }
-        for ip in ["1.1.1.1", "94.200.1.1", "2a00:1450:4001::200e"] {
+        for ip in [
+            "1.1.1.1",
+            "94.200.1.1",
+            "192.0.1.1",
+            "192.88.98.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "2a00:1450:4001::200e",
+        ] {
             assert!(is_public(ip.parse().unwrap()), "{ip} must be allowed");
         }
     }

@@ -12850,4 +12850,5 @@ export const es: Record<string, string> = {
   "ig.until_title": "Acceso de {name}",
   "ig.until_saved": "Fecha de finalización guardada",
   "bank.booked_on": "El banco la contabilizó el {date}. Restablezca la línea para pasarla a ese día.",
+  "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",
 };

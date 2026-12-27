@@ -503,7 +503,7 @@ fn private(body: Value, status: StatusCode) -> Response {
 }
 
 async fn public_page(State(st): State<AppState>, meta: ReqMeta, Path(id): Path<Uuid>) -> AppResult<Response> {
-    st.guard.hit(&format!("careers-view:{}", meta.ip), 300, 3600).await?;
+    st.guard.hit(&format!("careers-view:{}", meta.network()), 300, 3600).await?;
     let page: Value = sqlx::query_scalar("SELECT page FROM careers WHERE id = $1 AND active")
         .bind(id)
         .fetch_optional(&st.db)
@@ -535,7 +535,7 @@ async fn apply(
     Path(id): Path<Uuid>,
     Input(req): Input<ApplyIn>,
 ) -> AppResult<Response> {
-    st.guard.hit(&format!("careers-apply:{}", meta.ip), 5, 3600).await?;
+    st.guard.hit(&format!("careers-apply:{}", meta.network()), 5, 3600).await?;
     let r = sqlx::query("SELECT company_id, open_jobs, public_key FROM careers WHERE id = $1 AND active")
         .bind(id)
         .fetch_optional(&st.db)
@@ -951,6 +951,9 @@ async fn schedule(
         e.add("interviewers", "invalid");
     }
     e.finish()?;
+    if i.notify {
+        st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
+    }
     let interview = Interview {
         at: i.at,
         minutes: i.minutes,
@@ -1027,6 +1030,9 @@ async fn reject(
     let mut e = Errors::default();
     e.opt_text("message", &r.message, 2000);
     e.finish()?;
+    if r.notify {
+        st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
+    }
     let a = modify(&st, &ctx, id, |a| {
         active(a)?;
         a.status = "rejected".into();

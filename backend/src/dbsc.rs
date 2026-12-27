@@ -172,7 +172,7 @@ fn same_client(st: &AppState, meta: &ReqMeta, row: &sqlx::postgres::PgRow) -> bo
 /// `POST /api/auth/dbsc/register` with `Secure-Session-Response`: the proof of a registration challenge, with the
 /// authorization token of the same header. One registration per session.
 async fn register(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap) -> AppResult<Response> {
-    st.guard.hit(&format!("dbsc-register:{}", meta.ip), 30, 600).await?;
+    st.guard.hit(&format!("dbsc-register:{}", meta.network()), 30, 600).await?;
     let jwt = header_str(&headers, "secure-session-response").ok_or_else(|| AppError::bad_request("No proof"))?;
     let p = proof(jwt, None).map_err(|_| AppError::unauthorized("bad_proof"))?;
     // Single use and at most five minutes old, whatever happens next.

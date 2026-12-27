@@ -1904,7 +1904,7 @@ async fn pay_page(
     meta: ReqMeta,
     Path((install, invoice, token)): Path<(Uuid, Uuid, String)>,
 ) -> AppResult<Response> {
-    st.guard.hit(&format!("pay:{}", meta.ip), PAY_HITS, 3600).await?;
+    st.guard.hit(&format!("pay:{}", meta.network()), PAY_HITS, 3600).await?;
     let (ctx, mut s, provider) = pay_link(&st, install, invoice, &token).await?;
     // Checked now even right after the click (a fast checkout), within a budget per invoice.
     let force = st.guard.hit(&format!("pay-check:{invoice}"), PAY_CHECKS, 3600).await.is_ok();
@@ -1934,7 +1934,7 @@ async fn pay_start(
     Path((install, invoice, token)): Path<(Uuid, Uuid, String)>,
     body: axum::body::Bytes,
 ) -> AppResult<Json<Value>> {
-    st.guard.hit(&format!("pay:{}", meta.ip), PAY_HITS, 3600).await?;
+    st.guard.hit(&format!("pay:{}", meta.network()), PAY_HITS, 3600).await?;
     let lang = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["lang"].as_str().map(str::to_string));
     let lang = if lang.as_deref() == Some("ar") { "ar" } else { "en" };
     pay_link(&st, install, invoice, &token).await?;

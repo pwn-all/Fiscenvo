@@ -1408,7 +1408,8 @@ instead use `/recover` with the recovery key. TOTP and passkeys are switched off
 new session is restricted until a new second factor is enrolled.
 
 Invitations: `POST /api/companies/:cid/invitations` also returns `emailed: boolean` (the link is
-emailed to the invitee when SMTP is configured; it is still returned for copying).
+emailed to the invitee when SMTP is configured; it is still returned for copying). At most 200 a day per company
+(`429 rate_limited`); a mailbox that got 10 letters that day from any companies gets none (`emailed: false`).
 
 ## Expenses (purchases, input VAT)
 

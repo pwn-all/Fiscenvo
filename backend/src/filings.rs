@@ -3892,7 +3892,7 @@ pub fn aad_for(company: Uuid, kind: &str, start: Date) -> String {
 /// `(start, end, paid on)` of the filed returns of `kind` with a payment date (the Excise FAF's TaxPaymentDate): the day
 /// the FTA account shows the tax settled. Only filings predating the account rely on the date typed when filing.
 pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, Date, Date)>> {
-    let entries = crate::tax_account::load(&st.db, ctx.id).await?;
+    let entries = crate::tax_account::load(&st.db, ctx).await?;
     let account = crate::tax_account::compute(&entries, (st.filing_day)());
     let rows = sqlx::query(
         "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $2 AND status = 'filed'",
@@ -5939,7 +5939,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         }
     }
 
-    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today);
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx).await?, today);
     notices.extend(crate::tax_account::notices(&account, ctx.id, today));
     let excise_list = excise_periods(st, ctx, today, &account).await?;
     let calendar = settings(&st.db, ctx.id).await?;
@@ -7934,16 +7934,26 @@ async fn submit_http(
         AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", format!("Integrator unreachable ({why})"))
     })?;
     let code = res.status();
-    let v: Value = res.json().await.unwrap_or_default();
-    if code.is_server_error() {
-        let message = v["message"].as_str().map(str::to_string);
-        return Err(AppError::new(
+    let body = crate::body_capped(res, 1 << 20).await.ok_or_else(|| {
+        AppError::new(
             StatusCode::FAILED_DEPENDENCY,
             "integrator_error",
-            message.unwrap_or_else(|| format!("HTTP {code}")),
-        ));
+            "The integrator's answer is too long or was cut off",
+        )
+    })?;
+    http_answer(code, &body)
+}
+
+/// An HTTP integrator's reply: one of our outcomes and its short texts.
+fn http_answer(code: StatusCode, body: &[u8]) -> AppResult<(String, Value)> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let status = v["status"].as_str().filter(|s| ["submitted", "filed", "rejected"].contains(s));
+    let outcome = if code.is_client_error() { "rejected" } else { status.unwrap_or("submitted") };
+    let v = crate::plugins::filing_texts(outcome, &v);
+    if code.is_server_error() {
+        let message = v["message"].as_str().map_or_else(|| format!("HTTP {code}"), str::to_string);
+        return Err(AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", message));
     }
-    let outcome = if code.is_client_error() { "rejected" } else { v["status"].as_str().unwrap_or("submitted") };
     Ok((outcome.to_string(), v))
 }
 
@@ -8280,6 +8290,23 @@ mod tests {
         let copy = ct_working_copy("ct", &data).unwrap();
         assert_eq!(copy["inputs"]["foreign_tax"][0]["tax_paid"], "50000");
         assert_eq!(data.approved.unwrap().figures, figures);
+    }
+
+    #[test]
+    fn an_integrators_reply_is_a_known_outcome_with_short_texts() {
+        let ok = StatusCode::OK;
+        let (outcome, v) = http_answer(ok, br#"{"status":"filed","reference":"FTA-1","extra":"dropped"}"#).unwrap();
+        assert_eq!(
+            (outcome.as_str(), v),
+            ("filed", json!({"status":"filed","id":null,"reference":"FTA-1","message":null}))
+        );
+        let long =
+            json!({ "status": "done".repeat(100), "id": "i".repeat(999), "message": "\u{e9}".repeat(999) }).to_string();
+        let (outcome, v) = http_answer(ok, long.as_bytes()).unwrap();
+        assert_eq!((outcome.as_str(), v["id"].as_str().unwrap().len()), ("submitted", 100));
+        assert_eq!(v["message"].as_str().unwrap().chars().count(), 500);
+        assert_eq!(http_answer(StatusCode::BAD_REQUEST, b"no").unwrap().0, "rejected");
+        assert!(http_answer(StatusCode::BAD_GATEWAY, b"{}").is_err());
     }
 
     /// A part of the figures a later version adds is no change to an approved return; a change in what it held is.

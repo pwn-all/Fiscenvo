@@ -1981,6 +1981,27 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     Some(result)
 }
 
+/// The card of `request_document`: what is asked, of whom, at which address (written into the input) and the text.
+pub(crate) async fn describe_request(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
+    let s = |input: &Value, k: &str| crate::sales::text(input, k);
+    let who = if let Some(member) = s(input, "member_email") {
+        format!("member {member}")
+    } else {
+        let mut name = s(input, "name").unwrap_or_default();
+        let mut email = s(input, "email");
+        if let Some(id) = s(input, "customer_id").and_then(|c| c.parse().ok()) {
+            let c = crate::customers::load(&st.db, ctx, id).await?;
+            (name, email) = (c.data.name, email.or(c.data.email));
+        }
+        let email = email.filter(|e| !e.trim().is_empty()).ok_or_else(|| AppError::field("email", "required"))?;
+        input["email"] = json!(email);
+        format!("{name}, {email}")
+    };
+    let due = s(input, "due_date").map(|d| format!(", by {d}")).unwrap_or_default();
+    let message = s(input, "message").map(|m| format!(". Message: \"{m}\"")).unwrap_or_default();
+    Ok(format!("Request document by email from {who}{due}: \"{}\"{message}", s(input, "title").unwrap_or_default()))
+}
+
 /// Files whose expiry is inside 60 days, for the automation event `file.expiring`.
 pub async fn expiring_files(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::BTreeSet<Uuid>> {
     let today = crate::invoices::today();

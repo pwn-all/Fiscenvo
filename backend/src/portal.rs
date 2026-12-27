@@ -672,7 +672,7 @@ pub(crate) fn private(body: Value) -> Response {
 /// The portal behind a public request, once the page proved it holds the link key. Unknown ids and
 /// wrong proofs answer alike (404), so ids cannot be probed; revoked or expired links answer 410.
 async fn authorize(st: &AppState, meta: &ReqMeta, headers: &HeaderMap, id: Uuid) -> AppResult<sqlx::postgres::PgRow> {
-    st.guard.hit(&format!("portal:{}", meta.ip), 300, 3600).await?;
+    st.guard.hit(&format!("portal:{}", meta.network()), 300, 3600).await?;
     let proof = headers
         .get("x-portal-proof")
         .and_then(|h| h.to_str().ok())

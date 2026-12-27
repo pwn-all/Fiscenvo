@@ -406,7 +406,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `GET`, `PUT`, `DELETE /recruitment/applicants/:id` | One applicant with notes, interviews, offer; edit (active only); erase. |
 | `GET /recruitment/applicants/:id/cv` | The CV, as an attachment. |
 | `POST /recruitment/applicants/:id/notes` | `{text}` |
-| `POST /recruitment/applicants/:id/interviews` | `{at: "YYYY-MM-DDTHH:MM", minutes, location, interviewers: [user ids], notify}`; answers `emailed`. |
+| `POST /recruitment/applicants/:id/interviews` | `{at: "YYYY-MM-DDTHH:MM", minutes, location, interviewers: [user ids], notify}`; answers `emailed`. Letters to applicants count toward the company's 200 letters an hour to customers (`429 rate_limited`, nothing saved). |
 | `POST /recruitment/applicants/:id/reject` | `{notify, message}`; answers `emailed`. |
 | `POST /recruitment/applicants/:id/hire` | A profile as for `POST /people` (pay terms included), prefilled from the application where empty; answers `{applicant, employee}`. `409 not_active` if already decided. |
 

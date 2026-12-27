@@ -11,8 +11,9 @@
 //!   item 9 as amended by Cabinet Decision 129/2025 from 14 April 2026, with Cabinet Decision 49/2021; Corporate Tax:
 //!   Cabinet Decision 75/2023). The app shows an estimate; what the FTA charged is recorded as a `penalty`.
 //!
-//! Amounts are plaintext like the tax calendar (`tax_account_entries`), so the daily reminders read them without the
-//! company key. Entries carry identifiers and FTA references only.
+//! Amounts and FTA references are sealed with the company key (`tax_account_entries.data`). The daily reminders run
+//! without it: every write leaves in plaintext what they need, whether a return is settled and until when a credit can
+//! be claimed (`mark`), next to the kinds and dates of the tax calendar.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -28,11 +29,20 @@ use time::{Date, Month};
 use uuid::Uuid;
 
 use crate::calc::round2;
-use crate::company::{CompanyCtx, Role};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::filings::{self, Period};
+use crate::registry::Rotated;
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, mail};
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "tax_account_entries.data",
+    aad: TABLE,
+    select: "SELECT id, data FROM tax_account_entries WHERE company_id = $1 AND data IS NOT NULL",
+    update: "UPDATE tax_account_entries SET data = $2 WHERE id = $1",
+}];
+const TABLE: &str = "tax_account_entries";
 
 pub const KINDS: [&str; 3] = ["vat", "excise", "ct"];
 /// Entries a person records; `assessed` is written by filing a return or submitting a disclosure.
@@ -138,36 +148,164 @@ pub struct Entry {
     pub authority_decision: bool,
 }
 
-const COLUMNS: &str = "id, kind, period_start, disclosure_id, entry, amount::text AS amount, on_date, due_on, origin_end, \
-                       refund_id, reference, bank_tx_id, arose_on, authority_decision";
+const COLUMNS: &str = "id, kind, period_start, disclosure_id, entry, amount::text AS amount, data, on_date, due_on, \
+                       origin_end, refund_id, reference, bank_tx_id, arose_on, authority_decision";
 
-fn decode(r: &sqlx::postgres::PgRow) -> Entry {
-    Entry {
-        id: r.get("id"),
+/// The part of an entry sealed with the company key.
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+}
+
+/// An entry with its amount: sealed, or still in the old columns (`dek` is not needed then).
+fn decode(dek: Option<&[u8; 32]>, r: &sqlx::postgres::PgRow) -> AppResult<Entry> {
+    let id: Uuid = r.get("id");
+    let sealed = match (r.get::<Option<Vec<u8>>, _>("data"), dek) {
+        (Some(data), Some(dek)) => open_doc(dek, TABLE, id, &data)?,
+        (Some(_), None) => return Err(AppError::internal("a sealed tax account entry needs the company key")),
+        (None, _) => Sealed {
+            amount: r.get::<Option<String>, _>("amount").and_then(|a| a.parse().ok()).unwrap_or_default(),
+            reference: r.get("reference"),
+        },
+    };
+    Ok(Entry {
+        id,
         kind: r.get("kind"),
         period_start: r.get("period_start"),
         disclosure_id: r.get("disclosure_id"),
         entry: r.get("entry"),
-        amount: r.get::<String, _>("amount").parse().unwrap_or_default(),
+        amount: sealed.amount,
         on_date: r.get("on_date"),
         due_on: r.get("due_on"),
         origin_end: r.get("origin_end"),
         refund_id: r.get("refund_id"),
-        reference: r.get("reference"),
+        reference: sealed.reference,
         bank_tx_id: r.get("bank_tx_id"),
         arose_on: r.get("arose_on"),
         authority_decision: r.get::<Option<bool>, _>("authority_decision").unwrap_or(false),
-    }
+    })
 }
 
-pub async fn load(db: &PgPool, company: Uuid) -> AppResult<Vec<Entry>> {
+async fn select(db: impl sqlx::PgExecutor<'_>, company: Uuid, dek: Option<&[u8; 32]>) -> AppResult<Vec<Entry>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tax_account_entries WHERE company_id = $1 ORDER BY on_date, created_at, id"
     )))
     .bind(company)
     .fetch_all(db)
     .await?;
-    Ok(rows.iter().map(decode).collect())
+    rows.iter().map(|r| decode(dek, r)).collect()
+}
+
+pub async fn load(db: &PgPool, ctx: &CompanyCtx) -> AppResult<Vec<Entry>> {
+    select(db, ctx.id, Some(&ctx.dek)).await
+}
+
+/// Whether nothing was owed on the filed return `start` on the day `on`, for a member of a VAT group: the
+/// representative files, and its key is not theirs. `None`: the return is not in the account.
+pub(crate) async fn settled_by(
+    db: &PgPool,
+    company: Uuid,
+    kind: &str,
+    start: Date,
+    on: Date,
+) -> AppResult<Option<bool>> {
+    mark_unsealed(db, company).await?;
+    let row: Option<(Date, Option<Date>)> = sqlx::query_as(
+        "SELECT on_date, settled_on FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+         AND entry = 'assessed' AND disclosure_id IS NULL",
+    )
+    .bind(company)
+    .bind(kind)
+    .bind(start)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(filed, settled)| filed <= on && settled.is_some_and(|d| d <= on)))
+}
+
+/// Writes what the reminders read without the company key (`settled_on`, `credit_until`) from the whole account.
+/// Neither depends on the day it is worked out: only entries settle a return or use a credit.
+async fn mark(tx: &mut sqlx::PgConnection, company: Uuid, entries: &[Entry], acc: &Account) -> AppResult<()> {
+    let settled: HashMap<Uuid, Date> = acc
+        .obligations
+        .iter()
+        .filter(|o| o.outstanding.is_zero())
+        .filter_map(|o| Some((o.id, o.settled_on?)))
+        .collect();
+    let credit: HashMap<Uuid, Date> =
+        acc.lots.iter().filter(|l| l.remaining > Decimal::ZERO).map(|l| (l.id, l.refund_by)).collect();
+    sqlx::query(
+        "UPDATE tax_account_entries e SET settled_on = x.settled, credit_until = x.credit \
+         FROM unnest($2::uuid[], $3::date[], $4::date[]) AS x(id, settled, credit) \
+         WHERE e.id = x.id AND e.company_id = $1 \
+           AND (e.settled_on, e.credit_until) IS DISTINCT FROM (x.settled, x.credit)",
+    )
+    .bind(company)
+    .bind(entries.iter().map(|e| e.id).collect::<Vec<_>>())
+    .bind(entries.iter().map(|e| settled.get(&e.id).copied()).collect::<Vec<_>>())
+    .bind(entries.iter().map(|e| credit.get(&e.id).copied()).collect::<Vec<_>>())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// The same for a company whose entries are all still in the old columns, readable without its key.
+async fn mark_unsealed(db: &PgPool, company: Uuid) -> AppResult<()> {
+    let unsealed = "SELECT count(*) > 0 AND bool_and(data IS NULL) FROM tax_account_entries WHERE company_id = $1";
+    if !sqlx::query_scalar::<_, bool>(unsealed).bind(company).fetch_one(db).await? {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    lock_account(&mut tx, company).await?;
+    // Again under the lock: a visit may have sealed them meanwhile, and marked them.
+    if sqlx::query_scalar::<_, bool>(unsealed).bind(company).fetch_one(&mut *tx).await? {
+        let entries = select(&mut *tx, company, None).await?;
+        mark(&mut tx, company, &entries, &compute(&entries, filings::today())).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Seals the entries still in the old columns, in the caller's transaction holding the account's lock.
+async fn seal_plain(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, amount::text, reference FROM tax_account_entries WHERE company_id = $1 AND data IS NULL FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, amount, reference) in &rows {
+        let amount = amount.parse().map_err(|_| AppError::internal(format!("{TABLE}:{id} has no amount")))?;
+        sqlx::query("UPDATE tax_account_entries SET data = $2, amount = NULL, reference = NULL WHERE id = $1")
+            .bind(id)
+            .bind(seal_doc(&ctx.dek, TABLE, *id, &Sealed { amount, reference: reference.clone() }))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The company's visit with its key: entries made before amounts were sealed are sealed, once.
+pub(crate) async fn seal_existing(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    let plain: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND data IS NULL)")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    if plain {
+        let mut tx = ctx.begin(&st.db).await?;
+        restored(&mut tx, ctx).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The entries as a backup brought them, of any age: all sealed, and marked by what they say themselves.
+pub(crate) async fn restored(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    lock_sealed(tx, ctx).await?;
+    let entries = load_tx(tx, ctx).await?;
+    mark(tx, ctx.id, &entries, &compute(&entries, filings::today())).await
 }
 
 /// One return's or disclosure's settlement.
@@ -604,14 +742,17 @@ fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) 
     (acc, shortfalls)
 }
 
-/// Even a backdated settlement or deletion can spend a later reservation. Validate
-/// the actual order stored by PostgreSQL before the transaction can commit.
-async fn check_draws(tx: &mut sqlx::PgConnection, company: Uuid, before: &[Entry], new_draw: bool) -> AppResult<()> {
+/// The end of every write: brings the reminders' marks up to date and validates the draws. Even a backdated settlement
+/// or deletion can spend a later reservation, so the actual order stored by PostgreSQL is what counts, before the
+/// transaction can commit.
+async fn check_draws(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, before: &[Entry], new_draw: bool) -> AppResult<()> {
+    let today = filings::today();
+    let entries = load_tx(tx, ctx).await?;
+    let (acc, gaps) = replay(&entries, today);
+    mark(tx, ctx.id, &entries, &acc).await?;
     if !new_draw && !before.iter().any(|e| matches!(e.entry.as_str(), "offset" | "refund_requested")) {
         return Ok(());
     }
-    let today = filings::today();
-    let gaps = replay(&load_tx(tx, company).await?, today).1;
     if !gaps.is_empty() {
         let old = replay(before, today).1;
         if gaps.iter().any(|(id, gap)| *gap > old.get(id).copied().unwrap_or_default()) {
@@ -660,11 +801,11 @@ pub async fn assess_return(
     paid_on: Option<Date>,
     refund: bool,
 ) -> AppResult<()> {
-    lock_account(tx, ctx.id).await?;
+    lock_sealed(tx, ctx).await?;
     let id = Uuid::now_v7();
     let written = sqlx::query(
-        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, amount, on_date, due_on, origin_end, created_by) \
-         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, \
+        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, data, on_date, due_on, origin_end, created_by) \
+         VALUES ($1, $2, $3, $4, 'assessed', $5, $6, $7, \
          COALESCE((SELECT reported_until FROM filings WHERE company_id=$2 AND kind=$3 AND period_start=$4), $8), $9) \
          ON CONFLICT DO NOTHING",
     )
@@ -672,7 +813,7 @@ pub async fn assess_return(
     .bind(ctx.id)
     .bind(kind)
     .bind(p.start)
-    .bind(round2(payable).to_string())
+    .bind(seal_doc(&ctx.dek, TABLE, id, &Sealed { amount: round2(payable), reference: None }))
     .bind(filed_on)
     .bind(p.due)
     .bind(p.end)
@@ -683,7 +824,7 @@ pub async fn assess_return(
     if written == 0 {
         return Ok(());
     }
-    let mut entries = load_tx(tx, ctx.id).await?;
+    let mut entries = load_tx(tx, ctx).await?;
     let acc = compute(&entries, filings::today());
     // A payment date still to come is no payment yet.
     if let (Some(on), Some(o)) = (paid_on.filter(|d| *d <= filings::today()), acc.obligation(kind, p.start)) {
@@ -705,7 +846,7 @@ pub async fn assess_return(
         }
     }
     entries.retain(|e| e.id != id);
-    check_draws(tx, ctx.id, &entries, false).await
+    check_draws(tx, ctx, &entries, false).await
 }
 
 /// The account is replayed as a whole. Serialize writers before any eligibility
@@ -718,14 +859,14 @@ async fn lock_account(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<(
     Ok(())
 }
 
-async fn load_tx(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<Vec<Entry>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM tax_account_entries WHERE company_id = $1 ORDER BY on_date, created_at, id"
-    )))
-    .bind(company)
-    .fetch_all(&mut *tx)
-    .await?;
-    Ok(rows.iter().map(decode).collect())
+/// [`lock_account`] for a write with the company key, which seals what is still in the old columns first.
+async fn lock_sealed(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    lock_account(tx, ctx.id).await?;
+    seal_plain(tx, ctx).await
+}
+
+async fn load_tx(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<Entry>> {
+    select(tx, ctx.id, Some(&ctx.dek)).await
 }
 
 pub(crate) struct NewEntry<'a> {
@@ -775,18 +916,18 @@ pub(crate) async fn assess_disclosure(
     ctx: &CompanyCtx,
     e: &NewEntry<'_>,
 ) -> AppResult<()> {
-    lock_account(tx, ctx.id).await?;
-    let before = load_tx(tx, ctx.id).await?;
+    lock_sealed(tx, ctx).await?;
+    let before = load_tx(tx, ctx).await?;
     insert(tx, ctx, e).await?;
-    check_draws(tx, ctx.id, &before, false).await
+    check_draws(tx, ctx, &before, false).await
 }
 
 async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, disclosure_id, entry, amount, on_date, due_on, \
-         origin_end, refund_id, reference, bank_tx_id, created_by, arose_on, authority_decision) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, disclosure_id, entry, data, on_date, due_on, \
+         origin_end, refund_id, bank_tx_id, created_by, arose_on, authority_decision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -794,12 +935,11 @@ async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>)
     .bind(e.period_start)
     .bind(e.disclosure_id)
     .bind(e.entry)
-    .bind(round2(e.amount).to_string())
+    .bind(seal_doc(&ctx.dek, TABLE, id, &Sealed { amount: round2(e.amount), reference: e.reference.clone() }))
     .bind(e.on_date)
     .bind(e.due_on)
     .bind(e.origin_end)
     .bind(e.refund_id)
-    .bind(&e.reference)
     .bind(e.bank_tx_id)
     .bind(ctx.auth.user_id)
     .bind(e.arose_on)
@@ -827,7 +967,7 @@ pub(crate) async fn link_bank_line(
     line: Uuid,
     payment: Option<(&str, Date, Decimal, Date)>,
 ) -> AppResult<()> {
-    lock_account(tx, ctx.id).await?;
+    lock_sealed(tx, ctx).await?;
     let linked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2)",
     )
@@ -838,13 +978,13 @@ pub(crate) async fn link_bank_line(
     if !linked && payment.is_none() {
         return Ok(());
     }
-    let before = load_tx(tx, ctx.id).await?;
+    let before = load_tx(tx, ctx).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2")
         .bind(ctx.id)
         .bind(line)
         .execute(&mut *tx)
         .await?;
-    let Some((kind, start, amount, on)) = payment else { return check_draws(tx, ctx.id, &before, false).await };
+    let Some((kind, start, amount, on)) = payment else { return check_draws(tx, ctx, &before, false).await };
     let tracked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
          AND entry = 'assessed' AND disclosure_id IS NULL)",
@@ -860,7 +1000,7 @@ pub(crate) async fn link_bank_line(
     let mut e = NewEntry::payment(kind, Some(start), None, amount, on);
     e.bank_tx_id = Some(line);
     insert(tx, ctx, &e).await?;
-    check_draws(tx, ctx.id, &before, false).await
+    check_draws(tx, ctx, &before, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -877,7 +1017,7 @@ pub fn routes() -> Router<AppState> {
 
 /// The account, its entries, and the returns and disclosures it knows (for the forms' pickers).
 pub async fn account_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-    let entries = load(&st.db, ctx.id).await?;
+    let entries = load(&st.db, ctx).await?;
     let today = filings::today();
     let acc = compute(&entries, today);
     let available: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.available(k, today))).collect();
@@ -966,8 +1106,8 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
             return Err(AppError::field("bank_tx_id", "amount_mismatch"));
         }
     }
-    lock_account(&mut tx, ctx.id).await?;
-    let entries = load_tx(&mut tx, ctx.id).await?;
+    lock_sealed(&mut tx, &ctx).await?;
+    let entries = load_tx(&mut tx, &ctx).await?;
     let acc = compute(&entries, on);
     let kind = req.kind.as_str();
     let mut new = NewEntry::payment(kind, None, None, req.amount, on);
@@ -1056,7 +1196,7 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
         new.bank_tx_id = Some(line);
     }
     let id = insert(&mut tx, &ctx, &new).await?;
-    check_draws(&mut tx, ctx.id, &entries, matches!(new.entry, "offset" | "refund_requested")).await?;
+    check_draws(&mut tx, &ctx, &entries, matches!(new.entry, "offset" | "refund_requested")).await?;
     ctx.audit_tx(
         &mut tx,
         "tax_account.entry_added",
@@ -1077,7 +1217,7 @@ async fn remove(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
-    lock_account(&mut tx, ctx.id).await?;
+    lock_sealed(&mut tx, &ctx).await?;
     let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
         "SELECT entry, bank_tx_id FROM tax_account_entries WHERE id = $1 AND company_id = $2 FOR UPDATE",
     )
@@ -1099,13 +1239,13 @@ async fn remove(
     if answered {
         return Err(AppError::conflict("refund_answered", "Remove the refund's decision and payments first"));
     }
-    let before = load_tx(&mut tx, ctx.id).await?;
+    let before = load_tx(&mut tx, &ctx).await?;
     sqlx::query("DELETE FROM tax_account_entries WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
-    check_draws(&mut tx, ctx.id, &before, false).await?;
+    check_draws(&mut tx, &ctx, &before, false).await?;
     ctx.audit_tx(&mut tx, "tax_account.entry_removed", json!({ "entry_id": id, "entry": entry })).await?;
     tx.commit().await?;
     Ok(Json(account_json(&st, &ctx).await?))
@@ -1206,49 +1346,56 @@ pub fn notices(acc: &Account, cid: Uuid, today: Date) -> Vec<Value> {
     out
 }
 
-/// The daily reminders (no company key needed): one email when a filed return or a disclosure stays unpaid after its
-/// due date, and one 90 and 30 days before a credit lapses.
+/// The daily reminders (no company key needed, so no amounts): one email when a filed return or a disclosure stays
+/// unpaid after its due date, and one 90 and 30 days before a credit lapses.
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     if st.mailer.is_none() {
         return Ok(0);
     }
     let today = filings::today();
-    let companies: Vec<Uuid> =
-        sqlx::query_scalar("SELECT DISTINCT company_id FROM tax_account_entries").fetch_all(&st.db).await?;
+    let unsealed: Vec<Uuid> =
+        sqlx::query_scalar("SELECT DISTINCT company_id FROM tax_account_entries WHERE data IS NULL")
+            .fetch_all(&st.db)
+            .await?;
+    for company in unsealed {
+        mark_unsealed(&st.db, company).await?;
+    }
+    // An overpayment's credit arose in the period of the return it paid.
+    let rows = sqlx::query(
+        "SELECT e.id, e.company_id, e.kind, e.disclosure_id, e.period_start, COALESCE(e.due_on, e.on_date) AS due, \
+                e.entry = 'assessed' AND e.settled_on IS NULL AND COALESCE(e.due_on, e.on_date) < $1 AS unpaid, e.credit_until, \
+                COALESCE(CASE WHEN e.entry = 'payment' THEN ( \
+                    SELECT a.origin_end FROM tax_account_entries a WHERE a.company_id = e.company_id AND a.kind = e.kind \
+                    AND a.entry = 'assessed' AND a.disclosure_id IS NOT DISTINCT FROM e.disclosure_id \
+                    AND (e.disclosure_id IS NOT NULL OR a.period_start = e.period_start) LIMIT 1 \
+                ) ELSE e.origin_end END, e.on_date) AS period_end \
+         FROM tax_account_entries e JOIN companies c ON c.id = e.company_id \
+         WHERE c.reminders AND ((e.entry = 'assessed' AND e.settled_on IS NULL AND COALESCE(e.due_on, e.on_date) < $1) \
+                                OR e.credit_until BETWEEN $1 AND $1 + 90) \
+         ORDER BY e.company_id, e.on_date, e.id",
+    )
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
     let mut sent = 0;
-    for cid in companies {
-        let reminders: bool =
-            sqlx::query_scalar("SELECT reminders FROM companies WHERE id = $1").bind(cid).fetch_one(&st.db).await?;
-        if !reminders {
-            continue;
-        }
-        let acc = compute(&load(&st.db, cid).await?, today);
+    for r in &rows {
+        let (id, cid, kind): (Uuid, Uuid, String) = (r.get("id"), r.get("company_id"), r.get("kind"));
+        let period_end: Date = r.get("period_end");
         let mut due: Vec<(String, Date, String, (String, String))> = Vec::new();
-        for o in acc.obligations.iter().filter(|o| o.state == "overdue") {
-            let what = match o.disclosure_id {
+        if r.get("unpaid") {
+            let stage = match r.get::<Option<Uuid>, _>("disclosure_id") {
                 Some(d) => format!("unpaid:{d}"),
                 None => "unpaid".to_string(),
             };
-            due.push((
-                o.kind.clone(),
-                o.period_start.unwrap_or(o.period_end),
-                what,
-                mail::tax_unpaid(&o.kind, o.period_end, o.due, o.outstanding),
-            ));
+            let start = r.get::<Option<Date>, _>("period_start").unwrap_or(period_end);
+            due.push((kind.clone(), start, stage, mail::tax_unpaid(&kind, period_end, r.get("due"))));
         }
-        for l in &acc.lots {
-            let days = (l.refund_by - today).whole_days();
-            let Some(stage) = [30, 90].into_iter().find(|t| (0..=*t).contains(&days)) else { continue };
-            if l.state != "expiring" {
-                continue;
-            }
-            let key = format!("{}_credit", l.kind);
-            due.push((
-                key,
-                l.origin_end,
-                format!("lapse_{stage}:{}", l.id),
-                mail::credit_lapses(&l.kind, l.origin_end, l.refund_by, l.remaining),
-            ));
+        let left = r.get::<Option<Date>, _>("credit_until").map(|until| (until, (until - today).whole_days()));
+        if let Some((until, days)) = left
+            && let Some(stage) = [30, 90].into_iter().find(|t| (0..=*t).contains(&days))
+        {
+            let letter = mail::credit_lapses(&kind, period_end, until);
+            due.push((format!("{kind}_credit"), period_end, format!("lapse_{stage}:{id}"), letter));
         }
         for (kind, start, stage, (subject, body)) in due {
             let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);

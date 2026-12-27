@@ -318,3 +318,90 @@ async fn custom_fields_of_posted_records_enter_the_chain() {
         assert_eq!((r["ok"].clone(), r["postings"]["changed_count"].clone()), (json!(true), json!(0)), "{object}: {r}");
     }
 }
+
+/// A stolen database reveals no business data (docs/SECURITY-MODEL.md "Goals"): a marker in the texts and an amount of
+/// every kind of record are found in no column that can be read without a key.
+#[tokio::test]
+async fn no_free_text_or_amount_is_stored_in_plain_text() {
+    let Some(w) = world().await else { return };
+    let (mut ceo, base, _, _) = company(&w, "plain").await;
+    let m = format!("ZQX{}", w.run.to_uppercase());
+    let digits = u32::from_le_bytes(fiscenvo::crypto::random_bytes::<4>()) % 10_000_000;
+    let amount = format!("7{digits:07}.89");
+    let line = json!([{ "description": m, "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": amount, "tax_category": "S" }]);
+    let day = "2026-12-10";
+    let customer = json!({ "kind": "business", "name": m, "legal_name": m, "email": format!("{m}@m.example"), "notes": m,
+                           "address": { "street": m, "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    // The records whose sealing has its own code, or lies beside plain columns of the same row.
+    for (path, body) in [
+        (
+            "tax-account/entries",
+            json!({ "entry": "opening", "kind": "vat", "on_date": day, "amount": amount, "reference": m, "origin_end": "2026-06-30" }),
+        ),
+        ("webhooks", json!({ "url": format!("https://1.1.1.1/hook?token={m}"), "events": ["invoice.issued"] })),
+        (
+            "invoices",
+            json!({ "kind": "invoice", "customer_id": customer, "issue_date": day, "currency": "AED", "payment_means": "30",
+                             "transaction_flags": "00000000", "notes": m, "lines": line }),
+        ),
+        (
+            "expenses",
+            json!({ "date": day, "supplier_name": m, "document_number": m, "description": m, "category": "office",
+                             "currency": "AED", "net_amount": amount, "vat_amount": "0", "treatment": "zero" }),
+        ),
+        (
+            "ledger/journals",
+            json!({ "date": day, "memo": m, "lines": [{ "account": "6100", "debit": amount }, { "account": "2000", "credit": amount }] }),
+        ),
+    ] {
+        ceo.ok("POST", &format!("{base}/{path}"), Some(body)).await;
+    }
+    // The others: most take these bodies; one that asks for more today stores nothing and proves nothing.
+    let mut stored = 0;
+    for (path, body) in [
+        (
+            "purchase-orders",
+            json!({ "supplier": { "name": m, "email": "s@supp.example" }, "issue_date": day, "currency": "AED", "lines": line }),
+        ),
+        (
+            "quotes",
+            json!({ "kind": "invoice", "customer_id": customer, "issue_date": day, "currency": "AED", "payment_means": "30",
+                           "transaction_flags": "00000000", "notes": m, "lines": line }),
+        ),
+        ("crm/tasks", json!({ "title": m, "due": day })),
+        ("crm/deals", json!({ "title": m, "customer_id": customer, "amount": amount })),
+        ("projects", json!({ "name": m, "customer_id": customer })),
+        ("items", json!({ "name": m, "sku": m, "item_type": "S", "unit_code": "C62", "price": amount })),
+        ("files/folders", json!({ "name": m })),
+        ("suppliers", json!({ "name": m, "email": format!("{m}@s.example") })),
+        ("employees", json!({ "name": m, "joining_date": "2024-01-01", "basic": amount })),
+        ("bank/accounts", json!({ "name": m, "currency": "AED", "bank_name": m })),
+        ("contracts", json!({ "title": m, "party": m })),
+        ("recruitment/applicants", json!({ "name": m, "email": format!("{m}@a.example"), "notes": m })),
+    ] {
+        stored += usize::from(ceo.call("POST", &format!("{base}/{path}"), Some(body)).await.0.is_success());
+    }
+    assert!(stored >= 8, "only {stored} of the other records were stored");
+
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.table_name::text, c.column_name::text FROM information_schema.columns c \
+         JOIN information_schema.tables t USING (table_schema, table_name) \
+         WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE' \
+           AND c.data_type IN ('text', 'character varying', 'json', 'jsonb', 'ARRAY', 'numeric', 'double precision')",
+    )
+    .fetch_all(&w.db)
+    .await
+    .unwrap();
+    assert!(columns.len() > 200, "{}", columns.len());
+    let mut found = Vec::new();
+    for (table, column) in columns {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%{m}%' OR \"{column}\"::text LIKE '%{amount}%')"
+        );
+        if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql)).fetch_one(&w.db).await.unwrap() {
+            found.push(format!("{table}.{column}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new(), "readable in a stolen database");
+}

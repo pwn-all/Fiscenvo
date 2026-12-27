@@ -1335,7 +1335,7 @@ async fn revoke_share(
 /// Public: the encrypted snapshot behind a share link. Without the key from the URL fragment it is
 /// unreadable, so this needs no authentication.
 async fn public_share(State(st): State<AppState>, meta: ReqMeta, Path(id): Path<Uuid>) -> AppResult<Response> {
-    st.guard.hit(&format!("share:{}", meta.ip), 120, 3600).await?;
+    st.guard.hit(&format!("share:{}", meta.network()), 120, 3600).await?;
     let r =
         sqlx::query("SELECT doc_kind, nonce, blob, expires_at, revoked_at, trim_snapshot FROM shares WHERE id = $1")
             .bind(id)
@@ -3950,7 +3950,7 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-fn text(input: &Value, key: &str) -> Option<String> {
+pub(crate) fn text(input: &Value, key: &str) -> Option<String> {
     match &input[key] {
         Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Value::Number(n) => Some(n.to_string()),
@@ -3958,7 +3958,7 @@ fn text(input: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn strings(input: &Value, key: &str) -> Vec<String> {
+pub(crate) fn strings(input: &Value, key: &str) -> Vec<String> {
     match &input[key] {
         Value::String(s) => s.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         Value::Array(a) => a.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).collect(),
@@ -3966,47 +3966,106 @@ fn strings(input: &Value, key: &str) -> Vec<String> {
     }
 }
 
-/// Invoice input from a model's loose JSON: defaults for unit, VAT and item type, numbers as decimals.
+/// The card of `send_quote_email`: the quote, every address (written into the input) and the text.
+pub(crate) async fn describe_quote_email(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
+    let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
+    input["quote"] = json!(q.id);
+    let buyer = quote_print(st, ctx, &q).await?.buyer;
+    let to = crate::agent::recipients(input, buyer.and_then(|c| c.data.email));
+    if to.is_empty() {
+        return Err(AppError::field("to", "required"));
+    }
+    let customers = invoices::customer_map(st, ctx).await?;
+    let (currency, total) = (&q.doc.input.currency, q.totals().tax_inclusive);
+    let letter = crate::agent::letter(&to, text(input, "message"));
+    Ok(format!("Send quote email: {}, {currency} {total}, {},{letter}", q.number, q.customer_name(&customers)))
+}
+
+fn cadence(frequency: &str, interval: u64) -> String {
+    let unit = match frequency {
+        "weekly" => "week",
+        "quarterly" => "quarter",
+        "yearly" => "year",
+        _ => "month",
+    };
+    match interval {
+        0 | 1 => format!("every {unit}"),
+        n => format!("every {n} {unit}s"),
+    }
+}
+
+/// What an invoice says in words, for the card of a schedule that sends it unattended.
+fn wording(t: &InvoiceInput) -> String {
+    let lines: Vec<&str> = t.lines.iter().map(|l| l.description.as_str()).filter(|d| !d.is_empty()).collect();
+    let part = |what: &str, v: Option<&str>| v.map(|v| format!(" {what}: \"{v}\".")).unwrap_or_default();
+    let lines = (!lines.is_empty()).then(|| lines.join("; "));
+    part("Lines", lines.as_deref()) + &part("Notes", t.notes.as_deref()) + &part("Terms", t.terms.as_deref())
+}
+
+/// The card of resuming a schedule: what it will do from now on, unattended.
+pub(crate) async fn describe_resume(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<String> {
+    let id =
+        text(input, "recurring").and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field("recurring", "invalid"))?;
+    let r = load_recurring(st, ctx, Some(id), "invoice").await?.pop().ok_or_else(AppError::not_found)?;
+    let customers = invoices::customer_map(st, ctx).await?;
+    let (d, t) = (&r.data, &r.data.template);
+    let customer = t.customer_id.and_then(|c| customers.get(&c));
+    let to = match customer.and_then(|c| c.data.email.clone()) {
+        email if d.send_to.is_empty() => email.unwrap_or_else(|| "[no address]".into()),
+        _ => d.send_to.join(", "),
+    };
+    let total = &recurring_summary(&r, "", 0)["total"];
+    let next = r.next_run.map(|d| format!(", next {d}")).unwrap_or_default();
+    let message = d.message.as_ref().filter(|_| d.auto_send).map(|m| format!(" Message: \"{m}\".")).unwrap_or_default();
+    Ok(format!(
+        "Resume recurring invoice \"{}\": {}, {}{next}, {} {} each, VAT included. Auto-issue: {}. Auto-send by email: {}.{}{message}",
+        d.name,
+        customer.map_or("[unknown customer]", |c| c.data.name.as_str()),
+        cadence(&d.frequency, d.interval.into()),
+        t.currency,
+        total.as_str().unwrap_or("[amount unknown]"),
+        if d.auto_issue { "yes" } else { "no" },
+        if d.auto_send { format!("yes, to {to}") } else { "no".into() },
+        wording(t),
+    ))
+}
+
 /// The confirmation card for a schedule that issues or emails invoices on its own: the customer, the
 /// cadence, the amount and exactly what runs unattended, read from the input the tool will get (the
 /// chat text around the button is the model's and proves nothing).
 pub(crate) async fn describe_recurring(st: &AppState, ctx: &CompanyCtx, input: &Value) -> String {
-    let customer = match text(input, "customer_id").and_then(|c| c.parse().ok()) {
-        Some(id) => {
-            customers::load(&st.db, ctx, id).await.map_or_else(|_| "[unknown customer]".into(), |c| c.data.name)
-        }
-        None => "[no customer]".into(),
+    let (customer, email) = match text(input, "customer_id").and_then(|c| c.parse().ok()) {
+        Some(id) => customers::load(&st.db, ctx, id)
+            .await
+            .map_or_else(|_| ("[unknown customer]".into(), None), |c| (c.data.name, c.data.email)),
+        None => ("[no customer]".into(), None),
     };
-    let unit = match text(input, "frequency").as_deref() {
-        Some("weekly") => "week",
-        Some("quarterly") => "quarter",
-        Some("yearly") => "year",
-        _ => "month",
-    };
-    let every = match input["interval"].as_u64().unwrap_or(1) {
-        0 | 1 => format!("every {unit}"),
-        n => format!("every {n} {unit}s"),
-    };
+    let email = email.filter(|e| !e.is_empty()).unwrap_or_else(|| "no address on file".into());
+    let every =
+        cadence(text(input, "frequency").as_deref().unwrap_or_default(), input["interval"].as_u64().unwrap_or(1));
     let start = text(input, "start_date").unwrap_or_else(|| invoices::today().to_string());
     let until = match (text(input, "end_date"), input["max_runs"].as_u64()) {
-        (Some(end), _) => format!(" until {end}"),
+        (Some(end), None) => format!(" until {end}"),
+        (Some(end), Some(n)) => format!(" until {end}, at most {n} invoices"),
         (None, Some(n)) => format!(", {n} invoices"),
         (None, None) => String::new(),
     };
-    let amount = match input_from_tool(st, ctx, input).await {
+    let (amount, words) = match input_from_tool(st, ctx, input).await {
         Ok(t) => {
-            format!("{} {} each, VAT included", t.currency, calc::compute(&t.lines, &[], Decimal::ONE).tax_inclusive)
+            let total = calc::compute(&t.lines, &[], Decimal::ONE).tax_inclusive;
+            (format!("{} {total} each, VAT included", t.currency), wording(&t))
         }
-        Err(_) => "[amount unknown]".into(),
+        Err(_) => ("[amount unknown]".into(), String::new()),
     };
     let yes = |k: &str| if input[k] == true { "yes" } else { "no" };
     format!(
-        "Create recurring invoice: {customer}, {every} from {start}{until}, {amount}. Auto-issue: {}. Auto-send by email to the customer: {}.",
+        "Create recurring invoice: {customer}, {every} from {start}{until}, {amount}. Auto-issue: {}. Auto-send by email to the customer ({email}): {}.{words}",
         yes("auto_issue"),
         yes("auto_send")
     )
 }
 
+/// Invoice input from a model's loose JSON: defaults for unit, VAT and item type, numbers as decimals.
 pub(crate) async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let lines = input["lines"]
@@ -4133,9 +4192,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     start_date: text(input, "start_date").unwrap_or_else(|| today.to_string()),
                     template,
                     frequency: text(input, "frequency").unwrap_or_else(|| "monthly".into()),
-                    interval: input["interval"].as_u64().map(|i| i as u32).unwrap_or(1),
+                    interval: input["interval"].as_u64().map_or(1, |i| u32::try_from(i).unwrap_or(u32::MAX)),
                     end_date: text(input, "end_date"),
-                    max_runs: input["max_runs"].as_u64().map(|i| i as u32),
+                    max_runs: input["max_runs"].as_u64().map(|i| u32::try_from(i).unwrap_or(u32::MAX)),
                     auto_issue: input["auto_issue"] == true,
                     auto_send: input["auto_send"] == true,
                     ..Default::default()

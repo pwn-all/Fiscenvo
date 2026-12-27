@@ -12277,4 +12277,5 @@ export const zh: Record<string, string> = {
   "ig.until_title": "{name} 的访问权限",
   "ig.until_saved": "结束日期已保存",
   "bank.booked_on": "银行于 {date} 入账。重置该行即可将其移至该日期。",
+  "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",
 };

@@ -201,6 +201,18 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, cfg: &Config) ->
     forwarded.or(peer.map(|p| p.ip())).map(|ip| ip.to_canonical().to_string()).unwrap_or_else(|| "127.0.0.1".into())
 }
 
+/// The address limits are counted by: an IPv4 address as it is, an IPv6 address by its /64, which one home or server line
+/// has whole. The audit log and the session binding keep the full address.
+pub fn network(ip: &str) -> String {
+    match ip.parse() {
+        Ok(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        _ => ip.to_string(),
+    }
+}
+
 pub(crate) fn ip_matches(binding: IpBinding, a: &str, b: &str) -> bool {
     let (Ok(a), Ok(b)) = (a.parse::<IpAddr>(), b.parse::<IpAddr>()) else { return binding == IpBinding::Off };
     match (binding, a, b) {
@@ -580,6 +592,13 @@ pub struct ReqMeta {
     pub here: bool,
 }
 
+impl ReqMeta {
+    /// The key of every per-address limit ([`network`]).
+    pub(crate) fn network(&self) -> String {
+        network(&self.ip)
+    }
+}
+
 /// Headers a proxy or tunnel adds on the way.
 const FORWARDING: [&str; 6] =
     ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
@@ -675,7 +694,7 @@ struct RegisterIn {
 }
 
 async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<RegisterIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("register:{}", meta.ip), 10, 3600).await?;
+    st.guard.hit(&format!("register:{}", meta.network()), 10, 3600).await?;
     let email = req.email.to_lowercase();
     let mut e = Errors::default();
     e.text("name", &req.name, 1, 100);
@@ -880,7 +899,7 @@ async fn totp_reused(st: &AppState, user: Uuid, device: &[u8], meta: &ReqMeta) {
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
     let email = req.email.to_lowercase();
-    st.guard.hit(&format!("login-ip:{}", meta.ip), 30, 900).await?;
+    st.guard.hit(&format!("login-ip:{}", meta.network()), 30, 900).await?;
     st.guard.hit(&format!("login:{email}"), 10, 900).await?;
     let mut e = Errors::default();
     let device_key = req.device.check(&mut e);
@@ -949,7 +968,7 @@ struct RecoverIn {
 /// Restores an owner's account with a company recovery key: new password, new key pair,
 /// the recovered companies re-granted, every other membership waits for an admin re-grant.
 async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<RecoverIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("recover:{}", meta.ip), 10, 3600).await?;
+    st.guard.hit(&format!("recover:{}", meta.network()), 10, 3600).await?;
     let email = req.email.to_lowercase();
     let mut e = Errors::default();
     password_rules(&mut e, "new_password", &req.new_password, &email);
@@ -1055,7 +1074,7 @@ struct ForgotIn {
 /// Emails a single-use reset link. Always answers 204 so it cannot be used to probe for accounts.
 async fn forgot(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<ForgotIn>) -> AppResult<StatusCode> {
     let email = req.email.to_lowercase();
-    st.guard.hit(&format!("forgot-ip:{}", meta.ip), 10, 3600).await?;
+    st.guard.hit(&format!("forgot-ip:{}", meta.network()), 10, 3600).await?;
     if st.guard.hit(&format!("forgot:{email}"), 3, 3600).await.is_err() || st.mailer.is_none() {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -1091,7 +1110,7 @@ struct ResetIn {
 /// Completes an email reset. The old private key is unrecoverable, so every company membership
 /// waits for an owner/admin re-grant; they are notified and should verify the person first.
 async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<ResetIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("reset:{}", meta.ip), 10, 3600).await?;
+    st.guard.hit(&format!("reset:{}", meta.network()), 10, 3600).await?;
     let mut e = Errors::default();
     let device_key = req.device.check(&mut e);
     e.finish()?;
@@ -1546,6 +1565,38 @@ pub async fn confirm_password(st: &AppState, user: Uuid, password: &str) -> AppR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_count_a_whole_ipv6_network_as_one_address() {
+        for (ip, key) in [
+            ("203.0.113.7", "203.0.113.7"),
+            ("::ffff:203.0.113.7", "::ffff:203.0.113.7"), // `client_ip` writes it as IPv4
+            ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+            ("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"),
+            ("2001:db8:1:3::1", "2001:db8:1:3::/64"),
+            ("::1", "::/64"),
+            ("", ""),
+        ] {
+            assert_eq!(network(ip), key, "{ip}");
+        }
+    }
+
+    #[test]
+    fn no_limit_is_counted_by_the_full_address() {
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let found = source.lines().find(|l| l.contains("guard") && l.contains("meta.ip"));
+                    assert!(found.is_none_or(|l| l.contains("contains(")), "{}: {found:?}", path.display());
+                }
+            }
+        }
+    }
 
     #[test]
     fn signature_window_handles_boundaries_without_overflow() {

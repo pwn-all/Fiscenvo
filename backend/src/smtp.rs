@@ -178,7 +178,8 @@ impl Server {
     }
 }
 
-fn category(e: &lettre::transport::smtp::Error) -> &'static str {
+/// A failure by kind, without the server's text.
+pub(crate) fn category(e: &lettre::transport::smtp::Error) -> &'static str {
     let auth_code = e.status().is_some_and(|c| ["454", "530", "534", "535", "538"].contains(&c.to_string().as_str()));
     // lettre reports a server without STARTTLS as a client error.
     if e.is_tls() || (e.is_client() && e.to_string().contains("STARTTLS")) {

@@ -30,7 +30,10 @@ What the app does today:
    *Settings → Tax & filing → Integrator* to `http`. *Submit* then sends the approved figures to
    `POST {endpoint}/returns` with `Authorization: Bearer <key>` and
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
-   `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing.
+   `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing. Of a longer
+   text the first 100, 60 and 500 characters are kept (`id`, `reference`, `message`), an unknown status counts as
+   `submitted`, and a reply above 1 MiB is an `integrator_error`: the return stays approved, and submitting it again sends
+   the same `Idempotency-Key`.
    The same SSRF protections apply as for e-invoicing endpoints. The key is write-only and stays only with the
    provider and endpoint it was given for: saving another endpoint or provider without a new key drops it.
 3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission
@@ -1348,8 +1351,11 @@ Penalties since 14 Apr 2026 (Cabinet Decision 129/2025):
 The FTA may hold a refund until it finishes verification (Tax Procedures Law Art. 39(2)(d)).
 
 Tax → **FTA account** settles what is filed (Decree-Law 8/2017 Art. 73-74; Tax Procedures Law Art. 9 and 38). Its
-entries (`tax_account_entries`) hold amounts and dates in plaintext, like the tax calendar, so the daily reminders read
-them without the company key; they carry identifiers and FTA references only.
+entries (`tax_account_entries`) seal the amount and the FTA reference with the company key. Kinds and dates stay readable,
+like the tax calendar, with the day a return was settled and the last day a credit can be claimed: that is what the daily
+reminders work from without the key, so their emails name the return and the dates, not the amount. For a VAT group member's
+bad debt relief the same day tells whether the representative's return is settled; while a penalty on that return is
+open it counts as unsettled.
 
 - **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
   due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking

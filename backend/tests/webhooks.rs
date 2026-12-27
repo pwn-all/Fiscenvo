@@ -109,6 +109,28 @@ async fn webhooks_deliver_signed_thin_events() {
     let list = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
     assert_eq!(list["enabled"], true);
     assert!(!list.to_string().contains(&secret), "the secret is never shown again");
+    // The address is stored encrypted too; one saved before that is encrypted at start-up and still delivered to.
+    let stored = async || -> (Option<String>, Option<Vec<u8>>) {
+        sqlx::query_as("SELECT url, url_enc FROM webhook_endpoints WHERE id = $1::uuid")
+            .bind(&endpoint)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let (plain, sealed) = stored().await;
+    let sealed = sealed.expect("encrypted");
+    assert!(plain.is_none() && !sealed.windows(5).any(|w| w == b"/hook"));
+    sqlx::query("UPDATE webhook_endpoints SET url = $2, url_enc = NULL WHERE id = $1::uuid")
+        .bind(&endpoint)
+        .bind(&hook)
+        .execute(&db)
+        .await
+        .unwrap();
+    webhooks::seal_urls(&state).await.unwrap();
+    let (plain, again) = stored().await;
+    assert!(plain.is_none() && again.is_some_and(|a| a != sealed));
+    let list = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
+    assert_eq!(list["endpoints"][0]["url"], hook.as_str(), "an admin still sees and edits it");
 
     // --- Events: thin, signed, delivered by the worker ----------------------------------------------
     let customer = ceo

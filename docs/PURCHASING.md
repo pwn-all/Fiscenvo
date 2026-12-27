@@ -492,7 +492,7 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | ---- | ------ | - |
 | `list_purchase_orders` | read | Summaries, or one order with lines and receipts |
 | `create_purchase_order` | write | A draft |
-| `send_purchase_order` | critical | Email to the supplier (needs a human confirmation in the chat) |
+| `send_purchase_order` | critical | Email to the supplier (needs a human confirmation in the chat, on a card with the order, every address and the text) |
 | `list_expense_approvals` | read | The queue (expenses, and `requests` of the other kinds); deciding is human-only |
 | `create_recurring_bill` | write | A recurring bill schedule (expected bills unless `book`) |
 | `list_bills_to_pay`, `list_payment_batches`, `create_payment_batch` | read / write | Supplier payments ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)); approving and sending stay human |

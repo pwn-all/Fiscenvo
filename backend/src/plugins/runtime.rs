@@ -13,8 +13,9 @@ use axum::http::StatusCode;
 use base64::Engine;
 use extism::{CompiledPlugin, Function, PTR, Plugin, PluginBuilder, UserData};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::{Install, manifest};
@@ -26,6 +27,13 @@ use crate::{AppState, ai, documents, invoices, mail};
 
 /// 64 KiB pages: 32 MiB of linear memory.
 const MEMORY_PAGES: u32 = 512;
+/// The largest function and the most functions a module may have: compiling takes far longer than in proportion to them
+/// (a large C++ library has 4,000 functions of up to 75 KiB).
+const FUNCTION_MAX: u64 = 256 * 1024;
+const FUNCTIONS: u32 = 50_000;
+/// Compiles a company may cause an hour, and the modules kept compiled, by their size before compiling.
+const COMPILES: u32 = 120;
+const COMPILED_BYTES: usize = 64 * 1024 * 1024;
 /// Function table elements a module may declare, all tables together (a Rust plugin has a few hundred).
 const TABLE_ELEMENTS: u64 = 100_000;
 /// WebAssembly instructions for a module's start-up code, which runs before the timeout's clock starts...
@@ -35,6 +43,16 @@ const CALL_FUEL: u64 = 50_000_000_000;
 /// Wall time of one call, host calls included: the module is stopped when it runs past it, a host call
 /// does not start after it and `http` and `ai` end at it (a background job's 2-minute lease outlives it).
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Calls of one company's plugins at a time on this server; the others wait their turn.
+const COMPANY_CALLS: usize = 4;
+/// A widget runs on every dashboard load, whoever loads it: little time, one run of a plugin at a time, and for all
+/// companies together a quarter of the processor's cores.
+const WIDGET_TIMEOUT: Duration = Duration::from_secs(2);
+const WIDGET_FUEL: u64 = 10_000_000_000;
+/// A plugin whose widgets ran out of time this often, each within the pause of the last, shows none for a while. Another
+/// widget that ended in time does not clear it.
+const WIDGET_STRIKES: u32 = 3;
+const WIDGET_PAUSE: Duration = Duration::from_secs(10 * 60);
 const MAX_OUTPUT: usize = 1024 * 1024;
 const HTTP_CALLS: u32 = 20;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -100,11 +118,14 @@ const OPS: &[(&str, &str)] = &[
 ];
 
 /// Who started the call.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone)]
 pub enum Trigger {
-    /// A member pressed a button or opened a page: their role applies; critical operations need
-    /// `confirmed` (the member confirmed this run).
-    Member { confirmed: bool },
+    /// A member asked for one thing (a refund, a filing, an assistant's tool): their role applies, and no critical
+    /// operation of the plugin's own runs.
+    Member,
+    /// A member pressed the plugin's button: their role applies, and a critical operation runs once they confirmed
+    /// that one.
+    Action(Arc<Mutex<Steps>>),
     /// A member opened a page that shows what the plugin answers (a widget, a payment's or a filing's
     /// status): their role applies and nothing may be changed (`write` and `notify` are refused).
     View,
@@ -113,6 +134,48 @@ pub enum Trigger {
     /// A customer on an invoice's public pay link (an on-demand payment provider): the background grant,
     /// and nothing may be changed (as `View`).
     Public,
+}
+
+/// One press of a plugin's button. A critical step stops the run with its summary; confirmed, the action runs again from
+/// its start: what it changed before stays done and answers as it did, the confirmed step runs, and the next critical
+/// step stops it again.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Steps {
+    /// The step the member was shown last (`step_key` of it as shown); confirming sends it back.
+    next: Option<String>,
+    /// The changes made so far with their answers, by the plugin's own call.
+    done: Vec<(String, Value)>,
+    /// Which of them this run already came to: the same call twice in one run is two changes.
+    #[serde(skip)]
+    met: Vec<bool>,
+}
+
+impl Steps {
+    fn repeated(&mut self, key: &str) -> Option<Value> {
+        self.met.resize(self.done.len(), false);
+        let i = (0..self.done.len()).find(|i| !self.met[*i] && self.done[*i].0 == key)?;
+        self.met[i] = true;
+        Some(self.done[i].1.clone())
+    }
+
+    fn note(&mut self, key: String, answer: &Value) {
+        self.met.resize(self.done.len(), false);
+        self.done.push((key, answer.clone()));
+        self.met.push(true);
+    }
+
+    /// Whether the member confirmed exactly this step; otherwise it is the one to show them.
+    fn confirmed(&mut self, key: String) -> bool {
+        let yes = self.next.as_deref() == Some(key.as_str());
+        self.next = (!yes).then_some(key);
+        yes
+    }
+}
+
+fn step_key(name: &str, input: &Value, summary: &str) -> String {
+    let mut step = json!([name, input, summary]);
+    step.sort_all_objects();
+    crate::crypto::hex(&crate::crypto::sha256(step.to_string().as_bytes()))
 }
 
 /// What a call returned, or the critical operation it stopped at for want of a confirmation.
@@ -157,8 +220,62 @@ fn denied(what: &str) -> AppError {
 // Calls
 // ---------------------------------------------------------------------------
 
-/// Compiled modules by package hash: instances are still fresh for every call.
-static COMPILED: LazyLock<Mutex<HashMap<String, Arc<CompiledPlugin>>>> = LazyLock::new(Default::default);
+/// A compiled module, the size it had before and its last use.
+type Compiled = (Arc<CompiledPlugin>, usize, Instant);
+/// Compiled modules by package hash (a widget's apart: its limits are compiled in, and a run that is stopped stops the
+/// others of the same compiled module): instances are still fresh for every call.
+static COMPILED: LazyLock<Mutex<HashMap<String, Compiled>>> = LazyLock::new(Default::default);
+/// One compile at a time: it uses every core and no limit stops it.
+static COMPILING: Semaphore = Semaphore::const_new(1);
+
+/// Turns by company or install; those nobody holds or waits for are forgotten.
+#[derive(Default)]
+struct Turns(Mutex<HashMap<Uuid, Arc<Semaphore>>>);
+
+impl Turns {
+    async fn take(&self, id: Uuid, at_once: usize, wait: Duration) -> Option<OwnedSemaphorePermit> {
+        let turns = {
+            let mut all = self.0.lock().expect("turns");
+            all.retain(|_, s| Arc::strong_count(s) > 1);
+            all.entry(id).or_insert_with(|| Arc::new(Semaphore::new(at_once))).clone()
+        };
+        tokio::time::timeout(wait, turns.acquire_owned()).await.ok()?.ok()
+    }
+}
+
+static CALLS: LazyLock<Turns> = LazyLock::new(Default::default);
+static WIDGETS: LazyLock<Turns> = LazyLock::new(Default::default);
+static ALL_WIDGETS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Arc::new(Semaphore::new((cores / 4).max(1)))
+});
+/// Installs whose widgets ran out of time: how often, and when last.
+static STRIKES: LazyLock<Mutex<HashMap<Uuid, (u32, Instant)>>> = LazyLock::new(Default::default);
+
+fn busy() -> AppError {
+    AppError::conflict("plugin_busy", "The company's plugins are busy: try again shortly")
+}
+
+/// The turn a call runs in, held until its module stops.
+async fn turn(company: Uuid, install: Uuid, widget: bool) -> AppResult<Vec<OwnedSemaphorePermit>> {
+    if !widget {
+        return Ok(vec![CALLS.take(company, COMPANY_CALLS, TIMEOUT).await.ok_or_else(busy)?]);
+    }
+    let paused = |(strikes, at): &(u32, Instant)| *strikes >= WIDGET_STRIKES && at.elapsed() < WIDGET_PAUSE;
+    if STRIKES.lock().expect("strikes").get(&install).is_some_and(paused) {
+        return Err(busy());
+    }
+    let own = WIDGETS.take(install, 1, WIDGET_TIMEOUT).await.ok_or_else(busy)?;
+    let all = tokio::time::timeout(WIDGET_TIMEOUT, ALL_WIDGETS.clone().acquire_owned()).await;
+    Ok(vec![own, all.map_err(|_| busy())?.map_err(|_| busy())?])
+}
+
+fn widget_out_of_time(install: Uuid) {
+    let mut strikes = STRIKES.lock().expect("strikes");
+    strikes.retain(|_, (_, at)| at.elapsed() < WIDGET_PAUSE);
+    let (n, at) = strikes.entry(install).or_insert((0, Instant::now()));
+    (*n, *at) = (*n + 1, Instant::now());
+}
 
 fn functions() -> Vec<Function> {
     HOST_FUNCTIONS
@@ -202,45 +319,68 @@ fn error_json(e: AppError) -> Value {
     }
 }
 
-async fn compiled(st: &AppState, hash: &str) -> AppResult<Arc<CompiledPlugin>> {
-    if let Some(c) = COMPILED.lock().expect("cache").get(hash) {
-        return Ok(c.clone());
+fn cached(key: &str) -> Option<Arc<CompiledPlugin>> {
+    let mut cache = COMPILED.lock().expect("cache");
+    let (plugin, _, used) = cache.get_mut(key)?;
+    *used = Instant::now();
+    Some(plugin.clone())
+}
+
+fn keep_compiled(key: String, plugin: Arc<CompiledPlugin>, bytes: usize) {
+    let mut cache = COMPILED.lock().expect("cache");
+    while cache.values().map(|(_, b, _)| b).sum::<usize>() + bytes > COMPILED_BYTES
+        && let Some(oldest) = cache.iter().min_by_key(|(_, (.., used))| *used).map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
     }
+    cache.insert(key, (plugin, bytes, Instant::now()));
+}
+
+async fn compiled(st: &AppState, company: Uuid, hash: &str, widget: bool) -> AppResult<Arc<CompiledPlugin>> {
+    let key = format!("{}{hash}", if widget { "widget:" } else { "" });
+    if let Some(c) = cached(&key) {
+        return Ok(c);
+    }
+    let compiling = COMPILING.acquire().await.map_err(|_| busy())?;
+    if let Some(c) = cached(&key) {
+        return Ok(c); // compiled while this call waited
+    }
+    st.guard.hit(&format!("plugin-compile:{company}"), COMPILES, 3600).await?;
     let wasm: Vec<u8> = sqlx::query_scalar("SELECT wasm FROM plugin_packages WHERE hash = $1")
         .bind(hash)
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
-    let c = tokio::task::spawn_blocking(move || {
+    let (timeout, fuel) = if widget { (WIDGET_TIMEOUT, WIDGET_FUEL) } else { (TIMEOUT, CALL_FUEL) };
+    tokio::task::spawn_blocking(move || {
+        // Held to the end of the compile, also when the request is gone.
+        let _compiling = compiling;
+        let bytes = wasm.len();
         check_module(&wasm).map_err(extism::Error::msg)?;
         let manifest = extism::Manifest::new([extism::Wasm::data(wasm)])
             .with_memory_max(MEMORY_PAGES)
-            .with_timeout(TIMEOUT)
+            .with_timeout(timeout)
             .disallow_all_hosts();
-        CompiledPlugin::new(
+        let plugin = Arc::new(CompiledPlugin::new(
             PluginBuilder::new(manifest)
                 .with_wasi(false)
                 .with_functions(functions())
                 .with_cache_disabled()
-                .with_fuel_limit(CALL_FUEL)
+                .with_fuel_limit(fuel)
                 .with_initialization_fuel_limit(INIT_FUEL),
-        )
+        )?);
+        keep_compiled(key, plugin.clone(), bytes);
+        Ok(plugin)
     })
     .await
     .map_err(|e| AppError::internal(format!("plugin compile task: {e}")))?
-    .map_err(|e| failed(format!("The plugin module does not load: {e}")))?;
-    let c = Arc::new(c);
-    let mut cache = COMPILED.lock().expect("cache");
-    if cache.len() >= 32 {
-        cache.clear(); // shortcut: drop all instead of LRU; fine for a few dozen plugins per instance.
-    }
-    cache.insert(hash.to_string(), c.clone());
-    Ok(c)
+    .map_err(|e: extism::Error| failed(format!("The plugin module does not load: {e}")))
 }
 
 /// Refuses a module that could run or allocate before the sandbox's limits apply: Extism links a module
 /// (instantiating it, with its start function and `_initialize`) before it attaches the memory limit, and
-/// it limits neither tables nor garbage-collected objects. A plugin built with the SDK passes.
+/// it limits neither tables nor garbage-collected objects. Nothing limits the time a compile takes either, so no module
+/// may be made of what takes longest. A plugin built with the SDK passes.
 pub(crate) fn check_module(wasm: &[u8]) -> Result<(), String> {
     use wasmparser::{CompositeInnerType, Encoding, Parser, Payload};
     let (mut memories, mut table_elements) = (0, 0u64);
@@ -254,6 +394,12 @@ pub(crate) fn check_module(wasm: &[u8]) -> Result<(), String> {
                         return Err("an _initialize export is not allowed".into());
                     }
                 }
+            }
+            Payload::FunctionSection(functions) if functions.count() > FUNCTIONS => {
+                return Err(format!("at most {FUNCTIONS} functions are allowed"));
+            }
+            Payload::CodeSectionEntry(body) if body.range().end - body.range().start > FUNCTION_MAX => {
+                return Err(format!("a function of at most {} KiB is allowed", FUNCTION_MAX / 1024));
             }
             Payload::TypeSection(types) => {
                 for group in types {
@@ -298,12 +444,16 @@ pub async fn call(
     trigger: Trigger,
     lease: Option<crate::Lease>,
 ) -> AppResult<Outcome> {
-    let ready = match install.runnable(st) {
-        true => compiled(st, &install.hash).await,
-        false => Err(AppError::conflict("plugin_disabled", "This plugin is switched off")),
+    let widget = export == "widget";
+    let ready = async {
+        if !install.runnable(st) {
+            return Err(AppError::conflict("plugin_disabled", "This plugin is switched off"));
+        }
+        let turn = turn(ctx.id, install.id, widget).await?;
+        Ok((compiled(st, ctx.id, &install.hash, widget).await?, turn))
     };
-    let c = match ready {
-        Ok(c) => c,
+    let (c, turn) = match ready.await {
+        Ok(ready) => ready,
         Err(e) => {
             if let Some(lease) = lease {
                 lease.release().await;
@@ -322,11 +472,12 @@ pub async fn call(
         rt: tokio::runtime::Handle::current(),
         confirm: Mutex::new(None),
         http_calls: AtomicU32::new(0),
-        deadline: Instant::now() + TIMEOUT,
+        deadline: Instant::now() + if widget { WIDGET_TIMEOUT } else { TIMEOUT },
     });
-    let (export, input, h) = (export.to_string(), input.to_string(), host.clone());
+    let (export, input, h, id) = (export.to_string(), input.to_string(), host.clone(), install.id);
     let out = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let rt = h.rt.clone();
+        let _turn = turn; // the next call waits until this module has stopped
+        let (rt, started) = (h.rt.clone(), Instant::now());
         let ran = (|| {
             let mut plugin = Plugin::new_from_compiled(&c).map_err(|e| failed(e.to_string()))?;
             if !plugin.function_exists(&export) {
@@ -336,6 +487,10 @@ pub async fn call(
                 .call_with_host_context::<&str, String, Arc<Host>>(&export, &input, h)
                 .map_err(|e| failed(format!("{e:#}")))
         })();
+        // Out of fuel or time: a widget that failed early is no strike.
+        if widget && ran.is_err() && started.elapsed() >= WIDGET_TIMEOUT / 4 {
+            widget_out_of_time(id);
+        }
         if let Some(lease) = lease {
             rt.block_on(lease.release());
         }
@@ -435,9 +590,27 @@ async fn dispatch(h: &Host, name: &str, arg: Value) -> AppResult<Value> {
         }
         "notify" => {
             need("email.send")?;
-            notify(h, &arg).await
+            let key = step_key("notify", &arg, "");
+            if let Some(answer) = repeated(h, &key) {
+                return Ok(answer);
+            }
+            let answer = notify(h, &arg).await?;
+            note(h, key, &answer);
+            Ok(answer)
         }
         _ => Err(AppError::not_found()),
+    }
+}
+
+/// The answer of a change this press of the button made before its last confirmation.
+fn repeated(h: &Host, key: &str) -> Option<Value> {
+    let Trigger::Action(steps) = &h.trigger else { return None };
+    steps.lock().expect("steps").repeated(key)
+}
+
+fn note(h: &Host, key: String, answer: &Value) {
+    if let Trigger::Action(steps) = &h.trigger {
+        steps.lock().expect("steps").note(key, answer);
     }
 }
 
@@ -595,7 +768,7 @@ async fn http(h: &Host, granted: &[String], arg: Value) -> AppResult<Value> {
 /// the member's confirmation.
 async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<Value> {
     let name = arg["op"].as_str().unwrap_or_default();
-    let input = if arg["input"].is_object() { arg["input"].clone() } else { json!({}) };
+    let mut input = if arg["input"].is_object() { arg["input"].clone() } else { json!({}) };
     let Some(&(_, perm)) = OPS.iter().find(|(n, _)| *n == name) else { return Err(AppError::field("op", "invalid")) };
     if !granted.iter().any(|g| g == perm) {
         return Err(denied(&format!("use {perm}")));
@@ -637,24 +810,30 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     if !crate::access::tool_allowed(ctx, tool) {
         return Err(denied(&format!("{name} with the member's access")));
     }
+    let own_call = write.then(|| step_key(name, &input, ""));
+    if let Some(answer) = own_call.as_ref().and_then(|k| repeated(h, k)) {
+        return Ok(answer);
+    }
     // Critical changes (issue, record a payment…); reading payroll is a critical grant, not an action.
     let critical = write && (manifest::is_critical(perm) || access == Access::Critical);
-    if critical {
-        match h.trigger {
-            Trigger::Member { confirmed: false } | Trigger::View | Trigger::Public => {
-                let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &input).await);
-                *h.confirm.lock().expect("confirm") = Some(summary);
-                return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
-            }
-            Trigger::Member { confirmed: true } => {}
-            Trigger::Background => {
-                ctx.audit(
-                    &h.st.db,
-                    "plugin.critical",
-                    json!({ "install_id": h.install, "plugin": h.plugin, "op": name }),
-                )
-                .await;
-            }
+    if critical && matches!(h.trigger, Trigger::Background) {
+        let details = json!({ "install_id": h.install, "plugin": h.plugin, "op": name });
+        ctx.audit(&h.st.db, "plugin.critical", details).await;
+    } else if critical {
+        // The plugin's own words prove nothing: the member reads what the records say, and the change runs on exactly
+        // those (a draft edited since is shown again).
+        crate::agent::before_confirm(&h.st, ctx, name, &mut input)
+            .await
+            .map_err(|why| AppError::conflict("not_confirmable", why.to_string()))?;
+        let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &mut input).await?);
+        let key = step_key(name, &input, &summary);
+        let confirmed = match &h.trigger {
+            Trigger::Action(steps) => steps.lock().expect("steps").confirmed(key),
+            _ => false,
+        };
+        if !confirmed {
+            *h.confirm.lock().expect("confirm") = Some(summary);
+            return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
         }
     }
     // Resolve only after checking the current grant and the invoking member's access.
@@ -677,6 +856,9 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
         None
     };
     let (value, _) = registry::call_with_creation(&h.st, ctx, name, &input, creation.as_deref()).await?;
+    if let Some(key) = own_call {
+        note(h, key, &value);
+    }
     Ok(value)
 }
 
@@ -871,8 +1053,19 @@ mod tests {
             (module(&[&initialize]), "_initialize"),
             (module(&[&[1, 4, 1, 0x5e, 0x7f, 0]]), "function types"), // an array type
             (module(&[&[5, 4, 1, 0, 0x81, 4]]), "memory"),            // 513 pages
-            (module(&[&[5, 5, 2, 0, 1, 0, 1]]), "memory"),            // two memories
-            (module(&[&[4, 4, 1, 0x70, 0, 1]]), "tables"),            // no maximum
+            (module(&[&[1, 4, 1, 0x60, 0, 0], &[3, 0xd4, 0x86, 3, 0xd1, 0x86, 3], &[0; 50_001]]), "functions"),
+            (
+                module(&[
+                    &[1, 4, 1, 0x60, 0, 0],
+                    &[3, 2, 1, 0],
+                    &[10, 0x86, 0x80, 0x10, 1, 0x82, 0x80, 0x10, 0],
+                    &[1; 262_144],
+                    &[0x0b],
+                ]),
+                "KiB",
+            ),
+            (module(&[&[5, 5, 2, 0, 1, 0, 1]]), "memory"), // two memories
+            (module(&[&[4, 4, 1, 0x70, 0, 1]]), "tables"), // no maximum
             (module(&[&[4, 7, 1, 0x70, 1, 1, 0x80, 0x89, 0x7a]]), "tables"), // 2,000,000 elements
         ] {
             let err = check_module(&bad).unwrap_err();
@@ -881,6 +1074,43 @@ mod tests {
         assert!(check_module(&module(&[&[4, 5, 1, 0x70, 1, 1, 1], &[5, 3, 1, 0, 17]])).is_ok());
         assert!(check_module(include_bytes!("../../tests/fixtures/hello.wasm")).is_ok());
         assert!(check_module(include_bytes!("../../tests/fixtures/probe.wasm")).is_ok());
+    }
+
+    #[test]
+    fn a_confirmation_covers_one_step_and_changes_made_before_are_not_made_again() {
+        let again = |s: &Steps| serde_json::from_value::<Steps>(serde_json::to_value(s).unwrap()).unwrap();
+        let (a, b) = (step_key("issue_invoice", &json!({ "invoice": "A", "x": 1 }), "10.50"), "B".to_string());
+        assert_eq!(a, step_key("issue_invoice", &json!({ "x": 1, "invoice": "A" }), "10.50"));
+        assert_ne!(
+            a,
+            step_key("issue_invoice", &json!({ "invoice": "A", "x": 1 }), "94500.00"),
+            "another amount shown"
+        );
+        // First run: a customer is made, then step A waits.
+        let mut s = Steps::default();
+        assert_eq!(s.repeated("customer"), None);
+        s.note("customer".into(), &json!(1));
+        assert!(!s.confirmed(a.clone()));
+        // Confirmed: the customer is not made twice, A runs, B waits.
+        let mut s = again(&s);
+        assert_eq!(s.repeated("customer"), Some(json!(1)));
+        assert_eq!(s.repeated("customer"), None, "a second one in the same run is another");
+        assert!(s.confirmed(a.clone()));
+        s.note(a.clone(), &json!(2));
+        assert!(!s.confirmed(b.clone()));
+        // Then B, and A once more would have to be confirmed again.
+        let mut s = again(&s);
+        assert_eq!((s.repeated("customer"), s.repeated(&a)), (Some(json!(1)), Some(json!(2))));
+        assert!(s.confirmed(b) && !s.confirmed(a));
+    }
+
+    #[test]
+    fn every_critical_op_has_a_card() {
+        for (name, perm) in OPS {
+            if manifest::is_critical(perm) && registry::find(name).is_some_and(|t| t.access != Access::Read) {
+                assert!(crate::agent::Card::of(name).is_some(), "{name}");
+            }
+        }
     }
 
     #[test]

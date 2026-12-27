@@ -629,6 +629,40 @@ async fn files_workspace() {
         (StatusCode::CONFLICT, Some("folder_empty")),
         "the trashed rates.csv is not shared"
     );
+    // Guessing the password: one IPv6 network has ten tries an hour, whichever of its addresses it uses; the recipient
+    // elsewhere still gets in, until many networks together used up the link's own day.
+    let share = omar
+        .ok("POST", &at(&format!("files/{offer_id}/share")), Some(json!({ "days": 7, "password": "harbour-2026" })))
+        .await;
+    let gl = link_of(share["url"].as_str().unwrap());
+    let guessed = format!("/api/file-links/{}", gl.id);
+    let mut guesser = Browser::new(&app);
+    let net = u16::from_le_bytes(crypto::random_bytes());
+    for host in 1..=12 {
+        guesser.ip = format!("2001:db8:{net:x}:7::{host:x}");
+        let (status, err) = public(&mut guesser, "GET", &guessed, &gl.proof, Some("wrong one"), None).await;
+        let want = if host <= 10 { (401, Some("wrong_password")) } else { (429, Some("rate_limited")) };
+        assert_eq!((status.as_u16(), err["error"].as_str()), want, "guess {host}");
+    }
+    assert_eq!(
+        public(&mut guesser, "GET", &guessed, &gl.proof, Some("harbour-2026"), None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let mut recipient = Browser::new(&app);
+    assert_eq!(public(&mut recipient, "GET", &guessed, &gl.proof, Some("harbour-2026"), None).await.0, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO rate_limits (key, hits, expires_at) VALUES ($1, 200, now() + interval '1 day') \
+         ON CONFLICT (key) DO UPDATE SET hits = 200",
+    )
+    .bind(format!("file-link-pw:{}", gl.id))
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut other = Browser::new(&app);
+    assert_eq!(
+        public(&mut other, "GET", &guessed, &gl.proof, Some("wrong one"), None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     let folder_share = ceo.ok("POST", &at(&format!("files/folders/{board}/share")), Some(json!({}))).await;
     let fl = link_of(folder_share["url"].as_str().unwrap());
     let (status, page) =

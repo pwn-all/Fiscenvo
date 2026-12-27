@@ -182,7 +182,9 @@ only, and a return already filed keeps its due date. Holidays you set up for att
 2. Enter the person's **Email** and choose a **Role** (see section 3).
 3. Choose **Create invitation**.
 
-Fiscenvo shows an invitation link and, when email is configured, emails it to the person. The link
+Fiscenvo shows an invitation link and, when email is configured, emails it to the person. A company can make
+200 invitations a day; one person gets at most 10 invitation emails a day, so send the link yourself if Fiscenvo
+does not say it was emailed. The link
 works once and expires after 7 days. The person must sign in (or create an account) with the same email
 address, confirm the address, set up two-step sign-in, and then accept the invitation.
 

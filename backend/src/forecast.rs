@@ -418,7 +418,7 @@ async fn flows(
 /// payable 28 days after the period).
 async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppResult<Vec<Flow>> {
     let mut out = Vec::new();
-    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today);
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx).await?, today);
     for o in account.obligations.iter().filter(|o| o.outstanding > Decimal::ZERO) {
         let label = format!("{} return to {}", o.kind.to_uppercase(), o.period_end);
         out.push(Flow { date: o.due.max(today), amount: -o.outstanding, source: "tax", label, id: None });

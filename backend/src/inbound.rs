@@ -2074,7 +2074,7 @@ async fn inbox_delete(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 /// Public delivery endpoint: no session, so the document is sealed to the inbox key immediately.
 async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Request) -> AppResult<Response> {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip = auth::client_ip(req.headers(), peer, &st.cfg);
+    let ip = auth::network(&auth::client_ip(req.headers(), peer, &st.cfg));
     st.guard.hit(&format!("inbox-ip:{ip}"), 120, 3600).await?;
     let row = sqlx::query("SELECT company_id, public_key FROM inboxes WHERE token_hash = $1")
         .bind(crypto::sha256(token.as_bytes()).to_vec())

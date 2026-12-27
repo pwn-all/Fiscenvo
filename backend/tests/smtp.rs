@@ -257,3 +257,66 @@ async fn company_smtp() {
     let (status, err) = ceo.call("PUT", &smtp, Some(private)).await;
     assert_eq!((status, err["fields"]["port"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A server that refuses a recipient, naming it in its answer: the log says which letter failed and why, never to whom.
+#[tokio::test]
+async fn a_refused_recipient_is_not_logged() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (r, mut w) = sock.into_split();
+            let mut input = BufReader::new(r).lines();
+            w.write_all(b"220 test\r\n").await.unwrap();
+            while let Ok(Some(line)) = input.next_line().await {
+                let reply = match line.to_ascii_uppercase() {
+                    l if l.starts_with("EHLO") => "250 test\r\n".to_string(),
+                    l if l.starts_with("RCPT") => format!("550 5.1.1 {line} user unknown\r\n"),
+                    _ => "250 OK\r\n".to_string(),
+                };
+                if w.write_all(reply.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let log = Log::default();
+    let out = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || out.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let url = format!("smtp://127.0.0.1:{port}");
+    let mailer =
+        fiscenvo::mail::Mailer::from_config(Some(&url), "Fiscenvo <no-reply@fiscenvo.test>", false).map(Arc::new);
+    let to = vec!["sealed.employee@private.example".to_string()];
+    assert!(fiscenvo::mail::send_later_with(mailer.clone(), to.clone(), "Payslip".into(), "Body".into()));
+    let text = || String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for _ in 0..200 {
+        if text().contains("failed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let text = text();
+    assert!(text.contains("smtp.rs") && text.contains("recipient 1 of 1 failed: rejected"), "{text}");
+    assert!(!text.contains("sealed.employee") && !text.contains("private.example"), "{text}");
+    let direct = mailer.unwrap().send(&to[0], "Payslip", "Body".into()).await;
+    assert_eq!(direct, Err("rejected".to_string()), "callers that log or show the failure get no address either");
+}

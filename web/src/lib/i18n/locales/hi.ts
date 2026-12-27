@@ -12537,4 +12537,5 @@ export const hi: Record<string, string> = {
   "ig.until_title": "{name} का एक्सेस",
   "ig.until_saved": "अंतिम तिथि सेव हो गई",
   "bank.booked_on": "बैंक ने इसे {date} को दर्ज किया। लाइन को उस दिन पर ले जाने के लिए उसे रीसेट करें।",
+  "err.confirmation_expired": "यह पुष्टि अब मान्य नहीं है। देखें कि क्या-क्या हो चुका है, फिर कार्रवाई दोबारा शुरू करें।",
 };

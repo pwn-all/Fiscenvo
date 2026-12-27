@@ -2530,6 +2530,24 @@ async fn find(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Po> {
         .ok_or_else(AppError::not_found)
 }
 
+/// The card of `send_purchase_order`: the order, every address (written into the input) and the text.
+pub(crate) async fn describe_send(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
+    let po = find(st, ctx, input["order"].as_str().unwrap_or_default()).await?;
+    input["order"] = json!(po.id);
+    let to = crate::agent::recipients(input, po.doc.input.supplier.email.clone());
+    if to.is_empty() {
+        return Err(AppError::field("to", "required"));
+    }
+    Ok(format!(
+        "Send purchase order: {}, {} {}, {},{}",
+        po.number,
+        po.doc.input.currency,
+        grouped(po.doc.totals().total),
+        po.doc.input.supplier.name,
+        crate::agent::letter(&to, crate::sales::text(input, "message"))
+    ))
+}
+
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;

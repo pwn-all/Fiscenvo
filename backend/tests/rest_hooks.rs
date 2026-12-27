@@ -209,18 +209,21 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
     // A 410 from the URL a subscription had before an admin changed it leaves the new target alone.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let old_url = format!("http://{}/moved", listener.local_addr().unwrap());
-    let (db2, from, to) = (db.clone(), old_url.clone(), hook.clone());
+    let (db2, company, to) = (db.clone(), base.rsplit('/').next().unwrap().to_string(), hook.clone());
     let moved = Router::new().route(
         "/moved",
         post(move || {
-            let (db, from, to) = (db2.clone(), from.clone(), to.clone());
+            let (db, company, to) = (db2.clone(), company.clone(), to.clone());
             async move {
-                sqlx::query("UPDATE webhook_endpoints SET url = $2 WHERE url = $1")
-                    .bind(from)
-                    .bind(to)
-                    .execute(&db)
-                    .await
-                    .unwrap();
+                sqlx::query(
+                    "UPDATE webhook_endpoints SET url = $2, url_enc = NULL WHERE company_id = $1::uuid AND id IN \
+                     (SELECT endpoint_id FROM webhook_deliveries WHERE state = 'delivering')",
+                )
+                .bind(company)
+                .bind(to)
+                .execute(&db)
+                .await
+                .unwrap();
                 StatusCode::GONE
             }
         }),
@@ -230,9 +233,10 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
     let (_, sub5) = bearer(&app, &gone, "POST", &hooks, Some(target)).await;
     ceo.ok("POST", &format!("{base}/customers"), Some(customer.clone())).await;
     webhooks::deliver_due(&state).await.unwrap();
-    let (url_now, state_now, deleted): (Option<String>, Option<String>, i64) = sqlx::query_as(
-        "SELECT (SELECT url FROM webhook_endpoints WHERE id = $1::uuid), \
-                (SELECT state FROM webhook_deliveries WHERE endpoint_id = $1::uuid), \
+    let listed = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
+    let url_now = listed["endpoints"].as_array().unwrap().iter().find(|e| e["id"] == sub5["id"]).map(|e| &e["url"]);
+    let (state_now, deleted): (Option<String>, i64) = sqlx::query_as(
+        "SELECT (SELECT state FROM webhook_deliveries WHERE endpoint_id = $1::uuid), \
                 (SELECT count(*) FROM audit_log WHERE action = 'webhook.deleted' AND details->>'endpoint_id' = $1)",
     )
     .bind(sub5["id"].as_str().unwrap())
@@ -240,8 +244,8 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
     .await
     .unwrap();
     assert_eq!(
-        (url_now.as_deref(), state_now.as_deref(), deleted),
-        (Some(hook.as_str()), Some("pending"), 0),
+        (url_now, state_now.as_deref(), deleted),
+        (Some(&json!(hook)), Some("pending"), 0),
         "kept, retried at its new URL"
     );
     // Revoking the token deletes the subscription and its retry, which would otherwise come due while
