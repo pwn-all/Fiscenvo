@@ -627,6 +627,9 @@ pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input:
     if name == "create_recurring_invoice" {
         return crate::sales::describe_recurring(st, ctx, input).await;
     }
+    if name == "create_final_settlement" {
+        return crate::payroll::describe_settlement(input);
+    }
     if name == "delete_payment"
         && let (Some(key), Some(pid)) = (s(input, "invoice"), s(input, "payment_id"))
         && let Ok(inv) = find_invoice(st, ctx, &key).await

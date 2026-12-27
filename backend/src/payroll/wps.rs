@@ -44,7 +44,7 @@ fn regular_workers<'a>(employees: &'a [Employee], runs: &'a [Run], month: Date) 
 
 fn regular_unpaid(run: Option<&Run>, due: impl FnOnce() -> bool) -> bool {
     match run {
-        Some(r) if r.status != "draft" => r.status != "paid",
+        Some(r) if r.status != "draft" => !r.all_paid(),
         _ => due(),
     }
 }
@@ -69,7 +69,7 @@ fn due_notices(cid: Uuid, runs: &[Run], employed: impl Fn(Date) -> bool, today: 
         let due = payday(month);
         out.push(notice("payroll", due, format!("payroll:{}", month_key(month)), (today - due).whole_days().max(0)));
     }
-    for r in runs.iter().filter(|r| r.kind == "settlement" && r.status != "paid") {
+    for r in runs.iter().filter(|r| r.kind == "settlement" && !r.all_paid()) {
         let due = r.due_on();
         if today + Duration::days(AHEAD) >= due {
             out.push(notice("settlement", due, format!("settlement:{}", r.id), (today - due).whole_days().max(0)));
@@ -109,8 +109,9 @@ struct YearQuery {
     year: Option<i32>,
 }
 
-/// GET /payroll/wps-compliance?year=: per month, when the wages were due and paid, how late, and the workers paid
-/// below 85% of their wage; the final settlements of the year likewise.
+/// GET /payroll/wps-compliance?year=: per month, when the wages were due and paid, how late, what is still owed
+/// (salaries the bank returned included) and the workers paid below 85% of their wage; the final settlements of the year
+/// likewise.
 async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<YearQuery>) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let today = crate::invoices::today();
@@ -135,13 +136,13 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
             _ => regular_workers(&employees, &runs, month).count(),
         };
         let due = payday(month);
-        let late = run.and_then(|r| r.data.paid_on.as_ref().map(|_| r.late_days()));
+        let late = run.filter(|r| r.all_paid()).map(Run::late_days);
         let open = regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
         let overdue = open && today > due;
         months.push(json!({
             "month": month_key(month), "due_on": due.to_string(), "employees": employed, "run_id": run.map(|r| r.id),
             "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
-            "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
+            "outstanding": run.filter(|r| r.status != "draft").map(Run::outstanding), "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
             "under_85": run.map(Run::under_85).unwrap_or_default(), "wps_ratio": run.and_then(Run::wps_ratio),
             "ministry": ministry.as_ref().and_then(|m| m.get(&month_key(month))),
         }));
@@ -151,9 +152,10 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
         .filter(|r| r.data.settlement.is_some() && r.month.year() == year)
         .map(|r| {
             let s = r.data.settlement.as_ref().expect("filtered");
+            let overdue = if r.all_paid() { 0 } else { (today - r.due_on()).whole_days().max(0) };
             json!({ "run_id": r.id, "employee_id": s.employee_id, "name": r.data.lines.first().map(|l| &l.name),
                     "last_day": s.last_day, "due_on": r.due_on().to_string(), "status": r.status, "paid_on": r.data.paid_on,
-                    "late_days": r.late_days() })
+                    "outstanding": r.outstanding(), "late_days": r.late_days(), "overdue_days": overdue })
         })
         .collect();
     Ok(Json(json!({ "year": year, "months": months, "settlements": settlements, "ministry_checked_at": checked_at })))
@@ -278,7 +280,8 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payroll::RunData;
+    use crate::payroll::{Returned, RunData, RunLine};
+    use rust_decimal::Decimal;
     use time::macros::date;
 
     fn run(month: Date, status: &str) -> Run {
@@ -304,6 +307,41 @@ mod tests {
         assert_eq!(months_due(date!(2026 - 11 - 27)), vec![date!(2026 - 10 - 01)]);
         assert_eq!(months_due(date!(2026 - 11 - 28)), vec![date!(2026 - 10 - 01), date!(2026 - 11 - 01)]);
         assert_eq!(months_due(date!(2026 - 12 - 03)), vec![date!(2026 - 11 - 01)]);
+    }
+
+    #[test]
+    fn a_returned_salary_is_owed_until_it_is_paid_again() {
+        // Two workers due 10,000 each, paid on 28 November; one salary comes back and goes out again on 4 December.
+        let ids = [Uuid::now_v7(), Uuid::now_v7()];
+        let ten = Decimal::from(10_000);
+        let line = |id: Uuid| RunLine {
+            employee_id: id,
+            paid_fixed: Some(ten),
+            start: "2026-11-01".into(),
+            end: "2026-11-30".into(),
+            ..Default::default()
+        };
+        let moved = |date: &str, amount: Decimal| Returned {
+            employee_id: ids[0],
+            date: date.into(),
+            amount,
+            ..Default::default()
+        };
+        let mut r = run(date!(2026 - 11 - 01), "paid");
+        r.data.lines = ids.map(line).to_vec();
+        r.data.paid_on = Some("2026-11-28".into());
+        let state = |r: &Run| (r.under_85(), r.wps_ratio(), r.outstanding(), r.late_days(), r.all_paid());
+        let whole = (Vec::new(), Some(Decimal::ONE_HUNDRED), Decimal::ZERO, 0, true);
+        assert_eq!(state(&r), whole);
+        r.data.returns.push(moved("2026-11-30", ten));
+        assert_eq!(state(&r), (vec![ids[0]], Some(Decimal::from(50)), ten, 0, false));
+        let n = due_notices(Uuid::nil(), std::slice::from_ref(&r), |_| false, date!(2026 - 12 - 03));
+        assert_eq!((codes(&n), n[0]["n"].as_i64()), (vec!["payroll_late"], Some(2)));
+        // Paid again three days after 1 December; the replacement undone, the salary is owed as before.
+        r.data.returns.push(moved("2026-12-04", -ten));
+        assert_eq!(state(&r), (Vec::new(), Some(Decimal::ONE_HUNDRED), Decimal::ZERO, 3, true));
+        r.data.returns.pop();
+        assert_eq!(state(&r), (vec![ids[0]], Some(Decimal::from(50)), ten, 0, false));
     }
 
     #[test]

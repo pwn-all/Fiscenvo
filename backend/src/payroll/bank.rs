@@ -613,7 +613,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     if !run.data.lines.iter().any(|l| l.sif_amounts().0 + l.sif_amounts().1 > Decimal::ZERO) {
         return Err(AppError::conflict("nothing_to_pay", "This run pays nobody"));
     }
-    let (content, file_name) = sif(&settings, run.month, &run.data.lines, uae_now());
+    let (content, file_name) = sif(&settings, run.month, &run.salary_lines(), uae_now());
     // The exact file the bank gets, kept (Tax archive → Bank files) before it is stored to send: nothing goes
     // without it.
     let archived = ("payroll_run", run.id);

@@ -98,7 +98,7 @@ struct RowIn {
     routing_code: Option<String>,
     designation: Option<String>,
     /// Contractual monthly fixed pay of a new employee whose row covers part of the month (joiner or
-    /// leaver): the row's amounts are prorated, so they cannot be the contract.
+    /// leaver) or unpaid days: the row's amounts are what was paid, so they cannot be the contract.
     monthly_gross: Option<Decimal>,
 }
 
@@ -308,9 +308,9 @@ pub async fn import_register(
                 None
             }
         };
-        // A new employee from a part-month row: the row is prorated, the contract comes separately.
+        // A new employee paid for part of the month: the row is prorated, the contract comes separately.
         if let (Some(k), "new", Some(p)) = (idx, matched, period) {
-            if p != (start, end) {
+            if p != (start, end) || r.leave_days > 0 {
                 match r.monthly_gross.filter(|g| *g > Decimal::ZERO) {
                     None => e.add("employee.monthly_gross", "required"),
                     Some(g) if g > max => e.add("employee.monthly_gross", "out_of_range"),

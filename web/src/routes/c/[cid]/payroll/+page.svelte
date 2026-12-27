@@ -146,27 +146,32 @@
 		}
 	}
 
-	/** Live preview of the server's formula: fixed pay pro rata to the month's calendar days (imported runs: as paid). */
-	function deductionsOf(l: Run['lines'][number]) {
-		const ed = edits[l.employee_id];
-		if (!ed) return Number(l.deductions);
-		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(fixedDeductions(l));
-	}
-	function preview(l: Run['lines'][number]) {
-		if (!dirty) return Number(l.net);
-		const ed = edits[l.employee_id] ?? { variable: '0', leave_days: 0, items: [], encash: '', ticket: '' };
-		const [y, m] = l.start.split('-').map(Number);
-		const monthDays = new Date(Date.UTC(y!, m!, 0)).getUTCDate();
-		const fixed = l.paid_fixed != null ? Number(l.paid_fixed) : Math.round((Number(l.fixed) * Math.max(0, l.days - Number(ed.leave_days || 0))) / monthDays * 100) / 100;
-		return fixed + Number(ed.variable || 0) + extrasOf(l) - deductionsOf(l);
-	}
-	/** Encashed leave at the wage (basic and fixed allowances / 30) and a ticket, paid with the line. */
-	function extrasOf(l: Run['lines'][number]) {
-		const ed = edits[l.employee_id];
-		return ed ? Math.round(((Number(l.fixed) * Number(ed.encash || 0)) / 30) * 100) / 100 + Number(ed.ticket || 0) : 0;
-	}
-	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
-	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
+	const runBody = () => ({
+		updated_at: run!.updated_at,
+		lines: run!.lines.map((l) => {
+			const ed = edits[l.employee_id]!;
+			return { employee_id: l.employee_id, variable: ed.variable || '0', leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
+		})
+	});
+	// The run as the edits would make it, worked out by the server without saving: the pension share, the limits on
+	// deductions and the unpaid days change each other. Until its answer comes, no figure is shown.
+	let previewed = $state<{ of: string; run: Run } | null>(null);
+	const editsOf = $derived(run && dirty ? `${run.id} ${run.updated_at} ${JSON.stringify(edits)}` : '');
+	const shown = $derived(dirty ? (previewed?.of === editsOf ? previewed.run : null) : run);
+	$effect(() => {
+		if (!dirty || !run) return;
+		const [of, id, body] = [editsOf, run.id, runBody()];
+		const timer = setTimeout(async () => {
+			try {
+				previewed = { of, run: await put<Run>(`${base}/payroll/runs/${id}`, { ...body, preview: true }) };
+			} catch {
+				previewed = null; // an amount half typed, or refused: saving names the reason
+			}
+		}, 400);
+		return () => clearTimeout(timer);
+	});
+	const extrasOf = (l: Run['lines'][number]) => Number(l.leave_encashment?.amount ?? 0) + Number(l.air_ticket ?? 0);
+	const hasPension = $derived(!!(shown ?? run)?.lines.some((l) => l.pension));
 	// Lines whose salary IBAN the bank did not confirm as the employee's: a warning before the WPS file goes out.
 	const problems = $derived(Object.entries(run?.problems ?? {}).map(([field, code]) => ({ field, name: run!.lines[Number(field.split('.')[1])]?.name ?? '', code })));
 	const ibanWarned = $derived((run?.iban_warnings ?? []).map((w) => run!.lines.find((l) => l.employee_id === w.employee_id)?.name).filter(Boolean));
@@ -177,11 +182,7 @@
 		busy = 'save';
 		lineErrors = {};
 		try {
-			const lines = run.lines.map((l) => {
-				const ed = edits[l.employee_id]!;
-				return { employee_id: l.employee_id, variable: ed.variable, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
-			});
-			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, { updated_at: run.updated_at, lines }));
+			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, runBody()));
 			toast(t('prl.saved'));
 			runs = null;
 			load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
@@ -278,12 +279,7 @@
 			busy = '';
 		}
 	}
-	const pending = $derived(
-		(run?.attendance ?? []).filter((a) => {
-			const line = run?.lines.find((l) => l.employee_id === a.employee_id);
-			return JSON.stringify(line?.attendance?.timesheets ?? []) !== JSON.stringify(a.suggested.timesheets);
-		})
-	);
+	const pending = $derived((run?.attendance ?? []).filter((a) => a.changed));
 
 	async function downloadSif() {
 		if (!run) return;
@@ -563,9 +559,10 @@
 											<td>
 												{#if m.late_days}<span class="badge danger">{t('wps.late', { n: m.late_days })}</span>
 												{:else if m.overdue_days > 0 && m.employees}<span class="badge danger">{t('wps.overdue_days', { n: m.overdue_days })}</span>
-												{:else if m.paid_on}<span class="badge ok">{t('wps.on_time')}</span>
+												{:else if m.paid_on && !Number(m.outstanding ?? 0)}<span class="badge ok">{t('wps.on_time')}</span>
 												{:else if m.status}<span class="badge">{tc('prlst', m.status)}</span>
 												{:else}<span class="muted">—</span>{/if}
+												{#if m.paid_on && Number(m.outstanding ?? 0)}<br /><span class="small err">{t('wps.returned', { amount: money(m.outstanding!) })}</span>{/if}
 											</td>
 											{#if showMinistry}<td>{#if m.ministry}<span class="badge {m.ministry.status === 'paid' ? 'ok' : 'warn'}">{tc('pbk.mst', m.ministry.status)}</span>{#if m.ministry.date}<br /><span class="small muted">{date(m.ministry.date)}</span>{/if}{:else}<span class="muted">—</span>{/if}</td>{/if}
 											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else}0{/if}{#if m.wps_ratio && Number(m.wps_ratio) < 85}<br /><span class="small err">{t('wps.ratio', { pct: m.wps_ratio })}</span>{/if}</td>
@@ -584,8 +581,8 @@
 							{#each wps.settlements as x (x.run_id)}
 								<li>
 									<button type="button" class="list-item item" onclick={() => openRun(x.run_id)}>
-										<span class="grow stack tight"><span class="strong">{x.name}</span><span class="small muted">{t('stl.due', { date: date(x.due_on) })}{#if x.paid_on}{' · '}{t('prl.paid_on', { date: date(x.paid_on) })}{/if}</span></span>
-										{#if x.late_days}<span class="badge danger">{t('wps.late', { n: x.late_days })}</span>{:else}<span class="badge {statusTone[x.status]}">{tc('prlst', x.status)}</span>{/if}
+										<span class="grow stack tight"><span class="strong">{x.name}</span><span class="small muted">{t('stl.due', { date: date(x.due_on) })}{#if x.paid_on}{' · '}{t('prl.paid_on', { date: date(x.paid_on) })}{/if}</span>{#if x.paid_on && Number(x.outstanding)}<span class="small err">{t('wps.returned', { amount: money(x.outstanding) })}</span>{/if}</span>
+										{#if x.overdue_days}<span class="badge danger">{t('wps.overdue_days', { n: x.overdue_days })}</span>{:else if x.late_days}<span class="badge danger">{t('wps.late', { n: x.late_days })}</span>{:else}<span class="badge {statusTone[x.status]}">{tc('prlst', x.status)}</span>{/if}
 									</button>
 								</li>
 							{/each}
@@ -747,6 +744,7 @@
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>
+					{#if run.status === 'draft' && run.lines[0]?.attendance}<p class="small muted">{t('stl.timesheets_taken')}</p>{/if}
 					{#if s.unrecovered}<div class="alert warn" role="note">{t('stl.unrecovered', { amount: money(s.unrecovered) })}</div>{/if}
 					{#if s.undated_overpayment}<div class="alert warn" role="note">{t('stl.undated_overpayment', { amount: money(s.undated_overpayment) })}</div>{/if}
 					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
@@ -774,6 +772,7 @@
 						{#each run.lines as l, i (l.employee_id)}
 							{@const ed = edits[l.employee_id]!}
 							{@const editable = run.status === 'draft' && run.kind === 'regular'}
+							{@const p = shown?.lines[i]}
 							<tr class:flagged={run.under_85.includes(l.employee_id)}>
 								<td>
 									<span class="strong">{l.name}</span>{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
@@ -783,16 +782,16 @@
 								{#if editable}
 									<td class="num"><input class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} /></td>
 									<td class="num">{amt(l.fixed)}</td>
-									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if extrasOf(l)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(l))}</span>{/if}</td>
+									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if p && extrasOf(p)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(p))}</span>{/if}</td>
 									<td class="num">
-										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{amt(deductionsOf(l))}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
+										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{p ? amt(p.deductions) : '…'}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
 									</td>
-									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
-									<td class="num strong">{amt(preview(l))}</td>
+									{#if hasPension}<td class="num">{p ? (p.pension ? amt(p.pension.employee) : '—') : '…'}</td>{/if}
+									<td class="num strong">{p ? amt(p.net) : '…'}</td>
 								{:else}
 									<td class="num">{l.leave_days}</td>
 									<td class="num">{amt(l.fixed_paid)}</td>
-									<td class="num">{amt(l.variable)}{#if l.leave_encashment || Number(l.air_ticket ?? 0)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras')}>+{amt(Number(l.leave_encashment?.amount ?? 0) + Number(l.air_ticket ?? 0))}</span>{/if}</td>
+									<td class="num">{amt(l.variable)}{#if extrasOf(l)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras')}>+{amt(extrasOf(l))}</span>{/if}</td>
 									<td class="num">{amt(l.deductions)}</td>
 									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
 									<td class="num strong">{amt(l.net)}</td>
@@ -807,8 +806,8 @@
 												<Field id="enc-{i}" label={t('hx.encash_days')} bind:value={ed.encash} optional inputmode="decimal" dir="ltr" hint={t('hx.encash_hint')} error={lineErrors[`lines.${i}.leave_encashment_days`]} />
 												<Field id="tkt-{i}" field={`lines.${i}.air_ticket`} label={t('hx.ticket_paid')} bind:value={ed.ticket} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_paid_hint')} error={lineErrors[`lines.${i}.air_ticket`]} />
 											</div>
-											{#if l.pension}<p class="small muted">{t('pen.line', { scheme: l.pension.scheme, employee: amt(l.pension.employee), employer: amt(l.pension.employer), government: amt(l.pension.government) })}</p>{/if}
-											{#if l.pension_carried}<p class="small muted">{l.pension_carried.startsWith('-') ? t('pen.given_back', { amount: amt(l.pension_carried.slice(1)) }) : t('pen.carried', { amount: amt(l.pension_carried) })}</p>{/if}
+											{#if p?.pension}<p class="small muted">{t('pen.line', { scheme: p.pension.scheme, employee: amt(p.pension.employee), employer: amt(p.pension.employer), government: amt(p.pension.government) })}</p>{/if}
+											{#if p?.pension_carried}<p class="small muted">{p.pension_carried.startsWith('-') ? t('pen.given_back', { amount: amt(p.pension_carried.slice(1)) }) : t('pen.carried', { amount: amt(p.pension_carried) })}</p>{/if}
 											{#if lineErrors[`lines.${i}.deductions`]}<p class="err small" role="alert">{tc('v', lineErrors[`lines.${i}.deductions`])}</p>{/if}
 										</div>
 									</td>
@@ -819,16 +818,16 @@
 					<tfoot>
 						<tr>
 							<th colspan="6">{t('prl.total')}</th>
-							{#if hasPension}<th class="num">{amt(run.totals.pension_employee ?? '0')}</th>{/if}
-							<th class="num">{amt(dirty ? previewTotal : run.totals.net)}</th>
+							{#if hasPension}<th class="num">{shown ? amt(shown.totals.pension_employee ?? '0') : '…'}</th>{/if}
+							<th class="num">{shown ? amt(shown.totals.net) : '…'}</th>
 						</tr>
 					</tfoot>
 				</table>
 			</div>
 			{#if run.kind === 'regular'}
-				<div class="row between wrap mobile-net"><span>{t('prl.net')}</span><strong class="num">{money(dirty ? String(previewTotal) : run.totals.net)}</strong></div>
+				<div class="row between wrap mobile-net"><span>{t('prl.net')}</span><strong class="num">{shown ? money(shown.totals.net) : '…'}</strong></div>
 			{/if}
-			{#if run.status === 'draft' && (run.attendance?.length || run.lines.some((l) => l.attendance))}
+			{#if run.status === 'draft' && run.kind === 'regular' && (run.attendance?.length || run.lines.some((l) => l.attendance))}
 				<section class="stack tight" aria-labelledby="prl-att">
 					<div class="row between">
 						<span id="prl-att" class="section-title">{t('att.prl.title')}</span>

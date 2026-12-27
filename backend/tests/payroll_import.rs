@@ -306,4 +306,28 @@ async fn an_imported_line_keeps_the_contracts_wage() {
     let whole = |k: &str| line[k].as_str().unwrap().split('.').next().unwrap().to_string();
     assert_eq!((whole("fixed"), whole("fixed_paid")), ("12000".into(), "6000".into()), "{line}");
     assert_eq!(line["leave_encashment"]["amount"], "4000.00");
+
+    // The same row of someone new, though it covers the whole month, does not tell the contract: it is asked for.
+    let mut hana = json!({ "name": "Hana Said", "person_id": "32345678901234", "iban": "9876543210987654",
+                           "routing_code": "803320101", "nationality": "JO", "joining_date": "2024-01-01",
+                           "start": "2026-10-01", "end": "2026-10-31", "basic": "4000", "housing": "2000",
+                           "leave_days": 15 });
+    let mut body = json!({ "month": "2026-10", "rows": [hana], "dry_run": true, "create_unknown": true });
+    let import = format!("{base}/payroll/import");
+    let dry = ceo.ok("POST", &import, Some(body.clone())).await;
+    assert_eq!(dry["rows"][0]["errors"]["employee.monthly_gross"], "required", "{dry}");
+    hana["monthly_gross"] = json!("12000");
+    (body["rows"], body["dry_run"]) = (json!([hana]), json!(false));
+    let run = ceo.ok("POST", &import, Some(body)).await["run"].clone();
+    let id = run["lines"][0]["employee_id"].clone();
+    let staff = ceo.ok("GET", &format!("{base}/employees/{}", id.as_str().unwrap()), None).await;
+    assert_eq!((staff["basic"].as_str(), staff["housing"].as_str()), (Some("8000.00"), Some("4000.00")), "{staff}");
+    let edit = json!({ "lines": [{ "employee_id": id, "leave_days": 15, "leave_encashment_days": "10" }] });
+    let path = format!("{base}/payroll/runs/{}", run["id"].as_str().unwrap());
+    let line = ceo.ok("PUT", &path, Some(edit)).await["lines"][0].clone();
+    let amount = |v: &Value| v.as_str().unwrap().parse::<f64>().unwrap();
+    assert_eq!((amount(&line["fixed_paid"]), amount(&line["leave_encashment"]["amount"])), (6000.0, 4000.0), "{line}");
+    let next = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let line = next["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == id).unwrap();
+    assert_eq!(amount(&line["fixed_paid"]), 12000.0, "{line}");
 }

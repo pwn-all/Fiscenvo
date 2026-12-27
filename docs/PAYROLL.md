@@ -50,7 +50,9 @@ record's amendment history (who, when, before and after); a run keeps the pay it
    - Fixed pay (basic plus fixed allowances) is paid pro rata to the calendar days of the month for
      joiners, leavers and unpaid leave: `fixed × (days employed − unpaid leave days) / days in month`.
    - Net pay is `fixed paid + variable − deductions` (the employee's pension share included) and cannot be
-     negative.
+     negative. While a draft is edited the page shows the figures the server works out for the edits (`PUT` with
+     `preview: true`, which saves nothing), so the pension share, the limits on deductions and the unpaid days agree
+     with what saving gives.
 3. **Approve**: the run is locked and booked in the ledger. The WPS file can now be created. Approval checks
    the deductions against the Labour Law's limits, the loan instalments against their loans and the
    [minimum wage for UAE nationals](#minimum-wage-for-uae-nationals); it warns about workers the
@@ -68,6 +70,12 @@ admin adds them per employee with **Add to the run**; nothing is added silently,
 again never counts twice, and **Take out** reverses them. Rules and legal sources:
 [ATTENDANCE.md → Payroll](ATTENDANCE.md#payroll). A run changed by someone else since it was opened (edited, approved, paid or
 replaced by an import) is not saved, approved or deleted: `409 run_changed`, reload it.
+
+**Timesheets are paid at the figures reviewed.** When an earlier month's run is approved at another pay after its
+timesheet was added to a draft, or the overtime rates change, the draft's figures are out of date: its `attendance` marks
+the line (`changed`), `problems` names it (`lines.N.attendance: attendance_changed`), and approval is refused
+(`409 attendance_changed`) until **Update** takes the new figures. December's five unpaid days, added to January at
+January's 12,000 (1,935.48), are 1,612.90 once December is approved at 10,000.
 
 **Closed periods.** Approval books salaries, employer costs and the gratuity provision at the month end,
 and the payment on its date. A run for a month that ends in a closed period (a filed VAT period, or on
@@ -94,9 +102,14 @@ regular run lists what approval would refuse on its lines, by field, in `problem
 | Damage | at most five days' wage a month (Art. 25(1)(h)) |
 
 The wage is the line's gross pay less absence and half-pay sick days, which are pay not earned rather than
-deductions: 50.00% passes, 50.01% does not. A final settlement is not limited this way: what the worker owes
-comes off the end-of-service benefits (Art. 51(7); Executive Regulation, Cabinet Resolution No. 1 of 2022,
-Art. 29).
+deductions: 50.00% passes, 50.01% does not. The amounts worked out here share that half once: the pension share first
+(the rest is carried), then, beside what is entered, overpaid wages from timesheets (the rest is shown,
+`attendance.unrecovered`) and pension shares given back. 25 unpaid November days on 10,000 leave 1,666.67: 833.33 goes to
+the pension, 266.67 is carried, and 322.58 for an unpaid October day waits.
+
+In a [final settlement](#final-settlement) what the worker owes comes off the end-of-service benefits without these
+limits (Art. 51(7); Executive Regulation, Cabinet Resolution No. 1 of 2022, Art. 29); its salary days and overtime are
+wages and keep them.
 
 Postings: the pension share is owed to the fund (2310), loan and advance instalments repay 1460; absence,
 penalties and the other deductions reduce the salary cost (6300).
@@ -163,7 +176,8 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   12 November 2026). Without a typed salary the components are those of the pay in force in January of the run's year,
   or in the month of joining for who joined later in it: the pay of that month's approved run, else the employee as
   saved at that month's end in the amendment history (else as first saved here). A raise from 15,000 to 17,000 in July
-  leaves the share at 1,650 until December; January counts 1,870. For a raise backdated to January, type the
+  leaves the share at 1,650 until December; January counts 1,870. An approved run of that month settles it: later months
+  use the contribution salary it counted. Its draft keeps the pay and allowances it was made with when it is saved again. For a raise backdated to January, type the
   contribution salary, and review typed salaries each January: they stay until changed.
 - **Part months and unpaid leave.** For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
   counts a partial month in full. [Law 7/1999, Art. 10(b)](https://gpssa.gov.ae/pages/en/laws-and-regulations/chapter-two-rules-calculation-subscriptions-article-10)
@@ -177,7 +191,8 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   leave): the fund is owed the share in full, half the wage comes off the pay (Art. 25(2)), and the company pays the
   rest for the employee into 1460 (`lines[].pension_carried`). The next runs take it back beside the month's own share,
   as far as half the wage and the other deductions leave room (`pension_carried` below 0); the final settlement takes
-  what is left. Joined on 28 October on 10,000: 1,290.32 of pay, 1,100 owed to the fund, 645.16 deducted, 454.84
+  what is left. A run gives back only what is owed on its own date, and never what a later approved run takes back
+  already. Joined on 28 October on 10,000: 1,290.32 of pay, 1,100 owed to the fund, 645.16 deducted, 454.84
   carried into November. A draft that takes back more than is still owed is refused at approval
   (`422 lines.N.deductions: exceeds_balance`): save it again.
 - **Rates** can be overridden per employee (the Cabinet may change them).
@@ -194,7 +209,10 @@ share is deducted from pay, the employer's share is a cost, the government's sha
 - **Postings**: Dr 6300 gross, Cr 2200 net, Cr 2310 Pension contributions payable (employee's share); Dr 6305
   Employer pension contributions, Cr 2310 (employer's share); Dr 1460 what the company pays for the employee, Cr 1460
   when it is given back. The payment to the fund is a bank line categorised
-  to 2310. On the cash basis contributions are a cost when 2310 is paid (to 6305, both shares).
+  to 2310. On the cash basis contributions are a cost when 2310 is paid (to 6305, both shares), except what of them the
+  company paid for an employee: that part of the payment goes to 1460, and the pay that gives it back clears it (Dr 6300,
+  Cr 1460). Payments clear the runs' shares oldest first. The 28 October joiner on the cash basis: 645.16 of salary and
+  1,895.16 of the 2,350 paid to the fund are cost, 454.84 is owed by him.
 - **Schedule**: **Pension contributions (CSV)** on an approved run (`GET /payroll/runs/:id/pension`) lists each
   insured employee by scheme: contribution salary, the three shares and `payable` (employee's and employer's),
   which adds up to what the run credits to 2310.
@@ -220,33 +238,37 @@ take the approved timesheets no run took, and other amounts the worker owes. Fed
 
 | Item | Rule |
 | ---- | ---- |
-| Gratuity | Art. 51 on the last basic wage, with the one-year minimum; nothing for UAE nationals or the time a pension insured the worker |
+| Gratuity | Art. 51 on the last basic wage, with the one-year minimum; nothing for UAE nationals or the time a pension insured the worker, unless the contract also promises it ([Pensions](#pensions)) |
 | Unused annual leave | days × basic / 30 (Art. 29(9); Executive Regulation Art. 19) |
 | Pay in lieu of notice | days × full monthly wage / 30 (Art. 43), paid by the employer or deducted when the worker did not serve it; none after an Art. 44 dismissal (`422 notice_days: not_due`) |
 | Return ticket | as entered, unless the worker caused the termination: refused after an Art. 44 dismissal (`422 ticket: not_due`, Art. 13(12)) |
 | Overtime | of the approved timesheets no pay run took, at each month's pay (Art. 53) |
 | Savings scheme | the contribution for the salary days the settlement pays ([below](#end-of-service-savings-schemes)) |
-| Deductions | what is entered, in full; then, as far as the pay goes, outstanding consented loans and advances, notice not served and overpaid salary (Art. 51(7)) |
+| Deductions | what is entered, in full; then outstanding consented loans and advances, notice not served and overpaid salary: from the benefits (gratuity, leave, notice pay, ticket) as far as they go (Art. 51(7)), from the salary days and overtime within the limits on wages (Art. 25, [Deductions](#deductions)) |
 | Due date | the last working day + 14 days (Art. 53), shown, in the bell and emailed 3 days before |
 
 Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused leave days, last day 31 Dec 2026,
 30 days' notice paid by the employer, an AED 3,000 advance outstanding: net = Art. 51 gratuity + 4,000 + 15,000 −
 3,000, due 14 Jan 2027.
 
-- **Owing more than the settlement pays** never stops it: the deductions worked out here end at a net of 0, and the rest
-  is shown on the settlement and its statement (`settlement.unrecovered`). A loan keeps that balance in 1460. 18 leave
-  days on 10,000 against a loan of 20,000: 6,000 recovered, net 0, 14,000 still owed. Amounts entered by hand are never
-  lowered (`422 deductions: exceeds_pay`).
+- **Owing more than the settlement can take** never stops it: the deductions worked out here end where the benefits and
+  the limits on the last wages do, and the rest is shown on the settlement and its statement (`settlement.unrecovered`). A
+  loan keeps that balance in 1460. 18 leave days on 10,000 against a loan of 20,000: 6,000 recovered, net 0, 14,000 still
+  owed. Ten salary days of October on 9,300 (3,000) and nothing else, against 1,550 overpaid in September: 20%, 600, comes
+  off, 2,400 is paid, 950 stays owed; against a loan of 2,000, half: 1,500. Amounts entered by hand are never lowered:
+  more than the pay (`422 deductions: exceeds_pay`) or than these limits (`exceeds_legal_limit`) is refused.
 - **Approved timesheets no run took** are taken by the settlement (none is offered to a leaver's later run): their
   overtime is paid, their unpaid days come off the service and, where a run paid them, off the pay. Days after the last
-  working day are left out. The last month's timesheet can be approved only once the month has ended: approve it first,
-  then create the settlement. Salary days above the days worked by it are refused (`422 salary_days:
+  working day are left out. The last month's timesheet can be approved from the day after the last working day, once that
+  day is set on the employee (**People** or **Payroll → Employees**), so the overtime is paid within the 14 days: approve
+  it first, then create the settlement. Its unpaid days are paid by nobody: a regular run of the month made afterwards
+  leaves them out too (`settlement.unpaid_on`). Salary days above the days worked by it are refused (`422 salary_days:
   exceeds_days_worked`). `without_timesheets` (a tick in the form) leaves them out, for time given back as days off.
   Last day 31 October, October paid in full, then 16 hours on rest days and 5 unpaid days approved, on 10,000: 1,000.00
   of overtime, 1,612.90 taken back, 5 days less of service (test `a_settlement_takes_the_timesheets_no_run_took`).
-- **Approval rechecks the draft.** When the pay, the unpaid days of a run approved since, the pension shares owed or the
-  approved timesheets differ from those it was worked out from, it is refused (`409 settlement_changed`): delete it and
-  create it again.
+- **Approval works the draft out again.** When the pay, bank details, loans, pension shares owed, approved timesheets or
+  a run approved since give another settlement than the one reviewed, it is refused (`409 settlement_changed`): delete it
+  and create it again.
 - One settlement per employee (`409 settlement_exists`); a draft is changed by deleting it and creating it again
   (`409 settlement_run`). Approval sets the employee's end date to the last day if it is empty (a different one
   is refused: `422 last_day: end_date_differs`).
@@ -279,7 +301,9 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   27–28 April lowered to 2: 28 days paid (5,600), 20 earned, 8 overpaid, 1,600 comes off and 400 is shown; 5 on 6–10
   April lowered to 2: both fell before the 20th, 18 earned, 2,000 (test
   `unpaid_days_lowered_below_the_timesheets_are_deducted_only_where_certain`).
-- In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line.
+- In the SIF the entitlements are variable pay, the salary days fixed pay; the file has one EDR line. It and the pension
+  and savings-scheme schedules state the days the settlement's salary covers (11 to 15 December when it pays the last five
+  and the month's run the first ten), or the whole last month when it pays none.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice, salary and overtime, Dr 6400 the ticket, Cr 1460 the loans
   recovered, Cr 6300 other deductions, Cr 2200 the net. The employee's provision is then 0 and stays so. On the
@@ -418,8 +442,13 @@ the difference is lawful deductions (Art. 2(2)): deductions explain a gap down t
 
 - Every run shows `due_on` (the 1st of the next month; a settlement's Art. 53 date) and, once paid,
   `late_days` (paid on 3 Dec for November: 2).
+- **Salaries the bank returned** ([BANK.md](BANK.md#payroll-runs-and-returned-salaries)) were not transferred: `under_85`
+  and `wps_ratio` count them as unpaid until they are paid again, the calendar shows them as `outstanding`, the month (or
+  settlement) is overdue in it and in the bell, and `late_days` runs to the day of the last replacement. The reminder
+  emails know only whether the run was marked paid.
 - `under_85`: the workers whose transfer is below 85% of the wage due, whatever the deductions. `wps_ratio`: what the
-  whole run transfers, as a percentage of the wages due (cut to two decimals); below 85 the run warns. The wage due is
+  whole run transfers (before it is paid: is to transfer), as a percentage of the wages due (cut to two decimals); below
+  85 the run warns. The wage due is
   the gross pay less pay not earned (absence, half-pay sick days). The approval answer lists both as `warnings`
   (`under_85` per employee, `run_under_85`).
 - **Excluded workers** (Art. 4): among others those with a wage claim in court, a valid absconding report, a mission
@@ -546,7 +575,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    | Employer costs | Optional, for example pension contributions on top of pay. |
    | Period start and end, unpaid leave days | Optional. By default, the employee's days in the month. |
    | Nationality, joining date, routing code, designation | Used only to create new employees. |
-   | Monthly pay in the contract | Only for a new employee who did not work the whole month: the row's amounts are pro rata, so the contractual monthly gross is asked for (`employee.monthly_gross`) and split in the row's proportions. For a full month the row's amounts are the contract. |
+   | Monthly pay in the contract | Only for a new employee who was not paid the whole month (a part-month period or unpaid leave days): the row's amounts are what was paid, so the contractual monthly gross is asked for (`employee.monthly_gross`) and split in the row's proportions. For a full month the row's amounts are the contract. |
 
 3. **Check** (dry run). Each row shows how the employee was matched, its gross and net, and any
    problems:
@@ -672,10 +701,14 @@ Federal Decree-Law No. 33 of 2021, Article 51, as implemented:
   further year.
 - **Part-years** count pro rata: years = days of service / 365.
 - **Minimum service.** Nothing is due before one year of continuous service.
-- **Unpaid leave** is not counted as service. Unpaid leave days come from approved and paid runs.
+- **Unpaid leave** is not counted as service. Unpaid leave days come from approved and paid runs. Once a pension or a
+  savings scheme covers the employee, a day dated by a timesheet still counts when it fell before the cover, whichever run
+  takes the timesheet: a year's service less an unpaid December day is 364 days, below the one-year minimum, also when
+  January's run records it.
 - **Cap.** The total is capped at two years' wage (24 × monthly basic).
 - **UAE nationals** are covered by the pension scheme instead. They are shown as "Pension" and have
-  no gratuity; so are employees with a [pension](#pensions) for the time it insures them.
+  no gratuity; so are employees with a [pension](#pensions) for the time it insures them. A contract that promises both
+  keeps it (`Pension.gratuity`).
 - **Leavers** with an approved [final settlement](#final-settlement) are shown as settled from their last working
   day: their gratuity was paid and their provision released.
 
@@ -747,19 +780,19 @@ All routes require Owner or Admin.
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
 | GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay; those `off_payroll` are left out) |
-| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }] }` (drafts only; `409 run_changed` when changed meanwhile) |
+| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }], preview? }` (drafts only; `409 run_changed` when changed meanwhile; `preview: true` answers the run as it would be and saves nothing) |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
-| POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested }]` |
+| POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested, changed }]` (`changed`: the line does not have these figures) |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
 | PUT | `/api/companies/:cid/payroll/runs/:id` | also `lines[].deduction_items: [{ kind, amount, loan_id?, note? }]` (every typed deduction; without it `deductions` is one `other` deduction) |
-| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| run_under_85, employee_id? }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice), `409 settlement_changed` (what a draft settlement was worked out from changed) |
+| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| run_under_85, employee_id? }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice), `409 settlement_changed` (what a draft settlement was worked out from changed), `409 attendance_changed` (the figures of a line's timesheets did) |
 | GET | `/api/companies/:cid/payroll/runs/:id/pension` | CSV of the run's pension contributions by scheme |
 | GET, POST | `/api/companies/:cid/payroll/loans?employee_id=` | Loan: `{ employee_id, kind: loan \| advance, date, amount, instalment, start_month: "YYYY-MM", paid_from?, consent_file?, note? }` → with `balance`, `recovered`, `recoveries` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
-| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `422 salary_days: paid_by_run` (the month's approved run paid those days) \| `exceeds_days_worked` (more than its approved timesheet) |
+| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `422 salary_days: paid_by_run` (the month's approved run paid those days) \| `exceeds_days_worked` (more than its approved timesheet); `422 deductions: exceeds_pay \| exceeds_legal_limit` |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
-| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, wps_ratio, ministry? }], settlements: [...], ministry_checked_at? }` |
+| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, outstanding, under_85, wps_ratio, ministry? }], settlements: [{ run_id, employee_id, name, last_day, due_on, status, paid_on, outstanding, late_days, overdue_days }], ministry_checked_at? }` (`outstanding`: what an approved run has not paid yet, returned salaries included) |
 | GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
 | PUT | `/api/companies/:cid/payroll/bank/settings` | `{ connection: id \| null, account?, registration_number?, emirates_id? }` → as `GET`; `422 connection: invalid \| not_supported`, `account: invalid \| other_currency`, `registration_number`, `emirates_id: invalid`; tokens need `full` |
 | POST | `/api/companies/:cid/payroll/bank/wps-status`, `/api/companies/:cid/payroll/bank/employees` | asks the bank for the ministry's WPS status or worker list → as `GET`; `409 bank_not_configured`, `409 not_supported`, `bank_*` errors ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `429` after 20 an hour; tokens need `full` |
@@ -775,8 +808,9 @@ Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`
 `pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line`, `returns` and `bank_file` (the latest file sent
 to the bank, as above); their lines `leave_encashment {
 days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
-from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered }`,
-`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered` and `pension_owed`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
+from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered, unpaid_on }` (the
+dates of the unpaid days), `allowances` (`[housing, transport, other]` of the fixed pay),
+`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `pension_owed` and `unpaid_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
 and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and
 `leave_salary_basis` (`basic` or `gross`); the gratuity report `hours_ratio`, `temporary`, `scheme`,
@@ -791,7 +825,9 @@ Assistant and MCP tools (Owner or Admin only):
 - `approve_payroll_run` (critical, needs confirmation and the reviewed draft’s `updated_at` from `get_payroll_summary` or `create_payroll_run`);
 - `get_gratuity_estimate`;
 - `get_final_settlement`;
-- `create_final_settlement` (critical, needs confirmation).
+- `create_final_settlement` (critical, needs confirmation; takes the last working day, reason, notice, leave days, ticket,
+  `salary_days` and `without_timesheets` as the form does; the confirmation states them, and a value that cannot be read is
+  refused, never taken as 0).
 
 ## Not verified
 

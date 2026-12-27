@@ -765,6 +765,27 @@ async fn attendance_integrity() {
     let earlier = person(Value::Null, json!({ "probation_end": "2026-11-09" }));
     ceo.ok("PUT", &format!("{att}/people/{rana}"), Some(earlier)).await;
     assert_eq!(ceo.ok("GET", &sheet, None).await["sheet"]["totals"]["paid_leave_days"], 2);
+    // Today's page counts it the same: a sick day today in the probation People keeps is unpaid.
+    let today = fiscenvo::invoices::today();
+    let of = |days: i64| (today + time::Duration::days(days)).to_string();
+    let sami = ceo.ok("POST", &format!("{base}/employees"), Some(employee("Sami", "2009", &of(-10), None))).await;
+    let sami = id(&sami);
+    let mut hr = ceo.ok("GET", &format!("{base}/people/{sami}"), None).await;
+    hr["probation_end"] = json!(of(30));
+    ceo.ok("PUT", &format!("{base}/people/{sami}"), Some(hr)).await;
+    ceo.ok("POST", &format!("{att}/leave"), Some(leave(&sami, "sick", &of(0), &of(0)))).await;
+    let sheet = format!("{att}/timesheets/{sami}?month={}", &of(0)[..7]);
+    for (set, pay) in [(None, "unpaid"), (Some(of(-1)), "full")] {
+        if set.is_some() {
+            let own = person(Value::Null, json!({ "probation_end": set }));
+            ceo.ok("PUT", &format!("{att}/people/{sami}"), Some(own)).await;
+        }
+        let team = ceo.ok("GET", &format!("{att}/team"), None).await["people"].clone();
+        let row = team.as_array().unwrap().iter().find(|p| p["employee_id"] == sami.as_str()).unwrap().clone();
+        let days = ceo.ok("GET", &sheet, None).await["sheet"]["days"].clone();
+        let day = days.as_array().unwrap().iter().find(|x| x["date"] == of(0).as_str()).unwrap().clone();
+        assert_eq!((&row["line"]["leave_pay"], &day["leave_pay"]), (&json!(pay), &json!(pay)), "{row}");
+    }
 
     // Leave without pay is no service (Art. 33(2)), whatever it is called: 30 of 699 days, 30 × 669 / 365.
     for (person, kind) in [("2007", "unpaid"), ("2008", "other")] {
