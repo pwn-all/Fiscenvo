@@ -3532,6 +3532,11 @@ async fn capital_at_close() {
         assert_eq!(reserve["ok"], left == "0.00");
         assert_eq!(reserve["blocking"], false);
     }
+    // Distribute the 1,900 of prior profit left after the 100 reserve transfer.
+    journal(&mut b, "2026-01-01", "3200", "1010", "1900").await;
+    assert!(check(at(&mut b, "2026-01-31").await, "loss_llc").is_none());
+    journal(&mut b, "2026-02-01", "6950", "1010", "600").await;
+    assert_eq!(check(at(&mut b, "2026-02-28").await, "loss_llc").unwrap()["amount"], "600.00");
 }
 
 #[tokio::test]

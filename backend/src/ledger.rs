@@ -3618,15 +3618,16 @@ fn revaluations(src: &Sources, group: bool) -> Vec<Posting> {
 /// `(date, currency, kind, document id, reference, amount in its currency, gain)`.
 type FxItem = (Date, String, &'static str, Uuid, String, Decimal, Decimal);
 
-fn realised_fx(src: &Sources) -> Vec<FxItem> {
+fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
     let mut out = Vec::new();
     for s in
         src.invoices.iter().filter(|s| s.doc.input.currency != "AED" || s.doc.payments.iter().any(|p| p.rate.is_some()))
     {
+        let cash = basis == Basis::Cash && s.imported.is_none();
         let values = invoice_values(s, src.rules_from);
         let (currency, number) = (s.doc.input.currency.clone(), s.number.clone().unwrap_or_default());
         let invoice = s.kind == "invoice";
-        if s.doc.input.lines.iter().any(|l| l.retention_of.is_some()) {
+        if !cash && s.doc.input.lines.iter().any(|l| l.retention_of.is_some()) {
             let t = s.doc.totals();
             let amount: Decimal = s
                 .doc
@@ -3637,7 +3638,7 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
                 .filter(|(l, _)| l.retention_of.is_some())
                 .map(|(_, x)| x.net)
                 .sum();
-            for p in document_postings(s, Basis::Accrual, src.rules_from, &values)
+            for p in document_postings(s, basis, src.rules_from, &values)
                 .into_iter()
                 .filter(|p| matches!(p.source, "invoice" | "credit_note"))
             {
@@ -3654,7 +3655,11 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
                 ));
             }
         }
-        for m in payments_aed(s, &values) {
+        for m in payments_aed(s, &values)
+            .into_iter()
+            .filter_map(|m| if cash { cash_receipt(m) } else { Some(m) })
+            .filter(|m| s.imported.is_none_or(|cut| m.date > cut))
+        {
             let gain = if invoice { m.money - m.aed } else { m.aed - m.money };
             let kind = if invoice { "payment" } else { "refund" };
             out.push((m.date, currency.clone(), kind, s.id, number.clone(), m.amount, gain));
@@ -3662,20 +3667,28 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
         for m in overpayment_money(s, s.imported) {
             out.push((m.date, currency.clone(), "refund", s.id, number.clone(), m.amount, m.aed - m.money));
         }
+        if cash {
+            continue;
+        }
         for p in applied_fx(s, &values) {
             let gain: Decimal =
                 p.lines.iter().filter(|l| l.account == acct::FX_DIFFERENCES).map(|l| l.credit - l.debit).sum();
             out.push((p.date, currency.clone(), "credit_applied", s.id, number.clone(), Decimal::ZERO, gain));
         }
     }
-    for e in &src.expenses {
+    for e in src.expenses.iter().filter(|e| e.is_bill()) {
+        let cash = basis == Basis::Cash && e.imported.is_none();
         let (currency, number) = (e.data.currency.clone(), e.data.document_number.clone().unwrap_or_default());
         let t = e.data.totals();
         let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
         let values = bill_values(e, total, src.rules_from);
-        for m in bill_payments_aed(e, &values).into_iter().filter(|_| e.is_bill()) {
+        let payments = if cash { bill_cash_money(e, &values) } else { bill_payments_aed(e, &values) };
+        for m in payments.into_iter().filter(|m| e.imported.is_none_or(|cut| m.day > cut)) {
             let gain = if e.data.credit_note { m.money - m.aed } else { m.aed - m.money };
             out.push((m.day, currency.clone(), "bill_payment", e.id, number.clone(), m.amount, gain));
+        }
+        if cash {
+            continue;
         }
         for p in applied_bill_fx(e, &values) {
             let gain: Decimal =
@@ -3959,6 +3972,15 @@ impl Books {
     pub fn depreciation_codes(&self) -> std::collections::BTreeSet<String> {
         let mut out: std::collections::BTreeSet<String> =
             self.src.assets.iter().map(|a| a.data.terms.accounts().2.to_string()).collect();
+        // The class of a capital bill lives on the purchase, even with a register overlay.
+        out.extend(
+            self.src
+                .expenses
+                .iter()
+                .filter(|e| e.data.capitalize)
+                .filter_map(|e| e.data.asset_class.as_ref())
+                .map(|c| c.expense_account.clone()),
+        );
         out.insert(acct::DEPRECIATION.into());
         out.extend(role_code(&self.src.custom, "7210"));
         out.extend(self.chart.0.values().filter(|a| a.subtype == "depreciation").map(|a| a.code.clone()));
@@ -4012,7 +4034,8 @@ impl Books {
         basis: Basis,
         claims: &HashMap<Uuid, Vec<(Fcy, Decimal)>>,
     ) -> Value {
-        let mut items: Vec<FxItem> = realised_fx(&self.src).into_iter().filter(|x| from <= x.0 && x.0 <= to).collect();
+        let mut items: Vec<FxItem> =
+            realised_fx(&self.src, basis).into_iter().filter(|x| from <= x.0 && x.0 <= to).collect();
         for (only, p) in &self.src.module {
             if only.is_some_and(|b| b != basis) || !(from..=to).contains(&p.date) {
                 continue;
@@ -7129,6 +7152,13 @@ mod tests {
         let acc = invoice_postings(&inv, Basis::Accrual);
         assert_eq!(by_account(&acc, "2026-11-30")[acct::FX_DIFFERENCES], d("-7.50"), "a gain");
         assert_eq!(acc[1].lines[0].fcy, Some(Fcy { currency: "USD".into(), amount: d("1000") }), "the dollars");
+        inv.doc.payments[0].cheque = Some(Uuid::now_v7());
+        let mut src = sources_of(vec![inv], vec![]);
+        assert!(realised_fx(&src, Basis::Cash).is_empty());
+        src.invoices[0].doc.payments[0].deposit =
+            Some(crate::invoices::Deposit { date: "2026-12-01".into(), account: "1010".into(), ..Default::default() });
+        let gain = &realised_fx(&src, Basis::Cash)[0];
+        assert_eq!((gain.0, gain.6), (day("2026-12-01"), d("7.50")));
         // A refund on a credit note at a higher rate costs more: a loss.
         let mut cn = usd(invoice("credit_note", "2026-11-05", "95.24", None, &[("2026-11-25", "100")]), "3.6725");
         cn.doc.payments[0].rate = Some(d("3.70"));
@@ -7160,6 +7190,29 @@ mod tests {
         let by = by_account(&ps, "2026-11-30");
         assert_eq!((by[acct::RECEIVABLES], by[acct::FX_DIFFERENCES]), (Decimal::ZERO, d("10.00")), "{ps:?}");
         assert!(invoice_postings(&cn, Basis::Cash).is_empty() && invoice_postings(&inv, Basis::Cash).is_empty());
+        let mut src = sources_of(vec![inv, cn], vec![]);
+        assert!(realised_fx(&src, Basis::Cash).is_empty());
+        assert_eq!(realised_fx(&src, Basis::Accrual)[0].6, d("-10"));
+        src.invoices[0].imported = Some(day("2026-11-11"));
+        assert_eq!(realised_fx(&src, Basis::Cash)[0].6, d("-10"));
+
+        let bill = expense("2026-11-01", "100", "rent", |e| {
+            e.currency = "USD".into();
+            e.exchange_rate = Some(d("3.70"));
+            e.due_date = Some("2026-11-30".into());
+            e.payments = Some(vec![crate::expenses::BillPayment {
+                method: "credit_note".into(),
+                account: None,
+                applied_with: Some(Uuid::now_v7()),
+                rate: Some(d("3.60")),
+                ..payment("2026-11-12", "100")
+            }]);
+        });
+        let mut src = sources_of(vec![], vec![bill]);
+        assert!(realised_fx(&src, Basis::Cash).is_empty());
+        assert_eq!(realised_fx(&src, Basis::Accrual)[0].6, d("10"));
+        src.expenses[0].imported = Some(day("2026-11-11"));
+        assert_eq!(realised_fx(&src, Basis::Cash)[0].6, d("10"));
     }
 
     /// B064: a cheque received into undeposited funds (1170) on 5 March and deposited by a bank line on 8 March: the

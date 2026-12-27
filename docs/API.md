@@ -2111,8 +2111,9 @@ type Disclosure = {
 ## Ledger report details
 
 On the exchange differences report `retention_release` identifies realised amounts on a retention invoice or
-its credit note. General ledger `lines[].fcy` includes foreign payments on opening documents under the current
-ledger rules. Ageing `items[].aed` uses the rounded AED settlements posted before revaluation.
+its credit note, on accrual only. With `basis=cash` a cheque's difference is dated when it clears and
+`credit_applied` appears only for imported documents. General ledger `lines[].fcy` includes foreign payments on
+opening documents under the current ledger rules. Ageing `items[].aed` uses the rounded AED settlements posted before revaluation.
 
 ## Period-close checklist
 

@@ -4698,28 +4698,63 @@ async fn tax_group_pair(b: &mut Browser, start: &str, pre: &str) -> (String, Str
     (p, s, format!("/api/groups/{gid}/corporate-tax"))
 }
 
-#[tokio::test]
-async fn group_asset_transfer() {
-    let Some((mut b, _)) = owner("group-asset").await else { return };
-    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
-    let group = report.strip_suffix("/corporate-tax").unwrap();
-    let buyer = customer(&mut b, &parent, "Falcon Services LLC", "100345345300003").await;
-    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
+async fn transfer_asset(
+    b: &mut Browser,
+    parent: &str,
+    sub: &str,
+    cost: &str,
+    (price, vat): (&str, &str),
+    life: u32,
+    private: &str,
+) {
+    let buyer = customer(b, parent, "Falcon Services LLC", "100345345300003").await;
     let base = format!("/api/companies/{parent}");
-    let van=b.ok("POST",&format!("{base}/ledger/fixed-assets"),Some(json!({"name":"Van","acquired":"2025-01-01","cost":"80000","residual":"80000","useful_life_months":60,"paid_from":"1010"}))).await;
+    let van=b.ok("POST",&format!("{base}/ledger/fixed-assets"),Some(json!({"name":"Van","acquired":"2025-01-01","cost":cost,"residual":cost,"useful_life_months":60,"paid_from":"1010"}))).await;
     let draft=b.ok("POST",&format!("{base}/invoices"),Some(json!({"kind":"invoice","customer_id":buyer,"issue_date":"2025-12-31","currency":"AED","payment_means":"30",
-        "lines":[{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421","unit_code":"H87","quantity":"1","unit_price":"100000","tax_category":"S"}]}))).await;
+        "lines":[{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421","unit_code":"H87","quantity":"1","unit_price":price,"tax_category":"S"}]}))).await;
     let sale = b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
     let base = format!("/api/companies/{sub}");
-    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2025-12-31","supplier_name":"Falcon Holding LLC","supplier_trn":"100123456700003","supplier_country":"AE",
-        "document_number":sale["number"],"description":"Van","category":"office","currency":"AED","net_amount":"100000","vat_amount":"5000","treatment":"standard","recoverable_percent":"100",
-        "due_date":"2026-01-31","capitalize":true,"useful_life_months":40}))).await;
+    b.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({"code":"7401","name":"Van depreciation","type":"expense"})),
+    )
+    .await;
+    let class=b.ok("POST",&format!("{base}/ledger/asset-classes"),Some(json!({"name":"Vans","cost_account":"1500","accumulated_account":"1590","expense_account":"7401","method":"straight_line","useful_life_months":life}))).await;
+    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2025-12-31","supplier_name":"Falcon Holding LLC","class_id":class["id"],"private_percent":private,"supplier_trn":"100123456700003","supplier_country":"AE",
+        "document_number":sale["number"],"description":"Van","category":"office","currency":"AED","net_amount":price,"vat_amount":vat,"treatment":"standard","recoverable_percent":"100",
+        "due_date":"2026-01-31","capitalize":true,"useful_life_months":life}))).await;
     b.ok(
         "PUT",
         &format!("{base}/ledger/fixed-assets/{}", bill["id"].as_str().unwrap()),
         Some(json!({"in_use_from":"2026-01-01"})),
     )
     .await;
+}
+
+#[tokio::test]
+async fn asset_before_group_entry() {
+    let Some((mut b, _)) = owner("pre-group-asset").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2026-01-01", "0").await;
+    transfer_asset(&mut b, &parent, &sub, "600000", ("600000", "30000"), 60, "0").await;
+    book_member(&mut b, &parent, "2026-01-01", "1010", "4000", "1000000").await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    // 600,000 / 60 x 12 = 120,000. Only the excess over 375,000 bears 9%.
+    assert_eq!(line(&r, &sub, "eliminated_costs").as_deref(), Some("0.00"));
+    assert_eq!(r["result"]["accounting_income"], "880000.00", "{r}");
+    assert_eq!(r["result"]["tax"], "45450.00");
+    assert_eq!(r["mismatches"], json!([]));
+    let pnl = r["schedule"]["profit_or_loss"].as_array().unwrap();
+    assert_eq!(pnl.iter().find(|x| x["key"] == "net_profit").unwrap()["amount"], "880000.00");
+}
+
+#[tokio::test]
+async fn group_asset_transfer() {
+    let Some((mut b, _)) = owner("group-asset").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let group = report.strip_suffix("/corporate-tax").unwrap();
+    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
+    transfer_asset(&mut b, &parent, &sub, "80000", ("100000", "5000"), 40, "10").await;
     let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["accounting_income"], "500000.00", "{r}");
     assert_eq!(r["result"]["tax"], "11250.00");
@@ -4738,11 +4773,30 @@ async fn group_asset_transfer() {
     };
     assert_eq!(value("1500"), rust_decimal::Decimal::from(80000));
     assert_eq!(value("IC"), rust_decimal::Decimal::ZERO);
+    let next = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    // Private use is 10% of the group's 24,000 annual charge.
+    assert_eq!(line(&next, &sub, "add_backs").as_deref(), Some("2400.00"));
     let pl = b.ok("GET", &format!("{group}/report?kind=pl&from=2026-01-01&to=2026-01-31"), None).await;
     assert_eq!(
         pl["totals"].as_array().unwrap().iter().find(|x| x["key"] == "net_profit").unwrap()["total"],
         "-2000.00"
     );
+}
+
+#[tokio::test]
+async fn group_asset_ebitda() {
+    let Some((mut b, _)) = owner("group-asset-interest").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    transfer_asset(&mut b, &parent, &sub, "100000000", ("120000000", "6000000"), 120, "0").await;
+    book_member(&mut b, &sub, "2026-01-01", "1010", "4000", "120000000").await;
+    book_member(&mut b, &sub, "2026-02-01", "7150", "1010", "40000000").await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    // 120m less 40m interest and 10m depreciation on group cost. 30% of EBITDA allows 36m.
+    assert_eq!(r["result"]["accounting_income"], "70000000.00", "{r}");
+    assert_eq!(r["result"]["interest"]["ebitda"], "120000000.00");
+    assert_eq!(r["result"]["interest"]["limit"], "36000000.00");
+    assert_eq!(r["result"]["interest"]["disallowed"], "4000000.00");
+    assert_eq!(r["result"]["tax"], "6626250.00");
 }
 
 async fn book_member(b: &mut Browser, id: &str, day: &str, debit: &str, credit: &str, amount: &str) {

@@ -543,9 +543,7 @@ impl Side<'_> {
     pub(crate) fn link(&self, p: &Posting) -> Option<(usize, bool)> {
         let id = p.source_id?;
         // The register shares the purchase id. Subsequent use and disposal are separate events.
-        if self.capital.contains_key(&id)
-            && matches!(p.source, "depreciation" | "impairment" | "partial_disposal" | "disposal")
-        {
+        if matches!(p.source, "depreciation" | "impairment" | "partial_disposal" | "disposal") {
             return None;
         }
         self.intercompany.get(&id).copied()
@@ -1094,7 +1092,8 @@ impl Eliminations {
             buyer.cost -= margin;
             for p in original.into_iter().map(ledger::flipped).chain(ledger::asset_postings(buyer, Basis::Accrual)) {
                 if p.date <= to {
-                    self.adjustments[j].push(Posting { source_id: None, ..p });
+                    // Keep the asset id for the buyer’s tax tags. Side::link excludes register activity.
+                    self.adjustments[j].push(p);
                 }
             }
         }

@@ -257,7 +257,9 @@ differences) gives the realised and unrealised amounts per currency with what ma
 employee claim differences included; unrealised amounts appear on accrual only. The general ledger shows each
 receivable, payable and payment line's amount in the document's currency (`fcy`). This includes post-cutover
 settlements of imported invoices and bills from the company's ledger rules date. The FX report includes
-realised differences on retention release invoices and on their credit notes under `retention_release`.
+realised differences on retention release invoices and on their credit notes under `retention_release`. On the cash
+basis it follows the cash books: a cheque counts on the day it clears, and retention releases and credit applied
+are left out except credit applied to an imported document.
 
 ## Fixed assets
 
@@ -738,7 +740,8 @@ hidden, ask a member with complete books to review.
 - Debit 3100 and credit a custom equity account named **Statutory reserve**, **Legal reserve**,
   **الاحتياطي القانوني** or **احتياطي قانوني**. The check counts that year's net journal transfers from 3100,
   including reversals. It shows the annual target and the balance to post.
-- When accumulated losses (3100 plus unclosed prior and current earnings) reach half of 3000, LLC managers
+- When accumulated losses (accounts classified as retained earnings, by default 3100 and
+  distributions on 3200, plus unclosed prior and current earnings) reach half of 3000, LLC managers
   must put dissolution to the general assembly. At three quarters, partners holding a quarter may request
   dissolution. For joint stock companies check issued capital. The board must call the assembly within 30 days
   of disclosure and convene it within 30 days of the call.
@@ -826,8 +829,8 @@ code) takes the default of its type and range only, never the role's:
 
 An income account of sub-type `interest` or an expense of `finance_cost` counts as interest for Corporate Tax too
 (`corporate_tax::is_interest`, with the roles and the profile's interest accounts), and an expense of `depreciation`
-in EBITDA (`Books::depreciation_codes`), so the return, its schedule and the statements read interest and
-depreciation alike. A change is kept in the accounting settings' history (`ledger_settings.subtypes`, sealed) and
+in EBITDA with the depreciation accounts of asset classes (`Books::depreciation_codes`), so the return, its schedule
+and the statements read interest and depreciation alike. A change is kept in the accounting settings' history (`ledger_settings.subtypes`, sealed) and
 audited (`ledger.account_classified`, the code only); an approved return keeps its snapshot.
 
 ### Cash flows
@@ -851,7 +854,7 @@ change in cash to the fils (`ledger::statements::flows`):
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease principal). A linked rent bill moves to cash flows on settlement, proportionately for instalments.
   VAT remains operating. Interest counts when paid against accrued charges, first on the linked lease or oldest
-  first for a direct liability payment (IFRS 16.50).
+  first for a direct liability payment (IFRS 16.50). Reversing the payment makes the interest it settled unpaid again.
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
   received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing;
   operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends
