@@ -161,7 +161,9 @@ pub(crate) async fn tax_recipients(
 ) -> AppResult<Vec<(Uuid, String)>> {
     Ok(sqlx::query_as(
         "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND (m.role IN ('owner','admin') OR ($2 AND m.role='accountant'))",
+         WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) \
+         AND (m.role IN ('owner','admin') OR ($2 AND m.role='accountant'))",
     )
     .bind(company)
     .bind(accountants)

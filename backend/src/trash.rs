@@ -334,6 +334,13 @@ pub async fn restore(
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    if kind == "customer" {
+        // The sanctions list may have changed while it was in the trash.
+        let data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM customers WHERE id = $1").bind(id).fetch_one(&mut *tx).await?;
+        let customer: CustomerData = open_doc(&ctx.dek, "customers", id, &data)?;
+        crate::sanctions::screen_customers(&mut tx, &ctx, &[(id, &customer)]).await?;
+    }
     tx.commit().await?;
     ctx.audit(&st.db, &format!("{kind}.restored"), json!({ "id": id })).await;
     Ok(StatusCode::NO_CONTENT)

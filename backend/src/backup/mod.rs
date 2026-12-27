@@ -55,6 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/backup/restore", post(start_restore))
         .route("/api/companies/{cid}/backup/jobs/{id}", get(job).delete(remove))
         .route("/api/companies/{cid}/backup/jobs/{id}/parts/{n}", get(download))
+        .route("/api/companies/{cid}/backup/jobs/{id}/parts/{n}/received", post(received))
         .route("/api/companies/{cid}/backup/jobs/{id}/chunks", post(upload))
         .route("/api/companies/{cid}/backup/jobs/{id}/run", post(run))
 }
@@ -538,8 +539,8 @@ async fn store_part(st: &AppState, job: Uuid, part: i32, path: &FsPath) -> AppRe
     Ok(size)
 }
 
-/// Streams one part; once it was sent completely its chunks are deleted. With the last part the backup is in
-/// someone's hands: only then the audit log says `data.exported` (what `setup::certification` looks for).
+/// Streams one part. It stays until its browser says it has all of it ([`received`]) or the job expires: the server
+/// cannot see whether the last bytes arrived.
 async fn download(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -547,11 +548,8 @@ async fn download(
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
     let j = load_job(&st, &ctx, id).await?;
-    let parts = j.info["parts"].as_array().cloned().unwrap_or_default();
-    let size = parts.iter().find(|p| p["n"] == n).and_then(|p| p["size"].as_u64());
-    let (Some(size), "export", "ready") = (size, j.kind.as_str(), j.status.as_str()) else {
-        return Err(AppError::not_found());
-    };
+    let size = part_size(&j, n)?;
+    let count = j.info["parts"].as_array().map_or(0, Vec::len) as u64;
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM backup_chunks WHERE job_id = $1 AND part = $2")
         .bind(id)
         .bind(n)
@@ -560,14 +558,14 @@ async fn download(
     if left == 0 {
         return Err(AppError::new(StatusCode::GONE, "part_downloaded", "This part was already downloaded"));
     }
-    let name = part_name(ctx.profile(&st.db).await?.display_name(), j.created_at.date(), n as u64, parts.len() as u64);
-    // Deleted with the last chunk (not after it: with a known length the server may never poll past it).
-    // A download that stops earlier leaves the part for another try until the job expires.
+    let name = part_name(ctx.profile(&st.db).await?.display_name(), j.created_at.date(), n as u64, count);
     let db = st.db.clone();
-    let stream = futures_util::stream::unfold(Some(0i64), move |seq| {
-        let (db, ctx) = (db.clone(), ctx.clone());
+    let stream = futures_util::stream::unfold(0i64, move |seq| {
+        let db = db.clone();
         async move {
-            let seq = seq?;
+            if seq >= left {
+                return None;
+            }
             let chunk: Result<Vec<u8>, sqlx::Error> =
                 sqlx::query_scalar("SELECT bytes FROM backup_chunks WHERE job_id = $1 AND part = $2 AND seq = $3")
                     .bind(id)
@@ -575,32 +573,10 @@ async fn download(
                     .bind(seq as i32)
                     .fetch_one(&db)
                     .await;
-            let bytes = match chunk {
-                Ok(bytes) => bytes,
-                Err(e) => return Some((Err(std::io::Error::other(e)), None)),
-            };
-            if seq + 1 < left {
-                return Some((Ok(Bytes::from(bytes)), Some(seq + 1)));
-            }
-            let _ = sqlx::query("DELETE FROM backup_chunks WHERE job_id = $1 AND part = $2")
-                .bind(id)
-                .bind(n)
-                .execute(&db)
-                .await;
-            let complete: Result<bool, sqlx::Error> = sqlx::query_scalar(
-                "UPDATE backup_jobs SET info = jsonb_set(info, '{parts}', \
-                 (SELECT jsonb_agg(CASE WHEN p->>'n' = $2::text THEN p || '{\"downloaded\": true}' ELSE p END) \
-                  FROM jsonb_array_elements(info->'parts') p)) WHERE id = $1 \
-                 RETURNING NOT info->'parts' @> '[{\"downloaded\": false}]'",
-            )
-            .bind(id)
-            .bind(n)
-            .fetch_one(&db)
-            .await;
-            if complete.is_ok_and(|done| done) {
-                ctx.audit(&db, "data.exported", json!({ "format": "full", "job": id })).await;
-            }
-            Some((Ok(Bytes::from(bytes)), None))
+            Some(match chunk {
+                Ok(bytes) => (Ok(Bytes::from(bytes)), seq + 1),
+                Err(e) => (Err(std::io::Error::other(e)), left),
+            })
         }
     });
     Ok((
@@ -613,6 +589,54 @@ async fn download(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+/// The size of part `n` of a finished export.
+fn part_size(j: &Job, n: i32) -> AppResult<u64> {
+    let size = j.info["parts"].as_array().into_iter().flatten().find(|p| p["n"] == n).and_then(|p| p["size"].as_u64());
+    match (size, j.kind.as_str(), j.status.as_str()) {
+        (Some(size), "export", "ready") => Ok(size),
+        _ => Err(AppError::not_found()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReceivedIn {
+    /// The bytes that arrived: the whole part, or it is downloaded again.
+    size: u64,
+}
+
+/// The member has the whole part: it is deleted here. With the last one the backup is in someone's hands: only then the
+/// audit log says `data.exported`, once (what `setup::certification` looks for). Said again, it changes nothing.
+async fn received(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, n)): Path<(Uuid, Uuid, i32)>,
+    Input(req): Input<ReceivedIn>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    if req.size != part_size(&load_job(&st, &ctx, id).await?, n)? {
+        return Err(AppError::field("size", "invalid"));
+    }
+    let mut tx = st.db.begin().await?;
+    let complete: Option<bool> = sqlx::query_scalar(
+        "UPDATE backup_jobs SET info = jsonb_set(info, '{parts}', \
+         (SELECT jsonb_agg(CASE WHEN p->>'n' = $2::text THEN p || '{\"downloaded\": true}' ELSE p END) \
+          FROM jsonb_array_elements(info->'parts') p)) \
+         WHERE id = $1 AND info->'parts' @> jsonb_build_array(jsonb_build_object('n', $2, 'downloaded', false)) \
+         RETURNING NOT info->'parts' @> '[{\"downloaded\": false}]'",
+    )
+    .bind(id)
+    .bind(n)
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM backup_chunks WHERE job_id = $1 AND part = $2").bind(id).bind(n).execute(&mut *tx).await?;
+    if complete == Some(true) {
+        ctx.audit_tx(&mut tx, "data.exported", json!({ "format": "full", "job": id })).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

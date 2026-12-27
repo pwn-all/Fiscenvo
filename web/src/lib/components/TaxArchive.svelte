@@ -3,6 +3,7 @@
 	// archive"), and how the configuration stands against the FTA's software requirements.
 	import { onMount } from 'svelte';
 	import { get } from '#lib/api.ts';
+	import { ARCHIVE_YEARS } from '#lib/files.ts';
 	import { isAdmin, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import Icon from './Icon.svelte';
@@ -26,7 +27,7 @@
 	<div class="row between wrap">
 		<div class="stack tight grow">
 			<h2>{t('arc.title')}</h2>
-			<p class="small muted">{t('arc.hint', { years: archive?.retention_years ?? 5 })}</p>
+			<p class="small muted">{t('arc.hint', { years: archive?.retention_years ?? ARCHIVE_YEARS })}</p>
 		</div>
 		{#if archive}<a class="btn" href="/c/{cid}/files?folder={archive.folder_id}"><Icon name="folder" size={18} />{t('arc.open_files')}</a>{/if}
 	</div>

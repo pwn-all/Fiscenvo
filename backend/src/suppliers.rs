@@ -545,9 +545,9 @@ async fn create(
         .bind(seal_doc(&ctx.dek, "suppliers", id, &data))
         .fetch_one(&mut *tx)
         .await?;
+        crate::sanctions::screen_supplier(&mut tx, &ctx, id, &data.name).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.created", json!({ "supplier_id": id, "bank_details": data.iban.is_some() })).await;
-        crate::sanctions::screen(&st, &ctx, "supplier", id, &data.name, None).await?;
         crate::rules::emit(&st, ctx.id, "supplier", id, "created", &[], &[]).await;
         Ok((StatusCode::CREATED, Json(Profile { id, data, created_at, updated_at }.to_json())).into_response())
     }
@@ -605,6 +605,7 @@ async fn update(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(AppError::not_found)?;
+        crate::sanctions::screen_supplier(&mut tx, &ctx, id, &data.name).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
         if bank_changed {
@@ -616,7 +617,6 @@ async fn update(
     .await;
     lease.release().await;
     let (fields, p) = done?;
-    crate::sanctions::screen(&st, &ctx, "supplier", id, &p.data.name, None).await?;
     crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
     Ok(Json(p.to_json()))
 }

@@ -2062,7 +2062,8 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     for r in rows {
         let (company, n): (Uuid, i64) = (r.get("company_id"), r.get("n"));
         let to: Vec<String> = sqlx::query_scalar(
-            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.valid_until IS NULL OR m.valid_until > now()) AND m.role IN ('owner', 'admin')",
         )
         .bind(company)
         .fetch_all(&st.db)

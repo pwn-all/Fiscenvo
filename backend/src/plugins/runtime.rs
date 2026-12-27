@@ -735,7 +735,7 @@ async fn notify(h: &Host, arg: &Value) -> AppResult<Value> {
     h.st.guard.hit(&format!("plugin-notify:{}", h.install), 10, 3600).await?;
     let to: Vec<String> = sqlx::query_scalar(
         "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+         WHERE m.company_id = $1 AND (m.valid_until IS NULL OR m.valid_until > now()) AND m.role IN ('owner', 'admin')",
     )
     .bind(h.ctx.id)
     .fetch_all(&h.st.db)

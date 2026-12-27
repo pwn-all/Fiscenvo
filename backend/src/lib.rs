@@ -622,6 +622,36 @@ mod tests {
         }
     }
 
+    /// Whoever reads members' addresses writes to them: a membership past its last day is no longer one, also in the hour
+    /// before housekeeping deletes it.
+    #[test]
+    fn members_addresses_are_read_of_current_members_only() {
+        let mut files = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for join in ["memberships m JOIN users u ON", "users u JOIN memberships m ON"] {
+                for (at, _) in text.match_indices(join) {
+                    let start = text[..at].rfind("sqlx::query").unwrap_or(at);
+                    let end = at + text[at..].find(".bind(").unwrap_or(text.len() - at);
+                    let query = &text[start..end];
+                    assert!(
+                        !query.contains("u.email") || query.contains("m.valid_until > now()"),
+                        "{}:{}: addresses of ended memberships",
+                        p.display(),
+                        text[..at].lines().count()
+                    );
+                }
+            }
+        }
+    }
+
     /// A lease only dropped is released in the background, so a request right after could still find it held (B166):
     /// every holder awaits `release` or runs under `with_lease`, so no lease is bound to an unused name.
     #[test]

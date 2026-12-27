@@ -318,7 +318,7 @@ Judgement calls, documented here and in the folder form:
 - The law counts from the end of the relevant tax period. Files uses the end of the calendar year in
   the UAE (UTC+4) of the most recent upload, including a signed copy. This protects the entire version
   history, even on a file created years earlier. Editing the document date has no effect.
-  If the relevant tax period ends later, select a longer retention to cover it.
+  If the relevant tax period ends later, select a longer retention to cover it. The tax archive does this by itself.
 - Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.
 - An audit or a dispute extends the periods; raise the folder's years for as long as it lasts.
 
@@ -330,8 +330,10 @@ Files (FTA Requirements Document 3.1.3): one folder per period (`VAT 2026-01-01 
 is kept with its return), the return's sealed files, the filled EmaraTax offline template
 (each time one is made: [TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)) and the audit trail export. The folder
 is for current owners and admins with Tax access. It keeps records through at least seven years after the end
-of the UAE calendar year of the newest version (`409 retention` on deletion): the same books, bank and salary files
-support the Corporate Tax return (Federal Decree-Law No. 47 of 2022, Art. 56(1)). Extend it for real estate.
+of the UAE calendar year of the newest version, or seven years after the end of the Corporate Tax period that version
+falls in when that is later (`409 retention` on deletion): the same books, bank and salary files support the Corporate
+Tax return (Federal Decree-Law No. 47 of 2022, Art. 56(1)). A file of 10 October 2026 is kept until 31 December 2033,
+or until 30 June 2034 when the financial year ends in June. Extend it for real estate.
 Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
 like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
 
@@ -378,7 +380,7 @@ uploads and acceptances still waiting for a member's visit are not.
 | Tool | Access | What it does |
 | ---- | ------ | ------------ |
 | `find_documents` | read, viewer | Search by words, tag, linked record (`linked_kind`, `linked_id`) and dates; up to 50 files with their folder, tags, date, links and an app link |
-| `link_document` | write, accountant | Link a file to a record (`file_id`, `kind`, `record_id`) |
+| `link_document` | write, accountant | Link a file to a record (`file_id`, `kind`, `record_id`); refused at 20 links, or when the file left the member's reach meanwhile |
 | `request_document` | critical, accountant | Ask a member (`member_email`), a contact (`customer_id`) or anyone (`name`, `email`) for a document by `due_date`, into `folder_id`; emails the link when an address is known |
 
 ## API

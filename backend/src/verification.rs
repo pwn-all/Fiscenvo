@@ -304,6 +304,7 @@ pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     }
     let to: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) \
          AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'purchases' IS DISTINCT FROM 'none')",
     )
     .bind(ctx.id)

@@ -914,7 +914,8 @@ pub(crate) async fn insert_customers(
             .await?;
     }
     let _ = st;
-    Ok(())
+    let rows: Vec<(Uuid, &CustomerData)> = rows.iter().map(|(id, d)| (*id, d)).collect();
+    crate::sanctions::screen_customers(tx, ctx, &rows).await
 }
 
 /// Rows are (data, date, approval): `approval` NULL means the expense is in the books.

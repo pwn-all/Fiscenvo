@@ -567,7 +567,8 @@ pub async fn create_request(st: &AppState, ctx: &CompanyCtx, req: RequestIn) -> 
     let mut asked = req.links.clone();
     let (name, email) = if let Some(m) = req.member_id {
         let r = sqlx::query(
-            "SELECT u.name, u.email FROM users u JOIN memberships m ON m.user_id = u.id WHERE m.company_id = $1 AND u.id = $2",
+            "SELECT u.name, u.email FROM users u JOIN memberships m ON m.user_id = u.id WHERE m.company_id = $1 \
+             AND (m.valid_until IS NULL OR m.valid_until > now()) AND u.id = $2",
         )
         .bind(ctx.id)
         .bind(m)

@@ -737,14 +737,22 @@ pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult
             }
         }
     }
-    let filings = sqlx::query("SELECT kind, period_start, data FROM filings WHERE company_id = $1")
-        .bind(cid)
-        .fetch_all(&mut *tx)
-        .await?;
-    for r in filings {
-        let (kind, start): (String, time::Date) = (r.get("kind"), r.get("period_start"));
+    // The returns too, one at a time: they have no id to batch by.
+    let filings: Vec<(String, time::Date)> =
+        sqlx::query_as("SELECT kind, period_start FROM filings WHERE company_id = $1")
+            .bind(cid)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (kind, start) in filings {
         let aad = crate::filings::aad_for(cid, &kind, start);
-        let data = reencrypt(old, &new, &aad, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
+                .bind(cid)
+                .bind(&kind)
+                .bind(start)
+                .fetch_one(&mut *tx)
+                .await?;
+        let data = reencrypt(old, &new, &aad, &sealed)?;
         sqlx::query("UPDATE filings SET data = $4 WHERE company_id = $1 AND kind = $2 AND period_start = $3")
             .bind(cid)
             .bind(&kind)

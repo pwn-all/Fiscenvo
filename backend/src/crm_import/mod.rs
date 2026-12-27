@@ -638,7 +638,8 @@ struct Member {
 async fn members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Member>> {
     let rows = sqlx::query(
         "SELECT u.id, u.name, u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role NOT IN ('employee', 'cashier') ORDER BY u.name",
+         WHERE m.company_id = $1 AND (m.valid_until IS NULL OR m.valid_until > now()) \
+         AND m.role NOT IN ('employee', 'cashier') ORDER BY u.name",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)

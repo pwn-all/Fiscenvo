@@ -405,7 +405,7 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
             created.push(nid);
         }
     }
-    crate::files::check_folder_copy(&mut tx, to, &created).await?;
+    crate::files::finish_folder_copy(&mut tx, to, &created).await?;
     tx.commit().await?;
     Ok(())
 }

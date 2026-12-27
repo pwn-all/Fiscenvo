@@ -176,6 +176,51 @@ async fn suppliers_portal_and_payments() {
         }
         assert_eq!(delivered(), 1);
     }
+    // Refused for another admin, whose last day passes before the next run (the membership's row is still there): the
+    // reminder is done without them.
+    let gone_email = format!("gone-{run}@falcon.ae");
+    let invite = json!({ "email": gone_email, "role": "admin" });
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(invite)).await;
+    let mut gone = Browser::new(&app);
+    gone.register("Huda", &gone_email, pw).await;
+    verify_email(&mut gone, &inbox, &gone_email).await;
+    gone.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (refusing, partly) = common::smtp_rejecting(Some(gone_email.clone())).await;
+    let mut cfg = test_config(std::env::var("DATABASE_URL_TEST").unwrap());
+    cfg.smtp_url = Some(refusing);
+    early.app = fiscenvo::app(AppState::new(db.clone(), cfg));
+    let s = ceo
+        .ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Late Trading", "address":profile["address"]})))
+        .await;
+    let late = s["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/suppliers/{late}/checks"), Some(check(-340, true))).await;
+    assert_eq!(early.ok("POST", &format!("{base}/automation/run"), None).await["supplier_check_reminders"], 0);
+    let ended = "FROM users u WHERE u.id = m.user_id AND m.company_id = $1::uuid AND u.email = $2";
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE memberships m SET valid_until = now() - interval '1 second' {ended}"
+    )))
+    .bind(&cid)
+    .bind(&gone_email)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["supplier_check_reminders"], 1);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let named = |inbox: &common::Inbox, to: &str| {
+        let about = format!("/suppliers/{late}");
+        inbox.lock().unwrap().iter().filter(|m| m.contains(to) && common::decode_mail(m).contains(&about)).count()
+    };
+    assert_eq!((named(&partly, &ceo_email), named(&partly, &adm_email)), (1, 1));
+    assert_eq!(named(&inbox, &gone_email), 0, "nothing to someone whose access has ended");
+    sqlx::query(
+        "DELETE FROM memberships m USING users u WHERE u.id = m.user_id AND m.company_id = $1::uuid AND u.email = $2",
+    )
+    .bind(&cid)
+    .bind(&gone_email)
+    .execute(&db)
+    .await
+    .unwrap();
+    ceo.ok("DELETE", &format!("{base}/suppliers/{late}"), None).await;
     ceo.ok("DELETE", &format!("{base}/suppliers/{supplier}"), None).await;
     assert_eq!(due(&ceo.ok("GET", &notices, None).await), 0);
     // Automation rules hear of acknowledged orders and of approved or sent payment batches, each once.

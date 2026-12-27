@@ -549,7 +549,7 @@ async fn repair_schedules(st: &AppState, company: Option<Uuid>) -> AppResult<()>
 }
 
 /// Runs due jobs (of one company, or all; at most 20 claimed a round); returns how many ran, not those
-/// deferred behind a busy install. Safe on every instance at once.
+/// deferred behind a busy install. A paused company's wait until it is resumed. Safe on every instance at once.
 pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
     if st.cfg.plugins.key.is_none() {
         return Ok(0);
@@ -562,6 +562,7 @@ pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
         let Some(r) = sqlx::query(
             "UPDATE plugin_jobs j SET state = 'running', lease_until = now() + interval '2 minutes', attempts = j.attempts + 1 \
              WHERE j.id = (SELECT id FROM plugin_jobs WHERE ($1::uuid IS NULL OR company_id = $1) \
+                           AND company_id NOT IN (SELECT id FROM companies WHERE automation_paused) \
                            AND ((state = 'pending' AND run_at <= now()) OR (state = 'running' AND lease_until < now())) \
                            ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
              RETURNING j.id, j.install_id, j.company_id, j.kind, j.name, j.data::text AS data, j.payload, j.attempts",

@@ -3499,6 +3499,39 @@ async fn archived_evidence_cannot_be_moved_to_an_unmanaged_folder() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
 }
 
+/// What the archive holds supports the Corporate Tax return, kept seven years after its Tax Period ends (Decree-Law
+/// 47/2022 Art. 56(1)): evidence of 10 October 2026 until 30 June 2034 when the year ends in June, and until 31 December
+/// 2033 when it is the calendar year. A folder of the company's own counts calendar years only.
+#[tokio::test]
+async fn archived_evidence_is_kept_seven_years_after_its_tax_period() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let evidence = id(&archive["periods"][0]["files"][0]);
+    let folder = json!({ "name": "Own", "retention_years": 7 });
+    let folder = b.ok("POST", &format!("{base}/files/folders"), Some(folder)).await;
+    let own = json!({ "filename": "own.csv", "file": "data:text/csv;base64,YSxiCjEsMgo=", "folder_id": folder["id"] });
+    let own = id(&b.ok("POST", &format!("{base}/files"), Some(own)).await);
+    for sql in [
+        "UPDATE files SET created_at = '2026-10-10 08:00+04' WHERE id = ANY($1::uuid[])",
+        "UPDATE file_versions SET created_at = '2026-10-10 08:00+04' WHERE file_id = ANY($1::uuid[])",
+    ] {
+        sqlx::query(sql).bind(vec![evidence.clone(), own.clone()]).execute(&db).await.unwrap();
+    }
+    for (year_end, until) in [(6, "2034-06-30"), (12, "2033-12-31")] {
+        sqlx::query("UPDATE companies SET ct_year_end_month = $2 WHERE id = $1::uuid")
+            .bind(base.rsplit('/').next().unwrap())
+            .bind(year_end)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(b.ok("GET", &format!("{base}/files/{evidence}"), None).await["keep_until"], until);
+        assert_eq!(b.ok("GET", &format!("{base}/files/{own}"), None).await["keep_until"], "2033-12-31");
+    }
+}
+
 /// Filing a VAT return keeps its audit file, seal, return files and audit trail in a retained folder.
 /// The period-close checklist verifies what's open and archives the closed days.
 #[tokio::test]

@@ -3089,7 +3089,7 @@ async fn run_journal(
 async fn credit_blocked(st: &AppState, ctx: &CompanyCtx, name: &str, rid: Uuid, date: Date) {
     let to: Vec<String> = match sqlx::query_scalar(
         "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+         WHERE m.company_id = $1 AND (m.valid_until IS NULL OR m.valid_until > now()) AND m.role IN ('owner', 'admin')",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)

@@ -1161,7 +1161,9 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
         audit(&st.db, Some(*cid), Some(user), "user.password_reset", json!({}), &meta.ip).await;
         let admins: Vec<String> = sqlx::query_scalar(
             "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-             WHERE m.company_id = $1 AND m.role IN ('owner', 'admin') AND m.wrapped_dek IS NOT NULL",
+             WHERE m.company_id = $1 \
+             AND (m.valid_until IS NULL OR m.valid_until > now()) \
+             AND m.role IN ('owner', 'admin') AND m.wrapped_dek IS NOT NULL",
         )
         .bind(cid)
         .fetch_all(&st.db)

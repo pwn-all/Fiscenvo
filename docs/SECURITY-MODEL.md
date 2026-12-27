@@ -74,7 +74,7 @@ flowchart TD
 | **An authenticated request** | The cookie's session key decrypts the user secret; it opens the member's sealed DEK; the DEK decrypts the records the request touches. Keys are zeroised when dropped. |
 | **A member is invited** | The DEK is encrypted with a key derived from a random 256-bit token. Only `SHA-256(token)` is stored. The token travels in the link's URL fragment (`/invite#token`), so it never appears in server logs or `Referer` headers. It is single-use and expires after 7 days. Accepting requires being signed in with the invited email address. |
 | **A member is revoked** | Their sealed DEK is deleted **and the company key is rotated in the same transaction**: a new DEK re-encrypts every record, is sealed to the remaining members and the recovery key, and pending invitations are dropped. A copy of the old DEK, for example from an old backup, no longer matches current data. |
-| **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version (`CompanyCtx::begin`; a test over the source refuses a sealed value written outside it); rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. Rotation reads at most 8 MB of records, or one file, at a time. |
+| **Key rotation races** | Writers lock the company row `FOR KEY SHARE` and verify the key version (`CompanyCtx::begin`; a test over the source refuses a sealed value written outside it); rotation locks it `FOR UPDATE`. A request that unwrapped the old key gets `409 key_rotated` and retries. Rotation reads at most 8 MB of records, or one file or tax return, at a time. |
 | **Password change** | The user secret and TOTP secret are re-encrypted under the new KEK; other sessions are revoked. The old password's verifier moves to the password history (see [Passwords](#passwords)). It also clears a change an owner or admin required. |
 | **Forgotten password** | The owner uses the company recovery key **and a code emailed to the account**: a new password and key pair are created, and the recovered companies are re-sealed. Every other membership of that user is marked *waiting for re-grant* until an owner or admin of that company re-grants it. The old TOTP and passkeys are removed, so the new session must enrol a new factor first. |
 
@@ -107,7 +107,8 @@ for a member they manage while it lasts (`PUT /members/:uid/until`, audited `mem
 owners and admins; an auditor's is never lifted). The first request after it
 finds the membership ended (`403 membership_expired`) and ends it as a revocation does: the membership row, the
 member's tokens' grants to the company and their employee link go, and hourly housekeeping does the same for
-memberships no request touched (`team::expire`, audited as `member.expired`). The server holds no company key, so
+memberships no request touched (`team::expire`, audited as `member.expired`). Until then the app already writes no
+email to them: every reminder, alert and approval request reads the addresses of current members at each try. The server holds no company key, so
 the key rotates at the next owner's or admin's visit (`companies.rotate_requested`, `POST /automation/run` answers
 `{rotated: true}`), as after a replaced server key. An **auditor** is an accountant invited with `auditor: true`
 (an end date is required): every area their role reaches is capped at view whatever is stored for them
