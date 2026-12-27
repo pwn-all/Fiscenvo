@@ -114,6 +114,8 @@ Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools
   a company that was not granted is refused. It returns the result as text JSON plus
   `structuredContent`; failures come back as `isError: true` results. Write and critical calls are
   audited as `mcp.tool`.
+- A client that lost the answer of a call sends the same message again with the same `Idempotency-Key` header: the tool
+  runs once ([API.md](API.md#repeating-a-request-safely)).
 - The in-app assistant and MCP tools act in one company per call; no tool reads across companies
   (group consolidation is not offered to AI).
 - For `apply_credit_note`, omit `amount` to apply the available credit up to the open balance.

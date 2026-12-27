@@ -12908,4 +12908,8 @@ export const es: Record<string, string> = {
   "v.not_a_statement": "Es un PDF, un libro de Excel, una imagen u otro archivo, no un extracto. Descargue el extracto de su banco en CSV, MT940, CAMT.053, OFX o QIF.",
   "err.same_person": "En esta nómina hay dos empleados con el mismo número de tarjeta laboral o Emirates ID en los mismos días: se pagaría dos veces a la misma persona. Indique una fecha de baja en el registro sobrante o elimínelo y vuelva a crear la nómina.",
   "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",
+  "err.answer_lost": "La respuesta del servidor se perdió, así que es posible que esto ya esté guardado. Puede guardar de nuevo sin riesgo: nunca se hace dos veces.",
+  "err.request_running": "El servidor todavía está trabajando en esto. Vuelva a intentarlo en un momento para obtener el resultado.",
+  "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
+  "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
 };

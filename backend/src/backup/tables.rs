@@ -223,6 +223,7 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("webauthn_challenges", "accounts"),
     ("rate_limits", "server state"),
     ("seen_signatures", "server state"),
+    ("idempotency_keys", "server state: answers of the last 24 hours, readable only with the key the client sent"),
     ("job_leases", "server state"),
     ("server_keys", "server state: the key that seals exported VAT return files"),
     ("oauth_clients", "OAuth clients of the server"),

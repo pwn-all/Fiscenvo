@@ -69,6 +69,7 @@ const GENERIC = ['conflict', 'bad_request', 'payment_error', 'payment_refused', 
 
 export function errorText(e: unknown): string {
 	if (e instanceof ApiError) {
+		if (e.error === 'network' && e.data.lost) return t('err.answer_lost');
 		const msg = tc('err', e.error);
 		if (msg === e.error || (GENERIC.includes(e.error) && e.message)) return e.message || t('err.unknown');
 		return msg;

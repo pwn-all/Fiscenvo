@@ -1509,8 +1509,9 @@ fn abilities(role: Role, autonomy: &str) -> &'static str {
     }
 }
 
+/// What a turn did so far: kept also when the provider fails in the middle of it.
+#[derive(Default)]
 struct Outcome {
-    text: String,
     actions: Vec<ChatAction>,
     pending: Vec<PendingAction>,
     tools_used: Vec<String>,
@@ -1523,7 +1524,8 @@ async fn run(
     history: &[ChatMessage],
     message: &str,
     autonomy: &str,
-) -> AppResult<Outcome> {
+    Outcome { actions, pending, tools_used: used }: &mut Outcome,
+) -> AppResult<String> {
     let system = system_prompt(st, ctx, autonomy).await?;
     let tools = available(ctx, autonomy);
     let plugin_tools = crate::plugins::ai_tools(st, ctx).await;
@@ -1533,9 +1535,6 @@ async fn run(
         .map(|t| (t.name.to_string(), t.description.to_string(), (t.schema)()))
         .chain(plugin_tools.iter().map(|p| (p.name.clone(), p.description.clone(), p.schema.clone())))
         .collect();
-    let mut actions = Vec::new();
-    let mut pending = Vec::new();
-    let mut used = Vec::new();
     let mut repeats = Repeats::default();
     // Earlier turns are replayed as plain text; tool internals stay within the turn that produced them.
     let mut turns: Vec<(String, String)> = history
@@ -1570,7 +1569,7 @@ async fn run(
         let mut messages: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
             if let Some(text) = repeats.stuck() {
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             let body = json!({ "max_tokens": 8000, "system": system, "tools": tool_defs, "messages": messages });
             let v = ai::anthropic_post(st, settings, body, "medium").await?;
@@ -1593,12 +1592,7 @@ async fn run(
                     messages.push(json!({ "role": "user", "content": results }));
                 }
                 Some("refusal") => {
-                    return Ok(Outcome {
-                        text: "I can't help with that request.".into(),
-                        actions,
-                        pending,
-                        tools_used: used,
-                    });
+                    return Ok("I can't help with that request.".into());
                 }
                 _ => {
                     let text = content
@@ -1609,7 +1603,7 @@ async fn run(
                         .filter_map(|b| b["text"].as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    return Ok(Outcome { text, actions, pending, tools_used: used });
+                    return Ok(text);
                 }
             }
         }
@@ -1622,7 +1616,7 @@ async fn run(
         let (key, model) = (settings.api_key.as_deref().unwrap_or_default(), settings.model());
         for _ in 0..MAX_STEPS {
             if let Some(text) = repeats.stuck() {
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             let mut body = json!({
                 "systemInstruction": { "parts": [{ "text": system }] },
@@ -1646,7 +1640,7 @@ async fn run(
                     None | Some("STOP" | "MAX_TOKENS") => google_answer(&content),
                     Some(_) => "I can't help with that request.".into(),
                 };
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             // The model turn goes back unchanged: Gemini 3+ requires its thought signatures.
             contents.push(content);
@@ -1672,7 +1666,7 @@ async fn run(
         let mut input: Vec<Value> = turns.iter().map(|(r, t)| json!({ "role": r, "content": t })).collect();
         for _ in 0..MAX_STEPS {
             if let Some(text) = repeats.stuck() {
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             let body = json!({ "instructions": system, "input": input, "tools": tool_defs,
                                "include": ["reasoning.encrypted_content"] });
@@ -1683,7 +1677,7 @@ async fn run(
                 let text = format!(
                     "The AI provider stopped before finishing ({why}). Please try again or narrow the request down."
                 );
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             let output = v["output"].as_array().cloned().unwrap_or_default();
             let calls: Vec<Value> = output.iter().filter(|o| o["type"] == "function_call").cloned().collect();
@@ -1698,7 +1692,7 @@ async fn run(
                     .join("\n");
                 let text =
                     if text.trim().is_empty() { "I have no answer to that. Please rephrase.".into() } else { text };
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             // Reasoning and calls go back unchanged (stateless: nothing is stored at OpenAI).
             input.extend(output);
@@ -1727,7 +1721,7 @@ async fn run(
         messages.extend(turns.iter().map(|(r, t)| json!({ "role": r, "content": t })));
         for _ in 0..MAX_STEPS {
             if let Some(text) = repeats.stuck() {
-                return Ok(Outcome { text, actions, pending, tools_used: used });
+                return Ok(text);
             }
             let mut body = json!({ "messages": messages, "tools": tool_defs });
             if settings.provider == "xai" {
@@ -1739,14 +1733,9 @@ async fn run(
             let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
             if calls.is_empty() {
                 if let Some(refusal) = msg["refusal"].as_str() {
-                    return Ok(Outcome { text: refusal.into(), actions, pending, tools_used: used });
+                    return Ok(refusal.into());
                 }
-                return Ok(Outcome {
-                    text: msg["content"].as_str().unwrap_or_default().into(),
-                    actions,
-                    pending,
-                    tools_used: used,
-                });
+                return Ok(msg["content"].as_str().unwrap_or_default().into());
             }
             messages.push(msg);
             for call in calls {
@@ -1762,12 +1751,7 @@ async fn run(
             }
         }
     }
-    Ok(Outcome {
-        text: "I stopped after several steps. Please narrow the request down.".into(),
-        actions,
-        pending,
-        tools_used: used,
-    })
+    Ok("I stopped after several steps. Please narrow the request down.".into())
 }
 
 /// A tool as a Gemini function declaration (JSON Schema parameters).
@@ -1859,8 +1843,67 @@ async fn read(
     Ok(Json(chat_out(id, &d, created, updated)))
 }
 
-/// Validates the message, runs the agent and appends both turns to `data`.
-async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message: String) -> AppResult<()> {
+const INTERRUPTED: &str = "The AI provider stopped answering after these steps. What is shown below was done or prepared: \
+check it before you ask for the rest.\n\
+توقف مزوّد الذكاء الاصطناعي عن الرد بعد هذه الخطوات. ما يظهر أدناه نُفّذ أو أُعدّ: تحقّق منه قبل أن تطلب الباقي.";
+
+/// Runs the agent on `message` after `history`: the assistant's turn. An error of the provider after something was done
+/// or prepared ends the turn with that instead of losing it.
+async fn answer(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    settings: &AiSettings,
+    history: &[ChatMessage],
+    message: &str,
+) -> AppResult<ChatMessage> {
+    let mut autonomy = autonomy(st, ctx).await?;
+    // Outside the app (a token session: only messengers reach the chat that way) a person always
+    // confirms critical actions, whatever the company setting.
+    if ctx.auth.token.is_some() && autonomy == "auto" {
+        autonomy = "ask".into();
+    }
+    let mut did = Outcome::default();
+    let text = match run(st, ctx, settings, history, message, &autonomy, &mut did).await {
+        Ok(text) => text,
+        Err(e) => {
+            // A plugin's tool may have written something and leaves no card of its own.
+            let plugins = did.tools_used.iter().filter(|name| name.starts_with("plugin_"));
+            did.actions.extend(plugins.map(|name| ChatAction {
+                tool: name.clone(),
+                ok: true,
+                summary: format!("{name} was called"),
+                link: None,
+            }));
+            if did.actions.is_empty() && did.pending.is_empty() {
+                return Err(e);
+            }
+            tracing::warn!("assistant interrupted by its provider after {} tool call(s)", did.tools_used.len());
+            INTERRUPTED.into()
+        }
+    };
+    ctx.audit(
+        &st.db,
+        "ai.agent",
+        json!({ "provider": settings.provider, "model": settings.model(), "tools": did.tools_used }),
+    )
+    .await;
+    Ok(ChatMessage {
+        role: "assistant".into(),
+        text,
+        at: rfc3339(OffsetDateTime::now_utc()),
+        actions: did.actions,
+        pending: did.pending,
+    })
+}
+
+/// One user message: in chat `id`, or in a new chat when `None`. Saves it, runs the agent and saves the answer.
+/// The in-app chat and the messengers both come through here.
+pub(crate) async fn say(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    message: String,
+) -> AppResult<(Uuid, ChatData, OffsetDateTime, OffsetDateTime)> {
     let message = message.trim().to_string();
     if message.is_empty() {
         return Err(AppError::field("message", "required"));
@@ -1872,91 +1915,94 @@ async fn converse(st: &AppState, ctx: &CompanyCtx, data: &mut ChatData, message:
     if !settings.enabled() {
         return Err(AppError::conflict("ai_not_configured", "Enable an AI provider in Settings → AI assistant"));
     }
+    let history = match id {
+        Some(id) => load(st, ctx, id).await?.0.messages,
+        None => vec![],
+    };
     st.guard.hit(&format!("agent:{}", ctx.auth.user_id), 60, 3600).await?;
-    let mut autonomy = autonomy(st, ctx).await?;
-    // Outside the app (a token session: only messengers reach the chat that way) a person always
-    // confirms critical actions, whatever the company setting.
-    if ctx.auth.token.is_some() && autonomy == "auto" {
-        autonomy = "ask".into();
+    let asked = ChatMessage {
+        role: "user".into(),
+        text: message.clone(),
+        at: rfc3339(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    // Saved before the provider is asked: a server that stops in the middle leaves what was asked for.
+    let new = id.is_none();
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let id = Uuid::now_v7();
+            let mut tx = ctx.begin(&st.db).await?;
+            sqlx::query("INSERT INTO chats (id, company_id, user_id, data) VALUES ($1, $2, $3, $4)")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(ctx.auth.user_id)
+                .bind(seal_doc(&ctx.dek, "chats", id, &ChatData::default()))
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            id
+        }
+    };
+    change(st, ctx, id, |chat| {
+        if chat.title.is_empty() {
+            chat.title = message.chars().take(60).collect();
+        }
+        chat.provider = settings.provider.clone();
+        chat.model = settings.model();
+        chat.messages.push(asked.clone());
+    })
+    .await?;
+    match answer(st, ctx, &settings, &history, &message).await {
+        Ok(turn) => {
+            let (chat, created, updated) = change(st, ctx, id, |chat| chat.messages.push(turn)).await?;
+            Ok((id, chat, created, updated))
+        }
+        // Nothing was done, and the app offers the message again: it is taken back.
+        Err(e) => {
+            let undone = if new {
+                sqlx::query("DELETE FROM chats WHERE id = $1 AND company_id = $2")
+                    .bind(id)
+                    .bind(ctx.id)
+                    .execute(&st.db)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from)
+            } else {
+                let same = |m: &ChatMessage| m.role == "user" && m.at == asked.at && m.text == asked.text;
+                change(st, ctx, id, |chat| chat.messages.retain(|m| !same(m))).await.map(drop)
+            };
+            if let Err(e) = undone {
+                tracing::warn!("unanswered chat message not taken back: {e:?}");
+            }
+            Err(e)
+        }
     }
-    let outcome = run(st, ctx, &settings, &data.messages, &message, &autonomy).await?;
-    let now = rfc3339(OffsetDateTime::now_utc());
-    if data.title.is_empty() {
-        data.title = message.chars().take(60).collect();
-    }
-    data.provider = settings.provider.clone();
-    data.model = settings.model();
-    data.messages.push(ChatMessage { role: "user".into(), text: message, at: now.clone(), ..Default::default() });
-    data.messages.push(ChatMessage {
-        role: "assistant".into(),
-        text: outcome.text,
-        at: now,
-        actions: outcome.actions,
-        pending: outcome.pending,
-    });
-    ctx.audit(
-        &st.db,
-        "ai.agent",
-        json!({ "provider": data.provider, "model": data.model, "tools": outcome.tools_used }),
-    )
-    .await;
-    Ok(())
 }
 
-/// One user message: in chat `id`, or in a new chat when `None`. Runs the agent and saves both turns.
-/// The in-app chat and the messengers both come through here.
-pub(crate) async fn say(
+/// Changes a chat as it is now. A model call takes seconds: a Confirm may have changed it meanwhile, and a decision made
+/// meanwhile is never undone (and never repeated). A chat is no book: a return filed or books closed since the request
+/// started (by the turn itself, too) do not keep its outcome out.
+async fn change(
     st: &AppState,
     ctx: &CompanyCtx,
-    id: Option<Uuid>,
-    message: String,
-) -> AppResult<(Uuid, ChatData, OffsetDateTime, OffsetDateTime)> {
-    let Some(id) = id else {
-        let mut data = ChatData::default();
-        converse(st, ctx, &mut data, message).await?;
-        let id = Uuid::now_v7();
-        let mut tx = ctx.begin(&st.db).await?;
-        let r = sqlx::query(
-            "INSERT INTO chats (id, company_id, user_id, data) VALUES ($1, $2, $3, $4) RETURNING created_at, updated_at",
-        )
-        .bind(id)
-        .bind(ctx.id)
-        .bind(ctx.auth.user_id)
-        .bind(seal_doc(&ctx.dek, "chats", id, &data))
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return Ok((id, data, r.get("created_at"), r.get("updated_at")));
-    };
-    let (mut data, created, _) = load(st, ctx, id).await?;
-    let before = data.messages.len();
-    converse(st, ctx, &mut data, message).await?;
-    // The model call takes seconds: in the meantime a Confirm may have changed this chat. Append this
-    // turn to the row as it is now, so a decision made meanwhile is never undone (and never repeated).
-    let mut tx = ctx.begin(&st.db).await?;
-    let raw: Vec<u8> =
-        sqlx::query_scalar("SELECT data FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3 FOR UPDATE")
+    id: Uuid,
+    edit: impl FnOnce(&mut ChatData),
+) -> AppResult<(ChatData, OffsetDateTime, OffsetDateTime)> {
+    let mut tx = ctx.refreshed(&st.db).await?.begin(&st.db).await?;
+    let r =
+        sqlx::query("SELECT data, created_at FROM chats WHERE id = $1 AND company_id = $2 AND user_id = $3 FOR UPDATE")
             .bind(id)
             .bind(ctx.id)
             .bind(ctx.auth.user_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(AppError::not_found)?;
-    let mut latest: ChatData = open_doc(&ctx.dek, "chats", id, &raw)?;
-    latest.messages.extend(data.messages.drain(before..));
-    if latest.title.is_empty() {
-        latest.title = data.title;
-    }
-    let updated: OffsetDateTime = sqlx::query_scalar(
-        "UPDATE chats SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "chats", id, &latest))
-    .fetch_one(&mut *tx)
-    .await?;
+    let mut chat: ChatData = open_doc(&ctx.dek, "chats", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    edit(&mut chat);
+    let updated = save_chat(&mut tx, ctx, id, &chat).await?;
     tx.commit().await?;
-    Ok((id, latest, created, updated))
+    Ok((chat, r.get("created_at"), updated))
 }
 
 async fn start(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MessageIn>) -> AppResult<Response> {
@@ -2048,22 +2094,13 @@ pub(crate) async fn decide_action(
             summary: format!("{name}: not permitted"),
             link: None,
         });
-        let mut tx = ctx.begin(&st.db).await?;
-        let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM chats WHERE id = $1 AND company_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(AppError::not_found)?;
-        data = open_doc(&ctx.dek, "chats", id, &enc)?;
-        data.messages.push(ChatMessage {
+        let done = ChatMessage {
             role: "assistant".into(),
             at: rfc3339(OffsetDateTime::now_utc()),
             actions: vec![card],
             ..Default::default()
-        });
-        updated = save_chat(&mut tx, ctx, id, &data).await?;
-        tx.commit().await?;
+        };
+        (data, _, updated) = change(st, ctx, id, |chat| chat.messages.push(done)).await?;
     }
     ctx.audit(&st.db, "ai.action_decided", json!({ "tool": name, "confirmed": req.confirm })).await;
     Ok((data, r.get("created_at"), updated))

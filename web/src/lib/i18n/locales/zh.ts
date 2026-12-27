@@ -12335,4 +12335,8 @@ export const zh: Record<string, string> = {
   "v.not_a_statement": "这是 PDF、Excel 工作簿、图片或其他文件，不是对账单。请从银行下载 CSV、MT940、CAMT.053、OFX 或 QIF 格式的对账单。",
   "err.same_person": "本次工资批次中有两名员工在相同日期使用相同的劳工卡号或 Emirates ID，同一人会被支付两次。请为多余的记录设置离职日期或将其删除，然后重新创建工资批次。",
   "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",
+  "err.answer_lost": "服务器的响应丢失，内容可能已经保存。再次保存是安全的：同一操作绝不会执行两次。",
+  "err.request_running": "服务器仍在处理此请求。请稍后重试以获取结果。",
+  "err.request_interrupted": "服务器在处理此请求时中断。请先刷新页面，确认是否已保存，然后再重新操作。",
+  "err.request_done": "此操作已完成。请刷新页面查看结果。",
 };

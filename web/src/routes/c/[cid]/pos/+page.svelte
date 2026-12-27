@@ -11,8 +11,8 @@
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import {
-		AED, byCode, cardDue, cardRefund, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
-		sameAmount, shelfPrice, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
+		AED, byCode, cardDue, cardRefund, cartTotals, compound, isNetwork, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, refused, reportFile,
+		sameAmount, shelfPrice, signedOff, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
 		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
@@ -46,10 +46,6 @@
 	let logOpen = $state(false);
 	let log = $state<LogEntry[]>([]);
 	let syncFailed = $state<Reservation | null>(null);
-	const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
-	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
-	// after the sale was issued, so its retry ids are kept and the retry replays it.
-	const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !e.error.startsWith('http_');
 	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; tax_category?: string; exemption_code?: string; lots?: LotLine[] }[]; [k: string]: unknown };
 	const lastSession = (id: string) => `pos-session:${id}`;
 
@@ -112,7 +108,7 @@
 			const r = await till.sync<SaleBody, Receipt>(
 				(body) => api<Receipt>('POST', `${base}/sales`, body, background).then((x) => ({ number: x.document.number ?? '', conflicts: x.conflicts })),
 				(q) => q.receipt.document.number ?? '',
-				(e) => isNetwork(e) || (e instanceof ApiError && e.status === 401),
+				(e) => isNetwork(e) || signedOff(e),
 				describe
 			);
 			queued = (await till.pending()).length;
@@ -871,10 +867,10 @@
 				closeOpen = false;
 				await refresh();
 			} else {
-				await closingTill?.endClose(refused(err));
+				await closingTill?.endClose(refused(err) || signedOff(err)); // an earlier attempt is marked by the till itself
 			}
 			closeErrors = fieldErrors(err);
-			if (!refused(err)) toast(t('pos.retry_close'), 'err');
+			if (!refused(err) && !signedOff(err)) toast(t('pos.retry_close'), 'err');
 			else if (!Object.keys(closeErrors).length) toastError(err);
 		} finally {
 			busy = false;

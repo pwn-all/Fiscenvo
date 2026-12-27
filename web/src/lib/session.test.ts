@@ -62,7 +62,7 @@ test('Signing in registers a new device key, and every later request is signed o
 });
 
 test('A POST without a body sends an empty object, a DELETE none', async () => {
-	const sent = server(() => new Response('ok', { headers: { 'content-type': 'text/plain' } }));
+	const sent = server(() => new Response(null, { status: 204 }));
 	assert.equal(await api.post('/api/x'), undefined);
 	await api.del('/api/x');
 	assert.deepEqual([sent[0].method, sent[0].body, sent[1].method, sent[1].body], ['POST', '{}', 'DELETE', undefined]);
@@ -106,6 +106,93 @@ test('Errors carry the server’s code, message, fields and data; a proxy’s pa
 	await assert.rejects(api.get('/api/x'), { status: 502, error: 'http_502', message: 'Bad Gateway', fields: {} });
 	server(failed);
 	await assert.rejects(api.get('/api/x'), { status: 0, error: 'network' });
+});
+
+const html = (status = 200) => new Response('<html>Sign in to the guest network', { status, headers: { 'content-type': 'text/html' } });
+const cut = () => new Response('{"id":', { headers: { 'content-type': 'application/json' } });
+const keys = (sent: { headers: Record<string, string> }[]) => sent.map((r) => r.headers['Idempotency-Key']);
+/** What a write sent with this answer throws. */
+const refusedWith = async (answer: () => unknown, body: object = { amount: '300.00' }) => {
+	const sent = server(answer);
+	const e = await api.post('/api/companies/c1/invoices/i1/payments', body).catch((x) => x);
+	assert.ok(e instanceof ApiError);
+	return { sent, e };
+};
+
+test('An answer that is not the server’s is an error, never a success', async () => {
+	for (const answer of [html, cut, () => new Response('ok')]) {
+		server(answer);
+		await assert.rejects(api.get('/api/x'), { status: 0, error: 'network' });
+		await assert.rejects(api.post('/api/x', { a: 1 }), { status: 0, error: 'network' });
+	}
+	server(() => html());
+	await assert.rejects(api.getBlob('/api/x.pdf'), { error: 'network' });
+	await assert.rejects(api.postFile('/api/x.xlsx', {}), { error: 'network' });
+	server(() => new Response('<p>', { headers: { 'content-type': 'text/html', 'content-disposition': 'attachment' } }));
+	assert.equal(await (await api.getBlob('/api/files/f1/content')).text(), '<p>', 'an HTML file of the company');
+	server(() => new Response(null, { status: 204 }));
+	assert.equal(await api.del('/api/x'), undefined);
+});
+
+test('A write whose answer was lost is sent again under the same key, until an answer came', async () => {
+	let first: string | undefined;
+	const running = () => [409, { error: 'request_running' }];
+	for (const answer of [failed, () => html(504), () => html(), cut, running, () => [401, { error: 'invalid_credentials' }], () => html(404)]) {
+		const { sent } = await refusedWith(answer);
+		first ??= keys(sent)[0];
+		assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-4/);
+		assert.deepEqual(keys(sent), [first]);
+	}
+	assert.notEqual(keys((await refusedWith(failed, { amount: '301.00' })).sent)[0], first, 'another payment');
+	const sent = server(() => ({ id: 'p1' }));
+	await api.post('/api/companies/c1/invoices/i1/payments', { amount: '300.00' });
+	await api.post('/api/companies/c1/invoices/i1/payments', { amount: '300.00' });
+	assert.equal(keys(sent)[0], first);
+	assert.notEqual(keys(sent)[1], first, 'the next equal payment is another one');
+	await api.get('/api/x');
+	assert.equal(keys(sent)[2], undefined);
+	for (const clear of ['validation_failed', 'internal', 'request_interrupted', 'request_done']) {
+		const before = keys((await refusedWith(() => [clear === 'internal' ? 500 : 409, { error: clear }])).sent)[0];
+		assert.notEqual(keys((await refusedWith(() => [409, { error: clear }])).sent)[0], before, clear);
+	}
+});
+
+test('A lost answer says that saving again is safe; signing in only names the network', async () => {
+	const { e } = await refusedWith(() => html(504));
+	assert.deepEqual([e.status, e.error], [0, 'network']);
+	assert.match(state.errorText(e), /answer was lost.*Saving again is safe/);
+	server(failed);
+	for (const call of [api.get('/api/x'), api.post('/api/auth/login', {})]) assert.equal(state.errorText(await call.catch((x) => x)), 'Network error. Check your connection.');
+	assert.deepEqual([(await refusedWith(() => [409, { error: 'request_running' }])).e.status, (await refusedWith(() => [409, { error: 'request_done' }])).e.status], [0, 0]);
+});
+
+test('Another page ends the keys of the page left, but not that of a chat', async () => {
+	const send = async (path: string) => {
+		const sent = server(failed);
+		await assert.rejects(api.post(path, { message: 'x' }));
+		return keys(sent)[0];
+	};
+	const [form, chat] = [await send('/api/companies/c1/customers'), await send('/api/companies/c1/chats')];
+	const go = (to: string) => arrivals.forEach((run) => run({ from: { url: new URL('https://app.test/a') }, to: { url: new URL(to, 'https://app.test/') } }));
+	go('/a?tab=2');
+	assert.equal(await send('/api/companies/c1/customers'), form);
+	go('/b');
+	assert.notEqual(await send('/api/companies/c1/customers'), form);
+	assert.equal(await send('/api/companies/c1/chats'), chat);
+});
+
+test('A request the browser had sent twice by itself is signed again at once and signs nobody out', async () => {
+	at('/c/c1/invoices/i1');
+	const repeated = (r: { headers: Record<string, string> }, sent: number) => (sent === 1 ? [409, { error: 'request_repeated' }] : { key: r.headers['Idempotency-Key'] });
+	for (const call of [() => api.post<{ key: string }>('/api/x', { n: 1 }), () => api.get<{ key: string }>('/api/x')]) {
+		let n = 0;
+		const sent = server((r) => repeated(r, ++n));
+		const { key } = await call();
+		assert.deepEqual(keys(sent), [key, key], 'the same key');
+	}
+	const sent = server(() => [409, { error: 'request_repeated' }]);
+	await assert.rejects(api.post('/api/x', { n: 1 }), { status: 0, error: 'network' });
+	assert.deepEqual([sent.length, visits, signedOut.reason], [2, [], null]);
 });
 
 test('A lost session clears the company and goes to sign-in, but not from pages for people signed out', async () => {

@@ -2,8 +2,19 @@
 // engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
 import { computeTotals, decimalInput, divRound4, fmtCents, parseDec } from './calc.ts';
 export { divRound4 } from './calc.ts';
+import { ApiError } from './api.ts';
 import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
 import type { LotLine, Tracking } from './items.ts';
+
+/** No answer came, or the server cannot say yet: what was sent may be recorded. */
+export const isNetwork = (e: unknown) => e instanceof ApiError && e.status === 0;
+export const signedOff = (e: unknown) => e instanceof ApiError && e.status === 401;
+/**
+ * Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come after the
+ * sale was issued, so its retry ids are kept and the retry replays it. Nor does a lost session (401) say what came of an
+ * attempt before it.
+ */
+export const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !signedOff(e) && !e.error.startsWith('http_');
 
 /** The catalogue as the till sees it (`GET /pos/items`): no cost or stock value, only what is on hand. */
 export type PosItem = {

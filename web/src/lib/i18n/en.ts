@@ -107,6 +107,10 @@ export const en = {
 	'err.rate_limited': 'Too many attempts. Please wait a moment.',
 	'err.asp_error': 'The e-invoicing provider returned an error.',
 	'err.network': 'Network error. Check your connection.',
+	'err.answer_lost': 'The server’s answer was lost, so this may already be saved. Saving again is safe: it is never done twice.',
+	'err.request_running': 'The server is still working on this. Try again in a moment to get the result.',
+	'err.request_interrupted': 'The server was interrupted while it worked on this. Reload and check whether it was saved before you do it again.',
+	'err.request_done': 'This was already done. Reload to see the result.',
 	'err.unknown': 'Unexpected error.',
 
 	'v.required': 'Required',

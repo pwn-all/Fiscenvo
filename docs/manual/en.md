@@ -238,6 +238,10 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
 - **When your session ends** (an hour without use, or another network) while you have something unsaved, the page stays
   and **Sign in to continue** opens over it: sign in, then save. Otherwise you come back to the page you were on. Closing
   a form, going back in the browser or reloading asks first when something in it is not saved.
+- **When the connection breaks while you save**, the app says that the server's answer was lost. Press the same button again:
+  if it was saved already, you get that result and nothing is recorded twice. This holds while you stay on the page; after
+  leaving it, look first whether the record is there. If the AI provider stops in the middle of a request to the assistant,
+  the chat shows what was already done.
 - **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
   was read. In Russian and Spanish `1,500` could mean two amounts, so the app asks you to write it another way.
 - **Dates.** Saving a document dated more than a year from today asks **Is 27 Dec 2062 right?**, because the document counts

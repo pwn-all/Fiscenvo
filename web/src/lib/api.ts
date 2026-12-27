@@ -1,7 +1,7 @@
 // Signed fetch wrapper for the Fiscenvo API (see docs/API.md, "Session security").
 import { goto } from '$app/navigation';
 import { signedOut } from './dialog.svelte';
-import { hasUnsaved } from './unsaved';
+import { hasUnsaved, unanswered } from './unsaved';
 import { fingerprint, sha256hex, signMessage, wirePath } from './device';
 
 export class ApiError extends Error {
@@ -26,6 +26,9 @@ const SESSION_ERRORS = new Set([
 	'bad_signature'
 ]);
 
+/** The server took the write but cannot say (yet) what came of it: like a lost answer, status 0. */
+const OPEN = new Set(['request_running', 'request_interrupted', 'request_done']);
+
 let unauthorizedHook: ((reason: string, background: boolean) => boolean) | null = null;
 /** Called when the session is lost: true when the page stays (someone signs in over it), else the app's state is cleared
  * before the way to /login. */
@@ -46,14 +49,26 @@ function learnClock(res: Response): boolean {
 	return changed;
 }
 
-async function request(method: string, path: string, body?: string, background = false, retried = false): Promise<Response> {
+/**
+ * Signs and sends a request; `read` takes the answer out of a 2xx response. An answer that never came, was cut off or
+ * is someone else's page (a gateway's, a guest network's) is the error `network`, status 0. The server does a write sent
+ * again with the same key once (docs/API.md "Repeating a request safely"), so an unanswered write keeps its key.
+ */
+async function request<T>(method: string, path: string, body: string | undefined, read: (res: Response) => Promise<T>, background = false, retried = false): Promise<T> {
 	if (background && signedOut.reason) throw new ApiError(401, signedOut.reason, ''); // waits for the sign-in
 	path = wirePath(path, location.origin);
 	const text = body ?? '';
 	const ts = Math.round(Date.now() + clockOffset).toString();
 	const headers: Record<string, string> = { 'X-Einv-Fp': await fingerprint() };
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
-	const sig = await signMessage(`${ts}\n${method}\n${path}\n${await sha256hex(text)}`);
+	const hash = await sha256hex(text);
+	const write = `${method} ${path} ${hash}`;
+	if (method !== 'GET') {
+		headers['Idempotency-Key'] = unanswered.get(write) ?? crypto.randomUUID();
+		unanswered.set(write, headers['Idempotency-Key']);
+	}
+	const lost = () => new ApiError(0, 'network', 'Network error', {}, method !== 'GET' && !path.startsWith('/api/auth/') ? { lost: true } : {});
+	const sig = await signMessage(`${ts}\n${method}\n${path}\n${hash}`);
 	if (sig) {
 		headers['X-Einv-Ts'] = ts;
 		headers['X-Einv-Sig'] = sig;
@@ -69,20 +84,29 @@ async function request(method: string, path: string, body?: string, background =
 			cache: 'no-store'
 		});
 	} catch {
-		throw new ApiError(0, 'network', 'Network error');
+		throw lost();
 	}
 
 	const clockChanged = learnClock(res);
 	if (!res.ok) {
 		let data: { error?: string; message?: string; fields?: Record<string, string>; [k: string]: unknown } = {};
 		try {
-			data = await res.json();
+			data = (await res.json()) ?? {};
 		} catch {
 			/* non-JSON error (proxy, etc.) */
 		}
-		const err = new ApiError(res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
+		// A gateway gave up waiting: the server may have done it.
+		if (!data.error && method !== 'GET' && res.status >= 500) throw lost();
+		// The browser had sent this very request before, its connection closed without an answer.
+		if (data.error === 'request_repeated') {
+			if (retried) throw lost();
+			return request(method, path, body, read, background, true);
+		}
+		// A lost session says nothing of an earlier attempt, which may be done; nor does a gateway's page.
+		if (data.error && res.status !== 401 && data.error !== 'request_running') unanswered.delete(write);
+		const err = new ApiError(OPEN.has(data.error ?? '') ? 0 : res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
-		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, background, true);
+		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, read, background, true);
 		// Neither a background request nor one with unsaved work leaves the page: the error says what to do first.
 		const stay = background || hasUnsaved();
 		// A session without a second factor can only set one up.
@@ -102,7 +126,26 @@ async function request(method: string, path: string, body?: string, background =
 		}
 		throw err;
 	}
-	return res;
+	let answer: T;
+	try {
+		answer = await read(res);
+	} catch {
+		throw lost();
+	}
+	unanswered.delete(write);
+	return answer;
+}
+
+const type = (res: Response) => res.headers.get('content-type') ?? '';
+async function json(res: Response) {
+	if (res.status === 204) return undefined;
+	if (!type(res).includes('json')) throw new TypeError('not JSON');
+	return res.json();
+}
+async function file(res: Response) {
+	// An HTML file of the company comes as an attachment or with its name; a gateway's page has neither.
+	if (type(res).includes('html') && !res.headers.has('content-disposition')) throw new TypeError('not a file');
+	return res.blob();
 }
 
 // A double click sends a write once: the same request while the first is on its way shares its answer.
@@ -113,12 +156,7 @@ export function api<T = void>(method: string, path: string, body?: unknown, back
 	const key = `${method} ${path} ${text}`;
 	const same = writing.get(key);
 	if (same) return same as Promise<T>;
-	const answer = (async () => {
-		const res = await request(method, path, text, background);
-		if (res.status === 204) return undefined as T;
-		const type = res.headers.get('content-type') ?? '';
-		return (type.includes('json') ? await res.json() : undefined) as T;
-	})();
+	const answer: Promise<T> = request(method, path, text, json, background);
 	if (method === 'GET') return answer;
 	writing.set(key, answer);
 	const done = () => void writing.delete(key);
@@ -134,20 +172,21 @@ export const put = <T = void>(path: string, body: unknown) => api<T>('PUT', path
 export const del = <T = void>(path: string) => api<T>('DELETE', path);
 
 /** Signed GET returning a Blob (images, XML). */
-export async function getBlob(path: string): Promise<Blob> {
-	return (await request('GET', path)).blob();
+export function getBlob(path: string): Promise<Blob> {
+	return request('GET', path, undefined, file);
 }
 
 /** Signed POST returning a Blob (generated PDF/ZIP bundles). */
-export async function postBlob(path: string, body: unknown): Promise<Blob> {
-	return (await request('POST', path, JSON.stringify(body))).blob();
+export function postBlob(path: string, body: unknown): Promise<Blob> {
+	return request('POST', path, JSON.stringify(body), file);
 }
 
 /** Signed POST returning a file and the name the server gave it (`Content-Disposition`). */
-export async function postFile(path: string, body: unknown): Promise<{ blob: Blob; name: string | null }> {
-	const res = await request('POST', path, JSON.stringify(body));
-	const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? null;
-	return { blob: await res.blob(), name };
+export function postFile(path: string, body: unknown): Promise<{ blob: Blob; name: string | null }> {
+	return request('POST', path, JSON.stringify(body), async (res) => {
+		const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? null;
+		return { blob: await file(res), name };
+	});
 }
 
 const logoCache = new Map<string, string>();
