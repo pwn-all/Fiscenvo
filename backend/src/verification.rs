@@ -1506,10 +1506,10 @@ async fn put_supply_check(
         Some(prev) => (prev.by, prev.by_name.clone(), prev.at.clone()),
         None => (Some(ctx.auth.user_id), Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc()))),
     };
-    if !crate::expenses::amend(&st, &ctx, id, e.updated_at, |d| d.supply_check = Some(c)).await? {
+    let trail = ("expense.supply_checked", json!({ "expense_id": id }));
+    if !crate::expenses::amend(&st, &ctx, id, e.updated_at, trail, |d| d.supply_check = Some(c)).await? {
         return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
     }
-    ctx.audit(&st.db, "expense.supply_checked", json!({ "expense_id": id })).await;
     Ok(Json(purchase_json(&st, &ctx, &crate::expenses::load_one(&st, &ctx, id).await?).await?))
 }
 

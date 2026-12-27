@@ -12944,4 +12944,8 @@ export const es: Record<string, string> = {
   "rf.reversed": "Reembolso anulado: el crédito vuelve a estar disponible",
   "pay.rate_missing": "falta el tipo de cambio del {date}; se completa cuando responda la fuente",
   "cl.chk.payments_without_rate": "Pagos en otras divisas cuyo tipo de cambio aún no se ha podido obtener: falta su diferencia de cambio",
+  "notice.archive_missing": "Al archivo fiscal le faltan ficheros del periodo hasta el {date} (una declaración presentada o libros cerrados). Lo que falta se archiva cuando un propietario o administrador vuelva a abrir la empresa; en una declaración también puede usar «Archivar de nuevo».",
+  "notice_cta.archive_missing": "Abrir el archivo",
+  "notice.archive_differs": "La declaración del periodo hasta el {date} se archivó tarde, cuando los libros daban otras cifras. Sus ficheros muestran las cifras aprobadas; su fichero de auditoría, los libros tal como estaban entonces.",
+  "notice_cta.archive_differs": "Abrir el archivo",
 };

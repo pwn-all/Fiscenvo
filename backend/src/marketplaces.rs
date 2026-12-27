@@ -1200,8 +1200,7 @@ async fn run(
                             s.steps[i].done = true;
                             save_step(st, ctx, id, s).await?;
                             if let Some(d) = draft {
-                                let tx = ctx.begin(&st.db).await?;
-                                crate::trash::move_in(st, ctx, "invoice", d.id, tx).await?;
+                                crate::trash::move_to_trash(st, ctx, "invoice", d.id).await?;
                             }
                             continue;
                         };
@@ -1531,20 +1530,56 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
             x.original = matched.original;
         }
     }
-    run(st, ctx, id, &mut data, customer, resume, b.credited).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, ctx, id, &data, "booked").await?;
-    tx.commit().await?;
-    let documents = data.steps.iter().filter(|s| s.kind != "payment").count();
-    let payments = payments_booked(&data);
-    ctx.audit(
-        &st.db,
-        "marketplace.settlement_imported",
-        json!({ "settlement_id": id, "marketplace": data.marketplace, "documents": documents, "payments": payments }),
-    )
-    .await;
+    finish(st, ctx, id, &mut data, customer, resume, b.credited).await?;
     let stored = StoredSettlement { id, status: "booked".into(), created_at: OffsetDateTime::now_utc(), data };
     Ok(json!({ "duplicate": false, "settlement": settlement_json(&stored, &lines) }))
+}
+
+/// Runs the steps not done yet and marks the settlement booked.
+async fn finish(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &mut Settlement,
+    customer: Option<Uuid>,
+    resume: bool,
+    credited: FeeCredits,
+) -> AppResult<()> {
+    run(st, ctx, id, data, customer, resume, credited).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, ctx, id, data, "booked").await?;
+    let documents = data.steps.iter().filter(|s| s.kind != "payment").count();
+    let details = json!({ "settlement_id": id, "marketplace": data.marketplace, "documents": documents,
+                          "payments": payments_booked(data) });
+    ctx.audit_tx(&mut tx, "marketplace.settlement_imported", details).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Imports cut off in the middle continue where they stopped, without waiting for the report to be sent again. One that
+/// cannot go on (a period filed meanwhile, an original fee to choose) stays for the member, who sends it again.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({}));
+    }
+    let resumed = |id: Uuid| async move {
+        let all = load_all(st, ctx).await?;
+        let Some(s) = all.iter().find(|s| s.id == id && s.status == "importing") else { return Ok(false) };
+        let original = s.data.steps.iter().find_map(|x| x.original);
+        let credited = original.map(|o| FeeCredits::for_expense(&all, o)).unwrap_or_default();
+        let customer = load_settings(st, ctx).await?.0.profiles.get(&s.data.marketplace).and_then(|p| p.customer_id);
+        finish(st, ctx, id, &mut s.data.clone(), customer, true, credited).await.map(|()| true)
+    };
+    let mut done = 0;
+    for s in load_all(st, ctx).await?.iter().filter(|s| s.status == "importing") {
+        // Under the lease of an import, so never beside the one at work on it.
+        match crate::with_lease(&st.db, &format!("marketplace-import:{}", ctx.id), resumed(s.id)).await? {
+            Some(Ok(true)) => done += 1,
+            Some(Err(e)) => tracing::warn!("marketplace settlement {} not finished: {e:?}", s.id),
+            _ => {}
+        }
+    }
+    Ok(json!({ "resumed": done }))
 }
 
 // ---------------------------------------------------------------------------

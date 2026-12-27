@@ -238,9 +238,10 @@ async fn invoice_voucher(
                 invoices::save_in(&mut tx, &ctx, &mut [&mut doc]).await?;
                 saved.push(doc);
             }
+            ctx.audit_tx(&mut tx, "voucher.numbered", serde_json::json!({ "invoice_id": id, "payment_id": pid }))
+                .await?;
             tx.commit().await?;
             invoices::touch_portals(&st, &ctx, &saved.iter_mut().collect::<Vec<_>>()).await;
-            ctx.audit(&st.db, "voucher.numbered", serde_json::json!({ "invoice_id": id, "payment_id": pid })).await;
             let all = invoices::load_all(&st, &ctx).await?;
             let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
             invoice_print(&st, &ctx, &all, s, pid, &seller).await?.ok_or_else(AppError::not_found)?
@@ -420,8 +421,9 @@ async fn expense_voucher(
                 Ok(())
             })
             .await?;
+            ctx.audit_tx(&mut tx, "voucher.numbered", serde_json::json!({ "expense_id": id, "payment_id": pid }))
+                .await?;
             tx.commit().await?;
-            ctx.audit(&st.db, "voucher.numbered", serde_json::json!({ "expense_id": id, "payment_id": pid })).await;
             number
         }
     };

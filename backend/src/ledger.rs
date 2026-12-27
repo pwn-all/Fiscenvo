@@ -5168,16 +5168,19 @@ async fn put_settings(
         Some(on) => set_adjusting_only(&mut tx, &ctx, on).await?,
         None => None,
     };
-    tx.commit().await?;
     if let Some(on) = adjusting {
-        ctx.audit(&st.db, "ledger.adjusting_entries_only", json!({ "on": on })).await;
+        ctx.audit_tx(&mut tx, "ledger.adjusting_entries_only", json!({ "on": on })).await?;
     }
     if let Some(basis) = body.basis {
-        ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": basis })).await;
+        ctx.audit_tx(&mut tx, "ledger.settings_updated", json!({ "basis": basis })).await?;
     }
     if body.framework.is_some() {
-        ctx.audit(&st.db, "ledger.framework_updated", json!({})).await;
+        ctx.audit_tx(&mut tx, "ledger.framework_updated", json!({})).await?;
     }
+    if let Some((action, details)) = &closed {
+        ctx.audit_tx(&mut tx, action, details.clone()).await?;
+    }
+    tx.commit().await?;
     if let Some((action, details)) = closed {
         // The days just closed: their audit files and the audit trail, kept in Files (docs/FILES.md "Tax archive").
         let until = details["until"].as_str().and_then(v::parse_date);
@@ -5187,7 +5190,6 @@ async fn put_settings(
             crate::return_file::archive_books_or_log(&st, &fresh, crate::closing::closed_from(before, until), until)
                 .await;
         }
-        ctx.audit(&st.db, action, details).await;
     }
     get_settings(State(st), ctx).await
 }
@@ -5214,8 +5216,8 @@ async fn add_account(
     e.finish()?;
     s.accounts.push(a.clone());
     save_settings(&mut tx, &ctx, &s).await?;
+    ctx.audit_tx(&mut tx, "ledger.account_added", json!({ "code": a.code })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.account_added", json!({ "code": a.code })).await;
     Ok((StatusCode::CREATED, Json(json!(full_chart(&st, &ctx, &s).await?))).into_response())
 }
 
@@ -5627,8 +5629,8 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
         .bind(seal_doc(&ctx.dek, "fixed_assets", id, &a))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "ledger.asset_created", json!({ "asset_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.asset_created", json!({ "asset_id": id })).await;
     Ok(id)
 }
 
@@ -5898,8 +5900,8 @@ async fn update_asset(
     .bind(seal_doc(&ctx.dek, "fixed_assets", row_id, &a))
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, "ledger.asset_updated", json!({ "asset_id": id, "disposed": a.disposed })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.asset_updated", json!({ "asset_id": id, "disposed": a.disposed })).await;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -5978,8 +5980,8 @@ async fn reverse_asset(
             .execute(&mut *tx)
             .await?;
     }
+    ctx.audit_tx(&mut tx, "ledger.asset_reversed", json!({ "asset_id": id, "replaced_by": replaced_by })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.asset_reversed", json!({ "asset_id": id, "replaced_by": replaced_by })).await;
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "replaced_by": replaced_by }))).into_response())
 }
 

@@ -223,9 +223,10 @@ is booked with a journal once it is known.
 - **An interrupted import resumes.** Each document's id is saved with the settlement in the same
   transaction that creates it, and each payment carries the settlement's reference. A resumed order
   payment uses the remaining due. The settlement counts only payments actually made and puts any
-  difference into the unbooked order money and clearing balance. Importing the same
-  report again continues where it stopped and never books anything twice. Imports of one company run one
-  at a time (`409 busy`).
+  difference into the unbooked order money and clearing balance. The next `POST /automation/run` finishes it
+  (`marketplaces.resumed`), and importing the same report again does too; neither books anything twice. One that cannot
+  go on (its period was filed meanwhile) keeps the status `importing`. Imports of one company run one at a time
+  (`409 busy`).
 - **Filed periods.** A report with a document or a payment (orders mode) dated in a filed VAT period or
   closed books is refused before anything is stored or booked (`409 period_locked`).
 - **The final VAT period.** Sales up to the last day of VAT registration are taxable, also when their report arrives

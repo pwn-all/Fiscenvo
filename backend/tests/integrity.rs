@@ -405,3 +405,68 @@ async fn no_free_text_or_amount_is_stored_in_plain_text() {
     }
     assert_eq!(found, Vec::<String>::new(), "readable in a stolen database");
 }
+
+/// A posting stands only with its audit entry (FTA Requirements Document 3.2.3): the database refuses the entry of a
+/// payment, a purchase and a payroll approval (its connection is lost there), and none of the three is in the books.
+/// Asked again, each is there once, with its entry.
+#[tokio::test]
+async fn no_posting_stands_without_its_trail() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let name = format!("trail-{run}");
+    let app = app(AppState::new(common::named_pool(&url, &name).await, test_config(url.clone())));
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let w = World { app, db: db.clone(), run };
+    let (mut b, base, cid, invoice) = company(&w, "trail").await;
+    let p = |t: &str| format!("{base}/{t}");
+    let ravi = json!({ "name": "Ravi Kumar", "person_id": "10000011", "nationality": "IN", "joining_date": "2024-01-01",
+                       "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": "5000", "housing": "2000",
+                       "transport": "500", "other_allowances": "0" });
+    b.ok("POST", &p("employees"), Some(ravi)).await;
+    let draft = b.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let run_path = p(&format!("payroll/runs/{}", draft["id"].as_str().unwrap()));
+    let version = b.ok("GET", &run_path, None).await["updated_at"].clone();
+    let bill = json!({ "date": "2026-11-03", "supplier_name": "Gulf Supplies", "document_number": "TR-1", "description": "Paper",
+                       "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
+    let pay = json!({ "date": "2026-12-05", "amount": "1050", "method": "30" });
+    // Payments of the invoice, purchases of the supplier, whether the run is approved.
+    let books = async |b: &mut Browser| {
+        let paid = b.ok("GET", &p(&format!("invoices/{invoice}")), None).await["payments"].as_array().unwrap().len();
+        let all = b.ok("GET", &p("expenses"), None).await;
+        let bought = all.as_array().unwrap().iter().filter(|e| e["document_number"] == "TR-1").count();
+        (paid, bought, b.ok("GET", &run_path, None).await["status"] == "approved")
+    };
+    for (action, path, body, before, after) in [
+        ("invoice.payment_recorded", p(&format!("invoices/{invoice}/payments")), pay, (0, 0, false), (1, 0, false)),
+        ("expense.created", p("expenses"), bill, (1, 0, false), (1, 1, false)),
+        (
+            "payroll.run_approved",
+            format!("{run_path}/approve"),
+            json!({ "updated_at": version }),
+            (1, 1, false),
+            (1, 1, true),
+        ),
+    ] {
+        let entries = async || -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = $2")
+                .bind(cid)
+                .bind(action)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        };
+        let had = entries().await;
+        let mut gate = db.begin().await.unwrap();
+        common::lock_table(&mut gate, "LOCK TABLE audit_log IN SHARE MODE").await;
+        let (mut tab, to, sent) = (b.clone(), path.clone(), body.clone());
+        let posting = tokio::spawn(async move { tab.call("POST", &to, Some(sent)).await });
+        common::kill_blocked(&db, &name).await;
+        gate.rollback().await.unwrap();
+        let (status, answer) = posting.await.unwrap();
+        assert!(status.is_server_error(), "{action}: {status} {answer}");
+        assert_eq!((books(&mut b).await, entries().await), (before, had), "{action}");
+        b.ok("POST", &path, Some(body)).await;
+        assert_eq!((books(&mut b).await, entries().await), (after, had + 1), "{action}");
+    }
+    assert_eq!(b.ok("GET", &p("integrity"), None).await["ok"], true);
+}

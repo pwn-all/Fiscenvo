@@ -355,8 +355,9 @@ async fn save(
     .bind(seal_doc(&ctx.dek, "bank_reconciliations", rid, &s))
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, "bank.reconciliation_signed_off", json!({ "reconciliation_id": rid, "account_id": id }))
+        .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "bank.reconciliation_signed_off", json!({ "reconciliation_id": rid, "account_id": id })).await;
     Ok(Json(row_json(rid, id, "locked", &s)))
 }
 
@@ -473,8 +474,9 @@ async fn reopen(
     if n.rows_affected() == 0 {
         return Err(AppError::conflict("not_locked", "This reconciliation is already reopened"));
     }
+    ctx.audit_tx(&mut tx, "bank.reconciliation_reopened", json!({ "reconciliation_id": id, "account_id": account }))
+        .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "bank.reconciliation_reopened", json!({ "reconciliation_id": id, "account_id": account })).await;
     Ok(Json(row_json(id, account, "reopened", &s)))
 }
 

@@ -313,23 +313,18 @@ fn event(ctx: &CompanyCtx, status: &str, date: Date, reason: Option<String>, amo
 // The documents a cheque settles
 // ---------------------------------------------------------------------------
 
-/// What the register writes on the documents of one change, with the Stripe payment links it retired and the
-/// invoices whose customers' portals change (refreshed after the commit).
+/// What a change of several documents (the register's, a bank line's match or its undo) leaves to do once it is
+/// committed: the invoices whose customers' portals change, and the Stripe payment links it retired.
 #[derive(Default)]
 pub(crate) struct Touched {
-    invoices: Vec<(invoices::Stored, Option<Uuid>)>,
-    stale_links: Vec<String>,
+    pub(crate) invoices: Vec<invoices::Stored>,
+    pub(crate) stale_links: Vec<String>,
 }
 
 impl Touched {
     pub(crate) async fn finish(self, st: &AppState, ctx: &CompanyCtx) {
         let mut invoices = self.invoices;
-        for (s, payment) in &invoices {
-            if let Some(pid) = payment {
-                invoices::emit_payments(st, ctx, s, &[*pid], false).await;
-            }
-        }
-        invoices::touch_portals(st, ctx, &invoices.iter_mut().map(|(s, _)| s).collect::<Vec<_>>()).await;
+        invoices::touch_portals(st, ctx, &invoices.iter_mut().collect::<Vec<_>>()).await;
         for link in self.stale_links {
             crate::payments::switch_off(st, ctx, Some(link)).await;
         }
@@ -435,8 +430,9 @@ async fn on_document(
             }
         }
         touched.stale_links.extend(crate::payments::retire_stale_link(&mut s));
-        invoices::save_in(tx, ctx, &mut [&mut s]).await?;
-        touched.invoices.push((s, receipt));
+        invoices::save_in(&mut *tx, ctx, &mut [&mut s]).await?;
+        invoices::queue_payments(st, tx, ctx, &s, receipt.as_slice(), false).await?;
+        touched.invoices.push(s);
         return Ok(());
     }
     if link.kind != "expense" {
@@ -495,9 +491,17 @@ async fn on_document(
     Ok(())
 }
 
+/// Takes the row locks of the cheque's documents in one order, as a bank line's match of several takes them.
+async fn lock_documents(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> AppResult<()> {
+    let ids = |kind: &str| c.data.links.iter().filter(|l| l.kind == kind).map(|l| l.id).collect::<Vec<_>>();
+    crate::orders::lock_invoices(&mut *tx, ctx, &ids("invoice")).await?;
+    expenses::lock_rows(tx, ctx, &ids("expense")).await
+}
+
 /// What the cheque holds on its documents now, in total (after returns, re-presentations and partial payments), read
 /// inside `tx`.
 async fn held(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> AppResult<(Decimal, Vec<Uuid>)> {
+    lock_documents(tx, ctx, c).await?;
     let mut ids = Vec::new();
     let mut total = Decimal::ZERO;
     for l in &c.data.links {
@@ -536,6 +540,7 @@ async fn pay_all(
         expenses::lock_unbatched(tx, ctx, &bills).await?;
     }
     let reference = format!("Cheque {}{}", c.data.number, if returned { " returned" } else { "" });
+    lock_documents(tx, ctx, c).await?;
     for (i, l) in c.data.links.iter().enumerate() {
         let amount = amounts.map_or(Decimal::NEGATIVE_ONE, |a| a.get(i).copied().unwrap_or_default());
         if amount.is_zero() {
@@ -557,6 +562,7 @@ async fn clear_all(
     line: Option<Uuid>,
     touched: &mut Touched,
 ) -> AppResult<()> {
+    lock_documents(tx, ctx, c).await?;
     for l in &c.data.links {
         on_document(st, tx, ctx, c, l, &Op::Clear(to, line), touched).await?;
     }
@@ -853,9 +859,9 @@ pub async fn create_cheque(st: &AppState, ctx: &CompanyCtx, req: ChequeIn) -> Ap
         refuse_repeated(&mut tx, ctx, &[&c]).await?;
     }
     record(st, &mut tx, ctx, &mut c, &amounts, &mut touched).await?;
+    ctx.audit_tx(&mut tx, "cheque.recorded", json!({ "cheque_id": c.id, "direction": c.direction })).await?;
     tx.commit().await?;
     touched.finish(st, ctx).await;
-    ctx.audit(&st.db, "cheque.recorded", json!({ "cheque_id": c.id, "direction": c.direction })).await;
     Ok(c)
 }
 
@@ -936,10 +942,10 @@ async fn schedule(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input
     for (c, amounts) in &mut prepared {
         record(&st, &mut tx, &ctx, c, amounts, &mut touched).await?;
     }
+    ctx.audit_tx(&mut tx, "cheque.scheduled", json!({ "cheques": prepared.len(), "direction": req.cheque.direction }))
+        .await?;
     tx.commit().await?;
     touched.finish(&st, &ctx).await;
-    ctx.audit(&st.db, "cheque.scheduled", json!({ "cheques": prepared.len(), "direction": req.cheque.direction }))
-        .await;
     let today = invoices::today();
     Ok((StatusCode::CREATED, Json(json!(prepared.iter().map(|(c, _)| c.to_json(today)).collect::<Vec<_>>())))
         .into_response())
@@ -1197,9 +1203,9 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
     ));
     c.status = status;
     update(&mut tx, ctx, &c).await?;
+    ctx.audit_tx(&mut tx, &format!("cheque.{action}"), json!({ "cheque_id": c.id })).await?;
     tx.commit().await?;
     touched.finish(st, ctx).await;
-    ctx.audit(&st.db, &format!("cheque.{action}"), json!({ "cheque_id": c.id })).await;
     if !c.incoming()
         && matches!(action, "bounce" | "cancel" | "return" | "partial" | "undo_partial")
         && let Some(supplier) = c.data.contact_id
@@ -1271,8 +1277,8 @@ async fn edit(
     e.finish()?;
     c.data.history.push(event(&ctx, "edited", invoices::today(), None, None));
     update(&mut tx, &ctx, &c).await?;
+    ctx.audit_tx(&mut tx, "cheque.edited", json!({ "cheque_id": c.id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "cheque.edited", json!({ "cheque_id": c.id })).await;
     Ok(Json(c.to_json(invoices::today())))
 }
 
@@ -1336,9 +1342,9 @@ async fn replace(
     old.data.history.push(event(&ctx, "replaced", day, None, None));
     old.status = "replaced".into();
     update(&mut tx, &ctx, &old).await?;
+    ctx.audit_tx(&mut tx, "cheque.replaced", json!({ "cheque_id": old.id, "replacement_id": c.id })).await?;
     tx.commit().await?;
     touched.finish(&st, &ctx).await;
-    ctx.audit(&st.db, "cheque.replaced", json!({ "cheque_id": old.id, "replacement_id": c.id })).await;
     Ok((StatusCode::CREATED, Json(c.to_json(invoices::today()))).into_response())
 }
 
@@ -1466,11 +1472,17 @@ pub(crate) async fn clear_by_line(
     Ok((format!("Cheque {} · {}", c.data.number, c.data.party), touched))
 }
 
-/// Undoes line `line`'s clearing of cheque `id` (the line's reset): back to what it was, a marking by hand included.
-pub async fn unclear(st: &AppState, ctx: &CompanyCtx, id: Uuid, line: Uuid) -> AppResult<()> {
-    let mut touched = Touched::default();
-    let mut tx = ctx.begin(&st.db).await?;
-    let mut c = match lock(&mut tx, ctx, id).await {
+/// Undoes line `line`'s clearing of cheque `id` in the transaction of the line's reset: back to what it was, a marking
+/// by hand included.
+pub(crate) async fn unclear(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    line: Uuid,
+    touched: &mut Touched,
+) -> AppResult<()> {
+    let mut c = match lock(&mut *tx, ctx, id).await {
         Err(AppError::Api { code: "not_found", .. }) => return Ok(()),
         other => other?,
     };
@@ -1480,7 +1492,7 @@ pub async fn unclear(st: &AppState, ctx: &CompanyCtx, id: Uuid, line: Uuid) -> A
         return Err(AppError::conflict("cheque_status", "Undo later cheque collections first"));
     }
     let Some(cl) = c.data.cleared.clone().filter(|x| x.line == Some(line)) else { return Ok(()) };
-    clear_all(st, &mut tx, ctx, &c, None, Some(line), &mut touched).await?;
+    clear_all(st, &mut *tx, ctx, &c, None, Some(line), touched).await?;
     match cl.by_hand {
         Some(h) => {
             // Its entry comes back on its own day.
@@ -1488,7 +1500,7 @@ pub async fn unclear(st: &AppState, ctx: &CompanyCtx, id: Uuid, line: Uuid) -> A
                 crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
             }
             let to = Deposit { line: Uuid::nil(), account: h.account.clone(), date: h.date.clone() };
-            clear_all(st, &mut tx, ctx, &c, Some(&to), None, &mut touched).await?;
+            clear_all(st, &mut *tx, ctx, &c, Some(&to), None, touched).await?;
             c.data.cleared = Some(*h);
         }
         None => {
@@ -1504,10 +1516,7 @@ pub async fn unclear(st: &AppState, ctx: &CompanyCtx, id: Uuid, line: Uuid) -> A
     }
     let today = invoices::today();
     c.data.history.push(event(ctx, "bank_match_undone", today, None, None));
-    update(&mut tx, ctx, &c).await?;
-    tx.commit().await?;
-    touched.finish(st, ctx).await;
-    Ok(())
+    update(tx, ctx, &c).await
 }
 
 // ---------------------------------------------------------------------------

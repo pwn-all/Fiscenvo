@@ -104,17 +104,26 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   debit in its currency. A bill, cash payment outside a float, or purchase waiting for approval cannot close a
   bank debit. Enter it separately and match it when approved.
 
-A line is reconciled once: the match claims it before any payment is recorded, so a second attempt
-(another tab, automation, the assistant) gets `409 already_reconciled`, and a failure removes the
-payments it recorded. Matching and undoing one line never overlap: while either runs, the other gets
-the same 409. Two lines matched to the same bill or claim at once: one gets `409 already_reconciled`
+A line is reconciled once, and whole or not at all: the line and everything it settles (payments of invoices and
+bills, claims, receipts, a batch and its status, a cheque, a pay run or a returned salary) are written in one
+transaction with the audit entries, and so is an undo. A failure, a lost connection or a server that stops in the
+middle leaves nothing behind. A second attempt (another tab, automation, the assistant) gets
+`409 already_reconciled`, a document changed since the match checked it `409 invoice_changed`. Matching and undoing one
+line never overlap: while either runs, the other gets the first 409. Two lines matched to the same bill or claim at once: one gets `409 already_reconciled`
 (afterwards `422 links: already_linked`), so a bill is never settled twice. A Stripe payment link a recorded payment retires is switched off at Stripe only after
 the line is released, so a slow Stripe never holds the line. An opening bill cannot be deleted.
 Undoing a match still clears the payment if an earlier version put that bill in the trash.
-A payment left by an interrupted match is recognised by the line id in its reference, including
-after a full restore. Undoing the line removes it, and matching again reuses it. A match or its
-undo holds the company's row (shared) from before its first document is written until the line is saved, so a key
-rotation, a return filed or the books closed wait for it or come before it: never between the documents and the line.
+A match or its undo locks the company's row (shared) and then its documents (invoices, then batches, then purchases,
+each in id order), so a key rotation, a return filed or the books closed wait for it or come before it.
+
+**Interrupted matches of earlier versions**, which wrote the payments one by one: `POST /automation/run` puts them right
+before it sends or books anything (`repaired.bank`): a line with only some of its payments goes back to unmatched
+without them (`undone`), a line that its pay run names but that does not know it is matched to the run (`completed`;
+the run is freed when the line is gone or booked otherwise), and a batch whose bills are all paid is paid (`batches`).
+Each once, and never in a closed or filed period or under a signed-off reconciliation. By hand the same happens: a
+payment left by such a match is recognised by the line id in its reference, also after a full restore, so undoing the
+line removes it and matching again reuses it; matching a salary line again completes its run, and undoing the line
+frees the run.
 - **Matched to a supplier payment batch** (money out, [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)): a
   line of exactly an approved or sent batch's total, from the batch's account, is suggested as *Payment batch*;
   accepting it (`{ links: [{ kind: "batch", id }] }`) matches the line to each bill of the batch for what the

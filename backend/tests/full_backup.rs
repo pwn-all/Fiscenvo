@@ -2158,3 +2158,35 @@ async fn a_backup_counts_once_every_part_is_downloaded() {
     let actions: Vec<&str> = audit.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
     assert_eq!(actions, ["data.exported", "data.export_started"]);
 }
+
+/// A restore whose server died is failed for everyone by the same test once it has been silent for ten minutes: the
+/// uploads can be checked again, more can be uploaded, and it does not hold up the company's next job.
+#[tokio::test]
+async fn an_interrupted_restore_can_be_checked_again() {
+    let Some((db, mut b)) = backup_owner().await else { return };
+    let parts = sample_backup(&mut b).await;
+    let target = new_company(&mut b, "Falcon Restored LLC").await;
+    let id = upload(&mut b, &target, &parts).await;
+    let path = format!("{target}/backup/jobs/{id}");
+    let silent = async |minutes: i32| {
+        let sql = "UPDATE backup_jobs SET status = 'restoring', updated_at = now() - make_interval(mins => $2) WHERE id = $1::uuid";
+        sqlx::query(sql).bind(&id).bind(minutes).execute(&db).await.unwrap();
+    };
+    let run = |dry: bool| json!({ "password": ZIP_PW, "dry_run": dry });
+    // Nine minutes: it may still be at work.
+    silent(9).await;
+    assert_eq!(b.ok("GET", &path, None).await["status"], "restoring");
+    let (status, err) = b.call("POST", &format!("{path}/run"), Some(run(true))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_checked")));
+    silent(11).await;
+    let j = b.ok("GET", &path, None).await;
+    assert_eq!((j["status"].as_str(), j["info"]["error"].as_str()), (Some("failed"), Some("interrupted")), "{j}");
+    let (status, err) = b.call("POST", &format!("{path}/run"), Some(run(false))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_checked")), "checked first");
+    b.ok("POST", &format!("{path}/run"), Some(run(true))).await;
+    assert_eq!(wait(&mut b, &target, &id).await["status"], "checked");
+    silent(11).await;
+    let chunk = json!({ "file": 1, "seq": 4000, "data": "AA==" });
+    b.ok("POST", &format!("{path}/chunks"), Some(chunk)).await;
+    assert_eq!(b.ok("GET", &path, None).await["status"], "uploading");
+}

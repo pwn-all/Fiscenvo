@@ -784,7 +784,6 @@ async fn import_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ImportIn) -
     m.data.bundle = None;
     m.data.result = Some(counts.clone());
     apply(st, ctx, &m, p).await?;
-    ctx.audit(&st.db, "migration.completed", json!({ "source": m.source, "counts": counts })).await;
     Ok(Json(json!({ "dry_run": false, "result": counts })))
 }
 
@@ -2645,6 +2644,8 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
     }
     io::advance_sequences(&mut tx, ctx.id, &profile, p.invoices.iter().map(|x| x.2.as_str())).await?;
     write_move(&mut tx, ctx, done).await?;
+    let details = json!({ "source": done.source, "counts": done.data.result });
+    ctx.audit_tx(&mut tx, "migration.completed", details).await?;
     tx.commit().await?;
     Ok(())
 }

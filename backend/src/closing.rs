@@ -564,12 +564,12 @@ async fn close(
     data.signed_from = Some(from.to_string());
     data.override_reason = reason.filter(|_| override_needed);
     save(&mut tx, &ctx, saved, end, &data).await?;
-    tx.commit().await?;
     if let Some((action, details)) = action {
-        ctx.audit(&st.db, action, details).await;
+        ctx.audit_tx(&mut tx, action, details).await?;
     }
-    let overridden = data.override_reason.is_some();
-    ctx.audit(&st.db, "ledger.close_signed", json!({ "period_end": end.to_string(), "override": overridden })).await;
+    let details = json!({ "period_end": end.to_string(), "override": data.override_reason.is_some() });
+    ctx.audit_tx(&mut tx, "ledger.close_signed", details).await?;
+    tx.commit().await?;
     // The period's audit files and return files, kept in Files (B099).
     let fresh = ctx.refreshed(&st.db).await?;
     crate::return_file::archive_books_or_log(&st, &fresh, from, end).await;

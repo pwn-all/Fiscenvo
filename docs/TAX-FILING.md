@@ -1671,7 +1671,13 @@ separate audit file and seal for each consecutive period of up to five years. A 
 all its parts together. Each has a separate seal that **Check a return file** can verify. A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
 made. A VAT group's period a member joined or left within (a day the FTA set) has an audit file for each part of
 the same membership (`<TRN>_FAF_<from>_<to>`), the member's own return one of its own days; a part that cannot be made
-leaves the return's files and the audit trail archived all the same (the error is logged). Archiving again adds
+leaves the return's files and the audit trail archived all the same (the notice below names it). When the archive of a
+filed return or of closed books was not written (the server stopped, a disk was full), the next `POST /automation/run`
+of an owner or admin writes it (`tax_archive`), one per run, the oldest first, and tries again after a day if that
+failed. Until then the notice `archive_missing` names the period. The return's own files hold the approved figures
+whenever they are made. The audit file is of the books as they are then: books of a closed or filed period do not
+change, and when they give other figures than the approved return all the same (one filed over changed books), the notice
+`archive_differs` says so. Archiving again adds
 versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
 estate keeps VAT records 15 years. Lengthen the folder's retention for those records.

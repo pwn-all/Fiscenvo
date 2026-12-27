@@ -334,7 +334,8 @@ of the UAE calendar year of the newest version, or seven years after the end of 
 falls in when that is later (`409 retention` on deletion): the same books, bank and salary files support the Corporate
 Tax return (Federal Decree-Law No. 47 of 2022, Art. 56(1)). A file of 10 October 2026 is kept until 31 December 2033,
 or until 30 June 2034 when the financial year ends in June. Extend it for real estate.
-Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
+A period whose files were not written is archived at the next visit of an owner or admin, and the notices say so until
+then. Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
 like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
 
 Look for **Managed**. Only the archive writer can designate these folders. Names, parents and access

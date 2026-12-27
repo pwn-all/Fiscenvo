@@ -459,14 +459,14 @@ pub async fn import_register(
     .await?
     .ok_or_else(changed)?;
     let run = Run { id, month: start, status: "draft".into(), kind: "regular".into(), data, updated_at };
-    tx.commit().await?;
-    ctx.audit(
-        &st.db,
+    ctx.audit_tx(
+        &mut tx,
         "payroll.imported",
         json!({ "run_id": run.id, "month": month_key(start), "employees": run.data.lines.len(),
                 "new_employees": new_employees.len(), "replaced": replaced }),
     )
-    .await;
+    .await?;
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "run": run.to_json(), "new_employees": new_employees.len(), "replaced": replaced })),

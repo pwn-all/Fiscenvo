@@ -334,8 +334,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
         .bind(seal_doc(&ctx.dek, "employee_loans", id, &req.data))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "payroll.loan_created", json!({ "loan_id": id, "employee_id": employee })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.loan_created", json!({ "loan_id": id, "employee_id": employee })).await;
     let loan = Loan { id, employee_id: employee, data: req.data };
     let name = super::load_employee(&st, &ctx, employee).await?.data.name;
     Ok((StatusCode::CREATED, Json(to_json(&loan, &super::load_runs(&st, &ctx).await?, Some(&name)))).into_response())
@@ -375,8 +375,8 @@ async fn update(
         .bind(seal_doc(&ctx.dek, "employee_loans", id, &req.data))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "payroll.loan_updated", json!({ "loan_id": id, "employee_id": old.employee_id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.loan_updated", json!({ "loan_id": id, "employee_id": old.employee_id })).await;
     let name = super::load_employee(&st, &ctx, old.employee_id).await?.data.name;
     Ok(Json(to_json(&Loan { data: req.data, ..old }, &runs, Some(&name))))
 }
@@ -401,8 +401,8 @@ async fn remove(
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "payroll.loan_deleted", json!({ "loan_id": id, "employee_id": old.employee_id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.loan_deleted", json!({ "loan_id": id, "employee_id": old.employee_id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

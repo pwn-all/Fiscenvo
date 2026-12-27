@@ -396,7 +396,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         crate::direct_debits::index_forms(st, ctx).await?;
         return Ok(json!({ "skipped": "restored" }));
     }
+    // First: nobody is reminded of an invoice a match or a credit note cut off in the middle left open.
+    let credit_notes = crate::invoices::settle_interrupted(st, ctx).await?;
+    let repaired = json!({ "bank": bank::repair(st, ctx).await?, "credit_notes": credit_notes });
     Ok(json!({
+        "repaired": repaired,
         // Payments recorded while the exchange rates did not answer get theirs before anything reads the books.
         "fx_filled": crate::fx::fill_missing(st, ctx).await?,
         "sales": sales::automate(st, ctx).await?,
@@ -410,6 +414,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         // Direct debits the bank paid are recorded on their invoices before the feed brings their lines (statuses
         // only: nothing is sent from here).
         "direct_debits": crate::direct_debits::automate(st, ctx).await?,
+        // Settlement imports cut off in the middle, before the bank's lines meet their payouts.
+        "marketplaces": crate::marketplaces::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
         // The bank's statuses of supplier payments sent through it (statuses only: nothing is sent from here).
@@ -437,6 +443,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "tax": crate::filings::automate(st, ctx).await?,
         // The e-invoicing provider and go-live dates of the company's phase: 90, 30 and 7 days before (docs/E-INVOICING.md).
         "einvoicing_reminders": crate::mandate::automate(st, ctx).await?,
+        // A filed return or closed books whose files the tax archive lacks (docs/FILES.md "Tax archive").
+        "tax_archive": crate::return_file::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))

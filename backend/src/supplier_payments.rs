@@ -930,9 +930,9 @@ pub async fn batch_bills(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: Uui
 
 /// Whether batch `b` changes now that bank lines matched or released its bills: `Some(true)` it is paid (all its bills
 /// matched), `Some(false)` sent again (one released), `None` it stays as it is.
-async fn settlement(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Option<bool>> {
+async fn settlement(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Batch) -> AppResult<Option<bool>> {
     let covered = covered(&b.data.items);
-    let links = crate::bank::batch_links(st, ctx, b.id).await?;
+    let links = crate::bank::batch_links(tx, ctx, b.id).await?;
     let all = b
         .data
         .items
@@ -943,39 +943,88 @@ async fn settlement(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Opt
     Ok(from.contains(&b.status.as_str()).then_some(all))
 }
 
-/// After a bank line matched or released bills of these batches: a batch whose bills are all matched is
-/// paid, one with a bill released is sent again. Each batch in one transaction under its row lock, decided again under
-/// it: a reset takes a bill's payment off holding that lock (`reopen_in`), so what is read under it is what stands.
-pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>) -> AppResult<()> {
-    if ids.is_empty() {
-        return Ok(());
+/// Locks batches `ids` in `tx` and then their purchases with the caller's `bills`: a batch is always locked before its
+/// purchases, each in id order.
+pub(crate) async fn lock_batches(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+    bills: &[Uuid],
+) -> AppResult<()> {
+    let mut all = bills.to_vec();
+    if !ids.is_empty() {
+        sqlx::query("SELECT id FROM payment_batches WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+            .bind(ctx.id)
+            .bind(ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT expense_id FROM payment_batch_items WHERE company_id = $1 AND batch_id = ANY($2)",
+        )
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        all.extend(held);
     }
+    if !all.is_empty() {
+        expenses::lock_rows(tx, ctx, &all).await?;
+    }
+    Ok(())
+}
+
+/// After a bank line matched or released bills of these batches, in the transaction that wrote them: a batch whose
+/// bills are all matched is paid, one with a bill released is sent again. Decided under the batch's row lock, which a
+/// reset holds too when it takes a bill's payment off (`reopen_in`), so what is read under it is what stands.
+pub async fn settle_batches(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<()> {
     for id in ids {
-        // Most matches change nothing of their batch: only one that may is locked.
-        if settlement(st, ctx, &load_batch(st, ctx, *id).await?).await?.is_none() {
-            continue;
-        }
-        let mut tx = ctx.begin(&st.db).await?;
-        let mut b = load_for_update(&mut tx, ctx, *id).await?;
-        if let Some(all) = settlement(st, ctx, &b).await? {
+        let mut b = load_for_update(&mut *tx, ctx, *id).await?;
+        if let Some(all) = settlement(&mut *tx, ctx, &b).await? {
             let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
             if all && b.status == "approved" {
-                set_off(st, &mut tx, ctx, &b).await?; // paid before it was marked sent
+                set_off(st, &mut *tx, ctx, &b).await?; // paid before it was marked sent
             }
             if b.data.sent_at.is_none() {
                 b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc())); // the bank paid it: it was sent
             }
-            transition_tx(&mut tx, ctx, &mut b, from, to).await?;
-            tx.commit().await?;
-            ctx.audit(
-                &st.db,
-                &format!("payment_batch.{}", if all { "paid" } else { "unpaid" }),
-                json!({ "batch_id": b.id }),
-            )
-            .await;
+            transition_tx(&mut *tx, ctx, &mut b, from, to).await?;
+            let action = if all { "payment_batch.paid" } else { "payment_batch.unpaid" };
+            ctx.audit_tx(&mut *tx, action, json!({ "batch_id": b.id })).await?;
         }
     }
     Ok(())
+}
+
+/// Batches whose bills are all matched but that still wait for the bank (versions that settled the batch after its
+/// bank line, cut off in between) become paid.
+pub(crate) async fn settle_interrupted(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let mut done = 0;
+    for b in load_batches(st, ctx).await?.iter().filter(|b| matches!(b.status.as_str(), "approved" | "sent")) {
+        let settled: AppResult<bool> = async {
+            let mut tx = ctx.begin(&st.db).await?;
+            // An approved batch no line pays yet waits to be sent, also when its credit notes cover all of it.
+            if (b.status == "approved" && crate::bank::batch_links(&mut tx, ctx, b.id).await?.is_empty())
+                || settlement(&mut tx, ctx, b).await?.is_none()
+            {
+                return Ok(false);
+            }
+            lock_batches(&mut tx, ctx, &[b.id], &[]).await?;
+            settle_batches(st, &mut tx, ctx, &[b.id]).await?;
+            tx.commit().await?;
+            Ok(true)
+        }
+        .await;
+        match settled {
+            Ok(settled) => done += usize::from(settled),
+            Err(e) => tracing::warn!("payment batch {} not settled: {e:?}", b.id),
+        }
+    }
+    Ok(done)
 }
 
 /// A bank line that paid batch `id` is undone (`bank::undo_links`): a paid batch is sent again and takes its bills
@@ -1555,13 +1604,13 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             r => r?,
         };
     }
-    tx.commit().await?;
-    ctx.audit(
-        &st.db,
+    ctx.audit_tx(
+        &mut tx,
         "payment_batch.created",
         json!({ "batch_id": id, "bills": data.items.len(), "needs_approval": status == "pending" }),
     )
-    .await;
+    .await?;
+    tx.commit().await?;
     // Below the owner's amount a batch is approved when made.
     if status == "approved" {
         crate::rules::emit(st, ctx.id, "payment_batch", id, "approved", &[], &[]).await;
@@ -1621,8 +1670,12 @@ async fn approve(
     b.approved_by = Some(ctx.auth.user_id);
     b.data.approved_by_name = Some(ctx.auth.name.clone());
     b.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
-    transition(&st, &ctx, &mut b, &["pending"], "approved").await?;
-    ctx.audit(&st.db, "payment_batch.approved", json!({ "batch_id": id })).await;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, &ctx, &b).await?;
+    transition_tx(&mut tx, &ctx, &mut b, &["pending"], "approved").await?;
+    ctx.audit_tx(&mut tx, "payment_batch.approved", json!({ "batch_id": id })).await?;
+    tx.commit().await?;
+    b.status = "approved".into();
     crate::rules::emit(&st, ctx.id, "payment_batch", id, "approved", &[], &[]).await;
     let names = account_names(&st, &ctx).await?;
     Ok(Json(detail(&ctx, &b, &names)))
@@ -1785,12 +1838,15 @@ async fn mark_sent(
         "sent"
     };
     transition_tx(&mut tx, &ctx, &mut b, &["approved"], to).await?;
+    ctx.audit_tx(&mut tx, "payment_batch.sent", json!({ "batch_id": id, "cheques": b.data.cheques.len() })).await?;
+    let settle = !covered(&b.data.items).is_empty();
+    if settle {
+        // Covered transfers alone leave nothing for a bank line: the batch is paid now.
+        settle_batches(&st, &mut tx, &ctx, &[id]).await?;
+    }
     tx.commit().await?;
     b.status = to.into();
-    ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id, "cheques": b.data.cheques.len() })).await;
-    if !covered(&b.data.items).is_empty() {
-        // Covered transfers alone leave nothing for a bank line: the batch is paid now.
-        settle_batches(&st, &ctx, &HashSet::from([id])).await?;
+    if settle {
         b = load_batch(&st, &ctx, id).await?;
     }
     crate::rules::emit(&st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
@@ -1822,7 +1878,7 @@ async fn cancel(
                 AppError::conflict("already_reconciled", "A bill of this batch is being matched right now; reload it")
             })?);
         }
-        if !crate::bank::batch_links(&st, &ctx, b.id).await?.is_empty() {
+        if !crate::bank::batch_links(&mut *st.db.acquire().await?, &ctx, b.id).await?.is_empty() {
             return Err(AppError::conflict(
                 "batch_paid",
                 "A bank line paid bills of this batch; undo that match first",
@@ -1836,6 +1892,7 @@ async fn cancel(
         }
         unset_off(&st, &mut tx, &ctx, &b).await?;
         transition_tx(&mut tx, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
+        ctx.audit_tx(&mut tx, "payment_batch.cancelled", json!({ "batch_id": id })).await?;
         tx.commit().await?;
         b.status = "cancelled".into();
         Ok(())
@@ -1845,7 +1902,6 @@ async fn cancel(
         lease.release().await;
     }
     done?;
-    ctx.audit(&st.db, "payment_batch.cancelled", json!({ "batch_id": id })).await;
     touch_portals(&st, &ctx, &b).await;
     let names = account_names(&st, &ctx).await?;
     Ok(Json(detail(&ctx, &b, &names)))
@@ -2392,22 +2448,25 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, id: Uuid, answer: &Value) -> App
         b.data.sent_at.get_or_insert_with(|| rfc3339(now));
     }
     transition_tx(&mut tx, ctx, &mut b, &[from.as_str()], &to).await?;
+    ctx.audit_tx(&mut tx, "payment_batch.bank_status", summary).await?;
+    if to != from {
+        ctx.audit_tx(&mut tx, &format!("payment_batch.{to}"), json!({ "batch_id": id, "by": "bank" })).await?;
+    }
+    let settle = !released.is_empty() && matches!(to.as_str(), "approved" | "sent");
+    if settle {
+        // What is left may be only transfers its credit notes cover: nothing for a bank line, nor for the bank (every
+        // payment of a batch still approved was rejected), so they are set off and the batch is paid.
+        settle_batches(st, &mut tx, ctx, &[id]).await?;
+    }
     tx.commit().await?;
     b.status = to.clone();
-    ctx.audit(&st.db, "payment_batch.bank_status", summary).await;
-    if to != from {
-        if to == "sent" {
-            crate::rules::emit(st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
-        }
-        ctx.audit(&st.db, &format!("payment_batch.{to}"), json!({ "batch_id": id, "by": "bank" })).await;
+    if to == "sent" && to != from {
+        crate::rules::emit(st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
     }
     if !released.is_empty() || to != from {
         touch_portals(st, ctx, &b).await;
     }
-    if !released.is_empty() && matches!(b.status.as_str(), "approved" | "sent") {
-        // What is left may be only transfers its credit notes cover: nothing for a bank line, nor for the bank (every
-        // payment of a batch still approved was rejected), so they are set off and the batch is paid.
-        settle_batches(st, ctx, &HashSet::from([id])).await?;
+    if settle {
         b = load_batch(st, ctx, id).await?;
     }
     Ok(b)

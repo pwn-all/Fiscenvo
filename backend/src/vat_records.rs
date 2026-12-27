@@ -157,10 +157,10 @@ async fn write_off(
     }
     let stale = crate::payments::retire_stale_link(&mut s);
     invoices::save_in(&mut tx, &ctx, &mut [&mut s]).await?;
+    ctx.audit_tx(&mut tx, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await?;
     tx.commit().await?;
     invoices::touch_portals(&st, &ctx, &[&mut s]).await;
     crate::payments::switch_off(&st, &ctx, stale).await;
-    ctx.audit(&st.db, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await;
     Ok(Json(invoices::issued_json(&st, &ctx, &s, None).await?))
 }
 
@@ -244,9 +244,9 @@ async fn cancel_write_off(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates.collect::<Vec<_>>()).await?;
     s.doc.write_offs.retain(|w| w.id != wid);
     let stale = crate::payments::retire_stale_link(&mut s);
-    invoices::save(&st, &ctx, &mut s).await?;
+    let details = json!({ "invoice_id": id, "write_off_id": wid });
+    invoices::save_with(&st, &ctx, &mut [&mut s], "invoice.write_off_cancelled", details).await?;
     crate::payments::switch_off(&st, &ctx, stale).await;
-    ctx.audit(&st.db, "invoice.write_off_cancelled", json!({ "invoice_id": id, "write_off_id": wid })).await;
     Ok(Json(invoices::issued_json(&st, &ctx, &s, None).await?))
 }
 
@@ -481,8 +481,8 @@ async fn export_evidence(
         }
     }
     s.doc.export_evidence = Some(req);
-    invoices::save(&st, &ctx, &mut s).await?;
-    ctx.audit(&st.db, "invoice.export_evidence_updated", json!({ "invoice_id": id })).await;
+    let details = json!({ "invoice_id": id });
+    invoices::save_with(&st, &ctx, &mut [&mut s], "invoice.export_evidence_updated", details).await?;
     Ok(Json(s.to_json(None)))
 }
 

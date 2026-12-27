@@ -1673,8 +1673,8 @@ async fn update(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(AppError::not_found)?;
+    ctx.audit_tx(&mut tx, "project.updated", json!({ "project_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "project.updated", json!({ "project_id": id })).await;
     crate::rules::emit(&st, ctx.id, "project", id, "updated", &changed, &[]).await;
     Ok(Json(detail(&st, &ctx, id).await?))
 }

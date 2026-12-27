@@ -443,11 +443,9 @@ pub async fn link_bills(st: &AppState, ctx: &CompanyCtx, rows: &[BillRow], held:
     let done = async {
         let mut linked = false;
         for (b, supplier) in fits(&load_all(st, ctx).await?) {
-            if crate::expenses::set_supplier(st, ctx, b.e.id, Some(supplier), b.e.updated_at).await? {
-                ctx.audit(&st.db, "expense.supplier_linked", json!({ "expense_id": b.e.id, "supplier_id": supplier }))
-                    .await;
-                linked = true;
-            }
+            let details = json!({ "expense_id": b.e.id, "supplier_id": supplier });
+            let trail = ("expense.supplier_linked", details);
+            linked |= crate::expenses::set_supplier(st, ctx, b.e.id, Some(supplier), b.e.updated_at, trail).await?;
         }
         Ok(linked)
     }
@@ -694,15 +692,11 @@ async fn relink(
         // Only a profile of the bill's supplier (`link_to`): another would pay this bill to someone else.
         let mut chosen = crate::expenses::ExpenseData { supplier_id: Some(req.supplier_id), ..e.data.clone() };
         link_to(&load_all(&st, &ctx).await?, &mut chosen)?;
-        if !crate::expenses::set_supplier(&st, &ctx, id, Some(req.supplier_id), e.updated_at).await? {
+        let details = json!({ "expense_id": id, "from": e.data.supplier_id, "to": req.supplier_id });
+        let trail = ("expense.supplier_changed", details);
+        if !crate::expenses::set_supplier(&st, &ctx, id, Some(req.supplier_id), e.updated_at, trail).await? {
             return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
         }
-        ctx.audit(
-            &st.db,
-            "expense.supplier_changed",
-            json!({ "expense_id": id, "from": e.data.supplier_id, "to": req.supplier_id }),
-        )
-        .await;
         Ok(())
     }
     .await;

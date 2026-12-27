@@ -327,13 +327,25 @@ async fn load(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppRes
     Ok((s, held, docs))
 }
 
-async fn save_event(st: &AppState, ctx: &CompanyCtx, mut tx: crate::db::Tx, s: &mut Stored) -> AppResult<()> {
+/// Saves the invoice with its retention `event` and the audit entry in `tx`; returns the payment link it retired, for
+/// `event_saved` once committed.
+async fn save_event(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+    action: &str,
+    event: Uuid,
+) -> AppResult<Option<String>> {
     let stale = crate::payments::retire_stale_link(s);
-    invoices::save_in(&mut tx, ctx, &mut [s]).await?;
-    tx.commit().await?;
+    let details = json!({ "invoice_id": s.id, "event_id": event });
+    invoices::save_in(&mut *tx, ctx, &mut [s]).await?;
+    ctx.audit_tx(tx, action, details).await?;
+    Ok(stale)
+}
+
+async fn event_saved(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, stale: Option<String>) {
     crate::payments::switch_off(st, ctx, stale).await;
     invoices::touch_portals(st, ctx, &[s]).await;
-    Ok(())
 }
 
 /// The amount asked (default: all still held), more than nothing and at most what is held, and the event's date: valid,
@@ -402,8 +414,9 @@ async fn release(
         };
         let days = moved(&before, &after).into_iter().chain(moved(&after, &before));
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
-        save_event(&st, &ctx, tx, &mut s).await?;
-        ctx.audit(&st.db, "invoice.retention_released", json!({ "invoice_id": id, "event_id": eid })).await;
+        let stale = save_event(&mut tx, &ctx, &mut s, "invoice.retention_released", eid).await?;
+        tx.commit().await?;
+        event_saved(&st, &ctx, &mut s, stale).await;
         return Ok(Json(with_state(s.to_json(None), &s, &docs)).into_response());
     }
     let mut e = Errors::default();
@@ -485,8 +498,9 @@ async fn write_off(
         account: Some(account),
         reason: req.reason,
     });
-    save_event(&st, &ctx, tx, &mut s).await?;
-    ctx.audit(&st.db, "invoice.retention_written_off", json!({ "invoice_id": id, "event_id": eid })).await;
+    let stale = save_event(&mut tx, &ctx, &mut s, "invoice.retention_written_off", eid).await?;
+    tx.commit().await?;
+    event_saved(&st, &ctx, &mut s, stale).await;
     Ok(Json(with_state(s.to_json(None), &s, &docs)))
 }
 
@@ -522,8 +536,9 @@ async fn cancel(
     for day in moved(&before, &after.events).into_iter().chain(moved(&after.events, &before)) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
     }
-    save_event(&st, &ctx, tx, &mut s).await?;
-    ctx.audit(&st.db, "invoice.retention_event_cancelled", json!({ "invoice_id": id, "event_id": event })).await;
+    let stale = save_event(&mut tx, &ctx, &mut s, "invoice.retention_event_cancelled", event).await?;
+    tx.commit().await?;
+    event_saved(&st, &ctx, &mut s, stale).await;
     Ok(Json(with_state(s.to_json(None), &s, &invoices::load_all(&st, &ctx).await?)))
 }
 

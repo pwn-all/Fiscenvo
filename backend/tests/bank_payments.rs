@@ -936,21 +936,28 @@ async fn a_rejection_arriving_while_the_other_transfer_is_matched() {
     let import = json!({ "content": statement, "filename": "s.csv" });
     ceo.ok("POST", &format!("{base}/bank/accounts/{main}/import"), Some(import)).await;
     let line = id(&ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await["items"][0]);
-    // The bank's answer waits for the batch while the line is matched.
+    // The bank's answer waits for the batch, and so does the match, which changes the batch with its bill.
     let mut tx = db.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
         .bind(&b)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
     let mut other = ceo.clone();
     let status = format!("{batches}/{b}/bank-status");
-    let (asked, ()) = tokio::join!(other.call("POST", &status, None), async {
-        common::wait_blocked(&db, 1, "FROM payment_batches WHERE id = $1 AND company_id = $2 FOR UPDATE").await;
-        let links = json!({ "links": [{ "kind": "expense", "id": g }] });
-        ceo.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(links)).await;
-        tx.commit().await.unwrap();
-    });
+    let matching = format!("{base}/bank/transactions/{line}/match");
+    let links = json!({ "links": [{ "kind": "expense", "id": g }] });
+    let (asked, _, ()) = tokio::join!(
+        other.call("POST", &status, None),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            ceo.ok("POST", &matching, Some(links)).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            tx.commit().await.unwrap();
+        }
+    );
     assert!(asked.0.is_success(), "{asked:?}");
     let batch = ceo.ok("GET", &format!("{batches}/{b}"), None).await;
     assert_eq!(batch["status"], "paid", "{batch}");

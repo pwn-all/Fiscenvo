@@ -541,6 +541,34 @@ pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
     panic!("{n} sessions never waited behind {holder}");
 }
 
+/// A pool whose sessions bear `name`, so a test can end just those (`kill_blocked`).
+pub async fn named_pool(url: &str, name: &str) -> sqlx::PgPool {
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let db = sqlx::PgPool::connect_with(options.application_name(name)).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    db
+}
+
+/// Waits until a session of `name` waits for a lock, and ends it there: what a request leaves behind when its server
+/// dies in the middle of it.
+pub async fn kill_blocked(db: &sqlx::PgPool, name: &str) {
+    for _ in 0..500 {
+        let killed = sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() \
+             AND application_name = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(name)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        if !killed.is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no session of {name} ever waited for a lock");
+}
+
 /// Runs a `LOCK TABLE` statement without joining a deadlock across tests. The tests share one database, and a
 /// queued table lock blocks every later reader of that table, including another test's request that its own held
 /// transaction waits for. So the lock gives up after a moment and is asked for again.

@@ -471,6 +471,11 @@ data or keys.
 - **Audit log:** logins, failed logins, suspicious-session revocations, company/profile changes,
   invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
   e-invoice submissions. Each entry records the actor, IP and time; owners, admins and auditors can read it.
+  Whatever posts or changes a posting (documents, payments, purchases, claims, payroll, settlements, cheques, loans,
+  leases, assets, stock, marketplaces, the till's sessions, returns, disclosures, imports, deletions and restores)
+  writes its entry in its own transaction (`audit_tx`): an entry that cannot be written stops the posting, so none
+  stands without its trail (FTA Requirements Document 3.2.3; a source test keeps new code to it). Sign-ins, reads,
+  emails and settings that post nothing are logged beside their action, and a failure to log them does not stop it.
 - **Integrity chain** (FTA Requirements Document 3.2.4 minimum requirements 4 and 7, 3.2.3; checklist 2.26).
   A company's audit log entries, and every write of its posted documents (issued invoices and credit notes,
   journals, purchases, filed returns: `posting_chain`, an entry with the SHA-256 of the record's plaintext exactly

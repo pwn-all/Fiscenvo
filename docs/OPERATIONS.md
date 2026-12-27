@@ -192,7 +192,10 @@ archive_timeout = 60
 - The full backup needs temporary disk space for the backup's size on the instance that runs the job
   (`TMPDIR`, by default `/tmp`), and stores the parts in PostgreSQL (`backup_chunks`) until they are
   downloaded or an hour has passed. Size the database volume for the largest company backup that may be
-  waiting, and keep `/tmp` on a disk with room for it. A restore runs in one transaction.
+  waiting, and keep `/tmp` on a disk with room for it. A restore runs in one transaction. Each job has its own folder
+  there (`fiscenvo-backup-…`, the files inside encrypted), deleted with the job. What a server that stopped in the middle
+  leaves is deleted when an instance on that disk starts and every hour after: a folder in use is locked by its process
+  and never touched, one without a lock goes after a day without changes.
 - The audit log is never purged by the application. Keep it in backups for at least as long as tax
   records (5 years for VAT, 15 years for VAT records related to real estate, Executive Regulation
   Art. 71(2); 7 years for Corporate Tax).

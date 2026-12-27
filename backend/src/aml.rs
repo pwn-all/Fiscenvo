@@ -177,8 +177,9 @@ async fn lock_group(tx: &mut sqlx::PgConnection, company: Uuid, contact: Uuid, r
 /// Stores the movement (its AED value) and opens or joins one case when the linked window reaches the threshold:
 /// the same contact's counted movements within `window_days`. A movement without a contact is never linked to
 /// another. The same source is stored once; saved again (a deal edited) while in no case, it takes the new amount.
-/// A card, or a profile that is off, stores nothing.
-pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+/// A card, or a profile that is off, stores nothing. In the transaction that saves the movement itself, so neither
+/// stands without the other.
+pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
     let s = settings(st, ctx).await?;
     if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) {
         return Ok(());
@@ -189,10 +190,8 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
         return Ok(());
     }
     let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
-    // The movement is already committed: a return filed or books closed since then must not fail it with a 409.
-    let mut tx = ctx.refreshed(&st.db).await?.begin(&st.db).await?;
     if let Some(contact) = ev.contact_id {
-        lock_group(&mut tx, ctx.id, contact, report).await?;
+        lock_group(tx, ctx.id, contact, report).await?;
     }
     let id = Uuid::now_v7();
     let inserted = sqlx::query(
@@ -263,10 +262,7 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             })
         }
     };
-    let Some(end) = end else {
-        tx.commit().await?;
-        return Ok(());
-    };
+    let Some(end) = end else { return Ok(()) };
     let open: Option<Uuid> = match ev.contact_id {
         None => None,
         Some(contact) => {
@@ -298,7 +294,7 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
             .bind(seal_doc(&ctx.dek, "aml_cases", cid, &CaseData::default()))
             .execute(&mut *tx)
             .await?;
-            ctx.audit_tx(&mut tx, "aml.case_opened", json!({ "case_id": cid, "report": report })).await?;
+            ctx.audit_tx(tx, "aml.case_opened", json!({ "case_id": cid, "report": report })).await?;
             cid
         }
     };
@@ -315,16 +311,15 @@ pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResul
     .bind(end)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 /// A payment removed or replaced before it joined a case is no longer a movement.
-pub async fn forget(st: &AppState, ctx: &CompanyCtx, source_id: Uuid) -> AppResult<()> {
+pub async fn forget(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, source_id: Uuid) -> AppResult<()> {
     sqlx::query("DELETE FROM aml_events WHERE company_id = $1 AND source_id = $2 AND case_id IS NULL")
         .bind(ctx.id)
         .bind(source_id)
-        .execute(&st.db)
+        .execute(tx)
         .await?;
     Ok(())
 }

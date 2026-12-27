@@ -669,8 +669,9 @@ Each must be an issued invoice of the same buyer, principal, currency and rate, 
 consumer's, a deemed supply, an excluded transaction alike), not an advance, not written off; otherwise `422
 credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices. Not with lines
 returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
-the PDF lists them under *Original invoices*. On issue the credit settles the original first, then the others in
-order, while credit is left.
+the PDF lists them under *Original invoices*. In the transaction that issues it the credit settles the original first, then the others in
+order, while credit is left. A note that an earlier version issued without coming to settle it is settled by the next
+`POST /automation/run`, once: not when its credit was ever applied or refunded, and not in a closed or filed period.
 
 **An invoice credited in parts.** VAT is rounded per document (Executive Regulation Art. 61), so the parts can round to a
 fils more or less than the invoice's VAT. On issue each credit note keeps 5% of its net unless the VAT then left on the

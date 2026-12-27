@@ -5039,3 +5039,69 @@ async fn a_tax_reminder_retries_only_the_recipients_smtp_refused() {
         assert_eq!((count(&owner), count(&admin)), if reject { (1, 0) } else { (0, 1) });
     }
 }
+
+/// A return filed just before the server stopped has no archive: the notices say so, and the next visit of an owner or
+/// admin makes it, once, with the return as it was approved (1,000.00 of supplies, 50.00 payable). When the books give
+/// other figures by then, the notice says that instead.
+#[tokio::test]
+async fn a_filed_return_without_its_archive_is_archived_by_the_next_visit() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let cid = &base["/api/companies/".len()..];
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let files = async |b: &mut Browser| {
+        let all = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+        let of = |p: &Value| p["files"].as_array().unwrap().clone();
+        let mut files =
+            all["periods"].as_array().map(|p| p.iter().flat_map(of).collect::<Vec<_>>()).unwrap_or_default();
+        files.sort_by_key(|f| f["name"].to_string());
+        files
+    };
+    let names = |files: &[Value]| files.iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let notices = async |b: &mut Browser| {
+        let n = b.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
+        let mine = |x: &&Value| x["code"].as_str().unwrap_or_default().starts_with("archive_");
+        let found = n["notices"].as_array().unwrap().iter().filter(mine);
+        found
+            .map(|x| (x["code"].as_str().unwrap().to_string(), x["kind"].to_string(), x["date"].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let whole = names(&files(&mut b).await);
+    assert_eq!(whole.len(), 6, "{whole:?}");
+    // As the server left it that stopped after the return was marked filed, a while ago.
+    let lose = async || {
+        for sql in [
+            "DELETE FROM files WHERE company_id = $1::uuid",
+            "DELETE FROM file_folders WHERE company_id = $1::uuid",
+            "DELETE FROM audit_log WHERE company_id = $1::uuid AND action = 'filing.archived'",
+            "UPDATE filings SET updated_at = now() - interval '11 minutes' WHERE company_id = $1::uuid",
+        ] {
+            sqlx::query(sql).bind(cid).execute(&db).await.unwrap();
+        }
+    };
+    let told = |code: &str| vec![(code.to_string(), "\"vat\"".to_string(), "\"2026-03-31\"".to_string())];
+    lose().await;
+    assert_eq!(files(&mut b).await.len(), 0);
+    assert_eq!(notices(&mut b).await, told("archive_missing"));
+    let run = format!("{base}/automation/run");
+    assert_eq!(b.ok("POST", &run, None).await["tax_archive"]["archived"], 1);
+    assert_eq!(names(&files(&mut b).await), whole);
+    assert!(notices(&mut b).await.is_empty());
+    assert_eq!(b.ok("POST", &run, None).await["tax_archive"]["archived"], 0, "once");
+
+    // The sale is out of the books by then: the return's own file still says what was approved.
+    lose().await;
+    sqlx::query("UPDATE invoices SET deleted_at = now() WHERE company_id = $1::uuid")
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(b.ok("POST", &run, None).await["tax_archive"]["archived"], 1);
+    let kept = files(&mut b).await;
+    let json = kept.iter().find(|f| f["name"] == "VAT201-2026-01-01-2026-03-31.json").unwrap();
+    let doc: Value =
+        serde_json::from_slice(&download(&b, &format!("{base}/files/{}/content", id(json))).await).unwrap();
+    assert_eq!(doc["figures"]["payable"], "50.00", "{doc}");
+    assert_eq!(notices(&mut b).await, told("archive_differs"));
+}

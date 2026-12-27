@@ -12372,4 +12372,8 @@ export const zh: Record<string, string> = {
   "rf.reversed": "退款已冲销：贷项余额重新可用",
   "pay.rate_missing": "{date} 的汇率尚缺，来源恢复后自动补上",
   "cl.chk.payments_without_rate": "尚未取得汇率的外币收付款：其汇兑差额尚未入账",
+  "notice.archive_missing": "税务档案缺少截至 {date} 期间的文件（已提交的申报表或已结账的账簿）。所有者或管理员下次打开公司时会补存缺少的文件；对申报表也可以使用“再次归档”。",
+  "notice_cta.archive_missing": "打开档案",
+  "notice.archive_differs": "截至 {date} 期间的申报表归档较晚，当时账簿的数字已有不同。申报文件显示已批准的数字，审计文件显示归档时的账簿。",
+  "notice_cta.archive_differs": "打开档案",
 };

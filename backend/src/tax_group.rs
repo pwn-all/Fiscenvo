@@ -2853,7 +2853,9 @@ async fn put_tax_group(
         }
         _ => None,
     };
-    let (g, ()) = consolidation::update_locked(&st, &auth, id, &read, |g| {
+    let concerned = loaded.iter().map(|m| &m.ctx).collect();
+    let trail = Some((concerned, "tax_group.updated", json!({ "group_id": id })));
+    let (g, ()) = consolidation::update_locked(&st, &auth, id, &read, trail, |g| {
         apply_tax_group_update(g, tg, companies)?;
         if let (Some(ptg), Some(snaps)) = (g.tax_group.as_mut(), &refreshed_snapshots) {
             ptg.exit_snapshots = snaps.clone();
@@ -2862,9 +2864,6 @@ async fn put_tax_group(
         Ok(())
     })
     .await?;
-    for m in members(&st, &auth, &g.companies).await? {
-        m.ctx.audit(&st.db, "tax_group.updated", json!({ "group_id": id })).await;
-    }
     Ok(Json(consolidation::group_json(id, &g)))
 }
 
@@ -2937,15 +2936,14 @@ async fn delete_tax_group(State(st): State<AppState>, auth: Auth, Path(id): Path
     session_only(&auth)?;
     let g = load_group(&st, &auth, id).await?;
     let all = members(&st, &auth, &g.companies).await?;
-    consolidation::update_locked(&st, &auth, id, &consolidation::version(&g), |g| {
+    let concerned = all.iter().map(|m| &m.ctx).collect();
+    let trail = Some((concerned, "tax_group.removed", json!({ "group_id": id })));
+    consolidation::update_locked(&st, &auth, id, &consolidation::version(&g), trail, |g| {
         filed_kept(g)?;
         g.tax_group = None;
         Ok(())
     })
     .await?;
-    for m in all {
-        m.ctx.audit(&st.db, "tax_group.removed", json!({ "group_id": id })).await;
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4536,7 +4534,9 @@ async fn file_period(
     let exit_snapshots = tg_after.exit_snapshots;
     // Written only over the group it was worked out from (`update_locked`): of two requests marking the same return
     // filed, or one changing the group's dates meanwhile, the second gets 409.
-    let (g, ()) = consolidation::update_locked(&st, &auth, gid, &read, |g| {
+    let concerned = period_ms.iter().map(|m| &m.ctx).collect();
+    let trail = Some((concerned, "tax_group.filed", json!({ "group_id": gid, "period_start": p.start.to_string() })));
+    let (g, ()) = consolidation::update_locked(&st, &auth, gid, &read, trail, |g| {
         let tg = g.tax_group.as_ref().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(p.start)) {
             return Err(AppError::conflict("already_filed", "This group return is already marked filed"));
@@ -4551,9 +4551,6 @@ async fn file_period(
         Ok(())
     })
     .await?;
-    for m in period_ms {
-        m.ctx.audit(&st.db, "tax_group.filed", json!({ "group_id": gid, "period_start": p.start.to_string() })).await;
-    }
     Ok(Json(consolidation::group_json(gid, &g)))
 }
 
@@ -4876,7 +4873,10 @@ async fn disclose(
     refresh_exit_snapshots(&st, &auth, &l, &mut tg_after, Some(p.start)).await?;
     let exit_snapshots = tg_after.exit_snapshots;
     // Recorded only over the group it was worked out from (`update_locked`).
-    consolidation::update_locked(&st, &auth, gid, &read, |g| {
+    let concerned = l.ms.iter().map(|m| &m.ctx).collect();
+    let details = json!({ "group_id": gid, "period_start": p.start.to_string() });
+    let trail = Some((concerned, "tax_group.disclosed", details));
+    consolidation::update_locked(&st, &auth, gid, &read, trail, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         let f =
             tg.filed.iter_mut().find(|f| v::parse_date(&f.start) == Some(p.start)).ok_or_else(AppError::not_found)?;
@@ -4885,11 +4885,6 @@ async fn disclose(
         Ok(())
     })
     .await?;
-    for m in &l.ms {
-        m.ctx
-            .audit(&st.db, "tax_group.disclosed", json!({ "group_id": gid, "period_start": p.start.to_string() }))
-            .await;
-    }
     Ok(Json(view))
 }
 
@@ -4950,7 +4945,9 @@ async fn unfile_period(
         !map.is_empty()
     });
     refresh_after_filing_change(&st, &auth, &l, &mut tg_after, day).await?;
-    consolidation::update_locked(&st, &auth, gid, &read, |g| {
+    let concerned = l.ms.iter().map(|m| &m.ctx).collect();
+    let trail = Some((concerned, "tax_group.unfiled", json!({ "group_id": gid, "period_start": day.to_string() })));
+    consolidation::update_locked(&st, &auth, gid, &read, trail, |g| {
         let tg = g.tax_group.as_mut().ok_or_else(AppError::not_found)?;
         if tg.filed.iter().any(|f| v::parse_date(&f.start) == Some(day) && !f.disclosures.is_empty()) {
             return Err(AppError::conflict("disclosed", "A group return with a voluntary disclosure stays filed"));
@@ -4959,9 +4956,6 @@ async fn unfile_period(
         Ok(())
     })
     .await?;
-    for m in &l.ms {
-        m.ctx.audit(&st.db, "tax_group.unfiled", json!({ "group_id": gid, "period_start": day.to_string() })).await;
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5101,10 +5095,7 @@ async fn put_loss_transfer(
         owner: Some(req.owner.trim().to_owned()),
         held_since: Some(req.held_since.clone()),
     };
-    filings::set_loss_transfer(&st, (&from.ctx, pa), (&to.ctx, pb), side("out", &to), side("in", &from)).await?;
-    for m in [&from, &to] {
-        m.ctx.audit(&st.db, "ct.loss_transfer", json!({ "group_id": gid, "period_start": req.period_start })).await;
-    }
+    filings::set_loss_transfer(&st, (&from.ctx, pa), (&to.ctx, pb), side("out", &to), side("in", &from), gid).await?;
     transfers_json(&st, &auth, &g.companies, &req.period_start).await
 }
 

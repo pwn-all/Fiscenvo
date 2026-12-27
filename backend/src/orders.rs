@@ -1140,7 +1140,8 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
     Ok(())
 }
 
-/// Locks invoices (deposits, and the invoice a credit note corrects) while what is left of them is checked.
+/// Locks invoices (deposits, the invoice a credit note corrects, all that one change writes) in one order, so two
+/// requests on the same ones never deadlock.
 pub(crate) async fn lock_invoices(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
     sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
         .bind(ctx.id)
@@ -2432,12 +2433,11 @@ async fn deliver_in(
     n.doc.delivered_at = Some(now());
     n.doc.delivered_by = Some(ctx.auth.name.clone());
     n.status = "delivered".into();
-    Ok(())
+    let details = json!({ "delivery_note_id": n.id, "sales_order_id": n.order_id });
+    ctx.audit_tx(tx, "delivery_note.delivered", details).await
 }
 
 async fn note_delivered(st: &AppState, ctx: &CompanyCtx, n: &Note) {
-    let event = json!({ "delivery_note_id": n.id, "sales_order_id": n.order_id });
-    ctx.audit(&st.db, "delivery_note.delivered", event).await;
     let data = json!({ "object": "delivery_note", "id": n.id, "number": n.number, "status": "delivered",
                        "sales_order_id": n.order_id, "date": n.doc.date });
     crate::webhooks::emit(st, ctx.id, "delivery_note.delivered", data).await;
@@ -2498,8 +2498,8 @@ pub async fn cancel(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> 
     }
     n.status = "cancelled".into();
     save_note(&mut tx, ctx, &mut n).await?;
+    ctx.audit_tx(&mut tx, "delivery_note.cancelled", json!({ "delivery_note_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "delivery_note.cancelled", json!({ "delivery_note_id": id })).await;
     crate::portal::touch(st, ctx, n.doc.customer_id).await;
     Ok(())
 }

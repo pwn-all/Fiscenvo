@@ -1082,6 +1082,10 @@ pub struct InvoiceDoc {
     /// in parts add up to its VAT.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited_vat: Option<Decimal>,
+    /// Set on issue of a credit note: it settled the invoices it corrects (or found nothing to settle) in the
+    /// transaction that issued it. One without it may have been cut off before (`settle_interrupted`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub settles_on_issue: bool,
 }
 
 /// The evidence of an export of goods (Executive Regulation Art. 30(1)-(5), as amended by Cabinet Decision 100/2024).
@@ -1579,6 +1583,7 @@ impl Stored {
         let mut out = serde_json::to_value(&self.doc).expect("invoice serialises");
         let obj = out.as_object_mut().expect("invoice is an object");
         obj.remove("seller");
+        obj.remove("settles_on_issue");
         obj.insert("id".into(), json!(self.id));
         obj.insert("status".into(), json!(self.status));
         obj.insert("number".into(), json!(self.number));
@@ -1877,9 +1882,28 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
     Ok(())
 }
 
+/// `save_all` with its audit entry in the same transaction.
+pub(crate) async fn save_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    docs: &mut [&mut Stored],
+    action: &str,
+    details: Value,
+) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, docs).await?;
+    ctx.audit_tx(&mut tx, action, details).await?;
+    tx.commit().await?;
+    touch_portals(st, ctx, docs).await;
+    Ok(())
+}
+
 /// `save_all` inside the caller's transaction (the cheque register writes a cheque and the documents it settles
 /// together); after committing, the caller refreshes the customers' portals (`touch_portals`).
 pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
+    if docs.len() > 1 {
+        crate::orders::lock_invoices(tx, ctx, &docs.iter().map(|s| s.id).collect::<Vec<_>>()).await?;
+    }
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
         crate::revisions::track(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
@@ -3467,6 +3491,7 @@ pub(crate) async fn issue_loaded(
         .map(|p| p.amount)
         .sum();
     let total = s.doc.totals().tax_inclusive;
+    s.doc.settles_on_issue = credit && !self_billed;
     s.doc.prepaid = (s.kind == "invoice" && paid > Decimal::ZERO).then(|| round2(paid.min(total)));
     // The files its e-invoice embeds, frozen as they are now (IBG-24).
     s.doc.embedded = embed(st, ctx, &s.doc.input).await?;
@@ -3596,17 +3621,20 @@ pub(crate) async fn issue_loaded(
     if booked.is_none() {
         queue_issued(st, &mut tx, ctx, &s).await?;
     }
+    // A credit note first settles what the customer still owes on the invoice it corrects, in the transaction that
+    // issues it; whatever is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its
+    // purchase above.) A credit note for several invoices settles them in order, the original first, while credit is
+    // left.
+    let stale =
+        if credit && !self_billed { Box::pin(settle_references(st, &mut tx, ctx, &mut s)).await? } else { Vec::new() };
     tx.commit().await?;
     crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
     // For a self-billed purchase integrations hear of the expense it booked.
     if let Some(e) = &booked {
         crate::expenses::inserted(st, ctx, e).await;
     }
-    // A credit note first settles what the customer still owes on the invoice it corrects; whatever
-    // is left stays as credit to apply elsewhere or refund. (A self-billed one settled with its purchase above.)
-    // A credit note for several invoices settles them in order, the original first, while credit is left.
-    if credit && !self_billed {
-        settle_references(st, ctx, &mut s).await;
+    for link in stale {
+        crate::payments::switch_off(st, ctx, Some(link)).await;
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
     // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
@@ -3614,25 +3642,89 @@ pub(crate) async fn issue_loaded(
     Ok(s)
 }
 
-async fn settle_references(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
-    let id = s.id;
+/// Settles the invoices credit note `s` corrects with it, in the transaction that issues it (its row is written in
+/// `tx`), which locked the invoices (`credits::check`). One it cannot settle (paid already, a closed period) is left; the note stays as credit. Returns the Stripe
+/// links retired, to switch off once committed.
+async fn settle_references(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+) -> AppResult<Vec<String>> {
+    let mut stale = Vec::new();
     for target in credits::references(s) {
-        // The invoice may be written meanwhile (a payment page): each try reloads both documents.
-        for _ in 0..3 {
-            let auto = ApplyIn { invoice_id: Some(target), ..Default::default() };
-            match settle_credit(st, ctx, id, auto, true).await {
-                Ok(applied) => {
-                    *s = applied;
-                    break;
-                }
-                Err(AppError::Api { code: "invoice_changed", .. }) => continue,
-                Err(e) => {
-                    tracing::info!("credit note {id} issued without settling invoice {target}: {e:?}");
-                    break;
-                }
+        let auto = ApplyIn { invoice_id: Some(target), ..Default::default() };
+        // Refused before it writes anything, so the transaction goes on; a database error ends it.
+        match settle_credit(st, &mut *tx, ctx, s, auto, true).await {
+            Ok((_, link)) => stale.extend(link),
+            Err(e @ AppError::Api { .. }) => {
+                tracing::info!("credit note {} issued without settling invoice {target}: {e:?}", s.id);
             }
+            Err(e) => return Err(e),
         }
     }
+    Ok(stale)
+}
+
+/// Credit notes of versions that settled the invoice after issuing, cut off in between: they settle it now, once
+/// (`InvoiceDoc::settles_on_issue`). One whose credit was ever applied, or refunded, was not cut off: what became of
+/// it is the member's decision. Never into a closed or filed period (`settle_credit`).
+pub(crate) async fn settle_interrupted(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let docs = load_all(st, ctx).await?;
+    let owed: HashMap<Uuid, Decimal> =
+        docs.iter().filter(|s| s.issued() && s.kind == "invoice").map(|s| (s.id, s.doc.totals().due)).collect();
+    let open = |id: &Uuid| owed.get(id).is_some_and(|due| *due > Decimal::ZERO);
+    let mut done = 0;
+    for s in docs {
+        if !s.issued()
+            || s.kind != "credit_note"
+            || s.doc.settles_on_issue
+            || s.imported.is_some()
+            || !s.doc.payments.is_empty()
+            || !credits::references(&s).iter().any(open)
+        {
+            continue;
+        }
+        // Issued here (a restored or imported note comes without its history, which could say why it is open).
+        let issued: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'invoice.issued' \
+             AND details->>'invoice_id' = $2)",
+        )
+        .bind(ctx.id)
+        .bind(s.id.to_string())
+        .fetch_one(&st.db)
+        .await?;
+        let before = crate::revisions::versions::<InvoiceDoc>(st, ctx, "invoices", s.id).await?;
+        if !issued || before.iter().any(|(_, d)| !d.payments.is_empty()) {
+            continue;
+        }
+        let settled: AppResult<bool> = async {
+            let mut tx = ctx.begin(&st.db).await?;
+            crate::orders::lock_invoices(
+                &mut tx,
+                ctx,
+                &credits::references(&s).into_iter().chain([s.id]).collect::<Vec<_>>(),
+            )
+            .await?;
+            let mut s = load_in(&mut tx, ctx, s.id).await?;
+            if !s.doc.payments.is_empty() {
+                return Ok(false);
+            }
+            let stale = Box::pin(settle_references(st, &mut tx, ctx, &mut s)).await?;
+            tx.commit().await?;
+            for link in stale {
+                crate::payments::switch_off(st, ctx, Some(link)).await;
+            }
+            touch_portals(st, ctx, &[&mut s]).await;
+            Ok(!s.doc.payments.is_empty())
+        }
+        .await;
+        match settled {
+            Ok(settled) => done += usize::from(settled),
+            Err(e) => tracing::warn!("credit note {} not settled: {e:?}", s.id),
+        }
+    }
+    Ok(done)
 }
 
 /// The account a self-billed invoice paid by credit transfer names (ibr-192-ae): the IBAN of the supplier's profile
@@ -4196,19 +4288,18 @@ async fn queue_issued(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyC
     let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": "issued" });
     crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
     let tenders: Vec<_> = s.doc.payments.iter().filter(|p| p.applied_with.is_none()).map(|p| p.id).collect();
-    for (event, data) in payment_events(s, &tenders, false) {
-        crate::webhooks::emit_in(st, tx, ctx.id, event, &data).await?;
-    }
-    Ok(())
+    queue_payments(st, tx, ctx, s, &tenders, false).await
 }
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
+/// Returns the Stripe links it retired, for `received_booked`.
 pub async fn insert_received(
     st: &AppState,
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     s: &mut Stored,
-) -> AppResult<()> {
+) -> AppResult<Vec<String>> {
+    s.doc.settles_on_issue = s.kind == "credit_note";
     credits::check(tx, ctx, s).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
@@ -4231,16 +4322,17 @@ pub async fn insert_received(
         Err(e) => return Err(e.into()),
     }
     crate::review::consider_in(tx, ctx, "invoice", s.id, Some("import")).await?;
-    queue_issued(st, tx, ctx, s).await
+    queue_issued(st, tx, ctx, s).await?;
+    // A credit note settles the sale it corrects.
+    if s.kind == "credit_note" { Box::pin(settle_references(st, tx, ctx, s)).await } else { Ok(Vec::new()) }
 }
 
-/// After a received sale is stored, a credit note settles the sale it corrects.
-pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, mut s: Stored) -> Stored {
-    if s.kind == "credit_note" {
-        settle_references(st, ctx, &mut s).await;
+/// Once a received sale is committed: the Stripe links it retired go off, and the customer's portal shows it.
+pub async fn received_booked(st: &AppState, ctx: &CompanyCtx, s: &Stored, stale: Vec<String>) {
+    for link in stale {
+        crate::payments::switch_off(st, ctx, Some(link)).await;
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
-    s
 }
 
 /// The principal of an agent-billed draft, frozen with the document on issue.
@@ -4571,24 +4663,25 @@ pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Paym
 /// `record_payment` on the version `s` the caller loaded and checked: 409 `invoice_changed` if the invoice changed
 /// since, so a check of its payments still holds when the payment is written.
 pub async fn record_payment_on(st: &AppState, ctx: &CompanyCtx, s: Stored, req: PaymentIn) -> AppResult<Stored> {
-    let (s, stale) = record_payment_to(st, ctx, s, req, None).await?;
-    crate::payments::switch_off(st, ctx, stale).await;
-    Ok(s)
+    let mut p = check_payment(st, ctx, s, req, None).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    write_payment(st, &mut tx, ctx, &mut p).await?;
+    tx.commit().await?;
+    touch_portals(st, ctx, &[&mut p.s]).await;
+    crate::payments::switch_off(st, ctx, p.stale).await;
+    Ok(p.s)
 }
 
-/// Records a payment on the version `s` the caller loaded and checked (409 `invoice_changed` if it changed since), in
-/// the same write taking out `replacing` (a payment it supersedes, such as one an interrupted bank match left with
-/// another amount): both happen or neither does. Returns the Stripe link it retired, for the caller to switch off
-/// ([`crate::payments::switch_off`]) outside any lock.
-pub async fn record_payment_replacing(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    s: Stored,
-    req: PaymentIn,
-    replacing: Option<Uuid>,
-) -> AppResult<(Stored, Option<String>)> {
-    ctx.require(Role::Accountant)?;
-    record_payment_to(st, ctx, s, req, replacing).await
+/// A payment checked and entered on its document (`check_payment`), not written yet (`write_payment`).
+pub(crate) struct NewPayment {
+    pub s: Stored,
+    pub id: Uuid,
+    /// The payment it supersedes, taken out in the same write.
+    replaced: Option<Uuid>,
+    was_paid: bool,
+    /// The Stripe link it retires, for the caller to switch off ([`crate::payments::switch_off`]) once committed.
+    pub stale: Option<String>,
+    movement: crate::aml::Event,
 }
 
 /// A receipt before the sale is a separate tax point to the extent paid (VAT Arts. 25, 26,
@@ -4603,15 +4696,16 @@ pub(crate) fn check_receipt_date(s: &Stored, day: Date) -> AppResult<()> {
     Ok(())
 }
 
-async fn record_payment_to(
+/// Checks payment `req` on the version `s` the caller loaded, in place of `replacing` (one an interrupted bank match
+/// left with another amount). Writes nothing.
+pub(crate) async fn check_payment(
     st: &AppState,
     ctx: &CompanyCtx,
     mut s: Stored,
     req: PaymentIn,
     replacing: Option<Uuid>,
-) -> AppResult<(Stored, Option<String>)> {
+) -> AppResult<NewPayment> {
     ctx.require(Role::Accountant)?;
-    let id = s.id;
     if let Some(cid) = s.doc.input.customer_id {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }
@@ -4668,7 +4762,7 @@ async fn record_payment_to(
         }
     }
     let pid = Uuid::now_v7();
-    let pay = crate::aml::Event {
+    let movement = crate::aml::Event {
         contact_id: s.doc.input.customer_id,
         // The AED threshold, at the rate the money is worth.
         amount: round2(req.amount * rate.unwrap_or_else(|| s.doc.fx())),
@@ -4706,21 +4800,44 @@ async fn record_payment_to(
         return Err(AppError::field("date", "before_write_off"));
     }
     let stale = crate::payments::retire_stale_link(&mut s);
-    crate::aml::before_save(st, ctx, &pay).await?;
-    save(st, ctx, &mut s).await?;
-    crate::aml::after_save(st, ctx, &pay).await?;
+    crate::aml::before_save(st, ctx, &movement).await?;
+    Ok(NewPayment { s, id: pid, replaced, was_paid, stale, movement })
+}
+
+/// Writes a checked payment in the caller's transaction with everything that goes with it: the audit entry, the
+/// webhook events and the AML movement. 409 `invoice_changed` if the document changed since it was checked. After the
+/// commit the caller refreshes the customer's portal (`touch_portals`) and switches `stale` off.
+pub(crate) async fn write_payment(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    p: &mut NewPayment,
+) -> AppResult<()> {
+    save_in(&mut *tx, ctx, &mut [&mut p.s]).await?;
+    let s = &p.s;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
-    ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
-    if let Some(old) = replaced {
-        crate::aml::forget(st, ctx, old).await?;
+    ctx.audit_tx(&mut *tx, action, json!({ "invoice_id": s.id, "payment_id": p.id })).await?;
+    if let Some(old) = p.replaced {
+        crate::aml::forget(&mut *tx, ctx, old).await?;
         // As if it had been deleted first: the audit trail and webhook consumers see both changes.
-        ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": old })).await;
-        let status = s.payment_status(&s.doc.totals());
-        let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": old });
-        crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
+        payment_removed(st, &mut *tx, ctx, s, old).await?;
     }
-    emit_payments(st, ctx, &s, &[pid], was_paid).await;
-    Ok((s, stale))
+    queue_payments(st, &mut *tx, ctx, s, &[p.id], p.was_paid).await?;
+    crate::aml::after_save(st, tx, ctx, &p.movement).await
+}
+
+/// The trail and the webhook of a payment taken off `s`, in the transaction that saves it.
+async fn payment_removed(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    pid: Uuid,
+) -> AppResult<()> {
+    ctx.audit_tx(&mut *tx, "invoice.payment_removed", json!({ "invoice_id": s.id, "payment_id": pid })).await?;
+    let status = s.payment_status(&s.doc.totals());
+    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": pid });
+    crate::webhooks::emit_in(st, tx, ctx.id, "payment.deleted", &data).await
 }
 
 /// The accounts a member may record a payment into (B064), `(code, name)`: the company's bank accounts (not credit
@@ -4739,12 +4856,20 @@ async fn deposit_accounts_route(State(st): State<AppState>, ctx: CompanyCtx) -> 
     Ok(Json(json!(list.into_iter().map(|(code, name)| json!({ "code": code, "name": name })).collect::<Vec<_>>())))
 }
 
-/// One payment event per entry, one settlement event for the whole write. A receipt can pay an
-/// already settled invoice again (for example a second checkout on a retired payment link).
-pub(crate) async fn emit_payments(st: &AppState, ctx: &CompanyCtx, s: &Stored, payments: &[Uuid], was_paid: bool) {
+/// One payment event per entry, one settlement event for the whole write, in the transaction that records them. A
+/// receipt can pay an already settled invoice again (for example a second checkout on a retired payment link).
+pub(crate) async fn queue_payments(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    payments: &[Uuid],
+    was_paid: bool,
+) -> AppResult<()> {
     for (event, data) in payment_events(s, payments, was_paid) {
-        crate::webhooks::emit(st, ctx.id, event, data).await;
+        crate::webhooks::emit_in(st, &mut *tx, ctx.id, event, &data).await?;
     }
+    Ok(())
 }
 
 fn payment_events(s: &Stored, payments: &[Uuid], was_paid: bool) -> Vec<(&'static str, Value)> {
@@ -4785,21 +4910,40 @@ async fn apply(
 
 /// Applies credit from an issued credit note to an open invoice of the same customer and currency:
 /// the invoice balance and the credit left both fall by the amount; no money moves.
-pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn) -> AppResult<Stored> {
-    settle_credit(st, ctx, id, req, false).await
+pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, mut req: ApplyIn) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    // The invoice it corrects never changes once issued: read first, to lock both documents in one order.
+    let peek = load(st, ctx, id).await?;
+    req.invoice_id = req.invoice_id.or_else(|| peek.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id));
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::orders::lock_invoices(&mut tx, ctx, &req.invoice_id.into_iter().chain([id]).collect::<Vec<_>>()).await?;
+    let mut cn = load_in(&mut tx, ctx, id).await?;
+    let (mut inv, stale) = settle_credit(st, &mut tx, ctx, &mut cn, req, false).await?;
+    tx.commit().await?;
+    touch_portals(st, ctx, &[&mut inv, &mut cn]).await;
+    crate::payments::switch_off(st, ctx, stale).await;
+    Ok(cn)
 }
 
-async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, on_issue: bool) -> AppResult<Stored> {
-    ctx.require(Role::Accountant)?;
-    let mut cn = load(st, ctx, id).await?;
+/// Applies credit note `cn` (as `tx` holds it) to an invoice and saves both in `tx`. Everything is checked before the
+/// first write. Returns the invoice and the Stripe link it retired.
+async fn settle_credit(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    cn: &mut Stored,
+    req: ApplyIn,
+    on_issue: bool,
+) -> AppResult<(Stored, Option<String>)> {
+    let id = cn.id;
     if !cn.issued() || cn.kind != "credit_note" {
         return Err(AppError::conflict("conflict", "Only issued credit notes can be applied"));
     }
-    let target = req
-        .invoice_id
-        .or_else(|| cn.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id))
-        .ok_or_else(|| AppError::field("invoice_id", "required"))?;
-    let mut inv = load(st, ctx, target).await.map_err(|_| AppError::field("invoice_id", "invalid"))?;
+    let target = req.invoice_id.ok_or_else(|| AppError::field("invoice_id", "required"))?;
+    let mut inv = match load_in(&mut *tx, ctx, target).await {
+        Err(AppError::Api { code: "not_found", .. }) => return Err(AppError::field("invoice_id", "invalid")),
+        other => other?,
+    };
     let (a, b) = (&inv.doc.input, &cn.doc.input);
     if !inv.issued()
         || inv.kind != "invoice"
@@ -4809,7 +4953,7 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
     {
         return Err(AppError::field("invoice_id", "invalid"));
     }
-    let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
+    let held = crate::payments::held_by_refunds(st, ctx, cn).await?;
     // Automatic settlement can only start once both documents exist, even for a future-dated sale.
     let date = if on_issue {
         a.issue_date.as_str().max(&b.issue_date).to_owned()
@@ -4824,7 +4968,7 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         None => e.add("date", "invalid_date"),
         // As for a payment: a document brought over at a cut-over is settled after it (its opening balance
         // holds what came before), and neither side's opening settlement could be undone later.
-        Some(d) if [&inv, &cn].iter().any(|s| s.imported.is_some_and(|c| d <= c)) => e.add("date", "before_cutover"),
+        Some(d) if [&inv, &*cn].iter().any(|s| s.imported.is_some_and(|c| d <= c)) => e.add("date", "before_cutover"),
         Some(d) if [a, b].iter().any(|i| v::parse_date(&i.issue_date).is_some_and(|issued| d < issued)) => {
             e.add("date", "out_of_range");
         }
@@ -4860,21 +5004,16 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         voucher: None,
         voucher_balance: None,
     };
-    let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
+    let (for_inv, for_cn) = (entry(cn, cn_rate), entry(&inv, inv_rate));
     inv.doc.payments.push(for_inv);
     cn.doc.payments.push(for_cn);
     let stale = crate::payments::retire_stale_link(&mut inv);
-    save_all(st, ctx, &mut [&mut inv, &mut cn]).await?;
+    save_in(&mut *tx, ctx, &mut [&mut inv, &mut *cn]).await?;
     // Both entries have the same id. The credit settles the invoice once.
-    emit_payments(st, ctx, &inv, &[pid], false).await;
-    crate::payments::switch_off(st, ctx, stale).await;
-    ctx.audit(
-        &st.db,
-        "invoice.credit_applied",
-        json!({ "credit_note_id": id, "invoice_id": target, "payment_id": pid }),
-    )
-    .await;
-    Ok(cn)
+    queue_payments(st, &mut *tx, ctx, &inv, &[pid], false).await?;
+    let details = json!({ "credit_note_id": id, "invoice_id": target, "payment_id": pid });
+    ctx.audit_tx(tx, "invoice.credit_applied", details).await?;
+    Ok((inv, stale))
 }
 
 async fn remove_payment(
@@ -4889,20 +5028,33 @@ async fn remove_payment(
 pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let lease = crate::bank::claim(st, pid).await?;
-    let result = remove_payment_locked(st, ctx, id, pid, false).await;
+    let result = async {
+        // Applied credit is one entry on two documents: both locked in one order.
+        let other = load(st, ctx, id).await?.doc.payments.iter().find(|p| p.id == pid).and_then(|p| p.applied_with);
+        let mut tx = ctx.begin(&st.db).await?;
+        crate::orders::lock_invoices(&mut tx, ctx, &other.into_iter().chain([id]).collect::<Vec<_>>()).await?;
+        let mut s = remove_payment_in(st, &mut tx, ctx, id, pid, false).await?;
+        tx.commit().await?;
+        touch_portals(st, ctx, &[&mut s]).await;
+        Ok(s)
+    }
+    .await;
     lease.release().await;
     result
 }
 
-/// A bank reset holds the line lease and removes the payment its own match created.
-pub(crate) async fn remove_payment_locked(
+/// Takes payment `pid` off document `id` in the caller's transaction, with its trail. `undo`: a bank reset, which
+/// holds the line's lease and removes the payment its own match created. After the commit the caller refreshes the
+/// customer's portal (`touch_portals`).
+pub(crate) async fn remove_payment_in(
     st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     pid: Uuid,
     undo: bool,
 ) -> AppResult<Stored> {
-    let mut s = load(st, ctx, id).await?;
+    let mut s = load_in(&mut *tx, ctx, id).await?;
     let payment = s.doc.payments.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
     // Money a payment provider took or gave back really moved: removed here, the next sync would record the
     // payment again under a new id, free of the refunds already made from it (docs/API.md "Online payments").
@@ -4961,19 +5113,16 @@ pub(crate) async fn remove_payment_locked(
     // Applied credit is one entry on two documents: remove it from both.
     match removed {
         Some(other) => {
-            let mut o = load(st, ctx, other).await?;
+            let mut o = load_in(&mut *tx, ctx, other).await?;
             opening(&o)?;
             o.doc.payments.retain(|p| p.id != pid);
             crate::payments::ensure_refunds_covered(&o)?;
-            save_all(st, ctx, &mut [&mut s, &mut o]).await?;
+            save_in(&mut *tx, ctx, &mut [&mut s, &mut o]).await?;
         }
-        None => save(st, ctx, &mut s).await?,
+        None => save_in(&mut *tx, ctx, &mut [&mut s]).await?,
     }
-    crate::aml::forget(st, ctx, pid).await?;
-    ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": pid })).await;
-    let status = s.payment_status(&s.doc.totals());
-    let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": pid });
-    crate::webhooks::emit(st, ctx.id, "payment.deleted", data).await;
+    crate::aml::forget(&mut *tx, ctx, pid).await?;
+    payment_removed(st, tx, ctx, &s, pid).await?;
     Ok(s)
 }
 

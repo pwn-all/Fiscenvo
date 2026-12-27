@@ -1940,10 +1940,19 @@ pub(crate) async fn lock_for_billing(
 
 /// Booked expenses with these ids, whatever their date (the purchases behind fixed assets).
 pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<StoredExpense>> {
+    load_ids_in(&st.db, ctx, ids).await
+}
+
+/// `load_ids` as the caller's connection (or open transaction) sees them.
+pub(crate) async fn load_ids_in(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<Vec<StoredExpense>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    load(&st.db, ctx, None, None, false, Some(ids)).await
+    load(db, ctx, None, None, false, Some(ids)).await
 }
 
 /// `load_range` up to `to` for rules that look back over older purchases (`filings::vat_inputs`): one that cannot be
@@ -2364,7 +2373,9 @@ pub(crate) async fn insert_row(
     .bind(data.earlier_liability())
     .fetch_one(&mut *conn)
     .await?;
-    // Every new purchase, whatever made it: one an accountant typed in stays out of the review queue.
+    // Every new purchase, whatever made it: in the trail with it; one an accountant typed in stays out of the review
+    // queue.
+    ctx.audit_tx(&mut *conn, "expense.created", json!({ "expense_id": id, "approval": approval })).await?;
     crate::review::consider_in(conn, ctx, "expense", id, None).await?;
     Ok(StoredExpense {
         id,
@@ -2381,9 +2392,8 @@ pub(crate) async fn insert_row(
     })
 }
 
-/// Audit entry, webhook and approvers' notice for a committed new expense.
+/// Webhook and approvers' notice for a committed new expense.
 pub async fn inserted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
-    ctx.audit(&st.db, "expense.created", json!({ "expense_id": e.id, "approval": e.approval })).await;
     let event = json!({ "object": "expense", "id": e.id, "status": e.approval.as_deref().unwrap_or("recorded") });
     crate::webhooks::emit(st, ctx.id, "expense.created", event).await;
     if e.approval.as_deref() == Some("pending") {
@@ -2465,7 +2475,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
     let date = validate_entry(&st, &ctx, &mut data).await?;
-    let mut e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
+    let (mut e, mut tx) = insert_tx(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
     if let Some(m) = e.data.payment_method.as_deref() {
         let ev = crate::aml::Event {
@@ -2478,8 +2488,10 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
             entity: false,
             foreign: false,
         };
-        crate::aml::after_save(&st, &ctx, &ev).await?;
+        crate::aml::after_save(&st, &mut tx, &ctx, &ev).await?;
     }
+    tx.commit().await?;
+    inserted(&st, &ctx, &e).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let v = shown(&st, &ctx, &mut e, false, frozen).await?;
     Ok((StatusCode::CREATED, Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
@@ -2804,11 +2816,11 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     }
     let after = crate::items::bill_effects(&mut tx, &ctx, &next).await?;
     crate::items::ensure_effects_open(&st, &ctx, &effects, &after).await?;
+    ctx.audit_tx(&mut tx, "expense.updated", json!({ "expense_id": id, "approval": approval })).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
     }
-    ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
     crate::rules::emit(&st, ctx.id, "expense", id, "updated", &fields_changed, &[]).await;
     let was_pending = e.approval.as_deref() == Some("pending");
     e.data = data;
@@ -2902,9 +2914,9 @@ async fn confirm(
     .await?;
     e.updated_at = updated
         .ok_or_else(|| AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"))?;
+    ctx.audit_tx(&mut tx, "expense.confirmed", json!({ "expense_id": id, "approval": approval })).await?;
     tx.commit().await?;
     (e.data, e.approval, e.submitted_by) = (data, approval, Some(ctx.auth.user_id));
-    ctx.audit(&st.db, "expense.confirmed", json!({ "expense_id": id, "approval": e.approval })).await;
     if e.approval.is_some() {
         purchasing::notify_submitted(&st, &ctx, &e).await;
     }
@@ -3007,16 +3019,8 @@ impl Paid {
 
 /// Records (or with an empty `Paid` clears) when an expense was paid and from which bank account, e.g. when a
 /// bank line is matched to an imported bill whose payment only posts once it has a paid date, or to a bill of a
-/// supplier payment batch.
+/// supplier payment batch, in the caller's transaction.
 /// `undo` (a match undone) reaches a bill in the trash too, or restoring it would bring the payment back.
-pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Paid, undo: bool) -> AppResult<()> {
-    let mut tx = ctx.begin(&st.db).await?;
-    set_paid_tx(&mut tx, ctx, id, paid, undo, false).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// `set_paid` inside the caller's transaction.
 pub(crate) async fn set_paid_tx(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -3362,9 +3366,9 @@ async fn add_payment(
         Ok(())
     })
     .await?;
+    ctx.audit_tx(&mut tx, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await?;
+    crate::aml::after_save(&st, &mut tx, &ctx, &pay).await?;
     tx.commit().await?;
-    crate::aml::after_save(&st, &ctx, &pay).await?;
-    ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     Ok((StatusCode::CREATED, Json(shown(&st, &ctx, &mut after, false, frozen).await?)).into_response())
 }
@@ -3487,9 +3491,9 @@ async fn retention_entry(
         Ok(())
     })
     .await?;
-    tx.commit().await?;
     let action = if release { "expense.retention_released" } else { "expense.retention_held" };
-    ctx.audit(&st.db, action, json!({ "expense_id": id, "payment_id": pid })).await;
+    ctx.audit_tx(&mut tx, action, json!({ "expense_id": id, "payment_id": pid })).await?;
+    tx.commit().await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     Ok((StatusCode::CREATED, Json(shown(st, ctx, &mut after, false, frozen).await?)).into_response())
 }
@@ -3534,9 +3538,9 @@ async fn delete_payment(
         })
         .await?;
     }
+    crate::aml::forget(&mut tx, &ctx, pid).await?;
+    ctx.audit_tx(&mut tx, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await?;
     tx.commit().await?;
-    crate::aml::forget(&st, &ctx, pid).await?;
-    ctx.audit(&st.db, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3565,9 +3569,13 @@ async fn apply_credit(
     }
     let mut tx = ctx.begin(&st.db).await?;
     let (mut after, pid) = apply_in(&st, &mut tx, &ctx, id, credit_id, req.amount, false).await?;
+    ctx.audit_tx(
+        &mut tx,
+        "expense.credit_applied",
+        json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }),
+    )
+    .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
-        .await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3719,8 +3727,8 @@ async fn record_notice(
         Ok(())
     })
     .await?;
+    ctx.audit_tx(&mut tx, "expense.bad_debt_notice_recorded", json!({ "expense_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.bad_debt_notice_recorded", json!({ "expense_id": id })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3736,8 +3744,8 @@ async fn remove_notice(
         d.bad_debt_notice.take().map(|_| ()).ok_or_else(AppError::not_found)
     })
     .await?;
+    ctx.audit_tx(&mut tx, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3771,8 +3779,8 @@ async fn mark_late_recovery(
         Ok(())
     })
     .await?;
+    ctx.audit_tx(&mut tx, "expense.late_recovery_handled", json!({ "expense_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.late_recovery_handled", json!({ "expense_id": id })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3788,8 +3796,8 @@ async fn unmark_late_recovery(
         d.late_recovery.take().map(|_| ()).ok_or_else(AppError::not_found)
     })
     .await?;
+    ctx.audit_tx(&mut tx, "expense.late_recovery_reopened", json!({ "expense_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.late_recovery_reopened", json!({ "expense_id": id })).await;
     Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
 }
 
@@ -3801,17 +3809,19 @@ pub(crate) async fn set_supplier(
     id: Uuid,
     supplier: Option<Uuid>,
     version: time::OffsetDateTime,
+    trail: (&str, Value),
 ) -> AppResult<bool> {
-    amend(st, ctx, id, version, |d| d.supplier_id = supplier).await
+    amend(st, ctx, id, version, trail, |d| d.supplier_id = supplier).await
 }
 
 /// Changes what never posts on a stored purchase (its supplier profile, the checks of its supply), with its history,
-/// if it is still the version read at `version` and not reversed; returns whether it did.
+/// if it is still the version read at `version` and not reversed; returns whether it did. `trail`: its audit entry.
 pub(crate) async fn amend(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     version: time::OffsetDateTime,
+    (action, details): (&str, Value),
     change: impl FnOnce(&mut ExpenseData),
 ) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
@@ -3841,6 +3851,7 @@ pub(crate) async fn amend(
     .bind(sealed)
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, action, details).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -3873,7 +3884,8 @@ pub async fn remove(
     }
     let effects = crate::items::bill_effects(&mut tx, &ctx, &current).await?;
     crate::items::ensure_effects_open(&st, &ctx, &effects, &[]).await?;
-    crate::trash::move_in(&st, &ctx, "expense", id, tx).await?;
+    crate::trash::move_in(&mut tx, &ctx, "expense", id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

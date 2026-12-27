@@ -39,11 +39,13 @@ use crate::{AppState, auth, crypto, rfc3339};
 
 /// Storage chunk of a part, and the most one upload request carries.
 const CHUNK: usize = 4 * 1024 * 1024;
-/// A running job that has not reported for this long died with its instance (parts and uploads are
-/// deleted an hour after a job's last activity: `interval '1 hour'` below).
-const STALE_SECS: i64 = 600;
 /// A job that waits for a database whose address went silent ends after this, with its connection and its place.
 const LONGEST: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// A job's status as everyone sees it, in SQL. A job at work reports at least every minute (`alive`), so one silent for
+/// ten died with its instance: failed (`interrupted`). The one test of that, by the database's clock (parts and uploads
+/// are deleted an hour after a job's last activity: `interval '1 hour'` below).
+const STATUS: &str = "(CASE WHEN status IN ('running', 'checking', 'restoring') \
+     AND updated_at <= now() - interval '10 minutes' THEN 'failed' ELSE status END)";
 /// Rows inserted per statement during a restore (by size of their JSON).
 const BATCH: usize = 8 * 1024 * 1024;
 /// Chunks a member's restore uploads may hold together (16 GiB in 4 MiB chunks): they sit in the shared
@@ -69,31 +71,40 @@ pub fn routes() -> Router<AppState> {
 struct Job {
     id: Uuid,
     kind: String,
+    /// `STATUS`, not the stored one.
     status: String,
     info: Value,
     created_at: OffsetDateTime,
-    updated_at: OffsetDateTime,
     expires_at: OffsetDateTime,
 }
 
 fn job_of(r: &sqlx::postgres::PgRow) -> Job {
+    let mut info: Value = serde_json::from_str(r.get::<String, _>("info").as_str()).unwrap_or_default();
+    let status: String = r.get("shown");
+    if status != r.get::<String, _>("status") {
+        info["error"] = json!("interrupted");
+    }
     Job {
         id: r.get("id"),
         kind: r.get("kind"),
-        status: r.get("status"),
-        info: serde_json::from_str(r.get::<String, _>("info").as_str()).unwrap_or_default(),
+        status,
+        info,
         created_at: r.get("created_at"),
-        updated_at: r.get("updated_at"),
         expires_at: r.get("expires_at"),
     }
 }
 
+/// The columns `job_of` reads.
+fn job_columns() -> String {
+    format!("id, kind, status, {STATUS} AS shown, info::text AS info, created_at, expires_at")
+}
+
 /// A job of this member in this company (another member's job does not exist for them).
 async fn load_job(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Job> {
-    let row = sqlx::query(
-        "SELECT id, kind, status, info::text AS info, created_at, updated_at, expires_at FROM backup_jobs \
-         WHERE id = $1 AND company_id = $2 AND user_id = $3 AND expires_at > now()",
-    )
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM backup_jobs WHERE id = $1 AND company_id = $2 AND user_id = $3 AND expires_at > now()",
+        job_columns()
+    )))
     .bind(id)
     .bind(ctx.id)
     .bind(ctx.auth.user_id)
@@ -165,14 +176,7 @@ fn part_name(company: &str, date: time::Date, n: u64, of: u64) -> String {
 }
 
 async fn job_out(st: &AppState, ctx: &CompanyCtx, j: &Job) -> AppResult<Value> {
-    let stale = running(&j.status) && (OffsetDateTime::now_utc() - j.updated_at).whole_seconds() > STALE_SECS;
     let mut info = j.info.clone();
-    let status = if stale {
-        info["error"] = json!("interrupted");
-        "failed"
-    } else {
-        j.status.as_str()
-    };
     if let Some(parts) = info["parts"].as_array_mut() {
         let name = ctx.profile(&st.db).await?.display_name().to_string();
         let of = parts.len() as u64;
@@ -192,17 +196,18 @@ async fn job_out(st: &AppState, ctx: &CompanyCtx, j: &Job) -> AppResult<Value> {
         o.remove("summary_enc");
     }
     Ok(json!({
-        "id": j.id, "kind": j.kind, "status": status, "created_at": rfc3339(j.created_at),
+        "id": j.id, "kind": j.kind, "status": j.status, "created_at": rfc3339(j.created_at),
         "expires_at": rfc3339(j.expires_at), "info": info,
     }))
 }
 
 async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let rows = sqlx::query(
-        "SELECT id, kind, status, info::text AS info, created_at, updated_at, expires_at FROM backup_jobs \
-         WHERE company_id = $1 AND user_id = $2 AND expires_at > now() ORDER BY created_at DESC",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM backup_jobs WHERE company_id = $1 AND user_id = $2 AND expires_at > now() \
+         ORDER BY created_at DESC",
+        job_columns()
+    )))
     .bind(ctx.id)
     .bind(ctx.auth.user_id)
     .fetch_all(&st.db)
@@ -238,10 +243,10 @@ async fn lock_idle(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<()> 
         .bind(format!("backup_jobs:{company}"))
         .execute(&mut *tx)
         .await?;
-    let busy: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM backup_jobs WHERE company_id = $1 AND status IN ('running', 'checking', 'restoring') \
-         AND updated_at > now() - interval '10 minutes')",
-    )
+    let busy: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM backup_jobs WHERE company_id = $1 \
+         AND {STATUS} IN ('running', 'checking', 'restoring'))"
+    )))
     .bind(company)
     .fetch_one(&mut *tx)
     .await?;
@@ -254,11 +259,11 @@ async fn lock_idle(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<()> 
 async fn create_job(st: &AppState, ctx: &CompanyCtx, kind: &str, status: &str, info: Value) -> AppResult<Job> {
     let mut tx = st.db.begin().await?;
     lock_idle(&mut tx, ctx.id).await?;
-    let row = sqlx::query(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO backup_jobs (id, company_id, user_id, kind, status, info, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, now() + interval '1 hour') \
-         RETURNING id, kind, status, info::text AS info, created_at, updated_at, expires_at",
-    )
+         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, now() + interval '1 hour') RETURNING {}",
+        job_columns()
+    )))
     .bind(Uuid::now_v7())
     .bind(ctx.id)
     .bind(ctx.auth.user_id)
@@ -271,20 +276,89 @@ async fn create_job(st: &AppState, ctx: &CompanyCtx, kind: &str, status: &str, i
     Ok(job_of(&row))
 }
 
-/// A scratch directory for one job's zip files, removed when dropped.
-struct Scratch(PathBuf);
+/// `work` of job `id`, reporting every minute that it is still at it: a long step without a report of its own (gigabytes
+/// copied or checked) is not taken for dead.
+async fn alive<T>(st: &AppState, id: Uuid, work: impl std::future::Future<Output = T>) -> T {
+    let beat = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let sql = "UPDATE backup_jobs SET updated_at = now(), expires_at = now() + interval '1 hour' WHERE id = $1";
+            if let Err(e) = sqlx::query(sql).bind(id).execute(&st.db).await {
+                tracing::warn!("backup job {id} could not report: {e}");
+            }
+        }
+    };
+    tokio::select! {
+        out = work => out,
+        never = beat => never,
+    }
+}
+
+const SCRATCH: &str = "fiscenvo-backup-";
+/// The file in a scratch folder that the process using it keeps locked; the system lets go of it when that process ends,
+/// however it ends.
+const SCRATCH_LOCK: &str = "lock";
+
+/// A scratch directory for one job's zip files, removed when dropped; one its process left behind is removed by the
+/// housekeeping (`sweep_scratch`).
+struct Scratch {
+    dir: PathBuf,
+    lock: Option<std::fs::File>,
+}
 
 impl Scratch {
     fn new(job: Uuid) -> AppResult<Self> {
-        let dir = std::env::temp_dir().join(format!("fiscenvo-backup-{job}"));
-        std::fs::create_dir_all(&dir).map_err(|e| AppError::internal(format!("backup scratch: {e}")))?;
-        Ok(Self(dir))
+        Self::make(&std::env::temp_dir(), job).map_err(|e| AppError::internal(format!("backup scratch: {e}")))
+    }
+
+    fn make(tmp: &FsPath, job: Uuid) -> std::io::Result<Self> {
+        let dir = tmp.join(format!("{SCRATCH}{job}-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        // Locked before it gets its name, so a lock that is there and free is one whose process is gone.
+        let fresh = dir.join("lock.new");
+        let lock = std::fs::File::create(&fresh)?;
+        #[allow(clippy::incompatible_msrv)] // as `local.rs`: the code needs a newer Rust than Cargo.toml's floor
+        let lock = lock.try_lock().is_ok().then_some(lock);
+        if lock.is_some() {
+            std::fs::rename(&fresh, dir.join(SCRATCH_LOCK))?;
+        }
+        Ok(Self { dir, lock })
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.lock = None; // Windows deletes no open file
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Deletes the scratch folders that a server stopped in the middle of a backup or restore left in `tmp`. Never one in
+/// use, by this process or another, whatever database it works on: its lock is held. A folder without a lock (made
+/// where files cannot be locked) goes once nothing in it changed for a day.
+pub fn sweep_scratch(tmp: &FsPath) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let named = entry.file_name().to_str().is_some_and(|n| n.starts_with(SCRATCH));
+        if !named || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let abandoned = match std::fs::File::open(dir.join(SCRATCH_LOCK)) {
+            #[allow(clippy::incompatible_msrv)]
+            Ok(lock) => lock.try_lock().is_ok(),
+            Err(_) => {
+                let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.metadata());
+                let mut changed = files.chain([entry.metadata()]).map(|m| m.and_then(|m| m.modified()));
+                changed.all(|at| at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day)))
+            }
+        };
+        if abandoned {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => tracing::info!("removed the scratch folder of an interrupted backup: {}", dir.display()),
+                Err(e) => tracing::warn!("scratch folder {} not removed: {e}", dir.display()),
+            }
+        }
     }
 }
 
@@ -352,7 +426,7 @@ async fn start_export(
     // The key stays in this task's memory only while it runs.
     tokio::spawn(async move {
         let mut info = json!({ "part_size_mb": req.part_size_mb });
-        let work = export(&st2, &ctx2, id, password, limit, &mut info);
+        let work = alive(&st2, id, export(&st2, &ctx2, id, password, limit, &mut info));
         let result = tokio::time::timeout(LONGEST, work).await.unwrap_or_else(|_| Err(too_long())).map(|_| "ready");
         finish(&st2, id, result, info).await;
     });
@@ -407,7 +481,7 @@ async fn export(
 ) -> AppResult<()> {
     let _place = place(st, job, "running", info).await?;
     let scratch = Scratch::new(job)?;
-    let mut writer = Some(PartsWriter::new(&scratch.0, limit, password.clone()));
+    let mut writer = Some(PartsWriter::new(&scratch.dir, limit, password.clone()));
     let entry_limit = (limit / 8).clamp(64 * 1024, CHUNK as u64) as usize;
     let cols = tables::columns(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
@@ -713,7 +787,8 @@ async fn upload(
     }
     let mut tx = st.db.begin().await?;
     // The job's row stays locked until the chunk is in: a check cannot start on a half-written file.
-    let status: String = sqlx::query_scalar("SELECT status FROM backup_jobs WHERE id = $1 FOR UPDATE")
+    let sql = format!("SELECT {STATUS} FROM backup_jobs WHERE id = $1 FOR UPDATE");
+    let status: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -794,10 +869,10 @@ async fn run(
     // Starts only from the state checked above (a second click, or an upload meanwhile, finds it changed).
     let mut tx = st.db.begin().await?;
     lock_idle(&mut tx, ctx.id).await?;
-    let started = sqlx::query(
-        "UPDATE backup_jobs SET status = $2, info = '{}', updated_at = now(), expires_at = now() + interval '1 hour' \
-         WHERE id = $1 AND status = $3",
-    )
+    let started = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE backup_jobs SET status = $2, info = '{{}}', updated_at = now(), expires_at = now() + interval '1 hour' \
+         WHERE id = $1 AND {STATUS} = $3"
+    )))
     .bind(id)
     .bind(status)
     .bind(&j.status)
@@ -810,7 +885,7 @@ async fn run(
     let (password, apply, st2, ctx2) = (Zeroizing::new(req.password), !req.dry_run, st.clone(), ctx.clone());
     tokio::spawn(async move {
         let mut info = json!({});
-        let work = restore(&st2, &ctx2, id, &password, apply, &mut info);
+        let work = alive(&st2, id, restore(&st2, &ctx2, id, &password, apply, &mut info));
         let result = tokio::time::timeout(LONGEST, work).await.unwrap_or_else(|_| Err(too_long()));
         if let Err(AppError::Api { code, .. }) = &result {
             ctx2.audit(&st2.db, "data.import_refused", json!({ "format": "full", "job": id, "reason": code })).await;
@@ -832,7 +907,7 @@ async fn open_uploads(st: &AppState, job: Uuid, scratch: &Scratch, password: &st
     }
     let mut paths = Vec::new();
     for f in files {
-        let path = scratch.0.join(format!("upload-{f}.zip"));
+        let path = scratch.dir.join(format!("upload-{f}.zip"));
         let mut out = tokio::fs::File::create(&path).await.map_err(io)?;
         let mut chunks = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT bytes FROM backup_chunks WHERE job_id = $1 AND part = $2 ORDER BY seq",
@@ -1017,8 +1092,6 @@ async fn restore(
     }
     report(st, job, "restoring", info).await?;
     let restored = apply_rows(st, ctx, job, &mut reader, &m, info).await?;
-    ctx.audit(&st.db, "data.imported", json!({ "format": "full", "job": job, "rows": restored, "files": m.files }))
-        .await;
     info["restored"] = json!(restored);
     Ok(())
 }
@@ -1323,6 +1396,8 @@ async fn apply_rows(
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    let details = json!({ "format": "full", "job": job, "rows": done, "files": m.files });
+    ctx.audit_tx(&mut tx, "data.imported", details).await?;
     tx.commit().await?;
     Ok(done)
 }
@@ -1400,6 +1475,37 @@ async fn restore_company(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scratch folder of a job at work stays, whichever process works on it and whatever its database says; one whose
+    /// process is gone goes at the next round, one without a lock once it lay still for a day.
+    #[test]
+    fn scratch_folders_left_behind_are_removed() {
+        let tmp = std::env::temp_dir().join(format!("fiscenvo-sweep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let at_work = Scratch::make(&tmp, Uuid::now_v7()).unwrap();
+        std::fs::write(at_work.dir.join("part-001.zip"), b"x").unwrap();
+        // The lock goes with the process; the folder and its files stay.
+        let mut dead = std::mem::ManuallyDrop::new(Scratch::make(&tmp, Uuid::now_v7()).unwrap());
+        std::fs::write(dead.dir.join("upload-1.zip"), b"x").unwrap();
+        dead.lock = None;
+        let made = |name: &str, hours: u64| {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+            std::fs::File::open(&dir).unwrap().set_modified(then).unwrap();
+            dir
+        };
+        let old = made(&format!("{SCRATCH}{}", Uuid::now_v7()), 25);
+        let recent = made(&format!("{SCRATCH}{}", Uuid::now_v7()), 23);
+        let other = made("someone-elses-folder", 100);
+        sweep_scratch(&tmp);
+        assert_eq!([&at_work.dir, &recent, &other].map(|d| d.exists()), [true; 3]);
+        assert_eq!([&dead.dir, &old].map(|d| d.exists()), [false; 2]);
+        let dir = at_work.dir.clone();
+        drop(at_work);
+        assert!(!dir.exists(), "removed with its job");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn names_and_remap() {

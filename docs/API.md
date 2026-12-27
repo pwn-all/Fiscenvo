@@ -67,7 +67,11 @@ company restored from a backup, which begins paused (`automation_paused: true` o
 then answers `{skipped: "restored"}`, and no visit asks a provider about payments, refunds or a filing,
 [BACKUP.md](BACKUP.md#restoring)).
 
-`POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices, bills and
+`POST /api/companies/:cid/automation/run` runs due work that needs the company key. First it puts right what a server
+that stopped in the middle left (`repaired: {bank: {undone, completed, batches}, credit_notes}`,
+[BANK.md](BANK.md), [E-INVOICING.md](E-INVOICING.md); `marketplaces: {resumed}`, [MARKETPLACES.md](MARKETPLACES.md)), and
+for an owner or admin it archives a filed return or closed books that lack their files (`tax_archive: {archived}`,
+[TAX-FILING.md](TAX-FILING.md#tax-archive)). Then recurring invoices, bills and
 journals (`sales.recurring`), reminders, monthly statements (`sales: {recurring, reminders, statements}`,
 [STATEMENTS.md](STATEMENTS.md)) and bank rules, the mailbox for bills (`bills_mailbox: {messages, documents,
 einvoices, ignored, refused}`, [PURCHASING.md](PURCHASING.md#bills-by-email)), e-invoices queued while the provider did not answer and those it has not finished with
