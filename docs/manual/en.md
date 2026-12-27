@@ -531,7 +531,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
    fallen after the last day. The settlement shows what more was overpaid if they fell before it; add it as a
    deduction in the draft when they did. If unused leave, the pay, a loan, unpaid days or timesheets changed since you drafted
-   the settlement, recreate it. Approve the last month's timesheet before you create the settlement (from the day after
+   the settlement, recreate it. Where a draft pay run has unpaid days of the leaver, approve that run first or take the
+   days out of it: they shorten the service the gratuity counts. Approve the last month's timesheet before you create the settlement (from the day after
    the last working day).
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
@@ -3273,7 +3274,7 @@ after the restored documents. Afterwards enter the passwords of connected servic
 invite the members.
 
 **Automatic work starts paused** in the restored company: recurring invoices, payment reminders, statements,
-rules, report packs, outreach campaigns and bank updates wait, and online payments and refunds are not checked, so that
+rules, report packs, outreach campaigns (also with **Check replies now**, which then only reads the replies) and bank updates wait, and online payments and refunds are not checked, so that
 your customers never hear from two copies of one company. If
 this is now the company you work in, choose **Resume automatic work** in the notice at the top (owner or admin
 with the settings area). If you restored only to check the backup, leave it paused. If you screen against a

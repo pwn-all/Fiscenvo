@@ -1188,8 +1188,8 @@ fn mail_request(company: &str, title: &str, due: Option<time::Date>, url: &str, 
 pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
     let today = crate::invoices::today();
     let rows = sqlx::query(
-        "SELECT l.id, l.key_enc, l.data, l.due_date, u.email AS member_email FROM file_links l \
-         LEFT JOIN users u ON u.id = l.recipient_id WHERE l.company_id = $1 AND l.kind = 'request' AND l.status = 'open' \
+        "SELECT l.id, l.key_enc, l.data, l.due_date, l.recipient_id FROM file_links l \
+         WHERE l.company_id = $1 AND l.kind = 'request' AND l.status = 'open' \
          AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > now()) AND l.due_date <= $2 \
          AND (l.reminded_at IS NULL OR l.reminded_at < now() - interval '3 days')",
     )
@@ -1205,7 +1205,15 @@ pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<u64> {
     for r in rows {
         let id: Uuid = r.get("id");
         let d: LinkData = open_doc(&ctx.dek, "file_links", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        let Some(to) = d.email.clone().or(r.get("member_email")).filter(|_| d.notify) else { continue };
+        if !d.notify {
+            continue;
+        }
+        // A member asked is written to while they are one, whatever address the link keeps.
+        let to = match r.get::<Option<Uuid>, _>("recipient_id") {
+            Some(member) => crate::mail::member_email(&st.db, ctx.id, member).await?,
+            None => d.email.clone(),
+        };
+        let Some(to) = to else { continue };
         let key = link_key(ctx, id, &r.get::<Vec<u8>, _>("key_enc"))?;
         let title = d.title.unwrap_or_default();
         let (subject, body) = mail_request(&company, &title, r.get("due_date"), &url(st, id, &key), true);

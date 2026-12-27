@@ -619,11 +619,7 @@ pub(crate) async fn notify_submitted_by(
 
 async fn notify_decided(st: &AppState, ctx: &CompanyCtx, r: &Request, approved: bool, comment: Option<&str>) {
     let Some(uid) = r.submitted_by.filter(|u| *u != ctx.auth.user_id) else { return };
-    let Ok(Some(email)) =
-        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1").bind(uid).fetch_optional(&st.db).await
-    else {
-        return;
-    };
+    let Ok(Some(email)) = mail::member_email(&st.db, ctx.id, uid).await else { return };
     let (en, ar) = kind_text(&r.kind);
     let (who, label, total) = (&ctx.auth.name, &r.doc.label, grouped(r.doc.amount_aed));
     let why = comment.map(|c| format!("\n“{c}”\n")).unwrap_or_default();

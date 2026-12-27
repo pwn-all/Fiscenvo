@@ -417,9 +417,10 @@ server, but only the company that loaded a list screens with it: another company
 company's contacts, and two companies may give their lists the same label. Loading a list turns screening on and screens
 every customer and supplier again. A contact is also screened whenever it is written, in the same transaction, so none is
 stored without its hold: created or edited, brought in by an import (a spreadsheet, a CRM, another accounting app, open
-items) or taken out of the trash. Screening after a list was loaded that is interrupted (`screening_settings.screened`)
-is finished at the next visit, and before the next invoice, payment, direct debit or supplier batch a hold would stop. A
-list loaded meanwhile takes over: the earlier one's screening stops. The same list can be loaded again: a decision stays
+items) or taken out of the trash. Screening everybody after a list was loaded takes one request at a time; one that is interrupted
+(`screening_settings.screened`) is finished at the next visit. Until then an invoice, payment or direct debit first
+screens its own customer, and waits for nobody else's screening. Loading a list waits for the contacts an import is
+writing at that moment, then screens them too. A list loaded meanwhile takes over: the earlier one's screening stops. The same list can be loaded again: a decision stays
 while the contact and the listed person are the same.
 A company restored from a backup keeps its matches and decisions, which hold on their own, but not the list: load it
 again to screen new contacts (`GET /screening/lists` answers `loaded: false` until then). A match restored without its

@@ -79,6 +79,9 @@ pub struct Contribution {
     pub government: Decimal,
     /// Gratuity also accrues for these days (`Pension.gratuity`).
     pub gratuity: bool,
+    /// The contribution salary was typed on the employee (`Pension.salary`): this line keeps it when that changes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
 }
 
 struct Rates {
@@ -205,6 +208,14 @@ impl Pension {
         .sum()
     }
 
+    /// With the contribution salary a line counted already, under the same law.
+    pub(super) fn counting(mut self, line: Option<&Contribution>) -> Self {
+        if let Some(c) = line.filter(|c| self.rates().is_some_and(|r| r.scheme == c.scheme)) {
+            self.salary = Some(c.salary);
+        }
+        self
+    }
+
     /// Allocate the month's contribution by cumulative insured days. A regular line and a settlement
     /// splitting the same month then add to exactly the one contribution, including rounding.
     pub(super) fn for_salary(
@@ -274,6 +285,7 @@ impl Pension {
             employer,
             government,
             gratuity: self.gratuity,
+            typed: false,
         })
     }
 }

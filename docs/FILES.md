@@ -285,7 +285,7 @@ files and folders while they hold pending signatures or uploads.
 
 - **Email**: optional when creating; the link is always shown to copy.
 - **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
-  no file has been accepted, at most every three days, during the company's automation (a member opening the app, or
+  no file has been accepted, at most every three days (to a member asked for it only while they are one), during the company's automation (a member opening the app, or
   `POST /automation/run`): the server holds no company key otherwise, and the address is sealed.
 - **The bell**: a member asked for a document sees it with its upload link; the member who asked sees their
   overdue requests and the requests and signatures answered in the last 7 days

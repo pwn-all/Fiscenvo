@@ -3520,6 +3520,11 @@ async fn the_years_contribution_salary_is_the_one_january_counted() {
     let (hers, saras) = ((d("11000"), d("1210")), (d("15000"), d("1650")));
     let saved = w.ceo.ok("PUT", &january, Some(edit)).await;
     assert_eq!((share(&saved, &m), share(&saved, &s)), (hers, saras));
+    timesheet(&mut w.ceo, &base, &s, "2026-01", &[], ("2026-01-12", "2026-01-12")).await;
+    let add = json!({ "employee_ids": [s["id"]] });
+    let added = w.ceo.ok("POST", &format!("{january}/attendance"), Some(add)).await;
+    assert_eq!(line_of(&added, &s).1["leave_days"], 1);
+    assert_eq!((share(&added, &m), share(&added, &s)), (hers, saras));
     w.ceo.approve_payroll(&january).await;
     let february = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-02" }))).await;
     assert_eq!((share(&february, &m), share(&february, &s)), (hers, saras));
@@ -3639,4 +3644,102 @@ async fn an_earlier_run_gives_back_nothing_of_a_later_one() {
     }
     let january = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
     assert_eq!(dec(&january["totals"]["deductions"]), d("1232.26"));
+}
+
+/// November's draft, saved again or given its timesheets once the pay is higher, owes the contributions of the pay it was
+/// made with: DEWS after five years 20,000 × 8.33% = 1,666.00, ADPF 10,000 × 11% = 1,100, GPSSA on a typed salary of
+/// 15,000 × 11% = 1,650. December's counts the new pay: 24,000, 12,000 and 18,000.
+#[tokio::test]
+async fn a_drafts_contributions_keep_the_pay_it_was_made_with() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let adpf = json!({ "scheme": "adpf", "registered_on": "2024-03-01" });
+    let typed = json!({ "scheme": "gpssa", "registered_on": "2024-03-01", "salary": "15000" });
+    let mut staff = [
+        (person("Lina", "511", "JO", "2019-01-01", "20000", "0", None), "24000"),
+        (person("Hessa", "512", "AE", "2024-03-01", "10000", "0", Some(adpf)), "12000"),
+        (person("Sara", "513", "AE", "2024-03-01", "15000", "0", Some(typed)), "18000"),
+    ];
+    staff[0].0["eos"] = json!({ "scheme": "dews", "from": "2020-02-01" });
+    let mut made = Vec::new();
+    for (e, _) in &staff {
+        made.push(w.ceo.ok("POST", &p("employees"), Some(e.clone())).await);
+    }
+    let november = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    staff[2].0["pension"]["salary"] = json!("18000");
+    for ((mut data, raised), e) in staff.into_iter().zip(&made) {
+        data["basic"] = json!(raised);
+        w.ceo.ok("PUT", &p(&format!("employees/{}", e["id"].as_str().unwrap())), Some(data)).await;
+        timesheet(&mut w.ceo, &base, e, "2026-11", &[], ("2026-11-10", "2026-11-10")).await;
+    }
+    let shares = |run: &Value| {
+        let of = |k: usize| line_of(run, &made[k]).1.clone();
+        [dec(&of(0)["scheme"]["amount"]), dec(&of(1)["pension"]["employee"]), dec(&of(2)["pension"]["employee"])]
+    };
+    let kept = [d("1666.00"), d("1100"), d("1650")];
+    assert_eq!(shares(&november), kept);
+    let run = p(&format!("payroll/runs/{}", november["id"].as_str().unwrap()));
+    let lines: Vec<Value> = made.iter().map(|e| json!({ "employee_id": e["id"], "variable": "100" })).collect();
+    let saved = w.ceo.ok("PUT", &run, Some(json!({ "lines": lines }))).await;
+    assert_eq!(shares(&saved), kept);
+    let ids: Vec<&Value> = made.iter().map(|e| &e["id"]).collect();
+    let added = w.ceo.ok("POST", &format!("{run}/attendance"), Some(json!({ "employee_ids": ids }))).await;
+    assert_eq!(shares(&added), kept);
+    w.ceo.approve_payroll(&run).await;
+    let december = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    assert_eq!(shares(&december), [d("1999.20"), d("1320"), d("1980")]);
+}
+
+/// December's run, booked on the 31st, pays 6 of 31 days on 10,000, 1,935.48: half, 967.74, goes to the pension share of
+/// 1,100 and 132.26 is carried. The settlement of 28 December takes it off 12 days' leave, 4,000.
+#[tokio::test]
+async fn a_settlement_takes_back_the_share_its_own_month_advanced() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let new = person("Mariam", "521", "AE", "2024-03-01", "10000", "0", gpssa("2024-03-01"));
+    let e = w.ceo.ok("POST", &p("employees"), Some(new)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let unpaid = json!({ "lines": [{ "employee_id": e["id"], "leave_days": 25 }] });
+    w.ceo.ok("PUT", &run, Some(unpaid)).await;
+    w.ceo.approve_payroll(&run).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-12-28", "reason": "resignation", "leave_days": "12" });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["settlement"]["pension_owed"]), dec(&s["totals"]["net"])), (d("132.26"), d("3867.74")), "{s}");
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    let t = tb_of(&mut w.ceo, &base, "2026-12-31", "accrual").await;
+    assert_eq!(t.get("1460").copied().unwrap_or_default(), Decimal::ZERO);
+}
+
+/// 1 November 2025 to 31 October 2026 are 365 days: 21 days' wage on 10,000, 7,000. The five unpaid days October's draft
+/// holds leave 360, under the year Art. 51 asks for: nothing. So the settlement waits for that run.
+#[tokio::test]
+async fn a_settlement_waits_for_the_unpaid_days_of_a_draft_run() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let new = person("Ravi", "531", "IN", "2025-11-01", "10000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(new)).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-10-31", "reason": "resignation", "leave_days": "0" });
+    let settle = p("payroll/settlements");
+    let path = |r: &Value| p(&format!("payroll/runs/{}", r["id"].as_str().unwrap()));
+    let early = w.ceo.ok("POST", &settle, Some(leaving.clone())).await;
+    assert_eq!(dec(&early["settlement"]["gratuity"]), d("7000"));
+    timesheet(&mut w.ceo, &base, &e, "2026-10", &[], ("2026-10-12", "2026-10-16")).await;
+    let run = path(&w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-10" }))).await);
+    w.ceo.ok("POST", &format!("{run}/attendance"), Some(json!({ "employee_ids": [e["id"]] }))).await;
+    let waits = (StatusCode::CONFLICT, Some("unpaid_days_in_draft"));
+    let (status, err) = w.ceo.try_approve_payroll(&path(&early)).await;
+    assert_eq!((status, err["error"].as_str()), waits, "{err}");
+    assert!(w.ceo.call("DELETE", &path(&early), None).await.0.is_success());
+    let (status, err) = w.ceo.call("POST", &settle, Some(leaving.clone())).await;
+    assert_eq!((status, err["error"].as_str()), waits, "{err}");
+    w.ceo.approve_payroll(&run).await;
+    let s = w.ceo.ok("POST", &settle, Some(leaving)).await;
+    assert_eq!((dec(&s["settlement"]["gratuity"]), dec(&s["totals"]["net"])), (Decimal::ZERO, Decimal::ZERO), "{s}");
+    w.ceo.approve_payroll(&path(&s)).await;
 }

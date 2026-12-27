@@ -291,3 +291,115 @@ async fn a_replaced_list_lifts_no_hold() {
         assert_eq!((hits.as_array().unwrap().len(), hits[0]["status"].as_str()), (1, Some("potential")), "{label}");
     }
 }
+
+/// Issues an invoice of 100 to `customer`.
+async fn invoice_to(b: &mut Browser, base: &str, customer: &Value) -> (StatusCode, Value) {
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(),
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                    "unit_price": "100", "tax_category": "O" }] });
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+    b.call("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await
+}
+
+fn person(name: &str) -> Value {
+    json!({ "kind": "individual", "name": name,
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+}
+
+/// While one pass screens everybody after a list was loaded, an invoice screens its own customer and waits for no other,
+/// and no second pass starts.
+#[tokio::test]
+async fn an_invoice_waits_only_for_the_screening_of_its_own_customer() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    ceo.ok("POST", &format!("{base}/screening/lists"), Some(list("2026-12-20", "Ivan"))).await;
+    let mut contacts = Vec::new();
+    for name in ["Ivan Petrov", "Maryam Saleh", "Omar Haddad", "Ivan Petrov"] {
+        contacts.push(ceo.ok("POST", &format!("{base}/customers"), Some(person(name))).await["id"].clone());
+    }
+    // As left by a version that did not screen imports: the last one without his match, the screening not complete.
+    sqlx::query("DELETE FROM screening_hits WHERE company_id = $1 AND contact_id = $2::uuid")
+        .bind(cid)
+        .bind(contacts[3].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE screening_settings SET screened = false WHERE company_id = $1")
+        .bind(cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    // The pass waits at the first one's match.
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM screening_hits WHERE company_id = $1 FOR UPDATE")
+            .bind(cid)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+    let (mut visit, run) = (ceo.clone(), format!("{base}/automation/run"));
+    let pass = tokio::spawn(async move { visit.call("POST", &run, None).await.0 });
+    common::wait_behind(&db, holder, 1).await;
+    let work = async {
+        let (mut a, mut b, mut c) = (ceo.clone(), ceo.clone(), ceo.clone());
+        let run = format!("{base}/automation/run");
+        tokio::join!(
+            invoice_to(&mut a, &base, &contacts[1]),
+            invoice_to(&mut b, &base, &contacts[2]),
+            c.call("POST", &run, None)
+        )
+    };
+    let (a, b, visit) = tokio::time::timeout(Duration::from_secs(20), work).await.expect("nobody waits for the pass");
+    assert_eq!((a.0, b.0, visit.0), (StatusCode::OK, StatusCode::OK, StatusCode::OK), "{} {} {}", a.1, b.1, visit.1);
+    // One the pass has not reached yet: his own invoice finds his match.
+    let (status, e) = invoice_to(&mut ceo, &base, &contacts[3]).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    assert!(!pass.is_finished());
+    hold.commit().await.unwrap();
+    assert_eq!(pass.await.unwrap(), StatusCode::OK);
+    let screened: bool = sqlx::query_scalar("SELECT screened FROM screening_settings WHERE company_id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(screened);
+    assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len(), 2);
+}
+
+/// A list loaded while an import is still writing its contacts waits for it, then screens them: also the first list of the
+/// company, and the one loaded again after a restore, when the import found no list to screen with.
+#[tokio::test]
+async fn a_first_list_screens_the_contacts_of_an_import_under_way() {
+    for restored in [false, true] {
+        let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+        let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+        if restored {
+            sqlx::query("INSERT INTO screening_settings (company_id, enabled) VALUES ($1, true)")
+                .bind(cid)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let mut hold = db.begin().await.unwrap();
+        common::lock_table(&mut hold, "LOCK TABLE crm_deals IN SHARE MODE").await;
+        let bundle = json!({ "source": "other", "namespace": "main", "dry_run": false, "bundle": {
+            "contacts": [{ "id": "1", "name": "Ivan Petrov", "email": "ivan@petrov.example" }],
+            "deals": [{ "id": "D1", "title": "Renewal", "contact": "1" }] } });
+        let (mut tab, path) = (ceo.clone(), format!("{base}/crm/import"));
+        let importing = tokio::spawn(async move { tab.call("POST", &path, Some(bundle)).await });
+        common::wait_blocked(&db, 1, "INSERT INTO crm_deals").await;
+        let (mut tab, path, body) = (ceo.clone(), format!("{base}/screening/lists"), list("2026-12-20", "Ivan"));
+        let loading = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await.0 });
+        tokio::time::sleep(HOLD).await;
+        assert!(!loading.is_finished(), "the list waits for the import");
+        hold.commit().await.unwrap();
+        let (status, done) = importing.await.unwrap();
+        assert!(status.is_success(), "{done}");
+        assert_eq!(loading.await.unwrap(), StatusCode::CREATED);
+        let hits = ceo.ok("GET", &format!("{base}/screening/hits"), None).await;
+        assert_eq!((hits.as_array().unwrap().len(), hits[0]["name"].as_str()), (1, Some("Ivan Petrov")), "{hits}");
+        let (status, e) = invoice_to(&mut ceo, &base, &hits[0]["contact_id"]).await;
+        assert_eq!((status, e["error"].as_str()), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    }
+}

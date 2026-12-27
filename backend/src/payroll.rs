@@ -1604,14 +1604,21 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
 
 /// The pension contributions of the line's days from the day the employee is insured, from their insurance as it
 /// is now; none for a month all on unpaid leave, which is no contribution time (Decree-Law 33/2021 Art. 33). The
-/// savings-scheme contribution likewise.
+/// savings-scheme contribution likewise. Both of the pay on the line, whatever the employee is paid since.
 fn set_pension(l: &mut RunLine, e: &Employee, terms: &provisions::Terms) {
     let (start, end) = l.period();
+    let mut data = e.data.clone();
+    if let Some([housing, transport, other_allowances]) = l.allowances {
+        data = EmployeeData { basic: l.basic, housing, transport, other_allowances, ..data };
+    }
+    let typed = data.pension.as_ref().is_some_and(|p| p.salary.is_some());
+    let counted = l.pension.take().filter(|c| typed && c.typed);
     l.pension = terms
         .pension(e)
         .filter(|_| l.leave_days < l.days())
-        .and_then(|p| p.for_salary(&e.data, start, end, month_bounds(end).1));
-    l.scheme = provisions::contribution(&e.data, start, end);
+        .and_then(|p| p.counting(counted.as_ref()).for_salary(&data, start, end, month_bounds(end).1))
+        .map(|c| pension::Contribution { typed, ..c });
+    l.scheme = provisions::contribution(&data, start, end);
 }
 
 /// Approves a draft: the deductions within the Labour Law's limits, loan instalments consented and within the loan,
@@ -2902,6 +2909,10 @@ async fn post_attendance(
     .map(|r| decode_run(&ctx, r))
     .collect::<AppResult<Vec<Run>>>()?;
     let at = runs.iter().position(|r| r.id == id).ok_or_else(AppError::not_found)?;
+    let employees = load_employees(&st, &ctx).await?;
+    let mut terms = provisions::Terms::load(&st, &ctx).await?;
+    // With this draft among the runs: in the year's base month its own pay is the base.
+    terms.bases = pension::bases(&st, &ctx, &employees, &runs, runs[at].month).await?;
     let mut run = runs.swap_remove(at);
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
@@ -2919,9 +2930,6 @@ async fn post_attendance(
         ));
     }
     let suggested = attendance_suggestions(&st, &ctx, &run, &runs).await?;
-    let employees = load_employees(&st, &ctx).await?;
-    let mut terms = provisions::Terms::load(&st, &ctx).await?;
-    terms.bases = pension::bases(&st, &ctx, &employees, &runs, run.month).await?;
     let mut e = Errors::default();
     let mut changed = 0;
     let booked_on = run.booked_on();

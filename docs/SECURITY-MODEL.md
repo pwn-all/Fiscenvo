@@ -108,7 +108,9 @@ owners and admins; an auditor's is never lifted). The first request after it
 finds the membership ended (`403 membership_expired`) and ends it as a revocation does: the membership row, the
 member's tokens' grants to the company and their employee link go, and hourly housekeeping does the same for
 memberships no request touched (`team::expire`, audited as `member.expired`). Until then the app already writes no
-email to them: every reminder, alert and approval request reads the addresses of current members at each try. The server holds no company key, so
+email to them: every reminder, alert and approval request reads the addresses of current members at each try, and a
+letter to one person (the decision on what they submitted, also on their own expense claim, or the reminder of a
+document they were asked for) goes only while they are a member. The server holds no company key, so
 the key rotates at the next owner's or admin's visit (`companies.rotate_requested`, `POST /automation/run` answers
 `{rotated: true}`), as after a replaced server key. An **auditor** is an accountant invited with `auditor: true`
 (an end date is required): every area their role reaches is capped at view whatever is stored for them

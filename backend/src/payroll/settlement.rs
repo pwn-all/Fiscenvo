@@ -285,12 +285,29 @@ async fn draft(
 ) -> AppResult<(RunLine, Settlement)> {
     let id = e.id;
     let joining = v::parse_date(&e.data.joining_date).expect("validated employee");
+    let first = month_bounds(last).0;
+    // Unpaid days waiting in a draft run are no service either (Art. 51(4)), and once it is settled nobody looks at the
+    // service again.
+    let waiting = |r: &Run, l: &RunLine| {
+        let earlier = l.attendance.as_ref().is_some_and(|a| a.overpaid_days > 0);
+        l.employee_id == id && (earlier || l.leave_days > 0 && r.month <= first)
+    };
+    let mut drafts = runs.iter().filter(|r| r.status == "draft" && r.kind == "regular");
+    if let Some(r) = drafts.find(|r| r.data.lines.iter().any(|l| waiting(r, l))) {
+        return Err(AppError::conflict(
+            "unpaid_days_in_draft",
+            format!(
+                "The draft pay run of {} has unpaid days of this employee, which are not service: approve it first, or \
+                 take them out of it",
+                super::month_key(r.month)
+            ),
+        ));
+    }
     let balance = crate::attendance::annual_balance(st, ctx, e, last).await?;
     let leave_days = req
         .leave_days
         .or_else(|| balance.map(|d| round2(d.max(Decimal::ZERO))))
         .ok_or_else(|| AppError::field("leave_days", "required"))?;
-    let first = month_bounds(last).0;
     let mut terms = super::provisions::Terms::load(st, ctx).await?;
     terms.bases = super::pension::bases(st, ctx, std::slice::from_ref(e), runs, first).await?;
     let mut line = new_line(e, joining.max(first), last, &terms);
@@ -356,7 +373,8 @@ async fn draft(
         line.deduction_items.push(item("absence", unearned, half_pay_note));
     }
     line.recompute();
-    s.pension_owed = super::pension_owed(runs, id, last);
+    // The last month's run is booked at its end, after the last day; no later one can take these shares back.
+    s.pension_owed = super::pension_owed(runs, id, month_bounds(last).1);
     line.allocate(s.pension_owed, s.benefits());
     s.unrecovered = s.pension_owed + line.pension_carried;
     if line.net() < Decimal::ZERO {

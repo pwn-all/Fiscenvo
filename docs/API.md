@@ -1093,7 +1093,7 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | POST | `/outreach/messages/:id/skip` | – | `{ok, target}`; the customer moves to the next step. Accountant+ |
 | GET | `/outreach/contacts/:customer` | – | `Contact` |
 | PUT | `/outreach/contacts/:customer` | `Partial<Contact>` | `Contact` (as stored). Owner/admin; only the flags sent change |
-| POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps (none while the assistant or AI is off). Owner/admin; `409 busy` |
+| POST | `/outreach/run` | – | `{replies, calls, steps}`: reads the mailbox now and runs due steps (none while the assistant or AI is off, or in a restored company until its automatic work is resumed). Owner/admin; `409 busy` |
 
 A VAT-group claim inconsistent with the seller's group TRN blocks issue (`422 customer_id: group_trn_mismatch`).
 Correction checks the buyer's reverse-charge eligibility and refuses changes to intra-group treatment

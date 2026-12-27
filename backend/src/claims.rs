@@ -998,11 +998,7 @@ async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, c: &Claim) {
 /// Tells the claimant about the decision (not when they decided themselves, as the owner).
 async fn notify_decided(st: &AppState, ctx: &CompanyCtx, c: &Claim, approved: bool, comment: Option<&str>) {
     let Some(uid) = c.claimant.filter(|u| *u != ctx.auth.user_id) else { return };
-    let Ok(Some(email)) =
-        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1").bind(uid).fetch_optional(&st.db).await
-    else {
-        return;
-    };
+    let Ok(Some(email)) = mail::member_email(&st.db, ctx.id, uid).await else { return };
     let (who, number, total, link) = (&ctx.auth.name, &c.number, grouped(c.total()), link(st, ctx, c.id));
     let why = comment.map(|c| format!("\n“{c}”\n")).unwrap_or_default();
     let (subject, en, ar) = if approved {

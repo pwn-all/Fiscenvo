@@ -1607,8 +1607,8 @@ pub async fn run_company(
         0
     });
     let calls = collect_calls(st, ctx).await?;
-    // Replies are still read with the assistant off; nothing is drafted or sent.
-    if !assistant_on(st, ctx.id).await? {
+    // Replies are still read with the assistant off, or in a restored company nobody resumed; nothing is drafted or sent.
+    if !assistant_on(st, ctx.id).await? || crate::registry::paused(&st.db, ctx.id).await? {
         return Ok(json!({ "replies": replies, "calls": calls, "steps": 0 }));
     }
     // Constant column names only (no input reaches this SQL).

@@ -179,6 +179,7 @@ nothing from banks or providers until an owner or admin chooses **Resume automat
 (`POST /automation/resume`, `companies.automation_paused`). Schedules, rules and settings come back as they were and
 carry on from there; what fell due meanwhile is then made. Opening the dashboard, an invoice or a tax return asks no
 provider about payments, refunds or a filing either, so a customer's authorised payment is never captured by the copy.
+**Check replies now** reads the mailbox and runs no step of a campaign.
 What a member does by hand (issue or send a document, make a payment link, start a refund) is not held back, nor is a
 customer's own visit to a payment link made here, and deadline reminders to the company's own members (tax, payroll, contracts, cheques) are sent from both copies.
 
@@ -259,7 +260,8 @@ holds one row and one data entry of up to 4 MiB; parts are written to the instan
 and then stored in `backup_chunks` in 4 MiB chunks, so any instance can serve the download. A part's
 chunks are deleted when the browser says it has the whole part (`POST …/parts/:n/received` with its size: the
 server cannot see whether the last bytes arrived); a download that broke off is simply made again. Whatever is left is
-deleted an hour after the job's last activity (hourly housekeeping). Uploaded parts are stored the same way and copied to temporary files for
+deleted an hour after the job's last activity: every chunk downloaded and every part confirmed starts that hour again
+(hourly housekeeping). Uploaded parts are stored the same way and copied to temporary files for
 the check. The restore keeps a map of old to new ids in memory (about 64 bytes per record).
 
 The audit log says `data.export_started` when a backup is asked for and `data.exported` (`format: "full"`), once, when

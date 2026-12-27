@@ -284,8 +284,8 @@ struct List {
 }
 
 /// The list this company loaded, when screening is on. Only its own upload counts: a list another company loaded
-/// never screens or holds this company's contacts. In a transaction the list stays the company's until it ends: one
-/// loaded meanwhile waits, then screens what was saved here.
+/// never screens or holds this company's contacts. In a transaction of [`CompanyCtx::begin`] the list, or having
+/// none, stays the company's until it ends: one loaded meanwhile waits ([`upload`]), then screens what was saved here.
 async fn company_list(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Option<List>> {
     let Some(row) = sqlx::query(
         "SELECT l.id, l.version FROM screening_settings s JOIN sanctions_lists l ON l.id = s.list_id \
@@ -481,7 +481,18 @@ async fn blocking(st: &AppState, ctx: &CompanyCtx, kind: &str, contact: Uuid, co
 }
 
 pub async fn hold_customer(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
-    catch_up(st, ctx).await?;
+    // A list not screened against everybody yet: this customer now, the others by [`catch_up`].
+    if pending(st, ctx).await? {
+        match crate::customers::load(&st.db, ctx, customer).await {
+            Ok(c) => {
+                let mut tx = ctx.begin(&st.db).await?;
+                screen_customers(&mut tx, ctx, &[(customer, &c.data)]).await?;
+                tx.commit().await?;
+            }
+            Err(AppError::Api { code: "not_found", .. }) => {} // in the trash: screened when it is taken out
+            Err(e) => return Err(e),
+        }
+    }
     if blocking(st, ctx, "customer", customer, false).await? {
         return Err(AppError::conflict(
             "sanctions_hold",
@@ -491,7 +502,8 @@ pub async fn hold_customer(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> A
     Ok(())
 }
 
-/// Also called under the batch's locks: the caller finishes the screening ([`catch_up`]) before it takes them.
+/// Also called under the batch's locks. Only a hit an admin confirmed holds a supplier, so a screening still under way
+/// has none to add.
 pub async fn hold_supplier_confirmed(st: &AppState, ctx: &CompanyCtx, supplier: Uuid) -> AppResult<()> {
     // A supplier profile and a customer record are screened under their own kind. Either confirmed hit blocks.
     if blocking(st, ctx, "supplier", supplier, true).await? || blocking(st, ctx, "customer", supplier, true).await? {
@@ -550,6 +562,9 @@ async fn upload(
         .execute(&mut *tx)
         .await?;
     }
+    // Every write of a contact holds the company row until it commits (`CompanyCtx::begin`): one that found no list to
+    // screen with is waited for here, so that the screening below reads its contacts.
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO screening_settings (company_id, enabled, list_version, list_id) VALUES ($1, true, $2, $3) \
          ON CONFLICT (company_id) DO UPDATE SET enabled = true, list_version = EXCLUDED.list_version, \
@@ -566,23 +581,33 @@ async fn upload(
     Ok((StatusCode::CREATED, Json(json!({ "version": version, "entries": listed.len() }))))
 }
 
-/// Screens every customer and supplier against a list loaded since they were last all screened. A screening that was
-/// interrupted is finished here: at the next visit (`registry::automate`) and before anything a hold would stop.
+/// Whether a list was loaded that not every contact was screened against yet.
+async fn pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM screening_settings WHERE company_id = $1 AND enabled AND NOT screened)",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+/// Screens every customer and supplier against a list loaded since they were last all screened, one pass at a time. A
+/// screening that was interrupted is finished at the next visit (`registry::automate`); what a hold would stop meanwhile
+/// screens its own customer ([`hold_customer`]).
 pub async fn catch_up(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
-    loop {
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM screening_settings WHERE company_id = $1 AND enabled AND NOT screened)",
-        )
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
-        if !pending {
-            return Ok(());
-        }
-        let Some(list) = company_list(&mut *st.db.acquire().await?, ctx).await? else { return Ok(()) };
-        // Another list loaded meanwhile: the pass stops, and starts again with that one.
-        rescreen_company(st, ctx, &list).await?;
+    if !pending(st, ctx).await? {
+        return Ok(());
     }
+    let passes = async {
+        while pending(st, ctx).await? {
+            let Some(list) = company_list(&mut *st.db.acquire().await?, ctx).await? else { break };
+            // Another list loaded meanwhile: the pass stops, and starts again with that one.
+            rescreen_company(st, ctx, &list).await?;
+        }
+        Ok::<_, AppError>(())
+    };
+    // Under way in another request: it also takes over a list loaded meanwhile.
+    crate::with_lease(&st.db, &format!("screening:{}", ctx.id), passes).await?.unwrap_or(Ok(()))
 }
 
 /// One pass over all contacts, while `list` is still the company's.

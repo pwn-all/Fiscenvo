@@ -566,6 +566,17 @@ async fn download(
             if seq >= left {
                 return None;
             }
+            // The hour the job is kept starts again with every chunk: neither the part being read nor those still to come
+            // go under a slow connection.
+            if let Err(e) = sqlx::query(
+                "UPDATE backup_jobs SET updated_at = now(), expires_at = now() + interval '1 hour' WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&db)
+            .await
+            {
+                return Some((Err(std::io::Error::other(e)), left));
+            }
             let chunk: Result<Vec<u8>, sqlx::Error> =
                 sqlx::query_scalar("SELECT bytes FROM backup_chunks WHERE job_id = $1 AND part = $2 AND seq = $3")
                     .bind(id)
@@ -621,7 +632,7 @@ async fn received(
     }
     let mut tx = st.db.begin().await?;
     let complete: Option<bool> = sqlx::query_scalar(
-        "UPDATE backup_jobs SET info = jsonb_set(info, '{parts}', \
+        "UPDATE backup_jobs SET updated_at = now(), expires_at = now() + interval '1 hour', info = jsonb_set(info, '{parts}', \
          (SELECT jsonb_agg(CASE WHEN p->>'n' = $2::text THEN p || '{\"downloaded\": true}' ELSE p END) \
           FROM jsonb_array_elements(info->'parts') p)) \
          WHERE id = $1 AND info->'parts' @> jsonb_build_array(jsonb_build_object('n', $2, 'downloaded', false)) \

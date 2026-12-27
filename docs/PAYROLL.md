@@ -177,8 +177,14 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   or in the month of joining for who joined later in it: the pay of that month's approved run, else the employee as
   saved at that month's end in the amendment history (else as first saved here). A raise from 15,000 to 17,000 in July
   leaves the share at 1,650 until December; January counts 1,870. An approved run of that month settles it: later months
-  use the contribution salary it counted. Its draft keeps the pay and allowances it was made with when it is saved again. For a raise backdated to January, type the
+  use the contribution salary it counted. For a raise backdated to January, type the
   contribution salary, and review typed salaries each January: they stay until changed.
+- **A draft keeps the pay it was made with.** Saved again or given its timesheets after the employee's pay changed, a line's
+  pension and savings-scheme contributions still count its own basic pay and allowances, and a typed contribution salary
+  as it was when the line was made. To take the new pay, delete the draft and create it again. November drafted on a
+  basic of 20,000 and saved after a raise to 24,000: a DEWS contribution of 1,666.00 (test
+  `a_drafts_contributions_keep_the_pay_it_was_made_with`). Changed rates and a salary typed for the first time count at
+  the next save. Lines made before the allowances were kept on them follow the employee.
 - **Part months and unpaid leave.** For private-sector GPSSA, [Decree-Law 57/2023, Art. 11(3)](https://uaelegislation.gov.ae/en/legislations/2254)
   counts a partial month in full. [Law 7/1999, Art. 10(b)](https://gpssa.gov.ae/pages/en/laws-and-regulations/chapter-two-rules-calculation-subscriptions-article-10)
   counts the joining month in full and excludes a partial final month. Other funds use insured days in the month.
@@ -191,7 +197,7 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   leave): the fund is owed the share in full, half the wage comes off the pay (Art. 25(2)), and the company pays the
   rest for the employee into 1460 (`lines[].pension_carried`). The next runs take it back beside the month's own share,
   as far as half the wage and the other deductions leave room (`pension_carried` below 0); the final settlement takes
-  what is left. A run gives back only what is owed on its own date, and never what a later approved run takes back
+  what is left, also of the last month's own run. A run gives back only what is owed on its own date, and never what a later approved run takes back
   already. Joined on 28 October on 10,000: 1,290.32 of pay, 1,100 owed to the fund, 645.16 deducted, 454.84
   carried into November. A draft that takes back more than is still owed is refused at approval
   (`422 lines.N.deductions: exceeds_balance`): save it again.
@@ -269,6 +275,10 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
 - **Approval works the draft out again.** When the pay, bank details, loans, pension shares owed, approved timesheets or
   a run approved since give another settlement than the one reviewed, it is refused (`409 settlement_changed`): delete it
   and create it again.
+- **Unpaid days in a draft run come first.** While a draft regular run up to the last month has unpaid days of the leaver,
+  or one of any month holds a timesheet with earlier unpaid days, the settlement is neither created nor approved (`409
+  unpaid_days_in_draft`): they are no service (Art. 51(4)). Approve that run first, or take the days out of it. Joined
+  1 November 2025, last day 31 October 2026, five unpaid days: 360 days of service, no gratuity, not 7,000 for 365.
 - One settlement per employee (`409 settlement_exists`); a draft is changed by deleting it and creating it again
   (`409 settlement_run`). Approval sets the employee's end date to the last day if it is empty (a different one
   is refused: `422 last_day: end_date_differs`).
@@ -790,7 +800,7 @@ All routes require Owner or Admin.
 | GET | `/api/companies/:cid/payroll/runs/:id/pension` | CSV of the run's pension contributions by scheme |
 | GET, POST | `/api/companies/:cid/payroll/loans?employee_id=` | Loan: `{ employee_id, kind: loan \| advance, date, amount, instalment, start_month: "YYYY-MM", paid_from?, consent_file?, note? }` → with `balance`, `recovered`, `recoveries` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
-| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `422 salary_days: paid_by_run` (the month's approved run paid those days) \| `exceeds_days_worked` (more than its approved timesheet); `422 deductions: exceeds_pay \| exceeds_legal_limit` |
+| POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists`; `409 unpaid_days_in_draft` (at approval too); `422 salary_days: paid_by_run` (the month's approved run paid those days) \| `exceeds_days_worked` (more than its approved timesheet); `422 deductions: exceeds_pay \| exceeds_legal_limit` |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
 | GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, outstanding, under_85, wps_ratio, ministry? }], settlements: [{ run_id, employee_id, name, last_day, due_on, status, paid_on, outstanding, late_days, overdue_days }], ministry_checked_at? }` (`outstanding`: what an approved run has not paid yet, returned salaries included) |
 | GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
