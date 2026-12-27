@@ -48,7 +48,7 @@ async fn instances_share_limits_replay_and_locks() {
     }
     assert_eq!(ceo.send(req).await.0, StatusCode::OK);
     let replayed = app_b.clone().oneshot(copy.body(axum::body::Body::empty()).unwrap()).await.unwrap();
-    assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED, "replay on the other instance");
+    assert_eq!(replayed.status(), StatusCode::CONFLICT, "replay on the other instance");
     ceo.app = app_b;
     assert_eq!(ceo.ok("GET", "/api/me", None).await["user"]["name"], "Aisha");
 

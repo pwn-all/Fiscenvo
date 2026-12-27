@@ -1653,12 +1653,15 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .chain(unassigned.then(|| acct::BANK.into()))
         .collect();
     // Only the floats when the member's books are not whole. Salaries paid count for everyone, as in `float_balances`.
-    let postings = if codes.is_empty() {
-        Vec::new()
-    } else {
+    let (mut postings, mut foreign) = (Vec::new(), Vec::new());
+    if !codes.is_empty() {
         let basis = ledger::settings(&st, &ctx).await?.basis;
-        ledger::postings(&st, &CompanyCtx { payroll_totals: true, ..ctx.clone() }, basis).await?
-    };
+        let src = ledger::sources(&st, &CompanyCtx { payroll_totals: true, ..ctx.clone() }).await?;
+        postings = ledger::derive(&src, basis);
+        if whole && accounts.iter().any(|(id, a)| a.currency != AED && txs.iter().all(|t| t.account_id != *id)) {
+            foreign = fx_accounts(&st, &ctx, Some(&src)).await?;
+        }
+    }
     let books = code_balances(&postings, &codes, today);
     // One rate per currency: today's, else the first account's own.
     let mut rates: HashMap<&str, Decimal> = HashMap::new();
@@ -1673,10 +1676,16 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         }
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
         let booked = books.get(&a.ledger_code).copied();
-        // Nothing imported yet: what the books moved since the account was opened, once something is booked on it.
-        let unseen = lines.is_empty() && whole && a.currency == AED && booked.is_some_and(|b| !b.is_zero());
-        let held = match booked {
-            Some(b) if a.cash() => b,
+        // Nothing imported yet: what the books moved since the account was opened, once something is booked on it; in
+        // another currency the receipts and payments recorded in it, as a revaluation counts them.
+        let native = foreign.iter().find(|f: &&FxAccount| f.code == a.ledger_code);
+        let unseen = lines.is_empty()
+            && whole
+            && (a.currency == AED || native.is_some())
+            && booked.is_some_and(|b| !b.is_zero());
+        let held = match (booked, native) {
+            (Some(b), _) if a.cash() => b,
+            (_, Some(f)) if unseen => f.balance(today),
             _ if unseen => balance(a, &lines, today) + moved_in_books(&postings, a, today),
             _ => balance(a, &lines, today),
         };

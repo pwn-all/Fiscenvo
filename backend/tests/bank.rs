@@ -3018,7 +3018,7 @@ async fn an_advance_from_a_float_is_hidden_as_payroll_and_counted_as_cash() {
 /// payment recorded without an account is named.
 #[tokio::test]
 async fn balances_total_every_account_in_use() {
-    let Some((mut co, acc, _, inv)) = falcon_co("Falcon Balances LLC").await else { return };
+    let Some((mut co, acc, customer, inv)) = falcon_co("Falcon Balances LLC").await else { return };
     let (base, today) = (co.base.clone(), support::today().to_string());
     let (bank, balances) = (format!("{base}/bank"), format!("{base}/bank/balances"));
     let u = &mut co.owner;
@@ -3122,6 +3122,22 @@ async fn balances_total_every_account_in_use() {
         "lines": [{ "account": code, "debit": "100" }, { "account": "3000", "credit": "100" }] });
     u.post(&format!("{base}/ledger/journals"), opening).await;
     assert_eq!(row(u).await, (dec("360"), true, dec("1110")));
+    // One in dollars: the 1,000 it opened with and the 300 received in it, 1,101.75 in the books, as a revaluation has it.
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "USD",
+        "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "300",
+                    "tax_category": "S" }] });
+    let sale = support::id(&u.post(&format!("{base}/invoices"), sale).await);
+    u.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    let accounts = u.get(&format!("{bank}/accounts")).await["accounts"].clone();
+    let dollars = accounts.as_array().unwrap().iter().find(|a| a["name"] == "Dollars").unwrap()["ledger_code"].clone();
+    let paid = json!({ "date": "2026-12-05", "amount": "300", "method": "30", "account": dollars });
+    u.post(&format!("{base}/invoices/{sale}/payments"), paid).await;
+    let now = u.get(&balances).await;
+    let held = now["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Dollars").unwrap();
+    assert_eq!(held["from_books"], true);
+    let figures = [&held["balance"], &held["balance_aed"], &held["books"], &now["totals"]["bank"]].map(support::d);
+    assert_eq!(figures, ["1300", "4774.25", "1101.75", "2211.75"].map(dec));
 
     // No account on 1010: what was recorded there is named and stays in the books' total.
     let Some(mut other) =

@@ -167,9 +167,7 @@
 		background: var(--surface-2);
 	}
 	.name {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.figures {
 		flex: none;
