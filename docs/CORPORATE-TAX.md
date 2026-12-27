@@ -154,7 +154,9 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - irrecoverable VAT as part of cost.
 5. **Add-backs.**
    - Expense tags apply only to costs that reduced profit before tax. Corporate Tax booked below that
-     line (for example on 8000) is already excluded. The same cost on 6300 requires the Corporate Tax tag.
+     line (for example on 8000) is already excluded. The same cost on 6300 requires the Corporate Tax tag. Corporate
+     Tax a voluntary disclosure or a journal sets against 2600 is added back whatever expense account it is on, and a
+     refund of it booked there is not taxed.
    - 50% of entertaining customers, shareholders, suppliers or business partners (Art. 32). Staff
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),
@@ -163,6 +165,11 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      (a journal, a voluntary disclosure, a bank line categorised to it).
    - The owner's private share of mixed costs. The rules above apply to the business share only, so a
      cost is never added back beyond its amount.
+   - Each rule takes its share of what the one before leaves of a cost: first the excess over market value, then the
+     private share, then the percentage of the tag. AED 100,000 paid to the owner for client entertainment worth
+     40,000 adds back 60,000 and half of 40,000: 80,000. With no tag and a private share of 50% it is 80,000 too; with
+     neither, 60,000 (test `a_cost_above_market_value_is_added_back_once`). An excess you enter as `connected_excess`
+     is taken off the period's costs of the connected persons in proportion.
    - Payments to connected persons above market value (Art. 36; you assess the excess), or the excess the transfer
      pricing values recorded in the return show ([Transfer pricing values](#transfer-pricing-values)). Not for a
      company whose shares are listed on a Recognised Stock Exchange or one under the regulatory oversight of a
@@ -944,7 +951,11 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    for group tax. If the limitation restricts deductions, divide deductible net interest among members in
    proportion to their positive current net interest before carry-forward. A net interest recipient has no
    share in that denominator. Apply each member's adjustment before its own loss ceiling, also on disclosure
-   (CTGTGR1 §9.2.3.1, examples 31–32). The group's total interest adjustment enters its tax calculation once.
+   (CTGTGR1 §9.2.3.1, examples 31–32). When nothing is limited, each member deducts its own net interest, and interest
+   the group brought forward and deducts now is shared in the same proportion (without net interest in the period, by the
+   members' income), so that the members' incomes add up to the group's. The one case where they do not is the guide's
+   own example 32: a limited group with a net interest recipient. The group's total interest adjustment enters its tax
+   calculation once.
 4. Losses are pooled at group level. A group return **marked filed** (*Mark as filed*, `POST
    /api/groups/:id/corporate-tax/filed { start, filed_on, reference?, revision? }`; written under the group's row lock
    only over the group it was worked out from, so of two requests at once, or a return marked filed while the group's
@@ -1110,6 +1121,32 @@ Connected Person's Market Value (16.2.6), and the evidence. Income below its arm
 it are **upward adjustments**, added to taxable income (`add_backs.transfer_pricing`; a Connected Person paid above
 Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): see
 [How the CT pack computes the tax](#how-the-ct-pack-computes-the-tax)). Deduct and disclose every taxpayer decrease under Art. 34(1), regardless of thresholds.
+
+**When a difference counts.** The schedule compares the period's documents with their market value. Taxable income changes
+as the profit and loss does: the difference is a share of each document (AED 1,000,000 booked and 600,000 of market value:
+40%), and a period adds back that share of what it deducts for the document, because Art. 36(1) and Art. 34(1) limit
+deductions: the months of a service, the payments on the cash basis. Revenue billed ahead below its market value follows
+its months in the same way, and so do decreases. A fixed asset has its own order (MD134 Art. 3; FTA guide CTGACS1,
+examples 9 and 10). Bought above market value, none of its depreciation and write-downs is deducted until its net book
+value is down to the market value, from then on all of it is, and a sale adds back what the book value still holds above
+it. Bought below, its depreciation stays what the books say and a sale takes the difference off. Later periods read the
+share from the return the document is in, also when that return claimed Small Business Relief. `transfer_pricing.applied`
+(`{ upward, downward }`) is what the return's taxable income holds, documents of earlier periods included. A return
+approved without it held the whole difference at once: later periods add nothing for its documents, and private use and
+tags apply there to the rest of the cost. The election of
+MD134 Art. 3(2), to recognise the excess on an asset at once, is not offered. Manual rows have no document and count in
+their own period; goods still in stock and the payments of a lease on the balance sheet count when billed.
+
+| AED 1,000,000 billed, AED 600,000 of market value | Period of the document | Next period |
+| --- | --- | --- |
+| Asset bought on 1 December, two years | 41,666.67, all of its depreciation | 358,333.33 of 500,000.04 |
+| Rent of the next year, billed on 20 December | 0 | 400,000 |
+| The same, the first year under Small Business Relief | 0 | 400,000 |
+| Cash basis, billed on 20 December and paid in January | 0 | 400,000 |
+
+(Tests `the_excess_over_market_value_follows_the_deduction`, `an_asset_above_market_value_deducts_nothing_until_it_is_down_to_it`,
+`a_return_that_taxed_the_whole_excess_keeps_it`.)
+
 Confirm the rationale, arm’s length analysis including benchmarking, reconciliation and matching related-party adjustments.
 Missing confirmation triggers a warning. Corresponding adjustments under Art. 34(10)–(11) go through the FTA. An expense can appear on both schedules. The Connected Person row adds only the excess
 still deductible after the Related Party adjustment for that recipient's expenditure (Art. 36(5)). Income

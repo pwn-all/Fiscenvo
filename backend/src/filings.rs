@@ -3141,15 +3141,17 @@ pub(crate) async fn ct_carried_with(
     Ok((q.end.next_day() == Some(start)).then_some(carried))
 }
 
-/// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row: its
-/// upward adjustments raise taxable income, its decreases reduce it under Art. 34(1) (`adjustments`). With no
-/// Market Value limit on payments to Connected Persons (Art. 36(6)) their add-back goes: whether one was dropped.
+/// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row, with
+/// what the rows put on their documents (`transfer_pricing::Gaps`; `earlier`: the documents of the periods before): it
+/// raises Taxable Income and, under Art. 34(1), reduces it. With no Market Value limit on payments to Connected Persons
+/// (Art. 36(6)) their add-back goes: whether one was dropped. Then the documents whose counterparty needs confirmation.
 fn transfer_pricing_of(
     profile: &corporate_tax::Profile,
     inp: &Inputs,
     data: &FilingData,
+    earlier: &transfer_pricing::Gaps,
     adjustments: &mut BTreeMap<String, Decimal>,
-) -> (transfer_pricing::Schedule, bool, Vec<Uuid>, Vec<transfer_pricing::Txn>) {
+) -> (transfer_pricing::Schedule, transfer_pricing::Gaps, bool, Vec<Uuid>) {
     let parties = &profile.related_parties;
     let (txns, ambiguous) =
         transfer_pricing::collect_checked(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
@@ -3159,14 +3161,96 @@ fn transfer_pricing_of(
         tp.without_connected_limit();
         dropped = adjustments.remove("connected_excess").is_some_and(|x| !x.is_zero());
     }
-    for (key, amount) in
-        [("tp_upward", tp.upward), ("tp_downward", tp.downward), ("tp_revenue", tp.revenue_change(inp.period.start))]
-    {
-        if !amount.is_zero() {
-            adjustments.insert(key.into(), amount);
-        }
+    let mut gaps = transfer_pricing::gaps(&tp, &txns);
+    if data.approved.as_ref().is_some_and(|a| tp_at_once(&a.figures)) {
+        gaps = gaps.at_once(&tp);
+    } else {
+        gaps.extend(earlier);
     }
-    (tp, dropped, ambiguous, txns)
+    (tp, gaps, dropped, ambiguous)
+}
+
+/// A return approved when the whole difference of its documents was taxed in it (`Schedule::applied`).
+fn tp_at_once(figures: &Value) -> bool {
+    figures["transfer_pricing"]["applied"].is_null()
+}
+
+/// The return approved with `figures`, standing at `now` after its disclosures, taxed the whole difference of its
+/// documents. One under Small Business Relief, or of no Taxable Person, taxed none of it.
+fn taxed_at_once(figures: &Value, now: &Value) -> bool {
+    tp_at_once(figures) && ct_result(now).is_none_or(|r| !r.sbr_applied && r.taxable_person)
+}
+
+/// What the values recorded in the return `past` put on its documents, for the periods after it that deduct their costs
+/// or earn their income: nothing to add when a return already taxed the whole difference (`Gaps::taxed`). `removed`: the
+/// documents a Tax Group eliminates.
+async fn tp_carried(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    profile: &corporate_tax::Profile,
+    past: &Ctx,
+    groups: &[crate::tax_group::Membership],
+    corrected: &BTreeMap<Date, Value>,
+    removed: impl Fn(Uuid) -> bool,
+) -> AppResult<transfer_pricing::Gaps> {
+    if past.data.tp_values.is_empty() {
+        return Ok(Default::default());
+    }
+    let q = past.period;
+    let approved = past.data.approved.as_ref().map(|a| &a.figures);
+    let taxed = match crate::tax_group::covering(groups, q.start, q.end) {
+        Some(g) => g.taxed_at_once(q.start),
+        None => approved.is_some_and(|a| taxed_at_once(a, corrected.get(&q.start).unwrap_or(a))),
+    };
+    // The rows as the return showed them: a purchase reversed since leaves the others their share.
+    let shown = approved
+        .and_then(|a| transfer_pricing::Schedule::deserialize(&a["transfer_pricing"]).ok())
+        .filter(|s| !s.parties.is_empty());
+    let parties = shown.as_ref().map_or(&profile.related_parties, |s| &s.parties);
+    let inp = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
+    let data = &past.data;
+    // shortcut: a company that left a Tax Group reads its shares with the group's own documents in the rows; pass
+    // `removed` for it once a member's return can hold values of both.
+    let mut txns =
+        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
+    txns.retain(|t| !t.id.is_some_and(&removed));
+    let schedule = match shown {
+        Some(s) => s,
+        None => {
+            let mut tp = transfer_pricing::schedule(parties, &txns, &data.tp_values);
+            if profile.connected_limit_exempt() {
+                tp.without_connected_limit();
+            }
+            tp
+        }
+    };
+    let gaps = transfer_pricing::gaps(&schedule, &txns);
+    Ok(if taxed { gaps.taxed() } else { gaps })
+}
+
+/// `tp_carried` of every Tax Period before `before`.
+async fn tp_carried_into(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    profile: &corporate_tax::Profile,
+    before: Date,
+    removed: impl Fn(Uuid) -> bool,
+) -> AppResult<transfer_pricing::Gaps> {
+    let mut out = transfer_pricing::Gaps::default();
+    let mut read = None;
+    for q in earlier_periods(s, profile, before) {
+        let past = load(st, ctx, "ct", q).await?;
+        if past.data.tp_values.is_empty() {
+            continue;
+        }
+        if read.is_none() {
+            read = Some((crate::tax_group::memberships(st, ctx).await?, ct_disclosed(st, ctx, None).await?));
+        }
+        let (groups, corrected) = read.as_ref().expect("read above");
+        out.extend(&tp_carried(st, ctx, profile, &past, groups, corrected, &removed).await?);
+    }
+    Ok(out)
 }
 
 type FreeZonePeriod = (qfzp::Result, Vec<qfzp::Line>);
@@ -3244,6 +3328,8 @@ struct Replay {
     relief: Vec<Date>,
     /// The Tax Groups the company is or was in.
     groups: Vec<crate::tax_group::Membership>,
+    /// The documents of those periods compared with their market value (`tp_carried`).
+    gaps: transfer_pricing::Gaps,
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -3276,6 +3362,7 @@ async fn ct_replay(
     let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
     let mut interest_changed = Vec::new();
     let mut relief = Vec::new();
+    let mut gaps = transfer_pricing::Gaps::default();
     // The group of the period before and that period's last day: a stay ends where the next period is not that group's.
     let mut stay: Option<(&crate::tax_group::Membership, Date)> = None;
     let left = |g: &crate::tax_group::Membership, q: &Period| {
@@ -3295,6 +3382,8 @@ async fn ct_replay(
             if profile.qualifying_free_zone {
                 failed.push(None); // kept in step with `earlier` (`qfzp::lost`)
             }
+            let past = load(st, ctx, "ct", q).await?;
+            gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
             continue;
         }
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
@@ -3319,7 +3408,7 @@ async fn ct_replay(
                     adj.insert("prior_period_errors".into(), errors);
                 }
                 let documents = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
-                let (tp, _, _, related) = transfer_pricing_of(profile, &documents, &past.data, &mut adj);
+                let own = transfer_pricing_of(profile, &documents, &past.data, &gaps, &mut adj).1;
                 let (mut input, _) = corporate_tax::period_input(
                     books,
                     profile,
@@ -3329,6 +3418,7 @@ async fn ct_replay(
                     first,
                     &past.data.ct,
                     &adj,
+                    own.clone(),
                     past.data.sbr_elected,
                     losses.clone(),
                     prior.clone(),
@@ -3346,13 +3436,14 @@ async fn ct_replay(
                     &q,
                     &earlier[..i],
                     &past.data,
-                    |basis| qfzp_lines(books, postings(basis), &q, profile, &past.data.qfzp_overrides, &tp, &related),
+                    |basis| qfzp_lines(books, postings(basis), &q, profile, &past.data.qfzp_overrides, &own),
                     &mut input,
                     &mut failed,
                 );
                 r
             }
         };
+        gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
         // CD 49/2023 Art. 2 and CT Law Art. 37(3): an unconfirmed year cannot
         // supply or absorb tax losses. Keep the existing pool until turnover is known.
         let unconfirmed = !filed && result.warnings.iter().any(|w| w == "natural_person_turnover_missing");
@@ -3439,6 +3530,7 @@ async fn ct_replay(
         interest_changed,
         relief,
         groups,
+        gaps,
     })
 }
 
@@ -3474,6 +3566,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         interest_changed,
         relief,
         groups,
+        gaps: carried,
     } = Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
         .await?;
 
@@ -3492,9 +3585,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
 
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
-    // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its decreases reduce it under Art. 34(1).
-    let (tp, connected_excess_dropped, ambiguous, related) =
-        transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
+    // (docs/CORPORATE-TAX.md): they change taxable income as far as this period's profit holds the documents.
+    let (mut tp, gaps, connected_excess_dropped, ambiguous) =
+        transfer_pricing_of(&profile, inp, &f.data, &carried, &mut adjustments);
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &inp.expenses);
 
     let (mut input, pl) = corporate_tax::period_input(
@@ -3506,6 +3599,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         first,
         &f.data.ct,
         &adjustments,
+        gaps.clone(),
         f.data.sbr_elected,
         losses,
         prior,
@@ -3540,7 +3634,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         &f.period,
         &earlier,
         &f.data,
-        |basis| qfzp_lines(&books, postings(basis), &f.period, &profile, &f.data.qfzp_overrides, &tp, &related),
+        |basis| qfzp_lines(&books, postings(basis), &f.period, &profile, &f.data.qfzp_overrides, &gaps),
         &mut input,
         &mut failed,
     );
@@ -3550,6 +3644,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         &input.accrual
     };
     let ab = &figures_on.add_backs;
+    if !gaps.whole {
+        tp.applied = Some(transfer_pricing::Applied {
+            upward: round2(ab.transfer_pricing),
+            downward: round2(figures_on.tp_downward),
+        });
+    }
     let schedule = match &q {
         Some((qr, lines)) => Some(qfzp_schedule(st, ctx, f, inp, &profile, qr, lines, figures_on, &pl).await?),
         None => None,
@@ -3872,8 +3972,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if s.ct_first.is_some_and(|(start, _)| start == f.period.start) && r.taxable_person {
         figures["registration_waiver_by"] = json!(last_of(month_index(f.period.end) + 7).to_string());
     }
-    if let Some(delta) = adjustments.get("tp_revenue") {
-        figures["tp_revenue_adjustment"] = json!(round2(*delta));
+    if !figures_on.tp_revenue.is_zero() {
+        figures["tp_revenue_adjustment"] = json!(round2(figures_on.tp_revenue));
     }
     if documentation.is_some() {
         figures["tp_documentation"] = json!(documentation);
@@ -4863,12 +4963,11 @@ fn qfzp_lines(
     p: &Period,
     profile: &corporate_tax::Profile,
     overrides: &BTreeMap<Uuid, String>,
-    tp: &transfer_pricing::Schedule,
-    related: &[transfer_pricing::Txn],
+    gaps: &transfer_pricing::Gaps,
 ) -> Vec<qfzp::Line> {
     let income = |code: &str| books.account(code).kind == ledger::AccountType::Income;
     let mut lines = qfzp::classify(postings, books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides);
-    qfzp::market_revenue(&mut lines, p.start, tp, related);
+    qfzp::market_revenue(&mut lines, p.start, gaps);
     lines
 }
 
@@ -4881,34 +4980,29 @@ fn qfzp_failure(de_minimis_met: bool, inputs: &corporate_tax::PeriodInputs) -> O
     qfzp::CONDITIONS.into_iter().find(|c| qfzp::answer(&inputs.qfzp_conditions, inputs.audited, c) == Some(false))
 }
 
-/// A Tax Group member's transfer pricing adjustments for the Tax Period holding `day` (`tp_upward`, `tp_downward`), from
-/// the values recorded in its own return, without the documents the group removes (`removed`: those with another
-/// member, Art. 42(1)); manual lines stay. Nothing is read without recorded values.
+/// What the values recorded in a Tax Group member's own returns put on its documents (`transfer_pricing::Gaps`) in the
+/// Tax Period holding `day` and before it, without the documents the group removes (`removed`: those with another
+/// member, Art. 42(1)); manual lines stay.
 pub(crate) async fn group_tp(
     st: &AppState,
     ctx: &CompanyCtx,
     profile: &corporate_tax::Profile,
     day: Date,
     removed: impl Fn(Uuid) -> bool,
-) -> AppResult<(Decimal, Decimal, Decimal)> {
+) -> AppResult<transfer_pricing::Gaps> {
     let s = require_settings(st, ctx).await?;
     if !s.ct_started(day) {
-        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+        return Ok(Default::default());
     }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
+    let earlier = tp_carried_into(st, ctx, &s, profile, f.period.start, &removed).await?;
     if f.data.tp_values.is_empty() {
-        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+        return Ok(earlier);
     }
-    let inp = inputs(st, ctx, &f.period, ct_document).await?;
-    let parties = &profile.related_parties;
-    let mut txns =
-        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
-    txns.retain(|t| !t.id.is_some_and(&removed));
-    let mut tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
-    if profile.connected_limit_exempt() {
-        tp.without_connected_limit();
-    }
-    Ok((tp.upward, tp.downward, tp.revenue_change(day)))
+    let mut inp = inputs(st, ctx, &f.period, ct_document).await?;
+    inp.invoices.retain(|x| !removed(x.id));
+    inp.expenses.retain(|x| !removed(x.id));
+    Ok(transfer_pricing_of(profile, &inp, &f.data, &earlier, &mut BTreeMap::new()).1)
 }
 
 /// CTGTGR1 §8.4.4. A declared pre-grouping amount does not carry dates.
@@ -4990,7 +5084,20 @@ pub(crate) fn current_form(figures: &Value) -> Value {
             nine["adjustment"] = json!(n(&nine["adjustment"]) + n(&moved));
         }
     }
+    plain_zeros(&mut out);
     out
+}
+
+/// A zero kept with a minus sign ("-0.00"), in figures saved earlier or summed without rounding, without it.
+fn plain_zeros(v: &mut Value) {
+    match v {
+        Value::String(s) if crate::calc::plain_zero(s).len() < s.len() => {
+            s.remove(0);
+        }
+        Value::Array(all) => all.iter_mut().for_each(plain_zeros),
+        Value::Object(all) => all.values_mut().for_each(plain_zeros),
+        _ => {}
+    }
 }
 
 /// Whether live figures differ from approved ones in what the approval held. For Corporate Tax, a part a later version
@@ -4999,6 +5106,7 @@ pub(crate) fn current_form(figures: &Value) -> Value {
 /// Excise compare everything, as their optional parts carry amounts of their own.
 fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     let (mut live, mut approved) = (live.clone(), current_form(approved));
+    plain_zeros(&mut live);
     if kind == "ct" {
         if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
             l.retain(|k, _| a.contains_key(k));
@@ -5096,6 +5204,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     // The version shown: a change sent back with it is refused once the return or, for an approval, its figures changed
     // (`unchanged`).
     let revision = v::revision(ctx.dek.as_slice(), &stored(f), &shown);
+    plain_zeros(&mut shown);
     // Salaries per emirate are payroll totals: not shown from a snapshot to a member live figures leave them out for.
     if !ctx.payroll_totals {
         for row in shown.pointer_mut("/qfzp_schedule/emirates").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -6144,14 +6253,17 @@ async fn registration_data(
                         books = Some(ledger::Books::load(st, ctx).await?);
                     }
                     let end = today.min(p.end);
-                    let pl = books.as_ref().unwrap().profit_and_loss(start, end, ledger::Basis::Accrual);
-                    let mut amount = pl.income_accrual_basis + pl.disposal_proceeds;
-                    if y >= 2026 && !f.data.tp_values.is_empty() {
-                        let docs = inputs(st, ctx, &Period { end, ..p }, ct_document).await?;
-                        let (tp, _, _, _) = transfer_pricing_of(&profile, &docs, &f.data, &mut BTreeMap::new());
-                        amount += tp.revenue_change(start);
+                    let mut gaps = transfer_pricing::Gaps::default();
+                    if y >= 2026 {
+                        gaps = tp_carried_into(st, ctx, cal, &profile, start, |_| false).await?;
+                        if !f.data.tp_values.is_empty() {
+                            let docs = inputs(st, ctx, &Period { end, ..p }, ct_document).await?;
+                            gaps = transfer_pricing_of(&profile, &docs, &f.data, &gaps, &mut BTreeMap::new()).1;
+                        }
                     }
-                    amount
+                    let books = books.as_ref().expect("loaded above");
+                    let pl = books.profit_and_loss_at_market(start, end, ledger::Basis::Accrual, &gaps);
+                    pl.income_accrual_basis + pl.disposal_proceeds + pl.tax.market.revenue
                 };
                 if turnover > Decimal::from(corporate_tax::NATURAL_PERSON_THRESHOLD) {
                     let by = Date::from_calendar_date(y + 1, Month::March, 31).expect("March end");
@@ -7182,9 +7294,10 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     );
     let revenue = if profile.qualifying_free_zone {
         let books = ledger::Books::load(st, ctx).await?;
-        let tp = transfer_pricing::schedule(&profile.related_parties, &related, &f.data.tp_values);
+        let s = require_settings(st, ctx).await?;
         let mut adj = f.data.adjustments.clone();
-        adj.insert("tp_revenue".into(), tp.revenue_change(f.period.start));
+        let earlier = tp_carried_into(st, ctx, &s, &profile, f.period.start, |_| false).await?;
+        let gaps = transfer_pricing_of(&profile, &inp, &f.data, &earlier, &mut adj).1;
         let (input, _) = corporate_tax::period_input(
             &books,
             &profile,
@@ -7194,13 +7307,14 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
             false,
             &f.data.ct,
             &adj,
+            gaps.clone(),
             false,
             vec![],
             vec![],
             vec![],
         );
         let postings = books.postings(ledger_basis(corporate_tax::compute_basis(&input)));
-        qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides, &tp, &related)
+        qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides, &gaps)
     } else {
         vec![]
     };
@@ -7985,7 +8099,7 @@ pub fn formula_safe(s: String) -> String {
 pub fn csv_cell(v: &Value) -> String {
     let s = match v {
         Value::Null => String::new(),
-        Value::String(s) => s.clone(),
+        Value::String(s) => crate::calc::plain_zero(s).to_string(),
         other => other.to_string(),
     };
     // Quote every cell and neutralise spreadsheet formulas.
@@ -8613,6 +8727,73 @@ mod tests {
         assert_eq!(aup_period(&p, &cal, date!(2027 - 10 - 31)), None);
         p.qfzp_activities = vec!["logistics".into()];
         assert_eq!(aup_period(&p, &cal, date!(2027 - 01 - 01)), None, "not a distributor");
+    }
+
+    /// AED 1,000,000 of rent from a connected person worth 600,000. An open return puts 40% on the bill, for the periods
+    /// that deduct it. One approved when the whole 400,000 was taxed at once keeps it so and leaves nothing for later
+    /// periods, unless it was taxed on nothing (Small Business Relief, no Taxable Person).
+    #[test]
+    fn a_return_that_taxed_the_whole_excess_keeps_it() {
+        use transfer_pricing::{Gaps, Party, TpValue};
+        let owner = Party { id: Uuid::now_v7(), name: "Omar".into(), connected_person: true, ..Default::default() };
+        let rent = crate::expenses::ExpenseData {
+            date: "2026-12-20".into(),
+            supplier_name: "Omar".into(),
+            category: "rent".into(),
+            net_amount: Decimal::from(1_000_000),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let rent = StoredExpense {
+            id: Uuid::now_v7(),
+            data: rent,
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+            deferral: None,
+        };
+        let period = Period { start: date!(2026 - 01 - 01), end: date!(2026 - 12 - 31), due: date!(2027 - 09 - 30) };
+        let inp = Inputs { expenses: vec![rent.clone()], ..Inputs::empty(period) };
+        let value = TpValue { market_expenditure: Some(Decimal::from(600_000)), ..Default::default() };
+        let mut data = FilingData {
+            tp_values: BTreeMap::from([(format!("{}:connected", owner.id), value)]),
+            ..Default::default()
+        };
+        let profile = corporate_tax::Profile { related_parties: vec![owner], ..Default::default() };
+        let of =
+            |data: &FilingData| transfer_pricing_of(&profile, &inp, data, &Gaps::default(), &mut BTreeMap::new()).1;
+        let open = of(&data);
+        assert_eq!((open.cost[&rent.id].up, open.at_once.up), (Decimal::new(4, 1), Decimal::ZERO));
+
+        let figures = |applied: Value, sbr_applied: bool, taxable_person: bool| {
+            let r = corporate_tax::Result { sbr_applied, taxable_person, ..Default::default() };
+            json!({ "transfer_pricing": { "applied": applied }, "ct_result": r })
+        };
+        let whole = figures(Value::Null, false, true);
+        data.approved =
+            Some(Approved { by: "Owner".into(), at: String::new(), figures: whole.clone(), submission: None });
+        let kept = of(&data);
+        assert!(kept.cost.is_empty() && kept.whole);
+        assert_eq!(kept.at_once.up, Decimal::from(400_000));
+
+        let (relief, exempt) = (figures(Value::Null, true, true), figures(Value::Null, false, false));
+        let shares = figures(json!({ "upward": "0.00", "downward": "0.00" }), false, true);
+        assert!(taxed_at_once(&whole, &whole));
+        assert!(!taxed_at_once(&relief, &relief) && !taxed_at_once(&exempt, &exempt));
+        assert!(!taxed_at_once(&shares, &shares));
+        assert!(taxed_at_once(&relief, &whole), "a disclosure ended the relief: the whole is taxed there");
+    }
+
+    #[test]
+    fn a_zero_is_written_without_a_sign() {
+        let mut v = json!({ "a": "-0.00", "b": ["-0", "-0.01", "-0.5", "-"], "c": { "d": "-00.0x" } });
+        plain_zeros(&mut v);
+        assert_eq!(v, json!({ "a": "0.00", "b": ["0", "-0.01", "-0.5", "-"], "c": { "d": "-00.0x" } }));
     }
 
     #[test]
@@ -9346,6 +9527,7 @@ mod tests {
     fn csv_cells_are_quoted_and_safe() {
         assert_eq!(csv_cell(&json!("=HYPERLINK(1)")), "\"'=HYPERLINK(1)\"");
         assert_eq!(csv_cell(&json!("-12.50")), "\"-12.50\"");
+        assert_eq!(csv_cell(&json!("-0.00")), "\"0.00\"");
         assert_eq!(csv_cell(&json!("a\"b")), "\"a\"\"b\"");
     }
 }

@@ -80,6 +80,8 @@ export type TpSchedule = {
 	upward?: string;
 	downward?: string;
 	downward_pending?: string;
+	/** What this return's taxable income holds of them; absent on returns that held the whole difference at once. */
+	applied?: { upward: string; downward: string };
 };
 export type TpTxn = {
 	id: string | null;

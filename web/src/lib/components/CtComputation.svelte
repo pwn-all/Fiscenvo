@@ -46,6 +46,7 @@
 	});
 	const dividends = $derived(ctExemptionAdjustment(ct.tax_summary, 'uae_dividends', ct.exempt_income));
 	const participations = $derived(ctExemptionAdjustment(ct.tax_summary, 'participations', ct.participations?.exempt));
+	const tpDecrease = $derived(ct.transfer_pricing?.applied?.downward ?? ct.transfer_pricing?.downward ?? '0');
 	const sources = $derived(inputs.foreign_tax ?? []);
 	const lines = $derived(inputs.participation_income ?? []);
 	const credit = (i: number) => ct.foreign_credits?.[i];
@@ -165,7 +166,7 @@
 			{#if dividends !== '0.00'}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">{money(dividends)}</dd>{/if}
 			{#if participations !== '0.00'}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">{money(participations)}</dd>{/if}
 			{#if ct.realisation && Number(ct.realisation.unrealised)}<dt>{t('ctx.realisation_line')}</dt><dd class="num">− {money(ct.realisation.unrealised)}</dd>{/if}
-			{#if Number(ct.transfer_pricing?.downward ?? 0)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(ct.transfer_pricing!.downward!)}</dd>{/if}
+			{#if Number(tpDecrease)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(tpDecrease)}</dd>{/if}
 			{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}
 			{#if ct.interest_cap && Number(ct.interest_cap.adjustment)}<dt>{t('ctx.interest_line')}</dt><dd class="num">{Number(ct.interest_cap.adjustment) > 0 ? '+' : '−'} {money(String(Math.abs(Number(ct.interest_cap.adjustment))))}</dd>{/if}
 			{#if ct.qfzp?.qualifying_income}

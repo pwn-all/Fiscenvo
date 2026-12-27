@@ -208,6 +208,9 @@ pub struct BasisFigures {
     pub unrealised: Decimal,
     /// Art. 34(1) downward transfer pricing adjustments (CTP011).
     pub tp_downward: Decimal,
+    /// Of `revenue`, what brings it to market value (Directive 9/2026).
+    #[serde(skip)]
+    pub tp_revenue: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -925,13 +928,9 @@ pub(crate) fn compute_with_attribution(
     out.basis_change = inp.basis_change;
     // Manual add-backs are common to both methods. Expense tags follow each
     // cost, so a private or non-deductible share is never reconciled twice.
-    out.timing_difference = inp.cash.as_ref().map(|cash| {
-        round2(
-            inp.accrual.accounting_income + inp.accrual.add_backs.total()
-                - cash.accounting_income
-                - cash.add_backs.total(),
-        )
-    });
+    let adjusted =
+        |f: &BasisFigures| f.accounting_income + f.add_backs.total() - round2(f.tp_downward.max(Decimal::ZERO));
+    out.timing_difference = inp.cash.as_ref().map(|cash| round2(adjusted(&inp.accrual) - adjusted(cash)));
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
@@ -2441,8 +2440,8 @@ async fn put_qfzp_rules(
     Ok(Json(p))
 }
 
-/// Add-backs derived from the expense tags in the P&L, plus the manual ones. `tp_upward` is the return's transfer
-/// pricing schedule's (`filings` puts it in), never a user's adjustment.
+/// Add-backs derived from the expense tags in the P&L and the market values recorded (`TaxSummary::market`), plus the
+/// manual ones.
 pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> AddBacks {
     let tag = |k: &str| tax.by_deductibility.get(k).copied().unwrap_or_default();
     let manual = |k: &str| adj.get(k).copied().unwrap_or_default();
@@ -2462,7 +2461,7 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
         interest_specific: manual("interest_specific"),
         other: manual("other_addbacks"),
         prior_period_errors: manual("prior_period_errors"),
-        transfer_pricing: manual("tp_upward"),
+        transfer_pricing: tax.market.up,
     }
 }
 
@@ -2523,7 +2522,7 @@ pub fn basis_figures(
         ledger::Basis::Cash => pl.income_cash_basis,
         ledger::Basis::Accrual => pl.income_accrual_basis,
     } + pl.disposal_proceeds
-        + adj.get("tp_revenue").copied().unwrap_or_default();
+        + pl.tax.market.revenue;
     let add_backs = add_backs(&pl.tax, adj);
     // Art. 22. Dividends may be included in revenue or other income. A loss
     // on a different account does not reduce a dividend included in the P&L.
@@ -2554,15 +2553,16 @@ pub fn basis_figures(
         interest_income: interest.1,
         net_interest: interest.0 - add_backs.interest_specific - interest.1,
         depreciation,
-        tp_downward: adj.get("tp_downward").copied().unwrap_or_default(),
+        tp_downward: pl.tax.market.down,
+        tp_revenue: pl.tax.market.revenue,
         add_backs,
         ..Default::default()
     }
 }
 
 /// Everything the computation needs for one period. `adj` holds the return's adjustments and what `filings` adds
-/// (prior-period errors, the transfer pricing schedule's `tp_upward` and `tp_downward`); `interest` the disallowed
-/// Net Interest Expenditure carried in.
+/// (prior-period errors); `gaps` the market values recorded in this return and the earlier ones; `interest` the
+/// disallowed Net Interest Expenditure carried in.
 #[allow(clippy::too_many_arguments)]
 pub fn period_input(
     books: &ledger::Books,
@@ -2573,6 +2573,7 @@ pub fn period_input(
     first_period: bool,
     period: &PeriodInputs,
     adj: &BTreeMap<String, Decimal>,
+    mut gaps: transfer_pricing::Gaps,
     sbr_elected: bool,
     losses: Vec<LossBlock>,
     prior_periods: Vec<PriorPeriod>,
@@ -2582,8 +2583,21 @@ pub fn period_input(
     // The details count only while the profile says Exempt Person; without them it is pending.
     let exemption = profile.exempt.then(|| profile.exemption.clone().unwrap_or_default());
     let exemption = exemption.as_ref();
-    let accrual = books.profit_and_loss(start, end, ledger::Basis::Accrual);
-    let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
+    if !gaps.whole
+        && let Some(typed) = adj.get("connected_excess")
+    {
+        gaps.typed_excess = *typed;
+        gaps.connected = transfer_pricing::connected_purchases(&profile.related_parties, books.expenses());
+        gaps.connected.retain(|id| !gaps.internal.contains(id));
+    }
+    let market = |basis| {
+        let mut pl = books.profit_and_loss_at_market(start, end, basis, &gaps);
+        if start.year() < 2026 {
+            pl.tax.market.revenue = Decimal::ZERO; // Directive 9/2026: Tax Periods from 2026
+        }
+        pl
+    };
+    let (accrual, cash) = (market(ledger::Basis::Accrual), market(ledger::Basis::Cash));
     let codes = books.depreciation_codes();
     let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
     let participation = participations::lines_with_holdings(

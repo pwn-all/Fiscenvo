@@ -5115,6 +5115,34 @@ async fn group_asset_ebitda() {
     assert_eq!(r["result"]["tax"], "6626250.00");
 }
 
+/// The Parent's rent of 2026, AED 1,000,000 billed by its owner on 20 December 2025, is worth 600,000: the group's income
+/// of 2025 stays 2,000,000 and that of 2026 is 2,000,000 - 1,000,000 + 400,000, before and after 2025 is filed.
+#[tokio::test]
+async fn a_members_excess_over_market_value_reaches_the_group_with_its_cost() {
+    let Some((mut b, _)) = owner("group-excess").await else { return };
+    let (parent, _, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    for day in ["2025-02-01", "2026-02-01"] {
+        book_member(&mut b, &parent, day, "1010", "4000", "2000000").await;
+    }
+    let base = format!("/api/companies/{parent}");
+    let rent = json!({ "date": "2025-12-20", "supplier_name": "Omar", "supplier_country": "AE", "description": "Rent",
+                       "category": "rent", "currency": "AED", "net_amount": "1000000", "vat_amount": "0", "treatment": "zero",
+                       "recoverable_percent": "100", "service_start": "2026-01-01", "service_end": "2026-12-31" });
+    b.ok("POST", &format!("{base}/expenses"), Some(rent)).await;
+    let tags = json!({ "parties": [{ "name": "Omar", "country": "AE", "basis": "owner", "connected_person": true }] });
+    let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
+    let party = tags["related_parties"][0]["id"].as_str().unwrap();
+    let values = json!({ "tp_values": { format!("{party}:connected"): { "market_expenditure": "600000" } } });
+    b.ok("PUT", &format!("{base}/filings/ct/2025-01-01/classification"), Some(values)).await;
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["taxable_income"], "2000000.00");
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r["result"]["taxable_income"], "1400000.00");
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r["result"]["taxable_income"], "1400000.00");
+}
+
 async fn book_member(b: &mut Browser, id: &str, day: &str, debit: &str, credit: &str, amount: &str) {
     b.ok("POST", &format!("/api/companies/{id}/ledger/journals"), Some(journal(day, debit, credit, amount))).await;
 }

@@ -944,11 +944,12 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
         let payable = crate::tax_account::payable_account(&d.kind);
         let mut lines = Vec::new();
         if let Some(account) = d.data.book_to.as_deref().filter(|_| !difference.is_zero()) {
-            if difference > Decimal::ZERO {
-                lines.extend([PostLine::debit(account, difference), PostLine::credit(payable, difference)]);
-            } else {
-                lines.extend([PostLine::debit(payable, -difference), PostLine::credit(account, -difference)]);
+            let mut booked = ledger::signed(account, difference);
+            // Not deductible, nor its return taxed, on any expense account (CT Law Art. 33(6)).
+            if d.kind == "ct" {
+                booked = booked.tagged("corporate_tax");
             }
+            lines.extend([booked, ledger::signed(payable, -difference)]);
         }
         let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
         let later = d.data.assessed_later_on.as_deref().and_then(v::parse_date);

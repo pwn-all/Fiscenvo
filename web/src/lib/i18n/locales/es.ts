@@ -12930,4 +12930,5 @@ export const es: Record<string, string> = {
   "err.request_running": "El servidor todavía está trabajando en esto. Vuelva a intentarlo en un momento para obtener el resultado.",
   "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
   "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
+  "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
 };

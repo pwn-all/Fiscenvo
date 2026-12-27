@@ -414,6 +414,12 @@ impl Membership {
         self.filed().any(|f| v::parse_date(&f.start) == Some(start))
     }
 
+    /// The group return filed for the period starting `start` taxed the whole difference between its members' documents
+    /// and their market value (`transfer_pricing::Schedule::applied`): nothing of it is left for later periods.
+    pub(crate) fn taxed_at_once(&self, start: Date) -> bool {
+        self.filed().any(|f| v::parse_date(&f.start) == Some(start) && !f.tp_by_document && !f.latest().0.sbr_applied)
+    }
+
     /// Whether any return of this group filed with the company for a period ending before `before` has a voluntary
     /// disclosure.
     pub(crate) fn has_disclosure_before(&self, before: Date) -> bool {
@@ -2106,6 +2112,10 @@ pub struct GroupFiling {
     /// Earlier filed periods' fingerprints already incorporated when this return was marked filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_filings: Option<BTreeMap<String, String>>,
+    /// The transfer pricing adjustments follow the documents' costs and income (`transfer_pricing::Gaps`); absent on
+    /// returns that held the whole difference at once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tp_by_document: bool,
     /// Its voluntary disclosures as submitted, oldest first; later periods replay from the last one (`latest`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disclosures: Vec<GroupDisclosure>,
@@ -2461,26 +2471,28 @@ fn member_losses(r: &mut corporate_tax::Result, lines: &mut [MemberOut]) {
 
 /// CTGTGR1 §9.2.3.1, examples 31–32. Allocate the deductible amount (including
 /// carry) over positive current NIE only. When the rule causes no limitation,
-/// each member deducts its own NIE. Cumulative rounding preserves the last fils.
+/// each member deducts its own NIE, and what the group deducts of the interest it
+/// brought forward is shared by the same ratio, so that the members' incomes add
+/// up to the group's. With no NIE in the period the carry follows their income.
+/// Cumulative rounding preserves the last fils.
 pub(crate) fn attribute_interest(
     lines: &mut [MemberOut],
     cap: Option<&corporate_tax::InterestCap>,
 ) -> (Decimal, Vec<(Date, Decimal)>) {
-    let total: Decimal = lines.iter().map(|l| l.net_interest.max(Decimal::ZERO)).sum();
-    let limited = cap.filter(|c| c.deductible < c.net && !total.is_zero());
+    let own = |l: &MemberOut| l.net_interest.max(Decimal::ZERO);
+    let interest = lines.iter().any(|l| l.net_interest > Decimal::ZERO);
+    let income = |l: &MemberOut| if l.interest_excluded { Decimal::ZERO } else { l.contribution.max(Decimal::ZERO) };
+    let weight = |l: &MemberOut| if interest { own(l) } else { income(l) };
+    let total: Decimal = lines.iter().map(weight).sum();
+    let limited = cap.is_some_and(|c| interest && c.deductible < c.net);
+    let shared = cap.map_or(Decimal::ZERO, |c| if limited { c.deductible } else { c.brought_forward_used });
     let mut running = Decimal::ZERO;
     let mut apportioned = Decimal::ZERO;
     for line in lines.iter_mut() {
-        let own = line.net_interest.max(Decimal::ZERO);
-        let adjustment = if let Some(c) = limited {
-            running += own;
-            let share = round2(c.deductible * running / total);
-            let deductible = share - apportioned;
-            apportioned = share;
-            own - deductible
-        } else {
-            Decimal::ZERO
-        };
+        running += weight(line);
+        let through = if total.is_zero() { Decimal::ZERO } else { round2(shared * running / total) };
+        let share = through - std::mem::replace(&mut apportioned, through);
+        let adjustment = if limited { own(line) - share } else { -share };
         // CTGTGR1 §§9.2.1–2. The same intercompany income, expenses and
         // related adjustments disappear from attribution as from group profit.
         line.attributable_income = Some(round2(line.contribution + adjustment));
@@ -2591,6 +2603,7 @@ pub fn compute(
         participation: members.iter().map(|m| round2(m.figures.participation)).sum(),
         unrealised: members.iter().map(|m| round2(m.figures.unrealised)).sum(),
         tp_downward: members.iter().map(|m| round2(m.figures.tp_downward.max(Decimal::ZERO))).sum(),
+        tp_revenue: members.iter().map(|m| m.figures.tp_revenue).sum(),
     };
     // MD 126/2023 Art. 12(5). Exclude the entire post-elimination income of banks
     // and insurers for the interest test alone. Their profit still bears CT.
@@ -3425,12 +3438,8 @@ impl<'a> OpenEnv<'a> {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
             // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
-            let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
-            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1), ("tp_revenue", tp.2)] {
-                if !amount.is_zero() {
-                    adj.insert(key.into(), amount);
-                }
-            }
+            let mut gaps = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
+            gaps.internal = ic[i].keys().copied().collect();
             if i == self.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
@@ -3455,6 +3464,7 @@ impl<'a> OpenEnv<'a> {
                 false,
                 &choices,
                 &adj,
+                gaps,
                 false,
                 vec![],
                 vec![],
@@ -4516,6 +4526,7 @@ async fn file_period(
         schedule,
         prior_disclosures: prior_disclosure_counts(&l.tg, p.start),
         prior_filings: Some(prior_filing_fingerprints(&l.tg, p.start)),
+        tp_by_document: true,
         disclosures: Vec::new(),
     };
     let mut tg_after = l.tg.clone();
@@ -5295,6 +5306,35 @@ mod tests {
         cap.deductible = cap.net;
         attribute_interest(&mut lines, Some(&cap));
         assert_eq!(lines[1].loss_ceiling(), d("20000000"));
+    }
+
+    /// CTGTGR1 §9.2.3.1: no limitation this year, and AED 4m brought forward is deducted beside the AED 8m of the year.
+    /// Company S (6m of the 8m) takes 3m of it and company T 1m: 20m - 3m = 17m and 10m - 1m = 9m, together the group's
+    /// 30m - 4m. A company with net interest income takes none, and with no net expenditure at all the income decides.
+    #[test]
+    fn interest_brought_forward_is_attributed_when_nothing_is_limited() {
+        let run = |members: [(&str, &str); 3]| {
+            let mut lines: Vec<MemberOut> = members
+                .into_iter()
+                .map(|(income, net)| MemberOut { contribution: d(income), net_interest: d(net), ..Default::default() })
+                .collect();
+            let cap = corporate_tax::InterestCap {
+                net: d("12000000"),
+                deductible: d("12000000"),
+                brought_forward_used: d("4000000"),
+                ..Default::default()
+            };
+            attribute_interest(&mut lines, Some(&cap));
+            lines.iter().map(|l| l.attributable_income.unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run([("20000000", "6000000"), ("10000000", "2000000"), ("5000000", "-1000000")]),
+            [d("17000000"), d("9000000"), d("5000000")]
+        );
+        assert_eq!(
+            run([("20000000", "0"), ("10000000", "0"), ("10000000", "0")]),
+            [d("18000000"), d("9000000"), d("9000000")]
+        );
     }
 
     fn facts() -> Facts {

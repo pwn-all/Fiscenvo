@@ -314,43 +314,18 @@ pub fn classify(
     out.into_values().filter(|l| !l.amount.is_zero()).collect()
 }
 
-/// Directive 9/2026. A party/type assessment follows the documents that earned
-/// that revenue and each document's class mix. Unmatched adjustments stay unclassified.
-pub(crate) fn market_revenue(
-    lines: &mut Vec<Line>,
-    start: Date,
-    tp: &crate::transfer_pricing::Schedule,
-    txns: &[crate::transfer_pricing::Txn],
-) {
-    let mut changes = BTreeMap::<Option<Uuid>, Decimal>::new();
-    for (row, gap) in tp.revenue_gaps(start) {
-        let mut left = gap;
-        if !row.income.is_zero() {
-            let mut matching =
-                txns.iter().filter(|t| t.income && t.party == row.party && t.kind == row.kind).peekable();
-            while let Some(t) = matching.next() {
-                let part = if matching.peek().is_none() { left } else { round2(gap * t.amount / row.income) };
-                *changes.entry(t.id).or_default() += part;
-                left -= part;
-            }
-        }
-        *changes.entry(None).or_default() += left;
+/// Directive 9/2026. A party/type assessment follows the documents whose revenue the period holds and each document's
+/// class mix. What no document carries stays unclassified.
+pub(crate) fn market_revenue(lines: &mut Vec<Line>, start: Date, gaps: &crate::transfer_pricing::Gaps) {
+    if start.year() < 2026 {
+        return;
     }
-    let mut unknown = changes.remove(&None).unwrap_or_default();
-    for (id, gap) in changes {
-        let total: Decimal = lines.iter().filter(|l| l.id == id).map(|l| l.amount).sum();
-        if total.is_zero() {
-            unknown += gap;
-            continue;
-        }
-        let mut left = gap;
-        let mut hits = lines.iter_mut().filter(|l| l.id == id).peekable();
-        while let Some(line) = hits.next() {
-            let part = if hits.peek().is_none() { left } else { round2(gap * line.amount / total) };
-            line.amount += part;
-            left -= part;
+    for line in lines.iter_mut() {
+        if let Some(share) = line.id.and_then(|id| gaps.income.get(&id)) {
+            line.amount += round2(line.amount * share.revenue);
         }
     }
+    let unknown = round2(gaps.at_once.revenue);
     if !unknown.is_zero() {
         lines.push(Line {
             id: None,
@@ -653,7 +628,7 @@ mod tests {
         let schedule = tp::schedule(&[p], &txns, &values);
         let mut lines =
             vec![line(Some("qualifying"), "950000"), Line { id: Some(id), ..line(Some("non_qualifying"), "50000") }];
-        market_revenue(&mut lines, date!(2026 - 01 - 01), &schedule, &txns);
+        market_revenue(&mut lines, date!(2026 - 01 - 01), &tp::gaps(&schedule, &txns));
         let result = revenue(&lines, &[]);
         assert_eq!(
             (result.de_minimis_revenue, result.de_minimis_limit, result.de_minimis_met),

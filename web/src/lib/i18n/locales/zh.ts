@@ -12357,4 +12357,5 @@ export const zh: Record<string, string> = {
   "err.request_running": "服务器仍在处理此请求。请稍后重试以获取结果。",
   "err.request_interrupted": "服务器在处理此请求时中断。请先刷新页面，确认是否已保存，然后再重新操作。",
   "err.request_done": "此操作已完成。请刷新页面查看结果。",
+  "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值购入的资产，在账面价值降至市场价值之前，折旧不得扣除。服务按所属月份计入，收付实现制下账单在付款时计入。",
 };

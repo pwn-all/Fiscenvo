@@ -10,7 +10,7 @@ export function useDirhamSign(on: boolean) {
 
 // Display only: amounts arrive as exact decimal strings; Number() is safe for formatting.
 export function money(amount: string | null | undefined, currency = 'AED', maxDp = 2): string {
-	const n = Number(amount ?? 0);
+	const n = Number(amount ?? 0) + 0; // a negative zero is shown as zero
 	if (dirhamSign && currency === 'AED') return withDirham(n, intlLocale(), maxDp);
 	try {
 		return new Intl.NumberFormat(intlLocale(), {

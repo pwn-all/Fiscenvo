@@ -1977,7 +1977,7 @@ pub fn table(title: &str, notes: &[String], header: &[String], rows: &[Vec<Strin
             l.text(M + 3.0, y + 11.0 * k as f32, 8.0, heading, INK, line);
         }
         for (i, cell) in row.iter().enumerate().skip(1).take(n - 1) {
-            l.right(M + first + figure * i as f32 - 3.0, y, 8.0, false, INK, cell);
+            l.right(M + first + figure * i as f32 - 3.0, y, 8.0, false, INK, crate::calc::plain_zero(cell));
         }
         y += height;
         l.rect(M, y - 9.0, content, 0.4, RULE);
