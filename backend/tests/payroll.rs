@@ -2528,7 +2528,7 @@ async fn returned_salaries_and_the_payroll_tools() {
     );
     let found = tool("get_final_settlement", json!({ "employee": "Lena Haddad" })).await;
     assert_eq!(found["structuredContent"]["id"], made["structuredContent"]["id"], "{found}");
-    // The assistant's settlement is the form's: 15 of 31 days on 20,000 and 806.13 to the savings scheme, with October's
+    // The assistant's settlement is the form's: 15 of 31 days on 20,000 and 821.59 to the savings scheme, with October's
     // timesheet (8 hours on a rest day: 20,000 / 30 / 8 × 8 × 1.5 = 1,000) or without it.
     let mut dana = person("Dana Nasser", "381", "JO", "2019-01-01", "20000", "0", None);
     dana["eos"] = json!({ "scheme": "dews", "from": "2020-02-01" });
@@ -2545,7 +2545,7 @@ async fn returned_salaries_and_the_payroll_tools() {
         w.ceo.ok("DELETE", &w.runs(by_form["id"].as_str().unwrap()), None).await;
         assert_eq!((&by_tool["lines"], &by_tool["settlement"]), (&by_form["lines"], &by_form["settlement"]));
         let (s, l) = (&by_tool["settlement"], &by_tool["lines"][0]);
-        assert_eq!((dec(&s["salary"]), dec(&l["scheme"]["amount"])), (d("9677.42"), d("806.13")));
+        assert_eq!((dec(&s["salary"]), dec(&l["scheme"]["amount"])), (d("9677.42"), d("821.59")));
         assert_eq!(s.get("overtime").map_or(Decimal::ZERO, dec), d(overtime), "{s}");
         assert_eq!(l["attendance"].is_object(), !without, "{l}");
     }
@@ -3088,23 +3088,40 @@ async fn less_than_a_year_before_a_scheme_earns_its_gratuity() {
     }
 }
 
-/// Half the hours for half the pay, 1,095 days: provision, entitlement, settlement and a year's leave are half of the
-/// full-timer's 16,800 and 8,000 (Executive Regulation Arts. 18, 30(1)).
+/// Half the hours for half the pay, 1,095 days. The gratuity, provided, owed and settled, is half of the full-timer's
+/// 16,800 (Executive Regulation Art. 30(1)). A year's leave is half the days (Art. 18), each worth the worker's own basic
+/// salary / 30 (Art. 19(2)): 15 × 4,000 / 30 = 2,000 of the full-timer's 8,000. Of three
+/// years' 45 days ten are paid in cash by agreement, at the wage with 1,000 of allowances, 10 × 5,000 / 30 (Art. 19(1)),
+/// and 35 are provided for, 35 × 4,000 / 30; the full-timer's 90 at 24,000.
 #[tokio::test]
-async fn a_part_timer_earns_half_of_a_full_timers_gratuity_and_leave() {
+async fn a_part_timer_earns_the_share_of_the_hours() {
     let Some(mut w) = Wps::new().await else { return };
     let base = company(&mut w.ceo).await;
     let p = |t: &str| format!("{base}/{t}");
     let wps = json!({ "employer_id": "330894", "routing_code": "203526101", "full_time_hours": "40" });
     w.ceo.ok("PUT", &p("payroll/settings"), Some(wps)).await;
+    let time =
+        json!({ "version": null, "policy": { "annual_leave_days": "calendar" }, "schedules": [], "exceptions": [] });
+    w.ceo.ok("PUT", &p("attendance/settings"), Some(time)).await;
     let full = person("Full", "461", "IN", "2023-12-02", "8000", "0", None);
-    let mut part = person("Part", "462", "IN", "2023-12-02", "4000", "0", None);
+    let mut part = person("Part", "462", "IN", "2023-12-02", "4000", "1000", None);
     part["hours_per_week"] = json!("20");
     let staff = [
         (w.ceo.ok("POST", &p("employees"), Some(full)).await, "16800", "30", "8000"),
-        (w.ceo.ok("POST", &p("employees"), Some(part)).await, "8400", "15", "4000"),
+        (w.ceo.ok("POST", &p("employees"), Some(part)).await, "8400", "15", "2000"),
     ];
-    approved_run(&mut w.ceo, &base, "2026-11").await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let edit = json!({ "lines": [{ "employee_id": staff[1].0["id"], "leave_encashment_days": "10" }] });
+    let edited = w.ceo.ok("PUT", &run, Some(edit)).await;
+    let encashed = line_of(&edited, &staff[1].0).1["leave_encashment"].clone();
+    assert_eq!(dec(&encashed["amount"]), d("1666.67"), "{encashed}");
+    let approved = w.ceo.approve_payroll(&run).await;
+    let provided = [0, 1].map(|k| {
+        let l = line_of(&approved, &staff[k].0).1;
+        (dec(&l["provision"]["leave_days"]), dec(&l["provision"]["leave"]))
+    });
+    assert_eq!(provided, [(d("90"), d("24000")), (d("35"), d("4666.67"))]);
     let g = w.ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
     for (e, gratuity, days, leave) in &staff {
         let row = g["employees"].as_array().unwrap().iter().find(|x| x["employee_id"] == e["id"]).unwrap();
@@ -3207,8 +3224,8 @@ async fn a_raise_changes_the_gpssa_contribution_in_january() {
     assert_eq!(dec(&run["lines"][0]["pension"]["employee"]), Decimal::from(1870));
 }
 
-/// A settlement that pays salary days owes the savings scheme for them (DIFC Employment Law Art. 66(7)): basic 20,000,
-/// 15 of December's 31 days, 9,677.42 × 8.33% = 806.13.
+/// A settlement that pays salary days owes the savings scheme for them (DIFC Employment Law Art. 66(7), (8)(c)): basic
+/// 20,000, 15 days of December at 240,000 / 365, 9,863.01 × 8.33% = 821.59.
 #[tokio::test]
 async fn a_settlements_salary_days_contribute_to_the_savings_scheme() {
     let Some(mut w) = Wps::new().await else { return };
@@ -3220,12 +3237,12 @@ async fn a_settlements_salary_days_contribute_to_the_savings_scheme() {
     let leaving = json!({ "employee_id": e["id"], "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0",
                           "salary_days": 15 });
     let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
-    assert_eq!(dec(&s["lines"][0]["scheme"]["amount"]), d("806.13"), "{s}");
+    assert_eq!(dec(&s["lines"][0]["scheme"]["amount"]), d("821.59"), "{s}");
     w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
-    assert_eq!(tb_of(&mut w.ceo, &base, "2026-12-15", "accrual").await["2320"], d("-806.13"));
+    assert_eq!(tb_of(&mut w.ceo, &base, "2026-12-15", "accrual").await["2320"], d("-821.59"));
 
     // Five days by the settlement, the first ten by December's run: each schedule and salary file states its own days,
-    // 268.71 and 537.42 of contributions.
+    // 273.86 and 547.73 of contributions.
     let wps = json!({ "employer_id": "330894", "routing_code": "203526101" });
     w.ceo.ok("PUT", &p("payroll/settings"), Some(wps)).await;
     let mut emp = person("Dina", "367", "JO", "2019-01-01", "20000", "0", None);
@@ -3238,8 +3255,8 @@ async fn a_settlements_salary_days_contribute_to_the_savings_scheme() {
     w.ceo.approve_payroll(&settled).await;
     let regular = p(&format!("payroll/runs/{}", approved_run(&mut w.ceo, &base, "2026-12").await));
     for (run, period, amount, pay) in [
-        (&settled, ["2026-12-11", "2026-12-15"], "268.71", ",5,3225.81,"),
-        (&regular, ["2026-12-01", "2026-12-10"], "537.42", ",10,6451.61,"),
+        (&settled, ["2026-12-11", "2026-12-15"], "273.86", ",5,3225.81,"),
+        (&regular, ["2026-12-01", "2026-12-10"], "547.73", ",10,6451.61,"),
     ] {
         let csv = w.ceo.ok("GET", &format!("{run}/scheme-contributions"), None).await;
         let csv = csv.as_str().unwrap();

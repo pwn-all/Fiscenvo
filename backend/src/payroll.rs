@@ -1899,8 +1899,7 @@ async fn measure_provisions(
         // Leave approved for later months is still unused at this month end.
         let days = left.map(|b| round2((b.unused - encashed).max(Decimal::ZERO)));
         let employee = employees.iter().find(|x| x.id == l.employee_id).ok_or_else(AppError::not_found)?;
-        let day = provisions::leave_wage(if gross { l.fixed } else { l.basic }, &employee.data, settings.full_time());
-        let leave = days.map(|d| settlement::days_of(day, d));
+        let leave = days.map(|d| settlement::days_of(if gross { l.fixed } else { l.basic }, d));
         l.service = employee.data.service();
         let ticket = employee
             .data
@@ -2884,10 +2883,8 @@ async fn update_run(
         } else {
             line.leave_days = input.leave_days;
         }
-        let mut leave_wage = line.fixed;
         // The contributions and the terms the gratuity follows are the employee's as they are now.
         if let Some(emp) = employees.iter().find(|x| x.id == line.employee_id) {
-            leave_wage = provisions::leave_wage(line.fixed, &emp.data, terms.full_time);
             // A register's aggregate deductions and employer costs already include its contributions.
             if register {
                 (line.pension, line.scheme) = (None, None);
@@ -2901,7 +2898,7 @@ async fn update_run(
             continue;
         }
         line.leave_encashment =
-            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(leave_wage, days) });
+            (!days.is_zero()).then(|| provisions::Encashment { days, amount: settlement::days_of(line.fixed, days) });
         line.recompute();
         if !register {
             line.allocate(pension_owed(&runs, line.employee_id, booked_on), Decimal::ZERO);

@@ -388,7 +388,7 @@ the six months are over; a settlement within them releases the provision unless 
 
 **Leave encashment.** By agreement, unused leave is paid in cash during the service at the wage of the time (Executive
 Regulation, Cabinet Resolution No. 1 of 2022, Art. 19(1)): a draft line's **Leave encashed (days)** pays days × (basic
-+ fixed allowances) / 30 (a [part-time](#part-time-and-temporary-work) worker's at the full-time wage) with the run (`lines[].leave_encashment_days`), on the contract's pay on an imported run too. More than Attendance's balance is refused
++ fixed allowances) / 30 (a [part-time](#part-time-and-temporary-work) worker's own) with the run (`lines[].leave_encashment_days`), on the contract's pay on an imported run too. More than Attendance's balance is refused
 (`422 …leave_encashment_days: exceeds_leave_balance`), when the line is saved and again at approval (leave booked in
 between lowers the balance). Once the run is approved, the days leave the balance
 (Attendance shows them as `encashed`, the runs are their history) and the payment comes out of 2330.
@@ -419,14 +419,16 @@ Full-time hours a week**, default 48, the Labour Law's maximum, Art. 17(1)) give
   hours on 4,000, half of 8,000, give 8,400 for 3 years, half of a full-timer's 16,800. Do not enter the full-time salary
   for a part-time worker: the runs would pay it;
 - annual leave: that share of the 30 days, part of a day counted as a day, never below five days a year (Art. 18):
-  15 days a year at 20 of 40 hours ([ATTENDANCE.md](ATTENDANCE.md#leave)). These are days of up to 8 hours (Art. 18(2)):
-  paid in cash (settlement, encashment, the leave salary provision), each is worth a full-time day, the salary paid
-  × full-time hours / contracted hours / 30. A year's 15 days on 4,000 are 15 × 8,000 / 30 = 4,000, half of a
-  full-timer's 8,000. Leave taken uses whole days of the balance, also when the worker's day is shorter: correct the
-  balance with the adjustment in Time where the contract counts hours.
+  15 days a year at 20 of 40 hours, 20 at 32 of 48 ([ATTENDANCE.md](ATTENDANCE.md#leave)). The law pays the days not
+  taken at the end of the service "in accordance with his basic salary" (Art. 19(2)), and those paid in cash by agreement
+  at "the wage he earns at the time" (Art. 19(1)): the worker's own salary / 30 a day, so a year's 15 days on a basic of
+  4,000 are 15 × 4,000 / 30 = 2,000, in the settlement and in the leave salary provision. A contract may give more: enter
+  the days that make up its amount as **Leave days not taken** of the settlement. Leave taken uses whole days of the
+  balance, also when the worker's day is shorter: correct the balance with the adjustment in Time where the contract
+  counts hours.
 
-A **temporary contract of less than a year** (People: contract type temporary, contract end under a year after the
-joining date) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. The service
+A **temporary contract of less than a year** (People: contract type temporary, fewer than 365 days from the
+joining date to the contract end, both counted) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. The service
 actually given decides: a worker kept on past the contract end (a later end date, or still employed) who reaches a
 year earns gratuity (Art. 51(1)), and the final settlement always judges by its last day. Each run line
 keeps the share and the temporary flag it was made with, so a later change moves no booked month. **Not modelled:**
@@ -445,10 +447,16 @@ Each month in the scheme the run line carries the contribution: 5.83% of the bas
 during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6); the month
 the fifth year ends in pays each rate for its own days (the line's rate is what they average). DIFC applies the lower
 rate "up to and including the day of the five (5) year anniversary" (Employment Law Art. 66(8)(c)(ii)): joined 16 November
-2021, basic 20,000, November 2026 is 16 days at 5.83% and 14 at 8.33%, 1,399.33. Resolution 96/2023 has no such words, so
-the savings scheme changes on the anniversary: 15 and 15 days, 1,416.00. A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
+2021, basic 20,000, November 2026 is 16 days at 5.83% and 14 at 8.33%, 1,399.33. For that month Art. 66(8)(c)(i) divides
+"the Employee's Monthly Wage by the number of days in that month"; we read it as the Monthly Basic Wage, because the
+percentages of Art. 66(7) are of the Monthly Basic Wage. Resolution 96/2023 has no such words, so
+the savings scheme changes on the anniversary: 15 and 15 days, 1,416.00.
+
+In any other month DIFC covers in part (joining, leaving, a scheme that starts within it) a day counts as the annual basic
+wage / 365 (Art. 66(8)(c)): leaving on 15 December with a basic of 20,000 after five years is 240,000 × 15 / 365 =
+9,863.01 × 8.33% = 821.59. The savings scheme takes the month's basic salary by its days. A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
 the last month, DIFC Employment Law Art. 66(7)). For DEWS the basic salary counts as at least half the monthly pay
-(Art. 66(8)(b)): 30,000 of which 10,000 basic is 15,000 × 5.83% = 874.50. DEWS contributions are due by the 21st of the
+(Art. 66(8)(b)), in a whole month and in a part of one: 30,000 of which 10,000 basic is 15,000 × 5.83% = 874.50. DEWS contributions are due by the 21st of the
 next month (Art. 66(17)). Approval
 books it Dr 6310 / Cr 2320 End-of-service scheme contributions payable; paying the scheme from the bank clears 2320
 (on the cash basis that payment is the cost). The gratuity provision stops growing from the first run with a

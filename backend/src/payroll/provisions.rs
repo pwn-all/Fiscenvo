@@ -86,7 +86,8 @@ impl AirTicket {
     }
 }
 
-/// Leave encashed with a run: the days, at the wage of the time (basic and fixed allowances / 30, Art. 19(1)).
+/// Leave encashed with a run: the days, at the wage of the time (basic and fixed allowances / 30, Art. 19(1)); a
+/// part-time worker's is the one they are paid.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Encashment {
@@ -120,19 +121,12 @@ pub struct Provision {
     pub ticket: Decimal,
 }
 
-/// A part-time worker's contracted hours as a share of the full-time week (`None`: full time).
+/// A part-time worker's contracted hours as a share of the full-time week (`None`: full time), rounded: kept on the run
+/// line and shown. Days of leave are worked out from the hours themselves (`attendance::calc::annual_days`).
 // shortcut: the share of the hours as they are now applies to the whole service (gratuity and leave); keep the hours
 // by period once workers move between full and part time.
 pub fn ratio(hours: Option<Decimal>, full_time: Decimal) -> Option<Decimal> {
     hours.filter(|h| *h < full_time).map(|h| (h / full_time).round_dp(6))
-}
-
-/// The monthly wage a day of annual leave is paid on. A part-time worker's leave days are days of up to 8 hours, already
-/// their hours' share of the full-time 30 (Executive Regulation Art. 18(2)), so each is worth a full-time day: the wage
-/// they are paid, brought to the full-time week.
-// shortcut: leave taken in part days still uses whole days of the balance; count its hours once half days are kept.
-pub(super) fn leave_wage(monthly: Decimal, e: &EmployeeData, full_time: Decimal) -> Decimal {
-    e.hours_per_week.filter(|h| *h < full_time).map_or(monthly, |h| monthly * full_time / h)
 }
 
 /// The savings-scheme contribution for the days `start`..`end` of a month (DIFC Employment Law Art. 66; Cabinet
@@ -140,7 +134,10 @@ pub(super) fn leave_wage(monthly: Decimal, e: &EmployeeData, full_time: Decimal)
 /// service counted from the joining day (Art. 6(2)). Pro rata to the days in the scheme, like pension contributions;
 /// the month the fifth year ends in pays each rate for its own days, `rate` then being what they average: DIFC counts the
 /// day of the fifth anniversary at the lower rate (Art. 66(8)(c)(ii)), the savings scheme, which has no such words, at the
-/// higher. DIFC counts at least half the monthly pay as the basic wage (Art. 66(8)(b)).
+/// higher. DIFC counts at least half the monthly pay as the basic wage (Art. 66(8)(b)), and a day of a month served or
+/// covered in part as a year's basic wage / 365 (Art. 66(8)(c)). The month the rate changes in is divided by its days
+/// (Art. 66(8)(c)(i)), on the basic wage, though the words there are "Monthly Wage": the rates of Art. 66(7) are of the
+/// Monthly Basic Wage.
 pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribution> {
     let s = e.eos.as_ref()?;
     let from = s.from().max(start);
@@ -148,15 +145,24 @@ pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribu
     if days(from, end).is_zero() {
         return None;
     }
-    let month_days = Decimal::from(super::month_bounds(start).1.day());
+    let (first, last) = super::month_bounds(start);
     let dews = s.scheme == "dews";
-    let anniversary = crate::sales::add_months(v::parse_date(&e.joining_date)?, 60)?;
+    let joining = v::parse_date(&e.joining_date)?;
+    let anniversary = crate::sales::add_months(joining, 60)?;
     let sixth_year = if dews { anniversary.next_day()? } else { anniversary };
     let (low, high) = (Decimal::new(583, 2), Decimal::new(833, 2));
     let split = sixth_year.clamp(from, end.next_day()?);
     let basic = if dews { e.basic.max(e.fixed() / Decimal::TWO) } else { e.basic };
-    let before = round2(basic * days(from, split.previous_day()?) / month_days);
-    let after = round2(basic * days(split, end) / month_days);
+    // The month as it is served, also when a run and the settlement share its days.
+    let until = e.end_date.as_deref().and_then(v::parse_date).map_or(end, |d| d.min(last));
+    let part = joining.max(s.from()) > first || until < last;
+    let (wage, per) = if dews && part && !(first < sixth_year && sixth_year <= until) {
+        (basic * Decimal::from(12), Decimal::from(365))
+    } else {
+        (basic, Decimal::from(last.day()))
+    };
+    let before = round2(wage * days(from, split.previous_day()?) / per);
+    let after = round2(wage * days(split, end) / per);
     let (salary, amount) = (before + after, round2((before * low + after * high) / Decimal::ONE_HUNDRED));
     let rate = match (before.is_zero(), after.is_zero()) {
         (_, true) => low,
@@ -354,16 +360,23 @@ mod tests {
         let dews = in_scheme("dews", "2025-01-01");
         assert_eq!((dews.salary, dews.amount), (d("15000.00"), d("874.50")));
         assert_eq!(in_scheme("savings", "2025-01-01").amount, d("583.00"));
-        // A leaver's last month split between the month's run (1–10 December) and the settlement (11–15).
+        // A leaver's last month split between the month's run (1–10 December) and the settlement (11–15): a day is
+        // 20,000 × 12 / 365, ten 6,575.34 and five 3,287.67, at 8.33%.
         let leaver = EmployeeData { basic: d("20000"), joining_date: "2019-01-01".into(), ..e.clone() };
         let part = |a, b| contribution(&leaver, a, b).unwrap().amount;
         let (run, settled) =
             (part(date!(2026 - 12 - 01), date!(2026 - 12 - 10)), part(date!(2026 - 12 - 11), date!(2026 - 12 - 15)));
-        assert_eq!((run, settled, run + settled), (d("537.42"), d("268.71"), d("806.13")));
-        // A joiner's half month: half the basic wage.
+        assert_eq!((run, settled, run + settled), (d("547.73"), d("273.86"), d("821.59")));
+        // Leaving on the 31st the month is a whole one, whoever pays its days: 20,000 × 8.33%.
+        let whole = EmployeeData { end_date: Some("2026-12-31".into()), ..leaver.clone() };
+        let part = |a, b| contribution(&whole, a, b).unwrap().amount;
+        let (run, settled) =
+            (part(date!(2026 - 12 - 01), date!(2026 - 12 - 10)), part(date!(2026 - 12 - 11), date!(2026 - 12 - 31)));
+        assert_eq!((run, settled, run + settled), (d("537.42"), d("1128.58"), d("1666.00")));
+        // A joiner's 15 days: 12,000 × 12 × 15 / 365 = 5,917.81 at 5.83%.
         e.joining_date = "2026-11-16".into();
         let half = contribution(&e, date!(2026 - 11 - 16), date!(2026 - 11 - 30)).unwrap();
-        assert_eq!((half.salary, half.amount), (d("6000.00"), d("349.80")));
+        assert_eq!((half.salary, half.amount), (d("5917.81"), d("345.01")));
         // Joined 16 November 2021 on 20,000. DEWS pays the lower rate up to and including the anniversary, 16 days, and the
         // higher for 14: 20,000 × (16 × 5.83% + 14 × 8.33%) / 30. The savings scheme changes on the anniversary, 15 and 15.
         let fifth = |scheme: &str| {
@@ -372,6 +385,27 @@ mod tests {
             contribution(&e, date!(2026 - 11 - 01), date!(2026 - 11 - 30)).unwrap().amount
         };
         assert_eq!((fifth("dews"), fifth("savings")), (d("1399.33"), d("1416.00")));
+        // Leaving in that month: before the anniversary a day is a year's / 365 (ten days, 6,575.34 × 5.83%); after it
+        // the month is divided by its days, 20,000 × (16 × 5.83% + 4 × 8.33%) / 30, by the month's run and the settlement
+        // alike.
+        let eos = Some(Eos { scheme: "dews".into(), from: "2021-11-16".into(), basic: None });
+        let mut e5 = EmployeeData { joining_date: "2021-11-16".into(), basic: d("20000"), eos, ..Default::default() };
+        let mut left = |last: u8, a: u8, b: u8| {
+            e5.end_date = Some(format!("2026-11-{last}"));
+            let day = |n| date!(2026 - 11 - 01).replace_day(n).unwrap();
+            contribution(&e5, day(a), day(b)).unwrap().amount
+        };
+        assert_eq!((left(10, 1, 10), left(20, 1, 20)), (d("383.34"), d("844.00")));
+        assert_eq!((left(20, 1, 10), left(20, 11, 20)), (d("388.67"), d("455.33")));
+        // The floor of half the monthly pay counts in a part month too: 15,000 of 30,000, 15 days, 7,397.26 × 5.83%.
+        let joined = |scheme: &str| {
+            let eos = Some(Eos { scheme: scheme.into(), from: "2026-11-16".into(), basic: None });
+            let (basic, housing) = (d("10000"), d("20000"));
+            let e = EmployeeData { joining_date: "2026-11-16".into(), basic, housing, eos, ..Default::default() };
+            contribution(&e, date!(2026 - 11 - 16), date!(2026 - 11 - 30)).unwrap().amount
+        };
+        // The savings scheme has no such rules: half of 10,000 × 5.83%.
+        assert_eq!((joined("dews"), joined("savings")), (d("431.26"), d("291.50")));
         // The savings scheme from here on. The fifth year ending on 15 January 2023 (joined 16 January 2018): 15 days at
         // 5.83%, 16 at 8.33%; then the day before a month's first anniversary day and the day itself.
         e.joining_date = "2018-01-16".into();
@@ -393,11 +427,6 @@ mod tests {
         assert_eq!(ratio(Some(d("20")), d("40")), Some(d("0.5")));
         assert_eq!(ratio(Some(d("40")), d("40")), None, "full time");
         assert_eq!(ratio(None, d("48")), None);
-        // A leave day of 20 of 40 hours on 4,000 is a full-time day's, of 8,000; 16 of 48 on 4,000 one of 12,000.
-        let of = |hours: Option<&str>| EmployeeData { hours_per_week: hours.map(d), ..Default::default() };
-        assert_eq!(leave_wage(d("4000"), &of(Some("20")), d("40")), d("8000"));
-        assert_eq!(leave_wage(d("4000"), &of(Some("16")), d("48")), d("12000"));
-        assert_eq!(leave_wage(d("4000"), &of(None), d("48")), d("4000"));
         let t = AirTicket { amount: d("2400"), every_months: 12 };
         assert_eq!((t.accrual(30, 30), t.accrual(15, 30)), (d("200.00"), d("100.00")));
     }

@@ -729,9 +729,10 @@ fn short_temporary_on(p: &Person, today: Date) -> bool {
     p.hr.contract_type.as_deref() == Some("temporary") && under_a_year(joining, contract_end.max(served))
 }
 
-/// Whether a contract from `joining` to its last day `end` is shorter than a year of service.
+/// Whether a contract from `joining` to its last day `end` is shorter than a year of service, 365 days as the gratuity
+/// counts it (`payroll::gratuity`).
 fn under_a_year(joining: Date, end: Date) -> bool {
-    crate::sales::add_months(joining, 12).is_some_and(|y| end.next_day().is_some_and(|n| n < y))
+    (end - joining).whole_days() + 1 < 365
 }
 
 /// The probation ends set on the profiles, of one employee or all: Attendance pays no sick leave until then.
@@ -2193,6 +2194,8 @@ mod tests {
         assert!(under_a_year(joining, date!(2026 - 12 - 30)), "a day short of a year");
         assert!(!under_a_year(joining, date!(2026 - 12 - 31)), "a full year");
         assert!(!under_a_year(joining, date!(2027 - 06 - 30)));
+        let leap = |end| under_a_year(date!(2028 - 01 - 01), end);
+        assert!(leap(date!(2028 - 12 - 29)) && !leap(date!(2028 - 12 - 30)), "365 days, 29 February among them");
         // A six-month contract the worker was kept on past: their actual service decides.
         let worker = |end: Option<&str>| Person {
             id: Uuid::nil(),

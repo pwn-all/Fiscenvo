@@ -178,7 +178,8 @@ warns instead of refusing in these cases:
 - **Annual leave balance** (Art. 29(1)), as of today:
   - nothing in the first six months;
   - 2 days for each month of service from six months to a year;
-  - after a year, 30 days a year, the last part-year pro rata (30 × days of service / 365).
+  - after a year, 30 days a year, the last part-year pro rata (30 × days of service / 365). A year is 365 days of
+    service, as for the gratuity: 1 January to 30 December 2028 earns 30 days.
 - **What reduces it.**
   - Unpaid leave is excluded from service (Art. 33(2)). Unpaid days and approved absences count
     only from joining through the balance date or last service day, whichever is earlier.
@@ -188,7 +189,7 @@ warns instead of refusing in these cases:
     rule for leave; Art. 51(4) excludes it for the gratuity.
 - **Part-time workers** (Payroll: contracted hours a week against the full-time week) earn their hours' share of the
   30 days, part of a day counted as a day and never below five days a year (Executive Regulation, Cabinet Resolution
-  No. 1 of 2022, Art. 18): 15 days a year at 20 of 40 hours, days of up to 8 hours
+  No. 1 of 2022, Art. 18): 15 days a year at 20 of 40 hours, exactly 20 at 32 of 48
   ([what one is worth](PAYROLL.md#part-time-and-temporary-work)).
 - **Balance** = earned + adjustment − approved annual leave − days encashed by approved payroll runs (`encashed`:
   leave paid in cash by agreement, Executive Regulation Art. 19(1); [PAYROLL.md](PAYROLL.md#leave-salary-and-air-tickets)).
