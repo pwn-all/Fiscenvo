@@ -143,7 +143,7 @@
 			{/if}
 			{#if value.length}
 				<ul class="chips" aria-label={t('lot.serials')}>
-					{#each value as l, i (l.lot ?? i)}
+					{#each value as l, i (i)}
 						<li class="chip" class:bad={!!err(i, 'lot')} title={err(i, 'lot') ? tc('v', err(i, 'lot')) : undefined}>
 							<span class="mono" dir="ltr">{l.lot}</span>{#if l.bin}<span class="muted">· {l.bin}</span>{/if}
 							<button type="button" aria-label={t('lot.remove', { lot: l.lot ?? '' })} onclick={() => remove(i)}><Icon name="x" size={12} /></button>

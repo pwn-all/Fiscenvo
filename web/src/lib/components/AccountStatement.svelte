@@ -176,7 +176,7 @@
 						{:else}
 							<thead><tr><th>{t('rcv.details')}</th><th class="num">{t('rcv.days_late')}</th><th class="num">{t('rcv.open')}</th></tr></thead>
 							<tbody>
-								{#each a.items as i (i.doc_id)}
+								{#each a.items as i}
 									<tr>
 										<td>
 											<a href={docHref(i.kind, i.doc_id)}>{tc('rcv.kind', i.kind)} <span class="mono">{i.number}</span></a>

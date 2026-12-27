@@ -706,7 +706,7 @@
 				<h2>{t('fw.checks')}</h2>
 				{#if f.checks.length}
 					<ul class="list">
-						{#each f.checks as c (c.code)}
+						{#each f.checks as c}
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}

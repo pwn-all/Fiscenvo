@@ -356,7 +356,7 @@
 				<div class="table-wrap schedule">
 					<table class="table">
 						<tbody>
-							{#each editing.schedule as row (row.date)}
+							{#each editing.schedule as row}
 								<tr><td>{date(row.date)}</td><td class="num">{money(row.amount)}</td></tr>
 							{/each}
 						</tbody>

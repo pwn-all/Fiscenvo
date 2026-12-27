@@ -277,7 +277,7 @@
 			<strong>{t('ivat.title')}</strong>
 			{#if changes.length}
 				<ul class="list">
-					{#each changes as c (c.date + c.reason)}
+					{#each changes as c}
 						<li class="row between wrap pay">
 							<span class="small">{date(c.date)} · {tc('ivat.reason', c.reason)}</span>
 							<span class="num small strong">{money(String(Number(c.box9) + Number(c.box10)))}</span>

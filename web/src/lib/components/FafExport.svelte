@@ -175,7 +175,7 @@
 			</ul>
 			{#if summary.file?.errors.length}
 				<ul class="problems small">
-					{#each summary.file.errors as p (`${p.line}-${p.field}`)}
+					{#each summary.file.errors as p}
 						<li><span class="muted">{t('faf.line', { n: p.line })}</span> · <code dir="ltr">{p.field}</code>: {tc('faf.err', p.error)}</li>
 					{/each}
 					{#if summary.file.problems > summary.file.errors.length}<li class="muted">{t('faf.more_problems', { n: summary.file.problems - summary.file.errors.length })}</li>{/if}

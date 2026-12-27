@@ -239,7 +239,7 @@
 			{:else if !p.remittances.length}
 				<section class="card empty"><p>{t('sp.no_payments')}</p></section>
 			{:else}
-				{#each p.remittances as r (r.reference)}
+				{#each p.remittances as r}
 					<section class="card stack tight">
 						<div class="row between wrap">
 							<span class="row wrap">

@@ -400,7 +400,7 @@
 		<details class="alert warn small">
 			<summary>{t('mkt.problems', { n: mapped.problems.length })}</summary>
 			<ul>
-				{#each mapped.problems.slice(0, 20) as p (p.line)}<li>{t('mkt.line', { n: p.line })}: {tc('mkt.problem', p.error)}</li>{/each}
+				{#each mapped.problems.slice(0, 20) as p}<li>{t('mkt.line', { n: p.line })}: {tc('mkt.problem', p.error)}</li>{/each}
 			</ul>
 		</details>
 	{/if}

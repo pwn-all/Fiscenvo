@@ -253,7 +253,7 @@
 				<table class="table">
 					<thead><tr><th>{t('ctx.sch_provider')}</th><th>{t('ctx.ct_trn')}</th><th class="num">{t('ctx.sch_spend')}</th><th class="num">{t('ctx.provider_fte')}</th><th>{t('ctx.supervised_short')}</th></tr></thead>
 					<tbody>
-						{#each schedule.outsourcing as o (o.name)}
+						{#each schedule.outsourcing as o}
 							<tr>
 								<td><span class="strong">{o.name}</span>{#if o.address}<span class="small muted block">{o.address}</span>{/if}</td>
 								<td><bdi>{o.ct_trn ?? '—'}</bdi></td>

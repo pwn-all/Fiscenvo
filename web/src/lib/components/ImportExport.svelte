@@ -204,7 +204,7 @@
 		{/if}
 		{#if r.errors.length}
 			<ul class="errors small">
-				{#each r.errors.slice(0, 50) as e (`${e.section}:${e.row}`)}
+				{#each r.errors.slice(0, 50) as e}
 					<li>
 						{#if e.section && Object.keys(r.created).length > 1}{tc('io.kind', e.section)}{' · '}{/if}
 						<span class="strong">{t('io.line', { n: line(e.row) })}</span>

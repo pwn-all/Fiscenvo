@@ -121,7 +121,7 @@
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	{#if rowErrors.length}
 		<ul class="small errs">
-			{#each rowErrors.slice(0, 20) as [where, code] (where)}<li>{where}: {tc('ob.err', code)}</li>{/each}
+			{#each rowErrors.slice(0, 20) as [where, code]}<li>{where}: {tc('ob.err', code)}</li>{/each}
 		</ul>
 	{/if}
 	{#if done}

@@ -219,7 +219,7 @@
 					</p>
 					{#if unanswered.length}<div class="alert" role="status">{t('bpay.unknown_hint')}</div>{/if}
 					<ul class="list bankpays">
-						{#each bank.payments as p (p.end_to_end)}
+						{#each bank.payments as p}
 							<li class="list-item">
 								<span class="grow stack tight">
 									<span class="mono small">{p.end_to_end}</span>

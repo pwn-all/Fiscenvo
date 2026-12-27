@@ -174,7 +174,7 @@
 			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}</span>{/if}
 		</div>
 		{#if ready}
-			{#each preview.warnings as w (w)}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
+			{#each preview.warnings as w}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
 			{#if preview.errors.length && preview.errors[0].problem !== 'mapping_required'}
 				<p class="small muted">{t('bank.rows_skipped', { n: preview.errors.length })}</p>
 			{/if}

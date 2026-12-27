@@ -78,7 +78,7 @@
 			{#if note.order_number}<dt>{@render L('p.sales_order')}</dt><dd class="mono">{note.order_number}</dd>{/if}
 			{#if note.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{note.purchase_order}</dd>{/if}
 			{#if location}<dt>{@render L('p.ships_from')}</dt><dd>{location}</dd>{/if}
-			{#each fields as f (f.name)}
+			{#each fields as f}
 				<dt><span class="bi"><span>{f.name}</span>{#if f.name_ar}<span lang="ar" dir="rtl">{f.name_ar}</span>{/if}</span></dt><dd dir="auto">{f.value}</dd>
 			{/each}
 		</dl>

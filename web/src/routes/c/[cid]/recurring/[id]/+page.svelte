@@ -215,7 +215,7 @@
 				<div class="pad"><h2>{t('rec.history')}</h2></div>
 				{#if r.history.length}
 					<ul class="list">
-						{#each r.history as h (h.run_date)}
+						{#each r.history as h}
 							<li>
 								{#if h.invoice_id}
 									<a class="list-item" href="/c/{cid}/invoices/{h.invoice_id}">

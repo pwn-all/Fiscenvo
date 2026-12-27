@@ -152,7 +152,7 @@
 				</div>
 				<span class="badge {linked.state === 'in' ? 'ok' : linked.state === 'break' ? 'warn' : ''}">{t(`att.state.${linked.state}`)}</span>
 			</div>
-			{#each linked.today.plan.events as ev (ev.name + ev.start)}
+			{#each linked.today.plan.events as ev}
 				<p class="small"><Icon name="clock" size={14} /> {ev.name}: <span dir="ltr">{ev.start}–{ev.end}</span>{#if ev.extra}{' · '}{t('att.extra_time')}{/if}</p>
 			{/each}
 			{#if linked.open?.forgotten}
