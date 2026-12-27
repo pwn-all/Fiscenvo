@@ -737,6 +737,9 @@ pub struct CompanyOut {
     /// This member is an auditor (B161): the app shows the audit log and hides every write.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     auditor: bool,
+    /// Payroll is left out of the books and reports this member sees (`payroll::hidden`): the app says so on them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    payroll_hidden: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -942,6 +945,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
         access,
         clocks: false,
         auditor: false,
+        payroll_hidden: false,
     };
     Ok((
         StatusCode::CREATED,
@@ -976,6 +980,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         access: crate::access::effective(ctx.role, &ctx.limits),
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,
+        payroll_hidden: crate::payroll::hidden(&st, &ctx).await?,
     }))
 }
 
@@ -1037,6 +1042,7 @@ async fn update(
         access,
         clocks: crate::attendance::linked(&st, &ctx).await?,
         auditor: ctx.auditor,
+        payroll_hidden: crate::payroll::hidden(&st, &ctx).await?,
     }))
 }
 

@@ -1052,7 +1052,6 @@ export const zh: Record<string, string> = {
   "dash.expenses": "费用",
   "dash.this_month": "本月，不含增值税",
   "dash.vs_last": "较上月",
-  "dash.plus_month": "本月 +{amount}",
   "dash.cashflow": "收入与费用",
   "dash.cashflow_label": "每月收入和费用（AED，不含增值税）",
   "dash.month": "月份",

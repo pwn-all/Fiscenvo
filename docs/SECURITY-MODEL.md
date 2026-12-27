@@ -165,7 +165,9 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   which is not a restriction for whole-company copies). A member's own clock (`attendance/me`) belongs to
   no area, so no restriction removes it. Overtime amounts are payroll's: the attendance report fills its
   cost column only for members who also reach payroll ([ATTENDANCE.md](ATTENDANCE.md#access-area)).
-  Without them those figures leave salaries out (the FAF says so with `payroll_not_included`). The grant
+  Without them those figures leave salaries out: the dashboard, Accounting, the cash forecast and the Corporate Tax
+  return say so above the figures (`payroll_hidden` of `GET /companies/:cid`), downloads and packs under the title, the
+  FAF with `payroll_not_included`. The grant
   opens no payroll page: employees, individual pay, runs and their lines, WPS files and the `payroll`
   report source stay owner and admin only, and the member's menu keeps payroll closed. It is not a
   restriction (the member still receives management packs and runs automation), it is audited like any

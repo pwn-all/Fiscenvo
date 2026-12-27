@@ -4461,7 +4461,9 @@ async fn general_ledger_report(
         None | Some("json") => Ok(Json(gl).into_response()),
         Some(f) => {
             let name = format!("general-ledger-{}-{}", gl.account.code, r.to);
-            statements::download(&st, &ctx, f, &name, statements::gl_sheet(&gl)).await
+            let mut sheet = statements::gl_sheet(&gl);
+            sheet.note.push_str(crate::payroll::left_out(&st, &ctx).await?);
+            statements::download(&st, &ctx, f, &name, sheet).await
         }
     }
 }

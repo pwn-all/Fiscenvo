@@ -1205,7 +1205,8 @@ pub(super) async fn report(
     if format == "json" {
         return Ok(Json(out).into_response());
     }
-    let note = format!("{} basis · {}", if basis == Basis::Cash { "Cash" } else { "Accrual" }, out.layout);
+    let payroll = crate::payroll::left_out(&st, &ctx).await?;
+    let note = format!("{} basis · {}{payroll}", if basis == Basis::Cash { "Cash" } else { "Accrual" }, out.layout);
     download(&st, &ctx, format, &format!("{}-{to}", kind.replace('_', "-")), sheet(&out, note)).await
 }
 

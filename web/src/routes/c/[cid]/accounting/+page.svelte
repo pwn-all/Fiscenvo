@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '#lib/components/Icon.svelte';
+	import PayrollLeftOut from '#lib/components/PayrollLeftOut.svelte';
 	// Accounting: reports, journal, chart of accounts, fixed assets and the accounting basis.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
@@ -57,6 +58,7 @@
 		</div>
 		<a class="btn" href="/c/{cid}/reports/forecast"><Icon name="chart" size={18} />{t('fc.title')}</a>
 	</div>
+	<PayrollLeftOut />
 	<div class="tabs" role="tablist">
 		{#each TABS.filter(x=>x!=='leases'||settings?.framework==='ifrs') as x (x)}
 			<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>{t(`lg.tab.${x}`)}</button>

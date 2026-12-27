@@ -6,7 +6,9 @@
 	import { niceTicks } from '#lib/chart.ts';
 
 	type Month = { month: string; revenue: string; expenses: string };
-	let { data }: { data: Month[] } = $props();
+	// `booked`: the profit and loss's revenue and expenses; else sales and purchases, for a member without the books.
+	let { data, booked = true }: { data: Month[]; booked?: boolean } = $props();
+	const names = $derived(booked ? [t('dash.revenue'), t('dash.expenses')] : [t('dash.sales'), t('dash.purchases')]);
 
 	let width = $state(600);
 	const H = 240;
@@ -50,8 +52,8 @@
 </script>
 
 <div class="legend small" aria-hidden="true">
-	<span><i style="background: var(--series-revenue)"></i>{t('dash.revenue')}</span>
-	<span><i style="background: var(--series-expenses)"></i>{t('dash.expenses')}</span>
+	<span><i style="background: var(--series-revenue)"></i>{names[0]}</span>
+	<span><i style="background: var(--series-expenses)"></i>{names[1]}</span>
 </div>
 
 {#if !hasData}
@@ -81,7 +83,7 @@
 					fill="transparent"
 					tabindex="0"
 					role="img"
-					aria-label="{monthLabel(d.month)}: {t('dash.revenue')} {money(d.revenue)}, {t('dash.expenses')} {money(d.expenses)}"
+					aria-label="{monthLabel(d.month)}: {names[0]} {money(d.revenue)}, {names[1]} {money(d.expenses)}"
 					onpointerenter={() => (hover = i)}
 					onpointerleave={() => (hover = null)}
 					onfocus={() => (hover = i)}
@@ -93,14 +95,14 @@
 			{@const d = data[hover]!}
 			<div class="tip" style="inset-inline-start: {Math.min(Math.max((rtl ? width - bandX(hover) - band : bandX(hover)) + band / 2, 90), width - 90)}px">
 				<div class="small muted">{monthLabel(d.month)}</div>
-				<div class="tip-row"><i style="background: var(--series-revenue)"></i><strong>{money(d.revenue)}</strong><span class="muted">{t('dash.revenue')}</span></div>
-				<div class="tip-row"><i style="background: var(--series-expenses)"></i><strong>{money(d.expenses)}</strong><span class="muted">{t('dash.expenses')}</span></div>
+				<div class="tip-row"><i style="background: var(--series-revenue)"></i><strong>{money(d.revenue)}</strong><span class="muted">{names[0]}</span></div>
+				<div class="tip-row"><i style="background: var(--series-expenses)"></i><strong>{money(d.expenses)}</strong><span class="muted">{names[1]}</span></div>
 			</div>
 		{/if}
 	</div>
 	<table class="sr-only">
 		<caption>{t('dash.cashflow')}</caption>
-		<thead><tr><th>{t('dash.month')}</th><th>{t('dash.revenue')}</th><th>{t('dash.expenses')}</th></tr></thead>
+		<thead><tr><th>{t('dash.month')}</th><th>{names[0]}</th><th>{names[1]}</th></tr></thead>
 		<tbody>
 			{#each data as d (d.month)}<tr><th>{monthLabel(d.month)}</th><td>{money(d.revenue)}</td><td>{money(d.expenses)}</td></tr>{/each}
 		</tbody>

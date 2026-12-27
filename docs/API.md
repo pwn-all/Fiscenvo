@@ -1250,20 +1250,27 @@ key rotation.
 `GET /api/companies/:cid/dashboard` → (all amounts in AED)
 
 ```ts
-{ receivable: string; overdue: string; overdue_count: number; draft_count: number;
-  revenue_month: string; vat_month: string; revenue_year: string; expenses_month: string;
-  monthly: { month: "2026-01"; revenue: string; vat: string; expenses: string }[]; // last 12 months, oldest first
+{ receivable: string; credits: string; overdue: string; overdue_count: number; draft_count: number;
+  payable: { total: string; credits: string; overdue: string; overdue_count: number; due_soon: string }; // open bills
+  source: "books" | "documents";
+  revenue_month: string; expenses_month: string; profit_month: string | null; vat_month: string;
+  revenue_year: string; profit_year: string | null;                // the financial year to date
+  previous: { revenue: string; expenses: string };                 // the same days of last month
+  monthly: { month: "2026-01"; revenue: string; vat: string; expenses: string; profit: string | null }[]; // last 12 months, oldest first
   aging: { current: string; days_1_30: string; days_31_60: string; days_61_plus: string }; // outstanding by days past due
-  top_customers: { id: string; name: string; revenue: string }[];  // up to 4, by revenue this calendar year
+  top_customers: { id: string; name: string; revenue: string }[];  // up to 4, by revenue this financial year
   recent: InvoiceSummary[];                                        // 5 newest invoices and credit notes
   recent_expenses: { id: string; date: string; supplier_name: string; category: string; total: string }[]; // 5 newest
   low_stock: number }             // items at or below a reorder point (ITEMS.md "Reorder points")
 ```
 
-Revenue and purchase costs are net of VAT and follow the supply or service period. Deposits become
-sales on the final invoice. A deemed supply contributes only VAT. Supplier advances, capitalised
-purchases and lease liability settlements are excluded from purchase costs. The `aging` buckets
-add up to `receivable`.
+Every figure is a report's as of today. `receivable`, `overdue` and `aging` are the open items of aged receivables
+(STATEMENTS.md); that report's total is `receivable` less `credits`, what customers are owed. `payable` is the same of
+aged payables; `due_soon` falls due within 7 days. With the accounting area (`source: "books"`), revenue, expenses (cost
+of sales and operating expenses) and profit before tax are the profit and loss's, on the company's basis, payroll as far
+as the member sees it. Without it (`"documents"`) they are the member's sales and purchases net of VAT by date of supply or
+service period: no deposits before the final invoice, supplier advances, capitalised purchases or lease settlements, and
+no profit. A deemed supply contributes only VAT.
 
 `GET /api/companies/:cid/reports/cash-purchases?from=YYYY-MM-DD&to=YYYY-MM-DD&format=json|csv|xlsx|pdf` (Tax and
 Purchases areas) → the purchases dated (date of supply) in the range and how each was paid (TAX-FILING.md "Cash

@@ -443,11 +443,12 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<For
     let f = forecast(&st, &ctx, &q).await?;
     let Some(format) = q.format.as_deref() else { return Ok(Json(f.json(&q)).into_response()) };
     ctx.audit(&st.db, "cash_forecast.exported", json!({ "format": format })).await;
+    let payroll = crate::payroll::left_out(&st, &ctx).await?;
     crate::io::table(
         format,
         &format!("cash-forecast-{}", f.as_of),
         "Cash-flow forecast",
-        vec![format!("As at {}, AED", f.as_of), format!("Opening balance {}", round2(f.opening))],
+        vec![format!("As at {}, AED{payroll}", f.as_of), format!("Opening balance {}", round2(f.opening))],
         ["From", "To", "Opening", "In", "Out", "Closing"].map(String::from).to_vec(),
         sheet_rows(&f.periods),
     )

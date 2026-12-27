@@ -45,6 +45,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import PayrollLeftOut from '#lib/components/PayrollLeftOut.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const kind = $derived(page.params.kind === 'ct' ? 'ct' : page.params.kind === 'excise' ? 'excise' : 'vat');
@@ -444,6 +445,7 @@
 
 <div class="page">
 	<a class="small back" href="/c/{cid}/tax"><span class="back-arrow">←</span> {t('nav.tax')}</a>
+	{#if kind === 'ct'}<PayrollLeftOut />{/if}
 
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>

@@ -10,6 +10,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import PayrollLeftOut from '#lib/components/PayrollLeftOut.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	type Flow = { date: string; amount: string; source: string; label: string; id?: string };
@@ -143,6 +144,8 @@
 			{/each}
 		</div>
 	</div>
+
+	<PayrollLeftOut />
 
 	<div class="row wrap controls">
 		<div class="tabs seg" role="tablist" aria-label={t('fc.horizon')}>

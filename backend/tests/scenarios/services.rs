@@ -888,3 +888,124 @@ async fn dashboard_earns_deposits_on_supply_and_ignores_supplier_advances() {
     assert_eq!((d(&dash["revenue_month"]), d(&dash["expenses_month"])), (dec("710"), dec("8100")));
     assert_eq!((d(&dash["monthly"][10]["revenue"]), d(&dash["monthly"][10]["expenses"])), (dec("60"), dec("100")));
 }
+
+/// Every figure of the dashboard is a report's of the same day: receivables, overdue and credits as the aged receivables
+/// have them (a receipt dated ahead has not come yet), bills as the aged payables, revenue, expenses and profit as the
+/// profit and loss, salaries included. A member whose books leave payroll out is told so, on screen and in the files; one
+/// without the books sees sales and purchases.
+#[tokio::test]
+async fn the_dashboard_agrees_with_the_reports() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Studio LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let day = |n: i64| (today() + time::Duration::days(n)).to_string();
+    let mut omar = co.member("Omar", "accountant", None).await;
+    let mut sara = co.member("Sara", "viewer", Some(json!({ "accounting": "none" }))).await;
+    let u = &mut co.owner;
+    let buyer = u
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Logistics", "legal_name": "Logistics LLC", "trn": TRN_LOGISTICS,
+                    "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } }),
+        )
+        .await;
+    // 1,050 due 20 days ago, its receipt dated in three days; 2,100 paid and then credited by 420.
+    let mut late = invoice(&buyer, &day(-40), "AED", json!([line("Advice", "1", "1000", "S")]));
+    late["due_date"] = json!(day(-20));
+    let late = id(&issue(u, &base, late).await);
+    let receipt = |date: String, amount: &str| json!({ "date": date, "amount": amount, "method": "30" });
+    u.post(&p(&format!("invoices/{late}/payments")), receipt(day(3), "1050")).await;
+    let mut paid = invoice(&buyer, &day(-10), "AED", json!([line("Study", "1", "2000", "S")]));
+    paid["due_date"] = json!(day(20));
+    let paid = id(&issue(u, &base, paid).await);
+    u.post(&p(&format!("invoices/{paid}/payments")), receipt(day(-5), "2100")).await;
+    let mut note = u.post(&p(&format!("invoices/{paid}/credit-note")), json!({})).await;
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    note["lines"][0]["unit_price"] = json!("400");
+    let note_id = id(&note);
+    u.put(&p(&format!("invoices/{note_id}")), note).await;
+    issue_draft(u, &base, &note_id).await;
+    // Bills: 1,050 overdue, 2,100 due in five days, 525 in thirty; a supplier's credit of 210.
+    for (at, due, net, vat) in [(-30, -2, "1000", "50"), (-9, 5, "2000", "100"), (-8, 30, "500", "25")] {
+        let mut bill = purchase(&day(at), "Hosting", "software", net, vat, "taxable");
+        bill["due_date"] = json!(day(due));
+        u.post(&p("expenses"), bill).await;
+    }
+    let mut credit = purchase(&day(-1), "Hosting rebate", "software", "200", "10", "taxable");
+    (credit["credit_note"], credit["due_date"]) = (json!(true), json!(day(-1)));
+    credit["original_document"] = json!(format!("GBS-{}-1000", day(-30)));
+    u.post(&p("expenses"), credit).await;
+    // Last month's salaries, approved: 10,500 a month, joined on its first day.
+    let before = (today().replace_day(1).unwrap() - time::Duration::DAY).replace_day(1).unwrap().to_string();
+    let employee = json!({ "name": "Omar Haddad", "nationality": "JO", "person_id": "12345678", "joining_date": before,
+        "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": "7000", "housing": "3000",
+        "transport": "500", "other_allowances": "0" });
+    u.post(&p("employees"), employee).await;
+    let run = id(&u.post(&p("payroll/runs"), json!({ "month": before[..7] })).await);
+    u.b.approve_payroll(&p(&format!("payroll/runs/{run}"))).await;
+
+    let dash = u.get(&p("dashboard")).await;
+    let figures = |v: &Value, keys: &[&str]| keys.iter().map(|k| d(&v[k])).collect::<Vec<_>>();
+    assert_eq!(figures(&dash, &["receivable", "credits", "overdue"]), ["1050", "420", "1050"].map(dec));
+    assert_eq!(figures(&dash["aging"], &["current", "days_1_30", "days_31_60"]), ["0", "1050", "0"].map(dec));
+    assert_eq!((&dash["overdue_count"], &dash["payable"]["overdue_count"]), (&json!(1), &json!(1)));
+    let owed = figures(&dash["payable"], &["total", "credits", "overdue", "due_soon"]);
+    assert_eq!(owed, ["3675", "210", "1050", "2100"].map(dec));
+    let ar = u.get(&p("ledger/reports/aged-receivables")).await;
+    let ap = u.get(&p("ledger/reports/aged-payables")).await;
+    assert_eq!((d(&ar["total"]), d(&ar["reconciliation"]["difference"])), (dec("630"), dec("0")));
+    assert_eq!((d(&ap["total"]), d(&ap["reconciliation"]["difference"])), (dec("3465"), dec("0")));
+
+    // The profit and loss of the same days.
+    let first = today().replace_day(1).unwrap().to_string();
+    let last = (today().replace_day(1).unwrap() - time::Duration::DAY).to_string();
+    let year = format!("{}-01-01", today().year());
+    let pl = |from: &str, to: &str| p(&format!("ledger/reports/profit-and-loss?from={from}&to={to}"));
+    let cost = |v: &Value| d(&v["cost_of_sales"]) + d(&v["operating_expenses"]);
+    let (month, ytd) = (u.get(&pl(&first, &day(0))).await, u.get(&pl(&year, &day(0))).await);
+    let salaries = u.get(&pl(&before, &last)).await;
+    let shown = figures(&dash, &["revenue_month", "expenses_month", "profit_month", "revenue_year", "profit_year"]);
+    let booked = [
+        d(&month["revenue"]),
+        cost(&month),
+        d(&month["profit_before_tax"]),
+        d(&ytd["revenue"]),
+        d(&ytd["profit_before_tax"]),
+    ];
+    assert_eq!(shown, booked);
+    let was = &dash["monthly"][10];
+    assert_eq!((d(&was["expenses"]), d(&was["profit"])), (cost(&salaries), d(&salaries["profit_before_tax"])));
+    assert!(cost(&salaries) >= dec("10500"), "the salaries are in the month: {salaries}");
+    assert_eq!((dash["source"].as_str(), u.get(&base).await["payroll_hidden"].as_bool()), (Some("books"), None));
+
+    // An accountant without payroll totals: the salaries are missing, and every report says so.
+    let hidden = omar.get(&p("dashboard")).await;
+    assert_eq!(
+        d(&was["expenses"]) - d(&hidden["monthly"][10]["expenses"]),
+        d(&salaries["operating_expenses"]) - {
+            let own = omar.get(&pl(&before, &last)).await;
+            d(&own["operating_expenses"])
+        }
+    );
+    assert!(d(&was["expenses"]) - d(&hidden["monthly"][10]["expenses"]) >= dec("10500"));
+    assert_eq!(omar.get(&base).await["payroll_hidden"], json!(true));
+    for path in [
+        "ledger/reports/statement?kind=profit_and_loss&format=csv",
+        "ledger/reports/general-ledger?account=6300&format=csv",
+        "ledger/reports/cash-forecast?format=csv",
+    ] {
+        let (mine, theirs) = (omar.get(&p(path)).await, co.owner.get(&p(path)).await);
+        let says = |v: &Value| v.as_str().unwrap().contains("Payroll is left out");
+        assert_eq!((says(&mine), says(&theirs)), (true, false), "{path}");
+    }
+
+    // Without the accounting area: the member's documents, under their own names, and no profit.
+    let own = sara.get(&p("dashboard")).await;
+    assert_eq!(
+        (own["source"].as_str(), &own["profit_month"], &own["profit_year"]),
+        (Some("documents"), &Value::Null, &Value::Null)
+    );
+    assert_eq!(d(&own["receivable"]), dec("1050"));
+}

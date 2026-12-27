@@ -1782,6 +1782,11 @@ pub(crate) async fn hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
         .await?)
 }
 
+/// What a file made from this member's books adds under its title when payroll is left out of them.
+pub(crate) async fn left_out(st: &AppState, ctx: &CompanyCtx) -> AppResult<&'static str> {
+    Ok(if hidden(st, ctx).await? { " · Payroll is left out / لا تشمل الرواتب" } else { "" })
+}
+
 /// Payroll postings, each with the only basis it belongs to (`None`: both).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     if !ctx.payroll_totals {

@@ -33,6 +33,23 @@ it leaves the lists, balances and matching, and importing the statement again ad
 audit entry `bank.import_undone` lists the kept lines' ids (`kept`), whose history stays readable at
 `/history/bank_transactions/:id`.
 
+## Balances and totals
+
+The dashboard's **Bank accounts** card lists every account in use, and `GET /bank/balances` gives the same figures:
+
+- **Balance**: the opening balance plus the account's lines, as on the Bank page, in the account's currency. An account
+  in another currency also shows its value in AED at today's rate ([FX-RATES.md](FX-RATES.md)), or at the account's own
+  rate when none was published in the last week (IAS 21.23(a)). A cash float holds what the books say.
+- **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
+  have their own totals. Archived accounts are in none.
+- **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
+  shows where it differs from the balance: lines to reconcile, payments recorded by hand that no statement has brought
+  yet, an opening balance without its [opening journal](#ledger), or an exchange difference not revalued yet.
+  A [reconciliation statement](#reconciliation-statements) names each item. Payments recorded without an account are on
+  1010; when no account has that code they are listed as *Recorded without an account*.
+- Book figures are for members who see the whole ledger: the accounting area, and payroll totals once the company runs
+  payroll ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
+
 ## Reconciliation
 
 Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
@@ -555,6 +572,7 @@ All under `/api/companies/:cid/bank`.
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
+| GET | `/balances` | – | `{ as_of, accounts: { id, name, kind, bank, iban, currency, balance, balance_aed, books, last_date, unmatched }[], totals: { bank, cash, clearing, card }, books: { bank, cash, clearing, card } \| null, unassigned }` ([Balances and totals](#balances-and-totals)): accounts in use, totals in AED (a card's is negative while money is owed); `books` null for a member who does not see the whole ledger |
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
 | DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while ledger entries, journal requests, payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |

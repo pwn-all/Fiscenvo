@@ -185,6 +185,8 @@ export type Company = {
 	clocks?: boolean;
 	/** This member is an auditor: they read, the audit log included, and change nothing. */
 	auditor?: boolean;
+	/** Payroll is left out of the books this member sees (no grant of payroll totals): their reports say so. */
+	payroll_hidden?: boolean;
 };
 
 export type Customer = {
@@ -699,14 +701,25 @@ export type AuditEntry = { id: string | number; at: string; actor: string; actio
 
 export type Dashboard = {
 	receivable: string;
+	/** What customers are owed (credit notes, overpayments and advances not used): aged receivables are `receivable` less it. */
+	credits: string;
 	overdue: string;
 	overdue_count: number;
 	draft_count: number;
+	/** Open bills, as aged payables have them; `due_soon` falls due within a week. */
+	payable: { total: string; credits: string; overdue: string; overdue_count: number; due_soon: string };
+	/** `books`: the profit and loss's figures; `documents`: sales and purchases, for a member without the accounting area. */
+	source: 'books' | 'documents';
 	revenue_month: string;
 	vat_month: string;
 	revenue_year: string;
 	expenses_month: string;
-	monthly: { month: string; revenue: string; vat: string; expenses: string }[];
+	/** Before tax; null without the books. The year is the company's financial year. */
+	profit_month: string | null;
+	profit_year: string | null;
+	/** The same days of last month. */
+	previous: { revenue: string; expenses: string };
+	monthly: { month: string; revenue: string; vat: string; expenses: string; profit: string | null }[];
 	aging: { current: string; days_1_30: string; days_31_60: string; days_61_plus: string };
 	top_customers: { id: string; name: string; revenue: string }[];
 	recent: InvoiceSummary[];

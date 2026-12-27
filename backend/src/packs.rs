@@ -186,7 +186,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
     let compare = if p.period == "year_to_date" { "previous_year" } else { "previous_period" };
     let periods = statements::earlier(from, to, compare, 1);
     let (was_from, was_to) = periods[1];
-    let note = format!("{from} – {to} · {basis_name} basis · beside {was_from} – {was_to}");
+    let payroll = crate::payroll::left_out(st, ctx).await?;
+    let note = format!("{from} – {to} · {basis_name} basis · beside {was_from} – {was_to}{payroll}");
     let statement = |kind: &'static str| {
         let spec = statements::Spec {
             kind,
@@ -207,7 +208,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
                 let f = crate::forecast::forecast(st, ctx, &Default::default()).await?;
                 let mut s = sheet(
                     "Cash-flow forecast",
-                    format!("From {} · expected, not booked", f.as_of),
+                    format!("From {} · expected, not booked{payroll}", f.as_of),
                     &["From", "To", "Opening (AED)", "In (AED)", "Out (AED)", "Closing (AED)"],
                 );
                 for row in crate::forecast::sheet_rows(&f.periods) {

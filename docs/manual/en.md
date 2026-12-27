@@ -241,6 +241,22 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
   setup** or **Hide**). They count in the bell's number. Only what stops you working stays at the top of the page:
   no connection, and an email address still to confirm.
 
+### 2.9 The dashboard
+
+Every figure on the dashboard is a report's as of today, in AED; press a card to open what is behind it.
+
+- **Bank accounts**: each account in use with its balance, and the total bank balance. Cash floats, money with payment
+  providers and what you owe on cards are shown apart. **In the books** appears where the ledger differs from the
+  balance: reconcile the lines waiting, or look for a payment the bank has not shown yet. An account in another currency
+  is valued at today's rate.
+- **Receivable**, **Overdue** and **Receivables by age**: what customers owe, as in Accounting → Reports → Aged
+  receivables. **Less credit** is what you owe them: credit notes, overpayments and advances not used yet.
+- **To pay**: open supplier bills, how much of them is overdue, and what falls due within 7 days.
+- **Revenue**, **Expenses** and **Profit before tax**: the profit and loss, this month to today. The arrow compares with
+  the same days of last month. Without access to Accounting you see **Sales** and **Purchases** instead.
+- A yellow note says when payroll is left out of your figures. An owner or admin can grant you payroll totals under
+  **Team** ([Access per area](#access-per-area)).
+
 ---
 
 ## 3. Roles and access

@@ -13,6 +13,7 @@
 	import type { BankBalances as Balances } from '#lib/bank.ts';
 	import Amount from '#lib/components/Amount.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
+	import PayrollLeftOut from '#lib/components/PayrollLeftOut.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import PluginWidgets from '#lib/components/PluginWidgets.svelte';
 
@@ -83,13 +84,13 @@
 	const profile = $derived(app.company?.profile);
 
 	const months = $derived(data ? data.monthly.slice(-range) : []);
-	/** Month-over-month change of a monthly field, in whole percent; null when last month was zero. */
+	/** The change since the same days of last month, in whole percent; null when they had none. */
 	function delta(field: 'revenue' | 'expenses'): number | null {
-		const m = data?.monthly ?? [];
-		if (m.length < 2) return null;
-		const [prev, cur] = [Number(m[m.length - 2]![field]), Number(m[m.length - 1]![field])];
+		const [prev, cur] = [Number(data?.previous[field]), Number(data?.[`${field}_month`])];
 		return prev > 0 ? Math.round(((cur - prev) / prev) * 100) : null;
 	}
+	// The profit and loss's figures, or the member's own documents when they cannot open the books.
+	const booked = $derived(data?.source !== 'documents');
 
 	type FeedItem = { kind: 'invoice' | 'expense'; id: string; name: string; date: string; amount: number; sub: string; href: string };
 	const items = $derived.by<FeedItem[]>(() => {
@@ -164,6 +165,7 @@
 		</div>
 	</div>
 
+	<PayrollLeftOut />
 	{#if error}
 		<div class="alert danger" role="alert">{error}</div>
 	{:else if !data}
@@ -181,7 +183,7 @@
 				<div class="hero-foot">
 					<div class="row">
 						{#if data.overdue_count}<span class="chip solid">{t('dash.overdue_count', { n: data.overdue_count })}</span>{/if}
-						<span class="chip solid">{t('dash.plus_month', { amount: money(data.revenue_month) })}</span>
+						{#if Number(data.credits) > 0}<span class="chip solid">{t('dash.less_credit', { amount: money(data.credits) })}</span>{/if}
 					</div>
 					<svg class="spark" viewBox="0 0 120 40" aria-hidden="true" preserveAspectRatio="none">
 						{#each data.monthly as m, i (m.month)}
@@ -201,12 +203,12 @@
 
 			<div class="rest">
 				<a class="card stat rise" style="grid-area: rev; --i: 1" href="/c/{cid}/invoices">
-					<div class="card-top"><h2>{t('dash.revenue')}</h2>{@render trend('revenue')}</div>
+					<div class="card-top"><h2>{t(booked ? 'dash.revenue' : 'dash.sales')}</h2>{@render trend('revenue')}</div>
 					<div class="stat-value"><Amount value={data.revenue_month} animate /></div>
 					<span class="small muted">{t('dash.this_month')}</span>
 				</a>
 				<a class="card stat rise" style="grid-area: exp; --i: 2" href="/c/{cid}/expenses">
-					<div class="card-top"><h2>{t('dash.expenses')}</h2>{@render trend('expenses')}</div>
+					<div class="card-top"><h2>{t(booked ? 'dash.expenses' : 'dash.purchases')}</h2>{@render trend('expenses')}</div>
 					<div class="stat-value"><Amount value={data.expenses_month} animate /></div>
 					<span class="small muted">{t('dash.this_month')}</span>
 				</a>
@@ -241,6 +243,16 @@
 						</div>
 						<div class="stat-value" class:late={Number(data.overdue) > 0}><Amount value={data.overdue} animate /></div>
 						<span class="small muted">{data.overdue_count ? t('dash.overdue_count', { n: data.overdue_count }) : t('dash.none_overdue')}</span>
+					</a>
+					<a class="card stat rise" href="/c/{cid}/expenses" style="--i: 5">
+						<div class="card-top">
+							<h2>{t('dash.payable')}</h2>
+							<span class="go"><Icon name="arrow" size={18} /></span>
+						</div>
+						<div class="stat-value"><Amount value={data.payable.total} animate /></div>
+						<span class="small muted">
+							{#if data.payable.overdue_count}<span class="late">{t('dash.payable_overdue', { amount: money(data.payable.overdue) })}</span> · {/if}{t('dash.payable_soon', { amount: money(data.payable.due_soon) })}
+						</span>
 					</a>
 				</div>
 
@@ -279,7 +291,7 @@
 
 				<section class="card flow rise" style="grid-area: flow; --i: 5">
 					<div class="card-top">
-						<h2>{t('dash.cashflow')}</h2>
+						<h2>{t(booked ? 'dash.cashflow' : 'dash.sales_purchases')}</h2>
 						<div class="row">
 							<select aria-label={t('dash.period')} value={range} onchange={(e) => setRange(Number(e.currentTarget.value) as 6 | 12)}>
 								<option value={6}>{t('dash.months', { n: 6 })}</option>
@@ -287,7 +299,10 @@
 							</select>
 						</div>
 					</div>
-					{#key range}<CashflowChart data={months} />{/key}
+					{#if data.profit_month !== null}
+						<p class="small profit"><span class="muted">{t('dash.profit')}</span> <strong>{t('dash.profit_month', { amount: money(data.profit_month) })}</strong> · <strong>{t('dash.profit_year', { amount: money(data.profit_year) })}</strong></p>
+					{/if}
+					{#key range}<CashflowChart data={months} {booked} />{/key}
 					{#if forecast?.lowest}
 						{@const low = forecast.periods.reduce((a, p) => (Number(p.closing) < Number(a.closing) ? p : a), forecast.periods[0]!)}
 						<a class="forecast small" class:neg={!!forecast.shortfall} href="/c/{cid}/reports/forecast">
@@ -426,7 +441,7 @@
 			'rev hero act'
 			'exp hero act'
 			'bank bank act'
-			'age due vat'
+			'due due vat'
 			'age flow vat'
 			'top flow vat';
 	}
@@ -438,8 +453,11 @@
 	}
 	.pair {
 		display: grid;
-		grid-template-columns: 1fr 1fr;
+		grid-template-columns: repeat(auto-fit, minmax(min(240px, 45%), 1fr));
 		gap: var(--s2);
+	}
+	.profit {
+		margin: 0;
 	}
 	.quick-mobile {
 		display: none;

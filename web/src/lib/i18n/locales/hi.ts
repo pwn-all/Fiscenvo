@@ -1097,7 +1097,6 @@ export const hi: Record<string, string> = {
   "dash.expenses": "खर्च",
   "dash.this_month": "इस महीने, VAT के बिना",
   "dash.vs_last": "पिछले महीने की तुलना में",
-  "dash.plus_month": "इस महीने +{amount}",
   "dash.cashflow": "राजस्व और खर्च",
   "dash.cashflow_label": "AED में मासिक राजस्व और खर्च, VAT के बिना",
   "dash.month": "महीना",

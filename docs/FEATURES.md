@@ -273,6 +273,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
 ## Banking and payments
 
 - **Bank** ([details](BANK.md)):
+  - every account's balance and the total in AED on the dashboard, beside what the books say
+    ([details](BANK.md#balances-and-totals));
   - statement import from CSV, MT940, CAMT.053, OFX or QIF. Preview column mappings and amounts before importing.
     Live bank feeds use a separately deployed bank bridge ([details](BANK-CONNECTORS.md));
   - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
@@ -725,8 +727,8 @@ The full design is in [SECURITY-MODEL.md](SECURITY-MODEL.md); vulnerabilities ar
 
 ## Interface and installation
 
-- A soft, modern PWA: installable, with a bento dashboard (receivable, revenue vs expenses, receivables by
-  age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
+- A soft, modern PWA: installable, with a bento dashboard (bank accounts and their total, receivable and
+  payable, revenue, expenses and profit from the books, receivables by age, VAT estimate, deadlines, recent activity), pill navigation, and a phone layout with quick actions and a
   bottom tab bar. Light and dark themes that follow the device (or a choice kept per browser), smooth page
   transitions and animated figures that turn off when the system asks for reduced motion.
 - Full **Arabic RTL** interface and English, switchable at any time; the interface is also in **Russian, Chinese, Hindi and Spanish** (tax-return labels and printed documents stay in English and Arabic, as the FTA uses them).

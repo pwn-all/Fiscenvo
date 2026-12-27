@@ -21,7 +21,7 @@ use crate::company::{CompanyCtx, CompanyProfile, Role, load_asp, open_doc, seal_
 use crate::customers::{self, Customer};
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, pint_ae, rfc3339};
+use crate::{AppState, pint_ae, rfc3339, statements};
 
 /// The payment means of the UAE list (PINT AE 1.0.5 codelist/UNCL4461.gc, MoF guidelines §12.2(19)): instrument not
 /// defined (a deemed supply, nothing is paid), cash, cheque, banker's draft, credit transfer, direct debit, credit
@@ -4673,101 +4673,125 @@ async fn dashboard(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     Ok(Json(dashboard_data(&st, &ctx).await?))
 }
 
+/// What customers owe today: the open items of the aged receivables report (docs/STATEMENTS.md "Ageing"), so both add up
+/// to the same. `credits` is what they are owed (credit notes, overpayments and advances not applied or refunded): the
+/// report's total is `receivable` less `credits`.
+pub(crate) fn receivables(all: &[Stored], today: Date) -> Value {
+    let items: Vec<statements::Item> =
+        all.iter().filter_map(|s| statements::invoice_item(s, today, false, &[30, 60])).collect();
+    let (owed, credits): (Vec<_>, Vec<_>) = items.iter().partition(|i| i.open > Decimal::ZERO);
+    let mut aging = [round2(Decimal::ZERO); 4];
+    owed.iter().for_each(|i| aging[i.bucket] += i.aed);
+    json!({
+        "receivable": aging.iter().sum::<Decimal>(),
+        "credits": -credits.iter().map(|i| i.aed).sum::<Decimal>() + round2(Decimal::ZERO),
+        "overdue": aging[1..].iter().sum::<Decimal>(),
+        "overdue_count": owed.iter().filter(|i| i.bucket > 0).count(),
+        "draft_count": all.iter().filter(|s| !s.issued()).count(),
+        "aging": { "current": aging[0], "days_1_30": aging[1], "days_31_60": aging[2], "days_61_plus": aging[3] },
+    })
+}
+
+/// What suppliers are owed today, from the aged payables report's open items: `credits` is what they owe back, `due_soon`
+/// falls due within a week.
+fn payables(expenses: &[crate::expenses::StoredExpense], today: Date) -> Value {
+    let items: Vec<statements::Item> =
+        expenses.iter().filter_map(|e| statements::purchase_item(e, None, today, false, &[30, 60], false)).collect();
+    let (owed, credits): (Vec<_>, Vec<_>) = items.iter().partition(|i| i.open > Decimal::ZERO);
+    let zero = round2(Decimal::ZERO);
+    let sum = |pick: &dyn Fn(&statements::Item) -> bool| {
+        owed.iter().filter(|i| pick(i)).map(|i| i.aed).sum::<Decimal>() + zero
+    };
+    let week = today + Duration::days(7);
+    let soon =
+        |i: &statements::Item| i.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| today <= d && d <= week);
+    json!({
+        "total": sum(&|_| true), "credits": zero - credits.iter().map(|i| i.aed).sum::<Decimal>(),
+        "overdue": sum(&|i| i.bucket > 0), "overdue_count": owed.iter().filter(|i| i.bucket > 0).count(),
+        "due_soon": sum(&soon),
+    })
+}
+
+/// The dashboard: every figure is a report's of today. Revenue, expenses and profit are the profit and loss's, on the basis
+/// the company reports on (`source: "books"`); a member who cannot open the books sees their sales and purchases by
+/// date of supply or service period instead (`"documents"`).
 pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    use crate::ledger;
     let (all, customers, today) = (load_all(st, ctx).await?, customer_map(st, ctx).await?, today());
-    let month_key = |d: Date| format!("{:04}-{:02}", d.year(), u8::from(d.month()));
-    let mut months: Vec<String> = Vec::new();
-    let mut cursor = today.replace_day(1).expect("day 1 exists");
-    for _ in 0..12 {
-        months.push(month_key(cursor));
-        cursor = (cursor - Duration::days(1)).replace_day(1).expect("day 1 exists");
+    let expenses = crate::expenses::load_range(st, ctx, None, None).await?;
+    let first = |d: Date| d.replace_day(1).expect("day 1 exists");
+    let last = |d: Date| crate::payroll::month_bounds(d).1.min(today);
+    // The last 12 months, oldest first; the last one runs to today.
+    let mut months = vec![first(today)];
+    while let Some(d) = months.last().filter(|_| months.len() < 12) {
+        months.push(first(*d - Duration::days(1)));
     }
     months.reverse();
-    let mut monthly: HashMap<String, (Decimal, Decimal, Decimal)> =
-        months.iter().map(|m| (m.clone(), Default::default())).collect();
-    let zero = round2(Decimal::ZERO);
-    let (mut receivable, mut overdue, mut year) = (zero, zero, zero);
-    let (mut overdue_count, mut drafts) = (0, 0);
-    // Outstanding invoice balances by days past due: not yet due, 1–30, 31–60, over 60.
-    let mut aging = [zero; 4];
+    let year = ledger::year_start(today, ledger::year_end_month(st, ctx).await?);
+    let (mut sales, mut vat, mut costs) = (Vec::new(), Vec::new(), Vec::new());
     let mut by_customer: HashMap<Uuid, Decimal> = HashMap::new();
-    for s in &all {
-        if !s.issued() {
-            drafts += 1;
-            continue;
-        }
+    for s in all.iter().filter(|s| s.issued() && s.imported.is_none() && !s.doc.input.agent()) {
+        // Neither the previous app's books nor the principal's sale we billed as its agent (Decree-Law Art. 9(1)).
         let t = s.doc.totals();
-        let fx = s.doc.fx();
-        if s.kind == "invoice" {
-            receivable += round2(t.due * fx);
-            if !t.due.is_zero() {
-                let late =
-                    s.doc.input.due_date.as_deref().and_then(v::parse_date).map_or(0, |d| (today - d).whole_days());
-                aging[match late {
-                    ..=0 => 0,
-                    1..=30 => 1,
-                    31..=60 => 2,
-                    _ => 3,
-                }] += round2(t.due * fx);
-            }
-            if s.overdue(&t, today) {
-                overdue += round2(t.due * fx);
-                overdue_count += 1;
-            }
-        }
-        // Revenue of the previous app's books, or the principal's sale we billed as its agent (Decree-Law
-        // Art. 9(1)); the receivable above still counts.
-        if s.imported.is_some() || s.doc.input.agent() {
-            continue;
-        }
-        let Some(date) = crate::ledger::booked_on(s) else { continue };
+        let Some(date) = ledger::booked_on(s) else { continue };
         // A deemed supply still owes VAT (VAT Decree-Law Arts. 11, 37), as does an invoiced advance.
-        if let Some(m) = monthly.get_mut(&month_key(date)) {
-            m.1 += sign(s) * (t.tax_total_aed + t.margin_vat_aed);
-        }
-        for (day, earned) in crate::ledger::earned_sales(s, &t, date) {
+        vat.push((date, sign(s) * (t.tax_total_aed + t.margin_vat_aed)));
+        for (day, earned) in ledger::earned_sales(s, &t, date) {
             let revenue = sign(s) * earned;
-            if day.year() == today.year() {
-                year += revenue;
-                if let Some(id) = s.doc.input.customer_id {
-                    *by_customer.entry(id).or_default() += revenue;
-                }
-            }
-            if let Some(m) = monthly.get_mut(&month_key(day)) {
-                m.0 += revenue;
+            sales.push((day, revenue));
+            if let Some(id) = s.doc.input.customer_id.filter(|_| year <= day && day <= today) {
+                *by_customer.entry(id).or_default() += revenue;
             }
         }
     }
-    // Purchases (net of VAT, like revenue) over the same 12 months.
-    let first = v::parse_date(&format!("{}-01", months[0])).expect("valid month");
-    // Older prepayments can still be earning their cost. Supplier advances, assets and lease
-    // settlements post to the balance sheet. Customs releases add no further goods.
-    let expenses = crate::expenses::load_range(st, ctx, None, None).await?;
+    // Purchases net of VAT, like revenue. Supplier advances, assets and lease settlements post to the balance sheet.
+    // Customs releases add no further goods.
     for e in &expenses {
         let d = &e.data;
-        if e.imported.is_some()
-            || d.customs_release
-            || d.capitalize
-            || d.lease_id.is_some()
-            || d.category == "supplier_advance"
-        {
+        let balance_sheet = d.capitalize || d.lease_id.is_some() || d.category == "supplier_advance";
+        if e.imported.is_some() || d.customs_release || balance_sheet {
             continue;
         }
         let Some(date) = d.tax_point() else { continue };
         let net = d.totals().net_aed;
-        let costs =
-            d.service_period().map_or_else(|| vec![(date, net)], |(start, end)| crate::ledger::spread(net, start, end));
-        for (day, amount) in costs {
-            if let Some(m) = monthly.get_mut(&month_key(day)) {
-                m.2 += amount;
-            }
-        }
+        costs.extend(d.service_period().map_or_else(|| vec![(date, net)], |(a, b)| ledger::spread(net, a, b)));
     }
-    let current = monthly[&month_key(today)];
+    let within = |list: &[(Date, Decimal)], from: Date, to: Date| {
+        round2(list.iter().filter(|(d, _)| from <= *d && *d <= to).map(|x| x.1).sum::<Decimal>())
+    };
+    // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
+    let books = match ctx.reaches(crate::access::Area::Accounting, false) {
+        true => Some(Box::pin(ledger::Books::load(st, ctx)).await?),
+        false => None,
+    };
+    let basis = ledger::settings(st, ctx).await?.basis;
+    let books = books.map(|b| (b.postings(basis), b));
+    // Revenue, expenses and, from the books, profit before tax of `[from, to]`.
+    let earned = |from: Date, to: Date| match &books {
+        Some((postings, b)) => {
+            let pl = b.pl(postings, from, to, basis);
+            let spent = pl.cost_of_sales + pl.operating_expenses;
+            (round2(pl.revenue), round2(spent), Some(round2(pl.profit_before_tax)))
+        }
+        None => (within(&sales, from, to), within(&costs, from, to), None),
+    };
+    let monthly: Vec<Value> = months
+        .iter()
+        .map(|m| {
+            let (revenue, expenses, profit) = earned(*m, last(*m));
+            json!({ "month": m.to_string()[..7], "revenue": revenue, "expenses": expenses, "profit": profit,
+                    "vat": within(&vat, *m, last(*m)) })
+        })
+        .collect();
+    let (month, this_year) = (&monthly[11], earned(year, today));
+    // The same days of last month, for the change since: a month that has just begun is not compared with a whole one.
+    let before = months[10];
+    let same_day = before.replace_day(today.day()).unwrap_or(months[11] - Duration::days(1));
+    let previous = earned(before, same_day);
     let recent: Vec<Value> = all.iter().take(5).map(|s| s.summary(s.customer_name(&customers), today)).collect();
     let recent_expenses: Vec<Value> = expenses
         .iter()
-        .filter(|e| v::parse_date(&e.data.date).is_some_and(|d| d >= first))
+        .filter(|e| v::parse_date(&e.data.date).is_some_and(|d| d >= months[0]))
         .take(5)
         .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name, "category": e.data.category, "total": e.data.totals().total_aed }))
         .collect();
@@ -4778,16 +4802,31 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         .take(4)
         .filter_map(|(id, r)| customers.get(id).map(|c| json!({ "id": id, "name": c.data.name, "revenue": r })))
         .collect();
-    Ok(json!({
-        "receivable": receivable, "overdue": overdue, "overdue_count": overdue_count, "draft_count": drafts,
-        "revenue_month": current.0, "vat_month": current.1, "revenue_year": year, "expenses_month": current.2,
-        "monthly": months.iter().map(|m| json!({ "month": m, "revenue": monthly[m].0, "vat": monthly[m].1, "expenses": monthly[m].2 })).collect::<Vec<_>>(),
-        "aging": { "current": aging[0], "days_1_30": aging[1], "days_31_60": aging[2], "days_61_plus": aging[3] },
-        "top_customers": top_customers,
-        "recent": recent,
-        "recent_expenses": recent_expenses,
-        "low_stock": if ctx.reaches(crate::access::Area::Inventory, false) { crate::inventory::low_stock_count(st, ctx).await? } else { 0 },
-    }))
+    let mut out = receivables(&all, today);
+    out.as_object_mut().expect("object").extend([
+        ("payable".into(), payables(&expenses, today)),
+        ("source".into(), json!(if books.is_some() { "books" } else { "documents" })),
+        ("revenue_month".into(), month["revenue"].clone()),
+        ("expenses_month".into(), month["expenses"].clone()),
+        ("profit_month".into(), month["profit"].clone()),
+        ("vat_month".into(), month["vat"].clone()),
+        ("revenue_year".into(), json!(this_year.0)),
+        ("profit_year".into(), json!(this_year.2)),
+        ("previous".into(), json!({ "revenue": previous.0, "expenses": previous.1 })),
+        ("monthly".into(), json!(monthly)),
+        ("top_customers".into(), json!(top_customers)),
+        ("recent".into(), json!(recent)),
+        ("recent_expenses".into(), json!(recent_expenses)),
+        (
+            "low_stock".into(),
+            json!(if ctx.reaches(crate::access::Area::Inventory, false) {
+                crate::inventory::low_stock_count(st, ctx).await?
+            } else {
+                0
+            }),
+        ),
+    ]);
+    Ok(out)
 }
 
 #[derive(Deserialize)]

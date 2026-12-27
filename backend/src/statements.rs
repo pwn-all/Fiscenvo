@@ -143,7 +143,7 @@ pub fn invoice_open(s: &Stored, as_of: Date) -> Decimal {
 }
 
 /// An issued sales document open at the end of `as_of` (a deemed supply asks nobody for anything).
-fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Option<Item> {
+pub(crate) fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Option<Item> {
     let date = v::parse_date(&s.doc.input.issue_date).filter(|_| s.issued() && !s.doc.deemed)?;
     let credit = s.kind == "credit_note";
     let t = s.doc.totals();
@@ -246,7 +246,7 @@ fn supplier_of(e: &StoredExpense, profiles: &[suppliers::Profile]) -> Option<Uui
 }
 
 /// A purchase open at the end of `as_of`; advances only with `advances` (money held by the supplier, not payables).
-fn purchase_item(
+pub(crate) fn purchase_item(
     e: &StoredExpense,
     party: Option<(Uuid, &str)>,
     as_of: Date,

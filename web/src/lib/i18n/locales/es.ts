@@ -1141,7 +1141,6 @@ export const es: Record<string, string> = {
   "dash.expenses": "Gastos",
   "dash.this_month": "Este mes, sin IVA",
   "dash.vs_last": "respecto al mes anterior",
-  "dash.plus_month": "+{amount} este mes",
   "dash.cashflow": "Ingresos y gastos",
   "dash.cashflow_label": "Ingresos y gastos mensuales en AED, sin IVA",
   "dash.month": "Mes",
