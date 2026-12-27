@@ -222,7 +222,7 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
         let print = sales::invoice_print(st, ctx, s).await?;
         rows.push(json!({
             "id": s.id, "kind": s.kind, "number": s.number, "issue_date": s.doc.input.issue_date,
-            "due_date": s.doc.input.due_date, "currency": s.doc.input.currency, "total": t.tax_inclusive,
+            "due_date": s.doc.due_on(t.due, time::Date::MAX).map(|d| d.to_string()), "currency": s.doc.input.currency, "total": t.tax_inclusive,
             "paid": t.paid, "due": t.due, "status": s.payment_status(&t), "overdue": s.overdue(&t, today),
             "pay_url": print.pay_url, "deposit": s.doc.input.deposit,
         }));

@@ -763,7 +763,7 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
         }
         // Upfront retention (B151): billed and taxed, paid when released.
         if held > Decimal::ZERO {
-            sums.push((bi("Retention held", "الاحتفاظ بالبيانات"), format!("-{}", grouped(held)), false));
+            sums.push((bi("Retention held", "المبالغ المحتجزة"), format!("-{}", grouped(held)), false));
         }
         sums.push((
             bi("Balance due", "الرصيد المستحق"),

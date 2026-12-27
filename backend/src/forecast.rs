@@ -152,8 +152,8 @@ fn days_late(all: &[invoices::Stored], today: Date) -> HashMap<Uuid, i64> {
     let mut sums: HashMap<Uuid, (i64, i64)> = HashMap::new();
     for s in all.iter().filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none()) {
         let t = s.doc.totals();
-        let (Some(c), Some(due)) = (s.doc.input.customer_id, s.doc.input.due_date.as_deref().and_then(v::parse_date))
-        else {
+        // The last fils: retention released since the invoice was due is not paid late against the invoice's own date.
+        let (Some(c), Some(due)) = (s.doc.input.customer_id, s.doc.due_on(Decimal::new(1, 2), Date::MAX)) else {
             continue;
         };
         let paid = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).max();
@@ -224,7 +224,7 @@ async fn flows(
                 continue;
             }
             let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-            let due = s.doc.input.due_date.as_deref().and_then(v::parse_date);
+            let due = s.doc.due_on(t.due, Date::MAX);
             let lateness = s.doc.input.customer_id.and_then(|c| late.get(&c)).copied().unwrap_or(0);
             let who = s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
             out.push(Flow {

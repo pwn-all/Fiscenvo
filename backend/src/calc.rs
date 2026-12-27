@@ -91,6 +91,11 @@ pub struct Adjustment {
     /// revenue (IFRS 15.47), it waits in 2050 until paid over (docs/LEDGER.md "Charges collected for others").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub on_behalf: bool,
+    /// The percentage is of the lines before the retention left off them: a discount agreed on the work, whatever part
+    /// of it is billed later. Set by the app (`invoices::normalize_document`); documents issued without it keep the
+    /// base they were issued with.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub before_retention: bool,
 }
 
 /// What an adjustment comes to: its amount (positive) and, for a percentage, the lines' total it is taken of.
@@ -201,7 +206,10 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
         .map(|a| match (a.amount, a.percent) {
             (Some(x), _) => AdjustmentTotals { amount: round2(x), base: None },
             (None, p) => {
-                let base = round2(lines_of(&a.tax_category));
+                let held = |l: &Line| a.before_retention && l.retention && l.tax_category == a.tax_category;
+                let left_off: Decimal =
+                    lines.iter().zip(&line_totals).filter(|(l, _)| held(l)).map(|(_, t)| t.net).sum();
+                let base = round2(lines_of(&a.tax_category) - left_off);
                 AdjustmentTotals { amount: round2(base * p.unwrap_or_default() / HUNDRED), base: Some(base) }
             }
         })
@@ -363,6 +371,15 @@ mod tests {
             (edge.line_total, edge.allowance_total, edge.tax_exclusive, edge.tax_total),
             (d("100.01"), d("10.00"), d("90.01"), d("4.50"))
         );
+        // 10% off work of 1,000 with 100 of retention left off: 100.00 of the 1,000, not 90.00 of what is billed now.
+        let retained = Line { retention: true, ..line("-1", "100", None, "S") };
+        let off = Adjustment { before_retention: true, ..adj(false, None, Some("10"), "S") };
+        let work = [line("1", "1000", None, "S"), retained];
+        let t = compute_doc(&work, std::slice::from_ref(&off), &[], Decimal::ONE);
+        assert_eq!(t.adjustments[0], AdjustmentTotals { amount: d("100.00"), base: Some(d("1000.00")) });
+        assert_eq!((t.breakdown[0].taxable, t.tax_total), (d("800.00"), d("40.00")));
+        let issued = Adjustment { before_retention: false, ..off };
+        assert_eq!(compute_doc(&work, &[issued], &[], Decimal::ONE).allowance_total, d("90.00"), "issued before");
         // Without adjustments nothing changes.
         assert_eq!(
             compute_doc(&[line("1", "10", None, "S")], &[], &[], Decimal::ONE),

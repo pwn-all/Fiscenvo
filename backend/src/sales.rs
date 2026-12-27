@@ -606,6 +606,8 @@ pub(crate) struct DocView {
     pub(crate) pay_url: Option<String>,
     pub(crate) xml: Option<String>,
     pub(crate) print: pdf::Doc,
+    /// An invoice's credit note: it asks for nothing.
+    pub(crate) credit: bool,
 }
 
 /// The supplier of a self-billed invoice in the seller's place (our brand colour: we produce the document).
@@ -852,34 +854,93 @@ async fn quote_pdf(
     pdf_response(pdf::Doc { proforma, ..quote_print(&st, &ctx, &q).await? }).await
 }
 
-/// A document as its customer may see it (a share link's snapshot): staff-only fields out, the contact's
-/// notes, the payment provider's state and errors, refund handling, e-invoice messages, and a margin-scheme
-/// sale's purchase prices and margin VAT (Executive Regulation Art. 29(7): the buyer is shown no VAT).
+/// What a share link's page shows of a document (`InvoiceDocument.svelte`, `DeliveryDocument.svelte`): nothing else of it
+/// leaves the company, so a field added to a document later stays inside until it is listed here.
+const SHOWN: &[&str] = &[
+    "adjustments",
+    "advances",
+    "b2c",
+    "beneficiary",
+    "certificate",
+    "credit_note",
+    "currency",
+    "customer",
+    "date",
+    "debit_note",
+    "deemed",
+    "delivery",
+    "deposit",
+    "due_date",
+    "einvoice",
+    "exchange_rate",
+    "fx_source",
+    "issue_date",
+    "kind",
+    "lines",
+    "notes",
+    "number",
+    "online_payment",
+    "order_number",
+    "principal",
+    "printed",
+    "proof",
+    "purchase_order",
+    "retention_events",
+    "status",
+    "supply_date",
+    "terms",
+    "totals",
+    "transaction_flags",
+    "type_code",
+    "uuid",
+    "write_offs",
+];
+const SHOWN_PARTY: &[&str] = &["name", "legal_name", "legal_name_ar", "trn", "tin", "address", "email", "phone"];
+const SHOWN_LINE: &[&str] = &[
+    "attributes",
+    "components",
+    "description",
+    "discount_percent",
+    "exemption_code",
+    "gtin",
+    "hs_code",
+    "item_type",
+    "lots",
+    "name",
+    "origin_country",
+    "quantity",
+    "rc_goods_type",
+    "tax_category",
+    "unit_code",
+    "unit_price",
+];
+
+/// A document as its customer may see it (a share link's snapshot): what the page shows. Left out with everything else:
+/// the contact's notes, credit limit and hold, credit checks and their reasons, reminder pauses, accounts and dimensions,
+/// custom fields not printed, the payment provider's state and errors, refund handling, e-invoice messages, and a
+/// margin-scheme sale's purchase prices and margin VAT (Executive Regulation Art. 29(7): the buyer is shown no VAT).
 pub(crate) fn for_customer(mut json: Value) -> Value {
-    let o = json.as_object_mut().expect("document is an object");
-    // Custom fields are the company's own notes; only those printed (`printed`, line `attributes`) are the customer's.
-    for k in [
-        "created_by",
-        "online_refunds",
-        "expense_id",
-        "imported_cutover",
-        "location_id",
-        "margin_confirmed",
-        "custom_fields",
-        "replaces",
-        "reissued_as",
-        "embedded",
-        "issue_date_reason",
-        "raised_by_buyer",
-    ] {
-        o.remove(k);
+    fn keep(v: &mut Value, keys: &[&str]) {
+        match v {
+            Value::Object(o) => o.retain(|k, _| keys.contains(&k.as_str())),
+            Value::Array(a) => a.iter_mut().for_each(|x| keep(x, keys)),
+            _ => {}
+        }
     }
-    for line in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
-    {
-        line.remove("purchase_price");
-        line.remove("margin_cost");
-        line.remove("margin_credit");
-        line.remove("margin_sources");
+    keep(&mut json, SHOWN);
+    let o = json.as_object_mut().expect("document is an object");
+    for (field, keys) in [
+        ("customer", SHOWN_PARTY),
+        ("principal", SHOWN_PARTY),
+        ("lines", SHOWN_LINE),
+        ("write_offs", &["date", "amount"]),
+        ("retention_events", &["date", "amount", "kind"]),
+        ("online_payment", &["active", "url"]),
+        ("einvoice", &["status"]),
+    ] {
+        if let Some(v) = o.get_mut(field) {
+            keep(v, keys);
+        }
     }
     if let Some(t) = o.get_mut("totals").and_then(Value::as_object_mut) {
         t.remove("margin_vat");
@@ -889,21 +950,6 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
             l.remove("margin_vat");
             l.remove("margin_vat_aed");
         }
-    }
-    for party in ["customer", "principal"] {
-        if let Some(p) = o.get_mut(party).and_then(Value::as_object_mut) {
-            p.remove("notes");
-            p.remove("self_billing_agreed");
-            p.remove("custom_fields");
-        }
-    }
-    let pay =
-        o.get("online_payment").filter(|p| p.is_object()).map(|p| json!({ "active": p["active"], "url": p["url"] }));
-    if let Some(pay) = pay {
-        o.insert("online_payment".into(), pay);
-    }
-    if let Some(status) = o.get("einvoice").map(|e| e["status"].clone()) {
-        o.insert("einvoice".into(), json!({ "status": status }));
     }
     json
 }
@@ -934,6 +980,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 date: s.doc.input.due_date.clone(),
                 pay_url: print.pay_url.clone(),
                 print,
+                credit: s.kind == "credit_note",
             })
         }
         DocKind::Quote => {
@@ -959,6 +1006,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 pay_url: None,
                 xml: None,
                 print,
+                credit: false,
             })
         }
         DocKind::Order | DocKind::Delivery => crate::orders::doc_view(st, ctx, kind, id).await,
@@ -994,6 +1042,16 @@ pub(crate) fn seal_share(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[
     key.seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)
         .expect("AES-GCM sealing of an in-memory buffer");
     buf
+}
+
+/// Reverses [`seal_share`]; `None` when it does not open.
+fn open_share(key: &[u8; 32], nonce: &[u8], aad: &[u8], mut blob: Vec<u8>) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
+    let n = key.open_in_place(nonce, Aad::from(aad), &mut blob).ok()?.len();
+    blob.truncate(n);
+    Some(zeroize::Zeroizing::new(blob))
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1039,7 +1097,8 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
                 crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &r.get::<Vec<u8>, _>("key_enc"))?;
             let blob = seal_share(&key, &nonce, format!("share:{id}").as_bytes(), &plain);
             let row = sqlx::query(
-                "UPDATE shares SET nonce = $2, blob = $3, expires_at = GREATEST(expires_at, $4), updated_at = now() \
+                "UPDATE shares SET nonce = $2, blob = $3, expires_at = GREATEST(expires_at, $4), updated_at = now(), \
+                 trim_snapshot = false \
                  WHERE id = $1 RETURNING expires_at, views, last_viewed_at, created_at",
             )
             .bind(id)
@@ -1081,6 +1140,45 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
         last_viewed_at: row.get::<Option<OffsetDateTime>, _>("last_viewed_at").map(rfc3339),
         created_at: rfc3339(row.get("created_at")),
     })
+}
+
+/// Live links whose snapshot was made before it held only what its page shows (`for_customer`): the same snapshot, the
+/// rest taken out, under the same key. Once per link.
+async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    let rows = sqlx::query(
+        "SELECT id, nonce, blob, key_enc FROM shares WHERE company_id = $1 AND trim_snapshot AND revoked_at IS NULL \
+         AND expires_at > now()",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    for r in rows {
+        let (id, old): (Uuid, Vec<u8>) = (r.get("id"), r.get("nonce"));
+        let key =
+            crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &r.get::<Vec<u8>, _>("key_enc"))?;
+        let aad = format!("share:{id}");
+        let plain = open_share(&key, &old, aad.as_bytes(), r.get("blob"));
+        let Some(mut snapshot) = plain.and_then(|p| serde_json::from_slice::<Value>(&p).ok()) else {
+            tracing::warn!("share {id} does not open with its key");
+            continue;
+        };
+        if snapshot["doc"].is_object() {
+            snapshot["doc"] = for_customer(snapshot["doc"].take());
+        }
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&snapshot).expect("snapshot serialises"));
+        let nonce: [u8; 12] = crypto::random_bytes();
+        let mut tx = ctx.begin(&st.db).await?;
+        // Refreshed meanwhile, it has another nonce and nothing left to take out.
+        sqlx::query("UPDATE shares SET nonce = $2, blob = $3, trim_snapshot = false WHERE id = $1 AND nonce = $4")
+            .bind(id)
+            .bind(nonce.as_slice())
+            .bind(seal_share(&key, &nonce, aad.as_bytes(), &plain))
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 /// A new link to a snapshot that is no sales document (a payslip, `kind`), with a key of its own: the link's URL.
@@ -1298,6 +1396,7 @@ struct Facts<'a> {
     xml: bool,
     pdf: bool,
     proforma: bool,
+    credit: bool,
 }
 
 /// `1234567.8` → `1,234,567.80`.
@@ -1341,6 +1440,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
         DocKind::Quote => format!("Quotation {n} from {c}"),
         DocKind::Order => format!("Sales order {n} from {c}"),
         DocKind::Delivery => format!("Delivery note {n} from {c}"),
+        DocKind::Invoice if f.credit => format!("Credit note {n} from {c}"),
         DocKind::Invoice => format!("Invoice {n} from {c}"),
     };
     let subject_ar = match f.kind {
@@ -1348,6 +1448,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
         DocKind::Quote => format!("عرض سعر {n} من {c}"),
         DocKind::Order => format!("أمر البيع {n} من {c}"),
         DocKind::Delivery => format!("إشعار التسليم {n} من {c}"),
+        DocKind::Invoice if f.credit => format!("إشعار دائن {n} من {c}"),
         DocKind::Invoice => format!("فاتورة {n} من {c}"),
     };
 
@@ -1382,6 +1483,12 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
             ar.push(format!("أرسلت إليكم {c} إشعار التسليم {n} للبضائع المسلّمة في {d}."));
             en.push("It is not a tax invoice; the tax invoice follows.".into());
             ar.push("هذا الإشعار ليس فاتورة ضريبية؛ ستصلكم الفاتورة الضريبية لاحقًا.".into());
+        }
+        DocKind::Invoice if f.credit => {
+            en.push(format!("{c} has issued you credit note {n} for {total}."));
+            ar.push(format!("أصدرت لكم {c} الإشعار الدائن {n} بمبلغ {total}."));
+            en.push("The amount is credited to your account: this document asks for no payment.".into());
+            ar.push("المبلغ مقيَّد لصالحكم في حسابكم: لا يتطلب هذا المستند أي سداد.".into());
         }
         DocKind::Invoice => {
             en.push(format!("{c} has sent you invoice {n} for {total}."));
@@ -1459,6 +1566,7 @@ async fn deliver(
         xml: xml.is_some(),
         pdf: true,
         proforma: req.proforma,
+        credit: doc.credit,
     };
     let (subject, body) = compose(&facts, req.language.as_deref().unwrap_or("both"), req.message.as_deref());
     let subject = req.subject.clone().unwrap_or(subject);
@@ -1850,6 +1958,14 @@ fn upcoming(d: &RecurringData, next: Option<Date>, runs_done: u32, count: usize)
     out
 }
 
+/// A summary tax invoice covers one calendar month (Executive Regulation Art. 59(6)): its run's.
+fn summary_month(input: &mut InvoiceInput, day: Date) {
+    if input.flag(crate::pint_ae::FLAG_SUMMARY) && !input.flag(crate::pint_ae::FLAG_CONTINUOUS) {
+        let (first, last) = crate::payroll::month_bounds(day);
+        (input.period_start, input.period_end) = (Some(first.to_string()), Some(last.to_string()));
+    }
+}
+
 async fn checked_recurring(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1926,6 +2042,9 @@ async fn checked_recurring(
     if let Some(start) = v::parse_date(&d.start_date).filter(|_| d.template.flag(crate::pint_ae::FLAG_CONTINUOUS)) {
         d.template.period_start = Some(start.to_string());
         d.template.period_end = period_end(&d, start).map(|e| e.to_string());
+    }
+    if let Some(start) = v::parse_date(&d.start_date) {
+        summary_month(&mut d.template, start);
     }
     invoices::normalize(&mut d.template);
     invoices::validate(&d.template)?;
@@ -2720,6 +2839,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             input.issue_date = date.to_string();
             if input.flag(crate::pint_ae::FLAG_SUMMARY) {
                 input.supply_date = Some(date.to_string());
+                summary_month(&mut input, date);
             }
             // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
@@ -3028,6 +3148,16 @@ fn stage(days: i32) -> String {
     if days > 0 { format!("overdue_{days}") } else { format!("before_{}", -days) }
 }
 
+/// An open invoice, the level it reached and the day what is open fell due (`InvoiceDoc::due_on`).
+type Reached<'a> = (&'a Stored, &'a Level, Date);
+
+/// Its claim of the level: released retention has a due date of its own, so the levels sent for the invoice itself do not
+/// silence it.
+fn claim((s, l, due): &Reached) -> String {
+    let own = s.doc.input.due_date.as_deref().and_then(v::parse_date) == Some(*due);
+    if own { stage(l.days) } else { format!("{}:{due}", stage(l.days)) }
+}
+
 impl Reminders {
     /// The levels in force, by days (settings saved before levels: their offsets).
     pub fn levels(&self) -> Vec<Level> {
@@ -3150,10 +3280,12 @@ fn when(r: &Reminded) -> (String, String) {
 }
 
 /// What one reminder letter says, in English and Arabic: one invoice as reminders always said it, several as a list with
-/// what is due per currency. `lead`: the general and the level's message, per language.
+/// what is due per currency. `more`: the currency and balance of invoices it counts without listing them. `lead`: the
+/// general and the level's message, per language.
 fn letter(
     company: &str,
     list: &[Reminded],
+    more: &[(String, Decimal)],
     lead: (String, String),
     subject: Option<&str>,
     statement: bool,
@@ -3162,7 +3294,7 @@ fn letter(
     let c = company;
     let (mut en, mut ar) = (Vec::new(), Vec::new());
     let (subject_en, subject_ar);
-    if let [r] = list {
+    if let ([r], []) = (list, more) {
         let (n, total, b, d) = (
             &r.number,
             format!("{} {}", r.currency, grouped(r.total)),
@@ -3194,7 +3326,7 @@ fn letter(
         en.push("A PDF copy is attached.".into());
         ar.push("نسخة PDF مرفقة.".into());
     } else {
-        let k = list.len();
+        let k = list.len() + more.len();
         subject_en = format!("Payment reminder: {k} invoices from {c}");
         subject_ar = format!("تذكير بالدفع: {k} فواتير من {c}");
         en.push(format!("This is a friendly reminder about {k} invoices on your account with {c}:"));
@@ -3206,6 +3338,13 @@ fn letter(
             en.push(format!("• {}: {b} due on {d} ({w_en}) {}", r.number, r.url));
             ar.push(format!("• {}: {b} مستحق في {d} ({w_ar}) {}", r.number, r.url));
             *due.entry(&r.currency).or_default() += r.balance;
+        }
+        if !more.is_empty() {
+            en.push(format!("… and {} more, listed on your statement.", more.len()));
+            ar.push(format!("… و{} فواتير أخرى مدرجة في كشف حسابكم.", more.len()));
+            for (currency, balance) in more {
+                *due.entry(currency).or_default() += *balance;
+            }
         }
         let total: Vec<String> = due.iter().map(|(cur, x)| format!("{cur} {}", grouped(*x))).collect();
         en.push(format!("\nTotal due: {}.", total.join("; ")));
@@ -3245,8 +3384,8 @@ async fn remind(
     c: &Customer,
     email: &str,
     template: Option<crate::messengers::Template>,
-    list: &[(&Stored, &Level)],
-    new: &[(&Stored, &Level)],
+    list: &[Reached<'_>],
+    new: &[Reached<'_>],
     general: Option<&str>,
 ) -> AppResult<Option<bool>> {
     let today = invoices::today();
@@ -3264,8 +3403,8 @@ async fn remind(
     };
     let invoice_log = EmailLog { origin: "reminder".into(), ..pending.clone() };
     let mut claims = Vec::new();
-    for (s, l) in new {
-        if let Some(id) = insert_log(st, ctx, "invoice", s.id, Some(c.id), Some(&stage(l.days)), &invoice_log).await? {
+    for x in new {
+        if let Some(id) = insert_log(st, ctx, "invoice", x.0.id, Some(c.id), Some(&claim(x)), &invoice_log).await? {
             claims.push(id);
         }
     }
@@ -3278,14 +3417,18 @@ async fn remind(
             .await?;
         return Ok(None);
     }
-    // Shares, PDFs and the text; at most 20 invoices in one letter (the oldest due first).
-    let mut shown: Vec<&(&Stored, &Level)> = list.iter().collect();
-    shown.sort_by(|a, b| (&a.0.doc.input.due_date, &a.0.number).cmp(&(&b.0.doc.input.due_date, &b.0.number)));
+    // Shares, PDFs and the text; at most 20 invoices in one letter (the oldest due first), the others counted in it and
+    // listed on the statement, attached then whatever the level says.
+    let mut shown: Vec<&Reached> = list.iter().collect();
+    shown.sort_by(|a, b| (a.2, &a.0.number).cmp(&(b.2, &b.0.number)));
+    let more: Vec<(String, Decimal)> =
+        shown.iter().skip(20).map(|(s, ..)| (s.doc.input.currency.clone(), s.doc.totals().due)).collect();
+    let statement = level.attach_statement || !more.is_empty();
     let (mut reminded, mut attachments) = (Vec::new(), Vec::new());
     let mut company = String::new();
     let mut reply = None;
     let built: AppResult<()> = async {
-        for (s, _) in shown.iter().take(20) {
+        for (s, _, due) in shown.iter().take(20) {
             let doc = load_doc(st, ctx, DocKind::Invoice, s.id).await?;
             if template.is_some() {
                 company = doc.seller.display_name().to_owned();
@@ -3293,8 +3436,6 @@ async fn remind(
                 continue;
             }
             let link = ensure_share(st, ctx, &doc).await?;
-            let due = s.doc.input.due_date.clone().unwrap_or_default();
-            let days = v::parse_date(&due).map_or(0, |d| (today - d).whole_days());
             (company, reply) = (doc.seller.display_name().to_string(), doc.seller.email.clone());
             if attachments.len() < 10 {
                 attachments.push((
@@ -3308,13 +3449,13 @@ async fn remind(
                 currency: doc.currency.clone(),
                 total: doc.total,
                 balance: doc.balance.unwrap_or(doc.total),
-                due,
-                days,
+                due: due.to_string(),
+                days: (today - *due).whole_days(),
                 url: link.url,
                 pay_url: doc.pay_url.clone(),
             });
         }
-        if level.attach_statement {
+        if statement {
             let pay = crate::virtual_accounts::pay_to(st, ctx).await?;
             let s = crate::statements::customer_statement(
                 &invoices::load_all(st, ctx).await?,
@@ -3343,9 +3484,10 @@ async fn remind(
             let (subject, body) = letter(
                 &company,
                 &reminded,
+                &more,
                 (lead(&level.message_en), lead(&level.message_ar)),
                 level.subject.as_deref(),
-                level.attach_statement,
+                statement,
                 "both",
             );
             let out = Outgoing {
@@ -3398,19 +3540,18 @@ async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) ->
     let mailer = crate::smtp::mailer(st, ctx).await?;
     let today = invoices::today();
     let all = invoices::load_all(st, ctx).await?;
-    let mut by: BTreeMap<Uuid, Vec<(&Stored, &Level)>> = BTreeMap::new();
+    let mut by: BTreeMap<Uuid, Vec<Reached>> = BTreeMap::new();
     for s in all.iter().filter(|s| s.kind == "invoice" && s.issued()) {
-        let (Some(due), Some(customer)) =
-            (s.doc.input.due_date.as_deref().and_then(v::parse_date), s.doc.input.customer_id)
-        else {
+        let open = s.doc.totals().due;
+        let (Some(due), Some(customer)) = (s.doc.due_on(open, Date::MAX), s.doc.input.customer_id) else {
             continue;
         };
-        if s.doc.totals().due <= Decimal::ZERO || s.doc.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
+        if open <= Decimal::ZERO || s.doc.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
             continue;
         }
         let days = (today - due).whole_days();
         if let Some(level) = levels.iter().rev().find(|l| days >= i64::from(l.days)) {
-            by.entry(customer).or_default().push((s, level));
+            by.entry(customer).or_default().push((s, level, due));
         }
     }
     if by.is_empty() {
@@ -3431,15 +3572,14 @@ async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) ->
         if c.data.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
             continue;
         }
-        let frozen = list.iter().find_map(|(s, _)| s.doc.customer.as_ref().and_then(|c| c.data.email.clone()));
+        let frozen = list.iter().find_map(|(s, ..)| s.doc.customer.as_ref().and_then(|c| c.data.email.clone()));
         let template = crate::messengers::template(st, ctx, c, "reminder").await?;
         let Some(email) =
             template.as_ref().map(|t| t.phone.clone()).or_else(|| mailer.as_ref().and(c.data.email.clone().or(frozen)))
         else {
             continue;
         };
-        let new: Vec<(&Stored, &Level)> =
-            list.iter().copied().filter(|(s, l)| !done.contains(&(s.id, stage(l.days)))).collect();
+        let new: Vec<Reached> = list.iter().copied().filter(|x| !done.contains(&(x.0.id, claim(x)))).collect();
         if new.is_empty() {
             continue;
         }
@@ -3459,6 +3599,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({}));
     }
     let settings = settings_of(st, ctx).await?;
+    trim_shares(st, ctx).await?;
     // Safe on several instances at once: each recurring run, reminder and statement is claimed by a row insert.
     let recurring = run_recurring(st, ctx).await?;
     let reminders = run_reminders(st, ctx, &settings.reminders).await?;
@@ -3493,10 +3634,12 @@ pub(crate) async fn whatsapp(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
     };
     insert_log(st, ctx, kind.as_str(), id, buyer(&doc), None, &log).await?;
     ctx.audit(&st.db, "sales.whatsapp", json!({ "doc_kind": kind.as_str(), "doc_id": id })).await;
-    // One amount: what is still due on an invoice, else the total; a delivery note has none.
+    // One amount: what is still due on an invoice, else the total (a credit note's asks for nothing: `kind`); a delivery
+    // note has none.
     let amount = (kind != DocKind::Delivery).then(|| doc.balance.unwrap_or(doc.total));
+    let shown = if doc.credit { "credit_note" } else { kind.as_str() };
     Ok(Json(json!({
-        "url": link.url, "phone": phone, "number": doc.number, "company": doc.seller.display_name(),
+        "kind": shown, "url": link.url, "phone": phone, "number": doc.number, "company": doc.seller.display_name(),
         "currency": doc.currency, "amount": amount, "date": doc.date, "pay_url": doc.pay_url,
     })))
 }
@@ -3909,6 +4052,34 @@ mod tests {
             (shown["printed"][0]["value"].as_str(), shown["lines"][0]["attributes"][0]["value"].as_str()),
             (Some("1"), Some("Red"))
         );
+        assert_eq!(for_customer(shown.clone()), shown, "a snapshot already trimmed stays as it is");
+    }
+
+    #[test]
+    fn customers_never_see_credit_control_or_internal_reasons() {
+        let doc = json!({ "number": "INV-7", "status": "issued", "due_date": "2026-11-01",
+            "credit_check": { "limit": "1050", "reason": "secret" }, "prior_credit_checks": [{ "reason": "secret" }],
+            "dunning_pause": { "reason": "secret" }, "bad_debts": [{ "aed": "1" }], "export_evidence": { "note": "secret" },
+            "payments": [{ "account": "1010", "payout": { "fee": "secret" } }], "retention_account": "1105",
+            "write_offs": [{ "date": "2026-12-01", "amount": "10", "reason": "secret", "account": "6950" }],
+            "retention_events": [{ "kind": "write_off", "date": "2026-12-01", "amount": "5", "reason": "secret", "account": "6950" }],
+            "customer": { "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003", "address": { "city": "Dubai" },
+                "credit_limit": "1050", "credit_hold": true, "dunning_pause": { "reason": "secret" }, "notes": "secret",
+                "cdd": { "id_number": "secret" }, "reseller_evidence": "secret", "price_list_id": "x" },
+            "principal": { "name": "Palm", "credit_limit": "9" },
+            "lines": [{ "description": "Desk", "unit_price": "100", "account": "4010", "dims": { "branch": "secret" },
+                "margin_cost": "60", "purchase_price": "60" }],
+            "totals": { "due": "100.00", "margin_vat": "2.00", "lines": [{ "net": "100.00", "margin_vat": "2.00" }] } });
+        assert_eq!(
+            for_customer(doc),
+            json!({ "number": "INV-7", "status": "issued", "due_date": "2026-11-01",
+                "write_offs": [{ "date": "2026-12-01", "amount": "10" }],
+                "retention_events": [{ "kind": "write_off", "date": "2026-12-01", "amount": "5" }],
+                "customer": { "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003", "address": { "city": "Dubai" } },
+                "principal": { "name": "Palm" },
+                "lines": [{ "description": "Desk", "unit_price": "100" }],
+                "totals": { "due": "100.00", "lines": [{ "net": "100.00" }] } })
+        );
     }
 
     fn schedule(freq: &str, start: &str) -> RecurringData {
@@ -3982,17 +4153,19 @@ mod tests {
             pay_url: Some("https://pay".into()),
         };
         let (subject, body) =
-            letter("Falcon", &[r("INV-7", 14)], ("Thank you".into(), "شكرًا".into()), None, false, "both");
+            letter("Falcon", &[r("INV-7", 14)], &[], ("Thank you".into(), "شكرًا".into()), None, false, "both");
         assert!(subject.starts_with("Reminder: invoice INV-7") && subject.contains("تذكير"));
         assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
         assert!(
             body.contains("(14 days ago)") && body.contains("14 منذ أيام") && body.contains("Pay online: https://pay")
         );
-        let (subject, body) = letter("Falcon", &[r("INV-8", -3)], (String::new(), String::new()), None, false, "en");
+        let (subject, body) =
+            letter("Falcon", &[r("INV-8", -3)], &[], (String::new(), String::new()), None, false, "en");
         assert!(subject.contains("is due on 1 Nov 2026") && body.contains("(in 3 days)") && !body.contains("منذ"));
         let (subject, body) = letter(
             "Falcon",
             &[r("INV-1", 35), r("INV-2", 10)],
+            &[],
             (String::new(), String::new()),
             Some("Final notice"),
             true,
@@ -4001,6 +4174,22 @@ mod tests {
         assert_eq!(subject, "Final notice");
         assert!(body.contains("about 2 invoices") && body.contains("INV-1") && body.contains("https://x/s/INV-2"));
         assert!(body.contains("Total due: AED 1,000.00") && body.contains("statement of open items is attached"));
+        // 21 invoices of 500: 20 listed, the last one counted and added.
+        let listed: Vec<Reminded> = (1..=20).map(|n| r(&format!("INV-{n}"), 30)).collect();
+        let more = [("AED".to_string(), Decimal::new(50000, 2))];
+        let (subject, body) = letter("Falcon", &listed, &more, (String::new(), String::new()), None, true, "en");
+        assert!(subject.contains("21 invoices") && body.contains("about 21 invoices") && body.contains("and 1 more"));
+        assert!(body.contains("Total due: AED 10,500.00"), "{body}");
+    }
+
+    #[test]
+    fn a_summary_schedule_states_the_month_of_each_run() {
+        let mut i = InvoiceInput { transaction_flags: "00010000".into(), ..Default::default() };
+        summary_month(&mut i, date!(2027 - 02 - 28));
+        assert_eq!((i.period_start.as_deref(), i.period_end.as_deref()), (Some("2027-02-01"), Some("2027-02-28")));
+        let mut plain = InvoiceInput::default();
+        summary_month(&mut plain, date!(2027 - 02 - 28));
+        assert_eq!(plain.period_start, None);
     }
 
     #[test]
@@ -4036,6 +4225,7 @@ mod tests {
             xml: false,
             pdf: true,
             proforma: false,
+            credit: false,
         };
         let (subject, body) = compose(&f, "both", Some("Thank you"));
         assert!(subject.starts_with("Invoice INV-00007") && subject.contains("فاتورة"));
@@ -4043,6 +4233,13 @@ mod tests {
             body.starts_with("Thank you") && body.contains("Balance due: AED 500.00") && body.contains("1 Nov 2026")
         );
         assert!(body.contains("https://x/s/1#k") && body.contains("Pay online: https://pay"));
+        let note = Facts { credit: true, balance: None, pay_url: None, number: "CN-00003", date: f.date.clone(), ..f };
+        let (subject, body) = compose(&note, "both", None);
+        assert!(subject.starts_with("Credit note CN-00003 from Falcon / إشعار دائن"), "{subject}");
+        assert!(
+            body.contains("issued you credit note CN-00003 for AED 1,050.00") && !body.contains("sent you invoice")
+        );
+        assert!(!body.contains("due on") && !body.contains("الفاتورة CN-00003"), "{body}");
         let (subject, body) = compose(&Facts { kind: DocKind::Quote, ..f }, "en", None);
         assert_eq!(subject, "Quotation INV-00007 from Falcon");
         assert!(!body.contains("قبل") && body.contains("A PDF copy is attached."));

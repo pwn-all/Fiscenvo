@@ -34,9 +34,12 @@ Invoices must be issued, sales orders confirmed and delivery notes delivered (`/
 `PUBLIC_URL/s/{id}#{key}`. A quote's or order's proforma invoice has a link of its own (`?proforma=1`, snapshot
 `proforma: true`, `doc_kind` `proforma`; [SALES-ORDERS.md](SALES-ORDERS.md#proforma-invoices)).
 
-- The snapshot (document, seller, logo, pay-online URL) holds what the customer may see: the contact's notes,
-  the payment provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's
-  purchase prices and margin VAT (the buyer is shown no VAT, Executive Regulation Art. 29(7)) are left out. It is
+- The snapshot (document, seller, logo, pay-online URL) holds only what the page shows (`sales::for_customer`, a list of
+  fields; of the customer its names, TRN, TIN, address, email and phone). The contact's notes, credit limit and hold,
+  credit checks and their reasons, reminder pauses, due diligence, the reasons and accounts of write-offs, the payment
+  provider's state and errors, refund handling, e-invoice messages and a margin-scheme sale's purchase prices and
+  margin VAT (the buyer is shown no VAT, Executive Regulation Art. 29(7)) never leave the company. Older live links are
+  trimmed to the same fields by the company's next automation run, under the same key. The snapshot is
   encrypted with a random 256-bit key using AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved
   to another link.
 - The key exists only in the URL fragment, which browsers never send to servers, and sealed with the
@@ -66,6 +69,8 @@ statement of account): see [PORTAL.md](PORTAL.md).
   language?: "both" | "en" | "ar";        // default both (English, then Arabic)
   attach_xml?: boolean }                  // invoices: attach the PINT AE XML (default true)
 ```
+
+A credit note is announced as one ("Credit note CN-00003 …", the amount credited to the account, nothing to pay).
 
 The email carries the customer link, a **PDF copy** of the document (reminders too) and, when active,
 the Stripe pay-online link. The sender name is
@@ -165,6 +170,9 @@ A **continuous supply** schedule (transaction flag 5) gives each invoice the per
 before the next) and its billing frequency (IBT-008: weekly WKY, monthly MTH, quarterly QTR, half-yearly HYR, yearly
 YRL; other intervals none): [E-INVOICING.md](E-INVOICING.md#continuous-supplies-and-summary-invoices).
 
+A **summary tax invoice** schedule (flag 4) gives each invoice the calendar month of its run as its period, with the run's
+date as the date of supply (Executive Regulation Art. 59(6)).
+
 Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Feb → 31 Mar).
 Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when
 enabled. Through an API token, creating or updating a schedule with `auto_issue` or `auto_send` needs
@@ -261,10 +269,12 @@ admins get an email.
 - **Levels per invoice.** An open invoice reaches the latest level its days from the due date allow; only that level is
   sent (an invoice found 40 days late gets the 30-day level, not three emails) and each level at most once per invoice:
   it is claimed in the email log (`overdue_14`, `before_3`; unique per invoice) before sending, so older stages keep
-  their meaning. A failed send stays in the log and is not retried.
+  their meaning. A failed send stays in the log and is not retried. Released retention counts from its release and has
+  levels of its own (`overdue_14:2027-01-10`; [SALES-ORDERS.md](SALES-ORDERS.md#retention)).
 - **One letter per customer.** A customer whose invoices just reached a level gets one email at the highest level among
   them, listing every invoice of it that reached a level (number, what is due, the due date, its link), the total due
-  per currency and the invoices' PDFs (up to 10), with the statement of open items when the level says so. The letter
+  per currency and the invoices' PDFs (up to 10), with the statement of open items when the level says so. Beyond 20
+  invoices the letter lists the 20 due first, counts the others in its number and total, and attaches the statement. The letter
   is claimed on the customer for the day (`dunning:{day}`), so two automation runs at once send it once; it is logged
   on each invoice (`reminder`) and on the customer's timeline (`dunning`).
 - **Pauses.** A customer (`dunning_pause: { until?, reason? }` on the customer: a dispute, a promise to pay) or one

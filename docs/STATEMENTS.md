@@ -58,6 +58,8 @@ currency first.
 
 Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/reports/aged-receivables|aged-payables`:
 
+- Retention released is due from its release, not from its invoice's due date
+  ([SALES-ORDERS.md](SALES-ORDERS.md#retention)).
 - **As at any day** (`as_of`): payments, credit applied and write-offs dated after it are ignored.
 - **By due date** (default) or **by document date** (`by=date`), in buckets of one's choice (`buckets=30,60,90`: one to
   six ascending day counts up to 999).
@@ -97,7 +99,8 @@ on the document (`credit_check`, outcome `overridden`, with who and when) and th
 
 **Exposure** is what the customer owes as of today in the UAE (in AED, each document at its own rate). An issued
 invoice counts from the moment it is issued, even dated ahead; credit notes, payments and write-offs lower the balance
-only from their effective dates. Add, with `include_orders`, what its confirmed sales orders still hold that no invoice bills yet,
+only from their effective dates. Add, with `include_orders`, what its confirmed sales orders still hold that no invoice bills yet
+(an order invoiced in full holds nothing, also when its goods came back and were credited; an advance credited is held again),
 plus the new document (what it leaves owing). The limit itself is allowed (AED 1,050.00 against 1,050 passes; 1,050.01
 does not). Checked on:
 
@@ -119,8 +122,8 @@ owners and admins get an email. A payment-reminder level may put the customer on
 
 "WhatsApp" next to "Send by email" (invoices, quotes, sales orders, delivery notes) and on the customer portal card opens
 WhatsApp with the customer's mobile number and a short text in English and Arabic: the document's number, one amount
-(what is still due on an invoice, the total of a quote or order, none on a delivery note) and the customer link (made or
-refreshed). Without a valid number (E.164, as customers store it) the phone's share sheet opens, else the text is
+(what is still due on an invoice, what a credit note credits to the account, the total of a quote or order, none on a
+delivery note) and the customer link (made or refreshed). Without a valid number (E.164, as customers store it) the phone's share sheet opens, else the text is
 copied. Nothing is sent by the server: the send is logged with the document's emails (`origin: whatsapp`) and on the
 customer's timeline. The link carries its key in the fragment, so whoever reads the chat can open the document, as with
 an email; revoking the link (`DELETE /shares/:id`) closes it (`410`).

@@ -639,6 +639,13 @@ returning a fixed asset or an advance (they correct their one invoice). The XML 
 the PDF lists them under *Original invoices*. On issue the credit settles the original first, then the others in
 order, while credit is left.
 
+**An invoice credited in parts.** VAT is rounded per document (Executive Regulation Art. 61), so the parts can round to a
+fils more or less than the invoice's VAT. On issue each credit note keeps 5% of its net unless the VAT then left on the
+invoices would be more than a fils away from 5% of the net left; the note that credits the rest of the net takes the VAT
+that is left (`credited_vat`): 2 × 10.50 with VAT 1.05 is credited as 0.53 and 0.52, and nothing stays open. The
+difference stays within the 0.02 PINT AE accepts (aligned-ibrp-s-09). In another currency each note's VAT in AED is its
+own VAT at the invoice's rate. A credit note the customer raises keeps its figures.
+
 When issuing a credit note, the invoice ID determines the number and date printed on the note.
 If a request supplies just the number and date, an issued invoice of that customer with that number
 still counts as a local reference. For a tax invoice issued elsewhere, enter `credit_note.previous_aed`,

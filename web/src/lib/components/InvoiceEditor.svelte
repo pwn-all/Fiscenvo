@@ -270,7 +270,9 @@
 			? retained.map((p) => ({ description: '', item_type: 'S' as const, quantity: '-1', unit_code: 'C62', unit_price: fmtCents(p.cents), tax_category: p.category, exemption_code: p.exemption_code, retention: true }))
 			: []
 	);
-	const totals = $derived(computeTotals([...inv.lines, ...retentionLines], [], inv.exchange_rate, inv.currency, adjustable ? (inv.adjustments ?? []) : []));
+	// A percentage is of the work before retention, as the server sets it on saving; a credit note takes it as its invoice did.
+	const discounts = $derived((inv.adjustments ?? []).map((a) => (mode === 'invoice' ? { ...a, before_retention: true } : a)));
+	const totals = $derived(computeTotals([...inv.lines, ...retentionLines], [], inv.exchange_rate, inv.currency, adjustable ? discounts : []));
 	function setRetention(on: boolean) {
 		inv.retention = on ? { percent: '10', vat: 'upfront', schedule: [] } : undefined;
 	}

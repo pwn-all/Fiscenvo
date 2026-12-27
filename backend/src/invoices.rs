@@ -620,7 +620,7 @@ fn certified<'a>(lines: &'a [Line], t: &[calc::LineTotals]) -> Vec<(&'a Line, De
 
 /// Leave on-release retention off a tax invoice in proportion to each treatment's
 /// certified work, rounding cumulative shares to the exact contractual amount.
-fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
+pub(crate) fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
     let t = calc::compute(lines, &[], Decimal::ONE);
     let parts: Vec<_> = certified(lines, &t.lines).into_iter().filter(|(_, b)| *b > Decimal::ZERO).collect();
     let base: Decimal = parts.iter().map(|(_, b)| *b).sum();
@@ -650,6 +650,14 @@ impl InvoiceInput {
     /// A replacement draft cannot take over an already billed delivery or a recorded disposal.
     pub(crate) fn reissue_blocked(&self) -> bool {
         self.lines.iter().any(|l| l.order_line.is_some() || l.asset_id.is_some())
+    }
+
+    /// A percentage on the document is of the work, retention left off it included.
+    fn discount_before_retention(&mut self) {
+        let retained = self.lines.iter().any(|l| l.retention);
+        for a in &mut self.adjustments {
+            a.before_retention = retained && a.percent.is_some();
+        }
     }
 
     /// What its retention withholds (B151), in its currency: upfront, `withheld` of the work it certifies; on release,
@@ -1042,6 +1050,10 @@ pub struct InvoiceDoc {
     /// `ledger::role_code`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_account: Option<String>,
+    /// Set on issue of a credit note whose VAT is not 5% of its net to the fils: what it takes of the VAT left on the
+    /// invoices it credits (`credits::settle_vat`), so notes crediting an invoice in parts add up to its VAT.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credited_vat: Option<Decimal>,
 }
 
 /// The evidence of an export of goods (Executive Regulation Art. 30(1)-(5), as amended by Cabinet Decision 100/2024).
@@ -1222,6 +1234,26 @@ impl InvoiceDoc {
         self.input.retention_withheld(t) - released.sum::<Decimal>()
     }
 
+    /// The day `open`, what it still asks for at the end of `as_of`, fell due. Payments settle the invoice itself first
+    /// and then its releases of retention in date order, so once only released retention is open it is due from the
+    /// oldest release not settled yet (docs/SALES-ORDERS.md "Retention"), else on the invoice's due date.
+    pub fn due_on(&self, open: Decimal, as_of: Date) -> Option<Date> {
+        let due = self.input.due_date.as_deref().and_then(v::parse_date)?;
+        let mut releases: Vec<(Date, Decimal)> = self
+            .retention_events
+            .iter()
+            .filter(|e| e.kind == "release")
+            .filter_map(|e| Some((v::parse_date(&e.date).filter(|d| *d <= as_of)?, e.amount)))
+            .collect();
+        releases.sort();
+        let (mut left, mut from) = (open, due);
+        while left > Decimal::ZERO {
+            let Some((date, amount)) = releases.pop() else { return Some(due) };
+            (left, from) = (left - amount, date);
+        }
+        Some(from.max(due))
+    }
+
     /// Money returned from this invoice. Credit note refunds settle the credit note separately.
     pub fn overpayment_refunds(&self) -> impl Iterator<Item = &crate::payments::OnlineRefund> {
         self.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded")
@@ -1229,6 +1261,14 @@ impl InvoiceDoc {
 
     pub fn totals(&self) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
+        if let Some(vat) = self.credited_vat {
+            for b in t.breakdown.iter_mut().filter(|b| b.category == "S") {
+                b.tax = vat;
+            }
+            (t.tax_total, t.tax_inclusive) = (vat, t.tax_exclusive + vat);
+            t.tax_total_aed = round2(t.tax_total * self.fx());
+            t.tax_inclusive_aed = round2(t.tax_inclusive * self.fx());
+        }
         // A cheque return can reopen the debt after an excess receipt was paid back. Recompute
         // from the net receipts because compute_doc already clamped the original due to zero.
         t.paid -= self.overpayment_refunds().map(|r| r.amount).sum::<Decimal>();
@@ -1462,7 +1502,7 @@ impl Stored {
         self.issued()
             && self.kind == "invoice"
             && !t.due.is_zero()
-            && self.doc.input.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < today)
+            && self.doc.due_on(t.due, Date::MAX).is_some_and(|d| d < today)
     }
 
     pub fn to_json(&self, live_customer: Option<&Customer>) -> Value {
@@ -2020,6 +2060,9 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
             let extra = retention_lines(&input.lines, &r);
             input.lines.extend(extra);
         }
+    }
+    if !issued {
+        input.discount_before_retention();
     }
 }
 
@@ -2731,6 +2774,10 @@ async fn linked_original(
             note.original_issue_date = Some(o.doc.input.issue_date.clone());
             // An invoice in the books gives its value itself (`previous_aed` is for one issued elsewhere).
             note.previous_aed = None;
+            // A note takes its percentages of what its invoice took them of (`Adjustment::before_retention`).
+            if credit && o.doc.input.adjustments.iter().any(|a| a.percent.is_some() && !a.before_retention) {
+                input.adjustments.iter_mut().for_each(|a| a.before_retention = false);
+            }
             Ok(Some(o))
         }
         Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {
@@ -3029,6 +3076,7 @@ pub(crate) async fn issue_loaded(
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
     crate::sanctions::hold_customer(st, ctx, customer.id).await?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
+    s.doc.input.discount_before_retention(); // a draft saved before it was kept (a note: `linked_original`)
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
     // The accounts and dimensions it posts to, as they stand now: the document keeps them (B115, B116).
     line_accounts(st, ctx, &mut s.doc.input, &customer, false).await?;

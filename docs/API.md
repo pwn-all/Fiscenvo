@@ -948,7 +948,8 @@ attachments?, embed_pdf?, issue_date_reason?`.
   scope) or `requires_vat_registration` (a taxed one, seller not registered), `adjustments.N.exemption_code: required`,
   `adjustments.N.amount: out_of_range` (a discount taking its category below zero), `adjustments: invalid` (a
   margin-scheme invoice, an advance or a document deducting one). `on_behalf` (charges): collected for someone else,
-  booked to 2050. Quotes and sales orders drop them.
+  booked to 2050. A percentage is of its category's lines before the retention left off them (`before_retention`,
+  read-only). Quotes and sales orders drop them.
 - `attachments`: up to 5 file ids of Files embedded in the e-invoice (IBG-24), `embed_pdf` its own PDF too (both
   count, `422 attachments: too_long`); checked and frozen on issue (`embedded`): `422 attachments.N: invalid |
   file_type`, `attachments: too_large` (over 5 MB). `GET …/xml` then embeds them (`409 attachment_missing` when a
@@ -959,7 +960,8 @@ attachments?, embed_pdf?, issue_date_reason?`.
   then these in order. The credit must fit the remaining taxable amounts, VAT and returned quantities across
   all references (`409 credit_exceeds_original`); an invoice's limits include what its debit notes added, a fixed
   asset line comes back by value (not by quantity), and a note out of scope between VAT group members takes back the
-  original's value in whatever category it was issued. All references and applications must have the same principal. A write-off blocks a credit until reversed or recovered.
+  original's value in whatever category it was issued. The note that credits the rest of the taxable amount takes the VAT
+  left, up to 0.02 from 5% of its net (`credited_vat`, set on issue: [E-INVOICING.md](E-INVOICING.md#one-credit-note-for-several-invoices)). All references and applications must have the same principal. A write-off blocks a credit until reversed or recovered.
 - `issue_date_reason`: why an e-invoice is dated another day than it is issued (up to 500). From the company's
   mandatory e-invoicing go-live an e-invoice dated another day without it is `422 issue_date: must_be_today`
   ([E-INVOICING.md](E-INVOICING.md#issue-date)).

@@ -952,6 +952,44 @@ async fn progress_certificates_recover_the_advance_and_hold_retention_upfront() 
     assert_eq!(status, StatusCode::CONFLICT, "its own lines never change once billed");
 }
 
+/// A 50% advance with no recovery share on a contract of 100,000 with 10% retention: a certificate deducts the advance up
+/// to what it asks for now (40,000 less 4,000 held), and the next one what is left of it.
+#[tokio::test]
+async fn an_advance_is_deducted_after_the_retention() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let id = |v: &Value| v["invoice_id"].as_str().unwrap().to_string();
+    // Upfront: VAT is on all but the advance (4,000: 200 due now, 4,000 held). On release: nothing to bill now.
+    for (vat, [net, total, due]) in [("upfront", ["4000", "4200", "200"]), ("on_release", ["0", "0", "0"])] {
+        let body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+            "transaction_flags": "00000000", "retention": { "percent": "10", "vat": vat },
+            "lines": [{ "description": "Fit-out works", "item_type": "S", "quantity": "1", "unit_code": "LS",
+                        "unit_price": "100000", "tax_category": "S" }] });
+        let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+        let o = format!("{base}/sales-orders/{}", so["id"].as_str().unwrap());
+        b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+        let dep = id(&b.ok("POST", &format!("{o}/deposit"), Some(json!({ "percent": "50" }))).await);
+        b.ok("POST", &format!("{base}/invoices/{dep}/issue"), None).await;
+        let deducted = |inv: &Value| {
+            let lines = inv["lines"].as_array().unwrap();
+            dec(&lines.iter().find(|l| l["deposit_id"] == dep.as_str()).unwrap()["unit_price"])
+        };
+        let first = id(&b.ok("POST", &format!("{o}/invoice"), Some(json!({ "percent": "40" }))).await);
+        let first = b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+        let t = &first["totals"];
+        assert_eq!(deducted(&first), d("36000"), "{vat}");
+        assert_eq!((dec(&t["tax_exclusive"]), dec(&t["tax_inclusive"]), dec(&t["due"])), (d(net), d(total), d(due)));
+        assert_eq!(dec(&first["retention_totals"]["withheld"]), d("4000"), "{vat}");
+        let next = id(&b.ok("POST", &format!("{o}/invoice"), Some(json!({ "percent": "100" }))).await);
+        let next = b.ok("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+        assert_eq!(deducted(&next), d("14000"), "{vat}");
+    }
+}
+
 /// Retention left off the tax invoice (B151, VATGRE1): a certificate of AED 100,000 with 10% retention invoices
 /// 90,000 now (VAT 4,500) and books the whole 100,000 as revenue with 10,000 in 1105; the release is a tax invoice of
 /// its own for 10,000 with VAT 500 that clears 1105 without revenue again. Across both the VAT is on 100,000 once.

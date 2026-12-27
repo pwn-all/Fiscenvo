@@ -106,6 +106,12 @@ pub(crate) fn restored_values(doc: &InvoiceDoc) -> AppResult<()> {
     {
         return Err(AppError::field("credit_note.values", "invalid"));
     }
+    if let Some(vat) = doc.credited_vat {
+        let own = calc::compute_doc(&i.lines, &i.adjustments, &[], doc.fx()).tax_total;
+        if !i.credit() || !money(vat) || (vat - own).abs() > ROUNDING {
+            return Err(AppError::field("credited_vat", "invalid"));
+        }
+    }
     for (index, l) in i.lines.iter().enumerate() {
         if let Some(cost) = l.margin_cost
             && (!i.margin() || i.credit() || !money(cost) || cost > Decimal::from(1_000_000_000_000_000_000u64))
@@ -179,6 +185,48 @@ pub(crate) fn references(s: &Stored) -> Vec<Uuid> {
 
 type Balances = HashMap<Uuid, Balance>;
 
+/// How far a note's VAT may be from 5% of its net: the rounding PINT AE accepts (aligned-ibrp-s-09).
+const ROUNDING: Decimal = Decimal::from_parts(2, 0, 0, false, 2);
+
+/// The VAT a note takes of the VAT `left` on what it credits: its `own` 5%, unless the VAT then left would be more than
+/// a fils away from `after`, the 5% of the net it leaves. The note that leaves no net (`last`) takes all of it.
+fn vat_share(own: Decimal, left: Decimal, after: Decimal, last: bool) -> Decimal {
+    let fils = if last { Decimal::ZERO } else { Decimal::new(1, 2) };
+    let drift = left - own - after;
+    own + drift - drift.clamp(-fils.min(after), fils)
+}
+
+/// VAT is rounded per document (Executive Regulation Art. 61), so the notes of an invoice credited in parts can round to
+/// a fils more or less than its VAT: 21.00 with 1.05 credited as 10.50 + 0.53 twice. Each note takes what keeps the
+/// rest right (`vat_share`), and the last what is left. A note the buyer raised keeps the figures it was raised with.
+fn settle_vat(note: &mut Stored, balances: &Balances, debits: &Debits) {
+    note.doc.credited_vat = None;
+    let (t, fx) = (note.doc.totals(), note.doc.fx());
+    let net = t.breakdown.iter().find(|b| b.category == "S").map_or(Decimal::ZERO, |b| b.taxable);
+    if net <= Decimal::ZERO || note.doc.raised_by_buyer.is_some() {
+        return;
+    }
+    let mut ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
+    ids.sort();
+    ids.dedup();
+    let sales: Vec<&Balance> = ids.iter().filter_map(|id| balances.get(id)).collect();
+    if sales.iter().any(|b| b.fx != fx) {
+        return;
+    }
+    let left = |limit: Limit| -> Decimal {
+        sales.iter().filter_map(|b| b.available.get(&limit)).filter(|v| **v > Decimal::ZERO).sum()
+    };
+    let after = left(Limit::Net("S".into())) - net;
+    if after < Decimal::ZERO {
+        return; // refused by `allocate`
+    }
+    let due = round2(after * calc::charged_rate("S") / Decimal::ONE_HUNDRED);
+    let vat = round2(vat_share(t.tax_total, left(Limit::Tax), due, after.is_zero()));
+    if vat != t.tax_total && vat >= Decimal::ZERO && (vat - t.tax_total).abs() <= ROUNDING {
+        note.doc.credited_vat = Some(vat);
+    }
+}
+
 /// Take each category and each returned item in reference order, the original first. Amounts are
 /// in each original's currency except the AED VAT cap. Existing notes keep their effect even if
 /// an old over-credit exhausted one of the limits.
@@ -227,7 +275,15 @@ fn allocate(note: &Stored, balances: &mut Balances, debits: &Debits) -> bool {
         let applied: Decimal = note.doc.payments.iter().filter(|p| p.applied_with == Some(id)).map(|p| p.amount).sum();
         sale.unapplied += (gross - applied).max(Decimal::ZERO);
     }
-    request.available.values().all(|v| *v <= Decimal::ZERO)
+    // The document's VAT is the limit; its AED follows at the invoice's rate, a fils more or less by rounding. The VAT of
+    // a note the buyer raised is the buyer's, rounding included.
+    let buyer = note.doc.raised_by_buyer.is_some();
+    let standard = Limit::VatAed("S".into());
+    request.available.iter().all(|(k, v)| {
+        *v <= Decimal::ZERO
+            || (*k == standard && note.doc.fx() != Decimal::ONE)
+            || (buyer && *k == Limit::Tax && *v <= ROUNDING)
+    })
 }
 
 /// Rebuild from immutable issued documents. An application, refund or undo never frees a supply
@@ -447,6 +503,7 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
     }
     let debits = debit_notes(&docs);
     let mut balances = history(&docs, s.doc.input.customer_id, &debits);
+    settle_vat(s, &balances, &debits);
     let before: Vec<_> = ids.iter().map(|id| supply(&balances, id, &debits)).collect();
     if !allocate(s, &mut balances, &debits) {
         return Err(AppError::conflict(
@@ -493,4 +550,34 @@ pub(crate) async fn consideration(
         }
     }
     Ok(Consideration { open: (s.doc.totals().due - b.unapplied).max(Decimal::ZERO), gross, vat_aed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Units returned one at a time, for every price from 0.05 to 60.00: the notes add up to the sale's VAT, each within
+    /// the rounding an e-invoice may have.
+    #[test]
+    fn notes_for_parts_add_up_to_the_vat_of_the_sale() {
+        let five = |net: Decimal| round2(net * calc::charged_rate("S") / Decimal::ONE_HUNDRED);
+        for units in 2..=12i64 {
+            for price in (5..=6000).step_by(5).map(|c| Decimal::new(c, 2)) {
+                let mut net = price * Decimal::from(units);
+                let mut left = five(net);
+                while net > Decimal::ZERO {
+                    net -= price;
+                    let vat = vat_share(five(price), left, five(net), net.is_zero());
+                    assert!((vat - five(price)).abs() <= ROUNDING && vat >= Decimal::ZERO, "{units} x {price}: {vat}");
+                    left -= vat;
+                    assert!(left >= Decimal::ZERO, "{units} x {price}: {left} left");
+                }
+                assert!(left.is_zero(), "{units} x {price}: {left} left");
+            }
+        }
+        // The first of two keeps its own 0.53; the last takes the 0.52 left.
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        assert_eq!(vat_share(d("0.53"), d("1.05"), d("0.53"), false), d("0.53"));
+        assert_eq!(vat_share(d("0.53"), d("0.52"), d("0"), true), d("0.52"));
+    }
 }

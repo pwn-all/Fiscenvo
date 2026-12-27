@@ -1016,6 +1016,173 @@ async fn reopening_checks_only_the_unbilled_order_commitment() {
     assert_eq!(over["credit_check"]["outcome"], "overridden");
 }
 
+/// An order invoiced in full holds no credit any more, even when all of it came back and was credited.
+#[tokio::test]
+async fn a_credited_order_is_not_on_order_again() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("returned").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
+        .await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"5000"})).await;
+    let o = ceo.ok("POST",&format!("{base}/sales-orders"),Some(json!({"customer_id":c,"issue_date":day(0),"currency":"AED","payment_means":"30","transaction_flags":"00000000",
+        "lines":[{"description":"Works","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"4000","tax_category":"S"}]}))).await;
+    let order = format!("{base}/sales-orders/{}", o["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({"status":"confirmed"}))).await;
+    let credit = async |u: &mut Browser| u.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"].clone();
+    assert_eq!(dec(&credit(&mut ceo).await["orders"]), dec(&json!("4200")));
+    let inv = ceo.ok("POST", &format!("{order}/invoice"), Some(json!({"percent":"100"}))).await;
+    let inv = format!("{base}/invoices/{}", inv["invoice_id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{inv}/issue"), None).await;
+    let note = ceo.ok("POST", &format!("{inv}/credit-note"), None).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", note["id"].as_str().unwrap()), None).await;
+    let now = credit(&mut ceo).await;
+    assert_eq!((dec(&now["owed"]), dec(&now["orders"])), (dec(&json!("0")), dec(&json!("0"))), "{now}");
+    // 1,050 against 5,000.
+    invoice(&mut ceo, &base, &c, &day(0), &day(30), "1000", false).await;
+}
+
+/// A customer's link shows the document and none of what the company keeps about the customer; a link made before that is
+/// cleaned once, under the same key. A credit note is announced as one: nothing to pay.
+#[tokio::test]
+async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
+    let Some((app, db, inbox, mut ceo, base, run)) = company("links").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
+    let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
+    set_customer(
+        &mut ceo,
+        &base,
+        &c,
+        json!({ "credit_limit": "1000", "dunning_pause": { "until": day(30), "reason": "Disputed delivery" } }),
+    )
+    .await;
+    let inv = draft(&mut ceo, &base, &c, "1000").await;
+    let path = format!("{base}/invoices/{inv}");
+    let reason = json!({ "credit_override_reason": "Close to insolvency" });
+    let issued = ceo.ok("POST", &format!("{path}/issue"), Some(reason)).await;
+    assert_eq!(issued["credit_check"]["outcome"], "overridden");
+    let link = ceo.ok("POST", &format!("{path}/share"), None).await;
+    let url = link["url"].as_str().unwrap().to_string();
+    let clean = |snap: &Value| {
+        let text = snap.to_string();
+        for leak in ["credit_check", "credit_limit", "insolvency", "Disputed", "dunning_pause"] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+        assert_eq!(snap["doc"]["customer"]["legal_name"], "Oasis LLC");
+        assert_eq!(snap["doc"]["totals"]["tax_inclusive"], "1050.00");
+    };
+    let mut snap = open_link(&app, &url).await.1.unwrap();
+    clean(&snap);
+
+    // As an earlier version made it: the whole document in the snapshot.
+    snap["doc"]["credit_check"] = issued["credit_check"].clone();
+    snap["doc"]["customer"]["credit_limit"] = json!("1000");
+    {
+        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        let id = link["id"].as_str().unwrap();
+        let key = crypto::b64u_decode(url.split_once('#').unwrap().1).unwrap();
+        let nonce = crypto::random_bytes::<12>();
+        let mut blob = snap.to_string().into_bytes();
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(format!("share:{id}").as_bytes()),
+                &mut blob,
+            )
+            .unwrap();
+        sqlx::query("UPDATE shares SET nonce = $2, blob = $3, trim_snapshot = true WHERE id = $1::uuid")
+            .bind(id)
+            .bind(nonce.as_slice())
+            .bind(blob)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    assert!(open_link(&app, &url).await.1.unwrap().to_string().contains("insolvency"));
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    clean(&open_link(&app, &url).await.1.unwrap());
+
+    ceo.ok("POST", &format!("{path}/payments"), Some(json!({ "date": day(0), "amount": "1050", "method": "30" })))
+        .await;
+    let note = ceo.ok("POST", &format!("{path}/credit-note"), None).await;
+    let note = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+    let number = ceo.ok("POST", &format!("{note}/issue"), None).await["number"].as_str().unwrap().to_string();
+    let sent = ceo.ok("POST", &format!("{note}/email"), Some(json!({ "language": "en" }))).await;
+    assert!(sent["subject"].as_str().unwrap().starts_with(&format!("Credit note {number} from")), "{sent}");
+    let (text, _) = wait_mail(&inbox, &format!("credit note {number} for AED 1,050.00")).await;
+    assert!(!text.contains("sent you invoice") && !text.contains("due on") && !text.contains("Balance due"), "{text}");
+    let wa = ceo.ok("POST", &format!("{note}/whatsapp"), None).await;
+    assert_eq!((wa["kind"].as_str(), wa["amount"].as_str()), (Some("credit_note"), Some("1050.00")));
+    let wa = ceo.ok("POST", &format!("{path}/whatsapp"), None).await;
+    assert_eq!((wa["kind"].as_str(), wa["amount"].as_str()), (Some("invoice"), Some("0.00")));
+}
+
+/// Retention released a year after an invoice that was paid on time is due on the day of the release: not late in the
+/// ageing, no reminder and no credit hold.
+#[tokio::test]
+async fn released_retention_is_not_late_on_its_release() {
+    let Some((_app, _db, _inbox, mut ceo, base, run)) = company("release").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
+    let body = json!({ "kind": "invoice", "customer_id": c, "issue_date": day(-365), "due_date": day(-335), "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
+        "lines": [{ "description": "Works", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100000", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/invoices/{inv}");
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    let pay = json!({ "date": day(-339), "amount": "95000", "method": "30" });
+    ceo.ok("POST", &format!("{path}/payments"), Some(pay)).await;
+    let levels = json!([{ "days": 7 }, { "days": 30, "hold": true }]);
+    ceo.ok(
+        "PUT",
+        &format!("{base}/sales/settings"),
+        Some(json!({ "reminders": { "enabled": true, "levels": levels } })),
+    )
+    .await;
+    let released = ceo.ok("POST", &format!("{path}/retention/release"), None).await;
+    assert_eq!(released["totals"]["due"], "10000.00");
+    let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    assert_eq!((list[0]["due"].as_str(), list[0]["overdue"].as_bool()), (Some("10000.00"), Some(false)), "{list}");
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables"), None).await;
+    let totals: Vec<_> = aged["totals"].as_array().unwrap().iter().map(dec).collect();
+    assert_eq!(totals, ["10000", "0", "0", "0", "0"].map(|x| dec(&json!(x))), "{aged}");
+    let ran = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(ran["sales"]["reminders"]["sent"], 0, "{ran}");
+    assert_ne!(ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit_hold"], true);
+}
+
+/// A monthly schedule of summary tax invoices: each covers the calendar month of its run (Executive Regulation Art.
+/// 59(6)), whatever period the template was saved with.
+#[tokio::test]
+async fn a_recurring_summary_invoice_covers_the_month_of_each_run() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("summary").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let start = today() - Duration::days(40); // this run and the next month's are due, a third is not
+    let template = json!({ "kind": "invoice", "customer_id": c, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00010000", "period_start": day(-40), "period_end": day(-40),
+        "lines": [{ "description": "Deliveries of the month", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let schedule =
+        json!({ "template": template, "frequency": "monthly", "start_date": start.to_string(), "auto_issue": true });
+    let id = ceo.ok("POST", &format!("{base}/recurring"), Some(schedule)).await["id"].as_str().unwrap().to_string();
+    let ran = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(ran["sales"]["recurring"]["issued"], 2, "{ran}");
+    let detail = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
+    assert_eq!((detail["paused"].as_bool(), &detail["last_error"]), (Some(false), &Value::Null));
+    let history = detail["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    for run in history {
+        let day = fiscenvo::validate::parse_date(run["run_date"].as_str().unwrap()).unwrap();
+        let (first, last) = fiscenvo::payroll::month_bounds(day);
+        let inv = ceo.ok("GET", &format!("{base}/invoices/{}", run["invoice_id"].as_str().unwrap()), None).await;
+        assert_eq!(
+            (inv["status"].as_str(), inv["period_start"].as_str(), inv["period_end"].as_str()),
+            (Some("issued"), Some(first.to_string().as_str()), Some(last.to_string().as_str()))
+        );
+    }
+}
+
 /// B073 and B074: credit limits and holds on invoices and sales orders (warn, block, override, two at once), the
 /// recurring invoice they hold back; dunning levels before and after the due date, one letter per customer with the
 /// statement, pauses, escalation to a hold, overlapping runs.

@@ -1049,10 +1049,7 @@ async fn set_status(
                         && s.imported.is_none()
                         && s.overdue(&t, today)
                         && s.doc
-                            .input
-                            .due_date
-                            .as_deref()
-                            .and_then(v::parse_date)
+                            .due_on(t.due, time::Date::MAX)
                             .is_some_and(|d| (today - d).whole_days() >= i64::from(days))
                 })
                 .filter_map(|s| s.doc.input.customer_id.map(|c| (c, None)))
@@ -2287,7 +2284,8 @@ async fn facts(
         }
         let t = s.doc.totals();
         open.push(json!({
-            "number": s.number, "issue_date": s.doc.input.issue_date, "due_date": s.doc.input.due_date,
+            "number": s.number, "issue_date": s.doc.input.issue_date,
+            "due_date": s.doc.due_on(t.due, time::Date::MAX).map(|d| d.to_string()),
             "currency": s.doc.input.currency, "amount_due": t.due.to_string(), "overdue": s.overdue(&t, today),
             "payment_link": s.doc.online_payment.as_ref().filter(|p| p.active).map(|p| p.url.clone()),
         }));
