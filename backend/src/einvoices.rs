@@ -1175,6 +1175,9 @@ async fn receive(
     if ids.is_empty() {
         tracing::info!("{provider} webhook for company {company}: no document of this company");
     }
+    if crate::registry::paused(&st.db, company).await? {
+        return Ok(StatusCode::ACCEPTED); // marked above: asked once the company's automatic work is resumed
+    }
     for id in ids {
         tokio::spawn(apply_hook(st.clone(), provider, company, id, ev.document.clone()));
     }

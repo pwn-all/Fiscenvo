@@ -912,7 +912,8 @@ struct InterviewIn {
 /// Emails of members of the company among `users`.
 async fn member_emails(st: &AppState, ctx: &CompanyCtx, users: &[Uuid]) -> AppResult<Vec<(Uuid, String)>> {
     Ok(sqlx::query_as(
-        "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND u.id = ANY($2)",
+        "SELECT u.id, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) AND u.id = ANY($2)",
     )
     .bind(ctx.id)
     .bind(users)

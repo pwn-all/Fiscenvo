@@ -43,6 +43,8 @@ struct Fake {
     paid: AtomicBool,
     /// Every link reports `authorized` (until captured) instead of `pending`.
     authorized: AtomicBool,
+    /// How often a link's status was asked.
+    reads: AtomicUsize,
     /// What `payment_capture` sent, per capture.
     captures: Mutex<Vec<Value>>,
     /// The date `payment_status` reports (2026-12-05 when empty).
@@ -90,6 +92,7 @@ async fn fake() -> (std::net::SocketAddr, Arc<Fake>) {
             get(move |Path(id): Path<String>| {
                 let f = c.clone();
                 async move {
+                    f.reads.fetch_add(1, Ordering::SeqCst);
                     let link = f.links.lock().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_default();
                     let captured = f.captures.lock().unwrap().iter().any(|c| c["reference"] == format!("PAY-{id}"));
                     let status = if f.paid.load(Ordering::SeqCst) || captured {
@@ -1716,6 +1719,84 @@ async fn replaying_external_orders_refunds_and_tasks_reuses_the_record() {
     let (_, denied) = w.results(&mut owner, &id, false).await;
     assert_eq!(denied[0]["error"], "permission_denied");
     assert_eq!(denied[2]["error"], "permission_denied");
+}
+
+/// A restored company may be a copy of one still in use: opening it captures no authorised payment, asks about no refund
+/// and runs no plugin's schedule, until its automatic work is resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_company_asks_its_payment_provider_nothing_until_it_is_resumed() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let grants = ["ui.extend", "payments.provider", "payments.refund", "net:pay.probe.test", "jobs.background"];
+    let id = w.install(&probe("1.0.0", &grants[1..]), PROBE, &TRUSTED, &grants).await;
+    w.script(&id, json!([])).await;
+    let customer = w.customer().await;
+    // One invoice paid, with a refund of 400 its provider has not confirmed; one paid by nobody yet.
+    let paid = w.invoice(&customer).await;
+    let at = |id: &str| format!("{}/invoices/{id}", w.base);
+    let (paid, provider) = (at(&paid), json!({ "provider": id }));
+    w.owner.ok("POST", &format!("{paid}/payment-link"), Some(provider.clone())).await;
+    w.fake.paid.store(true, Ordering::SeqCst);
+    let receipt = w.owner.ok("GET", &paid, None).await["payments"][0]["id"].clone();
+    w.fake.paid.store(false, Ordering::SeqCst);
+    let note = w.owner.ok("POST", &format!("{paid}/credit-note"), None).await["id"].as_str().unwrap().to_string();
+    w.owner.ok("POST", &format!("{}/invoices/{note}/issue", w.base), None).await;
+    *w.fake.refund.lock().unwrap() = "pending".into();
+    let refund = json!({ "payment_id": receipt, "amount": "400" });
+    w.owner.ok("POST", &format!("{}/invoices/{note}/refunds", w.base), Some(refund)).await;
+    let open = w.invoice(&customer).await;
+    w.owner.ok("POST", &format!("{}/invoices/{open}/payment-link", w.base), Some(provider)).await;
+
+    let copy = w.owner.ok("POST", "/api/companies", Some(json!({"profile":profile()}))).await;
+    let cid: Uuid = copy["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    common::backup_into(&mut w.owner, &w.base, &base, PW).await;
+    // The plugin's background work is granted again, and its schedule is due.
+    let install: Uuid = sqlx::query_scalar("SELECT id FROM plugin_installs WHERE company_id = $1")
+        .bind(cid)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    w.owner.ok("PUT", &format!("{base}/plugins/{install}/permissions"), Some(json!({ "granted": grants }))).await;
+    sqlx::query("UPDATE plugin_jobs SET run_at = now() WHERE install_id = $1")
+        .bind(install)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    // The customer's bank has authorised the open invoice's 1,050.
+    w.fake.authorized.store(true, Ordering::SeqCst);
+    *w.fake.refund.lock().unwrap() = "refunded".into();
+    let rows = w.owner.ok("GET", &format!("{base}/invoices"), None).await;
+    let of = |kind: &str, status: &str| {
+        let found = rows.as_array().unwrap().iter().find(|r| r["kind"] == kind && r["payment_status"] == status);
+        format!(
+            "{base}/invoices/{}",
+            found.unwrap_or_else(|| panic!("no {status} {kind}: {rows}"))["id"].as_str().unwrap()
+        )
+    };
+    let (open, note) = (of("invoice", "unpaid"), of("credit_note", "unpaid"));
+    let asked = |w: &World| {
+        let (captures, refunds) = (w.fake.captures.lock().unwrap().len(), w.fake.refunds.lock().unwrap().len());
+        (w.fake.reads.load(Ordering::SeqCst), captures, refunds)
+    };
+    let before = asked(&w);
+    assert_eq!((before.1, before.2), (0, 1), "the refund asked for in the first company");
+    let sync = w.owner.ok("POST", &format!("{base}/payments/sync"), None).await;
+    assert_eq!(sync, json!({ "recorded": 0, "skipped": "restored" }));
+    assert!(w.owner.ok("GET", &open, None).await["payments"].as_array().unwrap().is_empty());
+    assert_eq!(w.owner.ok("GET", &note, None).await["online_refunds"][0]["status"], "pending");
+    assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 0, "its schedule waits");
+    assert_eq!(asked(&w), before);
+
+    w.owner.ok("POST", &format!("{base}/automation/resume"), None).await;
+    assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 1);
+    let now = w.owner.ok("GET", &open, None).await;
+    assert_eq!(
+        (now["payment_status"].as_str(), now["payments"][0]["amount"].as_str()),
+        (Some("paid"), Some("1050.00"))
+    );
+    assert_eq!(w.owner.ok("GET", &note, None).await["online_refunds"][0]["status"], "refunded");
+    let after = asked(&w);
+    assert_eq!((after.1, after.2), (1, 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -311,7 +311,8 @@ async fn audience(
 ) -> AppResult<Vec<(Uuid, String)>> {
     let rows = sqlx::query(
         "SELECT m.user_id, m.role, m.access::text AS access, u.email, u.name FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.user_id = ANY($2) AND m.wrapped_dek IS NOT NULL",
+         WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) AND m.user_id = ANY($2) AND m.wrapped_dek IS NOT NULL",
     )
     .bind(company)
     .bind(ids)

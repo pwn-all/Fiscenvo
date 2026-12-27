@@ -29,6 +29,7 @@ use crate::access::Area;
 use crate::agent::ChatAction;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
+use crate::filings::CtCalendar;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, crypto, rfc3339};
@@ -218,8 +219,9 @@ async fn load_from(
 // Folder tree, access and retention
 // ---------------------------------------------------------------------------
 
-/// The company's folders. Live folders only, unless loaded for the trash.
-pub struct Tree(HashMap<Uuid, Folder>);
+/// The company's folders, and its Corporate Tax calendar for what the tax archive keeps. Live folders only, unless
+/// loaded for the trash.
+pub struct Tree(HashMap<Uuid, Folder>, CtCalendar);
 
 /// Whether this member reaches an area: their role's own level (an accountant never sees payroll) and their
 /// restrictions (`CompanyCtx::reaches` checks the restrictions only).
@@ -256,20 +258,23 @@ impl Tree {
 
     async fn read(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
         let rows = sqlx::query(
-            "SELECT id, parent_id, data, deleted_at IS NOT NULL AS deleted FROM file_folders \
-             WHERE company_id = $1 AND ($2 OR deleted_at IS NULL)",
+            "SELECT f.id, f.parent_id, f.data, f.deleted_at IS NOT NULL AS deleted, c.ct_year_end_month, \
+                    c.ct_first_period_start, c.ct_first_period_end, c.ct_transitions \
+             FROM file_folders f JOIN companies c ON c.id = f.company_id \
+             WHERE f.company_id = $1 AND ($2 OR f.deleted_at IS NULL)",
         )
         .bind(ctx.id)
         .bind(with_deleted)
         .fetch_all(db)
         .await?;
         let mut map = HashMap::new();
+        let calendar = rows.first().map_or(Ok((12, None, Vec::new())), crate::filings::ct_calendar)?;
         for r in rows {
             let id: Uuid = r.get("id");
             let data = open_doc(&ctx.dek, "file_folders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
             map.insert(id, Folder { id, parent_id: r.get("parent_id"), data, deleted: r.get("deleted") });
         }
-        Ok(Tree(map))
+        Ok(Tree(map, calendar))
     }
 
     /// The folder and its ancestors, nearest first; `None` when a folder of the chain is missing (deleted) or
@@ -346,8 +351,12 @@ pub(crate) async fn hold_folder(
         .is_some())
 }
 
+/// The tax archive also keeps what supports a Corporate Tax return as long as the law does, which a Tax Period that is
+/// not the calendar year ends later than the folder's full calendar years.
 fn file_keep(tree: &Tree, f: &Stored, folder: Option<Uuid>) -> Option<Date> {
-    tree.retention(folder).map(|y| keep_until(f.evidence_date, y))
+    let years = tree.retention(folder).map(|y| keep_until(f.evidence_date, y));
+    let archive = tree.chain(folder).is_some_and(|c| c.iter().any(|f| f.data.managed_archive));
+    years.max(archive.then(|| crate::filings::ct_records_until(&tree.1, f.evidence_date)))
 }
 
 fn retained(until: Date) -> AppError {
@@ -683,19 +692,23 @@ pub(crate) async fn linked_names(st: &AppState, ctx: &CompanyCtx, kind: &str) ->
 }
 
 /// Adds a link to a file inside a transaction (an expense made from the file, `documents::convert`). A file
-/// deleted meanwhile is left alone.
+/// deleted meanwhile is left alone. The limit counts the links it has now, under its lock.
 pub async fn add_link_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, file: Uuid, link: RecordLink) -> AppResult<()> {
-    let Some(data): Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT data FROM files WHERE id = $1 AND company_id = $2 FOR UPDATE")
-            .bind(file)
-            .bind(ctx.id)
-            .fetch_optional(&mut *tx)
-            .await?
+    let Some(data): Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM files WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(file)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
     else {
         return Ok(());
     };
     let mut d: FileData = open_doc(&ctx.dek, "files", file, &data)?;
     if !d.links.iter().any(|l| l.kind == link.kind && l.id == link.id) {
+        if d.links.len() >= MAX_LINKS {
+            return Err(AppError::field("links", "too_long"));
+        }
         d.links.push(link);
         sqlx::query("UPDATE files SET data = $2, updated_at = now() WHERE id = $1")
             .bind(file)
@@ -1680,13 +1693,15 @@ pub fn trash_label(
 }
 
 /// A template may reuse a folder from an earlier copy. Check every new path, including
-/// such a parent and its ancestors, before committing the copied tree.
-pub(crate) async fn check_folder_copy(
+/// such a parent and its ancestors, before committing the copied tree. What was put below a
+/// folder closed to this member here stays out, as he could not make it there himself.
+pub(crate) async fn finish_folder_copy(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     created: &[Uuid],
 ) -> AppResult<()> {
-    let tree = Tree::read(tx, ctx, true).await?;
+    let tree = Tree::read(&mut *tx, ctx, true).await?;
+    let mut closed = Vec::new();
     for &id in created {
         let chain = tree
             .chain(Some(id))
@@ -1695,7 +1710,15 @@ pub(crate) async fn check_folder_copy(
         if chain.iter().any(|f| f.deleted) {
             return Err(AppError::conflict("folder_in_trash", "Restore the destination folder first"));
         }
+        if !chain[1..].iter().all(|f| allowed(ctx, &f.data, true)) {
+            closed.push(id);
+        }
     }
+    sqlx::query("DELETE FROM file_folders WHERE company_id = $1 AND id = ANY($2)")
+        .bind(ctx.id)
+        .bind(&closed)
+        .execute(tx)
+        .await?;
     Ok(())
 }
 
@@ -1896,9 +1919,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let links = resolve(st, ctx, &wanted, &f.data.links).await?;
                 let asked = wanted.last().expect("just added");
                 let added = links.into_iter().find(|l| l.kind == asked.kind && Some(l.id) == asked.id);
-                // Added to the file as it is now, under its lock: a colleague's edit meanwhile is kept.
+                // Added to the file as it is now, under its lock: a colleague's edit meanwhile is kept, and one moved
+                // out of this member's reach or deleted meanwhile is left alone.
                 if let Some(link) = added.clone() {
                     let mut tx = ctx.begin(&st.db).await?;
+                    let tree = Tree::locked(&mut tx, ctx, false).await?;
+                    load_from(&mut *tx, ctx, &tree, file, true).await?;
                     add_link_in(&mut tx, ctx, file, link).await?;
                     tx.commit().await?;
                 }
@@ -1917,7 +1943,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Some(email) => Some(
                         sqlx::query_scalar::<_, Uuid>(
                             "SELECT u.id FROM users u JOIN memberships m ON m.user_id = u.id \
-                             WHERE m.company_id = $1 AND lower(u.email) = lower($2)",
+                             WHERE m.company_id = $1 \
+                             AND (m.valid_until IS NULL OR m.valid_until > now()) AND lower(u.email) = lower($2)",
                         )
                         .bind(ctx.id)
                         .bind(&email)
@@ -2021,6 +2048,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     for (company, docs) in due {
         let to: Vec<String> = sqlx::query_scalar(
             "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.valid_until IS NULL OR m.valid_until > now()) \
              AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'files' IS DISTINCT FROM 'none')",
         )
         .bind(company)
@@ -2085,12 +2113,15 @@ mod tests {
     fn retention_is_the_longest_up_the_tree_and_cycles_end() {
         let five = FolderData { retention_years: Some(5), ..Default::default() };
         let fifteen = FolderData { retention_years: Some(15), ..Default::default() };
-        let tree = Tree(HashMap::from([
-            folder(1, None, fifteen),
-            folder(2, Some(1), five),
-            folder(3, Some(4), FolderData::default()),
-            folder(4, Some(3), FolderData::default()),
-        ]));
+        let tree = Tree(
+            HashMap::from([
+                folder(1, None, fifteen),
+                folder(2, Some(1), five),
+                folder(3, Some(4), FolderData::default()),
+                folder(4, Some(3), FolderData::default()),
+            ]),
+            (12, None, Vec::new()),
+        );
         assert_eq!(tree.retention(Some(Uuid::from_u128(2))), Some(15));
         assert_eq!(tree.retention(None), None);
         assert!(tree.chain(Some(Uuid::from_u128(3))).is_none(), "a cycle is cut off");

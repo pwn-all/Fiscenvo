@@ -606,6 +606,7 @@ async fn remove_link(
 /// `force = true` (before a new link is offered) also fails, after recording what it found, while an
 /// earlier link could not be checked, so the amount due is never taken from an inconclusive check. An
 /// active Stripe link that cannot be read fails it either way, also after recording what the others found.
+/// A visit (`force = false`) asks and captures nothing while the company's automatic work is paused.
 pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bool) -> AppResult<usize> {
     let before = (s.doc.online_payment.clone(), s.doc.payments.len());
     let Some(link) = s.doc.online_payment.as_mut() else { return Ok(0) };
@@ -627,7 +628,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         .as_deref()
         .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
         .is_some_and(|t| (OffsetDateTime::now_utc() - t).whole_seconds() < 60);
-    if recent && !force {
+    if !force && (recent || crate::registry::paused(&st.db, ctx.id).await?) {
         return Ok(0);
     }
     // Paid (or authorised) receipts, from Stripe or a plugin.
@@ -1079,7 +1080,11 @@ pub fn ensure_refunds_covered(s: &Stored) -> AppResult<()> {
     Ok(())
 }
 
+/// Asked by the dashboard and the invoice list on every visit, so it is automatic work.
 async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    if crate::registry::paused(&st.db, ctx.id).await? {
+        return Ok(Json(json!({ "recorded": 0, "skipped": "restored" })));
+    }
     let mut recorded = 0;
     for mut s in invoices::load_all(&st, &ctx).await? {
         if s.doc.online_payment.as_ref().is_some_and(|o| o.active || !o.retired.is_empty()) {
@@ -1731,10 +1736,11 @@ async fn balance_sync(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 }
 
 /// Asks the providers again about the invoice's pending refunds (each at most once a minute) and stores
-/// their answers. Returns the invoice's refunds as stored now, and whether any changed.
+/// their answers, except while the company's automatic work is paused. Returns the invoice's refunds as stored now,
+/// and whether any changed.
 pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppResult<(Vec<OnlineRefund>, bool)> {
     let before = invoices::load(st, ctx, inv_id).await?.doc.online_refunds;
-    if !before.iter().any(|r| r.status == "pending") {
+    if !before.iter().any(|r| r.status == "pending") || crate::registry::paused(&st.db, ctx.id).await? {
         return Ok((before, false));
     }
     let sync = async {

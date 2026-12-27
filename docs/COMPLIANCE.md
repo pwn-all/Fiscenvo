@@ -364,7 +364,7 @@ reads each company with that membership's key; status changes use the existing t
 key, and audits both. Account codes and custom fields the target already has are skipped. Copied automation rules
 arrive switched off (their emails, webhooks and assignees were the template's) and keep filters that name the
 template's records. New copies identify rules, folders, custom reports and packs by source record and destination company.
-Repeating a copy preserves edits. Older copies lack this identity and may need manual cleanup.
+Repeating a copy preserves edits, and adds nothing below a folder closed to the member there. Older copies lack this identity and may need manual cleanup.
 
 ### AML
 
@@ -415,8 +415,12 @@ Members restricted from the AML area get `403`.
 `name` and `dob` columns; an unpacked part over 64 MB is refused) with a version label. The rows are stored on the
 server, but only the company that loaded a list screens with it: another company's upload never screens or holds this
 company's contacts, and two companies may give their lists the same label. Loading a list turns screening on and screens
-every customer and supplier again; a contact is also screened when it is created or edited. The same list can be loaded
-again, for example when screening was interrupted: a decision stays while the contact and the listed person are the same.
+every customer and supplier again. A contact is also screened whenever it is written, in the same transaction, so none is
+stored without its hold: created or edited, brought in by an import (a spreadsheet, a CRM, another accounting app, open
+items) or taken out of the trash. Screening after a list was loaded that is interrupted (`screening_settings.screened`)
+is finished at the next visit, and before the next invoice, payment, direct debit or supplier batch a hold would stop. A
+list loaded meanwhile takes over: the earlier one's screening stops. The same list can be loaded again: a decision stays
+while the contact and the listed person are the same.
 A company restored from a backup keeps its matches and decisions, which hold on their own, but not the list: load it
 again to screen new contacts (`GET /screening/lists` answers `loaded: false` until then). A match restored without its
 list goes only when its unchanged contact matches nobody on the new one, or when an admin decides.
@@ -467,7 +471,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | GET | `/screening/lists` | – | `{enabled, version, loaded}`: `loaded: false` with `enabled: true` in a company restored without its list |
-| POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: load the list again |
+| POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: the next visit finishes it |
 | GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |
 | PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
 | GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |

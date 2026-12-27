@@ -1364,7 +1364,8 @@ matter is pending. Clear it only after confirming that the hold has been lifted.
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
-supplier in a payment batch. The same list can be loaded again if screening was interrupted. A company restored from a
+supplier in a payment batch. Imported contacts are screened like those you type in, and a screening that was
+interrupted finishes on its own at your next visit. A company restored from a
 backup keeps its matches, but asks you to load the list again before it screens anyone new. A new name or date of birth on a cleared contact asks the admin again; editing a
 contact never lifts a hold.
 
@@ -3193,7 +3194,8 @@ Open **Settings → Import / Export**.
 3. **Save the backup password** shown on the screen (copy it to a password manager). It is shown once and
    is not kept anywhere: without it nobody can open or restore the backup.
 4. When the backup is ready, download **every part**. Each part is deleted from the server once
-   downloaded; parts not downloaded are deleted after an hour.
+   your browser has all of it; if a download breaks off, download that part again. Parts not downloaded are deleted
+   after an hour.
 
 The parts are named `<company>-<date>-part-01-of-03.zip` and open in 7-Zip, WinZip or Keka with the
 backup password (AES-256). Inside are a `manifest.json` (contents, sizes, checksums), one JSON Lines
@@ -3243,7 +3245,8 @@ after the restored documents. Afterwards enter the passwords of connected servic
 invite the members.
 
 **Automatic work starts paused** in the restored company: recurring invoices, payment reminders, statements,
-rules, report packs and bank updates wait, so that your customers never hear from two copies of one company. If
+rules, report packs, outreach campaigns and bank updates wait, and online payments and refunds are not checked, so that
+your customers never hear from two copies of one company. If
 this is now the company you work in, choose **Resume automatic work** in the notice at the top (owner or admin
 with the settings area). If you restored only to check the backup, leave it paused. If you screen against a
 sanctions list, load it again in **Settings → Compliance**; earlier matches keep holding meanwhile.
@@ -3400,7 +3403,8 @@ expenses, employees, projects, deals and contracts, which show the file on that 
 - **Keep files for**: an owner or admin sets 5, 7, 10 or 15 years (12.1). A file cannot be deleted, or
   moved to a folder that keeps it for less time, through the end of the UAE calendar year of its
   newest version plus those years. A signed copy also counts. The law counts from the end of the tax
-  period. If your period ends later, choose a longer retention. Only an owner can shorten the period.
+  period. If your period ends later, choose a longer retention. The tax archive keeps its files at least seven years
+  after their Corporate Tax period ends, whatever month that is. Only an owner can shorten the period.
 - **Share by link**: with an expiry, an optional password and a download count; revoke it any time. Only
   members who can change the file or folder see and copy its links. Moving a file or folder to the trash
   revokes its links. A folder link leaves out files linked to an employee or an applicant: share those one by one.

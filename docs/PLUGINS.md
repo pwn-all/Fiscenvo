@@ -242,7 +242,8 @@ template grants one named site) or private network access, and acting as a membe
   ends when that member leaves the company. Revoking all three, the kill switch or uninstalling deletes
   that grant and rotates the company key; a replaced `PLUGIN_KEY` revokes every grant at start-up (the key
   rotates at the next owner or admin visit). Jobs run every few seconds on every instance and during
-  `automation/run`; an event or webhook job is tried three times. Events carry identifiers only (the thin
+  `automation/run`, and wait while a restored company's automatic work is paused ([BACKUP.md](BACKUP.md)); an event or
+  webhook job is tried three times. Events carry identifiers only (the thin
   webhook payload), and only for records the plugin may read; a received webhook body is stored encrypted
   under `PLUGIN_KEY` and deleted once handled.
 

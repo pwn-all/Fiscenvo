@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use common::{Browser, fake_smtp, test_config, verify_email};
 use fiscenvo::{AppState, app, crypto};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PW: &str = "correct horse battery staple";
@@ -134,13 +134,11 @@ async fn key_changes_that_race() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("account_changed")), "{err}");
 }
 
-/// A sanctions list screened over the contacts while the company key rotates: no hit is written with the old key, so
-/// every hit opens, the next rotation works, and the same list loaded again screens whoever was not reached.
-#[tokio::test]
-async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
+/// A company and the list upload of `label` naming only `<first> Petrov`.
+async fn screening_company() -> Option<(sqlx::PgPool, Browser, String, impl Fn(&str, &str) -> Value)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
-        return;
+        return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
@@ -152,14 +150,28 @@ async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
                           "legal_id_authority": "DET", "vat_registered": false, "address": address });
     let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let list = |label: &str, first: &str| {
+        let xml = format!(
+            "<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>{first}</FIRST_NAME><SECOND_NAME>Petrov</SECOND_NAME></INDIVIDUAL></CONSOLIDATED_LIST>"
+        );
+        let file = format!("data:application/xml;base64,{}", data_encoding::BASE64.encode(xml.as_bytes()));
+        json!({ "version": label, "filename": "un.xml", "file": file })
+    };
+    Some((db, ceo, base, list))
+}
+
+/// A sanctions list screened over the contacts while the company key rotates: no hit is written with the old key, so
+/// every hit opens, the next rotation works, and the same list loaded again screens whoever was not reached.
+#[tokio::test]
+async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
     const CONTACTS: usize = 5;
     for _ in 0..CONTACTS {
         let c = json!({ "kind": "individual", "name": "Ivan Petrov", "address": address });
         ceo.ok("POST", &format!("{base}/customers"), Some(c)).await;
     }
-    let xml = "<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>Ivan</FIRST_NAME><SECOND_NAME>Petrov</SECOND_NAME></INDIVIDUAL></CONSOLIDATED_LIST>";
-    let file = format!("data:application/xml;base64,{}", data_encoding::BASE64.encode(xml.as_bytes()));
-    let list = json!({ "version": "2026-12-20", "filename": "un.xml", "file": file });
+    let list = list("2026-12-20", "Ivan");
 
     // The first hit waits to be written while an owner rotates the key.
     let mut hold = db.begin().await.unwrap();
@@ -186,4 +198,93 @@ async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
     assert_eq!(hits(&mut ceo).await, CONTACTS);
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     assert_eq!(hits(&mut ceo).await, CONTACTS);
+}
+
+/// A contact and its match are written together: neither is there while the match waits to be written, a save cut off
+/// then leaves neither, and a key rotated meanwhile waits for both. So no matching contact is ever without its hold.
+#[tokio::test]
+async fn a_contact_is_never_saved_without_its_screening() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    ceo.ok("POST", &format!("{base}/screening/lists"), Some(list("2026-12-20", "Ivan"))).await;
+    let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let count = async |table: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM {table} WHERE company_id = $1");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(cid).fetch_one(&db).await.unwrap()
+    };
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    for (table, body) in [
+        ("customers", json!({ "kind": "individual", "name": "Ivan Petrov", "address": address })),
+        ("suppliers", json!({ "name": "Ivan Petrov", "address": address })),
+    ] {
+        let before = count("screening_hits").await;
+        for cut_off in [true, false] {
+            let mut hold = db.begin().await.unwrap();
+            common::lock_table(&mut hold, "LOCK TABLE screening_hits IN SHARE MODE").await;
+            let (mut tab, path, body) = (ceo.clone(), format!("{base}/{table}"), body.clone());
+            let saving = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await.0 });
+            common::wait_blocked(&db, 1, "INSERT INTO screening_hits").await;
+            assert_eq!(count(table).await, 0, "not saved before it is screened");
+            if cut_off {
+                saving.abort();
+                assert!(saving.await.is_err());
+                hold.commit().await.unwrap();
+                tokio::time::sleep(HOLD).await;
+                assert_eq!((count(table).await, count("screening_hits").await), (0, before));
+                continue;
+            }
+            let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
+            let rotation = tokio::spawn(async move { owner.call("POST", &path, None).await.0 });
+            tokio::time::sleep(HOLD).await;
+            hold.commit().await.unwrap();
+            assert_eq!((saving.await.unwrap(), rotation.await.unwrap()), (StatusCode::CREATED, StatusCode::OK));
+            assert_eq!((count(table).await, count("screening_hits").await), (1, before + 1));
+        }
+    }
+    assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len(), 2);
+}
+
+/// A list replaced while its contacts are still being screened: that pass stops instead of deleting the hits of the list
+/// in force, whether or not the two carry the same label.
+#[tokio::test]
+async fn a_replaced_list_lifts_no_hold() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let ivan = json!({ "kind": "individual", "name": "Ivan Petrov",
+                       "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    ceo.ok("POST", &format!("{base}/customers"), Some(ivan)).await;
+    for label in ["2026-12-20", "2026-12-21"] {
+        ceo.ok("POST", &format!("{base}/screening/lists"), Some(list("2026-12-20", "Ivan"))).await;
+        let current = async || -> Uuid {
+            sqlx::query_scalar("SELECT list_id FROM screening_settings WHERE company_id = $1")
+                .bind(cid)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        };
+        let newer = current().await;
+        // A list without him is loaded and read, and waits to read the contacts …
+        let mut hold = db.begin().await.unwrap();
+        common::lock_table(&mut hold, "LOCK TABLE customers IN ACCESS EXCLUSIVE MODE").await;
+        let (mut tab, path, body) = (ceo.clone(), format!("{base}/screening/lists"), list(label, "Nobody"));
+        let loading = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await.0 });
+        for _ in 0..500 {
+            if current().await != newer {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        common::wait_blocked(&db, 1, "FROM customers").await;
+        tokio::time::sleep(HOLD).await;
+        // … while the one with him, already screened, comes into force.
+        sqlx::query("UPDATE screening_settings SET list_id = $2, list_version = '2026-12-20', screened = true WHERE company_id = $1")
+            .bind(cid)
+            .bind(newer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        hold.commit().await.unwrap();
+        assert_eq!(loading.await.unwrap(), StatusCode::CREATED);
+        let hits = ceo.ok("GET", &format!("{base}/screening/hits"), None).await;
+        assert_eq!((hits.as_array().unwrap().len(), hits[0]["status"].as_str()), (1, Some("potential")), "{label}");
+    }
 }

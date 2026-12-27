@@ -1455,6 +1455,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     let rows = sqlx::query(
         "WITH due AS (UPDATE crm_tasks t SET reminded_on = $1 FROM memberships m \
            WHERE m.company_id = t.company_id AND m.user_id = t.assignee_id AND NOT t.done AND t.deleted_at IS NULL \
+           AND (m.valid_until IS NULL OR m.valid_until > now()) \
            AND t.due_date <= $1 AND (t.due_at IS NULL OR t.due_at <= now()) \
            AND (t.reminded_on IS NULL OR t.reminded_on < $1) RETURNING t.assignee_id) \
          SELECT u.email, count(*) AS n FROM due JOIN users u ON u.id = due.assignee_id GROUP BY u.email",
@@ -1659,7 +1660,17 @@ pub(crate) async fn call(
         match name {
             "add_customer_note" => {
                 let customer = find_customer(st, ctx, &s("customer").unwrap_or_default()).await?;
-                let note = insert_note(st, ctx, NoteIn { customer_id: Some(customer), deal_id: None, kind: s("kind"), text: s("text").unwrap_or_default() }).await?;
+                let note = insert_note(
+                    st,
+                    ctx,
+                    NoteIn {
+                        customer_id: Some(customer),
+                        deal_id: None,
+                        kind: s("kind"),
+                        text: s("text").unwrap_or_default(),
+                    },
+                )
+                .await?;
                 Ok((json!({ "added": note }), card("Note added".into(), format!("/c/{}/customers/{customer}", ctx.id))))
             }
             "list_customer_timeline" => {
@@ -1697,7 +1708,10 @@ pub(crate) async fn call(
                     .find(|x| x.id == wanted || x.name.to_lowercase() == wanted)
                     .ok_or_else(|| AppError::field("stage", "invalid"))?;
                 let d = set_stage(st, ctx, id, &stage.id).await?;
-                Ok((json!({ "moved": d }), card(format!("Deal moved to {}", stage.name), format!("/c/{}/crm?deal={id}", ctx.id))))
+                Ok((
+                    json!({ "moved": d }),
+                    card(format!("Deal moved to {}", stage.name), format!("/c/{}/crm?deal={id}", ctx.id)),
+                ))
             }
             "list_deals" => {
                 let customer = match s("customer") {
@@ -1712,7 +1726,8 @@ pub(crate) async fn call(
                 let assignee_id = match s("assignee_email") {
                     Some(email) => Some(
                         sqlx::query_scalar::<_, Uuid>(
-                            "SELECT u.id FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND u.email = $2",
+                            "SELECT u.id FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+                             AND (m.valid_until IS NULL OR m.valid_until > now()) AND u.email = $2",
                         )
                         .bind(ctx.id)
                         .bind(email.to_lowercase())
@@ -1732,14 +1747,31 @@ pub(crate) async fn call(
                 };
                 let due_at = match s("due_in_minutes") {
                     Some(m) => match m.parse::<i64>() {
-                        Ok(m) if (1..=527_040).contains(&m) => Some(rfc3339(OffsetDateTime::now_utc() + Duration::minutes(m))),
+                        Ok(m) if (1..=527_040).contains(&m) => {
+                            Some(rfc3339(OffsetDateTime::now_utc() + Duration::minutes(m)))
+                        }
                         _ => return Err(AppError::field("due_in_minutes", "invalid")),
                     },
                     None => s("due_at"),
                 };
-                let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), due_at, assignee_id, customer_id, deal_id, done: None };
+                let req = TaskIn {
+                    title: s("title").unwrap_or_default(),
+                    notes: s("notes"),
+                    due_date: s("due_date"),
+                    due_at,
+                    assignee_id,
+                    customer_id,
+                    deal_id,
+                    done: None,
+                };
                 let t = insert_task_with_creation(st, ctx, req, creation).await?;
-                Ok((json!({ "created": t }), card(format!("Task: {}", t["title"].as_str().unwrap_or_default()), format!("/c/{}/crm?tab=tasks", ctx.id))))
+                Ok((
+                    json!({ "created": t }),
+                    card(
+                        format!("Task: {}", t["title"].as_str().unwrap_or_default()),
+                        format!("/c/{}/crm?tab=tasks", ctx.id),
+                    ),
+                ))
             }
             "list_my_tasks" => {
                 let done = input["include_done"].as_bool().unwrap_or(false);

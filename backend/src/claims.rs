@@ -975,7 +975,9 @@ fn link(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> String {
 async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, c: &Claim) {
     let rows: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
-         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
+         WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) \
+         AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
     )
     .bind(ctx.id)
     .bind(ctx.auth.user_id)

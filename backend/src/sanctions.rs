@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::customers::CustomerData;
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Input};
 
@@ -276,27 +277,30 @@ fn cell_text(c: roxmltree::Node, shared: &[String]) -> String {
 
 /// A loaded list: its version's name and the people on it, `ids[i]` the entry of `people[i]`.
 struct List {
+    id: Uuid,
     version: String,
     ids: Vec<Uuid>,
     people: Vec<Listed>,
 }
 
 /// The list this company loaded, when screening is on. Only its own upload counts: a list another company loaded
-/// never screens or holds this company's contacts.
-async fn company_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<List>> {
+/// never screens or holds this company's contacts. In a transaction the list stays the company's until it ends: one
+/// loaded meanwhile waits, then screens what was saved here.
+async fn company_list(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Option<List>> {
     let Some(row) = sqlx::query(
         "SELECT l.id, l.version FROM screening_settings s JOIN sanctions_lists l ON l.id = s.list_id \
-         WHERE s.company_id = $1 AND s.enabled",
+         WHERE s.company_id = $1 AND s.enabled FOR SHARE OF s",
     )
     .bind(ctx.id)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *db)
     .await?
     else {
         return Ok(None);
     };
+    let id: Uuid = row.get("id");
     let rows = sqlx::query("SELECT id, name, dob, kind FROM sanctions_entries WHERE list_id = $1")
-        .bind(row.get::<Uuid, _>("id"))
-        .fetch_all(&st.db)
+        .bind(id)
+        .fetch_all(&mut *db)
         .await?;
     // The key from the name as `name_key` spells it now: a list imported before it changed matches the same way.
     let people = rows
@@ -306,7 +310,7 @@ async fn company_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<List>
             Listed { name_key: name_key(&name), name, dob: r.get("dob"), kind: r.get("kind") }
         })
         .collect();
-    Ok(Some(List { version: row.get("version"), ids: rows.iter().map(|r| r.get("id")).collect(), people }))
+    Ok(Some(List { id, version: row.get("version"), ids: rows.iter().map(|r| r.get("id")).collect(), people }))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -323,27 +327,39 @@ struct HitData {
     listed: Option<(String, Option<String>)>,
 }
 
-/// Screens one contact against the current list when this company has screening on. A new list version, another name
-/// or date of birth, or another listed person re-opens a false positive. Editing a contact never lifts a hold: a hit
-/// goes only when its listed person is no longer on the list (delisted, the freeze ends; Cabinet Decision 74/2020).
-pub async fn screen(
-    st: &AppState,
+fn born(c: &CustomerData) -> Option<Date> {
+    c.cdd.as_ref().and_then(|d| d.dob.as_deref()).and_then(v::parse_date)
+}
+
+/// Screens customers in the transaction that writes them, when this company has screening on: none is stored without
+/// its hold. Every write of a customer calls it.
+pub async fn screen_customers(
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    kind: &str,
-    contact: Uuid,
-    name: &str,
-    dob: Option<Date>,
+    customers: &[(Uuid, &CustomerData)],
 ) -> AppResult<()> {
-    match company_list(st, ctx).await? {
-        Some(list) => screen_against(st, ctx, &list, kind, contact, name, dob).await,
+    let Some(list) = company_list(tx, ctx).await? else { return Ok(()) };
+    for (id, c) in customers {
+        screen_against(tx, ctx, &list, "customer", *id, &c.name, born(c)).await?;
+    }
+    Ok(())
+}
+
+/// [`screen_customers`] for a supplier's profile.
+pub async fn screen_supplier(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid, name: &str) -> AppResult<()> {
+    match company_list(tx, ctx).await? {
+        Some(list) => screen_against(tx, ctx, &list, "supplier", id, name, None).await,
         None => Ok(()),
     }
 }
 
+/// Screens one contact. A new list version, another name or date of birth, or another listed person re-opens a false
+/// positive. Editing a contact never lifts a hold: a hit goes only when its listed person is no longer on the list
+/// (delisted, the freeze ends; Cabinet Decision 74/2020).
 async fn screen_against(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    List { version, ids, people }: &List,
+    List { version, ids, people, .. }: &List,
     kind: &str,
     contact: Uuid,
     name: &str,
@@ -352,7 +368,6 @@ async fn screen_against(
     let found = best_match(name, dob, people);
     let (key, born) = (name_key(name), dob.map(|d| d.to_string()));
     let person = |p: &Listed| (p.name_key.clone(), p.dob.map(|d| d.to_string()));
-    let mut tx = ctx.begin(&st.db).await?;
     let existing = sqlx::query(
         "SELECT h.id, h.status, h.list_version, h.deadline, h.data, e.name, e.dob FROM screening_hits h \
          LEFT JOIN sanctions_entries e ON e.id = h.entry_id \
@@ -388,7 +403,6 @@ async fn screen_against(
                     .bind(row.get::<Uuid, _>("id"))
                     .execute(&mut *tx)
                     .await?;
-                tx.commit().await?;
             }
         }
         return Ok(());
@@ -421,9 +435,8 @@ async fn screen_against(
         .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
         if status == "false_positive" {
-            ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
+            ctx.audit_tx(tx, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await?;
         }
         return Ok(());
     }
@@ -443,9 +456,8 @@ async fn screen_against(
     .bind(seal_doc(&ctx.dek, "screening_hits", id, &data))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     if made.rows_affected() > 0 {
-        ctx.audit(&st.db, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await;
+        ctx.audit_tx(tx, "screening.hit", json!({ "hit_id": id, "kind": kind, "contact_id": contact })).await?;
     }
     Ok(())
 }
@@ -469,6 +481,7 @@ async fn blocking(st: &AppState, ctx: &CompanyCtx, kind: &str, contact: Uuid, co
 }
 
 pub async fn hold_customer(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
+    catch_up(st, ctx).await?;
     if blocking(st, ctx, "customer", customer, false).await? {
         return Err(AppError::conflict(
             "sanctions_hold",
@@ -478,6 +491,7 @@ pub async fn hold_customer(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> A
     Ok(())
 }
 
+/// Also called under the batch's locks: the caller finishes the screening ([`catch_up`]) before it takes them.
 pub async fn hold_supplier_confirmed(st: &AppState, ctx: &CompanyCtx, supplier: Uuid) -> AppResult<()> {
     // A supplier profile and a customer record are screened under their own kind. Either confirmed hit blocks.
     if blocking(st, ctx, "supplier", supplier, true).await? || blocking(st, ctx, "customer", supplier, true).await? {
@@ -539,7 +553,7 @@ async fn upload(
     sqlx::query(
         "INSERT INTO screening_settings (company_id, enabled, list_version, list_id) VALUES ($1, true, $2, $3) \
          ON CONFLICT (company_id) DO UPDATE SET enabled = true, list_version = EXCLUDED.list_version, \
-         list_id = EXCLUDED.list_id",
+         list_id = EXCLUDED.list_id, screened = false",
     )
     .bind(ctx.id)
     .bind(&version)
@@ -548,20 +562,54 @@ async fn upload(
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "screening.list_loaded", json!({ "version": version, "entries": listed.len() })).await;
-    rescreen_company(&st, &ctx).await?;
+    catch_up(&st, &ctx).await?;
     Ok((StatusCode::CREATED, Json(json!({ "version": version, "entries": listed.len() }))))
 }
 
-/// Screens every customer and supplier again against the company's list (after a new version is loaded).
-async fn rescreen_company(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
-    let Some(list) = company_list(st, ctx).await? else { return Ok(()) };
-    for c in crate::customers::load_all(&st.db, ctx).await? {
-        let dob = c.data.cdd.as_ref().and_then(|d| d.dob.as_deref()).and_then(v::parse_date);
-        screen_against(st, ctx, &list, "customer", c.id, &c.data.name, dob).await?;
+/// Screens every customer and supplier against a list loaded since they were last all screened. A screening that was
+/// interrupted is finished here: at the next visit (`registry::automate`) and before anything a hold would stop.
+pub async fn catch_up(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    loop {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM screening_settings WHERE company_id = $1 AND enabled AND NOT screened)",
+        )
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+        if !pending {
+            return Ok(());
+        }
+        let Some(list) = company_list(&mut *st.db.acquire().await?, ctx).await? else { return Ok(()) };
+        // Another list loaded meanwhile: the pass stops, and starts again with that one.
+        rescreen_company(st, ctx, &list).await?;
     }
-    for p in crate::suppliers::load_all(st, ctx).await? {
-        screen_against(st, ctx, &list, "supplier", p.id, &p.data.name, None).await?;
+}
+
+/// One pass over all contacts, while `list` is still the company's.
+async fn rescreen_company(st: &AppState, ctx: &CompanyCtx, list: &List) -> AppResult<()> {
+    let customers = crate::customers::load_all(&st.db, ctx).await?;
+    let suppliers = crate::suppliers::load_all(st, ctx).await?;
+    let mut contacts: Vec<_> =
+        customers.iter().map(|c| ("customer", c.id, c.data.name.as_str(), born(&c.data))).collect();
+    contacts.extend(suppliers.iter().map(|p| ("supplier", p.id, p.data.name.as_str(), None)));
+    for (kind, id, name, dob) in contacts {
+        let mut tx = ctx.begin(&st.db).await?;
+        let current = sqlx::query("SELECT 1 FROM screening_settings WHERE company_id = $1 AND list_id = $2 FOR SHARE")
+            .bind(ctx.id)
+            .bind(list.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if current.is_none() {
+            return Ok(());
+        }
+        screen_against(&mut tx, ctx, list, kind, id, name, dob).await?;
+        tx.commit().await?;
     }
+    sqlx::query("UPDATE screening_settings SET screened = true WHERE company_id = $1 AND list_id = $2")
+        .bind(ctx.id)
+        .bind(list.id)
+        .execute(&st.db)
+        .await?;
     Ok(())
 }
 

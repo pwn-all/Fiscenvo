@@ -4,7 +4,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, isAdmin, toastError } from '#lib/state.svelte.ts';
 	import { AREAS } from '#lib/access.ts';
-	import { folderOption, tree, type Folder } from '#lib/files.ts';
+	import { folderOption, folderRetention, retentionPresets, tree, type Folder } from '#lib/files.ts';
 	import type { Member } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -25,7 +25,7 @@
 	let parentId = $state(start ? (start.parent_id ?? '') : (parent ?? ''));
 	let area = $state<string>(start?.area ?? '');
 	let chosen = $state<string[]>(start?.members ?? []);
-	let retention = $state(start?.retention_years ? String(start.retention_years) : '');
+	let retention = $state(folderRetention(start));
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -45,9 +45,9 @@
 		return false;
 	}
 	const areaOptions = [{ value: '', label: t('fl.access_all') }, ...AREAS.filter((a) => a !== 'files').map((a) => ({ value: a, label: t('fl.access_area', { area: tc('acc.area', a) }) }))];
-	const presets = ['', '5', '7', '10', '15'];
+	const presets = retentionPresets(start);
 	const retentionOptions = $derived([
-		...presets.filter((v) => v || !start?.managed_archive || start.parent_id).map((v) => ({
+		...presets.map((v) => ({
 			value: v,
 			label: !v && start?.managed_archive ? t('fl.managed_inherit') : tc('fl.retention', v || 'none')
 		})),

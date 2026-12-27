@@ -386,12 +386,14 @@ async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool
 // ---------------------------------------------------------------------------
 
 /// Member addresses with their role (current members with key access only: not someone who left or
-/// awaits an admin's re-grant after a password reset), then the outside ones, without duplicates.
+/// awaits an admin's re-grant after a password reset, or whose membership has ended), then the outside ones,
+/// without duplicates.
 /// A listed address that belongs to a member is that member; only outside addresses, set by an owner or
 /// admin, get their view.
 async fn recipients(st: &AppState, ctx: &CompanyCtx, p: &PackDef) -> AppResult<Vec<(String, Role, bool)>> {
     let members: Vec<(String, String, bool, String)> = sqlx::query_as(
-        "SELECT lower(u.email), m.role, m.wrapped_dek IS NOT NULL, m.access::text \
+        "SELECT lower(u.email), m.role, \
+                m.wrapped_dek IS NOT NULL AND (m.valid_until IS NULL OR m.valid_until > now()), m.access::text \
          FROM memberships m JOIN users u ON u.id = m.user_id \
          WHERE m.company_id = $1 AND (m.user_id = ANY($2) OR lower(u.email) = ANY($3)) ORDER BY 1",
     )

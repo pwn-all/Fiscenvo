@@ -1839,3 +1839,101 @@ async fn an_assistants_link_keeps_a_colleagues_rename() {
     let now = ceo.ok("GET", &path, None).await;
     assert_eq!((now["name"].as_str(), &now["links"][0]["id"]), (Some("Passport of Maryam"), &customer["id"]), "{now}");
 }
+
+/// The assistant's link is added to the file as it is when it is written: two at once never pass the limit of 20, and a
+/// file moved out of the member's reach or deleted since it was read gets none.
+#[tokio::test]
+async fn an_assistants_link_keeps_to_the_limit_and_the_folders() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("limit-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                          "legal_id_authority": "DET", "vat_registered": false, "address": address });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid = sid(&made["company"]);
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    // An admin who does not reach payroll, and his assistant.
+    let email = format!("limit-admin-{}@falcon.ae", Uuid::new_v4());
+    let invite = json!({ "email": email, "role": "admin" });
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(invite)).await;
+    let mut omar = Browser::new(&app);
+    omar.register("Omar", &email, PW).await;
+    verify_email(&mut omar, &inbox, &email).await;
+    omar.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let id = omar.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    let access = json!({ "access": { "payroll": "none" } });
+    ceo.ok("PUT", &format!("{base}/members/{id}/access"), Some(access)).await;
+    let token = json!({ "name": "Assistant", "scope": "write", "expires_days": 30 });
+    let token = omar.ok("POST", &format!("{base}/tokens"), Some(token)).await["token"].as_str().unwrap().to_string();
+    let mut customers = Vec::new();
+    for n in 0..21 {
+        let c = json!({ "kind": "individual", "name": format!("Customer {n}"), "address": address });
+        customers.push(ceo.ok("POST", &format!("{base}/customers"), Some(c)).await["id"].clone());
+    }
+    let upload = async |b: &mut Browser, links: &[Value]| {
+        let links: Vec<Value> = links.iter().map(|id| json!({ "kind": "customer", "id": id })).collect();
+        let body = json!({ "filename": "scan.png", "file": data_url("image/png", PNG), "links": links });
+        sid(&b.ok("POST", &format!("{base}/files"), Some(body)).await)
+    };
+    let link = async |file: &str, customer: &Value| {
+        let args = json!({ "file_id": file, "kind": "customer", "record_id": customer });
+        let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": "link_document", "arguments": args } });
+        bearer(&app, &token, "POST", "/mcp", rpc).await.1.to_string()
+    };
+    let reader = ceo.clone();
+    let links = async |file: &str| -> usize {
+        let sql = "UPDATE files SET deleted_at = NULL, folder_id = NULL WHERE id = $1::uuid";
+        sqlx::query(sql).bind(file).execute(&db).await.unwrap();
+        reader.clone().ok("GET", &format!("{base}/files/{file}"), None).await["links"].as_array().unwrap().len()
+    };
+
+    // Both checked at 19 links, the last two wait for the file together.
+    let full = upload(&mut ceo, &customers[..19]).await;
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM files WHERE id = $1::uuid FOR UPDATE")
+        .bind(&full)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (a, b, ()) = tokio::join!(link(&full, &customers[19]), link(&full, &customers[20]), async {
+        common::wait_behind(&db, holder, 2).await;
+        hold.commit().await.unwrap();
+    });
+    let added = [&a, &b].iter().filter(|r| r.contains("linked_to")).count();
+    assert_eq!((added, links(&full).await), (1, 20), "{a} {b}");
+
+    let pay = json!({ "name": "Pay disputes", "area": "payroll" });
+    let pay = sid(&ceo.ok("POST", &format!("{base}/files/folders"), Some(pay)).await);
+    for change in ["folder_id = $2::uuid", "deleted_at = now(), folder_id = nullif($2::uuid, $2::uuid)"] {
+        let file = upload(&mut ceo, &[]).await;
+        // The folder tree's lock, as a move or a deletion holds it (`files::lock_hierarchy`).
+        let mut hold = db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("tax-archive:{cid}"))
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+        let (answer, ()) = tokio::join!(link(&file, &customers[0]), async {
+            common::wait_behind(&db, holder, 1).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE files SET {change} WHERE id = $1::uuid")))
+                .bind(&file)
+                .bind(&pay)
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            hold.commit().await.unwrap();
+        });
+        assert!(!answer.contains("linked_to"), "{answer}");
+        assert_eq!(links(&file).await, 0, "{change}");
+    }
+}

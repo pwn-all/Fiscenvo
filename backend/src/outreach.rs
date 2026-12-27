@@ -1548,7 +1548,8 @@ pub fn gate(
     Gate::Go
 }
 
-/// Every minute: active campaigns of companies with the assistant on, one instance per company.
+/// Every minute: active campaigns of companies with the assistant on and their automatic work not paused, one instance
+/// per company.
 pub async fn worker(st: AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1563,7 +1564,7 @@ pub async fn worker(st: AppState) {
 pub async fn work_round(st: &AppState, now: OffsetDateTime) -> AppResult<()> {
     let companies: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT c.company_id FROM outreach_campaigns c JOIN companies co ON co.id = c.company_id \
-         WHERE c.status = 'active' AND co.agent_enabled",
+         WHERE c.status = 'active' AND co.agent_enabled AND NOT co.automation_paused",
     )
     .fetch_all(&st.db)
     .await?;

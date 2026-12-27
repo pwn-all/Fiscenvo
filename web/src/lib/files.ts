@@ -130,6 +130,17 @@ export type Folder = {
 	keep_years: number | null;
 	can_write: boolean;
 };
+/** The least the tax archive keeps (`return_file::ARCHIVE_YEARS`): its folders take no shorter retention. */
+export const ARCHIVE_YEARS = 7;
+type Kept = Pick<Folder, 'parent_id' | 'managed_archive' | 'retention_years'> | null;
+/** The years a folder's form offers ('' for none; in the archive, for the archive's own below its top folder). */
+export const retentionPresets = (f: Kept): string[] =>
+	['', '5', '7', '10', '15'].filter((v) => !f?.managed_archive || (v ? Number(v) >= ARCHIVE_YEARS : f.parent_id !== null));
+/** The years a folder's form starts with: an archive folder set to fewer before the minimum keeps the minimum. */
+export function folderRetention(f: Kept): string {
+	if (!f?.retention_years) return '';
+	return String(f.managed_archive ? Math.max(f.retention_years, ARCHIVE_YEARS) : f.retention_years);
+}
 export type PublicLink = {
 	id: string;
 	kind: 'share' | 'signature' | 'request';

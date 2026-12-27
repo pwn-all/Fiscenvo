@@ -84,9 +84,11 @@ async fn export(b: &mut Browser, base: &str, part_mb: u64) -> Vec<(String, Vec<u
         let (status, body) = bytes(b, &format!("{base}/backup/jobs/{id}/parts/{}", p["n"])).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.len() as u64, p["size"].as_u64().unwrap());
+        let received = format!("{base}/backup/jobs/{id}/parts/{}/received", p["n"]);
+        b.ok("POST", &received, Some(json!({ "size": body.len() }))).await;
         out.push((p["name"].as_str().unwrap().to_string(), body));
     }
-    // Downloaded parts are gone from the server.
+    // Parts said to be here are gone from the server.
     let (status, _) = bytes(b, &format!("{base}/backup/jobs/{id}/parts/1")).await;
     assert_eq!(status, StatusCode::GONE);
     let after = b.ok("GET", &format!("{base}/backup/jobs/{id}"), None).await;
@@ -2058,7 +2060,8 @@ async fn a_restored_company_sends_nothing_until_it_is_resumed() {
     assert_eq!(resumed.as_array().unwrap().len(), 1);
 }
 
-/// The readiness check counts a full backup only when every part of it was downloaded, not one that failed or was left.
+/// The readiness check counts a full backup only when every part of it arrived, not one that failed or was left: a part
+/// whose download broke off, at its first bytes too, is still there to be downloaded again.
 #[tokio::test]
 async fn a_backup_counts_once_every_part_is_downloaded() {
     let Some((_, mut b)) = backup_owner().await else { return };
@@ -2080,7 +2083,22 @@ async fn a_backup_counts_once_every_part_is_downloaded() {
     assert_eq!(counted(&mut b).await, false, "made, not downloaded");
     for (i, p) in parts.iter().enumerate() {
         assert_eq!(counted(&mut b).await, false, "{i} of {} parts downloaded", parts.len());
-        assert_eq!(bytes(&b, &format!("{base}/backup/jobs/{job}/parts/{}", p["n"])).await.0, StatusCode::OK);
+        let path = format!("{base}/backup/jobs/{job}/parts/{}", p["n"]);
+        // The connection closes once the server has prepared the first bytes: a part under 4 MiB is a single chunk.
+        let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", &path, "", true)).await.unwrap();
+        let mut body = res.into_body();
+        assert!(http_body_util::BodyExt::frame(&mut body).await.unwrap().is_ok());
+        drop(body);
+        let (status, part) = bytes(&b, &path).await;
+        assert_eq!((status, part.len() as u64), (StatusCode::OK, p["size"].as_u64().unwrap()));
+        assert_eq!(counted(&mut b).await, false, "nobody said it arrived");
+        let received = format!("{path}/received");
+        let (status, e) = b.call("POST", &received, Some(json!({ "size": part.len() - 1 }))).await;
+        assert_eq!((status, &e["fields"]["size"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")));
+        for _ in 0..2 {
+            b.ok("POST", &received, Some(json!({ "size": part.len() }))).await;
+        }
+        assert_eq!(bytes(&b, &path).await.0, StatusCode::GONE);
     }
     assert_eq!(counted(&mut b).await, true);
     let audit = b.ok("GET", &format!("{base}/audit?action=data."), None).await;

@@ -378,17 +378,19 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     Ok(all)
 }
 
+/// Whether the company was restored from a backup and nobody said yet that it is the live one (`automation_resume`;
+/// docs/BACKUP.md "Automatic work"): it may be a copy of a company still in use, so it issues, sends and asks its
+/// providers nothing on its own. Whatever runs without a member asking for it checks this.
+pub async fn paused(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT automation_paused FROM companies WHERE id = $1").bind(company).fetch_one(db).await?)
+}
+
 /// Due work that needs the company key: recurring invoices, reminders, bank rules, plugin jobs,
 /// customer portals, automation rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
-    // A company restored from a backup may be a copy of one still in use: it issues and sends nothing on its own until
-    // an owner or admin says it is the live one (`automation_resume`; docs/BACKUP.md "Automatic work").
-    let paused: bool = sqlx::query_scalar("SELECT automation_paused FROM companies WHERE id = $1")
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
-    if paused {
+    crate::sanctions::catch_up(st, ctx).await?;
+    if paused(&st.db, ctx.id).await? {
         crate::direct_debits::index_forms(st, ctx).await?;
         return Ok(json!({ "skipped": "restored" }));
     }

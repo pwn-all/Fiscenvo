@@ -358,6 +358,19 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
         assert_eq!(parse(&t["next_at"]), at(2, 8), "23:00 is outside 8–20: tomorrow at 08:00 UAE time");
     }
     assert!(ceo.ok("GET", &format!("{out}/approvals"), None).await.as_array().unwrap().is_empty());
+    // A company restored from a backup writes to nobody on its own until its automatic work is resumed.
+    for paused in [true, false] {
+        sqlx::query("UPDATE companies SET automation_paused = $2 WHERE id = $1")
+            .bind(company)
+            .bind(paused)
+            .execute(&db)
+            .await
+            .unwrap();
+        if paused {
+            outreach::work_round(&state, at(2, 10)).await.unwrap();
+            assert!(ceo.ok("GET", &format!("{out}/approvals"), None).await.as_array().unwrap().is_empty());
+        }
+    }
     outreach::run_company(&state, &ctx, at(2, 10), true).await.unwrap();
     let queue = ceo.ok("GET", &format!("{out}/approvals"), None).await;
     let queue = queue.as_array().unwrap();

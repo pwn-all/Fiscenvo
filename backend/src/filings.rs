@@ -277,18 +277,29 @@ pub(crate) fn valid_ct_calendar(
     })
 }
 
-/// Read under the company lock, including for a draft opened before the calendar changed.
-pub(crate) async fn calendar_in(
-    tx: &mut sqlx::PgConnection,
-    id: Uuid,
-) -> AppResult<(i32, Option<(Date, Date)>, Vec<CtTransition>)> {
-    let row = sqlx::query("SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions FROM companies WHERE id=$1")
-        .bind(id).fetch_one(tx).await?;
+/// The year end month, the first Tax Period when it is not a regular year, and the changes of the financial year.
+pub(crate) type CtCalendar = (i32, Option<(Date, Date)>, Vec<CtTransition>);
+
+/// The calendar in a row with the `ct_*` columns of `companies` it is kept in.
+pub(crate) fn ct_calendar(row: &sqlx::postgres::PgRow) -> AppResult<CtCalendar> {
     Ok((
         row.get::<Option<i32>, _>("ct_year_end_month").unwrap_or(12),
         row.get::<Option<Date>, _>("ct_first_period_start").zip(row.get("ct_first_period_end")),
         row.try_get::<sqlx::types::Json<Vec<CtTransition>>, _>("ct_transitions")?.0,
     ))
+}
+
+/// The last day the records of `day` are kept for Corporate Tax: 7 years after its Tax Period ends (Decree-Law 47/2022
+/// Art. 56(1)).
+pub(crate) fn ct_records_until((year_end, first, changes): &CtCalendar, day: Date) -> Date {
+    last_of(month_index(ct_bounds(*year_end, *first, changes, day).1) + 7 * 12)
+}
+
+/// Read under the company lock, including for a draft opened before the calendar changed.
+pub(crate) async fn calendar_in(tx: &mut sqlx::PgConnection, id: Uuid) -> AppResult<CtCalendar> {
+    let row = sqlx::query("SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions FROM companies WHERE id=$1")
+        .bind(id).fetch_one(tx).await?;
+    ct_calendar(&row)
 }
 
 pub(crate) async fn election_period(tx: &mut sqlx::PgConnection, id: Uuid, from: Date) -> AppResult<Option<Date>> {
@@ -5905,6 +5916,9 @@ async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Option<Value
     let rec = f.data.filing.as_ref().filter(|_| f.status == "submitted")?;
     let Some(install) = rec.via.strip_prefix("plugin:") else { return rec.plugin_answer.clone() };
     let Some(id) = rec.reference.as_deref() else { return rec.plugin_answer.clone() };
+    if crate::registry::paused(&st.db, ctx.id).await.unwrap_or(true) {
+        return rec.plugin_answer.clone();
+    }
     let v = match crate::plugins::filing_status(st, ctx, install, id).await {
         Ok(v) => v,
         Err(e) => {
@@ -8019,6 +8033,17 @@ mod tests {
 
     /// FTA Decision 6/2026: a Designated Zone distributor's report for a Tax Period from 2026 is due 30 days after its
     /// return; the reminder runs from the period's end until that day.
+    #[test]
+    fn corporate_tax_records_are_kept_seven_years_after_their_period() {
+        let day = date!(2026 - 10 - 10);
+        assert_eq!(ct_records_until(&(6, None, Vec::new()), day), date!(2034 - 06 - 30));
+        assert_eq!(ct_records_until(&(12, None, Vec::new()), day), date!(2033 - 12 - 31));
+        // A first Tax Period of 18 months, and a year that ends in February.
+        let first = Some((date!(2026 - 08 - 01), date!(2028 - 01 - 31)));
+        assert_eq!(ct_records_until(&(1, first, Vec::new()), day), date!(2035 - 01 - 31));
+        assert_eq!(ct_records_until(&(2, None, Vec::new()), date!(2028 - 02 - 29)), date!(2035 - 02 - 28));
+    }
+
     #[test]
     fn aup_reminder_window() {
         let cal = settings(3, date!(2025 - 01 - 01), 12);

@@ -123,7 +123,7 @@
 		toast(t('common.copied'));
 	}
 
-	/** Parts being downloaded: a second click would race the first, which deletes the part once sent. */
+	/** Parts being downloaded: a second click would fetch the same part again. */
 	let downloading = $state<number[]>([]);
 	// shortcut: a part is fetched whole into a Blob (requests are signed, so no plain link); browsers keep big
 	// Blobs on disk, but a 1 GB part needs that much free space. Stream to a file (File System Access API) if
@@ -132,7 +132,10 @@
 		const job = exportJob!;
 		downloading = [...downloading, p.n];
 		try {
-			downloadBlob(await getBlob(`${base}/jobs/${job.id}/parts/${p.n}`), p.name);
+			const part = await getBlob(`${base}/jobs/${job.id}/parts/${p.n}`);
+			downloadBlob(part, p.name);
+			// Only now, with all of it here, does the server delete its copy.
+			await post(`${base}/jobs/${job.id}/parts/${p.n}/received`, { size: part.size });
 		} catch (e) {
 			toastError(e);
 		} finally {

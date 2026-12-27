@@ -60,7 +60,8 @@ carries `In-Reply-To` and `References` of the previous one, so it is one thread 
 `Reply-To` is the mailbox the assistant reads (when its login is an address; a `Reply-To` in the
 company's SMTP settings wins).
 
-**Scheduler.** A worker wakes every minute and takes one lease per company (`job_leases`, so one
+**Scheduler.** A worker wakes every minute, passes over companies whose automatic work is paused after a restore
+([BACKUP.md](BACKUP.md)), and takes one lease per company (`job_leases`, so one
 instance works on a company at a time) and one per customer (an approval in progress goes first). An
 approved message is claimed (`approved → sending`) before it goes out and is never sent twice: a crash
 mid-send marks it sent, unconfirmed; the sent status and the move to the next step are one transaction.

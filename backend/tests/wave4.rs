@@ -1898,4 +1898,84 @@ async fn a_template_copies_only_what_its_copier_reaches() {
     let got = omar.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
     let names: Vec<&str> = got.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Contracts"], "a folder of an area closed to him stays out, with what is below it");
+
+    // Copied again after the other side closed a folder of the first copy to him: nothing new goes below it, as he
+    // could not add it there himself, and the rest is copied.
+    let folder = async |b: &mut Browser, cid: &str, body: Value| {
+        b.ok("POST", &format!("/api/companies/{cid}/files/folders"), Some(body)).await["id"].clone()
+    };
+    let cases = folder(&mut omar, &to, json!({ "name": "Cases" })).await;
+    omar.ok("POST", "/api/practice/template-copy", Some(copy(&to, &from, "folders"))).await;
+    let all = owner.ok("GET", &folders, None).await;
+    let copied = all.as_array().unwrap().iter().find(|f| f["name"] == "Cases").unwrap()["id"].clone();
+    let shut = json!({ "name": "Cases", "area": "payroll" });
+    owner.ok("PUT", &format!("{folders}/{}", copied.as_str().unwrap()), Some(shut)).await;
+    let inner = folder(&mut omar, &to, json!({ "name": "Inner", "parent_id": cases })).await;
+    folder(&mut omar, &to, json!({ "name": "Innermost", "parent_id": inner })).await;
+    folder(&mut omar, &to, json!({ "name": "Later" })).await;
+    omar.ok("POST", "/api/practice/template-copy", Some(copy(&to, &from, "folders"))).await;
+    let all = owner.ok("GET", &folders, None).await;
+    let has = |name: &str| all.as_array().unwrap().iter().filter(|f| f["name"] == name).count();
+    assert_eq!((has("Cases"), has("Inner"), has("Innermost"), has("Later")), (1, 0, 0, 1), "{all}");
+}
+
+/// Every way a contact arrives screens it with the contact itself: rows of a spreadsheet, a CRM export, one taken out of
+/// the trash after the list changed. Contacts an earlier import left unscreened are screened before their next invoice.
+#[tokio::test]
+async fn a_contact_is_screened_however_it_arrives() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr4-{run}@books.test")).await;
+    let cid = company(&mut owner, "Screen Four LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let list = |people: &[&str]| {
+        let xml: String =
+            people.iter().map(|p| format!("<INDIVIDUAL><FIRST_NAME>{p}</FIRST_NAME></INDIVIDUAL>")).collect();
+        let file = data_url("application/xml", format!("<CONSOLIDATED_LIST>{xml}</CONSOLIDATED_LIST>").as_bytes());
+        json!({ "version": format!("2026-12-20 {run}"), "filename": "un.xml", "file": file })
+    };
+    let address = json!({ "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let person = |name: &str| json!({ "kind": "individual", "name": name, "address": address });
+    let held = async |b: &mut Browser| {
+        let hits = b.ok("GET", &format!("{base}/screening/hits"), None).await;
+        let mut names: Vec<String> =
+            hits.as_array().unwrap().iter().map(|h| h["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let maryam = owner.ok("POST", &format!("{base}/customers"), Some(person("Maryam Saleh"))).await;
+    let maryam = maryam["id"].as_str().unwrap();
+    owner.ok("DELETE", &format!("{base}/customers/{maryam}"), None).await;
+    let people = ["Ivan Petrov", "Omar Haddad", "Maryam Saleh"];
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&people))).await;
+    assert!(held(&mut owner).await.is_empty());
+
+    owner.ok("POST", &format!("{base}/trash/customer/{maryam}/restore"), None).await;
+    assert_eq!(held(&mut owner).await, ["Maryam Saleh"], "listed while it was in the trash");
+    let rows = json!({ "rows": [person("Ivan Petrov"), person("Nobody Special")] });
+    owner.ok("POST", &format!("{base}/import/customers"), Some(rows)).await;
+    assert_eq!(held(&mut owner).await, ["Ivan Petrov", "Maryam Saleh"]);
+    let bundle = json!({ "source": "pipedrive", "namespace": "main", "dry_run": false,
+                         "bundle": { "accounts": [], "deals": [], "notes": [], "tasks": [],
+                                     "contacts": [{ "id": "1", "name": "Omar Haddad", "email": "omar@haddad.example" }] } });
+    owner.ok("POST", &format!("{base}/crm/import"), Some(bundle)).await;
+    let all = owner.ok("GET", &format!("{base}/customers"), None).await;
+    assert_eq!(held(&mut owner).await, ["Ivan Petrov", "Maryam Saleh", "Omar Haddad"], "{all}");
+
+    // As an import before it screened left the company: the customer without a match, the screening not complete.
+    let company: uuid::Uuid = cid.parse().unwrap();
+    for sql in [
+        "DELETE FROM screening_hits WHERE company_id = $1",
+        "UPDATE screening_settings SET screened = false WHERE company_id = $1",
+    ] {
+        sqlx::query(sql).bind(company).execute(&db).await.unwrap();
+    }
+    let ivan = all.as_array().unwrap().iter().find(|c| c["name"] == "Ivan Petrov").unwrap()["id"].clone();
+    let draft = json!({ "kind": "invoice", "customer_id": ivan, "issue_date": fiscenvo::invoices::today().to_string(),
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] });
+    let draft = owner.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+    let issue = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+    let (status, e) = owner.call("POST", &issue, None).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("sanctions_hold")));
 }

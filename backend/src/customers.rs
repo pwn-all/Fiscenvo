@@ -544,11 +544,10 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
             .bind(seal_doc(&ctx.dek, "customers", id, &data))
             .fetch_one(&mut *tx)
             .await?;
+    crate::sanctions::screen_customers(&mut tx, ctx, &[(id, &data)]).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "customer.created", json!({ "customer_id": id })).await;
     crate::webhooks::emit(st, ctx.id, "customer.created", json!({ "object": "customer", "id": id })).await;
-    let dob = data.cdd.as_ref().and_then(|c| c.dob.as_deref()).and_then(v::parse_date);
-    crate::sanctions::screen(st, ctx, "customer", id, &data.name, dob).await?;
     Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 
@@ -630,8 +629,6 @@ pub async fn update(
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at.or(Some(current.updated_at)))?;
     let saved = store(&st, &ctx, id, data, version).await?;
-    let dob = saved.data.cdd.as_ref().and_then(|c| c.dob.as_deref()).and_then(v::parse_date);
-    crate::sanctions::screen(&st, &ctx, "customer", id, &saved.data.name, dob).await?;
     ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
     crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
     Ok(Json(saved))
@@ -662,6 +659,7 @@ async fn store(
         Some(_) => customer_changed(),
         None => AppError::not_found(),
     })?;
+    crate::sanctions::screen_customers(&mut tx, ctx, &[(id, &data)]).await?;
     tx.commit().await?;
     Ok(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) })
 }

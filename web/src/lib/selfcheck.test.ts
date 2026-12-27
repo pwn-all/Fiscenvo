@@ -1772,7 +1772,7 @@ test('a new employee\'s pay terms and who a pay run would refuse', () => {
 	assert.deepEqual(needsPay(list, '2026-11').map((x) => x.id), ['joiner', 'leaver']);
 });
 
-import { folderOption, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { folderOption, folderRetention, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, retentionPresets, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('document previews discard late fetches even after reopening the same scan', () => {
 	const start = previewRequests();
@@ -1804,6 +1804,16 @@ test('files: uploads, tags, the folder tree and link states', () => {
 		{ value: root.id, label: 'Tax archive' },
 		{ value: managed.id, label: 'Tax archive (Managed)' }
 	]);
+	// The tax archive keeps at least seven years: its folders neither offer nor resubmit the five set before.
+	const archive = { parent_id: null, managed_archive: true, retention_years: 5 };
+	assert.deepEqual(retentionPresets(archive), ['7', '10', '15']);
+	assert.equal(folderRetention(archive), '7');
+	assert.equal(folderRetention({ ...archive, retention_years: 15 }), '15');
+	const period = { parent_id: 'archive', managed_archive: true, retention_years: null };
+	assert.deepEqual([retentionPresets(period), folderRetention(period)], [['', '7', '10', '15'], ''], 'the archive’s own');
+	const ordinary = { parent_id: null, managed_archive: false, retention_years: 5 };
+	assert.deepEqual([retentionPresets(ordinary), folderRetention(ordinary)], [['', '5', '7', '10', '15'], '5']);
+	assert.deepEqual([retentionPresets(null), folderRetention(null)], [['', '5', '7', '10', '15'], '']);
 	assert.deepEqual(folderTrail(all, '2026').map((x) => x.id), ['finance', '2026']);
 	assert.equal(folderTrail(all, 'loop').length, 12, 'a cycle stops at the depth limit');
 	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'open', kind: 'share' }), 'expired');

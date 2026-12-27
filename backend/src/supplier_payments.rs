@@ -1609,6 +1609,7 @@ async fn approve(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut b = load_batch(&st, &ctx, id).await?;
+    crate::sanctions::catch_up(&st, &ctx).await?;
     for supplier in b.data.items.iter().filter_map(|i| i.supplier_id) {
         crate::sanctions::hold_supplier_confirmed(&st, &ctx, supplier).await?;
     }
@@ -2209,6 +2210,7 @@ async fn send_locked(
     if b.data.bank.is_none() && file_downloaded(st, ctx, &b).await? {
         return Err(file_downloaded_error());
     }
+    crate::sanctions::catch_up(st, ctx).await?;
     // Hold the submitted amounts and beneficiaries through the write that
     // records this attempt. Earlier transfers may already be settled.
     let mut tx = ctx.begin(&st.db).await?;
