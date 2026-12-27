@@ -113,6 +113,7 @@ pub struct Settings {
     pub reminders: bool,
     /// First Corporate Tax period when it is not a regular 12-month year (6 to 18 months).
     pub ct_first: Option<(Date, Date)>,
+    pub ct_uae_formation: bool,
     pub ct_transitions: Vec<CtTransition>,
     /// Retailers in the Tax Refunds for Tourists Scheme report the refunds in box 2 (Cabinet Decision 41/2018).
     pub tourist_refunds: bool,
@@ -139,7 +140,7 @@ impl Settings {
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
         "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, ct_year_end_month, reminders, ct_first_period_start, \
-         ct_first_period_end, ct_transitions, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
+         ct_first_period_end, ct_uae_formation, ct_transitions, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
     )
     .bind(company)
     .fetch_one(db)
@@ -157,6 +158,7 @@ pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>>
                 ct_year_end_month,
                 reminders: r.get("reminders"),
                 ct_first: first.0.zip(first.1),
+                ct_uae_formation: r.get("ct_uae_formation"),
                 ct_transitions: r.try_get::<sqlx::types::Json<Vec<CtTransition>>, _>("ct_transitions")?.0,
                 tourist_refunds: r.get("tourist_refund_scheme"),
                 rc_declarations: r.get("rc_declarations"),
@@ -204,7 +206,17 @@ pub fn ct_period(s: &Settings, d: Date) -> Period {
 }
 
 pub(crate) fn ct_interval(s: &Settings, start: Date, end: Date) -> Period {
-    Period { start, end, due: business_day(&s.holidays, last_of(month_index(end) + 9)) }
+    // FTA Decision 7/2024 Art. 2 covers both filing and payment.
+    let deadline = if s.ct_uae_formation && s.ct_first == Some((start, end)) && postponable(start, end) {
+        time::macros::date!(2024 - 12 - 31)
+    } else {
+        last_of(month_index(end) + 9)
+    };
+    Period { start, end, due: business_day(&s.holidays, deadline) }
+}
+
+fn postponable(start: Date, end: Date) -> bool {
+    start >= time::macros::date!(2023 - 06 - 01) && end <= time::macros::date!(2024 - 02 - 29)
 }
 
 fn ct_bounds(year_end: i32, first: Option<(Date, Date)>, changes: &[CtTransition], day: Date) -> (Date, Date) {
@@ -262,7 +274,7 @@ pub(crate) fn valid_ct_calendar(
 }
 
 /// Read under the company lock, including for a draft opened before the calendar changed.
-async fn calendar_in(
+pub(crate) async fn calendar_in(
     tx: &mut sqlx::PgConnection,
     id: Uuid,
 ) -> AppResult<(i32, Option<(Date, Date)>, Vec<CtTransition>)> {
@@ -496,6 +508,9 @@ pub struct CtError {
     /// First day of the earlier Tax Period.
     pub period: String,
     pub increase: Decimal,
+    /// Change to gross revenue, independent of the change to taxable income (MD 73 Art. 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revenue: Option<Decimal>,
     pub description: String,
 }
 
@@ -2374,7 +2389,14 @@ async fn register_cut(
     p: &Period,
 ) -> AppResult<(bool, Option<Date>)> {
     let mut periods = earlier_periods(s, profile, p.start);
-    periods.extend(profile.opening_losses.iter().map(|l| ct_period(s, l.origin_end)).filter(|q| q.end < p.start));
+    periods.extend(
+        profile
+            .opening_losses
+            .iter()
+            .filter(|l| corporate_tax::valid_loss_origin(profile.entity, s.ct_first, l.origin_end))
+            .map(|l| ct_period(s, l.origin_end))
+            .filter(|q| q.end < p.start),
+    );
     periods.sort_by_key(|q| std::cmp::Reverse(q.start));
     periods.dedup_by_key(|q| q.start);
     let starts: Vec<Date> = periods.iter().map(|q| q.start).collect();
@@ -2432,6 +2454,16 @@ fn earlier_periods(s: &Settings, profile: &corporate_tax::Profile, before: Date)
     earlier
 }
 
+fn correct_prior_sales(prior: &mut [corporate_tax::PriorPeriod], errors: &[CtError]) {
+    for row in errors {
+        if let Some(amount) = row.revenue
+            && let Some(period) = prior.iter_mut().find(|p| Some(p.start) == v::parse_date(&row.period))
+        {
+            period.revenue += amount;
+        }
+    }
+}
+
 /// The extra Payable Tax (Executive Regulation of the Tax Procedures Law, Art. 10(1)) of an error raising the Taxable
 /// Income of the filed Corporate Tax return of period `p` (its `figures`) by `increase`: its tax on the increase
 /// (losses carried forward are not applied again: the larger impact), less the credits it had left (foreign tax, R&D
@@ -2444,6 +2476,7 @@ async fn ct_error_impact(
     p: Period,
     figures: &Value,
     increase: Decimal,
+    revenue: Decimal,
 ) -> AppResult<Decimal> {
     let Some(mut r) = ct_result(figures) else {
         return Ok(round2(increase * corporate_tax::RATE));
@@ -2451,8 +2484,9 @@ async fn ct_error_impact(
     let sources: Vec<corporate_tax::ForeignSource> =
         serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
     // What the earlier disclosure left the return short of is that disclosure's matter (`rd_overused`), not this error's.
-    if let Some(crate::disclosures::Carried { rd, .. }) = ct_carried_in(st, ctx, p.start).await? {
-        corporate_tax::rd_rebase(&mut r, &rd, p.end);
+    let carry = ct_carried_in(st, ctx, p.start).await?;
+    if let Some(crate::disclosures::Carried { rd, .. }) = &carry {
+        corporate_tax::rd_rebase(&mut r, rd, p.end);
         corporate_tax::resettle(&mut r, sources.clone());
     }
     let later = async |r: &corporate_tax::Result| -> AppResult<Decimal> {
@@ -2460,9 +2494,15 @@ async fn ct_error_impact(
         Ok(short.iter().map(|(_, a)| *a).sum())
     };
     let (filed, short) = (r.payable, later(&r).await?);
-    r.tax = round2((r.tax + corporate_tax::tax_impact(&r, increase)).max(Decimal::ZERO));
-    r.taxable_income += increase;
-    corporate_tax::resettle(&mut r, sources);
+    if r.sbr_applied {
+        // A sale may remove the election, making the entire period taxable.
+        let after = crate::disclosures::ct_corrected(figures, (increase, &[], revenue), p.end, carry, None);
+        r = ct_result(&after).ok_or_else(|| AppError::internal("Missing corrected CT figures"))?;
+    } else {
+        r.tax = round2((r.tax + corporate_tax::tax_impact(&r, increase)).max(Decimal::ZERO));
+        r.taxable_income += increase;
+        corporate_tax::resettle(&mut r, sources);
+    }
     // More of the credit used here leaves later returns only shorter (`rd_overused`).
     Ok(round2(r.payable - filed + (later(&r).await? - short).max(Decimal::ZERO)))
 }
@@ -2557,15 +2597,18 @@ pub(crate) async fn ct_disclosed(
 /// after it arose. An actual loss from that same period takes precedence over an
 /// opening balance. An early snapshot may itself contain a future opening loss.
 fn bring_losses_forward(
+    s: &Settings,
     losses: &mut Vec<corporate_tax::LossBlock>,
     profile: &corporate_tax::Profile,
     previous: Option<Date>,
     start: Date,
 ) {
-    losses.retain(|b| b.origin_end < start);
+    let valid = |end| corporate_tax::valid_loss_origin(profile.entity, s.ct_first, end);
+    losses.retain(|b| b.origin_end < start && valid(b.origin_end));
     let known = losses.len();
     for block in &profile.opening_losses {
-        if block.origin_end < start
+        if valid(block.origin_end)
+            && block.origin_end < start
             && previous.is_none_or(|d| d <= block.origin_end)
             && !losses[..known].iter().any(|b| b.origin_end == block.origin_end)
         {
@@ -2589,10 +2632,6 @@ pub(crate) async fn ct_carried_with(
     }
     let s = require_settings(st, ctx).await?;
     let profile = corporate_tax::load_profile(st, ctx).await?;
-    let prior_high = corrected
-        .range(..start)
-        .filter_map(|(_, f)| ct_result(f))
-        .any(|r| r.revenue > Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT));
     let replay = async || -> AppResult<Option<crate::disclosures::Carried>> {
         let books = ledger::Books::load(st, ctx).await?;
         let rd_projects: Vec<Uuid> = crate::projects::load_projects(st, ctx)
@@ -2608,7 +2647,7 @@ pub(crate) async fn ct_carried_with(
             losses: r.losses,
             rd: r.rd,
             interest: r.interest,
-            prior_high: prior_high.then_some(true),
+            prior_high: Some(corporate_tax::prior_above_limit(&r.prior, start)),
         }))
     };
     if group_disclosed {
@@ -2619,14 +2658,20 @@ pub(crate) async fn ct_carried_with(
     if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
         return replay().await;
     }
+    // Only the first corrected period can vouch for the history preceding it.
+    // Later snapshots may still reflect a breach that has since been reversed.
+    let limit = Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT);
+    let mut high = r.revenue > limit
+        || r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit")
+        || corporate_tax::prior_above_limit(&profile.history, first);
     let mut carried = crate::disclosures::Carried {
         losses: r.losses_after,
         rd: r.rd_after,
         interest: r.interest_after,
-        prior_high: prior_high.then_some(true),
+        prior_high: Some(high),
     };
     while let Some(next) = q.end.next_day().filter(|d| *d < start) {
-        bring_losses_forward(&mut carried.losses, &profile, Some(q.start), next);
+        bring_losses_forward(&s, &mut carried.losses, &profile, Some(q.start), next);
         q = ct_period(&s, next);
         if crate::tax_group::covering(&groups, q.start, q.end).is_some() {
             return replay().await;
@@ -2636,23 +2681,30 @@ pub(crate) async fn ct_carried_with(
         let Some(r) = figures.and_then(ct_result) else {
             return replay().await;
         };
+        if past.data.ct_errors.iter().any(|x| x.revenue.is_some_and(|v| v > Decimal::ZERO)) {
+            return replay().await;
+        }
+        high |= r.revenue > limit
+            || (!corrected.contains_key(&q.start)
+                && profile.history.iter().any(|h| h.start == q.start && h.revenue > limit));
+        carried.prior_high = Some(high);
         carried.losses = corporate_tax::losses_through(&r, &carried.losses, q.end).0;
         carried.rd = corporate_tax::rd_through(&r, &carried.rd, q.end);
         carried.interest = corporate_tax::interest_through(&r, &carried.interest, q.end).0;
     }
-    bring_losses_forward(&mut carried.losses, &profile, Some(q.start), start);
+    bring_losses_forward(&s, &mut carried.losses, &profile, Some(q.start), start);
     Ok((q.end.next_day() == Some(start)).then_some(carried))
 }
 
 /// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row: its
-/// upward adjustments raise taxable income, its downward ones once the FTA approved them (`adjustments`). With no
+/// upward adjustments raise taxable income, its decreases reduce it under Art. 34(1) (`adjustments`). With no
 /// Market Value limit on payments to Connected Persons (Art. 36(6)) their add-back goes: whether one was dropped.
 fn transfer_pricing_of(
     profile: &corporate_tax::Profile,
     inp: &Inputs,
     data: &FilingData,
     adjustments: &mut BTreeMap<String, Decimal>,
-) -> (transfer_pricing::Schedule, bool, Vec<Uuid>) {
+) -> (transfer_pricing::Schedule, bool, Vec<Uuid>, Vec<transfer_pricing::Txn>) {
     let parties = &profile.related_parties;
     let (txns, ambiguous) =
         transfer_pricing::collect_checked(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
@@ -2662,12 +2714,14 @@ fn transfer_pricing_of(
         tp.without_connected_limit();
         dropped = adjustments.remove("connected_excess").is_some_and(|x| !x.is_zero());
     }
-    for (key, amount) in [("tp_upward", tp.upward), ("tp_downward", tp.downward)] {
+    for (key, amount) in
+        [("tp_upward", tp.upward), ("tp_downward", tp.downward), ("tp_revenue", tp.revenue_change(inp.period.start))]
+    {
         if !amount.is_zero() {
             adjustments.insert(key.into(), amount);
         }
     }
-    (tp, dropped, ambiguous)
+    (tp, dropped, ambiguous, txns)
 }
 
 type FreeZonePeriod = (qfzp::Result, Vec<qfzp::Line>);
@@ -2733,6 +2787,7 @@ struct Replay {
     /// A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did (`qfzp::lost`).
     failed: Vec<Option<&'static str>>,
     /// Approved or filed periods whose losses no longer add up with what is carried into them now.
+    missing_turnover: Vec<String>,
     losses_changed: Vec<String>,
     interest_changed: Vec<String>,
     /// The Tax Groups the company is or was in.
@@ -2765,6 +2820,7 @@ async fn ct_replay(
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     let mut rd = corporate_tax::RdCarry::default();
+    let mut missing_turnover = Vec::new();
     let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
     let mut interest_changed = Vec::new();
     // The group of the period before and that period's last day: a stay ends where the next period is not that group's.
@@ -2788,9 +2844,10 @@ async fn ct_replay(
             }
             continue;
         }
-        bring_losses_forward(&mut losses, profile, previous, q.start);
+        bring_losses_forward(s, &mut losses, profile, previous, q.start);
         previous = Some(q.start);
         let past = load(st, ctx, "ct", q).await?;
+        correct_prior_sales(&mut prior, &past.data.ct_errors);
         let approved = carried_from(&past);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
@@ -2806,7 +2863,7 @@ async fn ct_replay(
                     adj.insert("prior_period_errors".into(), errors);
                 }
                 let documents = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
-                transfer_pricing_of(profile, &documents, &past.data, &mut adj);
+                let (tp, _, _, related) = transfer_pricing_of(profile, &documents, &past.data, &mut adj);
                 let (mut input, _) = corporate_tax::period_input(
                     books,
                     profile,
@@ -2833,13 +2890,21 @@ async fn ct_replay(
                     &q,
                     &earlier[..i],
                     &past.data,
-                    |basis| qfzp_lines(books, postings(basis), &q, profile, &past.data.qfzp_overrides),
+                    |basis| qfzp_lines(books, postings(basis), &q, profile, &past.data.qfzp_overrides, &tp, &related),
                     &mut input,
                     &mut failed,
                 );
                 r
             }
         };
+        // CD 49/2023 Art. 2 and CT Law Art. 37(3): an unconfirmed year cannot
+        // supply or absorb tax losses. Keep the existing pool until turnover is known.
+        if !filed && result.warnings.iter().any(|w| w == "natural_person_turnover_missing") {
+            if result.loss_created > Decimal::ZERO || result.losses_used > Decimal::ZERO {
+                missing_turnover.push(q.start.to_string());
+            }
+            continue;
+        }
         if profile.qualifying_free_zone && filed {
             // ct_compute recorded open periods. Filed periods keep their approved answers.
             failed.push(match approved {
@@ -2891,8 +2956,20 @@ async fn ct_replay(
         losses_changed.extend(lc);
         interest_changed.extend(ic);
     }
-    bring_losses_forward(&mut losses, profile, previous, before);
-    Ok(Replay { earlier, basis, losses, prior, interest, rd, failed, losses_changed, interest_changed, groups })
+    bring_losses_forward(s, &mut losses, profile, previous, before);
+    Ok(Replay {
+        earlier,
+        basis,
+        losses,
+        prior,
+        interest,
+        rd,
+        failed,
+        missing_turnover,
+        losses_changed,
+        interest_changed,
+        groups,
+    })
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -2912,9 +2989,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
     let corrected = ct_disclosed(st, ctx, None).await?;
-    let Replay { earlier, basis, losses, prior, interest, rd, mut failed, losses_changed, interest_changed, groups } =
-        Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
-            .await?;
+    let Replay {
+        earlier,
+        basis,
+        losses,
+        mut prior,
+        interest,
+        rd,
+        mut failed,
+        missing_turnover,
+        losses_changed,
+        interest_changed,
+        groups,
+    } = Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
+        .await?;
 
     let first = s.ct_irregular(f.period.start);
     // Errors of earlier Tax Periods raise this one's Taxable Income (return fields 9.5.1-9.5.4); each earlier period's
@@ -2922,6 +3010,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let mut adjustments = f.data.adjustments.clone();
     let mut errors = Vec::new();
     let mut over_limit = Vec::new();
+    let mut missing_revenue = Vec::new();
     let mut by_period: BTreeMap<&str, Decimal> = BTreeMap::new();
     for x in &f.data.ct_errors {
         *by_period.entry(&x.period).or_default() += x.increase;
@@ -2936,11 +3025,21 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             None => None,
         };
         let result = earlier.as_ref().and_then(|a| corporate_tax::Result::deserialize(&a["ct_result"]).ok());
-        let impact = match (start, &earlier, &result) {
-            (Some(d), Some(figures), Some(_)) => ct_error_impact(st, ctx, ct_period(&s, d), figures, *increase).await?,
-            _ => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
+        let rows = f.data.ct_errors.iter().filter(|x| x.period == *period);
+        let revenue: Decimal = rows.clone().filter_map(|x| x.revenue).sum();
+        let incomplete = result.as_ref().is_some_and(|r| r.sbr_applied) && rows.clone().any(|x| x.revenue.is_none());
+        let impact = if incomplete {
+            missing_revenue.push(period.to_string());
+            None
+        } else {
+            Some(match (start, &earlier, &result) {
+                (Some(d), Some(figures), Some(_)) => {
+                    ct_error_impact(st, ctx, ct_period(&s, d), figures, *increase, revenue).await?
+                }
+                _ => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
+            })
         };
-        if impact > CORRECTION_LIMIT
+        if impact.is_some_and(|a| a > CORRECTION_LIMIT)
             || earlier.as_ref().is_some_and(|x| crate::disclosures::check_ct_regime(x).is_err())
         {
             over_limit.push(period.to_string());
@@ -2948,14 +3047,16 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         errors.push(json!({ "period": period, "increase": increase, "tax_impact": impact, "filed_here": result.is_some(),
                             "descriptions": f.data.ct_errors.iter().filter(|x| x.period == *period).map(|x| &x.description).collect::<Vec<_>>() }));
     }
+    correct_prior_sales(&mut prior, &f.data.ct_errors);
     let errors_total: Decimal = by_period.values().copied().sum();
     if !errors_total.is_zero() {
         adjustments.insert("prior_period_errors".into(), errors_total);
     }
 
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
-    // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its downward ones once the FTA approved them.
-    let (tp, connected_excess_dropped, ambiguous) = transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
+    // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its decreases reduce it under Art. 34(1).
+    let (tp, connected_excess_dropped, ambiguous, related) =
+        transfer_pricing_of(&profile, inp, &f.data, &mut adjustments);
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &inp.expenses);
 
     let (mut input, pl) = corporate_tax::period_input(
@@ -3000,7 +3101,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         &f.period,
         &earlier,
         &f.data,
-        |basis| qfzp_lines(&books, postings(basis), &f.period, &profile, &f.data.qfzp_overrides),
+        |basis| qfzp_lines(&books, postings(basis), &f.period, &profile, &f.data.qfzp_overrides, &tp, &related),
         &mut input,
         &mut failed,
     );
@@ -3029,6 +3130,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if register_disagrees {
         check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
     }
+    if f.status == "filed" && s.ct_uae_formation && s.ct_first == Some((f.period.start, f.period.end)) {
+        let due = ct_period(&s, f.period.start).due;
+        if f.period.due != due {
+            check(&mut checks, "ct_first_deadline_review", "warning", vec![due.to_string()]);
+        }
+    }
+    let invalid = profile
+        .opening_losses
+        .iter()
+        .filter(|b| !corporate_tax::valid_loss_origin(profile.entity, s.ct_first, b.origin_end))
+        .map(|b| b.origin_end.to_string())
+        .collect();
+    check(&mut checks, "ct_opening_loss_invalid", "warning", invalid);
+    check(&mut checks, "ct_prior_turnover_missing", "error", missing_turnover);
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
     // Loans whose final settlement here trued up interest of earlier periods: shown, never adjusted by the app.
@@ -3106,7 +3221,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         check(&mut checks, "ct_connected_disclosure_required", "info", vec!["connected".into()]);
     }
     if !tp.downward_pending.is_zero() {
-        check(&mut checks, "ct_tp_downward_not_approved", "info", vec![tp.downward_pending.to_string()]);
+        check(&mut checks, "ct_tp_evidence_missing", "warning", vec![tp.downward_pending.to_string()]);
     }
     let documentation =
         transfer_pricing::documentation_required(r.revenue, profile.mne_member, profile.mne_group_revenue);
@@ -3148,6 +3263,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if pl.tax.by_deductibility.get("pension").is_some_and(|v| *v > Decimal::ZERO) {
         check(&mut checks, "ct_pension_review", "info", vec!["pension".into()]);
     }
+    check(&mut checks, "ct_error_revenue_required", "error", missing_revenue);
     check(&mut checks, "ct_correction_needs_voluntary_disclosure", "error", over_limit);
     if let Some((_, by)) = exemption_deadline(&profile, f.period.end, &s.holidays) {
         check(&mut checks, "ct_exemption_apply_by", "info", vec![by.to_string()]);
@@ -3162,14 +3278,17 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         if rd.credit > Decimal::ZERO {
             check(&mut checks, "ct_rd_claim_documents", "info", vec!["rd".into()]);
             if f.data.ct.audited != Some(true) {
-                check(&mut checks, "ct_rd_audit_required", "warning", vec!["audited".into()]);
+                check(&mut checks, "ct_rd_audit_required", "error", vec!["audited".into()]);
             }
         }
     }
     // Audited financial statements (CT Law Art. 54(2); MD 84/2025 Art. 2, before 2025 MD 82/2023): a person outside a
     // Tax Group with revenue above AED 50m, and every Qualifying Free Zone Person whatever its revenue; a Tax Group's
     // aggregated statements are its own return's (`tax_group`).
-    let audit = crate::ct_schedule::audit_required(input.accrual.revenue, profile.qualifying_free_zone);
+    let mut audit = crate::ct_schedule::audit_required(input.accrual.revenue, profile.qualifying_free_zone);
+    if r.rd.as_ref().is_some_and(|s| s.credit > Decimal::ZERO) {
+        audit.push("rd_claim".into());
+    }
     if r.taxable_person && f.data.ct.audited != Some(true) {
         check(&mut checks, "ct_audit_required", "warning", audit.clone());
     }
@@ -3258,6 +3377,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if let Some(change) = r.basis_change {
         figures["basis_change"] = json!(change);
     }
+    if profile.mne_member {
+        figures["mne_member"] = json!(true);
+    }
     if !errors.is_empty() {
         figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
     }
@@ -3301,6 +3423,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     if let Some(sch) = &schedule {
         figures["qfzp_schedule"] = json!(sch);
+    }
+    if s.ct_first.is_some_and(|(start, _)| start == f.period.start) && r.taxable_person {
+        figures["registration_waiver_by"] = json!(last_of(month_index(f.period.end) + 7).to_string());
+    }
+    if let Some(delta) = adjustments.get("tp_revenue") {
+        figures["tp_revenue_adjustment"] = json!(round2(*delta));
     }
     if documentation.is_some() {
         figures["tp_documentation"] = json!(documentation);
@@ -4193,9 +4321,13 @@ fn qfzp_lines(
     p: &Period,
     profile: &corporate_tax::Profile,
     overrides: &BTreeMap<Uuid, String>,
+    tp: &transfer_pricing::Schedule,
+    related: &[transfer_pricing::Txn],
 ) -> Vec<qfzp::Line> {
     let income = |code: &str| books.account(code).kind == ledger::AccountType::Income;
-    qfzp::classify(postings, books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides)
+    let mut lines = qfzp::classify(postings, books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides);
+    qfzp::market_revenue(&mut lines, p.start, tp, related);
+    lines
 }
 
 /// Why a Qualifying Free Zone Person's Tax Period failed (CT Law Art. 18(1); MD 229/2025 Art. 5(1)), if it did: the
@@ -4216,14 +4348,14 @@ pub(crate) async fn group_tp(
     profile: &corporate_tax::Profile,
     day: Date,
     removed: impl Fn(Uuid) -> bool,
-) -> AppResult<(Decimal, Decimal)> {
+) -> AppResult<(Decimal, Decimal, Decimal)> {
     let s = require_settings(st, ctx).await?;
     if !s.ct_started(day) {
-        return Ok((Decimal::ZERO, Decimal::ZERO));
+        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
     }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
     if f.data.tp_values.is_empty() {
-        return Ok((Decimal::ZERO, Decimal::ZERO));
+        return Ok((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
     }
     let inp = inputs(st, ctx, &f.period, ct_document).await?;
     let parties = &profile.related_parties;
@@ -4234,7 +4366,7 @@ pub(crate) async fn group_tp(
     if profile.connected_limit_exempt() {
         tp.without_connected_limit();
     }
-    Ok((tp.upward, tp.downward))
+    Ok((tp.upward, tp.downward, tp.revenue_change(day)))
 }
 
 /// CTGTGR1 §8.4.4. A declared pre-grouping amount does not carry dates.
@@ -4253,8 +4385,16 @@ pub(crate) async fn pre_grouping_since(
         let past = load(st, ctx, "ct", previous).await?;
         carried_from(&past).and_then(ct_result).and_then(|r| r.losses_after.into_iter().map(|b| b.origin_end).min())
     };
-    let known =
-        oldest.or_else(|| profile.opening_losses.iter().filter(|b| b.origin_end < joined).map(|b| b.origin_end).min());
+    let known = oldest.or_else(|| {
+        profile
+            .opening_losses
+            .iter()
+            .filter(|b| {
+                b.origin_end < joined && corporate_tax::valid_loss_origin(profile.entity, s.ct_first, b.origin_end)
+            })
+            .map(|b| b.origin_end)
+            .min()
+    });
     Ok(known.map_or(joined, |end| ct_period(s, end).start))
 }
 
@@ -4557,6 +4697,7 @@ fn settings_json(s: Option<Settings>) -> Value {
             "vat_final_period_end": s.vat_final.map(|d| d.to_string()),
             "ct_year_end_month": s.ct_year_end_month, "reminders": s.reminders,
             "ct_first_period_start": s.ct_first.map(|f| f.0.to_string()),
+            "ct_uae_formation": s.ct_uae_formation,
             "ct_first_period_end": s.ct_first.map(|f| f.1.to_string()),
             "ct_transitions": s.ct_transitions,
             "tourist_refund_scheme": s.tourist_refunds, "rc_declarations": s.rc_declarations,
@@ -4579,6 +4720,7 @@ struct SettingsIn {
     reminders: Option<bool>,
     ct_first_period_start: Option<String>,
     ct_first_period_end: Option<String>,
+    ct_uae_formation: Option<bool>,
     ct_transition_period_start: Option<String>,
     ct_transition_period_end: Option<String>,
     /// Left out: unchanged.
@@ -4670,6 +4812,10 @@ async fn put_settings(
     } else {
         first_start.zip(first_end)
     };
+    let ct_uae_formation = first.is_some_and(|(a, b)| postponable(a, b))
+        && req
+            .ct_uae_formation
+            .unwrap_or_else(|| old.as_ref().is_some_and(|o| o.ct_first == first && o.ct_uae_formation));
     let mut changes = old.as_ref().map(|o| o.ct_transitions.clone()).unwrap_or_default();
     let standalone_saved: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start,period_end FROM filings WHERE company_id=$1 AND kind='ct' ORDER BY period_start",
@@ -4769,6 +4915,7 @@ async fn put_settings(
         ct_year_end_month: req.ct_year_end_month,
         reminders: req.reminders.unwrap_or(true),
         ct_first: first,
+        ct_uae_formation,
         ct_transitions: changes.clone(),
         tourist_refunds,
         rc_declarations: rc_declarations.clone(),
@@ -4806,7 +4953,7 @@ async fn put_settings(
     sqlx::query(
         "UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, reminders = $5, \
          ct_first_period_start = $6, ct_first_period_end = $7, tourist_refund_scheme = $8, rc_declarations = $9, \
-         vat_first_period_end = $10, vat_final_period_end = $11, ct_transitions = $12 \
+         vat_first_period_end = $10, vat_final_period_end = $11, ct_transitions = $12, ct_uae_formation = $13 \
          WHERE id = $1",
     )
     .bind(ctx.id)
@@ -4821,6 +4968,7 @@ async fn put_settings(
     .bind(vat_first_end)
     .bind(vat_final)
     .bind(sqlx::types::Json(changes))
+    .bind(ct_uae_formation)
     .execute(&mut *tx)
     .await?;
     // Deferring input VAT until verified: the first day it was ever on stays, so what it deferred is released when off.
@@ -5361,6 +5509,44 @@ async fn registration_data(
     }
     if let Some(cal) = cal.filter(|_| ctx.reaches(crate::access::Area::Tax, false)) {
         let profile = corporate_tax::load_profile(st, ctx).await?;
+        // FTA Decision 3/2024 Art. 5. Use the first calendar year over the limit.
+        if profile.entity == corporate_tax::Entity::NaturalPerson
+            && profile.resident
+            && ctx.profile(&st.db).await?.ct_trn.as_deref().is_none_or(|t| t.trim().is_empty())
+        {
+            let mut books = None;
+            for y in 2024..=today.year() {
+                let start = Date::from_calendar_date(y, Month::January, 1).expect("calendar year");
+                if !cal.ct_started(start) {
+                    continue;
+                }
+                let p = ct_period(cal, start);
+                let f = load(st, ctx, "ct", p).await?;
+                let turnover = if let Some(t) = f.data.ct.turnover {
+                    t
+                } else {
+                    if books.is_none() {
+                        books = Some(ledger::Books::load(st, ctx).await?);
+                    }
+                    let end = today.min(p.end);
+                    let pl = books.as_ref().unwrap().profit_and_loss(start, end, ledger::Basis::Accrual);
+                    let mut amount = pl.income_accrual_basis + pl.disposal_proceeds;
+                    if y >= 2026 && !f.data.tp_values.is_empty() {
+                        let docs = inputs(st, ctx, &Period { end, ..p }, ct_document).await?;
+                        let (tp, _, _, _) = transfer_pricing_of(&profile, &docs, &f.data, &mut BTreeMap::new());
+                        amount += tp.revenue_change(start);
+                    }
+                    amount
+                };
+                if turnover > Decimal::from(corporate_tax::NATURAL_PERSON_THRESHOLD) {
+                    let by = Date::from_calendar_date(y + 1, Month::March, 31).expect("March end");
+                    notices.push(json!({"code":"ct_registration_required","date":by.to_string(),
+                        "period_end":p.end.to_string(),"tone":if today>by {"danger"} else {"warn"},
+                        "href":format!("/c/{}/tax/ct/{start}",ctx.id),"key":format!("ct_registration_required:{y}")}));
+                    break;
+                }
+            }
+        }
         if let Some((end, by)) = exemption_deadline(&profile, exemption_period_end(cal, today, &h), &h) {
             notices.push(json!({ "code": "ct_exemption_apply_by", "date": by.to_string(), "period_end": end.to_string(),
                                  "tone": if today > by { "danger" } else { "warn" }, "href": format!("/c/{}/settings?tab=tax", ctx.id),
@@ -5420,6 +5606,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
                 format!("إذا كانت قيمة توريداتك الخاضعة للضريبة أقل من 187,500 درهم إماراتي على مدار 12 شهراً: تقدم بطلب لإلغاء التسجيل بحلول {date} (غرامة تأخير قدرها 1,000 درهم إماراتي شهرياً، بحد أقصى 10,000 درهم إماراتي)."),
+            ),
+            "ct_registration_required" => (
+                format!("Check business turnover above AED 1 million. Apply for Corporate Tax registration by {date}."),
+                format!("تحقق من تجاوز رقم أعمال النشاط مليون درهم وقدّم طلب التسجيل في ضريبة الشركات بحلول {date}."),
             ),
             "ct_qfzp_aup_due" => (
                 format!("Agreed-upon procedures report due {date}: as a Qualifying Free Zone Person distributing goods in or from a Designated Zone, you file it 30 days after the Corporate Tax return (FTA Decision 6/2026)."),
@@ -5861,6 +6051,9 @@ async fn update(
         e.decimal("ct.turnover", t, Decimal::ZERO, max, 2);
     }
     if let Some(c) = &req.ct {
+        if let Some(amount) = c.mne_prior_revenue {
+            e.decimal("ct.mne_prior_revenue", amount, Decimal::ZERO, Decimal::from(10_000_000_000_000i64), 2);
+        }
         if c.qfzp_conditions.keys().any(|k| !qfzp::ANSWER_KEYS.contains(&k.as_str())) {
             e.add("ct.qfzp_conditions", "invalid");
         }
@@ -5941,6 +6134,9 @@ async fn update(
             _ => {}
         }
         e.decimal(&field("increase"), x.increase, Decimal::new(1, 2), max, 2);
+        if let Some(amount) = x.revenue {
+            e.decimal(&field("revenue"), amount, Decimal::ZERO, max, 2);
+        }
         e.text(&field("description"), x.description.trim(), 1, 300);
     }
     e.finish()?;
@@ -6178,6 +6374,24 @@ pub async fn approve(
     // What is approved is what the approver was shown: books changed since (an invoice issued meanwhile) are reviewed
     // first.
     unchanged(&ctx, &f, &req.revision, Some(&live))?;
+    if let Some(c) = checks
+        .iter()
+        .find(|c| matches!(c.code.as_str(), "ct_prior_turnover_missing" | "ct_natural_person_turnover_missing"))
+    {
+        return Err(AppError::conflict(
+            "ct_turnover_required",
+            format!("Confirm business turnover before approval: {}", c.refs.join(", ")),
+        ));
+    }
+    if checks.iter().any(|c| c.code == "ct_error_revenue_required") {
+        return Err(AppError::conflict(
+            "ct_error_revenue_required",
+            "Enter each revenue change for a period with Small Business Relief, including zero.",
+        ));
+    }
+    if kind == "ct" {
+        require_rd_audit(&live)?;
+    }
     if checks.iter().any(|c| c.code == "ct_basis_approval_required") {
         return Err(AppError::conflict(
             "ct_basis_approval_required",
@@ -6201,7 +6415,7 @@ pub async fn approve(
             ),
         ));
     }
-    if !transfers.is_empty() && !enough_to_give(&f, &live) {
+    if !transfers.is_empty() && !enough_to_give(&f, &live, &require_settings(&st, &ctx).await?) {
         return Err(transfer_changed());
     }
     let unreviewed: Vec<&str> =
@@ -6341,6 +6555,9 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     );
     let revenue = if profile.qualifying_free_zone {
         let books = ledger::Books::load(st, ctx).await?;
+        let tp = transfer_pricing::schedule(&profile.related_parties, &related, &f.data.tp_values);
+        let mut adj = f.data.adjustments.clone();
+        adj.insert("tp_revenue".into(), tp.revenue_change(f.period.start));
         let (input, _) = corporate_tax::period_input(
             &books,
             &profile,
@@ -6349,14 +6566,14 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
             f.period.end,
             false,
             &f.data.ct,
-            &f.data.adjustments,
+            &adj,
             false,
             vec![],
             vec![],
             vec![],
         );
         let postings = books.postings(ledger_basis(corporate_tax::compute_basis(&input)));
-        qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides)
+        qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides, &tp, &related)
     } else {
         vec![]
     };
@@ -6479,6 +6696,36 @@ async fn put_classification(
     Ok(Json(classification(&st, &ctx, &f).await?))
 }
 
+// Include the warning in the table itself so the CSV carries it too.
+const HISTORICAL_PARTIES: &str =
+    "Verify against the archived export. Counterparty details and local file scope use the current register.";
+
+async fn export_schedule(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    shown: &Value,
+) -> AppResult<(transfer_pricing::Schedule, bool)> {
+    let mut schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
+        .map_err(|_| AppError::conflict("conflict", "This return has no transfer pricing schedule"))?;
+    let legacy = schedule.parties.is_empty() && (!schedule.rows.is_empty() || !schedule.connected.is_empty());
+    if legacy {
+        schedule.parties = corporate_tax::load_profile(st, ctx).await?.related_parties;
+        if schedule
+            .rows
+            .iter()
+            .map(|r| r.party)
+            .chain(schedule.connected.iter().map(|c| c.party))
+            .any(|id| !schedule.parties.iter().any(|p| p.id == id))
+        {
+            return Err(AppError::conflict(
+                "conflict",
+                "A historical counterparty is missing. Use the archived export.",
+            ));
+        }
+    }
+    Ok((schedule, legacy))
+}
+
 /// The transfer pricing disclosure schedule as CSV, XLSX or PDF, from the figures the return shows
 /// (the approved snapshot once approved).
 async fn export_tp(
@@ -6490,16 +6737,17 @@ async fn export_tp(
     let p = resolve(&st, &ctx, "ct", &start).await?;
     let f = load(&st, &ctx, "ct", p).await?;
     let shown = render(&st, &ctx, &f).await?;
-    let schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
-        .map_err(|_| AppError::conflict("conflict", "Reopen and approve the return again to include the schedule"))?;
-    let profile = corporate_tax::load_profile(&st, &ctx).await?;
+    let (schedule, legacy) = export_schedule(&st, &ctx, &shown).await?;
     let company = ctx.profile(&st.db).await?;
-    let (header, rows) = transfer_pricing::table(&profile.related_parties, &schedule, p.start, p.end, true);
+    let (header, mut rows) = transfer_pricing::table(&schedule.parties, &schedule, p.start, p.end, true);
     let title = format!("Transfer Pricing Disclosure - {}", company.display_name());
     let notes = vec![
         format!("Tax Period {} to {} · status {}", p.start, p.end, f.status),
         "Thresholds: FTA guide CTGTXR1 (Nov 2024) §9.3 and §16. TP method, arm's length and market values as recorded in the return, for your adviser.".into(),
     ];
+    if legacy {
+        rows.push(vec![HISTORICAL_PARTIES.into()]);
+    }
     let format = q.format.as_deref().unwrap_or("csv");
     let key = crate::return_file::key(&st.db).await?;
     let name = format!("TP-disclosure-{}-{}", p.start, p.end);
@@ -6524,11 +6772,9 @@ async fn export_local_file(
     let p = resolve(&st, &ctx, "ct", &start).await?;
     let f = load(&st, &ctx, "ct", p).await?;
     let shown = render(&st, &ctx, &f).await?;
-    let schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
-        .map_err(|_| AppError::conflict("conflict", "Reopen and approve the return again to include the schedule"))?;
-    let profile = corporate_tax::load_profile(&st, &ctx).await?;
-    let local = transfer_pricing::local_file(&profile.related_parties, &schedule);
-    let (header, rows) = transfer_pricing::table(&profile.related_parties, &local, p.start, p.end, false);
+    let (schedule, legacy) = export_schedule(&st, &ctx, &shown).await?;
+    let local = transfer_pricing::local_file(&schedule.parties, &schedule);
+    let (header, mut rows) = transfer_pricing::table(&schedule.parties, &local, p.start, p.end, false);
     let company = ctx.profile(&st.db).await?;
     let title = format!("Transfer Pricing Local File - {}", company.display_name());
     let required = shown["ct"]["tp_documentation"].as_str().map_or(
@@ -6545,6 +6791,9 @@ async fn export_local_file(
         format!("Tax Period {} to {} · master file and local file {required}", p.start, p.end),
         "Parties: non-resident, Exempt Persons, residents under Small Business Relief or taxed at another rate (MD 97/2023 Art. 2(2)-(3)).".into(),
     ];
+    if legacy {
+        rows.push(vec![HISTORICAL_PARTIES.into()]);
+    }
     let format = q.format.as_deref().unwrap_or("csv");
     let key = crate::return_file::key(&st.db).await?;
     let name = format!("TP-local-file-{}-{}", p.start, p.end);
@@ -6663,9 +6912,16 @@ fn can_transfer(p: &corporate_tax::Profile) -> bool {
     p.resident && p.entity == corporate_tax::Entity::Juridical && !p.exempt && !p.qualifying_free_zone
 }
 
-fn enough_to_give(f: &Ctx, figures: &Value) -> bool {
+fn enough_to_give(f: &Ctx, figures: &Value, cal: &Settings) -> bool {
     let asked: Decimal = f.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
-    ct_result(figures).is_some_and(|r| r.taxable_person && !r.sbr_applied && r.losses_transferred >= asked)
+    ct_result(figures).is_some_and(|r| {
+        r.taxable_person
+            && !r.sbr_applied
+            && r.losses_transferred >= asked
+            && corporate_tax::transfer_dates_ok(&r, f.period.end, &f.data.ct.loss_transfers, |end| {
+                ct_period(cal, end).start
+            })
+    })
 }
 
 fn transfer_in_tax_group() -> AppError {
@@ -6705,7 +6961,8 @@ async fn check_transfer_partners(
     for t in &f.data.ct.loss_transfers {
         let other = CompanyCtx::load(st, ctx.auth.clone(), t.company).await?;
         other.need(crate::access::Area::Tax, false)?;
-        let p = ct_period(&require_settings(st, &other).await?, f.period.end);
+        let cal = require_settings(st, &other).await?;
+        let p = ct_period(&cal, f.period.end);
         if p.end != f.period.end {
             return Err(transfer_changed());
         }
@@ -6718,21 +6975,25 @@ async fn check_transfer_partners(
         if peer.data.sbr_elected {
             return Err(transfer_under_sbr());
         }
-        if !peer
-            .data
-            .ct
-            .loss_transfers
-            .iter()
-            .any(|u| u.company == ctx.id && u.direction != t.direction && u.amount == t.amount)
-        {
+        if !peer.data.ct.loss_transfers.iter().any(|u| {
+            u.company == ctx.id
+                && u.direction != t.direction
+                && u.amount == t.amount
+                && u.held_since == t.held_since
+                && u.owner == t.owner
+        }) {
+            return Err(transfer_changed());
+        }
+        // Preserve a confirmed pair locked by an existing approval. Open pairs need dated evidence.
+        if peer.data.approved.is_none() && (t.held_since.is_none() || t.owner.is_none()) {
             return Err(transfer_changed());
         }
         let valid = if let Some(a) = &peer.data.approved {
             let corrected = ct_disclosed(st, &other, None).await?;
-            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures))
+            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures), &cal)
         } else {
             can_transfer(&corporate_tax::load_profile(st, &other).await?)
-                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0))
+                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0, &cal))
         };
         if !valid {
             return Err(transfer_changed());
@@ -6786,7 +7047,16 @@ pub(crate) async fn set_loss_transfer(
         {
             return Err(transfer_changed());
         }
-        if !enough_to_give(&a, &figures(st, from, &a).await?.0) {
+        let cal = require_settings(st, from).await?;
+        let live = figures(st, from, &a).await?.0;
+        if let Some(r) = ct_result(&live)
+            && !corporate_tax::transfer_dates_ok(&r, pa.end, &a.data.ct.loss_transfers, |end| {
+                ct_period(&cal, end).start
+            })
+        {
+            return Err(AppError::field("held_since", "out_of_range"));
+        }
+        if !enough_to_give(&a, &live, &cal) {
             return Err(AppError::field("amount", "exceeds_available"));
         }
     }
@@ -6839,6 +7109,19 @@ async fn check_filing_day(st: &AppState, ctx: &CompanyCtx, f: &Ctx, day: Date) -
     Ok(())
 }
 
+/// CD 215 Art. 9(1)(d). An indicative claim in a draft cannot be filed without audited accounts.
+fn require_rd_audit(figures: &Value) -> AppResult<()> {
+    if figures["inputs"]["audited"] != true
+        && <Decimal as Deserialize>::deserialize(&figures["rd"]["credit"]).unwrap_or_default() > Decimal::ZERO
+    {
+        return Err(AppError::conflict(
+            "ct_rd_audit_required",
+            "Confirm audited financial statements or remove the R&D claim.",
+        ));
+    }
+    Ok(())
+}
+
 async fn mark_filed(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -6864,6 +7147,11 @@ async fn mark_filed(
     let filed_on = v::parse_date(&req.filed_at).expect("validated");
     check_filing_day(&st, &ctx, &f, filed_on).await?;
     rd_claim_in_time(&f, filed_on)?;
+    if f.kind == "ct"
+        && let Some(a) = &f.data.approved
+    {
+        require_rd_audit(&a.figures)?;
+    }
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
     // Confirming what an integrator reported (B167): the approved figures must be those it was sent.
     let approved = f.data.approved.as_ref().map(|a| figures_hash(&a.figures));
@@ -7250,6 +7538,11 @@ async fn submit_approved(
     }
     // Sent today: refused before the integrator has it.
     rd_claim_in_time(&f, (st.filing_day)())?;
+    if f.kind == "ct"
+        && let Some(a) = &f.data.approved
+    {
+        require_rd_audit(&a.figures)?;
+    }
     let body = Box::pin(submission_payload(&st, &ctx, &f)).await?;
     let sent = f.data.approved.clone();
     // Per approval: a return reopened and approved again is a new submission, not a retry of the old one.
@@ -7627,6 +7920,7 @@ mod tests {
             ct_year_end_month: ct_end,
             reminders: true,
             ct_first: None,
+            ct_uae_formation: false,
             ct_transitions: vec![],
             tourist_refunds: false,
             rc_declarations: "refuse".into(),
@@ -7892,6 +8186,19 @@ mod tests {
 
     #[test]
     fn ct_financial_years() {
+        let start = date!(2023 - 07 - 01);
+        let mut cal = settings(3, start, 12);
+        cal.ct_first = Some((start, date!(2023 - 12 - 31)));
+        assert_eq!(ct_period(&cal, start).due, date!(2024 - 09 - 30));
+        cal.ct_uae_formation = true;
+        for end in [date!(2023 - 12 - 31), date!(2024 - 02 - 29)] {
+            cal.ct_first = Some((start, end));
+            assert_eq!(ct_period(&cal, start).due, date!(2024 - 12 - 31));
+        }
+        assert!(!postponable(start, date!(2024 - 03 - 31)));
+        cal.ct_first = Some((start, date!(2024 - 03 - 31)));
+        assert_eq!(ct_period(&cal, start).due, date!(2024 - 12 - 31));
+        assert_eq!(filed_due(Some(("filed", date!(2024 - 09 - 30))), date!(2024 - 12 - 31)), date!(2024 - 09 - 30));
         let s = settings(3, date!(2026 - 01 - 01), 12);
         let p = ct_period(&s, date!(2026 - 12 - 09));
         assert_eq!((p.start, p.end, p.due), (date!(2026 - 01 - 01), date!(2026 - 12 - 31), date!(2027 - 09 - 30)));

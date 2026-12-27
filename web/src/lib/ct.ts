@@ -45,6 +45,7 @@ export type Party = {
 	sbr?: boolean;
 	other_rate?: boolean;
 	independent?: boolean;
+	same_rate_uae_pe?: boolean;
 };
 /** Transfer pricing methods (CT Law Art. 34(3)-(4); return field 16.1.6). */
 export const TP_METHODS = ['cup', 'resale_price', 'cost_plus', 'tnmm', 'profit_split', 'other'] as const;
@@ -58,6 +59,7 @@ export type TpValue = {
 	downward_approved?: boolean;
 };
 export type TpSchedule = {
+	parties?: Party[];
 	rows: { party: string; type: TpType; income: string; expenditure: string; disclose: boolean; recorded?: TpValue | null; upward?: string; downward?: string }[];
 	by_type: Record<string, string>;
 	related_total: string;
@@ -191,6 +193,7 @@ export type Participation = {
 	issuer_ref?: string;
 	acquisition_cost?: string | null;
 	acquired_on: string;
+	exchange_on?: string;
 	intends_12_months: boolean;
 	tax_rate?: string | null;
 	qfzp_or_exempt: boolean;
@@ -200,10 +203,10 @@ export type Participation = {
 	disposed_on?: string | null;
 };
 export const PARTICIPATION_KINDS = ['dividend', 'disposal', 'fx', 'impairment'] as const;
-export type ParticipationIncome = { participation: string; kind: string; date: string; amount: string; description?: string | null };
+export type ParticipationIncome = { participation: string; kind: string; date: string; amount: string; issuer_deduction?: string | null; description?: string | null };
 export type ForeignSource = { country: string; income?: string | null; tax_paid: string; evidence?: string | null };
 /** A Tax Loss moved between two companies of the user's group (CT Law Art. 38), as each return holds it. */
-export type LossTransfer = { direction: 'in' | 'out'; company: string; name: string; trn?: string | null; amount: string; ownership: string };
+export type LossTransfer = { direction: 'in' | 'out'; company: string; name: string; trn?: string | null; amount: string; ownership: string; owner?: string; held_since?: string };
 /** Schedule 19 of the return: the General Interest Deduction Limitation Rule (Art. 30; MD 126/2023). */
 export type InterestCap = {
 	expense: string;

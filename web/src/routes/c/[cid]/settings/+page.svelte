@@ -175,6 +175,7 @@
 				ct_year_end_month: Number(tax.ct_year_end_month),
 				reminders: tax.reminders,
 				ct_first_period_start: tax.ct_first_period_start || '',
+				ct_uae_formation: !!tax.ct_uae_formation,
 				ct_first_period_end: tax.ct_first_period_end || '',
 				ct_transition_period_start: changingYear ? transitionStart || null : null,
 				ct_transition_period_end: changingYear ? transitionEnd || null : null,
@@ -390,6 +391,9 @@
 								<Field id="ts-ct-first-start" label={t('ts.ct_first_start')} type="date" bind:value={tax.ct_first_period_start as string} optional error={taxErrs.ct_first_period_start} />
 								<Field id="ts-ct-first-end" label={t('ts.ct_first_end')} type="date" bind:value={tax.ct_first_period_end as string} optional hint={t('ts.ct_first_hint')} error={taxErrs.ct_first_period_end} />
 							</div>
+							{#if tax.ct_first_period_start && tax.ct_first_period_start >= '2023-06-01' && tax.ct_first_period_end && tax.ct_first_period_end <= '2024-02-29'}
+								<label class="check"><input type="checkbox" bind:checked={tax.ct_uae_formation} /><span>{t('ctx.uae_formation')}</span></label>
+							{/if}
 							{#each tax.ct_transitions ?? [] as period (period.start)}
 								<p class="small muted">{t('ts.ct_transition_saved')} <bdi>{period.start} – {period.end}</bdi></p>
 							{/each}

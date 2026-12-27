@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { get } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { money } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
 	import { AUDIT_OPINIONS, CT_ADD_BACKS, CT_ADJUSTMENTS, type CtFigures, type CtInputs, type CtProfile } from '#lib/types.ts';
 	import { PARTICIPATION_KINDS, type Participation } from '#lib/ct.ts';
 	import Field from './Field.svelte';
@@ -66,6 +66,9 @@
 		<a class="small" href="/c/{cid}/accounting?tab=reports">{t('ct.open_pl')}</a>
 	</div>
 
+	{#if ct.registration_waiver_by}
+		<p class="small">{t('ctx.registration_waiver', { date: date(ct.registration_waiver_by) })}</p>
+	{/if}
 	{#if !ct.taxable_person && reason}
 		<div class="alert">{tc('ct.not_taxable', reason)}</div>
 	{/if}
@@ -97,6 +100,7 @@
 		</div>
 
 		<dl class="ct">
+			{#if ct.tp_revenue_adjustment}<dt>{t('ctx.market_threshold')}</dt><dd class="num">{money(ct.revenue)}</dd>{/if}
 			<dt>{t('ct.pnl_revenue')}</dt><dd class="num">{money(ct.pnl.revenue)}</dd>
 			<dt>{t('ct.pnl_cost_of_sales')}</dt><dd class="num">− {money(ct.pnl.cost_of_sales)}</dd>
 			<dt>{t('ct.pnl_operating')}</dt><dd class="num">− {money(ct.pnl.operating_expenses)}</dd>
@@ -139,10 +143,13 @@
 					<Field id="ctp-pi-k-{i}" label={t('ctx.part_kind')} bind:value={l.kind} options={[{ value: '', label: '—' }, ...PARTICIPATION_KINDS.map((k) => ({ value: k, label: tc('ctx.part_kind', k) }))]} disabled={!editable} error={adjErrors[`ct.participation_income.${i}.kind`]} />
 					<Field id="ctp-pi-d-{i}" label={t('ctx.part_date')} type="date" bind:value={l.date} readonly={!editable} error={adjErrors[`ct.participation_income.${i}.date`]} />
 					<Field id="ctp-pi-a-{i}" label={t('ctx.part_amount')} bind:value={l.amount} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.participation_income.${i}.amount`]} />
+					{#if l.issuer_deduction || (l.kind === 'dividend' && held.find((p) => p.id === l.participation)?.country !== 'AE')}
+						<Field id="ctp-pi-ded-{i}" label={t('ctx.part_deductible')} bind:value={l.issuer_deduction} inputmode="decimal" dir="ltr" readonly={!editable} optional error={adjErrors[`ct.participation_income.${i}.issuer_deduction`]} />
+					{/if}
 					{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.participation_income = lines.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
 				</div>
 				{#if result(i)}
-					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
+					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{#if result(i)!.exempt_portion}{money(result(i)!.exempt_portion)} · {/if}{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
 				{/if}
 			{/each}
 			{#if editable && held.length}
@@ -225,6 +232,9 @@
 		{/if}
 
 		<h3>{t('ct.sbr')}</h3>
+		{#if ct.mne_member}
+			<Field id="ct-mne-prior" label={t('ctx.mne_prior')} hint={t('ctx.mne_prior_hint')} bind:value={inputs.mne_prior_revenue as string} error={adjErrors['ct.mne_prior_revenue']} inputmode="decimal" dir="ltr" readonly={!editable} />
+		{/if}
 		{#if ct.sbr_eligible}
 			<div class="alert">{t('ct.sbr_eligible')}</div>
 			<label class="check"><input type="checkbox" bind:checked={sbr} disabled={!editable} onchange={onchange} /><span>{t('ct.sbr_elect')}</span></label>
@@ -234,7 +244,7 @@
 		{/if}
 
 		{#if ct.entity === 'natural_person' && editable}
-			<Field id="ct-turnover" label={t('ct.turnover')} hint={t('ct.turnover_hint')} bind:value={inputs.turnover as string} inputmode="decimal" dir="ltr" />
+			<Field id="ct-turnover" label={t('ct.turnover')} hint={t('ct.turnover_hint') + ' ' + t('ctx.turnover_market')} bind:value={inputs.turnover as string} error={adjErrors['ct.turnover']} inputmode="decimal" dir="ltr" />
 		{/if}
 
 		<h3>{t('ctx.ftc_title')}</h3>
@@ -250,7 +260,7 @@
 				<Field id="ftc-e-{i}" label={t('ctx.ftc_evidence')} bind:value={x.evidence as string} optional maxlength={200} readonly={!editable} />
 				{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.foreign_tax = sources.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
 			</div>
-			{#if credit(i)}<p class="small muted">{t('ctx.ftc_credit', { attributable: money(credit(i)!.attributable), credit: money(credit(i)!.credit) })}</p>{/if}
+			{#if credit(i)}<p class="small muted">{t('ctx.ftc_credit', { attributable: money(credit(i)!.attributable), credit: money(credit(i)!.credit) })}{#if credit(i)!.unused != null} · {t('ctx.ftc_unused', { amount: money(credit(i)!.unused!) })}{/if}</p>{/if}
 		{/each}
 		{#if editable}
 			<div><button type="button" class="btn sm" onclick={() => (inputs.foreign_tax = [...sources, { country: '', income: '', tax_paid: '', evidence: '' }])}><Icon name="plus" size={16} />{t('ctx.ftc_add')}</button></div>

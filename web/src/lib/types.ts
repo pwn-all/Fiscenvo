@@ -949,6 +949,7 @@ export type TaxSettings = {
 	reminders: boolean;
 	ct_first_period_start?: string | null;
 	ct_first_period_end?: string | null;
+	ct_uae_formation?: boolean;
 	ct_transitions?: { start: string; end: string }[];
 	/** In the Tax Refunds for Tourists Scheme: box 2 of the VAT return takes the refunds. */
 	tourist_refund_scheme?: boolean;
@@ -1289,7 +1290,7 @@ export type Filing = {
 	/** A return submitted through a filing plugin: what the plugin reports, shown until an owner or admin confirms it. */
 	integrator_answer?: { status: 'filed' | 'rejected'; reference: string | null; message: string | null };
 	/** CT: errors of earlier Tax Periods corrected in this return (fields 9.5.1-9.5.4). */
-	ct_errors?: { period: string; increase: string; description: string }[];
+	ct_errors?: { period: string; increase: string; revenue?: string; description: string }[];
 	/** A filed Corporate Tax return while the books are open to its period's end: the day to close them to. */
 	offer_close_books?: string | null;
 	/** VAT: input tax deferred until verified (out of box 9 here), and released here. */
@@ -1330,6 +1331,7 @@ export type CtInputs = {
 	basis_change_approved?: boolean;
 	loss_continuity?: boolean | null;
 	turnover?: string | null;
+	mne_prior_revenue?: string | null;
 	/** A Qualifying Free Zone Person's answers for the period (`QFZP_CONDITIONS` → met). */
 	qfzp_conditions?: Record<string, boolean>;
 	/** Foreign income and tax paid per source (CT Law Art. 47). */
@@ -1373,11 +1375,13 @@ export type CtFigures = {
 	taxable_person: boolean;
 	entity: 'juridical' | 'natural_person';
 	first_period: boolean;
+	registration_waiver_by?: string;
 	basis: CtBasis;
 	basis_requested: CtBasis;
 	basis_change?: { from: CtBasis; adjustment: string; approval_required: boolean };
 	revenue: string;
 	revenue_accrual: string;
+	tp_revenue_adjustment?: string;
 	revenue_cash: string;
 	pnl: { revenue: string; cost_of_sales: string; gross_profit: string; operating_expenses: string; other_income: string; profit_before_tax: string };
 	accounting_profit: string;
@@ -1388,6 +1392,7 @@ export type CtFigures = {
 	exempt_income: string;
 	other_deductions: string;
 	income_before_losses: string;
+	mne_member?: boolean;
 	sbr_eligible: boolean;
 	sbr_elected: boolean;
 	sbr_blockers: string[];
@@ -1408,8 +1413,8 @@ export type CtFigures = {
 	qfzp_schedule?: QfzpSchedule;
 	/** Schedule 19, when the limitation applies or interest was carried. */
 	interest_cap?: InterestCap;
-	foreign_credits?: { country: string; income: string; tax_paid: string; attributable: string; credit: string }[];
-	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; reason: string }[]; exempt: string };
+	foreign_credits?: { country: string; income: string; tax_paid: string; attributable: string; credit: string; unused?: string }[];
+	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; exempt_portion?: string; reason: string }[]; exempt: string };
 	realisation?: { option: string; from: string; unrealised: string };
 	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
 	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */

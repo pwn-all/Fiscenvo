@@ -413,10 +413,10 @@
 		] as const;
 
 	// --- Tax Losses moved between two companies of the group (CT Law Art. 38) ------------------------------------
-	type Transfer = { from: string; to: string; amount: string; ownership: string };
+	type Transfer = { from: string; to: string; amount: string; ownership: string; owner?: string; held_since?: string };
 	let ltStart = $state(`${uaeToday().slice(0, 4)}-01-01`);
 	let transfers = $state<Transfer[]>([]);
-	let lt = $state({ from: '', to: '', amount: '', ownership: '100', confirmed: false });
+	let lt = $state({ from: '', to: '', amount: '', ownership: '100', owner: '', held_since: '', confirmed: false });
 	let ltErrs = $state<Record<string, string>>({});
 	const readTransfers = periodLoader<Transfer[]>(
 		(rows) => { transfers = rows ?? []; },
@@ -440,7 +440,7 @@
 			if (id !== selected || period !== ltStart) return;
 			void readTransfers(null);
 			transfers = rows;
-			lt = { ...lt, amount: '', confirmed: false };
+			lt = { ...lt, amount: '', owner: '', held_since: '', confirmed: false };
 			toast(t('ctx.lt_saved'));
 		} catch (err) {
 			ltErrs = fieldErrors(err);
@@ -725,7 +725,7 @@
 						<ul class="list">
 							{#each transfers as x (x.from + x.to)}
 								<li class="row between">
-									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}</span>
+									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}{#if x.owner} · {x.owner} · {x.held_since}{/if}</span>
 									<button class="btn sm ghost" onclick={() => takeBack(x)}>{t('ctx.lt_remove')}</button>
 								</li>
 							{/each}
@@ -738,6 +738,8 @@
 							<Field id="lt-from" label={t('ctx.lt_from_label')} bind:value={lt.from} options={[{ value: '', label: '—' }, ...group.companies.map((c) => ({ value: c, label: companyName(c) }))]} error={ltErrs.from} />
 							<Field id="lt-to" label={t('ctx.lt_to_label')} bind:value={lt.to} options={[{ value: '', label: '—' }, ...group.companies.filter((c) => c !== lt.from).map((c) => ({ value: c, label: companyName(c) }))]} error={ltErrs.to} />
 							<Field id="lt-amount" label={t('ctx.lt_amount')} bind:value={lt.amount} inputmode="decimal" dir="ltr" hint={t('ctx.lt_amount_hint')} error={ltErrs.amount} />
+							<Field id="lt-owner" label={t('ctx.lt_owner')} bind:value={lt.owner} error={ltErrs.owner} />
+							<Field id="lt-since" label={t('ctx.lt_since')} type="date" bind:value={lt.held_since} hint={t('ctx.lt_since_hint')} error={ltErrs.held_since} />
 							<Field id="lt-own" label={t('ctx.lt_ownership')} bind:value={lt.ownership} inputmode="decimal" dir="ltr" hint={t('ctx.lt_ownership_hint')} error={ltErrs.ownership} />
 						</div>
 						<label class="check"><input type="checkbox" bind:checked={lt.confirmed} /><span>{t('ctx.lt_confirm')}</span></label>

@@ -447,8 +447,13 @@ pub(crate) fn ct_corrected(
         basis.excluded_income = ms.iter().filter(|l| l.interest_excluded).map(|l| l.contribution).sum();
     }
     let change = ct::interest_again(&mut now, income - filed.taxable_income, interest, end);
-    let pre =
-        members.map_or(filed.pre_grouping_used, |ms| crate::tax_group::attribute_interest(ms, now.interest.as_ref()));
+    let pre = if let Some(ms) = members {
+        let (pre, joined) = crate::tax_group::attribute_interest(ms, now.interest.as_ref());
+        now.joined_income = joined;
+        pre
+    } else {
+        filed.pre_grouping_used
+    };
     let mut r = ct::relieve_again(&now, change, end, pool, pre);
     r.tax = if r.sbr_applied || !r.taxable_person {
         round2(Decimal::ZERO)
@@ -464,7 +469,9 @@ pub(crate) fn ct_corrected(
             r.warnings.push("sbr_available".into());
         }
     }
-    if let Some(rd) = &rd {
+    if filed.sbr_applied != r.sbr_applied {
+        ct::rd_reconsider(&mut r, rd.as_ref().unwrap_or(&filed.rd_brought_in), end);
+    } else if let Some(rd) = &rd {
         ct::rd_rebase(&mut r, rd, end);
     }
     let sources = serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();

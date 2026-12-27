@@ -2366,7 +2366,7 @@ fn joined_income(lines: &[MemberOut]) -> Vec<(Date, Decimal)> {
     let mut by_start = BTreeMap::new();
     for line in lines {
         if let Some(on) = line.joined_on.as_deref().and_then(v::parse_date) {
-            *by_start.entry(on).or_insert(Decimal::ZERO) += line.standalone_income;
+            *by_start.entry(on).or_insert(Decimal::ZERO) += line.attributable_income.unwrap_or(line.contribution);
         }
     }
     by_start.into_iter().collect()
@@ -2459,7 +2459,10 @@ fn member_losses(r: &mut corporate_tax::Result, lines: &mut [MemberOut]) {
 /// CTGTGR1 §9.2.3.1, examples 31–32. Allocate the deductible amount (including
 /// carry) over positive current NIE only. When the rule causes no limitation,
 /// each member deducts its own NIE. Cumulative rounding preserves the last fils.
-pub(crate) fn attribute_interest(lines: &mut [MemberOut], cap: Option<&corporate_tax::InterestCap>) -> Decimal {
+pub(crate) fn attribute_interest(
+    lines: &mut [MemberOut],
+    cap: Option<&corporate_tax::InterestCap>,
+) -> (Decimal, Vec<(Date, Decimal)>) {
     let total: Decimal = lines.iter().map(|l| l.net_interest.max(Decimal::ZERO)).sum();
     let limited = cap.filter(|c| c.deductible < c.net && !total.is_zero());
     let mut running = Decimal::ZERO;
@@ -2479,7 +2482,8 @@ pub(crate) fn attribute_interest(lines: &mut [MemberOut], cap: Option<&corporate
         // related adjustments disappear from attribution as from group profit.
         line.attributable_income = Some(round2(line.contribution + adjustment));
     }
-    lines.iter().map(MemberOut::usable).sum()
+    // Art. 42(4), CTGTGR1 example 35: both limits use post-elimination, post-interest income.
+    (lines.iter().map(MemberOut::usable).sum(), joined_income(lines))
 }
 
 /// Keep each participant's actual expenditure. All parties report the whole
@@ -2535,7 +2539,7 @@ pub fn compute(
             let f = &m.figures;
             let (exempt, deductions) =
                 (round2(f.exempt_income.max(Decimal::ZERO)), round2(f.other_deductions.max(Decimal::ZERO)));
-            // Participations, the realisation basis and approved downward transfer pricing go with the member's income.
+            // Participations, the realisation basis and downward transfer pricing go with the member's income.
             let others = round2(f.participation) + round2(f.unrealised) + round2(f.tp_downward.max(Decimal::ZERO));
             let standalone = round2(f.accounting_income) + f.add_backs.total() - exempt - deductions - others;
             // Rounded once on what the group keeps: two rounded totals can differ by a cent from it.
@@ -2613,7 +2617,7 @@ pub fn compute(
         losses_transferred: Decimal::ZERO,
         interest_excluded: false,
         pre_grouping: Decimal::ZERO,
-        joined_income: joined_income(&lines),
+        joined_income: Vec::new(),
         exempt_from: None,
         exemption_pending: false,
         rd: group_research(members)?,
@@ -3419,7 +3423,7 @@ impl<'a> OpenEnv<'a> {
             }
             // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
             let tp = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
-            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1)] {
+            for (key, amount) in [("tp_upward", tp.0), ("tp_downward", tp.1), ("tp_revenue", tp.2)] {
                 if !amount.is_zero() {
                     adj.insert(key.into(), amount);
                 }
@@ -3517,7 +3521,7 @@ impl<'a> OpenEnv<'a> {
                 foreign_tax: input.foreign_tax,
                 pre_grouping,
                 pre_grouping_continuity,
-                mne_member: m.profile.mne_member,
+                mne_member: input.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
                 rd: input.rd,
             });
@@ -4443,12 +4447,26 @@ async fn file_period(
         l.ms.iter().chain(&extra).filter(|m| l.tg.stay_of(m.id, &l.g.companies, p.start, p.end).is_some()).collect();
     // An R&D claim filed after the due date is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)).
     let filed_on = v::parse_date(&req.filed_on).expect("validated");
-    if filed_on > p.due && c.result.rd.as_ref().is_some_and(|s| s.credit > Decimal::ZERO) {
+    if let Some(schedule) = c.result.rd.as_ref().filter(|s| s.credit > Decimal::ZERO) {
         let mut accepted = false;
         for m in &period_ms {
-            accepted |= filings::ct_choices(&st, &m.ctx, p.start).await?.1.rd.is_some_and(|r| r.accepted_late);
+            let answers = filings::ct_choices(&st, &m.ctx, p.start).await?.1;
+            if let Some(claim) = answers.rd {
+                accepted |= claim.accepted_late;
+                if answers.audited != Some(true)
+                    && claim
+                        .projects
+                        .iter()
+                        .any(|p| schedule.lines.iter().any(|l| l.meets_minimum && l.spend.project_id == p.project_id))
+                {
+                    return Err(AppError::conflict(
+                        "ct_rd_audit_required",
+                        "Confirm audited financial statements for each member claiming R&D credit.",
+                    ));
+                }
+            }
         }
-        if !accepted {
+        if filed_on > p.due && !accepted {
             return Err(AppError::conflict(
                 "rd_claim_late",
                 "The group return claims an R&D tax credit but was filed after its due date: remove the claim, or confirm in a member's return that the FTA accepted the late claim",
@@ -4564,10 +4582,8 @@ fn group_corrected(
         interest: c.interest.clone(),
         prior_high: Some(sbr_prior_exceeded(&c.prior, c.sbr_prior_above_limit, p.start)),
     });
-    let mut revised = filed.clone();
-    revised.joined_income = joined_income(&lines);
     let after = crate::disclosures::ct_corrected(
-        &figures_of(&revised),
+        &figures_of(filed),
         (delta, &[], Decimal::ZERO),
         p.end,
         carried,
@@ -4921,6 +4937,8 @@ struct TransferIn {
     amount: Decimal,
     /// The common ownership declared (Art. 38(1)(c)).
     ownership: Decimal,
+    owner: String,
+    held_since: String,
     /// Confirmed: that ownership from the start of the period the loss arose in to the end of this one, and the same
     /// accounting standards (Art. 38(1)(d), (h)).
     confirmed: bool,
@@ -4980,6 +4998,10 @@ async fn put_loss_transfer(
     e.decimal("amount", req.amount, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
     if !req.amount.is_zero() {
         e.decimal("ownership", req.ownership, Decimal::from(TRANSFER_OWNERSHIP_MIN), Decimal::ONE_HUNDRED, 2);
+        e.text("owner", req.owner.trim(), 1, 150);
+        if v::parse_date(&req.held_since).is_none() {
+            e.add("held_since", "invalid_date");
+        }
         if !req.confirmed {
             e.add("confirmed", "required");
         }
@@ -4988,7 +5010,9 @@ async fn put_loss_transfer(
     let day = v::parse_date(&req.period_start);
     let periods = match (day, &from.settings, &to.settings) {
         (Some(d), Some(a), Some(b)) => {
-            let (pa, pb) = (ct_period(a, d), ct_period(b, d));
+            let pb = ct_period(b, d);
+            // The transferor may have been incorporated during the recipient’s year.
+            let pa = ct_period(a, pb.end);
             // The financial years end on the same day (Art. 38(1)(g)): the two periods end together.
             if !a.ct_started(pa.start) || !b.ct_started(pb.start) || pb.start != d || pa.end != pb.end {
                 e.add("period_start", "not_period_start");
@@ -5028,6 +5052,8 @@ async fn put_loss_transfer(
         trn: other.trn.clone(),
         amount: round2(req.amount),
         ownership: round2(req.ownership),
+        owner: Some(req.owner.trim().to_owned()),
+        held_since: Some(req.held_since.clone()),
     };
     filings::set_loss_transfer(&st, (&from.ctx, pa), (&to.ctx, pb), side("out", &to), side("in", &from)).await?;
     for m in [&from, &to] {
@@ -5062,9 +5088,9 @@ async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &
     for id in companies {
         let Ok(m) = member(st, auth, *id).await else { continue };
         let Some(s) = &m.settings else { continue };
-        let (_, choices) = filings::ct_choices(st, &m.ctx, ct_period(s, day).start).await?;
+        let (_, choices) = filings::ct_choices(st, &m.ctx, ct_period(s, day).end).await?;
         for t in choices.loss_transfers.iter().filter(|t| t.direction == "out") {
-            out.push(json!({ "from": m.id, "to": t.company, "amount": t.amount, "ownership": t.ownership }));
+            out.push(json!({ "from": m.id, "to": t.company, "amount": t.amount, "ownership": t.ownership, "owner":t.owner, "held_since":t.held_since }));
         }
     }
     Ok(Json(json!({ "period_start": start, "transfers": out })))

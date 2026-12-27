@@ -14,8 +14,8 @@
 //!   Financial Statements or at Market Value").
 //!
 //! Each schedule row can carry its transfer pricing method and arm's length (or Market) value with the evidence
-//! ([`TpValue`]): the difference is an upward adjustment of taxable income, or a downward one the FTA must approve
-//! (§16.1.9). A master file and a local file are required above the thresholds of MD 97/2023 Art. 2(1)
+//! ([`TpValue`]): the difference is an upward adjustment of taxable income, or a disclosed decrease
+//! (Art. 34(1), CTP011). A master file and a local file are required above the thresholds of MD 97/2023 Art. 2(1)
 //! ([`documentation_required`]); the local file covers only the parties of Art. 2(2)-(3) ([`in_local_file`]).
 use std::collections::BTreeMap;
 
@@ -88,6 +88,9 @@ pub struct Party {
     pub other_rate: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub independent: bool,
+    /// MD 97/2023 Art. 2(3)(d). Tag the establishment separately from its head office.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_rate_uae_pe: bool,
 }
 
 // A registration number can belong to several parties in a VAT group.
@@ -149,7 +152,7 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
         e.text(&format!("parties.{i}.name"), p.name.trim(), 1, 200);
         e.opt(&format!("parties.{i}.trn"), &p.trn, v::is_trn, "invalid_trn");
         e.opt_text(&format!("parties.{i}.tin"), &p.tin, 40);
-        if !v::is_country(&p.country) {
+        if !v::is_country(&p.country) || (p.same_rate_uae_pe && p.country == "AE") {
             e.add(format!("parties.{i}.country"), "invalid");
         }
         if !p.related_party && !p.connected_person {
@@ -378,7 +381,7 @@ pub struct TpValue {
     pub market_expenditure: Option<Decimal>,
     /// What supports it: a benchmarking study, quotes (text).
     pub evidence: Option<String>,
-    /// The FTA approved the downward adjustment (16.1.9: nil until it does).
+    /// Confirmation that the CTP011 evidence is held.
     pub downward_approved: bool,
 }
 
@@ -463,6 +466,9 @@ pub struct ConnectedRow {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Schedule {
+    /// Keep the export identities and local file tests with the approved rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parties: Vec<Party>,
     pub rows: Vec<Row>,
     /// Value of all Related Party transactions per type (income and expenditure added up).
     pub by_type: BTreeMap<String, Decimal>,
@@ -477,7 +483,7 @@ pub struct Schedule {
     /// The same total at the market values recorded (the recorded value where there is none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub related_total_market: Option<Decimal>,
-    /// Upward adjustments, and downward ones: approved (applied) and not (nil, CTGTXR1 16.1.9).
+    /// Applied adjustments. downward_pending is the portion awaiting confirmation of evidence.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub upward: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
@@ -487,6 +493,19 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    /// Directive 9/2026 clauses 1 and 3. Exclude financing principal and dividends.
+    pub(crate) fn revenue_gaps(&self, start: Date) -> impl Iterator<Item = (&Row, Decimal)> {
+        self.rows
+            .iter()
+            .filter(move |r| start.year() >= 2026 && !matches!(r.kind.as_str(), "liabilities" | "dividends"))
+            .filter_map(|r| Some((r, r.recorded.as_ref()?.market_income? - r.income)))
+            .filter(|(_, gap)| !gap.is_zero())
+    }
+
+    pub(crate) fn revenue_change(&self, start: Date) -> Decimal {
+        self.revenue_gaps(start).map(|(_, gap)| gap).sum()
+    }
+
     /// A person Art. 36(6) takes out of Clause 1 (`Profile::connected_limit_exempt`): what it pays a Connected Person is
     /// not limited to Market Value, so nothing is added back; the payments are still disclosed (16.2).
     pub fn without_connected_limit(&mut self) {
@@ -543,13 +562,13 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero));
             upward += up;
             disallowed.insert((party, kind.clone()), (-x).max(zero));
-            if v.is_some_and(|v| v.downward_approved) {
-                downward += down
-            } else {
-                downward_pending += down
+            downward += down;
+            if !v.is_some_and(|v| v.downward_approved) {
+                downward_pending += down;
             }
             let sizes = by_type[&kind];
-            let disclose = related_required && kind != "dividends" && (sizes.0 > per_type || sizes.1 > per_type);
+            let disclose =
+                down > zero || (related_required && kind != "dividends" && (sizes.0 > per_type || sizes.1 > per_type));
             Row {
                 disclose,
                 party,
@@ -609,11 +628,16 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         }
     }
     Schedule {
+        parties: parties
+            .iter()
+            .filter(|p| rows.iter().any(|r| r.party == p.id) || connected.iter().any(|c| c.party == p.id))
+            .cloned()
+            .collect(),
         connected_required: connected.iter().any(|c| c.disclose),
         rows,
         by_type: by_type.into_iter().map(|(k, v)| (k, round2(v.0))).collect(),
         related_total: round2(related_total),
-        related_required,
+        related_required: related_required || downward > zero,
         connected,
         total_threshold: total,
         type_threshold: per_type,
@@ -645,7 +669,7 @@ pub fn documentation_required(
 /// resident under Small Business Relief or taxed at another rate; never a natural person or partner dealing as if
 /// independent. A resident taxed like the company is left out.
 pub fn in_local_file(p: &Party) -> bool {
-    !p.independent && (p.country != "AE" || p.exempt || p.sbr || p.other_rate)
+    !p.independent && !p.same_rate_uae_pe && (p.country != "AE" || p.exempt || p.sbr || p.other_rate)
 }
 
 /// The local file's transactions: the schedule's rows of the parties it covers, with what was recorded for them.
@@ -708,11 +732,11 @@ pub fn table(
     let mut rows = vec![vec![format!("Tax Period {start} to {end}"), String::new()]];
     for r in &s.rows {
         let p = who(r.party);
-        let approved = r.recorded.as_ref().is_some_and(|v| v.downward_approved);
-        let down = if r.downward.is_zero() || approved {
+        let confirmed = r.recorded.as_ref().is_some_and(|v| v.downward_approved);
+        let down = if r.downward.is_zero() || confirmed {
             amount(r.downward)
         } else {
-            format!("{} (not approved)", r.downward)
+            format!("{} (evidence unconfirmed)", r.downward)
         };
         rows.push(vec![
             p.name.clone(),
@@ -762,14 +786,14 @@ pub fn table(
     if let Some(m) = s.related_total_market {
         rows.push(line("The same at arm's length / market value".into(), 9, m.to_string()));
     }
-    let label = format!("Related Party schedule required (above AED {})", s.total_threshold);
+    let label = format!("Related Party schedule required (above AED {} or a decrease)", s.total_threshold);
     rows.push(line(label, 7, yes(s.related_required)));
     let label = format!("Connected Person schedule required (one person above AED {})", s.connected_threshold);
     rows.push(line(label, 7, yes(s.connected_required)));
     if !(s.upward.is_zero() && s.downward.is_zero() && s.downward_pending.is_zero()) {
         rows.push(line("Upward adjustments (added to taxable income)".into(), 10, s.upward.to_string()));
-        rows.push(line("Downward adjustments approved by the FTA (deducted)".into(), 11, s.downward.to_string()));
-        rows.push(line("Downward adjustments not approved (nil)".into(), 11, s.downward_pending.to_string()));
+        rows.push(line("Downward adjustments deducted".into(), 11, s.downward.to_string()));
+        rows.push(line("Decreases with evidence unconfirmed".into(), 11, s.downward_pending.to_string()));
     }
     (header, rows)
 }
@@ -960,7 +984,7 @@ mod tests {
 
     /// Recorded transactions of 39m with an arm's length value of 41m require the schedule (CTGTXR1 §16.1: "recorded
     /// ... or at Market Value"); the 2m is an upward adjustment. Goods bought for 1m worth 1.2m at arm's length are a
-    /// downward one, nil until the FTA approves it.
+    /// downward one, disclosed regardless of the thresholds.
     #[test]
     fn market_values_and_adjustments() {
         let rp = party(true, false);
@@ -986,9 +1010,13 @@ mod tests {
             (s.related_total, s.related_total_market, s.related_required),
             (d("40000000.00"), Some(d("42200000.00")), true)
         );
-        assert_eq!((s.upward, s.downward, s.downward_pending), (d("2000000.00"), d("0.00"), d("200000.00")));
+        assert_eq!((s.upward, s.downward, s.downward_pending), (d("2000000.00"), d("200000.00"), d("200000.00")));
         let goods = s.rows.iter().find(|r| r.kind == "goods").unwrap();
         assert_eq!((goods.upward, goods.downward), (d("0.00"), d("200000.00")));
+        assert!(goods.disclose);
+        let small = schedule(std::slice::from_ref(&rp), &txns[1..], &values);
+        assert!(small.related_required && small.rows[0].disclose);
+        assert_eq!(small.downward, d("200000"));
         values.get_mut(&value_key(rp.id, "goods")).unwrap().downward_approved = true;
         let s = schedule(std::slice::from_ref(&rp), &txns, &values);
         assert_eq!((s.downward, s.downward_pending), (d("200000.00"), d("0.00")));
@@ -1024,15 +1052,18 @@ mod tests {
         let resident = party(true, false);
         let mut abroad = party(true, false);
         abroad.country = "IN".into();
+        let branch = Party { id: Uuid::now_v7(), same_rate_uae_pe: true, ..abroad.clone() };
         let free_zone = Party { other_rate: true, ..party(true, false) };
         let txns = vec![
             txn(&resident, "services", true, "1000"),
             txn(&abroad, "services", true, "2000"),
+            txn(&branch, "services", false, "2000000"),
             txn(&free_zone, "goods", false, "3000"),
         ];
-        let parties = [resident.clone(), abroad.clone(), free_zone.clone()];
+        let parties = [resident.clone(), abroad.clone(), free_zone.clone(), branch.clone()];
         let local = local_file(&parties, &schedule(&parties, &txns, &BTreeMap::new()));
         let covered: Vec<Uuid> = local.rows.iter().map(|r| r.party).collect();
+        assert!(!covered.contains(&branch.id));
         assert!(!covered.contains(&resident.id) && covered.contains(&abroad.id) && covered.contains(&free_zone.id));
         assert!(!in_local_file(&Party { independent: true, ..abroad }), "a natural person dealing as if independent");
     }

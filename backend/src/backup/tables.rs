@@ -285,6 +285,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "ct_year_end_month",
     "ct_first_period_start",
     "ct_first_period_end",
+    "ct_uae_formation",
     "ct_transitions",
     "reminders",
     "ai_autonomy",

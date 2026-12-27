@@ -256,15 +256,27 @@ pub fn classify(
     let mut out: BTreeMap<(String, Option<String>, &'static str), Line> = BTreeMap::new();
     for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
         let invoice = p.source_id.and_then(|id| by_id.get(&id).copied());
-        for l in p.lines.iter().filter(|l| is_income(&l.account)) {
-            let amount = l.credit - l.debit;
+        for l in &p.lines {
+            // CD 100 Art. 4 uses gross proceeds. An invoice (or its credit note)
+            // already carries the sale. Ignore disposal gains and clearing lines.
+            // A direct disposal instead receives the proceeds in the bank.
+            let (account, amount) = if p.source == "disposal" {
+                if l.account != crate::ledger::acct::BANK {
+                    continue;
+                }
+                (crate::ledger::acct::OTHER_INCOME, l.debit - l.credit)
+            } else if is_income(&l.account) {
+                (l.account.as_str(), l.credit - l.debit)
+            } else {
+                continue;
+            };
             if amount.is_zero() {
                 continue;
             }
             let shares = match (p.source_id.and_then(|id| overrides.get(&id)), invoice) {
                 (Some(class), _) => vec![((Some(class.clone()), "document"), Decimal::ONE)],
-                (None, Some(s)) => invoice_shares(s, rules, &l.account),
-                (None, None) => vec![(rule(rules, "account", &l.account).unwrap_or((None, "none")), Decimal::ONE)],
+                (None, Some(s)) => invoice_shares(s, rules, account),
+                (None, None) => vec![(rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE)],
             };
             let weight: Decimal = shares.iter().map(|s| s.1).sum();
             let mut left = amount;
@@ -300,6 +312,57 @@ pub fn classify(
         }
     }
     out.into_values().filter(|l| !l.amount.is_zero()).collect()
+}
+
+/// Directive 9/2026. A party/type assessment follows the documents that earned
+/// that revenue and each document's class mix. Unmatched adjustments stay unclassified.
+pub(crate) fn market_revenue(
+    lines: &mut Vec<Line>,
+    start: Date,
+    tp: &crate::transfer_pricing::Schedule,
+    txns: &[crate::transfer_pricing::Txn],
+) {
+    let mut changes = BTreeMap::<Option<Uuid>, Decimal>::new();
+    for (row, gap) in tp.revenue_gaps(start) {
+        let mut left = gap;
+        if !row.income.is_zero() {
+            let mut matching =
+                txns.iter().filter(|t| t.income && t.party == row.party && t.kind == row.kind).peekable();
+            while let Some(t) = matching.next() {
+                let part = if matching.peek().is_none() { left } else { round2(gap * t.amount / row.income) };
+                *changes.entry(t.id).or_default() += part;
+                left -= part;
+            }
+        }
+        *changes.entry(None).or_default() += left;
+    }
+    let mut unknown = changes.remove(&None).unwrap_or_default();
+    for (id, gap) in changes {
+        let total: Decimal = lines.iter().filter(|l| l.id == id).map(|l| l.amount).sum();
+        if total.is_zero() {
+            unknown += gap;
+            continue;
+        }
+        let mut left = gap;
+        let mut hits = lines.iter_mut().filter(|l| l.id == id).peekable();
+        while let Some(line) = hits.next() {
+            let part = if hits.peek().is_none() { left } else { round2(gap * line.amount / total) };
+            line.amount += part;
+            left -= part;
+        }
+    }
+    if !unknown.is_zero() {
+        lines.push(Line {
+            id: None,
+            source: "manual",
+            reference: "Art. 34".into(),
+            customer: None,
+            customer_id: None,
+            class: None,
+            by: "none",
+            amount: unknown,
+        });
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -567,6 +630,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn market_income_changes_de_minimis() {
+        use crate::transfer_pricing::{self as tp, Party, TpValue, Txn};
+        let p = Party { id: Uuid::now_v7(), related_party: true, ..Default::default() };
+        let id = Uuid::now_v7();
+        let txns = [Txn {
+            id: Some(id),
+            party: p.id,
+            source: "invoice",
+            reference: String::new(),
+            date: None,
+            kind: "services".into(),
+            income: true,
+            amount: d("50000"),
+            by: "default",
+        }];
+        let values = BTreeMap::from([(
+            tp::value_key(p.id, "services"),
+            TpValue { market_income: Some(d("60000")), ..Default::default() },
+        )]);
+        let schedule = tp::schedule(&[p], &txns, &values);
+        let mut lines =
+            vec![line(Some("qualifying"), "950000"), Line { id: Some(id), ..line(Some("non_qualifying"), "50000") }];
+        market_revenue(&mut lines, date!(2026 - 01 - 01), &schedule, &txns);
+        let result = revenue(&lines, &[]);
+        assert_eq!(
+            (result.de_minimis_revenue, result.de_minimis_limit, result.de_minimis_met),
+            (d("60000"), d("50500"), false)
+        );
+    }
+
     /// Worked example: AED 100m of revenue, the limit is the lower of 5m (5%) and AED 5m. Exactly
     /// 5m of non-qualifying revenue passes, one fils more fails; excluded revenue does not count.
     #[test]
@@ -739,6 +833,39 @@ mod tests {
         // Billed as a disclosed agent it is the principal's sale: no revenue or VAT of ours.
         inv.doc.input.transaction_flags = "00000100".into();
         assert_eq!(inv.doc.booked_aed(), (d("0.00"), d("0.00")));
+    }
+
+    #[test]
+    fn gross_disposal_threshold() {
+        let day = date!(2026 - 03 - 01);
+        let post = |source, lines| Posting {
+            date: day,
+            source,
+            source_id: Some(Uuid::now_v7()),
+            reference: "Van".into(),
+            memo: String::new(),
+            lines,
+        };
+        let rules = [Rule { by: "account".into(), key: "4100".into(), class: "non_qualifying".into() }];
+        for (price, met) in [("99999.99", true), ("100000", true), ("100000.01", false)] {
+            let amount = d(price);
+            let mut rows = vec![
+                post("invoice", vec![PostLine::credit("4100", amount)]),
+                post("disposal", vec![PostLine::debit("4100", amount), PostLine::credit("1500", amount)]),
+            ];
+            let run = |entries: &[Posting]| {
+                let mut ls = classify(entries, &[], |a| a.starts_with('4'), day, day, &rules, &BTreeMap::new());
+                ls.extend([line(Some("qualifying"), "9500000"), line(Some("non_qualifying"), "400000")]);
+                revenue(&ls, &[])
+            };
+            assert_eq!(run(&rows).de_minimis_met, met);
+            assert_eq!(run(&rows).non_qualifying, d("400000") + amount);
+            rows.push(post("credit_note", vec![PostLine::debit("4100", amount)]));
+            rows.push(post("disposal", vec![PostLine::credit("4100", amount), PostLine::debit("1500", amount)]));
+            assert_eq!(run(&rows).total_revenue, d("9900000"));
+            let direct = post("disposal", vec![PostLine::debit("1010", amount), PostLine::credit("4100", d("5000"))]);
+            assert_eq!(run(&[direct]).non_qualifying, d("400000") + amount);
+        }
     }
 
     #[test]
