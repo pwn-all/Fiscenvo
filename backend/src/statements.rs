@@ -798,7 +798,8 @@ pub(crate) async fn aging_of(
     });
     let (ledger_total, mut unbilled, revalued) = control(books, account, as_of, &mut items);
     if payables && !unbilled.is_empty() {
-        let orders = crate::purchasing::load_all(st, ctx).await?;
+        let billed = |o: &crate::purchasing::Po| unbilled.iter().any(|u| u.reference == o.number);
+        let orders = crate::purchasing::load_where(st, ctx, billed).await?;
         for u in &mut unbilled {
             let order = orders.iter().find(|o| !u.reference.is_empty() && o.number == u.reference);
             u.party = order.map(|o| o.doc.input.supplier.name.clone());

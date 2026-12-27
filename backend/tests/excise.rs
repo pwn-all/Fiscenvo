@@ -2130,6 +2130,44 @@ async fn an_order_from_abroad_says_who_pays_the_excise() {
     assert_eq!(listed(&w.period("2026-09").await), Some(json!([id])));
 }
 
+/// The return asks about every receipt of its period, however many orders came after the order it is on.
+#[tokio::test]
+async fn the_return_checks_receipts_on_old_orders() {
+    let Some(mut w) = warehouse("2026-10-01").await else { return };
+    let orders = format!("{}/purchase-orders", w.base);
+    let mut old = Vec::new();
+    for day in ["2026-09-01", "2026-09-30", "2026-08-31"] {
+        let order = json!({ "supplier": { "name": "Kraft Getraenke GmbH", "country": "DE" }, "issue_date": "2026-08-01",
+            "currency": "AED", "lines": [{ "item_id": w.energy, "description": "Energy", "quantity": "1000",
+            "unit_code": "H87", "unit_price": "2", "tax_category": "S" }] });
+        let id = w.b.ok("POST", &orders, Some(order)).await["id"].as_str().unwrap().to_string();
+        w.b.ok("POST", &format!("{orders}/{id}/mark-sent"), None).await;
+        let receipt = json!({ "date": day, "location_id": w.main, "lines": [{ "line": 0, "quantity": "1000" }] });
+        w.b.ok("POST", &format!("{orders}/{id}/receive"), Some(receipt)).await;
+        old.push(id);
+    }
+    for _ in 0..1000 {
+        let order = json!({ "supplier": { "name": "Office Mart" }, "issue_date": "2026-09-02", "currency": "AED",
+            "lines": [{ "description": "Pens", "quantity": "1", "unit_code": "C62", "unit_price": "1", "tax_category": "S" }] });
+        w.b.ok("POST", &orders, Some(order)).await;
+    }
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-09-01",
+        "activities": ["importer", "warehouse_keeper"], "export_evidence": true });
+    w.b.ok("PUT", &format!("{}/excise/settings", w.base), Some(settings)).await;
+    let september = w.period("2026-09").await;
+    let checks = september["checks"].as_array().unwrap();
+    let mut listed: Vec<&str> = checks.iter().find(|c| c["code"] == "excise_foreign_receipts").unwrap()["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    listed.sort();
+    let mut first_and_last = [old[0].as_str(), old[1].as_str()];
+    first_and_last.sort();
+    assert_eq!(listed, first_and_last);
+}
+
 /// A batch a producer makes is owed to nobody: its cost is absorbed in 5180, against the materials in 5100.
 #[tokio::test]
 async fn production_is_not_owed_to_a_supplier() {

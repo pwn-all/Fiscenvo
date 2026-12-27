@@ -86,11 +86,12 @@ the order is billed (turned into a purchase).
     releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
   - stock costs what the supplier charges (IAS 2.10-11). When the bill's price, its exchange rate or VAT that cannot be
     recovered makes the goods cost more or less than the order's price they came in at, the difference moves to the goods
-    on the day both the receipt and the bill are in the books: units still held take it in Inventory, units already sold
-    in Cost of sales ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). 100 units received at AED 10 and billed at
+    on the day both the receipt and the bill are in the books: the share still in the average cost of the stock goes to
+    Inventory, the rest to Cost of sales ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). 100 units received at AED 10 and billed at
     AED 9.50 are worth AED 950. Editing the bill's price moves the difference with it. Bills linked to their receipts by
     earlier versions keep the order's price in stock and the difference in the bill's account; so does a bill whose
-    lines are regrouped, because they no longer say what each receipt cost.
+    lines are regrouped (`regrouped` on the order's bill), because they no longer say what each receipt cost, also for the
+    goods that arrive after it.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name) and currency. An explicit order number
   (IBT-013) takes precedence. A conflicting reference prevents a suggestion. Otherwise an invoice
@@ -128,7 +129,8 @@ bills to pay and a batch refuses it (`422 expense_ids.N: on_hold`), until an adm
 who recorded it approves it (Approvals → Documents, or `POST …/purchase-orders/:id/bills/:bill/approve`). Rejecting it
 keeps it held (a disputed bill: the supplier sends a credit note) and it can still be approved later. The decision
 stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
-bank is a person's decision and is not held.
+bank is a person's decision and is not held. A corrected copy of the bill is held from the member who entered the copy,
+also when another member's approval of the copy brings it to the order.
 
 Editing the supplier's bill recalculates the variance using its original order quantities, current
 amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
@@ -290,7 +292,8 @@ single line sent is stored as the header: one-line purchases post and report the
   a first VAT period's end or a last day of registration in the tax settings, that day against the registration, so a
   late bill of the final period is still recovered; without either, whether the company is registered now. To claim input
   tax paid before registering (Art. 56), set the purchase's `vat_date` in the first return and its recoverable share.
-  Purchases recorded with a share stay as they are; **Accounting → Close** counts those of a day without registration
+  Until its day falls in the registration, an edit claims no larger share than the purchase has, and a corrected copy
+  none. Purchases recorded with a share stay as they are; **Accounting → Close** counts those of a day without registration
   (`input_vat_not_registered`).
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.

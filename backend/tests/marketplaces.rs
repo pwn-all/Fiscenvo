@@ -673,3 +673,116 @@ async fn refunds_are_credited_up_to_what_the_summaries_have_left() {
     // Every dirham of the summaries (1,155) is credited; four fees of 10 stay to be paid out of clearing.
     assert_eq!((balance(&tb, "4000"), balance(&tb, "2100"), balance(&tb, "1160")), (d("0"), d("0"), d("-40")), "{tb}");
 }
+
+/// A refund over summaries of two establishments makes a credit note for each, also when an import that planned one
+/// resumes; refunds that round apart from their summary leave nothing in clearing.
+#[tokio::test]
+async fn refunds_follow_the_establishment_and_the_rounding_of_their_summaries() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &format!("moved-{run}@market.ae"), "correct horse battery staple").await;
+    let mut profile = json!({ "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL",
+        "legal_id": "1", "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let key = company["recovery_key"].as_str().unwrap();
+    let mk = format!("{base}/marketplaces");
+    let report = |reference: &str, sales: &[(&str, &str, &str, &str)]| {
+        let rows: Vec<Value> = sales
+            .iter()
+            .map(|(date, order, amount, emirate)| {
+                json!({ "date": date, "order": order, "kind": "sale", "amount": amount, "emirate": emirate })
+            })
+            .collect();
+        json!({ "marketplace": "noon", "reference": reference, "rows": rows, "payouts": [] })
+    };
+    let import = async |b: &mut Browser, r: &Value| {
+        let s = b.ok("POST", &format!("{mk}/import"), Some(r.clone())).await["settlement"].clone();
+        assert_eq!((s["status"].as_str(), num(&s["unbooked"])), (Some("booked"), Decimal::ZERO), "{s}");
+        s
+    };
+    // The establishment, the total and the summary of each credit note.
+    let notes = async |b: &mut Browser, s: &Value| {
+        let mut out = Vec::new();
+        for x in docs(s, "credit_note") {
+            let cn = b.ok("GET", &format!("{base}/invoices/{}", x["id"].as_str().unwrap()), None).await;
+            assert_eq!(
+                (cn["status"].as_str(), num(&x["total"])),
+                (Some("issued"), num(&cn["totals"]["tax_inclusive"]))
+            );
+            let of = cn["credit_note"]["original_invoice_id"].clone();
+            out.push((cn["emirate"].as_str().unwrap().to_string(), num(&x["total"]), of));
+        }
+        out
+    };
+
+    // Sold from Dubai to two emirates, then the company moves to Abu Dhabi.
+    let january = report("M-1", &[("2027-01-10", "A1", "210", "RAK"), ("2027-01-11", "A2", "210", "SHJ")]);
+    let s = import(&mut ceo, &january).await;
+    let sold = |emirate: &str| docs(&s, "invoice").into_iter().find(|x| x["emirate"] == emirate).unwrap()["id"].clone();
+    let (rak, shj) = (sold("RAK"), sold("SHJ"));
+    profile["address"] = json!({ "street": "Hamdan 1", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" });
+    ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    // 105 sold and 315 refunded: 105 on the new summary, 210 on Dubai's.
+    let february = report("M-2", &[("2027-02-05", "B1", "105", "RAK"), ("2027-02-06", "B2", "-315", "RAK")]);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(february.clone())).await;
+    assert_eq!((docs(&plan, "credit_note").len(), num(&plan["unbooked"])), (2, Decimal::ZERO), "{plan}");
+    let s = import(&mut ceo, &february).await;
+    let new = docs(&s, "invoice")[0]["id"].clone();
+    let split = |new: Value, old: Value| vec![("AUH".to_string(), d("105"), new), ("DXB".to_string(), d("210"), old)];
+    assert_eq!(notes(&mut ceo, &s).await, split(new, rak));
+
+    // The same planned as one credit note and stopped before it was made.
+    let march = report("M-3", &[("2027-03-05", "C1", "105", "SHJ")]);
+    let s = import(&mut ceo, &march).await;
+    let new = docs(&s, "invoice")[0]["id"].clone();
+    let id = s["id"].as_str().unwrap().to_string();
+    let reopen = async |id: &str| {
+        let sql = "UPDATE marketplace_settlements SET status = 'importing' WHERE id = $1::uuid";
+        sqlx::query(sql).bind(id).execute(&db).await.unwrap();
+    };
+    common::edit_sealed(&db, &base, key, "marketplace_settlements", &id, |s| {
+        s["left"] = json!("-210");
+        let mut step = s["steps"][0].clone();
+        (step["kind"], step["id"], step["number"]) = (json!("credit_note"), Value::Null, Value::Null);
+        (step["amount"], step["total"], step["done"]) = (json!("315"), json!("315"), json!(false));
+        s["steps"].as_array_mut().unwrap().push(step);
+    })
+    .await;
+    reopen(&id).await;
+    let s = import(&mut ceo, &march).await;
+    assert_eq!(notes(&mut ceo, &s).await, split(new, shj));
+    assert_eq!(num(&s["left"]), d("-210"));
+
+    // 52.61 is 50.10 and 2.51. Refunds of 26.30 (25.05 and 1.25) and 26.31 (25.05 and the 1.26 left).
+    import(&mut ceo, &report("F-1", &[("2027-05-05", "D1", "52.61", "FUJ")])).await;
+    let s = import(&mut ceo, &report("F-2", &[("2027-06-05", "D2", "-26.30", "FUJ")])).await;
+    assert_eq!(num(&docs(&s, "credit_note")[0]["total"]), d("26.30"));
+    let july = report("F-3", &[("2027-07-05", "D3", "-26.31", "FUJ")]);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(july.clone())).await;
+    assert_eq!((num(&docs(&plan, "credit_note")[0]["total"]), num(&plan["unbooked"])), (d("26.31"), Decimal::ZERO));
+    let s = import(&mut ceo, &july).await;
+    assert_eq!((notes(&mut ceo, &s).await[0].1, num(&s["left"])), (d("26.31"), d("-26.31")));
+    // Stopped after issue with a step a fil short: it takes the credit note as issued.
+    let id = s["id"].as_str().unwrap().to_string();
+    common::edit_sealed(&db, &base, key, "marketplace_settlements", &id, |s| {
+        (s["left"], s["unbooked"]) = (json!("-26.30"), json!("0.01"));
+        (s["steps"][0]["total"], s["steps"][0]["done"]) = (json!("26.30"), json!(false));
+    })
+    .await;
+    reopen(&id).await;
+    let s = import(&mut ceo, &july).await;
+    assert_eq!((notes(&mut ceo, &s).await[0].1, num(&s["left"])), (d("26.31"), d("-26.31")));
+
+    // Every sale was refunded: nothing is left of sales, output VAT or clearing.
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-12-31"), None).await;
+    assert_eq!(["4000", "2100", "1160"].map(|code| balance(&tb, code)), [Decimal::ZERO; 3], "{tb}");
+}
