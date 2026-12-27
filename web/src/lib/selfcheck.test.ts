@@ -29,6 +29,11 @@ test('Cheque month totals keep currencies separate and use the part collected', 
 		{ currency: 'USD', amount: '1000', paid: null },
 		{ currency: 'AED', amount: '100', paid: '5.10' }
 	]), [{ currency: 'AED', amount: '1005.10' }, { currency: 'USD', amount: '1000.00' }]);
+	// AED 40 of 100, then the other 60; the second collection undone.
+	const first = { clearing: { date: '2026-12-01', account: '1010', line: null, amount: '40' } };
+	const twice = { currency: 'AED', amount: '100', paid: '60', prior: [first] };
+	assert.deepEqual(chequeTotals([twice]), [{ currency: 'AED', amount: '100.00' }]);
+	assert.deepEqual(chequeTotals([{ ...twice, paid: '40', prior: [] }]), [{ currency: 'AED', amount: '40.00' }]);
 });
 
 test('Foreign orders exclude reverse charge from the amount to pay', () => {
@@ -2934,7 +2939,7 @@ test('a loan’s true-up: the same rule whatever a share’s return records, its
 });
 
 import { purchaseTotals } from './purchasing.ts';
-import { leaveGuard } from './dismiss.ts';
+import { leaveGuard, trackEdits } from './dismiss.ts';
 import { ar as arabic } from './i18n/dicts.ts';
 
 test('purchases add up as the books do: a release from customs suspension brings its VAT, not the goods again', () => {
@@ -2982,6 +2987,25 @@ test('leaving with unsaved work asks once, stays on No, and never holds back the
 	dirty = false;
 	await guard(nav('/c/1/items'));
 	assert.deepEqual([cancelled, asked], [4, 3]);
+});
+
+test('a form is edited by typing, choosing or a button that changes it, not by searching or by what loads', () => {
+	const form = { lines: ['100', '900'], location: '' };
+	const edits = trackEdits(() => form);
+	const click = (does: () => void) => (edits.on.onclickcapture(), does(), edits.on.onclick());
+	const input = (type: string) => edits.on.oninput({ target: { type } } as unknown as Event);
+	click(() => {});
+	input('search');
+	form.location = 'main'; // filled in once the locations load
+	click(() => {});
+	assert.equal(edits.edited, false);
+	click(() => form.lines.splice(1, 1));
+	assert.equal(edits.edited, true);
+	click(() => {});
+	assert.equal(edits.edited, true, 'until it is saved');
+	edits.edited = false;
+	input('text');
+	assert.equal(edits.edited, true);
 });
 
 test('Arabic: the FTA is the tax authority, and accounting labels keep their meaning', () => {

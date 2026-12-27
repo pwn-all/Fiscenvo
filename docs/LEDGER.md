@@ -712,7 +712,7 @@ the one after the current close date (the start of the year when the books were 
 | Check | Blocks closing |
 | ----- | -------------- |
 | Bank lines not reconciled, dated on or before the day, those of archived accounts included (`accounts` names these accounts: unarchive one to reconcile or ignore its lines) | yes |
-| Draft invoices and credit notes with an issue date or posting date in the period, including an earlier supply date (`href` opens the invoice list on them) | yes |
+| Draft invoices and credit notes with an issue date or posting date in the period, including an earlier supply date, or whose stock left in it (a stock item or kit released before the invoice; goods already delivered on a delivery note do not count) (`href` opens the invoice list on them) | yes |
 | Purchases waiting for approval dated in the period | yes |
 | Payroll runs of its months not approved | yes |
 | Deliveries not invoiced | no, to review |
@@ -730,11 +730,11 @@ These reviews do not block closing or post journals. Free zone forms are exclude
 hidden, ask a member with complete books to review.
 
 - At the financial year end the checklist estimates the statutory reserve from positive full-year accrual
-  profit after tax. The rate is 5% for an LLC and 10% for a public or private joint stock company. It limits
-  the suggestion to the gap between the opening reserve and half of share capital (3000). Without positive
-  capital on record it suggests the full annual allocation. Check paid-up capital for a joint stock company,
-  any higher requirements in the articles and the partners’ or general assembly’s decision before stopping.
-  Deduct reserves before distributing profits.
+  profit after tax. The rate is 5% for an LLC and 10% for a public or private joint stock company. Reaching half
+  of share capital (3000) does not end the allocation by itself: the partners or the general assembly may decide
+  to stop it. When the year's allocation takes the reserve past half, the check says so beside the ordinary
+  amount and stays open for review until that amount is posted. Check paid-up capital for a joint stock company
+  and any higher requirements in the articles. Deduct reserves before distributing profits.
 - Debit 3100 and credit a custom equity account named **Statutory reserve**, **Legal reserve**,
   **الاحتياطي القانوني** or **احتياطي قانوني**. The check counts that year's net journal transfers from 3100,
   including reversals. It shows the annual target and the balance to post.
@@ -747,7 +747,8 @@ The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the memb
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
 owners and admins) checks the blocking entries and tasks after waiting for earlier writers, then signs and sets
 the close-the-books date under the same company lock. The signature records the period start for subsequent
-checks. Both closing routes freeze capitalised residual VAT, and asset edits compare depreciation including that VAT.
+checks. Saving the tasks and closing both send the checklist's `updated_at` as read: when another member changed it
+since, the answer is `409 close_changed` and nothing is saved or closed. Both closing routes freeze capitalised residual VAT, and asset edits compare depreciation including that VAT.
 A closed period's task list is read-only until the books are reopened. On the screen, **Close the books** saves tasks
 not saved yet first, and changing the date with unsaved tasks asks before dropping them. While a blocking check fails
 or a task is
@@ -904,7 +905,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET / PUT / DELETE | `/recurring-journals/:id` | viewer / accountant | With `upcoming` and `history` (`status`: posted, pending, rejected) |
 | POST | `/recurring-journals/:id/pause` | accountant | `{ paused }` |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
-| GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `cost_held` (the cost still in the books: none after a disposal, less after a partial one; the page's total adds these up), `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
+| GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `cost_held` (the cost in the books today: none before the acquisition or after a disposal, less after a partial one; the page's total adds these up), `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
 | GET, POST | `/asset-classes` | viewer, admin | List or create a class with `name`, `intangible`, `cost_account`, `accumulated_account`, `expense_account`, `impairment_account`, `useful_life_months` and method fields above |
 | GET | `/fixed-assets/roll-forward?from=&to=&format=` | viewer | Inclusive dates, JSON, CSV, XLSX or PDF |

@@ -3531,7 +3531,56 @@ async fn capital_at_close() {
         assert_eq!(reserve["remaining"], left);
         assert_eq!(reserve["ok"], left == "0.00");
         assert_eq!(reserve["blocking"], false);
+        assert!(reserve["half_capital"].is_null(), "100 of 500");
     }
+    // The reserve holds half the capital of 1,000; a profit of 1,000 in 2026 still has its 5% to set aside until the
+    // partners decide to stop.
+    journal(&mut b, end, "3100", "3300", "400").await;
+    journal(&mut b, "2026-06-30", "1010", "4000", "1000").await;
+    let end = "2026-12-31";
+    for left in ["50.00", "0.00"] {
+        if left == "0.00" {
+            journal(&mut b, "2026-06-30", "3100", "3300", "50").await;
+        }
+        let reserve = check(at(&mut b, end).await, "statutory_reserve").unwrap();
+        assert_eq!((reserve["amount"].as_str(), reserve["remaining"].as_str()), (Some("50.00"), Some(left)));
+        assert_eq!((reserve["half_capital"].as_str(), reserve["ok"].as_bool()), (Some("500.00"), Some(left == "0.00")));
+    }
+}
+
+/// Goods that leave in December on an invoice of January move stock in December.
+#[tokio::test]
+async fn a_draft_whose_goods_left_in_the_period_blocks_its_close() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let item = async |b: &mut Browser, name: &str, tracked: bool| {
+        let item = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "10", "cost": "4",
+                           "hs_code": "480256", "track_stock": tracked });
+        id(&b.ok("POST", &format!("{base}/items"), Some(item)).await)
+    };
+    let (paper, cups) = (item(&mut b, "Paper", true).await, item(&mut b, "Cups", false).await);
+    let opening = json!({ "kind": "opening", "date": "2025-11-01", "quantity": "10", "unit_cost": "4" });
+    b.ok("POST", &format!("{base}/items/{paper}/movements"), Some(opening)).await;
+    let customer = sell(&mut b, &base, "2026-01-02", None, "100").await["customer_id"].clone();
+    let draft = |item: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-01-05", "supply_date": "2026-01-05",
+                "stock_release_date": "2025-12-28", "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "480256",
+                "quantity": "10", "unit_code": "H87", "unit_price": "10", "tax_category": "S", "item_id": item }] })
+    };
+    let close = format!("{base}/close/2025-12-31");
+    let drafts = async |b: &mut Browser| {
+        let c = b.ok("GET", &close, None).await;
+        c["checks"].as_array().unwrap().iter().find(|x| x["key"] == "draft_invoices").unwrap()["count"].as_u64()
+    };
+    b.ok("POST", &format!("{base}/invoices"), Some(draft(&cups))).await;
+    assert_eq!(drafts(&mut b).await, Some(0), "no stock is kept of the cups");
+    let goods = id(&b.ok("POST", &format!("{base}/invoices"), Some(draft(&paper))).await);
+    assert_eq!(drafts(&mut b).await, Some(1));
+    let refused = b.call("POST", &format!("{close}/close"), Some(json!({}))).await;
+    assert_eq!(code(refused), (StatusCode::CONFLICT, Some("close_checks_failed".into())));
+    b.ok("POST", &format!("{base}/invoices/{goods}/issue"), None).await;
+    assert_eq!(drafts(&mut b).await, Some(0));
+    b.ok("POST", &format!("{close}/close"), Some(json!({}))).await;
 }
 
 #[tokio::test]
@@ -3688,11 +3737,34 @@ async fn the_tax_archive_and_the_close_checklist() {
         .ok("PUT", &close, Some(json!({ "tasks": [{ "title": "Accrue May rent", "assignee": me, "status": "open" }] })))
         .await;
     let task = c["tasks"][0].clone();
-    let (status, err) = code(b.call("POST", &format!("{close}/close"), Some(json!({}))).await);
+    // A task another member saved is neither dropped by a save nor signed over by a screen that never showed it.
+    let stale = json!({ "tasks": [{ "title": "Accrue May rent", "status": "done" }] });
+    let empty = json!({ "tasks": [], "updated_at": null });
+    let old = json!({ "tasks": [task], "updated_at": "2026-05-31T00:00:00Z" });
+    for body in [stale, empty, old] {
+        assert_eq!(code(b.call("PUT", &close, Some(body)).await), (StatusCode::CONFLICT, Some("close_changed".into())));
+    }
+    let reason = json!({ "reason": "Nothing left to do" });
+    assert_eq!(
+        code(b.call("POST", &format!("{close}/close"), Some(reason)).await),
+        (StatusCode::CONFLICT, Some("close_changed".into()))
+    );
+    let mut both = json!({ "tasks": [task, { "title": "Check payroll accrual", "status": "open" }] });
+    both["updated_at"] = c["updated_at"].clone();
+    let two = b.ok("PUT", &close, Some(both.clone())).await;
+    assert_eq!(code(b.call("PUT", &close, Some(both)).await), (StatusCode::CONFLICT, Some("close_changed".into())));
+    let kept = b.ok("GET", &close, None).await;
+    assert_eq!((kept["tasks"].as_array().unwrap().len(), kept["closed"].as_bool()), (2, Some(false)), "{kept}");
+    assert_eq!(kept["updated_at"], two["updated_at"]);
+    let one = json!({ "tasks": [task], "updated_at": two["updated_at"] });
+    let seen = b.ok("PUT", &close, Some(one)).await["updated_at"].clone();
+    let sign = json!({ "updated_at": seen });
+    let (status, err) = code(b.call("POST", &format!("{close}/close"), Some(sign.clone())).await);
     assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
     let mut admin = member(&app, &mut b, &base, "admin", &run).await;
-    let (status, _) =
-        admin.call("POST", &format!("{close}/close"), Some(json!({ "reason": "Year-end audit waits" }))).await;
+    let (status, _) = admin
+        .call("POST", &format!("{close}/close"), Some(json!({ "reason": "Year-end audit waits", "updated_at": seen })))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "only an owner closes over failing checks");
     // Resolved: the line ignored, the draft deleted, the task done.
     let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
@@ -3701,8 +3773,9 @@ async fn the_tax_archive_and_the_close_checklist() {
     b.call("DELETE", &format!("{base}/invoices/{draft_id}"), None).await;
     let mut done = task.clone();
     done["status"] = json!("done");
-    b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
-    let (status, err) = code(admin.call("POST", &format!("{close}/close"), Some(json!({}))).await);
+    let seen = b.ok("PUT", &close, Some(json!({ "tasks": [done], "updated_at": seen }))).await["updated_at"].clone();
+    let sign = json!({ "updated_at": seen });
+    let (status, err) = code(admin.call("POST", &format!("{close}/close"), Some(sign.clone())).await);
     assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
     b.call("DELETE", &format!("{base}/invoices/{later_id}"), None).await;
     // Only a credit note left as a draft: the link opens the list on the credit notes of the period.
@@ -3722,7 +3795,7 @@ async fn the_tax_archive_and_the_close_checklist() {
     b.ok("DELETE", &format!("{base}/invoices/{note}"), None).await;
     let c = b.ok("GET", &close, None).await;
     assert_eq!((c["ready"].as_bool(), c["tasks"][0]["done_by"].as_str()), (Some(true), Some("Aisha Owner")), "{c}");
-    let c = admin.ok("POST", &format!("{close}/close"), Some(json!({}))).await;
+    let c = admin.ok("POST", &format!("{close}/close"), Some(sign)).await;
     assert_eq!(
         (c["closed"].as_bool(), c["books_closed_until"].as_str(), c["signed"]["by"].as_str()),
         (Some(true), Some("2026-05-31"), Some("admin"))

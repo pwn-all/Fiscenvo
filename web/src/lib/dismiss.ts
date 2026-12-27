@@ -45,6 +45,24 @@ export function lightDismiss(dialog: HTMLDialogElement, dismiss: () => void): ()
 /** Whether an `input`/`change` event inside a modal is an edit worth guarding: search boxes only filter. */
 export const isEdit = (e: Event) => (e.target as HTMLInputElement | null)?.type !== 'search';
 
+/** A form's unsaved edits: what is typed or chosen, and a button inside that changes what `read` returns (a line removed).
+ * Spread `on` over the form; clear `edited` once saved. */
+export function trackEdits(read: () => unknown) {
+	const now = () => JSON.stringify(read());
+	let before = '';
+	const typed = (e: Event) => void (track.edited ||= isEdit(e));
+	const track = {
+		edited: false,
+		on: {
+			oninput: typed,
+			onchange: typed,
+			onclickcapture: () => void (before = track.edited ? '' : now()),
+			onclick: () => void (track.edited ||= now() !== before) // after the button's own handler
+		}
+	};
+	return track;
+}
+
 type Leaving = { type: string; to: { url: URL } | null; cancel: () => void };
 /** Without a session nothing here can be saved any more: these pages are never held back. */
 const SIGN_IN = ['/login', '/mfa', '/password'];

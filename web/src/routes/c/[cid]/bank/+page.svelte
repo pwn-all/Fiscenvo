@@ -123,22 +123,24 @@
 		return () => { active = false; };
 	});
 
+	const wanted = $derived(`${api}/transactions?${bankPage(selected, status, q, pageNo, size)}`);
+	let shown = $state(''); // what the lines on the screen answer
+	const stale = $derived(shown !== wanted); // another choice's lines, until its own come: not to be acted on
 	$effect(() => {
-		const url = api;
-		const params = bankPage(selected, status, q, pageNo, size);
-		const timer = setTimeout(() => loadTxs(url, params), q ? 180 : 0);
+		const url = wanted;
+		const timer = setTimeout(() => loadTxs(url), q ? 180 : 0);
 		return () => { clearTimeout(timer); request++; };
 	});
 
-	async function loadTxs(url = api, params = bankPage(selected, status, q, pageNo, size)) {
+	async function loadTxs(url = wanted) {
 		const seq = ++request;
 		try {
-			const result = await get<Results>(`${url}/transactions?${params}`);
+			const result = await get<Results>(url);
 			if (seq !== request) return;
 			total = result.total;
 			const last = paginate(total, pageNo, size).page;
 			if (last !== pageNo) pageNo = last;
-			else txs = result.items;
+			else [txs, shown] = [result.items, url];
 		} catch (e) {
 			if (seq === request) error = errorText(e);
 		}
@@ -450,12 +452,12 @@
 		</div>
 
 		<section class="card flush" aria-live="polite">
-			{#if !txs}
+			{#if !txs || (stale && !txs.length)}
 				<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
 			{:else if !txs.length}
 				<div class="empty"><h3>{t('bank.empty')}</h3><p>{chosen?.kind === 'cash' ? t('tr.float_empty') : t('bank.empty_sub')}</p></div>
 			{:else}
-				<ul class="list">
+				<ul class="list" class:stale inert={stale} aria-busy={stale}>
 					{#each txs as x (x.id)}
 						{@const a = accountsById.get(x.account_id)}
 						<li>
@@ -624,6 +626,9 @@
 </Modal>
 
 <style>
+	.stale {
+		opacity: 0.5;
+	}
 	.accounts {
 		display: grid;
 		gap: var(--s2);

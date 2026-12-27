@@ -8,7 +8,7 @@
 	import { goto } from '$app/navigation';
 	import { del, get, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { isEdit } from '#lib/dismiss.ts';
+	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -67,8 +67,8 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
-	let edited = false;
-	guardUnsaved(() => edited);
+	const edits = trackEdits(() => form);
+	guardUnsaved(() => edits.edited);
 
 	async function load(path: string) {
 		try {
@@ -76,7 +76,7 @@
 			supplier = r.supplier;
 			orders = r.orders;
 			bills = r.bills;
-			edited = false;
+			edits.edited = false;
 			const s = r.supplier;
 			form = {
 				name: s.name,
@@ -138,7 +138,7 @@
 				// Against the version shown: another member's save since is refused (409), not overwritten.
 				updated_at: supplier?.updated_at
 			});
-			edited = false;
+			edits.edited = false;
 			toast(t('sup.saved'));
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -153,7 +153,7 @@
 		try {
 			await del(`/api/companies/${cid}/suppliers/${id}`);
 			toast(t('sup.deleted'));
-			edited = false;
+			edits.edited = false;
 			goto(`/c/${cid}/suppliers`);
 		} catch (e) {
 			toastError(e);
@@ -180,7 +180,7 @@
 		</div>
 
 		<div class="grid two">
-			<form class="card stack" onsubmit={save} oninput={(e) => (edited ||= isEdit(e))} onchange={(e) => (edited ||= isEdit(e))} novalidate>
+			<form class="card stack" onsubmit={save} {...edits.on} novalidate>
 				<h2>{t('sup.details')}</h2>
 				<Field id="sup-name" label={t('sup.name')} bind:value={form.name} error={errors.name} readonly={!write} />
 				<div class="grid two-tight">

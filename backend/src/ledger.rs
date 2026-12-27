@@ -4812,8 +4812,12 @@ fn asset_json(a: &Asset, today: Date) -> Value {
     let accumulated = schedule.iter().filter(|(d, _)| *d <= today).map(|x| x.1).sum::<Decimal>() - delta(acc);
     let mut out = serde_json::to_value(a).expect("asset serialises");
     out["accumulated_depreciation"] = json!(accumulated);
-    // What the books still hold: a disposal takes the cost out (IAS 16.67), a partial one its part of it.
-    let held = if a.disposed.is_some_and(|d| d <= today) { Decimal::ZERO } else { a.cost + delta(cost) };
+    // What the books hold today: nothing before it is acquired; a disposal takes the cost out (IAS 16.67), until a
+    // credit note takes the sale back, and a partial one its part of it.
+    let out_of_books = a.acquired > today
+        || a.disposed.is_some_and(|d| d <= today)
+        || a.returned_sale().is_some_and(|(sold, back)| sold <= today && today < back);
+    let held = if out_of_books { Decimal::ZERO } else { a.cost + delta(cost) };
     out["cost_held"] = json!(held);
     out["net_book_value"] = json!(if held.is_zero() { Decimal::ZERO } else { held - accumulated });
     out["monthly_depreciation"] = json!(schedule.first().map(|x| x.1).unwrap_or_default());

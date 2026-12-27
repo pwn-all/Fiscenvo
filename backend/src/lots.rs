@@ -443,6 +443,17 @@ async fn kits_left<'a>(
     Ok(sold)
 }
 
+/// The day an invoice or credit note moves stock, as issuing it would; `None` when it moves none: a catalogue line
+/// alone dispatches nothing, and delivered goods it bills left with their delivery note.
+pub(crate) fn movement_day(s: &invoices::Stored, catalogue: &[Item]) -> Option<Date> {
+    let moves = crate::excise::moves_goods(s)
+        && s.doc.input.lines.iter().any(|l| {
+            !(s.kind == "invoice" && l.order_line.is_some())
+                && catalogue.iter().any(|i| Some(i.id) == l.item_id && (i.data.track_stock || i.data.is_kit()))
+        });
+    v::parse_date(invoices::stock_day(s)).filter(|_| moves)
+}
+
 /// The lots of an invoice or credit note being issued (`invoices::issue_in_series`): a sale takes its units
 /// from the document's location (first expiry first out where none are named), a credit note that takes
 /// goods back names what comes back; a kit line freezes its components (a credit note takes those of the
@@ -490,16 +501,12 @@ pub async fn resolve_invoice(
     let (Some(location), Some(date)) = (s.doc.input.location_id, v::parse_date(invoices::stock_day(s))) else {
         return Ok(());
     };
-    let stock = s.doc.input.lines.iter().any(|l| {
-        !(sale && l.order_line.is_some())
-            && catalogue.iter().any(|i| Some(i.id) == l.item_id && (i.data.track_stock || i.data.is_kit()))
-    });
-    if stock {
-        items::ensure_after_locked(st, ctx, date).await?;
+    let moved = movement_day(s, &catalogue);
+    if let Some(day) = moved {
+        items::ensure_after_locked(st, ctx, day).await?;
     }
-    // A catalogue line alone does not dispatch stock. Its delivery date must
-    // neither close a period to invoicing nor create a release on restore.
-    s.doc.input.stock_release_date = (stock && sale).then(|| date.to_string());
+    // Without a movement, the delivery date must neither close a period to invoicing nor create a release on restore.
+    s.doc.input.stock_release_date = moved.filter(|_| sale).map(|day| day.to_string());
     let sign = if s.kind == "credit_note" { Decimal::ONE } else { -Decimal::ONE };
     // A sale made offline keeps what it can; goods coming back may have been sold without a batch or serial.
     let lenient = s.doc.offline || s.kind == "credit_note";
@@ -953,6 +960,44 @@ mod tests {
             dims: Default::default(),
             lots,
         }
+    }
+
+    #[test]
+    fn a_draft_moves_stock_on_its_release_day_only_when_a_line_does() {
+        let (goods, plain) = (Uuid::now_v7(), Uuid::now_v7());
+        let item = |id: Uuid, track_stock: bool| Item {
+            id,
+            data: items::ItemData { track_stock, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let catalogue = [item(goods, true), item(plain, false)];
+        let day = |item: Uuid, delivered: bool| {
+            let mut line = serde_json::json!({ "description": "x", "item_type": "G", "quantity": "10", "unit_code": "H87",
+                "unit_price": "1", "tax_category": "S", "item_id": item });
+            if delivered {
+                line["order_line"] = serde_json::json!({ "id": Uuid::now_v7(), "line": 0 });
+            }
+            let mut doc = invoices::InvoiceDoc::default();
+            doc.input.kind = "invoice".into();
+            doc.input.issue_date = "2027-01-05".into();
+            doc.input.stock_release_date = Some("2026-12-28".into());
+            doc.input.lines = vec![serde_json::from_value(line).unwrap()];
+            let s = invoices::Stored {
+                id: Uuid::now_v7(),
+                kind: "invoice".into(),
+                status: "draft".into(),
+                number: None,
+                imported: None,
+                doc,
+                created_at: time::OffsetDateTime::now_utc(),
+                updated_at: time::OffsetDateTime::now_utc(),
+            };
+            movement_day(&s, &catalogue).map(|d| d.to_string())
+        };
+        assert_eq!(day(goods, false).as_deref(), Some("2026-12-28"));
+        assert_eq!(day(plain, false), None, "no stock is kept of it");
+        assert_eq!(day(goods, true), None, "it left with its delivery note");
     }
 
     #[test]

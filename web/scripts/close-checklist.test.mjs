@@ -14,14 +14,19 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 	const sent = [];
 	let tasks = [{ id: '1', title: 'Accrue rent', assignee: null, status: 'open' }];
 	let closed = false;
+	let version = 1;
 	await page.route('**/api/**', (route) => {
 		const request = route.request();
 		const path = new URL(request.url()).pathname;
 		if (path.endsWith('/members')) return route.fulfill({ json: { members: [] } });
-		if (request.method() !== 'GET') sent.push([request.method(), request.postDataJSON()]);
+		if (request.method() !== 'GET') {
+			sent.push([request.method(), request.postDataJSON()]);
+			if (request.postDataJSON().updated_at !== `v${version}`) return route.fulfill({ status: 409, json: { error: 'close_changed', message: 'changed' } });
+			version++;
+		}
 		if (request.method() === 'PUT') tasks = request.postDataJSON().tasks;
 		if (request.method() === 'POST') closed = true;
-		return route.fulfill({ json: { period_start: '2026-01-01', period_end: '2026-01-31', closed, books_closed_until: null, checks: [], tasks, ready: true, signed: null } });
+		return route.fulfill({ json: { period_start: '2026-01-01', period_end: '2026-01-31', closed, books_closed_until: null, checks: [], tasks, ready: true, signed: null, updated_at: `v${version}` } });
 	});
 	await page.goto(url, { waitUntil: 'networkidle' });
 	await page.getByRole('checkbox').check();
@@ -30,6 +35,20 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 	await page.waitForLoadState('networkidle');
 	assert.deepEqual(sent.map(([method]) => method), ['PUT', 'POST']);
 	assert.equal(sent[0][1].tasks[0].status, 'done');
-	assert.deepEqual(sent[1][1], {}, 'no override');
+	assert.deepEqual(sent.map(([, body]) => body.updated_at), ['v1', 'v2'], 'each against the version shown');
+	assert.equal(sent[1][1].reason, undefined, 'no override');
+
+	// Another member saves a task meanwhile: nothing is saved over it, nothing is closed.
+	[closed, sent.length] = [false, 0];
+	tasks = [{ id: '1', title: 'Accrue rent', assignee: null, status: 'open' }];
+	await page.reload({ waitUntil: 'networkidle' });
+	tasks = [...tasks, { id: '2', title: 'Check payroll accrual', assignee: null, status: 'open' }];
+	version++;
+	await page.getByRole('checkbox').check();
+	await page.getByRole('button', { name: 'Close the books' }).click();
+	await page.waitForLoadState('networkidle');
+	assert.deepEqual(sent.map(([method]) => method), ['PUT']);
+	assert.equal(await page.getByRole('dialog').count(), 0, 'closing is not asked for');
+	assert.deepEqual([closed, tasks.length], [false, 2]);
 	assert.deepEqual(errors, []);
 });

@@ -70,8 +70,11 @@ fn end_of(raw: &str) -> AppResult<Date> {
     v::parse_date(raw).filter(|d| (2000..=2100).contains(&d.year())).ok_or_else(AppError::not_found)
 }
 
-async fn load(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, end: Date) -> AppResult<(Option<Uuid>, Data)> {
-    let row = sqlx::query("SELECT id, data FROM close_periods WHERE company_id = $1 AND period_end = $2")
+/// The row a checklist is stored in, and its revision.
+type Saved = (Uuid, OffsetDateTime);
+
+async fn load(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, end: Date) -> AppResult<(Option<Saved>, Data)> {
+    let row = sqlx::query("SELECT id, data, updated_at FROM close_periods WHERE company_id = $1 AND period_end = $2")
         .bind(ctx.id)
         .bind(end)
         .fetch_optional(db)
@@ -79,23 +82,36 @@ async fn load(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, end: Date) -> App
     Ok(match row {
         Some(r) => {
             let id: Uuid = r.get("id");
-            (Some(id), open_doc(&ctx.dek, "close_periods", id, r.get::<Vec<u8>, _>("data").as_slice())?)
+            (
+                Some((id, r.get("updated_at"))),
+                open_doc(&ctx.dek, "close_periods", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            )
         }
         None => (None, Data::default()),
     })
 }
 
+/// `409 close_changed` when the checklist is not the one read: another member's task would be dropped, or a sign-off
+/// would cover tasks nobody saw. Without `updated_at` the caller saw one never saved.
+fn unchanged(seen: &Option<String>, saved: Option<Saved>) -> AppResult<()> {
+    if v::version(seen)? == saved.map(|(_, at)| at) {
+        return Ok(());
+    }
+    Err(AppError::conflict("close_changed", "The checklist changed meanwhile: read it again and send its updated_at"))
+}
+
 async fn save(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    id: Option<Uuid>,
+    saved: Option<Saved>,
     end: Date,
     data: &Data,
 ) -> AppResult<()> {
-    let id = id.unwrap_or_else(Uuid::now_v7);
+    let id = saved.map_or_else(Uuid::now_v7, |(id, _)| id);
     sqlx::query(
         "INSERT INTO close_periods (id, company_id, period_end, data) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (company_id, period_end) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+         ON CONFLICT (company_id, period_end) DO UPDATE SET data = EXCLUDED.data, \
+         updated_at = greatest(now(), close_periods.updated_at + interval '1 microsecond')",
     )
     .bind(id)
     .bind(ctx.id)
@@ -112,7 +128,13 @@ fn item(key: &str, count: usize, blocking: bool, href: String) -> Value {
 }
 
 /// The blocking checks run on the signing transaction's own connection, after all earlier writers.
-async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Value>> {
+async fn blocking(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    items: &[crate::items::Item],
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<Value>> {
     let c = ctx.id;
     let unmatched: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM bank_transactions WHERE company_id = $1 AND status = 'unmatched' AND date <= $2 \
@@ -130,7 +152,9 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
         let s = crate::invoices::decode(ctx, &row)?;
         let credit_note = s.kind == "credit_note";
         let dated = in_period(v::parse_date(&s.doc.input.issue_date));
-        if dated || crate::invoices::draft_dates(s).into_iter().any(|d| in_period(Some(d))) {
+        // Its goods may have left before both dates: issuing it moves the stock on that day.
+        let moved = crate::lots::movement_day(&s, items);
+        if dated || in_period(moved) || crate::invoices::draft_dates(s).into_iter().any(|d| in_period(Some(d))) {
             draft_count += 1;
             credit_notes += usize::from(credit_note);
             by_issue &= dated;
@@ -161,7 +185,8 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
 /// The automatic checks of the period `[from, to]`.
 pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Value>> {
     let c = ctx.id;
-    let mut list = blocking(&mut *st.db.acquire().await?, ctx, from, to).await?;
+    let items = crate::items::load_items(st, ctx).await?;
+    let mut list = blocking(&mut *st.db.acquire().await?, ctx, &items, from, to).await?;
     // The bank page leaves archived accounts out of its list: name those that hold some of the lines.
     let archived = crate::bank::archived_unmatched(st, ctx, to).await?;
     if let Some(bank) = list.iter_mut().find(|c| c["key"] == "bank_unreconciled" && !archived.is_empty()) {
@@ -187,7 +212,6 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         }
     }
     let left = balances.values().filter(|b| !b.is_zero()).count();
-    let items = crate::items::load_items(st, ctx).await?;
     let vals = crate::items::valuations_at(st, ctx, &items, Some(to)).await?;
     let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
     let missing_rates = books.missing_closing_rates(to);
@@ -290,7 +314,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
                         }
                     })
                     .sum();
-                let due = reserve_due(bs.current_year_earnings, rate, capital, balance - posted);
+                let (due, half) = reserve_due(bs.current_year_earnings, rate, capital, balance - posted);
                 let remaining = (due - posted.max(Decimal::ZERO)).max(Decimal::ZERO);
                 let mut check = item(
                     "statutory_reserve",
@@ -298,7 +322,10 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
                     false,
                     format!("{base}/accounting?tab=journal"),
                 );
-                check["amount"] = json!(crate::calc::round2(due));
+                check["amount"] = json!(due);
+                if let Some(half) = half {
+                    check["half_capital"] = json!(half);
+                }
                 check["remaining"] = json!(crate::calc::round2(remaining));
                 list.push(check);
             }
@@ -316,15 +343,12 @@ fn reserve_rate(form: &str) -> Option<Decimal> {
     }
 }
 
-fn reserve_due(profit: Decimal, rate: Decimal, capital: Decimal, opening: Decimal) -> Decimal {
-    let transfer = profit.max(Decimal::ZERO) * rate;
-    // Without a recorded capital figure there is no evidence for stopping the allocation.
-    let amount = if capital > Decimal::ZERO {
-        transfer.min((capital / Decimal::TWO - opening).max(Decimal::ZERO))
-    } else {
-        transfer
-    };
-    crate::calc::round2(amount)
+/// The year's ordinary allocation, and half the capital when it takes the reserve past that: the partners or the general
+/// assembly may then decide to stop, and without their decision the allocation goes on.
+fn reserve_due(profit: Decimal, rate: Decimal, capital: Decimal, opening: Decimal) -> (Decimal, Option<Decimal>) {
+    let amount = crate::calc::round2(profit.max(Decimal::ZERO) * rate);
+    let half = crate::calc::round2(capital / Decimal::TWO);
+    (amount, (capital > Decimal::ZERO && opening + amount > half).then_some(half))
 }
 
 /// The period a checklist closed to `end` covers (`closed_from`).
@@ -355,7 +379,7 @@ fn blocked(checks: &[Value], data: &Data) -> bool {
 
 async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value> {
     let (from, closed) = period(st, ctx, end).await?;
-    let (_, data) = load(&st.db, ctx, end).await?;
+    let (saved, data) = load(&st.db, ctx, end).await?;
     let from = data
         .signed_from
         .as_deref()
@@ -368,6 +392,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value>
         "period_start": from.to_string(), "period_end": end.to_string(),
         "closed": closed.is_some_and(|c| c >= end), "books_closed_until": closed.map(|d| d.to_string()),
         "checks": checks, "tasks": data.tasks, "ready": !blocked,
+        "updated_at": saved.map(|(_, at)| rfc3339(at)),
         "signed": data.signed_by.as_ref().map(|by| json!({ "by": by, "at": data.signed_at, "override_reason": data.override_reason })),
     }))
 }
@@ -384,6 +409,8 @@ async fn read(
 #[serde(default)]
 struct TasksIn {
     tasks: Vec<Task>,
+    /// The revision read (`unchanged`).
+    updated_at: Option<String>,
 }
 
 /// Replaces the checklist's own tasks (accountants and above); a task marked done keeps who did it.
@@ -415,13 +442,14 @@ async fn update(
     }
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
-    // The row's lock: two members saving at once do not drop each other's marks.
+    // The row's lock: of two members saving at once, the second is refused.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("close_periods:{}:{end}", ctx.id))
         .execute(&mut *tx)
         .await?;
     open_period(&mut tx, &ctx, end).await?;
-    let (id, mut data) = load(&mut *tx, &ctx, end).await?;
+    let (saved, mut data) = load(&mut *tx, &ctx, end).await?;
+    unchanged(&req.updated_at, saved)?;
     let now = rfc3339(OffsetDateTime::now_utc());
     data.tasks = req
         .tasks
@@ -439,7 +467,7 @@ async fn update(
             }
         })
         .collect();
-    save(&mut tx, &ctx, id, end, &data).await?;
+    save(&mut tx, &ctx, saved, end, &data).await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,
@@ -455,10 +483,13 @@ async fn update(
 struct CloseIn {
     /// An owner closing with checks failing or tasks open says why.
     reason: Option<String>,
+    /// The revision read (`unchanged`).
+    updated_at: Option<String>,
 }
 
 /// Signs the checklist off and closes the books to its period's end (owners and admins). `409 close_checks_failed`
-/// while a blocking check fails or a task is open, unless an owner gives the reason.
+/// while a blocking check fails or a task is open, unless an owner gives the reason; `409 close_changed` when the tasks
+/// are not those read.
 async fn close(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -469,8 +500,10 @@ async fn close(
     let end = end_of(&end)?;
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     let from = open_period(&mut tx, &ctx, end).await?;
-    let (id, mut data) = load(&mut *tx, &ctx, end).await?;
-    let checks = blocking(&mut tx, &ctx, from, end).await?;
+    let (saved, mut data) = load(&mut *tx, &ctx, end).await?;
+    unchanged(&req.updated_at, saved)?;
+    let items = crate::items::load_items(&st, &ctx).await?;
+    let checks = blocking(&mut tx, &ctx, &items, from, end).await?;
     let override_needed = blocked(&checks, &data);
     let reason = req.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     if override_needed {
@@ -495,7 +528,7 @@ async fn close(
     (data.signed_by, data.signed_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
     data.signed_from = Some(from.to_string());
     data.override_reason = reason.filter(|_| override_needed);
-    save(&mut tx, &ctx, id, end, &data).await?;
+    save(&mut tx, &ctx, saved, end, &data).await?;
     tx.commit().await?;
     if let Some((action, details)) = action {
         ctx.audit(&st.db, action, details).await;
@@ -516,11 +549,20 @@ mod tests {
         let due = |form, profit: i64, opening: i64| {
             reserve_rate(form).map(|r| reserve_due(profit.into(), r, 1000.into(), opening.into()))
         };
-        assert_eq!(due("llc", 1000, 0), Some(50.into()));
-        assert_eq!(due("pjsc", 1000, 0), Some(100.into()));
-        assert_eq!(due("private_jsc", 1000, 490), Some(10.into()));
-        assert_eq!(due("llc", 1000, 500), Some(0.into()));
-        assert_eq!(due("llc", -10, 0), Some(0.into()));
+        let half = Some(Decimal::from(500));
+        assert_eq!(due("llc", 1000, 0), Some((50.into(), None)));
+        assert_eq!(
+            due("llc", 1000, 450),
+            Some((50.into(), None)),
+            "just reaches half the capital: nothing to stop yet"
+        );
+        assert_eq!(due("llc", 1000, 480), Some((50.into(), half)));
+        assert_eq!(due("llc", 1000, 500), Some((50.into(), half)), "no decision to stop is assumed");
+        assert_eq!(due("pjsc", 1000, 0), Some((100.into(), None)));
+        assert_eq!(due("private_jsc", 1000, 490), Some((100.into(), half)));
+        assert_eq!(due("llc", -10, 0), Some((0.into(), None)));
         assert_eq!(due("free_zone_company", 1000, 0), None);
+        let no_capital = reserve_due(1000.into(), Decimal::new(5, 2), Decimal::ZERO, 900.into());
+        assert_eq!(no_capital, (50.into(), None));
     }
 }

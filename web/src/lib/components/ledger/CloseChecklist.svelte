@@ -6,7 +6,7 @@
 	import { canWrite, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { discard } from '#lib/unsaved.ts';
+	import { discard, guardUnsaved } from '#lib/unsaved.ts';
 	import { closeTasks } from '#lib/ledger.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import type { CloseChecklist, CloseTask } from '#lib/types.ts';
@@ -51,6 +51,7 @@
 	}
 	// Tasks ticked, added or changed here and not saved yet.
 	const unsaved = $derived(!!c && !c.closed && JSON.stringify(closeTasks(tasks)) !== JSON.stringify(closeTasks(c.tasks)));
+	guardUnsaved(() => unsaved);
 	let shown = ''; // the day whose checklist is on the screen
 	async function change(day: string) {
 		if (day === shown) return;
@@ -76,7 +77,7 @@
 		busy = 'tasks';
 		errors = {};
 		try {
-			c = await put<CloseChecklist>(`/api/companies/${cid}/close/${end}`, { tasks: closeTasks(tasks) });
+			c = await put<CloseChecklist>(`/api/companies/${cid}/close/${end}`, { tasks: closeTasks(tasks), updated_at: c?.updated_at });
 			tasks = c.tasks.map((x) => ({ ...x }));
 			toast(t('common.saved'));
 			return true;
@@ -96,7 +97,7 @@
 		busy = 'close';
 		errors = {};
 		try {
-			c = await post<CloseChecklist>(`/api/companies/${cid}/close/${end}/close`, needReason ? { reason } : {});
+			c = await post<CloseChecklist>(`/api/companies/${cid}/close/${end}/close`, { ...(needReason ? { reason } : {}), updated_at: c?.updated_at });
 			tasks = c.tasks.map((x) => ({ ...x }));
 			toast(t('cl.closed', { date: date(end) }));
 			onchange();
@@ -138,6 +139,7 @@
 							<span class="mark" class:ok={x.ok} class:bad={!x.ok && x.blocking} aria-hidden="true"><Icon name={x.ok ? 'check' : 'alert'} size={16} /></span>
 							<span class="stack tight">{tc('cl.chk', x.key, { amount: x.amount ?? '' })}
 								{#if !x.ok && x.remaining}
+									{#if x.half_capital}<span class="small">{t('cl.reserve_half', { half: x.half_capital })}</span>{/if}
 									<span class="small">{t('cl.reserve_journal', { amount: x.remaining })}</span>
 								{/if}
 								{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t(ACCOUNTS[x.key] ?? 'cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>

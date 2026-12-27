@@ -2,7 +2,6 @@
 	// Create or edit a recurring invoice: the invoice editor (template mode, issue date = first run)
 	// plus the schedule and automation settings.
 	import { untrack } from 'svelte';
-	import { goto } from '$app/navigation';
 	import { post, put } from '#lib/api.ts';
 	import { app, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -56,7 +55,7 @@
 				? await put<Recurring>(`/api/companies/${cid}/recurring/${existing.id}`, body)
 				: await post<Recurring>(`/api/companies/${cid}/recurring`, body);
 			toast(t('rec.saved'));
-			await goto(`/c/${cid}/recurring/${r.id}`);
+			return `/c/${cid}/recurring/${r.id}`;
 		} catch (e) {
 			// Schedule fields are shown here; the editor shows the rest.
 			errors = Object.fromEntries(Object.entries(fieldErrors(e)).map(([k, v]) => [k.split('.')[0], v]));
