@@ -1,0 +1,384 @@
+// Signing in and out and the signed requests (api.ts, auth.ts, device.ts, passkeys.ts, state.svelte.ts).
+import { beforeEach, mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { browser, failed, fakeIndexedDB, server } from '../../scripts/test-browser.mjs';
+import { page, visits } from '../../scripts/test-app.mjs';
+
+const idb = fakeIndexedDB();
+browser({ indexedDB: idb });
+const api = await import('./api.ts');
+const { ApiError } = api;
+const auth = await import('./auth.ts');
+const device = await import('./device.ts');
+const passkeys = await import('./passkeys.ts');
+const state = await import('./state.svelte.ts');
+const { modals } = await import('./dialog.svelte.ts');
+
+beforeEach(() => {
+	browser({ indexedDB: idb });
+	visits.length = 0;
+	state.toasts.length = 0;
+});
+
+const b64u = (b: Uint8Array | ArrayBuffer) => Buffer.from(b as Uint8Array).toString('base64url');
+const at = (path: string) => browser({ indexedDB: idb, location: new URL(path, 'https://app.test/') });
+
+test('A browser without a device key sends requests unsigned, with its fingerprint', async () => {
+	const sent = server(() => ({ ok: true }));
+	assert.equal(await device.hasDeviceKey(), false);
+	assert.deepEqual(await api.get('/api/health'), { ok: true });
+	assert.match(sent[0].headers['X-Einv-Fp'], /^[0-9a-f]{64}$/);
+	assert.equal(sent[0].headers['X-Einv-Sig'], undefined);
+	assert.equal(sent[0].body, undefined);
+	assert.equal(sent[0].credentials, 'same-origin');
+});
+
+test('Signing in registers a new device key, and every later request is signed over time, method, path and body', async () => {
+	const log = server((r) => (r.path === '/api/auth/login' ? { user: { id: 'u1' } } : new Response(null, { status: 204 })));
+	assert.deepEqual(await auth.authenticate('/api/auth/login', { email: 'a@b.ae' }), { id: 'u1' });
+	const { device_key, fingerprint, email } = log[0].json;
+	assert.equal(email, 'a@b.ae');
+	assert.equal(fingerprint, log[0].headers['X-Einv-Fp']);
+
+	assert.equal(await api.put("/api/customers?q=D'Souza é", { name: 'Ω' }), undefined);
+	const r = log[1];
+	assert.equal(r.path, '/api/customers?q=D%27Souza%20%C3%A9');
+	assert.equal(r.headers['Content-Type'], 'application/json');
+	const key = await crypto.subtle.importKey('raw', Buffer.from(device_key, 'base64url'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+	const hash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.body))).toString('hex');
+	const signed = new TextEncoder().encode(`${r.headers['X-Einv-Ts']}\nPUT\n${r.path}\n${hash}`);
+	assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(r.headers['X-Einv-Sig'], 'base64url'), signed));
+	assert.ok(Math.abs(Number(r.headers['X-Einv-Ts']) - Date.now()) < 5000);
+});
+
+test('A POST without a body sends an empty object, a DELETE none', async () => {
+	const sent = server(() => new Response('ok', { headers: { 'content-type': 'text/plain' } }));
+	assert.equal(await api.post('/api/x'), undefined);
+	await api.del('/api/x');
+	assert.deepEqual([sent[0].method, sent[0].body, sent[1].method, sent[1].body], ['POST', '{}', 'DELETE', undefined]);
+});
+
+test('A device with a wrong clock learns the server’s time and repeats the refused request once', async () => {
+	const hour = 3_600_000;
+	const answer = (status: number, body: unknown, offset: number) => Response.json(body, { status, headers: { date: new Date(Date.now() + offset).toUTCString() } });
+	let sent = server((r) => (Number(r.headers['X-Einv-Ts']) > Date.now() + hour / 2 ? answer(200, { ok: 1 }, hour) : answer(401, { error: 'bad_signature' }, hour)));
+	assert.deepEqual(await api.get('/api/me'), { ok: 1 });
+	assert.equal(sent.length, 2);
+	assert.deepEqual(visits, []);
+	// The clock is set right again: a request goes out with the old correction, is refused and repeated.
+	sent = server((r) => (Number(r.headers['X-Einv-Ts']) < Date.now() + hour / 2 ? answer(200, { ok: 2 }, 0) : answer(401, { error: 'bad_signature' }, 0)));
+	assert.deepEqual(await api.get('/api/me'), { ok: 2 });
+	assert.equal(sent.length, 2);
+	// Refused though the clock is right: no endless repeating.
+	sent = server(() => answer(401, { error: 'bad_signature' }, 0));
+	await assert.rejects(api.get('/api/me'), { error: 'bad_signature' });
+	assert.equal(sent.length, 1);
+});
+
+test('Errors carry the server’s code, message, fields and data; a proxy’s page and a lost network do too', async () => {
+	server(() => [422, { error: 'validation', message: 'Check the form', fields: { name: 'required' }, summary: { n: 2 } }]);
+	const e = await api.post('/api/x', { a: 1 }).catch((x) => x);
+	assert.ok(e instanceof ApiError);
+	assert.deepEqual([e.status, e.error, e.message, e.fields, e.data.summary], [422, 'validation', 'Check the form', { name: 'required' }, { n: 2 }]);
+	server(() => new Response('<html>', { status: 502, statusText: 'Bad Gateway' }));
+	await assert.rejects(api.get('/api/x'), { status: 502, error: 'http_502', message: 'Bad Gateway', fields: {} });
+	server(failed);
+	await assert.rejects(api.get('/api/x'), { status: 0, error: 'network' });
+});
+
+test('A lost session clears the company and goes to sign-in, but not from pages for people signed out', async () => {
+	state.app.me = { user: { id: 'u1' } } as never;
+	state.app.company = { id: 'c1' } as never;
+	at('/c/c1/invoices');
+	server(() => [401, { error: 'session_expired' }]);
+	await assert.rejects(api.get('/api/me'), { error: 'session_expired' });
+	assert.deepEqual(visits, [['/login?reason=session_expired', undefined]]);
+	assert.deepEqual([state.app.me, state.app.company], [null, null]);
+	for (const path of ['/login', '/reset', '/invite']) {
+		at(path);
+		await assert.rejects(api.get('/api/me'));
+	}
+	assert.equal(visits.length, 1);
+	// A wrong password is a 401 too, and no lost session.
+	at('/c/c1/settings');
+	server(() => [401, { error: 'invalid_credentials' }]);
+	await assert.rejects(api.post('/api/x'));
+	assert.equal(visits.length, 1);
+});
+
+test('A session that must set up a second factor or change its password goes there, once', async () => {
+	for (const [error, target] of [['mfa_setup_required', '/mfa'], ['password_change_required', '/password']]) {
+		visits.length = 0;
+		server(() => [403, { error }]);
+		at('/');
+		await assert.rejects(api.get('/api/companies'), { error });
+		at(target);
+		await assert.rejects(api.get('/api/companies'), { error });
+		assert.deepEqual(visits, [[target, undefined]]);
+	}
+});
+
+test('Files come with the name the server gave them, and download under the name asked for', async () => {
+	server((r) => new Response('PDF', { headers: r.path === '/api/named' ? { 'content-disposition': 'attachment; filename="INV-1.pdf"' } : {} }));
+	const named = await api.postFile('/api/named', {});
+	assert.deepEqual([named.name, await named.blob.text()], ['INV-1.pdf', 'PDF']);
+	assert.equal((await api.postFile('/api/other', {})).name, null);
+	const blob = await api.postBlob('/api/zip', { ids: [] });
+	const clicked: unknown[] = [];
+	browser({ document: { createElement: () => ({ click() { clicked.push([this.download, this.href]); } }) } });
+	mock.timers.enable({ apis: ['setTimeout'] });
+	const revoke = mock.method(URL, 'revokeObjectURL');
+	api.downloadBlob(blob, 'March.zip');
+	assert.equal((clicked[0] as string[])[0], 'March.zip');
+	assert.match((clicked[0] as string[])[1], /^blob:/);
+	assert.equal(revoke.mock.callCount(), 0);
+	mock.timers.tick(1000);
+	assert.equal(revoke.mock.callCount(), 1);
+	mock.timers.reset();
+	mock.restoreAll();
+});
+
+test('A company logo is fetched once, again when it changed or was forgotten, and none is null', async () => {
+	let sent = server(() => new Response('png'));
+	const first = await api.logoUrl('c1');
+	assert.match(first!, /^blob:/);
+	assert.equal(await api.logoUrl('c1'), first);
+	assert.equal(sent.length, 1);
+	assert.notEqual(await api.logoUrl('c1', true), first);
+	api.forgetLogo('c1');
+	await api.logoUrl('c1');
+	assert.equal(sent.length, 3);
+	sent = server(() => [404, { error: 'not_found' }]);
+	assert.equal(await api.logoUrl('c2'), null);
+});
+
+/** What this browser has stored as its device key (or `put` there). */
+const stored = (put?: CryptoKeyPair) =>
+	new Promise<CryptoKeyPair | undefined>((resolve) => {
+		const open = idb.open('einv');
+		open.onsuccess = () => {
+			const keys = open.result.transaction('keys', 'readwrite').objectStore('keys');
+			const req = put ? keys.put(put, 'device') : keys.get('device');
+			req.onsuccess = () => resolve(req.result);
+		};
+	});
+
+test('The device key is kept without a way to read it, and is gone after signing out', async () => {
+	await device.newDeviceKey();
+	assert.equal((await stored())!.privateKey.extractable, false);
+	server(() => { throw new Error('the session may already be gone'); });
+	localStorage.setItem('pos-shell:c1', 'x');
+	localStorage.setItem('locale', 'en');
+	state.app.me = {} as never;
+	await auth.logout();
+	assert.deepEqual([localStorage.getItem('pos-shell:c1'), localStorage.getItem('locale'), state.app.me], [null, 'en', null]);
+	assert.deepEqual(visits, [['/login', { replaceState: true }]]);
+	assert.equal(await stored(), undefined);
+	assert.equal(await device.signMessage('m'), null);
+});
+
+test('A key kept from an earlier visit signs again; without storage the key lives in memory only', async () => {
+	const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+	await stored(pair);
+	assert.equal(await device.hasDeviceKey(), true);
+	const sig = Buffer.from((await device.signMessage('m'))!, 'base64url');
+	assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pair.publicKey, sig, new TextEncoder().encode('m')));
+	await device.clearDeviceKey();
+
+	idb.failOpen = true;
+	assert.equal(await device.hasDeviceKey(), false);
+	await device.newDeviceKey();
+	assert.ok(await device.signMessage('m'));
+	await device.clearDeviceKey();
+	assert.equal(await device.hasDeviceKey(), false);
+	idb.failOpen = false;
+});
+
+test('After signing in: a required password change, then the second factor, then the app connection, the invitation, the page', async () => {
+	const go = async (user: object, fallback?: string) => {
+		visits.length = 0;
+		server(() => ({ user }));
+		await auth.afterAuth(fallback);
+		assert.deepEqual(visits[0][1], { replaceState: true });
+		return visits[0][0];
+	};
+	auth.rememberOAuthReturn('/oauth/authorize?client=1');
+	assert.equal(await go({ mfa: false, password_change_required: true }), '/password');
+	assert.equal(await go({ mfa: false }), '/mfa');
+	assert.equal(await go({ mfa: true }), '/oauth/authorize?client=1');
+	assert.equal(await go({ mfa: true }, '/c/c1'), '/c/c1', 'the connection is asked for once');
+	sessionStorage.setItem('invite_token', 'x');
+	assert.equal(await go({ mfa: true }), '/invite');
+	sessionStorage.removeItem('invite_token');
+	// Not a place outside the consent page, not one asked for over 10 minutes ago, not a damaged record.
+	auth.rememberOAuthReturn('https://evil.test/');
+	assert.equal(await go({ mfa: true }), '/');
+	sessionStorage.setItem('oauth_return', JSON.stringify({ url: '/oauth/authorize?client=1', at: Date.now() - 600_001 }));
+	assert.equal(await go({ mfa: true }), '/');
+	sessionStorage.setItem('oauth_return', '{');
+	assert.equal(await go({ mfa: true }), '/');
+	assert.deepEqual(state.app.me, { user: { mfa: true } });
+});
+
+test('Password strength: length counts before variety', () => {
+	assert.deepEqual(['short', 'Sh0rt!', 'abcdefghijkl', 'Abcdefghijk1', 'abcdefghijklmnop', 'abcdefghijklmnopqrst'].map(auth.passwordStrength), [0, 0, 1, 2, 1, 2]);
+});
+
+test('Errors are told in the user’s language: by code, else in the server’s words', () => {
+	const e = (code: string, message = '') => new ApiError(409, code, message);
+	assert.equal(state.errorText(e('network')), 'Network error. Check your connection.');
+	assert.equal(state.errorText(e('conflict', 'The invoice is already paid')), 'The invoice is already paid');
+	assert.equal(state.errorText(e('no_such_code', 'Said by the server')), 'Said by the server');
+	assert.equal(state.errorText(e('no_such_code')), 'Unexpected error.');
+	assert.equal(state.errorText(new TypeError('x is undefined')), 'Unexpected error.');
+	assert.deepEqual(state.fieldErrors(new ApiError(422, 'validation', '', { name: 'required' })), { name: 'required' });
+	assert.deepEqual(state.fieldErrors(new Error('x')), {});
+});
+
+test('Toasts go by themselves, errors later; a refused form in an open modal shows no toast', () => {
+	mock.timers.enable({ apis: ['setTimeout'] });
+	state.toast('Saved');
+	state.toastError(new ApiError(0, 'network', ''));
+	assert.deepEqual(state.toasts.map((x) => [x.kind, x.text]), [['ok', 'Saved'], ['err', 'Network error. Check your connection.']]);
+	mock.timers.tick(3500);
+	assert.deepEqual(state.toasts.map((x) => x.kind), ['err']);
+	mock.timers.tick(3500);
+	assert.equal(state.toasts.length, 0);
+
+	const refused = new ApiError(422, 'validation', '', { name: 'required' });
+	modals.open.push({} as HTMLDialogElement);
+	const before = modals.refused;
+	state.toastError(refused);
+	assert.deepEqual([state.toasts.length, modals.refused, modals.fields], [0, before + 1, { name: 'required' }]);
+	modals.open.length = 0;
+	state.toastError(refused);
+	assert.equal(state.toasts.length, 1);
+	mock.timers.reset();
+});
+
+test('A role and its areas decide what a member may change', () => {
+	const as = (role: string, access?: object) => void (state.app.company = { role, access } as never);
+	page.url = new URL('https://app.test/c/c1/invoices/new');
+	state.app.company = null;
+	assert.deepEqual([state.canWrite(), state.isAdmin(), state.isOwner(), state.isEmployee()], [false, false, false, false]);
+	as('accountant');
+	assert.deepEqual([state.canWrite(), state.canWrite('bank'), state.isAdmin()], [true, true, false]);
+	as('admin', { sales: 'view', bank: 'none' });
+	assert.deepEqual([state.canWrite(), state.canWrite('purchases'), state.level('bank'), state.isAdmin(), state.isOwner()], [false, true, 'none', true, false]);
+	for (const role of ['viewer', 'cashier', 'employee']) {
+		as(role);
+		assert.equal(state.canWrite(), false, role);
+	}
+	assert.equal(state.isEmployee(), true);
+	as('owner');
+	assert.deepEqual([state.isOwner(), state.isAdmin()], [true, true]);
+	// A page outside the areas (settings): the role alone.
+	page.url = new URL('https://app.test/c/c1/trash');
+	as('accountant', { sales: 'none' });
+	assert.equal(state.canWrite(), true);
+	state.app.company = null;
+});
+
+test('Data residency: nothing is allowed until the server says, a failed question is asked again', async () => {
+	assert.equal(state.allowed('stripe'), false);
+	server(failed);
+	await state.loadResidency();
+	assert.equal(state.allowed('stripe'), false);
+	const sent = server(() => ({ residency: { mode: 'ae', services: { stripe: true, anthropic: false } } }));
+	await Promise.all([state.loadResidency(), state.loadResidency()]);
+	assert.equal(sent.length, 1);
+	assert.deepEqual(['stripe', 'anthropic', 'gleif'].map(state.allowed), [true, false, false]);
+	state.residency.mode = 'off';
+	assert.equal(state.allowed('gleif'), true);
+});
+
+// --- Passkeys -----------------------------------------------------------------------------------------------------
+
+const PRF = new Uint8Array(32).fill(7);
+const bytes = (...b: number[]) => Uint8Array.from(b).buffer;
+const credential = (prf: object | undefined) => ({
+	rawId: bytes(251, 255, 1),
+	getClientExtensionResults: () => ({ prf }),
+	response: {
+		clientDataJSON: bytes(1),
+		attestationObject: bytes(2),
+		authenticatorData: bytes(3),
+		signature: bytes(4),
+		userHandle: bytes(5)
+	}
+});
+function authenticator(credentials: object, caps?: () => Promise<object>) {
+	browser({ indexedDB: idb, PublicKeyCredential: caps ? { getClientCapabilities: caps } : {}, navigator: { ...navigator, credentials } });
+}
+const options = { challenge: 'AQID', rp: { id: 'app.test', name: 'App' }, rpId: 'app.test', user: { id: 'BA', name: 'a', displayName: 'A' }, excludeCredentials: [{ id: 'BQ' }], timeout: 1, prfSalt: b64u(PRF) };
+
+test('Adding a passkey sends what the authenticator made and the secret that unlocks the keys', async () => {
+	let asked: { publicKey: PublicKeyCredentialCreationOptions & { extensions: { prf: { eval: { first: Uint8Array } } } } } | undefined;
+	authenticator({ create: async (o: typeof asked) => ((asked = o), credential({ results: { first: PRF.buffer } })) });
+	const sent = server((r) => (r.path.endsWith('/options') ? options : {}));
+	await passkeys.addPasskey('secret', 'Laptop');
+	assert.deepEqual(sent[0].json, { password: 'secret' });
+	assert.deepEqual([...(asked!.publicKey.challenge as Uint8Array)], [1, 2, 3]);
+	assert.deepEqual([...(asked!.publicKey.excludeCredentials![0].id as Uint8Array)], [5]);
+	assert.deepEqual([...asked!.publicKey.extensions.prf.eval.first], [...PRF]);
+	assert.deepEqual(sent[1].json, { name: 'Laptop', credential_id: '-_8B', client_data_json: 'AQ', attestation_object: 'Ag', prf: b64u(PRF) });
+});
+
+test('An authenticator that gives the secret only at sign-in is asked once more; one without it adds nothing', async () => {
+	let asks = 0;
+	authenticator({ create: async () => credential({ enabled: true }), get: async () => (asks++, credential({ results: { first: PRF.buffer } })) }, async () => ({ 'extension:prf': true }));
+	let sent = server((r) => (r.path.endsWith('/options') ? options : {}));
+	await passkeys.addPasskey('secret', 'Key');
+	assert.deepEqual([asks, sent[1].json.prf], [1, b64u(PRF)]);
+
+	authenticator({ create: async () => credential(undefined) });
+	sent = server(() => options);
+	await assert.rejects(passkeys.addPasskey('secret', 'Key'), { code: 'no_prf' });
+	assert.equal(sent.length, 1, 'nothing stored');
+	authenticator({}, async () => ({ 'extension:prf': false }));
+	await assert.rejects(passkeys.addPasskey('secret', 'Key'), { code: 'no_prf' });
+	assert.equal(sent.length, 1, 'refused before the password is sent');
+	authenticator({}, async () => { throw new Error('not told'); });
+	assert.equal(await passkeys.prfMaybeSupported(), true);
+});
+
+test('Signing in with a passkey binds a new device key; closing the browser’s prompt is no error to show', async () => {
+	authenticator({ get: async () => credential({ results: { first: PRF.buffer } }) });
+	const sent = server((r) => (r.path.endsWith('/options') ? options : { user: { id: 'u9' } }));
+	assert.deepEqual(await passkeys.signInWithPasskey(), { id: 'u9' });
+	const { device_key, fingerprint, ...body } = sent[1].json;
+	assert.ok(device_key && fingerprint);
+	assert.deepEqual(body, { credential_id: '-_8B', client_data_json: 'AQ', authenticator_data: 'Aw', signature: 'BA', user_handle: 'BQ', prf: b64u(PRF) });
+
+	const refusing = (e: unknown) => authenticator({ get: async () => { throw e; } });
+	refusing(new DOMException('closed', 'NotAllowedError'));
+	const cancelled = await passkeys.signInWithPasskey().catch((e) => e);
+	assert.equal(passkeys.passkeyErrorText(cancelled), '');
+	const broken = new DOMException('insecure', 'SecurityError');
+	refusing(broken);
+	await assert.rejects(passkeys.signInWithPasskey(), broken);
+	assert.equal(passkeys.passkeyErrorText(broken), null);
+	assert.match(passkeys.passkeyErrorText(new passkeys.PasskeyError('no_prf'))!, /cannot unlock/);
+});
+
+test('A browser without passkeys says so; the offer comes after a password sign-in until answered', async () => {
+	delete (globalThis as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+	for (const run of [passkeys.signInWithPasskey(), passkeys.addPasskey('p', 'n')]) {
+		const e = await run.catch((x) => x);
+		assert.equal(passkeys.passkeyErrorText(e), 'This browser does not support passkeys.');
+	}
+	const user = { passkeys: 0, email_verified: true };
+	sessionStorage.setItem('offer_passkey', '1');
+	assert.equal(passkeys.offerPasskey(user), false);
+	authenticator({});
+	sessionStorage.setItem('offer_passkey', '1');
+	assert.equal(passkeys.offerPasskey(user), true);
+	assert.deepEqual([undefined, { ...user, passkeys: 1 }, { ...user, email_verified: false }].map(passkeys.offerPasskey), [false, false, false]);
+	passkeys.answerPasskeyOffer(false);
+	assert.equal(passkeys.offerPasskey(user), false);
+	sessionStorage.setItem('offer_passkey', '1');
+	assert.equal(passkeys.offerPasskey(user), true, 'offered again after the next sign-in');
+	passkeys.answerPasskeyOffer(true);
+	sessionStorage.setItem('offer_passkey', '1');
+	assert.equal(passkeys.offerPasskey(user), false, 'never again on this browser');
+});

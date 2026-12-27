@@ -42,7 +42,7 @@ DATABASE_URL_TEST=postgres://localhost/einv_test cargo test
 
 cd ../web
 npm run check
-npm test
+npm run coverage # npm test with a table per file of src/lib; fails under 90% of its lines
 npm run build
 
 # If you touched invoice generation:

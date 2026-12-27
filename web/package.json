@@ -9,7 +9,8 @@
 		"build": "vite build",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"test": "tsc --ignoreConfig --noCheck --outDir .svelte-kit/selfcheck --rootDir src/lib --module nodenext --moduleResolution nodenext --target es2022 --rewriteRelativeImportExtensions src/lib/selfcheck.test.ts && node --test .svelte-kit/selfcheck/selfcheck.test.js",
+		"test": "node --import ./scripts/test-hooks.mjs --test --test-reporter=spec \"src/lib/**/*.test.ts\"",
+		"coverage": "node --import ./scripts/test-hooks.mjs --test --test-reporter=spec --experimental-test-coverage --test-coverage-lines=90 \"--test-coverage-include=src/lib/**/*.ts\" \"--test-coverage-exclude=src/lib/**/*.test.ts\" --test-coverage-exclude=src/lib/types.ts \"--test-coverage-exclude=src/lib/i18n/!(index.svelte).ts\" \"--test-coverage-exclude=src/lib/i18n/*/*.ts\" \"src/lib/**/*.test.ts\"",
 		"predev": "node scripts/ocr-assets.mjs",
 		"prebuild": "node scripts/ocr-assets.mjs"
 	},
@@ -17,6 +18,7 @@
 		"@sveltejs/adapter-static": "^4.0.1",
 		"@sveltejs/kit": "^3.5.3",
 		"@sveltejs/vite-plugin-svelte": "^7.3.3",
+		"amaro": "^2.0.1",
 		"svelte": "^5.63.0",
 		"svelte-check": "^4.8.1",
 		"typescript": "^6.0.3",
