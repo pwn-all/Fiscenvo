@@ -1113,6 +1113,28 @@ async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
         assert_eq!(open_link(&app, &url).await.0, after);
     }
     clean(&open_link(&app, &url).await.1.unwrap());
+    // A link that does not open leaves the others to be cleaned, in whichever order they come.
+    let other = draft(&mut ceo, &base, &c, "10").await;
+    let reason = json!({ "credit_override_reason": "Small" });
+    ceo.ok("POST", &format!("{base}/invoices/{other}/issue"), Some(reason)).await;
+    let other = ceo.ok("POST", &format!("{base}/invoices/{other}/share"), None).await;
+    let urls = [url.as_str(), other["url"].as_str().unwrap()];
+    for broken in 0..2 {
+        for (i, l) in [&link, &other].into_iter().enumerate() {
+            let blob = if i == broken { "set_byte(blob, 0, get_byte(blob, 0) # 1)" } else { "blob" };
+            let sql = format!("UPDATE shares SET trim_snapshot = true, blob = {blob} WHERE id = $1::uuid");
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(l["id"].as_str().unwrap()).execute(&db).await.unwrap();
+        }
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+        assert_eq!(open_link(&app, urls[broken]).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(open_link(&app, urls[1 - broken]).await.0, StatusCode::OK);
+        // Mended for the next round.
+        sqlx::query("UPDATE shares SET blob = set_byte(blob, 0, get_byte(blob, 0) # 1) WHERE id = $1::uuid")
+            .bind([&link, &other][broken]["id"].as_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+    }
 
     ceo.ok("POST", &format!("{path}/payments"), Some(json!({ "date": day(0), "amount": "1050", "method": "30" })))
         .await;
@@ -1222,6 +1244,21 @@ async fn a_release_dated_later_is_not_asked_for_yet() {
     assert_eq!((paid["totals"]["due"].as_str(), paid["payment_status"].as_str()), (Some("0.00"), Some("paid")));
     let events = last["retention_events"].as_array().unwrap();
     let later = events.iter().find(|e| e["date"] == day(150)).unwrap()["id"].as_str().unwrap();
+    // Money dated on the day of the release settles it; dated the day before, it is more than is due.
+    assert_eq!(paid["due_later"], json!({ day(150): "5000.00" }));
+    let payments = format!("{path}/payments");
+    let (status, err) = ceo.call("POST", &payments, Some(pay(149, "5000"))).await;
+    assert_eq!(
+        (status, err["fields"]["amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{err}"
+    );
+    let ahead = ceo.ok("POST", &payments, Some(pay(150, "5000"))).await;
+    assert_eq!(ahead["due_later"], json!({ day(150): "0.00" }));
+    let (status, err) = ceo.call("DELETE", &format!("{path}/retention/{later}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention_paid")), "{err}");
+    let pid = ahead["payments"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap();
+    ceo.ok("DELETE", &format!("{payments}/{pid}"), None).await;
     ceo.ok("DELETE", &format!("{path}/retention/{later}"), None).await;
 }
 

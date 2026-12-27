@@ -150,7 +150,7 @@
 		const fields = Object.entries(fieldErrors(e));
 		if (fields.some(([f]) => /^rows\.\d+\.emirate$/.test(f))) return t('mkt.destination_required');
 		return fields.length
-			? fields.map(([f, code]) => `${f === 'fee_expense_id' ? t('mkt.fee_expense') : f}: ${tc('v', code)}`).join(' · ')
+			? fields.map(([f, code]) => f === 'rows' ? tc('v', code) : `${f === 'fee_expense_id' ? t('mkt.fee_expense') : f}: ${tc('v', code)}`).join(' · ')
 			: errorText(e);
 	}
 

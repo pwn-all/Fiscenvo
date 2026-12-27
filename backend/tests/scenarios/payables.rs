@@ -66,6 +66,61 @@ async fn purchase_recovery_uses_the_registration_on_its_tax_date() {
     assert_eq!(tb.get("7900"), dec("20500"));
 }
 
+/// Registered on 15 January 2026 with an assigned first period to 31 March.
+fn first_period() -> Value {
+    json!({"vat_period_months":3,"vat_first_period_start":"2026-01-15","vat_first_period_end":"2026-03-31","ct_year_end_month":12})
+}
+
+#[tokio::test]
+async fn a_company_no_longer_registered_books_input_vat_as_cost() {
+    let mut profile = profile("Falcon Trading LLC", "", "100123456700003");
+    profile["vat_registered"] = json!(false);
+    let Some(mut co) = Co::start("Owner", profile).await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    // Its last day of registration was never entered: the profile alone says it ended.
+    u.put(&format!("{base}/tax-settings"), first_period()).await;
+    let amounts = json!({"category":"other","net_amount":"10000","vat_amount":"500"});
+    let bought = document("Gulf", Some(TRN_GULF), "AE", "G1", "2026-12-10", amounts);
+    let e = u.post(&format!("{base}/expenses"), bought).await;
+    assert_eq!(d(&e["recoverable_percent"]), Decimal::ZERO);
+    let tb = check_books(u, &base, "2026-12-31", "no longer registered", Expect::default()).await;
+    assert_eq!((tb.get("7900"), tb.get("1300")), (dec("10500"), Decimal::ZERO));
+}
+
+/// Input tax paid before registering (Decree-Law Art. 56) is claimed in the first return, by the purchase's VAT return
+/// date: a larger share without it is refused.
+#[tokio::test]
+async fn tax_paid_before_registering_is_claimed_by_its_vat_return_date() {
+    let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    u.put(&format!("{base}/tax-settings"), first_period()).await;
+    let amounts = json!({"category":"other","net_amount":"1000","vat_amount":"50"});
+    let bought = document("Gulf", Some(TRN_GULF), "AE", "G1", "2026-01-10", amounts);
+    let mut e = u.post(&format!("{base}/expenses"), bought).await;
+    assert_eq!(d(&e["recoverable_percent"]), Decimal::ZERO);
+    let path = format!("{base}/expenses/{}", id(&e));
+    e["recoverable_percent"] = json!("100");
+    let (status, err) = u.call("PUT", &path, Some(e.clone())).await;
+    let refused = (status, err["fields"]["recoverable_percent"].as_str());
+    assert_eq!(refused, (StatusCode::UNPROCESSABLE_ENTITY, Some("vat_date_needed")), "{err}");
+    // In lines, each line that asks for more says so.
+    let mut lined = e.clone();
+    lined["lines"] = json!([
+        line("Desk", "600", "30", "standard", json!({"recoverable_percent":"0"})),
+        line("Lamp", "400", "20", "standard", json!({"recoverable_percent":"100"}))
+    ]);
+    let (status, err) = u.call("PUT", &path, Some(lined)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["fields"], json!({"lines.1.recoverable_percent":"vat_date_needed"}), "{err}");
+    e["vat_date"] = json!("2026-01-15");
+    let saved = u.put(&path, e).await;
+    assert_eq!(d(&saved["recoverable_percent"]), dec("100"));
+    let ret = check_vat(u, &base, "2026-01-15", "2026-03-31", "claimed on registering").await;
+    assert_eq!(vat_box(&ret, "9"), (dec("1000"), dec("50"), Decimal::ZERO));
+}
+
 #[tokio::test]
 async fn credit_cancels_the_taxable_part_of_an_unpaid_bill() {
     let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };

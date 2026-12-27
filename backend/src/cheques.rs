@@ -392,7 +392,7 @@ async fn on_document(
                 if amount.is_zero() {
                     return Ok(());
                 }
-                if amount > s.doc.totals().due {
+                if amount > s.doc.due_by(*date) {
                     return Err(invalid("amount_exceeds_due"));
                 }
                 if amount > Decimal::ZERO {
@@ -710,10 +710,13 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
             e.add(f, "invalid");
             continue;
         }
-        let (label, open, contact) = if incoming {
+        // `later`: what it asks for on the cheque's own date, its released retention included. A received cheque posts on
+        // the day it is received, before a later release leaves 1105, so it settles only what is due by then.
+        let (label, open, later, contact) = if incoming {
             match invoices::load(st, ctx, l.id).await {
                 Ok(s) if s.issued() && s.kind == "invoice" && s.doc.input.currency == currency => {
-                    (s.number.clone().unwrap_or_default(), s.doc.totals().due, s.doc.input.customer_id)
+                    let due = |day: Option<Date>| s.doc.due_by(day.unwrap_or(Date::MIN));
+                    (s.number.clone().unwrap_or_default(), due(day), due(cheque_date), s.doc.input.customer_id)
                 }
                 _ => {
                     e.add(f, "invoice_not_payable");
@@ -724,7 +727,8 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
             match expenses::load_one(st, ctx, l.id).await {
                 Ok(b) if b.is_bill() && b.data.currency == currency && expenses::ensure_payable(&b).is_ok() => {
                     let label = b.data.document_number.clone().unwrap_or_else(|| b.data.date.clone());
-                    (format!("{} · {label}", b.data.supplier_name), b.open_balance(), b.data.supplier_id)
+                    let open = b.open_balance();
+                    (format!("{} · {label}", b.data.supplier_name), open, open, b.data.supplier_id)
                 }
                 _ => {
                     e.add(f, "bill_not_payable");
@@ -738,7 +742,8 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
         }
         let amount = round2(l.amount.unwrap_or(left.min(open)));
         if amount <= Decimal::ZERO || amount > open {
-            e.add(format!("links.{i}.amount"), "amount_exceeds_due");
+            let released_later = later > open && l.amount.unwrap_or(left) <= later;
+            e.add(format!("links.{i}.amount"), if released_later { "released_later" } else { "amount_exceeds_due" });
             continue;
         }
         left -= amount;
@@ -873,7 +878,8 @@ async fn schedule(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input
     // Together they may not settle more than the document asks.
     if let Some(l) = req.cheque.links.first() {
         let open = if req.cheque.direction == "in" {
-            invoices::load(&st, &ctx, l.id).await?.doc.totals().due
+            let received = v::parse_date(&prepared[0].0.data.date).unwrap_or(Date::MIN);
+            invoices::load(&st, &ctx, l.id).await?.doc.due_by(received)
         } else {
             expenses::load_one(&st, &ctx, l.id).await?.open_balance()
         };

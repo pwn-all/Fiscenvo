@@ -1280,3 +1280,41 @@ async fn issued_cheques_by_schedule_and_partly_paid() {
     let t = check_books(u, &base, "2026-08-31", "issued cheques partly paid", Expect::default()).await;
     assert_eq!((t.get("2060"), t.get("2000"), t.get("1010")), (dec("0"), dec("-325"), dec("-725")));
 }
+
+/// A cheque posts on the day it is received, before retention released on a later day is due: it is recorded without the
+/// invoice and allocated on the day of the release.
+#[tokio::test]
+async fn a_cheque_for_retention_released_later_waits_for_its_release() {
+    let Some((mut co, _, customer, _)) = start("Oasis Retention Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let (now, on) = (today().to_string(), (today() + time::Duration::days(150)).to_string());
+    // 105,000 with 10,000 retained, 95,000 paid, the retention released in five months.
+    let body = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-06-01", "currency": "AED",
+                       "payment_means": "20", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
+                       "lines": [{ "description": "Works", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                   "unit_price": "100000", "tax_category": "S" }] });
+    let invoice = id(&u.post(&p("invoices"), body).await);
+    let path = p(&format!("invoices/{invoice}"));
+    u.post(&format!("{path}/issue"), json!({})).await;
+    u.post(&format!("{path}/payments"), json!({ "date": "2026-06-10", "amount": "95000", "method": "30" })).await;
+    u.post(&format!("{path}/retention/release"), json!({ "amount": "10000", "date": on })).await;
+    let cheque = |amount: &str, links: Value| {
+        json!({ "direction": "in", "number": "000201", "bank": "ADCB",
+        "contact_id": customer, "amount": amount, "date": now, "cheque_date": on, "links": links })
+    };
+    for (amount, code) in [("10000", "released_later"), ("10000.01", "amount_exceeds_due")] {
+        let (status, err) = u.call("POST", &p("cheques"), Some(cheque(amount, json!([{ "id": invoice }])))).await;
+        let got = (status, err["fields"]["links.0.amount"].as_str());
+        assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{amount}: {err}");
+    }
+    let c = id(&u.post(&p("cheques"), cheque("10000", json!([]))).await);
+    let allocate = |date: &str| json!({ "date": date, "links": [{ "id": invoice, "amount": "10000" }] });
+    let action = p(&format!("cheques/{c}/allocate"));
+    let (status, err) = u.call("POST", &action, Some(allocate(&now))).await;
+    let got = (status, err["fields"]["links.0.amount"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("released_later")), "{err}");
+    u.post(&action, allocate(&on)).await;
+    assert_eq!(u.get(&path).await["due_later"][&on], "0.00");
+}

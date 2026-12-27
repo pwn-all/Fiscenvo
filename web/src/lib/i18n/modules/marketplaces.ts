@@ -133,6 +133,7 @@ export const en = {
 	'bank.kind.payout': 'Marketplace payout',
 	'lg.method.marketplace': 'Kept by a marketplace from its payout',
 	'v.fee_vat_sign': 'The VAT on the fees has the opposite sign of the fees',
+	'v.final_vat_period': 'These sales were made while the company was registered for VAT. Tick “VAT registered” in the company profile until the final VAT period is booked, then import the report again.',
 	'v.payout_only': 'Match a marketplace payout on its own',
 	'err.overlap': 'This report’s period overlaps a settlement already imported for this marketplace.',
 };
@@ -271,6 +272,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.kind.payout': 'دفعة من متجر إلكتروني',
 	'lg.method.marketplace': 'يحتفظ بها السوق من عائداته',
 	'v.fee_vat_sign': 'تكون علامة ضريبة القيمة المضافة على الرسوم معاكسة لعلامة الرسوم نفسها',
+	'v.final_vat_period': 'تمت هذه المبيعات عندما كانت الشركة مسجّلة في ضريبة القيمة المضافة. فعّل خيار «مسجّل في ضريبة القيمة المضافة» في ملف الشركة إلى أن تُقيَّد الفترة الضريبية الأخيرة، ثم استورد التقرير مجددًا.',
 	'v.payout_only': 'مطابقة دفعات السوق بشكل مستقل',
 	'err.overlap': 'تتداخل الفترة التي يغطيها هذا التقرير مع تسوية تم استيرادها بالفعل لهذا السوق.',
 };

@@ -687,7 +687,7 @@ pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -
             .doc
             .online_payment
             .as_ref()
-            .filter(|o| o.active && totals.due > Decimal::ZERO)
+            .filter(|o| totals.due > Decimal::ZERO && o.asks(totals.due))
             .map(|o| o.url.clone()),
         totals,
         uuid: s.doc.uuid,
@@ -992,7 +992,13 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                     Some(crate::einvoices::xml(st, ctx, &s).await?)
                 },
                 number,
-                json: for_customer(s.to_json(None)),
+                json: {
+                    let mut j = for_customer(s.to_json(None));
+                    if print.pay_url.is_none() {
+                        j["online_payment"] = Value::Null;
+                    }
+                    j
+                },
                 seller: print.seller.clone(),
                 customer_email: s.doc.customer.as_ref().and_then(|c| c.data.email.clone()),
                 currency: s.doc.input.currency.clone(),
@@ -1168,15 +1174,20 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
 /// Live links whose snapshot was made before it held only what its page shows (`for_customer`, `seller_shown`): the same
 /// snapshot, the rest taken out, under the same key. Once per link; until then nobody gets it (`public_share`).
 async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
-    let rows = sqlx::query(
-        "SELECT id, nonce, blob, key_enc FROM shares WHERE company_id = $1 AND trim_snapshot AND revoked_at IS NULL \
-         AND expires_at > now()",
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shares WHERE company_id = $1 AND trim_snapshot AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    for r in rows {
-        let (id, old): (Uuid, Vec<u8>) = (r.get("id"), r.get("nonce"));
+    // One at a time: each snapshot holds the company's logo.
+    for id in ids {
+        let row = sqlx::query("SELECT nonce, blob, key_enc FROM shares WHERE id = $1 AND trim_snapshot")
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+        let Some(r) = row else { continue };
+        let old: Vec<u8> = r.get("nonce");
         let aad = format!("share:{id}");
         let sealed = r.get::<Vec<u8>, _>("key_enc");
         let Ok(key) = crypto::decrypt_key(&ctx.dek, format!("shares-key:{id}").as_bytes(), &sealed) else {
@@ -3706,6 +3717,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     trim_shares(st, ctx).await?;
     // Safe on several instances at once: each recurring run, reminder and statement is claimed by a row insert.
     let recurring = run_recurring(st, ctx).await?;
+    crate::payments::retire_stale_links(st, ctx).await?;
     let reminders = run_reminders(st, ctx, &settings.reminders).await?;
     let statements = crate::statements::automate(st, ctx, &settings.statements).await.unwrap_or_else(|e| {
         tracing::warn!("monthly statements not sent: {e:?}");

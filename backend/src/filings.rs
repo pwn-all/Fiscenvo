@@ -138,13 +138,13 @@ impl Settings {
 }
 
 /// Whether the company is registered for VAT on the day a purchase counts in the return (`ExpenseData::tax_point`): a
-/// late bill of the final period keeps its input tax. The first assigned VAT period and the final one bound the
-/// registration; a calendar without either only sets the stagger (a company with Corporate Tax alone has one too), so
-/// the profile decides.
+/// late bill of the final period keeps its input tax. The last day of registration ends it; without one, the profile
+/// says whether the company is registered, from the first assigned VAT period on. Any other calendar only sets the
+/// stagger (a company with Corporate Tax alone has one too).
 pub(crate) async fn purchase_registration(st: &AppState, ctx: &CompanyCtx) -> AppResult<impl Fn(Date) -> bool + use<>> {
-    let cal = settings(&st.db, ctx.id).await?.filter(|s| s.vat_first_end.is_some() || s.vat_final.is_some());
-    let current = cal.is_none() && ctx.profile(&st.db).await?.vat_registered;
-    Ok(move |day| cal.as_ref().map_or(current, |s| s.registered(day)))
+    let cal = settings(&st.db, ctx.id).await?;
+    let current = cal.as_ref().is_some_and(|s| s.vat_final.is_some()) || ctx.profile(&st.db).await?.vat_registered;
+    Ok(move |day| current && cal.as_ref().is_none_or(|s| s.registered(day)))
 }
 
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {

@@ -67,6 +67,19 @@ export type DdCollection = {
 export const FREQUENCIES = ['daily', 'weekly', 'monthly', 'quarterly', 'half_yearly', 'yearly'] as const;
 export const ID_TYPES = ['emirates_id', 'passport', 'trade_licence', 'other'] as const;
 
+type Asked = { totals: { due: string }; due_later?: Record<string, string> };
+
+/** What an invoice asks for on `day`, from today on: released retention is owed from its release (`due_later`). */
+export function dueOn(inv: Asked, day: string): string {
+	const last = Object.keys(inv.due_later ?? {}).filter((d) => d <= day).sort().at(-1);
+	return last ? inv.due_later![last] : inv.totals.due;
+}
+
+/** The first day from `today` on which it asks for something. */
+export function askedFrom(inv: Asked, today: string): string | undefined {
+	return [today, ...Object.keys(inv.due_later ?? {}).sort()].find((d) => Number(dueOn(inv, d)) > 0);
+}
+
 type Limits = Pick<Mandate, 'amount_type' | 'min_amount' | 'max_amount' | 'start_date' | 'expiry_date' | 'frequency'>;
 
 /** Counts that collect the whole balance within the per-debit limits (direct_debits::check_instalments). */

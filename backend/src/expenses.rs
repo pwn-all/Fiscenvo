@@ -677,18 +677,31 @@ impl ExpenseData {
 
     /// A company not registered for VAT recovers none (Decree-Law Arts. 54, 55(1)): what a supplier or Customs charged
     /// is cost (IAS 2.11). Self-assessed VAT is no charge: its two sides stay equal. Input tax paid before registering
-    /// (Art. 56) is claimed by editing the purchase once registered.
+    /// (Art. 56) is claimed by giving the purchase a `vat_date` in the first return and its share.
     pub(crate) fn recover_nothing(&mut self) {
-        self.recover_at_most(Decimal::ZERO);
-    }
-
-    fn recover_at_most(&mut self, percent: Decimal) {
         if vat_charged(&self.treatment, &self.customs) {
-            self.recoverable_percent = self.recoverable_percent.min(percent);
+            self.recoverable_percent = Decimal::ZERO;
         }
         for l in self.lines.iter_mut().filter(|l| vat_charged(&l.treatment, &l.customs)) {
-            l.recoverable_percent = l.recoverable_percent.min(percent);
+            l.recoverable_percent = Decimal::ZERO;
         }
+    }
+
+    /// Refuses a larger share than `kept` of VAT a supplier or Customs charged, where it was entered.
+    fn check_recovers(&self, kept: Decimal) -> AppResult<()> {
+        let mut e = Errors::default();
+        if self.lines.is_empty() {
+            if self.recovers() > kept {
+                e.add("recoverable_percent", "vat_date_needed");
+            }
+        } else {
+            for (i, l) in self.lines.iter().enumerate() {
+                if vat_charged(&l.treatment, &l.customs) && l.recoverable_percent > kept {
+                    e.add(format!("lines.{i}.recoverable_percent"), "vat_date_needed");
+                }
+            }
+        }
+        e.finish()
     }
 
     /// The largest share it recovers of VAT a supplier or Customs charged.
@@ -2545,8 +2558,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         return Err(crate::ledger::already_reversed("purchase"));
     }
     // A share recorded before stays, and Accounting > Close counts it.
-    if !data.tax_point().is_some_and(filings::purchase_registration(&st, &ctx).await?) {
-        data.recover_at_most(e.data.recovers());
+    let registered = filings::purchase_registration(&st, &ctx).await?;
+    if data.tax_point().is_some_and(|day| !registered(day)) {
+        data.check_recovers(e.data.recovers())?;
     }
     // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
     // supplier's bad-debt notice.

@@ -333,8 +333,10 @@ async fn save_event(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     s: &mut Stored,
 ) -> AppResult<()> {
+    let stale = crate::payments::retire_stale_link(s);
     invoices::save_in(&mut tx, ctx, &mut [s]).await?;
     tx.commit().await?;
+    crate::payments::switch_off(st, ctx, stale).await;
     invoices::touch_portals(st, ctx, &[s]).await;
     Ok(())
 }

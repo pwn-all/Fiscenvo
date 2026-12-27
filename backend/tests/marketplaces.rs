@@ -786,3 +786,66 @@ async fn refunds_follow_the_establishment_and_the_rounding_of_their_summaries() 
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-12-31"), None).await;
     assert_eq!(["4000", "2100", "1160"].map(|code| balance(&tb, code)), [Decimal::ZERO; 3], "{tb}");
 }
+
+/// A report of the final VAT period that arrives once the profile says the company is no longer registered: its sales are
+/// taxable, so it is booked while the profile still says registered; days after the registration are booked without VAT.
+#[tokio::test]
+async fn the_final_vat_periods_report_is_booked_with_its_vat() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &format!("final-{run}@market.ae"), "correct horse battery staple").await;
+    let mut profile = json!({ "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL",
+        "legal_id": "1", "legal_id_authority": "DET", "vat_registered": false, "trn": "100123456700003",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let cal = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "vat_final_period_end": "2026-11-30",
+                      "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    let mk = format!("{base}/marketplaces");
+    let report = |month: &str, sales: &str| {
+        let row =
+            |kind: &str, amount: &str| json!({ "date": format!("2026-{month}-20"), "kind": kind, "amount": amount });
+        let mut sale = row("sale", sales);
+        sale["order"] = json!("A1");
+        json!({ "marketplace": "noon", "reference": month, "payouts": [], "fee_invoice": "F-1",
+                "supplier_trn": "100222333444003", "rows": [sale, row("fee", "-10000"), row("fee_vat", "-500")] })
+    };
+    let november = report("11", "105000");
+    for action in ["preview", "import"] {
+        for amount in ["105000", "-105"] {
+            let (status, err) = ceo.call("POST", &format!("{mk}/{action}"), Some(report("11", amount))).await;
+            let got = (status, err["fields"]["rows"].as_str());
+            assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("final_vat_period")), "{action} {amount}: {err}");
+        }
+    }
+    // Sold after the registration ended: no VAT, and that on the fees is cost.
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(report("12", "105"))).await;
+    assert!(plan["warnings"].as_array().unwrap().contains(&json!("not_vat_registered")), "{plan}");
+    assert_eq!(plan["recoverable"], false);
+    // While the profile says registered: 100,000 and 5,000 in box 1, 10,000 and 500 in box 9 of the final return.
+    let set = async |b: &mut Browser, profile: &mut Value, yes: bool| {
+        profile["vat_registered"] = json!(yes);
+        b.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    };
+    set(&mut ceo, &mut profile, true).await;
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(november.clone())).await;
+    assert_eq!(done["settlement"]["status"], "booked", "{done}");
+    let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    for (code, net, vat) in [("1b", "100000", "5000"), ("9", "10000", "500")] {
+        let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == code).unwrap();
+        assert_eq!((num(&row["amount"]), num(&row["vat"])), (d(net), d(vat)), "{code}");
+    }
+    // A report already booked is still recognised.
+    set(&mut ceo, &mut profile, false).await;
+    let again = ceo.ok("POST", &format!("{mk}/preview"), Some(november.clone())).await;
+    assert_eq!(again["duplicate"]["status"], "booked", "{again}");
+    assert_eq!(ceo.ok("POST", &format!("{mk}/import"), Some(november)).await["duplicate"], true);
+}

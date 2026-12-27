@@ -79,6 +79,11 @@ impl OnlinePayment {
         }
     }
 
+    /// Whether paying through it settles `due`: a fixed link asks for the amount it was made for, whatever is due since.
+    pub(crate) fn asks(&self, due: Decimal) -> bool {
+        self.active && (self.on_demand || self.amount == due)
+    }
+
     fn retire(&mut self) {
         self.active = false;
         let at = rfc3339(OffsetDateTime::now_utc());
@@ -855,8 +860,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             misdated += 1;
             continue;
         }
-        // A plugin reports amounts itself: never more than is still due.
-        if plugin && amount > s.doc.totals().due {
+        // A plugin reports amounts itself: never more than is still owed. A fixed link may ask for retention that is
+        // released on a later day.
+        if plugin && amount > s.doc.totals_on(time::Date::MAX).due {
             tracing::warn!(
                 "payments: plugin payment {reference} on invoice {} exceeds the amount due; not recorded",
                 s.id
@@ -1784,6 +1790,22 @@ pub async fn held_by_refunds(st: &AppState, ctx: &CompanyCtx, cn: &Stored) -> Ap
         Err(e) => return Err(e),
     };
     Ok(refunds.iter().filter(|r| r.credit_note_id == Some(cn.id) && r.status == "pending").map(|r| r.amount).sum())
+}
+
+/// Retires the fixed links whose amount a release of retention reaching its day changed (nothing saved the invoice).
+pub(crate) async fn retire_stale_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    for mut s in invoices::load_all(st, ctx).await? {
+        let asks = |o: &OnlinePayment| o.asks(s.doc.totals().due);
+        if s.doc.retention_events.is_empty() || s.doc.online_payment.as_ref().is_none_or(|o| !o.active || asks(o)) {
+            continue;
+        }
+        let stale = retire_stale_link(&mut s);
+        match invoices::save(st, ctx, &mut s).await {
+            Ok(()) => switch_off(st, ctx, stale).await,
+            Err(e) => tracing::warn!("payments: link of invoice {} not retired: {e:?}", s.id),
+        }
+    }
+    Ok(())
 }
 
 /// After a manual payment the link amount no longer matches what is due: switch it off.
