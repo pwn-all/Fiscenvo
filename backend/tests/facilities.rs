@@ -838,6 +838,74 @@ async fn settlement_consumes_only_the_presented_credits_margin() {
     assert_eq!(balance(&mut u, &base, "2026-09-30", "1190").await, dec("100"), "the margin stays");
 }
 
+/// 120,000 at 6% in 12 equal parts asks 10,600.00, 10,550.00 and 10,500.00. The bank rounds the first two interests
+/// down a fils each: neither fils becomes the next instalment, both stay on 2620.
+#[tokio::test]
+async fn interest_rounding_keeps_the_next_instalment() {
+    let Some((_, _, mut u, base, acc)) = setup("rounded-interest").await else { return };
+    let path = format!("{base}/bank/facilities");
+    let terms = json!({ "method": "equal", "every": 1, "day_count": "30/360", "rate": "6" });
+    let loan = json!({ "kind": "loan", "name": "Term loan", "bank": "ADCB", "account_id": acc, "amount": "120000",
+                       "start": "2026-01-01", "expiry": "2027-01-01", "loan": terms });
+    let loan = u.ok("POST", &path, Some(loan)).await;
+    let csv = "01/01/2026;Draw;D;;120000\n01/02/2026;First;I;10599.99;\n01/03/2026;Second;J;10549.99;\n01/04/2026;Third;K;10500;\n";
+    let lines = statement(&mut u, &base, &acc, csv).await;
+    take(&mut u, &base, &lines["D"], &loan, "drawdown").await;
+    for (line, interest) in [("I", "599.99"), ("J", "549.99")] {
+        let (status, res) = repay(&mut u, &base, &lines[line], &loan, Some(interest), false).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    }
+    assert_eq!(balance(&mut u, &base, "2026-03-01", "2620").await, dec("-0.02"));
+    // `take` checks the suggestion first, then matches without the bank's split.
+    take(&mut u, &base, &lines["K"], &loan, "instalment").await;
+    let f = u.ok("GET", &format!("{path}/{}", loan["id"].as_str().unwrap()), None).await;
+    let paid: Vec<_> = f["schedule"].as_array().unwrap()[..4].iter().map(|r| r["paid"] == true).collect();
+    assert_eq!(paid, [true, true, true, false]);
+    assert_eq!(balance(&mut u, &base, "2026-04-01", "2610").await, dec("-90000"));
+    assert_eq!(balance(&mut u, &base, "2026-04-01", "2620").await, dec("-0.02"));
+}
+
+/// The bank's tax invoice for a June commission arrives in August, with the April-June return filed: the purchase
+/// stays as filed, the refusal names box 9's adjustment column, and the VAT is in the July-September return.
+#[tokio::test]
+async fn a_late_commission_invoice_goes_in_the_open_return() {
+    let Some((_, _, mut u, base, acc)) = setup("late-invoice").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-04-01", "ct_year_end_month": 12 });
+    u.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let bond = json!({ "kind": "guarantee", "direction": "issued", "guarantee_kind": "performance", "name": "Bond",
+                       "bank": "Mashreq", "reference": "PG-9", "account_id": acc, "counterparty": "Al Reem Developers",
+                       "amount": "50000", "start": "2026-06-01", "expiry": "2026-12-31", "commission_percent": "1.5",
+                       "commission_months": 3 });
+    let bond = u.ok("POST", &format!("{base}/bank/facilities"), Some(bond)).await;
+    let lines = statement(&mut u, &base, &acc, "01/06/2026;BG COMMISSION PG-9;G;196.88;\n").await;
+    let matched = take(&mut u, &base, &lines["G"], &bond, "charge").await;
+    let (q2, q3) = (format!("{base}/filings/vat/2026-04-01"), format!("{base}/filings/vat/2026-07-01"));
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        u.ok("POST", &format!("{q2}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    u.ok("POST", &format!("{q2}/approve"), Some(json!({}))).await;
+    let filed = json!({ "reference": "VAT-Q2", "filed_at": "2026-07-20" });
+    u.ok("POST", &format!("{q2}/mark-filed"), Some(filed)).await;
+
+    let expense = format!("{base}/expenses/{}", matched["links"][0]["id"].as_str().unwrap());
+    let mut fee = u.ok("GET", &expense, None).await;
+    fee["document_number"] = json!("BG-2026");
+    let (status, err) = u.call("PUT", &expense, Some(fee.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "recovers nothing more");
+    (fee["received_on"], fee["recoverable_percent"]) = (json!("2026-08-05"), json!("100"));
+    let (status, err) = u.call("PUT", &expense, Some(fee)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("late_tax_invoice")), "{err}");
+
+    // 187.50 at 5% is 9.38 (9.375).
+    u.ok("PUT", &q3, Some(json!({ "adjustments": { "9": "9.38" } }))).await;
+    for (period, column, want) in [(&q2, "vat", "0"), (&q3, "vat", "0"), (&q3, "adjustment", "9.38")] {
+        let v = u.ok("GET", period, None).await;
+        let row = v["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "9").unwrap();
+        assert_eq!(dec(row[column].as_str().unwrap()), dec(want), "{column}");
+    }
+    assert_eq!(balance(&mut u, &base, "2026-06-30", "7100").await, dec("196.88"));
+}
+
 /// A custom schedule whose first instalment is interest only: before any repayment nothing is paid; its repayment
 /// (AED 40 followed by AED 60) is interest out of what accrued (2620), the
 /// principal outstanding stays AED 10,000, and the next instalment repays the principal in full.

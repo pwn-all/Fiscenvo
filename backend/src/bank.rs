@@ -934,7 +934,14 @@ struct FxMovement {
     at_account_rate: Decimal,
     posted: Decimal,
     legacy_posted: Decimal,
-    book_only: bool,
+    /// Direct movements reach the bank before statement matching.
+    direct: Option<Direct>,
+}
+
+#[derive(Clone, Copy)]
+enum Direct {
+    Receipt,
+    Bill,
 }
 
 impl FxAccount {
@@ -948,20 +955,26 @@ impl FxAccount {
                 at_account_rate: posted,
                 posted,
                 legacy_posted: posted,
-                book_only: false,
+                direct: None,
             })
             .collect();
         Self { code: code.into(), currency: currency.into(), since: None, opening, lines }
     }
 
-    pub fn at(&self, day: Date, posted_bank: bool, complete_bank: bool) -> (Decimal, Decimal) {
+    pub fn at(&self, day: Date, rules: Option<&crate::fx::RunData>) -> (Decimal, Decimal) {
+        let complete_bank = rules.is_none_or(|r| r.complete_bank);
+        let posted_bank = rules.is_none_or(|r| r.posted_bank);
         if self.since.is_some_and(|s| s > day) {
             return (Decimal::ZERO, Decimal::ZERO);
         }
-        let moved = self
-            .lines
-            .iter()
-            .filter(|m| (complete_bank || !m.book_only) && m.day <= day && self.since.is_none_or(|s| m.day >= s));
+        let moved = self.lines.iter().filter(|m| {
+            (match m.direct {
+                None => true,
+                Some(Direct::Receipt) => complete_bank,
+                Some(Direct::Bill) => rules.is_none_or(|r| r.bill_bank),
+            }) && m.day <= day
+                && self.since.is_none_or(|s| m.day >= s)
+        });
         moved.fold(self.opening, |(fcy, aed), m| {
             (
                 fcy + m.amount,
@@ -978,7 +991,7 @@ impl FxAccount {
 
     /// In its currency.
     pub fn balance(&self, day: Date) -> Decimal {
-        self.at(day, true, true).0
+        self.at(day, None).0
     }
 }
 
@@ -1033,23 +1046,25 @@ pub(crate) async fn fx_accounts(
                     at_account_rate,
                     posted: posted(false),
                     legacy_posted: posted(true),
-                    book_only: false,
+                    direct: None,
                 }
             })
             .collect();
-        // Direct receipts on this code are already in the ledger before statement import.
-        // A matched payment contributes through its bank line exactly once.
-        if let Some(receipts) = values.and_then(|v| v.receipts.get(&a.ledger_code)) {
-            for &(pid, ref currency, day, amount, posted) in receipts {
-                if currency == &a.currency && !matched.contains(&pid) {
-                    lines.push(FxMovement {
-                        day,
-                        amount,
-                        posted,
-                        book_only: true,
-                        at_account_rate: Decimal::ZERO,
-                        legacy_posted: Decimal::ZERO,
-                    });
+        // A matched receipt or bill payment contributes through its bank line exactly once.
+        if let Some(v) = values {
+            for (direct, amounts) in [(Direct::Receipt, &v.receipts), (Direct::Bill, &v.bill_payments)] {
+                let Some(payments) = amounts.get(&a.ledger_code) else { continue };
+                for &(pid, ref currency, day, amount, posted) in payments {
+                    if currency == &a.currency && !matched.contains(&pid) {
+                        lines.push(FxMovement {
+                            day,
+                            amount,
+                            posted,
+                            direct: Some(direct),
+                            at_account_rate: Decimal::ZERO,
+                            legacy_posted: Decimal::ZERO,
+                        });
+                    }
                 }
             }
         }
@@ -2142,9 +2157,16 @@ pub(crate) struct FeedLine {
     pub bank_reference: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct FeedIssue {
+    pub line: Uuid,
+    pub code: String,
+    pub booking_date: String,
+}
+
 /// Lines from a bank feed: deduplicated on the feed's own line id (stable across syncs), then stored
 /// exactly like an imported file. Lines in another currency than the account are skipped. Returns
-/// (imported, duplicates, skipped). Rules and matching run afterwards through `automate`.
+/// (imported, duplicates, skipped, issues). Rules and matching run afterwards through `automate`.
 ///
 /// `notified`: the lines come from the bank's notifications, ahead of its statement; they are kept as
 /// provisional. A notified line and its statement line are one posting, paired one to one by the bank's
@@ -2158,7 +2180,7 @@ pub(crate) async fn feed_import(
     source: &str,
     lines: &[FeedLine],
     notified: bool,
-) -> AppResult<(usize, usize, usize)> {
+) -> AppResult<(usize, usize, usize, Vec<FeedIssue>)> {
     let a = load_account(st, ctx, id).await?;
     if a.archived {
         return Err(archived()); // the feed sync skips it first, keeping its checkpoint
@@ -2221,6 +2243,7 @@ pub(crate) async fn feed_import(
     let mut seen = HashSet::new();
     let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
     let mut fresh_refs = Vec::new();
+    let mut issues = Vec::new();
     // Lines under a waiting line's own id first: another line with its reference and amount must not take it.
     let mut order: Vec<usize> = (0..same.len()).collect();
     order.sort_by_key(|&i| !waiting.contains(&keys[i]));
@@ -2232,7 +2255,7 @@ pub(crate) async fn feed_import(
         }
         // A statement line whose notification (same id) another line took by reference was notified: it takes no other.
         let partner = r.as_ref().and_then(|r| partners.get_mut(r)).filter(|n| **n > 0 && !aliases.contains(k));
-        if (own || partner.is_some()) && pair(st, ctx, id, &l.line, k, r.as_deref(), notified).await? {
+        if (own || partner.is_some()) && pair(st, ctx, id, &l.line, (k, r.as_deref()), notified, &mut issues).await? {
             if let Some(n) = partner {
                 *n -= 1;
             }
@@ -2244,7 +2267,8 @@ pub(crate) async fn feed_import(
         fresh.push((&l.line, k));
         fresh_refs.push(r.clone());
     }
-    let duplicates = same.len() - fresh.len();
+    let pending = issues.iter().filter(|i| i.code != "date_kept").count();
+    let duplicates = same.len() - fresh.len() - pending;
     if !fresh.is_empty() {
         let format = if notified { "notification" } else { "feed" };
         let batch = json!({
@@ -2258,7 +2282,7 @@ pub(crate) async fn feed_import(
         let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
         crate::webhooks::emit(st, ctx.id, "bank.lines_imported", data).await;
     }
-    Ok((fresh.len(), duplicates, lines.len() - same.len()))
+    Ok((fresh.len(), duplicates, lines.len() - same.len() + pending, issues))
 }
 
 /// Pairs a feed line with the account's line from the other source that has the same bank reference and
@@ -2275,9 +2299,9 @@ async fn pair(
     ctx: &CompanyCtx,
     account: Uuid,
     line: &Line,
-    key: &[u8],
-    refkey: Option<&[u8]>,
+    (key, refkey): (&[u8], Option<&[u8]>),
     notified: bool,
+    issues: &mut Vec<FeedIssue>,
 ) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
     if notified {
@@ -2297,22 +2321,29 @@ async fn pair(
     }
     let row: Option<(Uuid, Date, Vec<u8>)> = sqlx::query_as(
         "SELECT id, date, data FROM bank_transactions WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND provisional \
-         AND voided_at IS NULL ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE",
+         AND voided_at IS NULL AND id <> ALL($4) ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE",
     )
     .bind(account)
     .bind(refkey)
     .bind(key)
+    .bind(issues.iter().map(|i|i.line).collect::<Vec<_>>())
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, day, sealed)) = row else { return Ok(false) };
     let lease = lock_line(st, id).await?;
     let done = take_over(st, &mut tx, ctx, (id, account, day), &sealed, line, key).await;
     let done = match done {
-        Ok(()) => tx.commit().await.map_err(AppError::from),
+        Ok(kept) => tx.commit().await.map(|_| kept.then_some("date_kept")).map_err(AppError::from),
+        Err(AppError::Api {
+            code: code @ ("feed_line_changed" | "period_locked" | "reconciliation_locked"), ..
+        }) => tx.rollback().await.map(|_| Some(code)).map_err(AppError::from),
         Err(e) => Err(e),
     };
     lease.release().await;
-    done.map(|()| true)
+    if let Some(code) = done? {
+        issues.push(FeedIssue { line: id, code: code.into(), booking_date: line.date.to_string() });
+    }
+    Ok(true)
 }
 
 /// `pair`'s statement line taking over notified line `id` (its sealed data as locked in `tx`).
@@ -2324,9 +2355,11 @@ async fn take_over(
     sealed: &[u8],
     line: &Line,
     key: &[u8],
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, sealed)?;
-    if day != line.date || data.amount != round2(line.amount) {
+    // A later booking for the same money confirms the existing reconciliation without moving it.
+    let kept = data.status() != "unmatched" && day != line.date && data.amount == round2(line.amount);
+    if !kept && (day != line.date || data.amount != round2(line.amount)) {
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, [day, line.date]).await?;
         reconciliation::ensure_open_in(tx, ctx, account, day.min(line.date)).await?;
         if data.status() != "unmatched" {
@@ -2357,10 +2390,10 @@ async fn take_over(
     .bind(id)
     .bind(key)
     .bind(seal_doc(&ctx.dek, "bank_transactions", id, &data))
-    .bind(line.date)
+    .bind(if kept { day } else { line.date })
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    Ok(kept)
 }
 
 /// The app's balance of a bank account (opening balance plus every line since the opening date) and
@@ -3570,12 +3603,30 @@ async fn suggestions(
             let Some(other) = accounts.get(&o.account_id) else { continue };
             if o.data.account.as_deref() != Some(&a.ledger_code)
                 || other.archived
-                || other.currency == a.currency
                 || o.data.transfer_peer.is_some()
                 || paired.contains_key(&o.id)
                 || (o.date - t.date).whole_days().abs() > 5
                 || o.data.amount.is_sign_negative() == t.data.amount.is_sign_negative()
             {
+                continue;
+            }
+            if other.currency == a.currency {
+                let fee = -(t.data.amount + o.data.amount);
+                if fee > Decimal::ZERO {
+                    let detail = format!(
+                        "{} · {} · {} {} · 7100 {} {fee:.2}",
+                        other.ledger_code, o.date, other.currency, o.data.amount, a.currency
+                    );
+                    out.push(candidate(
+                        "transfer",
+                        o.id,
+                        other.name.clone(),
+                        detail,
+                        t.data.amount.abs(),
+                        55,
+                        vec!["bank_fee"],
+                    ));
+                }
                 continue;
             }
             let gain = round2(t.data.amount * a.rate()) + round2(o.data.amount * o.rate(other));
@@ -4676,7 +4727,7 @@ async fn save_pair(
 }
 
 /// A transfer between two of the company's accounts. Preserve the rate already booked on a
-/// categorised counterpart. The difference on arrival is a realised exchange gain or loss.
+/// categorised counterpart. Accepting a same-currency shortfall confirms the bank fee.
 async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountData, other: Uuid) -> AppResult<()> {
     require_open(t)?;
     let mut o = load_tx(st, ctx, other).await.map_err(|_| AppError::field("links", "invalid"))?;
@@ -4684,7 +4735,7 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     let from = o.data.status();
     let waits = from == "unmatched";
     if o.account_id == t.account_id
-        || (oa.currency == a.currency && o.data.amount != -t.data.amount)
+        || (oa.currency == a.currency && o.data.amount > -t.data.amount)
         || o.data.amount.is_sign_negative() == t.data.amount.is_sign_negative()
         || (t.date - o.date).whole_days().abs() > 5
         || !(waits || o.data.account.as_deref() == Some(a.ledger_code.as_str()))
@@ -4706,6 +4757,7 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
         o.data.rate = (oa.currency != AED).then(|| oa.rate());
     }
     (t.data.transfer_peer, o.data.transfer_peer) = (Some(o.id), Some(t.id));
+    (t.data.fixed_transfer, o.data.fixed_transfer) = (true, true);
     let mut tx = ctx.begin(&st.db).await?;
     save_pair(&mut tx, ctx, t, "unmatched", &mut o, from).await?;
     tx.commit().await?;
@@ -5039,7 +5091,12 @@ async fn categorise_tx(
                     return false;
                 }
                 if own.currency == to.currency {
-                    return t.data.amount == -o.data.amount;
+                    // Prefer an exact counterpart. A receipt short by what may be a bank fee needs confirmation, even
+                    // for a rule; a wider gap is another transfer, whose own counterpart may not be imported yet.
+                    let fee = -(t.data.amount + o.data.amount);
+                    let sent = t.data.amount.abs().max(o.data.amount.abs());
+                    spread |= fee > Decimal::ZERO && fee <= Decimal::ONE_HUNDRED.max(sent / Decimal::TEN);
+                    return fee.is_zero();
                 }
                 spread = true;
                 let sent = round2(t.data.amount * t.rate(own));
@@ -6359,14 +6416,23 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
         if t.data.amount > Decimal::ZERO
             && let Some(sent) = pairs.get(&t.id)
         {
-            let diff = aed - round2(-sent.data.amount * sent.rate(&accounts[&sent.account_id]));
+            let source = &accounts[&sent.account_id];
+            // Only a newly confirmed pair can recognise a fee. Preserve legacy estimates.
+            let fee = if t.data.fixed_transfer && sent.data.fixed_transfer && source.currency == a.currency {
+                round2((-sent.data.amount - t.data.amount) * t.rate(a))
+            } else {
+                Decimal::ZERO
+            };
+            if fee > Decimal::ZERO {
+                out.push(posting(acct::BANK_CHARGES, &a.ledger_code, fee));
+            }
+            let diff = aed + fee - round2(-sent.data.amount * sent.rate(source));
             if !diff.is_zero() {
                 let mut spread = if diff > Decimal::ZERO {
                     posting(&a.ledger_code, acct::FX_DIFFERENCES, diff)
                 } else {
                     posting(acct::FX_DIFFERENCES, &a.ledger_code, -diff)
                 };
-                let source = &accounts[&sent.account_id];
                 let (currency, amount) = if source.currency == "AED" {
                     (&a.currency, t.data.amount)
                 } else {
@@ -6438,7 +6504,7 @@ pub const TOOLS: &[Tool] = &[
         name: "reconcile_bank_transaction",
         description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions), or alone to a supplier payment batch the bank paid as one debit (kind batch, from the suggestions), or alone to a payroll run's WPS transfer of exactly its net pay (kind payroll_run, from the suggestions), \
                       to payments already recorded on invoices (kind payment with payment_id, or the links of a suggested set), \
-                      or alone to the other leg of a transfer between own accounts (kind transfer, id: that line).",
+                      or alone to the other leg of a transfer between own accounts (kind transfer, id: that line). A short same-currency receipt confirms the difference as bank charges (7100).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {

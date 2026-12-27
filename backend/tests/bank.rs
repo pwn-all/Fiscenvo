@@ -2101,6 +2101,37 @@ async fn a_close_expense_match_requires_an_explicit_difference() {
 }
 
 #[tokio::test]
+async fn foreign_bill_bank_balance() {
+    let Some((_, mut b, base, _, _)) = bank_fixture("bill-revalue").await else { return };
+    let bank=b.ok("POST",&format!("{base}/bank/accounts"),Some(json!({"name":"Euros","currency":"EUR","exchange_rate":"4","opening_balance":"5000","opening_date":"2026-11-01"}))).await;
+    let code = bank["ledger_code"].as_str().unwrap();
+    let journal = json!({"date":"2026-11-01","memo":"Opening balance","lines":[{"account":code,"debit":"20000"},{"account":"3000","credit":"20000"}]});
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-11-02","supplier_name":"Hotel","description":"Paris stay",
+        "category":"travel","currency":"EUR","exchange_rate":"4","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-11-20"}))).await;
+    let payments = format!("{base}/expenses/{}/payments", bill["id"].as_str().unwrap());
+    let paid =
+        b.ok("POST", &payments, Some(json!({"amount":"1000","account":code,"rate":"4","date":"2026-11-20"}))).await;
+    let runs = format!("{base}/ledger/fx-revaluations");
+    assert_eq!(balance(&mut b, &base, "2026-11-29", code).await, dec("16000"));
+    let early = b.ok("POST", &runs, Some(json!({"date":"2026-11-29","rates":{"EUR":"4.1"}}))).await;
+    assert_eq!(early["effect"]["EUR"], "400.00");
+    assert_eq!(balance(&mut b, &base, "2026-11-29", code).await, dec("16400"));
+    // A bank match records its own payment. Replace the manual payment in the open period.
+    b.ok("DELETE", &format!("{payments}/{}", paid["payments"][0]["id"].as_str().unwrap()), None).await;
+    let lines = statement(&mut b, &base, bank["id"].as_str().unwrap(), "20/11/2026;Hotel;H;1000;\n").await;
+    b.ok(
+        "POST",
+        &format!("{base}/bank/transactions/{}/match", lines["H"]["id"].as_str().unwrap()),
+        Some(json!({"links":[{"kind":"expense","id":bill["id"]}]})),
+    )
+    .await;
+    let run = b.ok("POST", &runs, Some(json!({"date":"2026-11-30","rates":{"EUR":"4.1"}}))).await;
+    assert_eq!(run["effect"]["EUR"], "400.00");
+    assert_eq!(balance(&mut b, &base, "2026-11-30", code).await, dec("16400"));
+}
+
+#[tokio::test]
 async fn a_matched_receipt_is_revalued_from_its_posted_bank_amount() {
     let Some((_, mut b, base, customer, _)) = bank_fixture("receipt-revalue").await else { return };
     let accounts = format!("{base}/bank/accounts");
@@ -2563,6 +2594,46 @@ async fn confirmed_spread() {
     for (account, want) in [("1010", "-3750"), (code, "3672.50"), ("7300", "77.50")] {
         assert_eq!(balance(&mut b, &base, "2026-01-31", account).await, dec(want));
     }
+}
+
+#[tokio::test]
+async fn confirmed_transfer_fee() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-fee").await else { return };
+    let bank = format!("{base}/bank");
+    let other =
+        b.ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"Savings","opening_date":"2026-01-01"}))).await;
+    let target = other["id"].as_str().unwrap();
+    let sent = statement(&mut b, &base, &acc, "30/01/2026;Sent;S;10000;\n").await;
+    let received = statement(&mut b, &base, target, "31/01/2026;Received;R;;9975\n").await;
+    let path = |x: &Value| format!("{bank}/transactions/{}", x["id"].as_str().unwrap());
+    let s = path(&sent["S"]);
+    let r = path(&received["R"]);
+    b.ok("POST", &format!("{s}/categorise"), Some(json!({"account":"1011"}))).await;
+    let (status, err) = b.call("POST", &format!("{r}/categorise"), Some(json!({"account":"1010"}))).await;
+    assert_eq!(
+        (status, err["fields"]["account"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("confirm_transfer"))
+    );
+    let suggestion = b.ok("GET", &format!("{r}/suggestions"), None).await;
+    assert_eq!(suggestion[0]["id"], sent["S"]["id"]);
+    assert!(suggestion[0]["detail"].as_str().unwrap().contains("7100 AED 25.00"));
+    b.ok("POST", &format!("{r}/match"), Some(json!({"links":[{"kind":"transfer","id":sent["S"]["id"]}]}))).await;
+    for (account, want) in [("1010", "-10000"), ("1011", "9975"), ("7100", "25"), ("7300", "0")] {
+        assert_eq!(balance(&mut b, &base, "2026-01-31", account).await, dec(want));
+    }
+    let report = b
+        .ok("GET", &format!("{bank}/accounts/{target}/reconciliation?date=2026-01-31&statement_balance=9975"), None)
+        .await;
+    assert_eq!(report["outstanding"], json!([]));
+    assert_eq!(report["difference"], "0.00");
+    b.ok("POST", &format!("{s}/reset"), None).await;
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "7100").await, dec("0"));
+    // AED 500 is no AED 10,000 less a bank fee: another transfer, whose own debit is not imported yet.
+    b.ok("POST", &format!("{r}/reset"), None).await;
+    b.ok("POST", &format!("{s}/categorise"), Some(json!({"account":"1011"}))).await;
+    let other = statement(&mut b, &base, target, "01/02/2026;Small;Q;;500\n").await;
+    b.ok("POST", &format!("{}/categorise", path(&other["Q"])), Some(json!({"account":"1010"}))).await;
+    assert_eq!(balance(&mut b, &base, "2026-02-01", "1010").await, dec("-10500"));
 }
 
 #[tokio::test]

@@ -1681,7 +1681,7 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
             from += WEEK;
         }
         let last = from.min(now - 3600).max(start);
-        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines, false).await?;
+        let (imported, duplicates, skipped, _) = crate::bank::feed_import(st, ctx, account, "stripe", &lines, false).await?;
         // Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts (stripe.com/ae/legal/ssa, s. 12).
         let fees = crate::bank::book_fees(st, ctx, account, None, ("Stripe", "IE")).await?;
         let disputes = crate::bank::book_disputes(st, ctx, account).await?;

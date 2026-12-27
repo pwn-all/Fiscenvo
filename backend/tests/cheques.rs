@@ -921,6 +921,33 @@ async fn cheques_without_documents_are_allocated_later() {
     let bill = id(&u.post(&p("expenses"),json!({"date":today().to_string(),"supplier_name":"Delta Supplies",
         "document_number":"RENT-1","description":"Office rent","category":"office","currency":"AED",
         "net_amount":"12000","vat_amount":"0","treatment":"exempt","due_date":(today()+time::Duration::days(7)).to_string()})).await);
+    // The rent once, before the allocation too: by the cheque, not also by the bill it will pay.
+    let forecast = u.get(&p("ledger/reports/cash-forecast")).await;
+    let flows = forecast["flows"].as_array().unwrap();
+    let rents: Vec<_> = flows.iter().filter(|x| x["id"] == rent || x["id"] == bill).collect();
+    assert_eq!((rents.len(), d(&rents[0]["amount"])), (1, dec("-12000")), "{rents:?}");
+    // 5,250.00 owed with a cheque of 5,000.00 recorded for the customer: 5,000.00 by cheque and 250.00 still to come.
+    let day = (today() + time::Duration::days(10)).to_string();
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": today().to_string(), "due_date": day,
+                       "currency": "AED", "payment_means": "20", "transaction_flags": "00000000",
+                       "lines": [{ "description": "Shelves", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                   "unit_price": "5000", "tax_category": "S" }] });
+    let sale = id(&u.post(&p("invoices"), sale).await);
+    u.post(&p(&format!("invoices/{sale}/issue")), json!({})).await;
+    let got = json!({ "direction": "in", "number": "000205", "bank": "ADCB", "contact_id": customer, "amount": "5000",
+                      "date": today().to_string(), "cheque_date": day });
+    let got = id(&u.post(&p("cheques"), got).await);
+    let forecast = u.get(&p("ledger/reports/cash-forecast")).await;
+    for (flow, want) in [(&sale, "250"), (&got, "5000")] {
+        let amounts: Vec<_> = forecast["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["id"] == *flow)
+            .map(|x| d(&x["amount"]))
+            .collect();
+        assert_eq!(amounts, [dec(want)], "{forecast}");
+    }
     u.post(&act(&rent, "allocate"), json!({"date":today().to_string(),"links":[{"id":bill}]})).await;
     let forecast = u.get(&p("ledger/reports/cash-forecast")).await;
     let flows = forecast["flows"].as_array().unwrap();

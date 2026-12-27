@@ -1301,6 +1301,9 @@ pub struct Open {
     pub incoming: bool,
     pub number: String,
     pub party: String,
+    pub contact_id: Option<Uuid>,
+    /// Holds no document yet (`open_for_forecast` only).
+    pub unallocated: bool,
     pub currency: String,
     /// What the line must show: what it holds on its documents.
     pub amount: Decimal,
@@ -1336,6 +1339,8 @@ async fn open_cheques(st: &AppState, ctx: &CompanyCtx, forecast: bool) -> AppRes
             incoming: c.incoming(),
             number: c.data.number.clone(),
             party: c.data.party.clone(),
+            contact_id: c.data.contact_id,
+            unallocated: c.data.links.is_empty(),
             currency: c.data.currency.clone(),
             amount,
             cheque_date: c.cheque_date,

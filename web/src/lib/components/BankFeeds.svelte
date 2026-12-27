@@ -6,7 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { canWrite, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
-	import { dateTime, money } from '#lib/format.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -26,7 +26,7 @@
 		last_sync_at: string | null;
 		last_error: string | null;
 		accounts: { id: string; name: string; iban?: string | null; currency: string; mapped_to: string | null }[];
-		last: { accounts: { account: string; imported: number; duplicates: number; balance: Balance }[] } | null;
+		last: { accounts: { account: string; imported: number; duplicates: number; issues?: { line: string; code: string; booking_date: string }[]; balance: Balance }[] } | null;
 		/** The bank's notifications: lines ahead of its statement. */
 		events: { enabled: boolean; refused: boolean; last_at: string | null };
 	};
@@ -237,6 +237,9 @@
 											· {#if r.balance.difference && Number(r.balance.difference) !== 0}<span class="warn-text">{t('bf.difference', { amount: money(r.balance.difference, r.balance.currency) })}</span>{:else}{t('bf.balance_ok')}{/if}
 										{/if}
 									</span>
+									{#each r.issues ?? [] as issue}
+										<a class="small warn-text" href={`/c/${cid}/bank?line=${issue.line}`}>{date(issue.booking_date)} · {tc('bf.issue', issue.code)}</a>
+									{/each}
 								{/if}
 							</li>
 						{/each}

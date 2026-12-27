@@ -52,6 +52,9 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   before inserting an earlier one (`422 links: repayment_order`). Principal and interest follow the bank:
   - A line that is exactly the instalment the schedule asks next (its principal and interest still due) is split as
     the schedule says: the principal to 2610, the interest out of what accrued (Dr 2620).
+    On a fixed rate, interest paid that differs from the schedule's by up to AED 1.00 in all is the bank's rounding:
+    the next instalment stays as scheduled in the list, the suggestions and the forecast, and the difference stays in
+    2620 until the last repayment clears it. A larger shortfall is still due.
   - Any other repayment needs **the bank's split** (`interest` on the match, from the statement): a prepayment, a
     partial prepayment, an early payoff, a payment short of the instalment, and every repayment of a variable-rate loan,
     even one of exactly the scheduled instalment (its schedule only estimates the interest, and a bank that keeps the
@@ -222,6 +225,10 @@ bank's final settlement.
    blocks AED 36,725. The bank's **charges** (`charge`) become purchases of bank charges from the bank with 5% VAT,
    with zero input recovery until evidence is recorded. Enter the tax invoice receipt date and recoverable
    percentage on the purchase (VAT Decree-Law Art. 55). This applies to guarantee commissions too.
+   When the invoice arrives after the return of the debit's period was filed, the purchase stays as filed
+   (`409 late_tax_invoice`): enter its VAT in box 9's adjustment column of the return for the day it was received
+   ([TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)). The books keep the full amount as a bank charge, and
+   the return's VAT accounts list the VAT under *Entered*.
    Resetting a charge keeps the purchase and its VAT treatment. Matching the charge again reuses that purchase.
 2. **Amended** (`amended`): a new amount or expiry.
 3. **Documents presented** (`documents`): the supplier's bill, entered as a bill (from the purchase order), is drawn on

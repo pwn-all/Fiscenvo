@@ -290,7 +290,9 @@ was received (`received_on`); the FAF keeps the supplier's date. Input tax is re
 tax invoice is held and payment is intended, or in the next one (Decree-Law Art. 55(1); Executive Regulation Art.
 54(2); FTA public clarification VATP017): `vat_date` moves the claim to that next return. A later claim raises
 `input_tax_recovered_late`: correct one of the first two returns by voluntary disclosure instead. A tax invoice
-dated in a filed period but received after it is recorded in the open one. Purchases recorded before
+dated in a filed period but received after it is recorded in the open one. A purchase already recorded in the filed
+period without recovery (a bank charge booked from its debit) is not edited (`409 late_tax_invoice`): enter its VAT
+in box 9's adjustment column of the return for the day the invoice was received. Purchases recorded before
 `received_on` existed keep their date, so no filed figure moves. What a bill recovers changes later when it stays
 unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bills and cash payments](#unpaid-bills-and-cash-payments).
 - A filed period keeps its figures (the snapshot taken when it was approved), and nothing can be issued or
