@@ -2859,7 +2859,9 @@ Lease principal goes to financing when paid, including instalments on linked ren
 counts as paid. Ageing uses posted AED settlement amounts. In the general ledger, foreign settlements of
 imported open documents show their original currency. In group reports use the seller's invoice number on
 the capital bill to match an internal asset sale and carry the group's cost forward. Without a match the buyer's
-depreciation still counts, on the price it paid.
+depreciation still counts, on the price it paid. When a member takes the asset back with a credit note for returned
+goods, the buyer enters the supplier credit note, naming the bill it adjusts, and writes the asset off for nothing:
+the group then shows no loss.
 
 ### 7.3 The return as EmaraTax shows it
 

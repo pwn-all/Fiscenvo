@@ -1004,6 +1004,26 @@ async fn mirror(
     Err(AppError::not_found())
 }
 
+/// The buyer writes off, for nothing, an asset the seller's register holds again at the value it left with. All the
+/// buyer charged for it comes out of the group's profit: the loss, and its depreciation, which the seller's register
+/// takes up where it stopped. Capitalised apportioned VAT stays, reversed by the credit note's own apportionment.
+fn hand_back(a: &ledger::Asset, on: Date) -> Posting {
+    let cost = a.cost - a.capital_vat;
+    let used: Decimal = ledger::depreciation(a).iter().map(|x| x.1).sum();
+    Posting {
+        date: on,
+        source: "disposal",
+        source_id: Some(a.id),
+        reference: String::new(),
+        memo: String::new(),
+        lines: vec![
+            ledger::signed(DIFFERENCES, cost),
+            ledger::signed(acct::OTHER_EXPENSES, used - cost),
+            ledger::signed(a.terms.accounts().2, -used),
+        ],
+    }
+}
+
 /// Extra postings in the eliminations column only. Use the same dates and accounts for the group
 /// statements and for the Tax Group's computation and accounting schedule (CT Law Art. 42(1)).
 pub(crate) struct Eliminations {
@@ -1028,13 +1048,16 @@ impl Eliminations {
                 let Some(sale) = &a.sale else { continue };
                 let Some(&(j, true)) = self.links[i].get(&sale.invoice_id) else { continue };
                 let Some(date) = v::parse_date(&sale.date) else { continue };
-                let start = since[i].max(since[j]).max(members[i].1.rules_from()).max(members[j].1.rules_from());
+                // Never a member's `rules_from`: its return is closed, not the group's, and the depreciation on the
+                // group's cost needs the seller's disposal out, whatever the day of the sale.
+                let start = since[i].max(since[j]);
                 if date <= to && start.is_none_or(|d| d <= date) {
                     sales.push((date, i, k, j, sale.invoice_id, start));
                 }
             }
         }
         sales.sort();
+        let (mut handed_back, mut unmatched) = (Vec::new(), Vec::new());
         for (date, i, k, j, id, start) in sales {
             let seller = &registers[i][k];
             let Some(invoice) = members[i].1.invoices().iter().find(|s| s.id == id) else { continue };
@@ -1045,14 +1068,15 @@ impl Eliminations {
             else {
                 continue;
             };
-            disposal.source_id = None;
+            // Keep the asset id for the seller's tax tags too (a loss of an asset with private use).
             disposal
                 .lines
                 .retain(|l| matches!(ledger::kind_by_code(&l.account), AccountType::Income | AccountType::Expense));
             let carrying: Decimal = disposal.lines.iter().map(|l| l.debit - l.credit).sum();
             disposal.lines.push(ledger::signed(DIFFERENCES, -carrying));
             self.adjustments[i].push(ledger::flipped(disposal.clone()));
-            if let Some(back) = sale.returned.as_deref().and_then(v::parse_date) {
+            let back = sale.returned.as_deref().and_then(v::parse_date);
+            if let Some(back) = back {
                 disposal.date = back;
                 self.adjustments[i].push(disposal);
             }
@@ -1068,13 +1092,19 @@ impl Eliminations {
                         .as_deref()
                         .is_some_and(|n| invoice.number.as_deref().is_some_and(|number| v::fold(n) == v::fold(number)))
             });
-            let Some(e) = bills.next() else { continue };
-            if bills.next().is_some() || self.capital[j].contains_key(&e.id) {
+            let bill = bills.next().filter(|e| bills.next().is_none() && !self.capital[j].contains_key(&e.id));
+            let Some(e) = bill else {
+                if back.is_some() {
+                    unmatched.push((i, j, start));
+                }
                 continue;
-            }
+            };
             let proceeds = sale.proceeds;
             let Some(buyer) = registers[j].iter_mut().find(|a| a.id == e.id) else { continue };
             self.capital[j].insert(e.id, proceeds);
+            if back.is_some() {
+                handed_back.push((j, e.id));
+            }
             let margin = proceeds - carrying;
             if margin.is_zero() {
                 continue;
@@ -1096,6 +1126,30 @@ impl Eliminations {
                     self.adjustments[j].push(p);
                 }
             }
+        }
+        // Without a match only the buyer's credit note, naming the bill for its whole net, shows what went back.
+        for (i, j, start) in unmatched {
+            let from_seller =
+                || members[j].1.expenses().iter().filter(|e| self.links[j].get(&e.id) == Some(&(i, false)));
+            for e in from_seller().filter(|e| {
+                e.data.capitalize
+                    && e.data.document_number.is_some()
+                    && e.data.tax_point().is_some_and(|d| start.is_none_or(|s| d >= s))
+            }) {
+                let credited = from_seller().any(|c| {
+                    c.data.credit_note
+                        && c.data.original_document == e.data.document_number
+                        && c.data.totals().net_aed == -e.data.totals().net_aed
+                });
+                if credited && !self.capital[j].contains_key(&e.id) && !handed_back.contains(&(j, e.id)) {
+                    handed_back.push((j, e.id));
+                }
+            }
+        }
+        for (j, id) in handed_back {
+            let written_off = |a: &&ledger::Asset| a.id == id && a.proceeds.is_zero();
+            let Some(a) = registers[j].iter().find(written_off) else { continue };
+            self.adjustments[j].extend(a.disposed.map(|on| hand_back(a, on)));
         }
     }
 

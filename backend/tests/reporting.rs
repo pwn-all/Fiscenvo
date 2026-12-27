@@ -173,18 +173,33 @@ async fn group_closing_fx() {
         )
         .await;
     }
-    for (day, due, external) in [("2026-01-31", "4410.00", "-441.00"), ("2026-02-01", "4200.00", "-420.00")] {
-        let r = u.ok("GET", &format!("{g}/intercompany?as_of={day}"), None).await;
-        assert_eq!(r["balances"][0]["receivable"], due);
-        assert_eq!(r["balances"][0]["payable"], due);
-        let t = u.ok("GET", &format!("{g}/report?kind=tb&to={day}"), None).await;
-        let row = |code: &str| {
-            section(&t, "accounts")["lines"].as_array().unwrap().iter().find(|x| x["code"] == code).unwrap()["total"]
+    // The run's day is closed under the earlier ledger rules in neither, one or both companies: the group is the same.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    for (seller, buyer) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (base, closed) in [(&a, seller), (&b, buyer)] {
+            sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date WHERE id = $1::text::uuid")
+                .bind(base.strip_prefix("/api/companies/").unwrap())
+                .bind(closed.then_some("2026-07-01"))
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        // The outside bill only: EUR 100 at 4 and EUR 105 owed at 4.2.
+        let pl = u.ok("GET", &format!("{g}/report?kind=pl&from=2026-01-01&to=2026-01-31"), None).await;
+        assert_eq!(total(&pl, "net_profit")["total"], "-421.00", "{seller} {buyer}");
+        for (day, due, external) in [("2026-01-31", "4410.00", "-441.00"), ("2026-02-01", "4200.00", "-420.00")] {
+            let r = u.ok("GET", &format!("{g}/intercompany?as_of={day}"), None).await;
+            assert_eq!(r["balances"][0]["receivable"], due);
+            assert_eq!(r["balances"][0]["payable"], due);
+            let t = u.ok("GET", &format!("{g}/report?kind=tb&to={day}"), None).await;
+            let row = |code: &str| {
+                section(&t, "accounts")["lines"].as_array().unwrap().iter().find(|x| x["code"] == code).unwrap()["total"]
                 .clone()
-        };
-        assert_eq!(row("1100"), "0");
-        assert_eq!(row("2000"), external);
-        assert_eq!(total(&t, "balance")["total"], "0");
+            };
+            assert_eq!(row("1100"), "0");
+            assert_eq!(row("2000"), external);
+            assert_eq!(total(&t, "balance")["total"], "0");
+        }
     }
 }
 
