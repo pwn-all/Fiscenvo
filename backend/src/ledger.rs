@@ -2250,6 +2250,9 @@ fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decimal {
     if paid >= total { cost } else { round2(cost * paid / total) }
 }
 
+/// The day, what is paid by then and what is left to pay.
+type Step = (Date, Decimal, Decimal);
+
 /// The cash cost still available to receipts and landed charges in one
 /// account and dimension set. The bill has already rounded its VAT and each
 /// account's share of the payment, including any residual fils.
@@ -2259,7 +2262,7 @@ pub(crate) struct CashStock {
     payments: Vec<(Date, Decimal)>,
     /// With a credit note applied to the bill since the rule (`Credits`): the day it starts, then after each payment and
     /// note what is paid and what the notes leave to pay.
-    credited: Option<(Option<Date>, Vec<(Date, Decimal, Decimal)>)>,
+    credited: Option<(Option<Date>, Vec<Step>)>,
 }
 
 impl CashStock {

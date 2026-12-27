@@ -3402,6 +3402,7 @@ fn when(r: &Reminded) -> (String, String) {
 /// what is due per currency. `more`: the currency and balance of invoices it counts without listing them. `credits`: what
 /// the customer is owed per currency, not applied to an invoice yet. `lead`: the general and the level's message, per
 /// language.
+#[allow(clippy::too_many_arguments)]
 fn letter(
     company: &str,
     list: &[Reminded],

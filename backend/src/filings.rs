@@ -9405,10 +9405,10 @@ mod tests {
         let supply = date!(2026 - 12 - 29);
         for expense in [true, false] {
             for (amount, qualifies) in [("187500.00", false), ("187500.01", true), ("200000", true)] {
-                let mut t = Thresholds::default();
-                t.first = Some(month_index(date!(2025 - 12 - 01)));
+                let first = month_index(date!(2025 - 12 - 01));
+                let mut t = Thresholds { first: Some(first), ..Default::default() };
                 for m in 0..12 {
-                    t.supplies.insert(t.first.unwrap() + m, Decimal::from(12500));
+                    t.supplies.insert(first + m, Decimal::from(12500));
                 }
                 if expense {
                     Thresholds::forecast(&mut t.expense_forecast, known, supply, amount.parse().unwrap());
