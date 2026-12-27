@@ -413,12 +413,25 @@ fn trial_balance_rows(chart: &Chart, postings: &[Posting], at: Date) -> Vec<Row>
     rows
 }
 
-/// The documents whose money is investing rather than operating: purchases capitalised as fixed assets (paying their
-/// bill) and invoices selling only fixed assets (their receipts).
+/// Preserve the nature of the underlying transaction when cash clears a trade account.
 #[derive(Default)]
-pub(crate) struct Investing {
+pub(crate) struct CashDocuments {
     pub purchases: HashSet<Uuid>,
-    pub sales: HashSet<Uuid>,
+    // Asset consideration including its VAT, invoice total and asset VAT share.
+    sales: HashMap<Uuid, (Decimal, Decimal, Decimal)>,
+    // Expense id to lease, liability account, net and gross.
+    leases: HashMap<Uuid, (Uuid, String, Decimal, Decimal)>,
+}
+
+// The last instalment absorbs the rounding of earlier ones. Include settlements
+// before the column starts, so splitting the report into months gives the same total.
+fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal) -> Decimal {
+    if total.is_zero() {
+        return Decimal::ZERO;
+    }
+    let before = round2(*paid * part / total);
+    *paid += money;
+    round2(*paid * part / total) - before
 }
 
 /// One period's cash flows (IAS 7; IFRS for SMEs 7.7-7.20), every non-cash line of every posting with money or with
@@ -430,7 +443,7 @@ pub(crate) struct Investing {
 ///   losses of disposals for money (moved to investing), the unrealised exchange differences on cash (shown apart,
 ///   IAS 7.28), the changes of each working-capital account (current assets, liabilities but borrowings and lease
 ///   liabilities, provisions included) and income tax paid (Corporate Tax 8xxx and 2600);
-/// - investing: money for non-current assets, a capitalised purchase's bill paid, and an asset-only invoice's receipts;
+/// - investing: money for non-current assets, a capitalised purchase's bill paid, and receipts attributable to fixed assets;
 /// - financing: equity, borrowings and lease liabilities, per account.
 ///
 /// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
@@ -474,9 +487,9 @@ impl Flows {
     }
 }
 
-fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &Investing, ifrs18: bool) -> Flows {
+fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &CashDocuments, ifrs18: bool) -> Flows {
     let mut f = Flows::default();
-    let cash = |a: &Account| a.kind == AccountType::Asset && a.subtype == "cash";
+    let cash = Account::is_cash;
     let pnl = |a: &Account| matches!(a.kind, AccountType::Income | AccountType::Expense);
     let tax = |a: &Account| pl_group(a) == Some("tax") || a.code == acct::CORPORATE_TAX_PAYABLE;
     let invested = |a: &Account| a.kind == AccountType::Asset && !["cash", "current"].contains(&a.subtype);
@@ -490,8 +503,11 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
     let accrued_interest = |a: &Account| ifrs18 && a.role == Some(acct::ACCRUED_INTEREST);
     // Interest or dividends accrued and not yet received, and those received, by the current asset that holds them.
     let mut accrued_on: HashMap<String, (Decimal, Decimal)> = HashMap::new();
+    let mut settled = HashMap::<Uuid, Decimal>::new();
     let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
-    ordered.sort_by_key(|p| p.date);
+    // Month-end interest is accrued before any settlement on the same day.
+    ordered.sort_by_key(|p| (p.date, p.source != "lease"));
+    let mut unpaid = std::collections::VecDeque::<(Option<Uuid>, Decimal)>::new();
     for p in ordered {
         let accounts: Vec<Account> = p.lines.iter().map(|l| chart.get(&l.account)).collect();
         let money: Decimal =
@@ -540,6 +556,77 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 (*open, *got) = (*open - collected[i], *got + collected[i]);
             }
         }
+        let lease = p.source_id.and_then(|id| docs.leases.get(&id));
+        let rent = if has_cash
+            && p.source == "expense_payment"
+            && let (Some(id), Some((_, _, net, total))) = (p.source_id, lease)
+        {
+            cash_share(settled.entry(id).or_default(), money, *net, *total)
+        } else {
+            Decimal::ZERO
+        };
+        let sale = p.source_id.and_then(|id| docs.sales.get(&id));
+        let proceeds = if let (Some(id), Some((part, total, _))) = (p.source_id, sale) {
+            cash_share(settled.entry(id).or_default(), money, *part, *total)
+        } else {
+            Decimal::ZERO
+        };
+        let lease_debt = |a: &Account| matches!(a.role, Some("2630" | "2640"));
+        if p.source == "lease" {
+            let charge: Decimal = p
+                .lines
+                .iter()
+                .zip(&accounts)
+                .filter(|(_, a)| a.role == Some("7160"))
+                .map(|(l, _)| l.debit - l.credit)
+                .sum();
+            if charge > Decimal::ZERO {
+                unpaid.push_back((p.source_id, charge));
+            }
+        }
+        // Linked bills settle their own lease. A direct bank entry identifies
+        // only a liability account, so settle the oldest outstanding charge first.
+        if has_cash {
+            let mut payments: Vec<_> = p
+                .lines
+                .iter()
+                .zip(&accounts)
+                .filter(|(_, a)| lease_debt(a))
+                .map(|(l, a)| (&a.code, l.debit - l.credit))
+                .collect();
+            if let Some((_, code, _, _)) = lease
+                && !rent.is_zero()
+            {
+                payments.push((code, -rent));
+            }
+            for (code, mut amount) in payments {
+                if amount <= Decimal::ZERO || unpaid.is_empty() {
+                    continue;
+                }
+                let mut interest = Decimal::ZERO;
+                for (id, open) in &mut unpaid {
+                    if lease.is_some_and(|(key, _, _, _)| Some(*key) != *id) {
+                        continue;
+                    }
+                    let part = amount.min(*open);
+                    interest += part;
+                    *open -= part;
+                    amount -= part;
+                    if amount.is_zero() {
+                        break;
+                    }
+                }
+                unpaid.retain(|(_, x)| !x.is_zero());
+                if p.date >= from && !interest.is_zero() {
+                    *f.financing.entry(code.clone()).or_default() += interest;
+                    if ifrs18 {
+                        f.paid_interest -= interest;
+                    } else {
+                        *f.working.entry(code.clone()).or_default() -= interest;
+                    }
+                }
+            }
+        }
         if p.date < from {
             f.opening += money;
             continue;
@@ -552,13 +639,52 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
         if p.source == "fx_revaluation" {
             (f.fx_effect, f.fx_on_cash) = (f.fx_effect + money, f.fx_on_cash - money);
         }
+        // IFRS 16.50: a rent bill moves principal to payables. Only its cash
+        // settlement is financing, leaving invoice VAT in working capital.
+        if !rent.is_zero()
+            && let Some((_, account, _, _)) = lease
+        {
+            *f.financing.entry(account.clone()).or_default() += rent;
+            let contra =
+                accounts.iter().find(|a| a.kind == AccountType::Liability).map_or(acct::PAYABLES, |a| a.code.as_str());
+            *f.working.entry(contra.to_string()).or_default() -= rent;
+        }
         let disposal = has_cash && p.source == "disposal";
         let paid_asset = has_cash && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
-        let sold_asset = has_cash && p.source_id.is_some_and(|id| docs.sales.contains(&id));
+        // IAS 7.16(b),25: the asset share of actual cash, including its realised FX.
+        // Remove the balance-sheet component from working capital and the rest from profit.
+        if !proceeds.is_zero()
+            && let Some((part, total, vat_share)) = sale
+        {
+            let mut result = proceeds;
+            for (l, a) in p.lines.iter().zip(&accounts) {
+                let fraction = if a.kind == AccountType::Asset && !cash(a) {
+                    *part / *total
+                } else if a.code == acct::VAT_OUTPUT {
+                    *vat_share
+                } else {
+                    continue;
+                };
+                let amount = round2((l.credit - l.debit) * fraction);
+                *f.working.entry(a.code.clone()).or_default() -= amount;
+                result -= amount;
+            }
+            f.disposals += proceeds;
+            f.disposal_gains -= result;
+        }
         for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
             let v = l.credit - l.debit + accrual[i];
             if cash(a) || (v.is_zero() && !accrual[i].is_zero()) {
                 continue;
+            } else if p.source == "lease" && lease_debt(a) {
+                continue;
+            } else if p.source == "lease" && a.role == Some("7160") {
+                f.before_tax += v;
+                if ifrs18 {
+                    f.moved -= v;
+                } else {
+                    f.non_cash -= v;
+                }
             } else if !collected[i].is_zero() {
                 f.received += collected[i];
                 *f.working.entry(a.code.clone()).or_default() += v - collected[i];
@@ -566,9 +692,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                 f.tax_paid += v;
             } else if pnl(a) {
                 f.before_tax += v;
-                // Cash books credit the sale directly to other income when collected. The
-                // source invoice still identifies an investing receipt (IAS 7.16(b)).
-                if disposal || (sold_asset && l.account == acct::OTHER_INCOME) {
+                if disposal {
                     (f.disposal_gains, f.disposals) = (f.disposal_gains - v, f.disposals + v);
                 } else if interest_paid(a) {
                     (f.moved, f.paid_interest) = (f.moved - v, f.paid_interest + v);
@@ -586,12 +710,12 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
                     (true, true) => f.disposals += v,
                     (true, false) => f.purchases += v,
                 }
+            } else if !has_cash && lease.is_some_and(|(_, code, _, _)| code == &a.code) {
+                *f.working.entry(acct::PAYABLES.into()).or_default() += v;
             } else if financed(a) {
                 *f.financing.entry(a.code.clone()).or_default() += v;
             } else if paid_asset && a.kind == AccountType::Liability {
                 f.purchases += v;
-            } else if sold_asset && (a.kind == AccountType::Asset || l.account == acct::VAT_OUTPUT) {
-                f.disposals += v;
             } else {
                 *f.working.entry(a.code.clone()).or_default() += v;
             }
@@ -605,7 +729,7 @@ fn cash_flow(
     chart: &Chart,
     postings: &[Posting],
     periods: &[(Date, Date)],
-    docs: &Investing,
+    docs: &CashDocuments,
     ifrs18: bool,
 ) -> Vec<Row> {
     let all: Vec<Flows> = periods.iter().map(|p| flows(chart, postings, *p, docs, ifrs18)).collect();
@@ -744,7 +868,7 @@ pub(crate) struct Spec {
     pub end_month: u8,
 }
 
-fn build_from(chart: &Chart, postings: &[Posting], docs: &Investing, spec: &Spec) -> Statement {
+fn build_from(chart: &Chart, postings: &[Posting], docs: &CashDocuments, spec: &Spec) -> Statement {
     let period = |(from, to): &(Date, Date)| Column { key: "period", from: Some(*from), to: Some(*to) };
     let at = |(_, to): &(Date, Date)| Column { key: "period", from: None, to: Some(*to) };
     let dates: Vec<Date> = spec.periods.iter().map(|p| p.1).collect();
@@ -799,18 +923,54 @@ fn build_from(chart: &Chart, postings: &[Posting], docs: &Investing, spec: &Spec
 impl Books {
     /// A statement from postings already derived on `spec.basis` (B113, B114).
     pub(crate) fn statement(&self, postings: &[Posting], spec: &Spec) -> Statement {
-        build_from(&self.chart, postings, &self.investing(), spec)
+        let docs = if spec.kind == "cash_flow" { self.cash_documents(spec.basis) } else { CashDocuments::default() };
+        build_from(&self.chart, postings, &docs, spec)
     }
 
-    fn investing(&self) -> Investing {
-        Investing {
+    fn cash_documents(&self, basis: Basis) -> CashDocuments {
+        CashDocuments {
+            leases: self
+                .src
+                .expenses
+                .iter()
+                .chain(&self.src.reversed)
+                .filter(|_| basis == Basis::Accrual)
+                .filter_map(|e| {
+                    let lease = e.data.lease_id?;
+                    let t = e.data.totals();
+                    Some((e.id, (lease, e.data.account.clone()?, t.net_aed, t.total_aed)))
+                })
+                .collect(),
             purchases: self.src.expenses.iter().filter(|e| e.data.capitalize).map(|e| e.id).collect(),
             sales: self
                 .src
                 .invoices
                 .iter()
-                .filter(|s| !s.doc.input.lines.is_empty() && s.doc.input.lines.iter().all(|l| l.asset_id.is_some()))
-                .map(|s| s.id)
+                .filter(|s| s.doc.input.lines.iter().any(|l| l.asset_id.is_some()))
+                .filter_map(|s| {
+                    let t = s.doc.totals();
+                    let gross = t.tax_inclusive_aed;
+                    if gross <= Decimal::ZERO {
+                        return None;
+                    }
+                    // Only standard-rated asset lines participate in the invoice VAT.
+                    let (mut asset, mut standard) = (Decimal::ZERO, Decimal::ZERO);
+                    for (l, value) in s.doc.input.lines.iter().zip(s.doc.line_values_aed(&t)) {
+                        if l.tax_category == "S" {
+                            standard += value;
+                            if l.asset_id.is_some() {
+                                asset += value
+                            }
+                        }
+                    }
+                    let share = if standard > Decimal::ZERO {
+                        (asset / standard).clamp(Decimal::ZERO, Decimal::ONE)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let part = (s.doc.asset_net_aed(&t) + round2(t.tax_total_aed * share)).clamp(Decimal::ZERO, gross);
+                    Some((s.id, (part, gross, share)))
+                })
                 .collect(),
         }
     }
@@ -1375,7 +1535,7 @@ mod tests {
         let sum: Decimal = (0..3).map(|i| amount(&by_month, "net_profit", i)).sum();
         assert_eq!(sum, amount(&smes, "net_profit", 0));
 
-        let cf = cash_flow(&c, &postings, &q1, &Investing::default(), false);
+        let cf = cash_flow(&c, &postings, &q1, &CashDocuments::default(), false);
         let cash = |at: &str| net_by_account(&postings, None, day(at)).get("1010").copied().unwrap_or_default();
         assert_eq!(amount(&cf, "opening_cash", 0), d("10000"));
         assert_eq!(amount(&cf, "net_change", 0), cash("2027-03-31") - cash("2026-12-31"));
@@ -1391,14 +1551,14 @@ mod tests {
         assert_eq!(amount(&cf, "2000", 0), d("1000"), "the bill is not paid yet");
         // Full IFRS from 2027 (IAS 7.34A-34D as IFRS 18 amends them): interest paid is financing, interest received
         // investing; the change in cash stays.
-        let full = cash_flow(&c, &postings, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &postings, &q1, &CashDocuments::default(), true);
         assert_eq!((amount(&full, "interest_paid", 0), amount(&full, "interest_received", 0)), (d("-100"), d("30")));
         assert_eq!(amount(&full, "operating_activities", 0), amount(&cf, "operating_activities", 0) + d("70"));
         assert_eq!(amount(&full, "net_change", 0), amount(&cf, "net_change", 0));
         // By month with a total: the flows add up, the cash at the start is January's and at the end March's.
         let mut columns: Vec<Column> =
             months.iter().map(|(f, t)| Column { key: "period", from: Some(*f), to: Some(*t) }).collect();
-        let mut by_month = cash_flow(&c, &postings, &months, &Investing::default(), false);
+        let mut by_month = cash_flow(&c, &postings, &months, &CashDocuments::default(), false);
         add_extra(&mut columns, &mut by_month, Extra::Total);
         for key in ["opening_cash", "net_change", "closing_cash"] {
             assert_eq!(amount(&by_month, key, 3), amount(&cf, key, 0), "{key}");
@@ -1437,7 +1597,7 @@ mod tests {
             post("2027-02-10", "bank", &[("1010", "30"), ("4150", "-30")]),
         ];
         let q1 = [(day("2027-01-01"), day("2027-03-31"))];
-        let full = cash_flow(&c, &postings, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &postings, &q1, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("30"), Decimal::ZERO), "{full:?}");
         assert_eq!(amount(&full, "net_change", 0), d("30"));
@@ -1449,7 +1609,7 @@ mod tests {
         later.push(post("2027-04-10", "bank", &[("1010", "120"), ("1100", "-120")]));
         later.push(post("2027-04-12", "payment", &[("1010", "50"), ("1100", "-50")]));
         let q2 = [(day("2027-04-01"), day("2027-06-30"))];
-        let full = cash_flow(&c, &later, &q2, &Investing::default(), true);
+        let full = cash_flow(&c, &later, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), d("70")), "{full:?}");
         assert_eq!(amount(&full, "net_change", 0), d("170"));
@@ -1457,19 +1617,19 @@ mod tests {
         // received.
         let mut reversed = postings.clone();
         reversed.push(post("2027-02-15", "journal", &[("4150", "100"), ("1100", "-100")]));
-        let full = cash_flow(&c, &reversed, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &reversed, &q1, &CashDocuments::default(), true);
         let got = (amount(&full, "operating_activities", 0), amount(&full, "1100", 0), amount(&full, "net_change", 0));
         assert_eq!(got, (Decimal::ZERO, Decimal::ZERO, d("30")), "{full:?}");
         // 40 of it reversed: a later bank line on the receivable collects only the 60 left as interest.
         let mut partly = postings.clone();
         partly.push(post("2027-02-15", "journal", &[("4150", "40"), ("1100", "-40")]));
-        let full = cash_flow(&c, &partly, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &partly, &q1, &CashDocuments::default(), true);
         assert_eq!(
             (amount(&full, "operating_activities", 0), amount(&full, "net_change", 0)),
             (Decimal::ZERO, d("30"))
         );
         partly.push(post("2027-04-10", "bank", &[("1010", "120"), ("1100", "-120")]));
-        let full = cash_flow(&c, &partly, &q2, &Investing::default(), true);
+        let full = cash_flow(&c, &partly, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("60"), d("60")), "{full:?}");
 
@@ -1479,30 +1639,30 @@ mod tests {
         let mut back = postings.clone();
         back.push(post("2027-02-20", "journal", &[("1010", "100"), ("1100", "-100")]));
         back.push(post("2027-02-25", "journal", &[("1100", "100"), ("1010", "-100")]));
-        let full = cash_flow(&c, &back, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &back, &q1, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("30"), Decimal::ZERO), "{full:?}");
         back.push(post("2027-04-10", "bank", &[("1010", "100"), ("1100", "-100")]));
-        let full = cash_flow(&c, &back, &q2, &Investing::default(), true);
+        let full = cash_flow(&c, &back, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), Decimal::ZERO), "{full:?}");
         let mut late = postings.clone();
         late.push(post("2027-03-20", "journal", &[("1010", "100"), ("1100", "-100")]));
         late.push(post("2027-04-05", "journal", &[("1100", "40"), ("1010", "-40")]));
-        let full = cash_flow(&c, &late, &q2, &Investing::default(), true);
+        let full = cash_flow(&c, &late, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!((got, amount(&full, "net_change", 0)), ((d("-40"), Decimal::ZERO), d("-40")), "{full:?}");
 
         // One journal books a sale and the interest on the same receivable: only the interest's 100 is the non-cash
         // investing item; the sale's 1,000 stays a working-capital change, so operating nets to nil with no cash.
         let mixed = vec![post("2027-01-31", "journal", &[("1100", "1100"), ("4000", "-1000"), ("4150", "-100")])];
-        let full = cash_flow(&c, &mixed, &q1, &Investing::default(), true);
+        let full = cash_flow(&c, &mixed, &q1, &CashDocuments::default(), true);
         let got = (amount(&full, "operating_activities", 0), amount(&full, "1100", 0), amount(&full, "net_change", 0));
         assert_eq!(got, (Decimal::ZERO, d("-1000"), Decimal::ZERO), "{full:?}");
         // Collected whole: the accrued 100 is interest received, the 1,000 the customer's payment.
         let mut later = mixed.clone();
         later.push(post("2027-04-10", "bank", &[("1010", "1100"), ("1100", "-1100")]));
-        let full = cash_flow(&c, &later, &q2, &Investing::default(), true);
+        let full = cash_flow(&c, &later, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), d("1000")), "{full:?}");
     }
@@ -1521,7 +1681,17 @@ mod tests {
             post("2027-03-31", "bank", &[("2640", "800"), ("1010", "-800")]),
         ];
         let q1 = [(day("2027-01-01"), day("2027-03-31"))];
-        let full = cash_flow(&c, &postings, &q1, &Investing::default(), true);
+        let jan = [(day("2027-01-01"), day("2027-01-31"))];
+        for ifrs18 in [true, false] {
+            let rows = cash_flow(&c, &postings, &jan, &CashDocuments::default(), ifrs18);
+            for k in ["interest_paid", "2640", "operating_activities", "financing_activities", "net_change"] {
+                assert_eq!(amount(&rows, k, 0), Decimal::ZERO, "{k}");
+            }
+        }
+        let march =
+            cash_flow(&c, &postings, &[(day("2027-03-01"), day("2027-03-31"))], &CashDocuments::default(), true);
+        assert_eq!(amount(&march, "interest_paid", 0), d("-72"));
+        let full = cash_flow(&c, &postings, &q1, &CashDocuments::default(), true);
         assert_eq!(full[1].amounts, [Some(Decimal::ZERO)], "operating profit: {full:?}");
         assert_eq!(amount(&full, "operating_activities", 0), Decimal::ZERO);
         assert_eq!((amount(&full, "interest_paid", 0), amount(&full, "2640", 0)), (d("-72"), d("-728")));

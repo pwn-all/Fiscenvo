@@ -506,6 +506,9 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
 }
 
 impl Account {
+    pub(crate) fn is_cash(&self) -> bool {
+        self.kind == AccountType::Asset && self.subtype == "cash"
+    }
     /// An account with its default sub-type.
     pub fn new(code: String, name: String, kind: AccountType, custom: bool, role: Option<&'static str>) -> Self {
         let subtype = default_subtype(&code, role, kind);
@@ -724,7 +727,7 @@ fn entry(date: Date, source: &'static str, id: Uuid, reference: &str, memo: &str
     Posting { date, source, source_id: Some(id), reference: reference.into(), memo: memo.into(), lines }
 }
 
-fn flipped(mut p: Posting) -> Posting {
+pub(crate) fn flipped(mut p: Posting) -> Posting {
     for l in &mut p.lines {
         std::mem::swap(&mut l.debit, &mut l.credit);
     }
@@ -1193,7 +1196,7 @@ pub(crate) fn booked_on(s: &Stored) -> Option<Date> {
 
 fn document_postings(s: &Stored, basis: Basis, rules_from: Option<Date>, values: &[AmountsAed]) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
-        return imported_invoice_postings(s, cutover, values);
+        return imported_invoice_postings(s, cutover, values, rules_from);
     }
     let Some(booked) = booked_on(s) else { return Vec::new() };
     let t = s.doc.totals();
@@ -1558,7 +1561,12 @@ fn retention_events(s: &Stored, account: &str, who: &str, reference: &str) -> Ve
 
 /// An open document brought over from another app (docs/MIGRATION.md): the opening journal already
 /// holds its receivable, so only money moving after the cut-over posts, whatever the basis.
-fn imported_invoice_postings(s: &Stored, cutover: Date, values: &[AmountsAed]) -> Vec<Posting> {
+fn imported_invoice_postings(
+    s: &Stored,
+    cutover: Date,
+    values: &[AmountsAed],
+    rules_from: Option<Date>,
+) -> Vec<Posting> {
     let reference = s.number.clone().unwrap_or_default();
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
     let refund = s.kind == "credit_note";
@@ -1566,17 +1574,25 @@ fn imported_invoice_postings(s: &Stored, cutover: Date, values: &[AmountsAed]) -
         .into_iter()
         .filter(|m| m.date > cutover)
         .map(|m| {
+            let currency =
+                if rules_from.is_none_or(|from| m.date >= from) { s.doc.input.currency.as_str() } else { "AED" };
             let (kind, memo, mut lines) = if refund {
                 (
                     "refund",
                     "Refund paid",
-                    vec![PostLine::debit(acct::RECEIVABLES, m.aed), PostLine::credit(m.account, m.money)],
+                    vec![
+                        PostLine::debit(acct::RECEIVABLES, m.aed).fcy(currency, m.amount),
+                        PostLine::credit(m.account, m.money).fcy(currency, m.amount),
+                    ],
                 )
             } else {
                 (
                     "payment",
                     "Payment received",
-                    vec![PostLine::debit(m.account, m.money), PostLine::credit(acct::RECEIVABLES, m.aed)],
+                    vec![
+                        PostLine::debit(m.account, m.money).fcy(currency, m.amount),
+                        PostLine::credit(acct::RECEIVABLES, m.aed).fcy(currency, m.amount),
+                    ],
                 )
             };
             lines.push(m.fx_line(!refund));
@@ -1872,7 +1888,14 @@ fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>) 
         return bill_payments_aed(e, &values)
             .iter()
             .filter(|m| e.imported.is_some_and(|c| m.day > c))
-            .flat_map(|m| bill_payment_entries(e, m, &d.supplier_name, "AED"))
+            .flat_map(|m| {
+                bill_payment_entries(
+                    e,
+                    m,
+                    &d.supplier_name,
+                    if rules_from.is_none_or(|from| m.day >= from) { &d.currency } else { "AED" },
+                )
+            })
             .chain(applied_bill_fx(e, &values))
             .collect();
     }
@@ -2618,7 +2641,11 @@ fn reversed_assets(stored: &[StoredAsset], reversed: &[StoredExpense]) -> Vec<As
 /// those up to the day it is made and removes the later ones (`derive`), and a return may be filed before its period
 /// ends, so every one of them must be open.
 pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Vec<Date>> {
-    let register = assets(&load_assets(st, ctx).await?, std::slice::from_ref(e));
+    let register = if e.data.capitalize_residual && !e.data.totals().residual_vat_aed.is_zero() {
+        register(&Box::pin(sources(st, ctx)).await?)
+    } else {
+        assets(&load_assets(st, ctx).await?, std::slice::from_ref(e))
+    };
     Ok(changed_dates(register.iter().find(|a| a.id == e.id), None))
 }
 
@@ -3172,6 +3199,10 @@ fn register(src: &Sources) -> Vec<Asset> {
 
 /// Every posting on `basis`, sorted by date.
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
+    derive_postings(src, basis, false)
+}
+
+fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
     let mut out: Vec<Posting> =
         src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules_from)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
@@ -3240,7 +3271,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     }
     // Unrealised exchange differences are an accrual measure (IAS 21.23): the cash basis books money only.
     if basis == Basis::Accrual {
-        out.extend(revaluation_postings(src));
+        out.extend(revaluations(src, group));
     }
     out.sort_by_key(|p| p.date);
     if basis == Basis::Cash {
@@ -3328,6 +3359,7 @@ fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_f
 /// A balance in another currency the books hold at the end of a day (IAS 21.23, a monetary item): its account, its
 /// currency, the amount in that currency signed as the account's debit balance, and the AED it is carried at.
 struct Open {
+    document: Option<Uuid>,
     account: String,
     currency: String,
     fcy: Decimal,
@@ -3467,7 +3499,13 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool
             (round2(open * s.doc.fx()), round2(held * s.doc.fx()))
         };
         for (account, fcy, carried) in [(acct::RECEIVABLES, open, ar), (retention, held, retained)] {
-            out.push(Open { account: account.into(), currency: s.doc.input.currency.clone(), fcy, carried });
+            out.push(Open {
+                document: Some(s.id),
+                account: account.into(),
+                currency: s.doc.input.currency.clone(),
+                fcy,
+                carried,
+            });
         }
     }
     for e in src.expenses.iter().filter(|e| e.is_bill() && e.booked() && e.data.currency != "AED") {
@@ -3488,6 +3526,7 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool
         let sign = if e.data.credit_note { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
         let carried = if current { carried } else { round2(open * e.data.fx()) };
         out.push(Open {
+            document: Some(e.id),
             account: acct::PAYABLES.into(),
             currency: e.data.currency.clone(),
             fcy: sign * open,
@@ -3503,13 +3542,13 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool
                 part.1 -= m.money;
             }
             for (account, (fcy, carried)) in retained {
-                out.push(Open { account, currency: e.data.currency.clone(), fcy, carried });
+                out.push(Open { document: Some(e.id), account, currency: e.data.currency.clone(), fcy, carried });
             }
         }
     }
     for a in &src.fx_accounts {
         let (fcy, carried) = a.at(day, posted_bank, complete_bank);
-        out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
+        out.push(Open { document: None, account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
     // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
     out.retain(|o| !o.fcy.is_zero() || !o.carried.is_zero());
@@ -3520,13 +3559,38 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool
 /// the difference on the company's unrealised exchange differences account (7310), and the same reversed the next day,
 /// so the settlement books what is left as realised (7300). One entry a currency, its reference the currency's code.
 fn revaluation_postings(src: &Sources) -> Vec<Posting> {
+    revaluations(src, false)
+}
+
+fn revaluations(src: &Sources, group: bool) -> Vec<Posting> {
     let unrealised = role_code(&src.custom, acct::FX_UNREALISED).unwrap_or_else(|| acct::FX_UNREALISED.into());
     let mut out = Vec::new();
     for run in &src.runs {
         let mut by: BTreeMap<(String, String), Decimal> = BTreeMap::new();
         for o in open_foreign(src, run.date, run.data.posted_bank, run.data.complete_bank) {
             if let Some(rate) = run.data.rates.get(&o.currency) {
-                *by.entry((o.currency, o.account)).or_default() += round2(o.fcy * rate) - o.carried;
+                let diff = round2(o.fcy * rate) - o.carried;
+                // Keep the run intact in the member's ledger. In group reports keep
+                // the source of each monetary balance through the next-day reversal.
+                if group
+                    && src.rules_from.is_none_or(|d| run.date >= d)
+                    && let Some(id) = o.document
+                {
+                    if !diff.is_zero() {
+                        let p = entry(
+                            run.date,
+                            "fx_revaluation",
+                            id,
+                            &o.currency,
+                            "Document revaluation",
+                            vec![signed(&o.account, diff), signed(&unrealised, -diff)],
+                        );
+                        let back = Posting { date: run.date.next_day().unwrap_or(run.date), ..flipped(p.clone()) };
+                        out.extend([p, back]);
+                    }
+                } else {
+                    *by.entry((o.currency, o.account)).or_default() += diff;
+                }
             }
         }
         for (currency, rate) in &run.data.rates {
@@ -3562,6 +3626,34 @@ fn realised_fx(src: &Sources) -> Vec<FxItem> {
         let values = invoice_values(s, src.rules_from);
         let (currency, number) = (s.doc.input.currency.clone(), s.number.clone().unwrap_or_default());
         let invoice = s.kind == "invoice";
+        if s.doc.input.lines.iter().any(|l| l.retention_of.is_some()) {
+            let t = s.doc.totals();
+            let amount: Decimal = s
+                .doc
+                .input
+                .lines
+                .iter()
+                .zip(&t.lines)
+                .filter(|(l, _)| l.retention_of.is_some())
+                .map(|(_, x)| x.net)
+                .sum();
+            for p in document_postings(s, Basis::Accrual, src.rules_from, &values)
+                .into_iter()
+                .filter(|p| matches!(p.source, "invoice" | "credit_note"))
+            {
+                let gain =
+                    p.lines.iter().filter(|l| l.account == acct::FX_DIFFERENCES).map(|l| l.credit - l.debit).sum();
+                out.push((
+                    p.date,
+                    currency.clone(),
+                    "retention_release",
+                    s.id,
+                    number.clone(),
+                    if invoice { amount } else { -amount },
+                    gain,
+                ));
+            }
+        }
         for m in payments_aed(s, &values) {
             let gain = if invoice { m.money - m.aed } else { m.aed - m.money };
             let kind = if invoice { "payment" } else { "refund" };
@@ -3840,6 +3932,23 @@ impl Books {
     /// The balance sheet at `as_of` from postings already derived; `year_start` splits the earnings.
     pub fn balance_sheet(&self, postings: &[Posting], as_of: Date, year_start: Date, basis: Basis) -> BalanceSheet {
         balance_sheet_of(postings, &self.chart, as_of, year_start, basis)
+    }
+    /// Signed AED balances before revaluation, including the actual settlement rounding.
+    pub(crate) fn foreign_balances(&self, day: Date, account: &str) -> HashMap<Uuid, Decimal> {
+        open_foreign(&self.src, day, true)
+            .into_iter()
+            .filter(|o| o.account == account)
+            .filter_map(|o| Some((o.document?, o.carried)))
+            .collect()
+    }
+    pub(crate) fn group_postings(&self, basis: Basis) -> Vec<Posting> {
+        derive_postings(&self.src, basis, true)
+    }
+    pub(crate) fn register(&self) -> Vec<Asset> {
+        register(&self.src)
+    }
+    pub(crate) fn rules_from(&self) -> Option<Date> {
+        self.src.rules_from
     }
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
@@ -4263,7 +4372,7 @@ struct SettingsIn {
 /// changed or deleted, as in a filed VAT period (FTA checklist 2.22). Moving the date back reopens closed
 /// periods: the owner only, with a reason kept, sealed, in the accounting settings' history. Returns the audit entry
 /// to write once committed, `None` when the date stays.
-pub(crate) async fn close_books(
+async fn set_closed_until(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     until: Option<Date>,
@@ -4326,6 +4435,70 @@ async fn recent_cash_income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Decima
     Ok(income_total(&postings(st, ctx, Basis::Cash).await?, &chart, today - Duration::days(365), today))
 }
 
+pub(crate) async fn close_books(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    end: Date,
+) -> AppResult<Option<(&'static str, Value)>> {
+    change_settings(st, ctx, tx, Some(Some(end)), &SettingsIn::default()).await
+}
+
+// Both entry points freeze the acquisition-period VAT under the same company lock.
+async fn change_settings(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    close: Option<Option<Date>>,
+    body: &SettingsIn,
+) -> AppResult<Option<(&'static str, Value)>> {
+    let closed = match close {
+        Some(until) => set_closed_until(tx, ctx, until, body.reason.as_deref()).await?,
+        None => None,
+    };
+    if body.basis.is_some() || body.framework.is_some() || closed.is_some() {
+        // Not over an account `add_account` saves meanwhile: the settings hold both.
+        lock_chart(tx, ctx).await?;
+        let mut s = settings(st, ctx).await?;
+        let previous = s.closed_capital_vat.clone();
+        if closed.is_some() {
+            if let Some(until) = close.flatten() {
+                let purchases = expenses::load_range(st, ctx, None, Some(until)).await?;
+                let ids: std::collections::BTreeSet<_> = purchases
+                    .iter()
+                    .filter(|e| e.data.capitalize_residual && !e.data.totals().residual_vat_aed.is_zero())
+                    .map(|e| e.id)
+                    .collect();
+                s.closed_capital_vat.retain(|id, _| ids.contains(id));
+                if ids.len() > s.closed_capital_vat.len() {
+                    let src = Box::pin(sources(st, ctx)).await?;
+                    for a in register(&src).into_iter().filter(|a| ids.contains(&a.id)) {
+                        s.closed_capital_vat.insert(a.id, a.capital_vat);
+                    }
+                }
+            } else {
+                s.closed_capital_vat.clear();
+            }
+        }
+        if let Some(basis) = body.basis {
+            s.basis = basis;
+        }
+        if let Some(f) = &body.framework {
+            if !matches!(f.as_str(), "ifrs" | "sme") {
+                return Err(AppError::field("framework", "invalid"));
+            }
+            if f != "ifrs" && !leases::load(st, ctx).await?.is_empty() {
+                return Err(AppError::conflict("leases_exist", "The lease register uses full IFRS"));
+            }
+            s.framework = Some(f.clone());
+        }
+        if body.basis.is_some() || body.framework.is_some() || previous != s.closed_capital_vat {
+            save_settings(tx, ctx, &s).await?;
+        }
+    }
+    Ok(closed)
+}
+
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -4342,50 +4515,7 @@ async fn put_settings(
         return Err(AppError::field("basis", "cash_basis_over_limit"));
     }
     let mut tx = if close.is_some() { ctx.begin_exclusive(&st.db).await? } else { ctx.begin(&st.db).await? };
-    let closed = match close {
-        Some(until) => close_books(&mut tx, &ctx, until, body.reason.as_deref()).await?,
-        None => None,
-    };
-    if body.basis.is_some() || body.framework.is_some() || closed.is_some() {
-        // Not over an account `add_account` saves meanwhile: the settings hold both.
-        lock_chart(&mut tx, &ctx).await?;
-        let mut s = settings(&st, &ctx).await?;
-        let previous = s.closed_capital_vat.clone();
-        if closed.is_some() {
-            if let Some(until) = close.flatten() {
-                let purchases = expenses::load_range(&st, &ctx, None, Some(until)).await?;
-                let ids: std::collections::BTreeSet<_> = purchases
-                    .iter()
-                    .filter(|e| e.data.capitalize_residual && !e.data.totals().residual_vat_aed.is_zero())
-                    .map(|e| e.id)
-                    .collect();
-                s.closed_capital_vat.retain(|id, _| ids.contains(id));
-                if ids.len() > s.closed_capital_vat.len() {
-                    let src = Box::pin(sources(&st, &ctx)).await?;
-                    for a in register(&src).into_iter().filter(|a| ids.contains(&a.id)) {
-                        s.closed_capital_vat.insert(a.id, a.capital_vat);
-                    }
-                }
-            } else {
-                s.closed_capital_vat.clear();
-            }
-        }
-        if let Some(basis) = body.basis {
-            s.basis = basis;
-        }
-        if let Some(f) = &body.framework {
-            if !matches!(f.as_str(), "ifrs" | "sme") {
-                return Err(AppError::field("framework", "invalid"));
-            }
-            if f != "ifrs" && !leases::load(&st, &ctx).await?.is_empty() {
-                return Err(AppError::conflict("leases_exist", "The lease register uses full IFRS"));
-            }
-            s.framework = Some(f.clone());
-        }
-        if body.basis.is_some() || body.framework.is_some() || previous != s.closed_capital_vat {
-            save_settings(&mut tx, &ctx, &s).await?;
-        }
-    }
+    let closed = change_settings(&st, &ctx, &mut tx, close, &body).await?;
     let adjusting = match body.adjusting_entries_only {
         Some(on) => set_adjusting_only(&mut tx, &ctx, on).await?,
         None => None,
@@ -5044,7 +5174,8 @@ async fn update_asset(
     lock_assets(&mut tx, &ctx, &[id]).await?;
     let stored = load_assets(&st, &ctx).await?;
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
-    let (row_id, expense_id, after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
+    let (row_id, expense_id, mut after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none())
+    {
         if s.data.reversal.is_some() {
             return Err(already_reversed("asset"));
         }
@@ -5070,12 +5201,23 @@ async fn update_asset(
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))
     };
-    if let Some(x) = &after {
+    // Compare the same depreciable bases as derive(), including irrecoverable VAT.
+    let register = if expenses
+        .iter()
+        .any(|e| Some(e.id) == expense_id && e.data.capitalize_residual && !e.data.totals().residual_vat_aed.is_zero())
+    {
+        register(&Box::pin(sources(&st, &ctx)).await?)
+    } else {
+        assets(&stored, &expenses)
+    };
+    let before_asset = register.iter().find(|x| x.id == id).cloned();
+    if let Some(x) = &mut after {
+        if let Some(b) = &before_asset {
+            x.capital_vat = b.capital_vat;
+            x.cost += b.capital_vat;
+        }
         x.check_terms()?;
     }
-    // Acquisition, depreciation and disposal dated in a filed VAT period or closed books stay as they were.
-    let register = assets(&stored, &expenses);
-    let before_asset = register.iter().find(|x| x.id == id).cloned();
     if let (Some(b), Some(a)) = (&before_asset, &after)
         && posted_changed(b, a)
         && crate::filings::adjusting_only(&st.db, ctx.id).await?
@@ -6948,6 +7090,20 @@ mod tests {
     fn usd(mut s: Stored, rate: &str) -> Stored {
         (s.doc.input.currency, s.doc.input.exchange_rate) = ("USD".into(), Some(d(rate)));
         s
+    }
+
+    #[test]
+    fn foreign_receivable_rounding() {
+        for (kind, expected) in [("invoice", "3.68"), ("credit_note", "-3.68")] {
+            let mut s = usd(invoice(kind, "2026-12-01", "2", None, &[("2026-12-15", "1")]), "3.6725");
+            s.doc.input.lines[0].tax_category = "Z".into();
+            let id = s.id;
+            let books = Books { src: sources_of(vec![s], vec![]), chart: chart0() };
+            let end = day("2026-12-31");
+            let balances = books.foreign_balances(end, acct::RECEIVABLES);
+            assert_eq!(balances[&id], d(expected));
+            assert_eq!(net_by_account(&books.postings(Basis::Accrual), None, end)[acct::RECEIVABLES], d(expected));
+        }
     }
 
     /// B063: a USD 1,000 invoice at 3.6725 paid USD 1,000 at 3.6700: the bank gets 3,670.00, 1100 is cleared at the

@@ -71,13 +71,23 @@ removed.
 
 - income and expense accounts: the intercompany sale and the matching cost;
 - receivables, accrued income, prepayments, payables, deferred revenue and accrued expenses: the
-  amounts the members owe each other.
+  amounts the members owe each other, including customer and supplier retentions in their designated accounts.
+  Closing-rate runs and their reversals follow the underlying documents so unrelated balances remain. The
+  reconciliation lists sales from their ledger booking date and imported items from cutover.
 
 **What stays.**
 
 - VAT, which is owed to or reclaimed from the FTA, not between members.
 - Cash and bank movements.
-- Fixed assets, and stock bought from another member without a receipt linked to the purchase (below).
+- The group's cost of fixed assets and stock bought from another member without a linked receipt (below).
+
+**Transfers of registered assets (accrual basis).** Eliminate the disposal result with the internal invoice.
+A unique capital bill between those members with the same document number and net equal to the asset proceeds
+carries the seller's book value into the buyer's register for group reporting. Depreciation then follows the
+buyer's terms on that adjusted basis. At AED 100,000 proceeds and AED 80,000 carrying value, remove AED 20,000
+from the buyer's cost. Unmatched amounts stay in intercompany differences for review. The Tax Group uses the
+same adjustments in its computation and accounting schedule for transfers under the applicable ledger rules
+while both are members (CT Law Art. 42(1), MD 301/2024 Art. 6(2), IFRS 10.B86(c)).
 
 **Unrealised profit on stock (accrual basis).** Goods one member sells to another stay inside the group until the
 buyer sells them on. When the buyer receives them into stock with a receipt linked to its purchase of the seller's
@@ -117,7 +127,7 @@ profile ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)).
 **When the two sides differ.**
 
 - Each side is removed as booked. Examples: B has not booked A's invoice yet; amounts or periods
-  differ; B capitalised the purchase.
+  differ or the capital bill cannot be matched.
 - The difference goes to the line "Intercompany differences (to reconcile)", so the consolidated trial
   balance still balances.
 - Each pair of members whose sales and purchases differ in the period is listed under `mismatches`.

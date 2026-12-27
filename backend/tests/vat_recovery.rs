@@ -2113,6 +2113,15 @@ async fn residual_vat_depreciates_at_acquisition_percentage() {
 
 #[tokio::test]
 async fn closing_mid_quarter_freezes_the_residual_share() {
+    mid_quarter(false).await;
+}
+
+#[tokio::test]
+async fn checklist_freezes_asset_vat() {
+    mid_quarter(true).await;
+}
+
+async fn mid_quarter(checklist: bool) {
     let Some((mut b, base)) = setup().await else { return };
     b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
     post(&mut b, &base, purchase("2026-01-03", "2000", "100", "exempt", json!({}))).await;
@@ -2123,12 +2132,40 @@ async fn closing_mid_quarter_freezes_the_residual_share() {
     )
     .await;
     let url = format!("{base}/ledger/settings");
-    b.ok("PUT", &url, Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    if checklist {
+        b.ok("POST", &format!("{base}/close/2026-01-31/close"), Some(json!({}))).await;
+    } else {
+        b.ok("PUT", &url, Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    }
+    assert_eq!(balance(&mut b, &base, "7200", "2026-01-31").await, dec("875"));
     post(&mut b, &base, purchase("2026-02-02", "2000", "100", "taxable", json!({}))).await;
     assert_eq!(balance(&mut b, &base, "1500", "2026-01-31").await, dec("105000"));
+    assert_eq!(balance(&mut b, &base, "7200", "2026-01-31").await, dec("875"));
+    assert_eq!(balance(&mut b, &base, "7260", "2026-03-31").await, dec("-2500"));
     assert_eq!(balance(&mut b, &base, "1300", "2026-03-31").await, dec("2600"));
     b.ok("PUT", &url, Some(json!({"books_closed_until":null,"reason":"Review acquisition percentage"}))).await;
     assert_eq!(balance(&mut b, &base, "1500", "2026-01-31").await, dec("102500"));
+}
+
+#[tokio::test]
+async fn locked_asset_vat_depreciation() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    post(&mut b, &base, purchase("2026-01-03", "2000", "100", "exempt", json!({}))).await;
+    let id = post(
+        &mut b,
+        &base,
+        purchase("2026-01-04", "100000", "5000", "residual", json!({"capitalize":true,"useful_life_months":120})),
+    )
+    .await;
+    let asset = format!("{base}/ledger/fixed-assets/{id}");
+    let overlay = |date: &str| json!({"in_use_from":date,"residual":"100000"});
+    b.ok("PUT", &asset, Some(overlay("2026-01-04"))).await;
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    let (status, err) = b.call("PUT", &asset, Some(overlay("2026-02-01"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(balance(&mut b, &base, "7200", "2026-01-31").await, dec("41.67"));
+    assert_eq!(balance(&mut b, &base, "1590", "2026-01-31").await, dec("-41.67"));
 }
 
 #[tokio::test]

@@ -1206,6 +1206,12 @@ pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
 }
 
 impl InvoiceDoc {
+    fn prepare_postings(&mut self) {
+        self.freeze_posting_dates();
+        self.asset_only_net = true;
+        self.allocate_adjustments = !self.input.adjustments.is_empty();
+    }
+
     fn freeze_posting_dates(&mut self) {
         self.booked_on_supply = true;
         self.debit_tax_date = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
@@ -3036,6 +3042,16 @@ pub(crate) fn stock_day(s: &Stored) -> &str {
     &i.issue_date
 }
 
+/// Preview the posting dates when checking drafts at close. Nothing is saved.
+pub(crate) fn draft_dates(mut s: Stored) -> Vec<Date> {
+    if s.kind == "credit_note" {
+        s.doc.input.supply_date = None;
+    }
+    s.doc.deemed = s.doc.input.deemed();
+    s.doc.prepare_postings();
+    posting_dates(&s)
+}
+
 /// All dates a document reaches, shared by issuing and restoring issued invoices.
 pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
     [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
@@ -3192,9 +3208,7 @@ pub(crate) async fn issue_loaded(
     // Booked as its VAT only (a deemed supply), set before the dates it posts on are checked. A note books as the
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
-    s.doc.freeze_posting_dates();
-    s.doc.asset_only_net = true;
-    s.doc.allocate_adjustments = !s.doc.input.adjustments.is_empty();
+    s.doc.prepare_postings();
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).

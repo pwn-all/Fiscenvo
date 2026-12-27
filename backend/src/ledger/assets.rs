@@ -131,7 +131,7 @@ impl AssetData {
 }
 
 impl Terms {
-    pub(super) fn accounts(&self) -> (&str, &str, &str, &str) {
+    pub(crate) fn accounts(&self) -> (&str, &str, &str, &str) {
         match &self.class {
             Some(c) => (&c.cost_account, &c.accumulated_account, &c.expense_account, &c.impairment_account),
             None => (acct::FIXED_ASSETS, acct::ACCUMULATED_DEPRECIATION, acct::DEPRECIATION, acct::OTHER_EXPENSES),

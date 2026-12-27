@@ -253,8 +253,11 @@ difference as realised. Example: an open USD 1,000 invoice at 3.6725 revalued on
 7310 that day and takes it back on 1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only
 (the cash basis books money only), one per day (`409 conflict`), and refused (and kept) when the day or the next is in
 a closed period (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
-differences) includes transfer spreads and employee claim differences. Unrealised amounts appear on accrual only. The general ledger shows
-each receivable, payable and payment line's amount in the document's currency (`fcy`).
+differences) gives the realised and unrealised amounts per currency with what makes them up, transfer spreads and
+employee claim differences included; unrealised amounts appear on accrual only. The general ledger shows each
+receivable, payable and payment line's amount in the document's currency (`fcy`). This includes post-cutover
+settlements of imported invoices and bills from the company's ledger rules date. The FX report includes
+realised differences on retention release invoices and on their credit notes under `retention_release`.
 
 ## Fixed assets
 
@@ -319,7 +322,8 @@ stay intact. Handle scope reductions, variable consideration and irregular payme
 by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in a closed
 period and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
 `adjusting_entries_only`). Saving or restoring a rent purchase locks its lease until the purchase is
-recorded. If removal finishes first, the purchase is refused with `422 lease_id: invalid`.
+recorded. For new and remeasured terms the principal due within twelve months has a floor of zero.
+Interest accruing during a rent-free interval cannot create a negative current balance. If removal finishes first, the purchase is refused with `422 lease_id: invalid`.
 
 ### Selling a fixed asset
 
@@ -432,6 +436,14 @@ Deferred revenue and customer advances, where the points earned wait as a liabil
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
 
 ### Bad debts
+
+**Allowance before write-off.** Review the aged receivables at each reporting date. Under IFRS 9.5.5.15
+use lifetime expected credit losses for trade receivables and contract assets without a significant financing
+component. For those with significant financing this simplified approach is a policy choice. Under IFRS for SMEs
+11.21–22 recognise impairment on objective evidence of a loss. Estimate it outside the app. Create a separate
+current asset account for the allowance, debit Bad debts (role 6950) and credit the allowance for the increase.
+Reverse decreases. This journal leaves 1100, the customer's open amount and VAT unchanged. On actual write-off,
+reverse that debt's allowance against Bad debts and use the invoice write-off so the expense counts once.
 
 A receivable written off as a bad debt ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)) posts on the write-off's date
 (source `bad_debt`, FAF `AR Cancel`; `ledger::write_off_postings`, called by `invoice_postings`): Dr 6950 Bad debts the
@@ -700,7 +712,7 @@ the one after the current close date (the start of the year when the books were 
 | Check | Blocks closing |
 | ----- | -------------- |
 | Bank lines not reconciled, dated on or before the day, those of archived accounts included (`accounts` names these accounts: unarchive one to reconcile or ignore its lines) | yes |
-| Draft invoices and credit notes dated in the period (`href` opens the invoice list on them) | yes |
+| Draft invoices and credit notes with an issue date or posting date in the period, including an earlier supply date (`href` opens the invoice list on them) | yes |
 | Purchases waiting for approval dated in the period | yes |
 | Payroll runs of its months not approved | yes |
 | Deliveries not invoiced | no, to review |
@@ -711,12 +723,32 @@ the one after the current close date (the start of the year when the books were 
 | Purchases of a company not registered for VAT that claim input tax ([PURCHASING.md](PURCHASING.md#lines)) | no |
 | A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
+**Mainland companies.** [Federal Decree-Law 32/2021 on Commercial Companies](https://uaelegislation.gov.ae/en/legislations/1542), Arts. 103, 241, 243, 308 and 309.
+These reviews do not block closing or post journals. Free zone forms are excluded. When payroll totals are
+hidden, ask a member with complete books to review.
+
+- At the financial year end the checklist estimates the statutory reserve from positive full-year accrual
+  profit after tax. The rate is 5% for an LLC and 10% for a public or private joint stock company. It limits
+  the suggestion to the gap between the opening reserve and half of share capital (3000). Without positive
+  capital on record it suggests the full annual allocation. Check paid-up capital for a joint stock company,
+  any higher requirements in the articles and the partners’ or general assembly’s decision before stopping.
+  Deduct reserves before distributing profits.
+- Debit 3100 and credit a custom equity account named **Statutory reserve**, **Legal reserve**,
+  **الاحتياطي القانوني** or **احتياطي قانوني**. The check counts that year's net journal transfers from 3100,
+  including reversals. It shows the annual target and the balance to post.
+- When accumulated losses (3100 plus unclosed prior and current earnings) reach half of 3000, LLC managers
+  must put dissolution to the general assembly. At three quarters, partners holding a quarter may request
+  dissolution. For joint stock companies check issued capital. The board must call the assembly within 30 days
+  of disclosure and convene it within 30 days of the call.
+
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
 owners and admins) checks the blocking entries and tasks after waiting for earlier writers, then signs and sets
-the close-the-books date under the same company lock. A closed period's task list is read-only until the books are
-reopened. On the screen, **Close the books** saves tasks not saved yet first, and changing the
-date with unsaved tasks asks before dropping them. While a blocking check fails or a task is
+the close-the-books date under the same company lock. The signature records the period start for subsequent
+checks. Both closing routes freeze capitalised residual VAT, and asset edits compare depreciation including that VAT.
+A closed period's task list is read-only until the books are reopened. On the screen, **Close the books** saves tasks
+not saved yet first, and changing the date with unsaved tasks asks before dropping them. While a blocking check fails
+or a task is
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
 sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 
@@ -734,6 +766,28 @@ IFRS for SMEs (Art. 4).
 | Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
 | Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
 | Trial balance | each account's debit or credit balance at a date. The balance check here and in the balance sheet compares exact amounts, ignoring trailing zeros. |
+
+**Reporting policies and separate notes.** For years beginning on or after 1 January 2027 the IFRS for SMEs
+label refers to the [third edition](https://www.ifrs.org/issued-standards/ifrs-for-smes/). Section 20 retains
+operating and finance leases. Under Section 23 identify the contract and promises, determine and allocate the
+price and recognise revenue as each promise is fulfilled. Use separate documents or journals where promises
+have different service periods. Expense costs of obtaining a contract. Choose consistently under Appendix A27
+between retrospective application of Section 23 and prospective application to contracts beginning after initial
+application. For the latter keep existing contracts on the previous policy and disclose the change and absence
+of comparative restatement (A32, A34). The label does not make the election or restate documents.
+
+Prepare these notes separately from the statements.
+
+- IFRS for SMEs 7.19A–C requires a reconciliation of financing liabilities including non-cash movements and
+  supplier finance disclosures. Under 11.43–43B age amortised-cost financial assets by due date, separating
+  gross amounts and impairment, and analyse contractual undiscounted liability maturities by category.
+- Under IFRS 18 prepare the line-by-line transition reconciliation of the preceding comparative to IAS 1,
+  the expense-by-nature note for operating expenses presented by function (depreciation, amortisation,
+  employee benefits, impairment and inventory write-downs), and the note reconciling management-defined
+  performance measures used in public communications, including tax and non-controlling interests.
+  The profit and loss keeps exchange differences on cash in operating. Justify undue cost or effort for each
+  item or reclassify in the final statements to the category of the underlying income or expense
+  ([IASB project summary](https://www.ifrs.org/content/dam/ifrs/project/primary-financial-statements/ifrs-standard/projectsummary-ifrs18-april2024.pdf)).
 
 **Columns** (profit and loss, balance sheet, cash flows). One period; or by month, by quarter (counted from the
 financial year's first month) or by financial year inside the range, with a total column (a balance sheet shows the
@@ -788,10 +842,12 @@ change in cash to the fils (`ledger::statements::flows`):
   payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
 - **investing**: money for non-current assets, the bill of a capitalised purchase paid (however it is paid: a payment
   recorded on it, a matched bank line or a payment batch all post its payment under the bill; test
-  `bank_payment_of_a_capitalised_bill_is_investing`), and the gross receipts of an invoice selling only fixed assets
-  on both the cash and accrual bases (IAS 7.16(b));
+  `bank_payment_of_a_capitalised_bill_is_investing`), and each receipt's gross fixed-asset share including attributable VAT and realised FX.
+  Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25).
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
-  repaid, lease payments).
+  repaid, lease principal). A linked rent bill moves to cash flows on settlement, proportionately for instalments.
+  VAT remains operating. Interest counts when paid against accrued charges, first on the linked lease or oldest
+  first for a direct liability payment (IFRS 16.50).
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
   received are investing and interest paid (finance costs, with the accrued interest 2620 they settle) financing;
   operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends

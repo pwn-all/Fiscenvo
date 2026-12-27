@@ -1953,6 +1953,9 @@ approval under accrual accounting or reimbursement under cash accounting.
 
 ### 5.9.2 Cash-flow forecast
 
+Opening cash uses the same cash accounts as the cash-flow statement. A payroll payment recorded for a future
+day reduces forecast cash on that date if you have access to payroll totals.
+
 **Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
 month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
 approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
@@ -2800,6 +2803,18 @@ cash, finance costs, interest income, salaries and the other lines of the Corpor
 under **Accounting → Accounts**, column **In the statements**: the app sets it from the account's code; check the
 accounts you added yourself, and a loan repaid over more than a year (non-current borrowings).
 
+For years beginning on or after 1 January 2027 the SME label means the third edition of IFRS for SMEs.
+Choose whether to apply Section 23 retrospectively or only to contracts starting after initial application
+(Appendix A27). With the second choice keep the policy for contracts in progress. Prepare your own notes
+on financing liabilities, supplier finance, ageing and impairment of financial assets and liability maturities
+(7.19A–C and 11.43–43B). See [financial statements](../LEDGER.md#financial-statements) for full IFRS notes.
+
+On the cash-flow statement, receipts on a mixed sale include the asset share of actual cash under investing.
+Lease principal goes to financing when paid, including instalments on linked rent bills. Only settled interest
+counts as paid. Ageing uses posted AED settlement amounts. In the general ledger, foreign settlements of
+imported open documents show their original currency. In group reports use the seller's invoice number on
+the capital bill to match an internal asset sale and carry the group's cost forward.
+
 ### 7.3 The return as EmaraTax shows it
 
 Each Corporate Tax return shows the card **The return as EmaraTax shows it**: the accounting schedule (statement of
@@ -3079,6 +3094,12 @@ books** and confirm the date; tasks you have not saved yet are saved first. **Op
 Bank lines left on an archived account count too: unarchive it to reconcile or ignore them. The app checks again at sign-off, including purchases saved while the checklist was open.
 With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
+
+Check drafts that post into the period even if dated later. Signing keeps the period start and freezes the
+VAT included in asset cost just as closing in Settings does. For a mainland LLC or joint stock company, review
+the statutory reserve at year end. Debit 3100 and credit a custom equity account called **Statutory reserve**
+for the remaining amount after checking capital and any decision to stop allocations. The checklist also
+warns when accumulated losses reach half the capital. Neither review blocks closing or posts a journal.
 
 ### 10.2 What is blocked afterwards
 

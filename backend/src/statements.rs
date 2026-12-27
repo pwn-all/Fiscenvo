@@ -625,15 +625,17 @@ pub fn summarize(items: &[Item], buckets: &[u32]) -> (Vec<AgingRow>, Vec<Decimal
 /// The control account on the ledger at the end of `as_of` (accrual), as an asset (1100) or a liability (2000); the
 /// part of it stock receipts and landed costs booked before their purchase (received, not billed yet); and the part an
 /// exchange revaluation run restated (`fx.rs`: on its day only, reversed the next), as documents stay at their rates.
-async fn control(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    account: &str,
-    as_of: Date,
-) -> AppResult<(Decimal, Decimal, Decimal)> {
-    let books = ledger::Books::load(st, ctx).await?;
+fn control(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]) -> (Decimal, Decimal, Decimal) {
     let sign = if account == ledger::acct::PAYABLES { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
     let zero = round2(Decimal::ZERO);
+    if items.iter().any(|i| i.currency != "AED") {
+        let balances = books.foreign_balances(as_of, account);
+        for item in items {
+            if let Some(balance) = balances.get(&item.doc_id) {
+                item.aed = sign * *balance;
+            }
+        }
+    }
     let (mut all, mut stock, mut revalued) = (zero, zero, zero);
     for p in books.postings(ledger::Basis::Accrual).iter().filter(|p| p.date <= as_of) {
         for l in p.lines.iter().filter(|l| l.account == account) {
@@ -646,7 +648,7 @@ async fn control(
             }
         }
     }
-    Ok((all, stock, revalued))
+    (all, stock, revalued)
 }
 
 #[derive(Deserialize, Default)]
@@ -710,10 +712,11 @@ pub async fn aging(
     by_date: bool,
     buckets: &[u32],
 ) -> AppResult<Value> {
+    let books = ledger::Books::load(st, ctx).await?;
     let (items, account): (Vec<Item>, &str) = if payables {
         let profiles = suppliers::load_all(st, ctx).await?;
-        let items = expenses::load_range(st, ctx, None, None)
-            .await?
+        let items = books
+            .expenses()
             .iter()
             .filter_map(|e| {
                 let party = supplier_of(e, &profiles)
@@ -726,8 +729,8 @@ pub async fn aging(
     } else {
         // A customer's documents under its name of today (each keeps the name it was issued to): one row per customer.
         let names = invoices::customer_map(st, ctx).await?;
-        let items = invoices::load_all(st, ctx)
-            .await?
+        let items = books
+            .invoices()
             .iter()
             .filter_map(|s| invoice_item(s, as_of, by_date, buckets))
             .map(|mut i| {
@@ -743,8 +746,8 @@ pub async fn aging(
     items.sort_by(|a, b| {
         (a.party.to_lowercase(), &a.date, &a.number).cmp(&(b.party.to_lowercase(), &b.date, &b.number))
     });
+    let (ledger_total, stock, revalued) = control(&books, account, as_of, &mut items);
     let (rows, totals, total) = summarize(&items, buckets);
-    let (ledger_total, stock, revalued) = control(st, ctx, account, as_of).await?;
     let received = if payables { stock } else { round2(Decimal::ZERO) };
     Ok(json!({
         "as_of": as_of.to_string(), "by": if by_date { "date" } else { "due" }, "buckets": buckets,

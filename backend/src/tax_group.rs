@@ -3313,7 +3313,7 @@ impl<'a> OpenEnv<'a> {
             rd_projects.push(crate::projects::rd_project_ids(st, &m.ctx).await?);
             books.push(Books::load(st, &m.ctx).await?);
         }
-        let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.postings(Basis::Accrual)).collect();
+        let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.group_postings(Basis::Accrual)).collect();
         let trns: Vec<Option<String>> = all_ms.iter().map(|m| m.trn.clone()).collect();
         Ok(Self {
             all_ms,
@@ -3374,19 +3374,20 @@ impl<'a> OpenEnv<'a> {
             )
             .await?;
             let mut links = vec![HashMap::new(); self.all_ms.len()];
-            let mut stock = vec![Vec::new(); self.all_ms.len()];
+            let mut adjustments = vec![Vec::new(); self.all_ms.len()];
+            let mut capital = vec![HashMap::new(); self.all_ms.len()];
             for (ai, &orig_i) in active_idx.iter().enumerate() {
                 links[orig_i] =
                     raw.links[ai].iter().map(|(&doc_id, &(aj, is_sale))| (doc_id, (active_idx[aj], is_sale))).collect();
-                stock[orig_i] = raw.stock[ai].clone();
+                adjustments[orig_i] = raw.adjustments[ai].clone();
+                capital[orig_i] = raw.capital[ai].clone();
             }
-            self.cached_elim = Some((stays_now.clone(), consolidation::Eliminations { links, stock }));
+            self.cached_elim = Some((stays_now.clone(), consolidation::Eliminations { links, adjustments, capital }));
         }
         let group = &self.cached_elim.as_ref().expect("populated").1;
         let active = |i: usize| stays_now[i].is_some();
         let ic = &group.links;
-        let sides: Vec<Side> =
-            self.postings.iter().zip(ic).map(|(p, ic)| Side { postings: p, intercompany: ic }).collect();
+        let sides: Vec<Side> = self.postings.iter().enumerate().map(|(i, p)| group.side(i, p)).collect();
         let election = self
             .tg
             .realisation_history
@@ -3510,8 +3511,10 @@ impl<'a> OpenEnv<'a> {
                 company: m.id,
                 joined_on: Some(stay_start).filter(|&d| group_from.is_some_and(|f| d > f)),
                 figures: input.accrual,
-                eliminated_income: elim[i].0,
-                eliminated_costs: elim[i].1 + group.released(i, p.start, p.end),
+                eliminated_income: elim[i].0
+                    - group.pl_adjustment(i, p.start, p.end, crate::ledger::AccountType::Income),
+                eliminated_costs: elim[i].1
+                    + group.pl_adjustment(i, p.start, p.end, crate::ledger::AccountType::Expense),
                 eliminated_add_backs: corporate_tax::add_backs(
                     &self.books[i].tax_summary(&self.postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
                     &BTreeMap::new(),
@@ -3554,7 +3557,15 @@ impl<'a> OpenEnv<'a> {
             rd.clone(),
         )?;
         let mismatches = if want_mismatches {
-            let (_, mut mismatches) = consolidation::matrix(&sides, kind, Some(p.start), p.end);
+            let (_, mut mismatches) = consolidation::matrix(
+                &sides,
+                |i, c| {
+                    let a = self.books[i].account(c);
+                    (a.kind, a.role)
+                },
+                Some(p.start),
+                p.end,
+            );
             let pos: HashMap<usize, usize> = self
                 .all_ms
                 .iter()
@@ -4381,18 +4392,19 @@ async fn group_schedule(st: &AppState, auth: &Auth, l: &Loaded, p: &Period) -> A
     let members: Vec<_> = ms.iter().map(|m| &m.ctx).zip(&books).collect();
     let group = consolidation::eliminations(st, &members, &trns, Basis::Accrual, &since, p.end).await?;
     for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
-        let mut postings = b.postings(Basis::Accrual);
-        postings.extend_from_slice(&group.stock[i]);
-        let ic = &group.links[i];
+        let mut postings = b.group_postings(Basis::Accrual);
+        postings.extend_from_slice(&group.adjustments[i]);
+        let side = group.side(i, &postings);
         let skip = |x: &Posting, l: &crate::ledger::PostLine| {
-            let kind = b.account(&l.account).kind;
+            let account = b.account(&l.account);
+            let kind = account.kind;
             l.account == consolidation::DIFFERENCES
-                || x.source_id.and_then(|id| ic.get(&id)).is_some_and(|&(j, _)| {
+                || side.link(x).is_some_and(|(j, _)| {
                     // Keep historical earnings, from before both were members. An outstanding intra-group balance is
                     // still eliminated.
                     let prior_profit = since[i].max(since[j]).is_some_and(|d| x.date < d)
                         && matches!(kind, crate::ledger::AccountType::Income | crate::ledger::AccountType::Expense);
-                    !prior_profit && consolidation::eliminated(&l.account, kind)
+                    !prior_profit && consolidation::eliminated(&l.account, kind, account.role)
                 })
         };
         let interest = |a: &crate::ledger::Account| corporate_tax::is_interest(a, &m.profile.interest_accounts);

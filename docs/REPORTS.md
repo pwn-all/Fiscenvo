@@ -231,8 +231,8 @@ Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `sta
 
 ## Cash-flow forecast
 
-*Accounting → Cash-flow forecast* (`forecast.rs`): from today's cash and bank balance (1000, the bank module's
-accounts and floats, money received and not yet deposited; accrual basis), the money expected in and out, week by
+*Accounting → Cash-flow forecast* (`forecast.rs`): from today's accrual balance of assets classified as
+cash in the statement of cash flows, including undeposited funds, the money expected in and out, week by
 week for 13 weeks (`weeks` 1–26) or month by month (`months` 1–12, the first from today to the month's end), each
 period's opening, in, out and closing balance. Payments and refunds already recorded for a future
 date enter on that date at their actual AED value. Only the remaining unpaid amount follows the
@@ -243,7 +243,7 @@ due date, customer delay or promised date. Nothing is posted.
 | `receivable` | open invoices (less open credit notes) on their due date, in AED at their rate; with *Paid as late as usual* (`delay`) moved by the customer's average days late on invoices it paid in full |
 | `payable` | open bills on their due date. With bank access, sent transfers use their execution date, frozen rate and remaining net amount after supplier credits |
 | `recurring` | the next runs of recurring invoices and bills, with the company's payment terms |
-| `payroll` | approved runs on their pay day, and the months after the latest run at its net, on the 1st of the next month |
+| `payroll` | approved runs on their pay day, recorded future payments once on the payment date, and the months after the latest run at its net, on the 1st of the next month |
 | `tax` | Unpaid assessed VAT, excise and Corporate Tax, plus VAT due within the horizon at the approved amount or current filing preview, including saved adjustments. The representative pays group VAT and members pay only for their own days outside the group (VAT Executive Regulation Arts. 12 and 64). |
 | `loan` | facility instalments ([FACILITIES.md](FACILITIES.md)) |
 | `cheque` | cheques waiting to clear, on their date (AED, including unallocated ordinary cheques, excluding security cheques) |

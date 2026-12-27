@@ -70,6 +70,81 @@ fn total<'a>(r: &'a Value, key: &str) -> &'a Value {
     r["totals"].as_array().unwrap().iter().find(|s| s["key"] == key).unwrap()
 }
 
+async fn trading_pair() -> Option<(Browser, String, String, String, Value)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut u = Browser::new(&app);
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    u.register("Aisha", &format!("pair-{run}@falcon.ae"), PW).await;
+    let a = company(&mut u, "Falcon Trading LLC", "100123456700003").await;
+    let b = company(&mut u, "Falcon Logistics LLC", "100765432100003").await;
+    let g = u.ok("POST", "/api/groups", Some(json!({"name":"Falcon","companies":[a,b]}))).await;
+    let a = format!("/api/companies/{a}");
+    let client=u.ok("POST",&format!("{a}/customers"),Some(json!({"kind":"business","name":"Falcon Logistics LLC","legal_name":"Falcon Logistics LLC","trn":"100765432100003",
+        "address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}}))).await;
+    Some((
+        u,
+        a,
+        format!("/api/companies/{b}"),
+        format!("/api/groups/{}", g["id"].as_str().unwrap()),
+        client["id"].clone(),
+    ))
+}
+
+#[tokio::test]
+async fn group_supply_date() {
+    let Some((mut u, a, b, g, client)) = trading_pair().await else { return };
+    let invoice=u.ok("POST",&format!("{a}/invoices"),Some(json!({"kind":"invoice","customer_id":client,"issue_date":"2026-01-05","supply_date":"2025-12-28","currency":"AED","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000","tax_category":"S"}]}))).await;
+    let sale = u.ok("POST", &format!("{a}/invoices/{}/issue", invoice["id"].as_str().unwrap()), None).await;
+    let bill=u.ok("POST",&format!("{b}/expenses"),Some(json!({"date":"2025-12-28","supplier_name":"Falcon Trading LLC","supplier_trn":"100123456700003","supplier_country":"AE","document_number":sale["number"],"description":"Freight",
+        "category":"office","currency":"AED","net_amount":"1000","vat_amount":"50","treatment":"standard","recoverable_percent":"100","due_date":"2026-01-31"}))).await;
+    let r = u.ok("GET", &format!("{g}/intercompany?as_of=2025-12-31"), None).await;
+    assert_eq!(r["balances"][0]["receivable"], "1050.00");
+    assert_eq!(r["balances"][0]["payable"], "1050.00");
+    assert_eq!(r["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(r["documents"][0]["sale"], invoice["id"]);
+    assert_eq!(r["documents"][0]["purchase"], bill["id"]);
+}
+
+#[tokio::test]
+async fn group_closing_fx() {
+    let Some((mut u, a, b, g, client)) = trading_pair().await else { return };
+    let invoice=u.ok("POST",&format!("{a}/invoices"),Some(json!({"kind":"invoice","customer_id":client,"issue_date":"2026-01-05","currency":"EUR","exchange_rate":"4","payment_means":"30",
+        "lines":[{"description":"Freight","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000","tax_category":"S"}]}))).await;
+    let sale = u.ok("POST", &format!("{a}/invoices/{}/issue", invoice["id"].as_str().unwrap()), None).await;
+    for (name, trn, number, net, vat) in [
+        ("Falcon Trading LLC", "100123456700003", sale["number"].as_str().unwrap(), "1000", "50"),
+        ("Other LLC", "100555666700003", "EXT", "100", "5"),
+    ] {
+        u.ok("POST",&format!("{b}/expenses"),Some(json!({"date":"2026-01-05","supplier_name":name,"supplier_trn":trn,"supplier_country":"AE","document_number":number,"description":"Freight",
+            "category":"office","currency":"EUR","exchange_rate":"4","net_amount":net,"vat_amount":vat,"treatment":"standard","recoverable_percent":"100","due_date":"2026-02-28"}))).await;
+    }
+    for base in [&a, &b] {
+        u.ok(
+            "POST",
+            &format!("{base}/ledger/fx-revaluations"),
+            Some(json!({"date":"2026-01-31","rates":{"EUR":"4.2"}})),
+        )
+        .await;
+    }
+    for (day, due, external) in [("2026-01-31", "4410.00", "-441.00"), ("2026-02-01", "4200.00", "-420.00")] {
+        let r = u.ok("GET", &format!("{g}/intercompany?as_of={day}"), None).await;
+        assert_eq!(r["balances"][0]["receivable"], due);
+        assert_eq!(r["balances"][0]["payable"], due);
+        let t = u.ok("GET", &format!("{g}/report?kind=tb&to={day}"), None).await;
+        let row = |code: &str| {
+            section(&t, "accounts")["lines"].as_array().unwrap().iter().find(|x| x["code"] == code).unwrap()["total"]
+                .clone()
+        };
+        assert_eq!(row("1100"), "0");
+        assert_eq!(row("2000"), external);
+        assert_eq!(total(&t, "balance")["total"], "0");
+    }
+}
+
 #[tokio::test]
 async fn budgets_and_group_consolidation() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

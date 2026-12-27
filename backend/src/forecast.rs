@@ -165,38 +165,27 @@ fn days_late(all: &[invoices::Stored], today: Date) -> HashMap<Uuid, i64> {
     sums.into_iter().map(|(c, (days, n))| (c, days / n)).collect()
 }
 
-/// The cash and bank balance today: the books' cash (1000), bank-module accounts and floats (1001-1099) and money in
-/// hand waiting to be deposited, on the accrual basis. A later payment already reduces the
-/// document's open amount. Include its actual cash leg on its own date, outside the opening.
-async fn recorded_cash(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    books: &crate::ledger::Books,
-    today: Date,
-    to: Date,
-) -> AppResult<(Decimal, Vec<Flow>)> {
-    let custom = crate::ledger::settings(st, ctx).await?.accounts;
-    let cash = |c: &str| {
-        c == crate::ledger::acct::CASH
-            || (crate::bank::module_code(c, &custom) && c < "2000")
-            || crate::ledger::in_hand(c)
-    };
+/// The same cash accounts as the cash-flow statement. Recorded future payments
+/// reduce the document's open amount, so include their cash legs on their own dates.
+fn recorded_cash(ctx: &CompanyCtx, books: &crate::ledger::Books, today: Date, to: Date) -> (Decimal, Vec<Flow>) {
     let (mut opening, mut recorded) = (Decimal::ZERO, Vec::new());
     for p in books.postings(crate::ledger::Basis::Accrual).into_iter().filter(|p| p.date <= to) {
-        let amount: Decimal = p.lines.iter().filter(|l| cash(&l.account)).map(|l| l.debit - l.credit).sum();
+        let amount: Decimal =
+            p.lines.iter().filter(|l| books.account(&l.account).is_cash()).map(|l| l.debit - l.credit).sum();
         if p.date <= today {
             opening += amount;
         } else if !amount.is_zero() {
             let source = match p.source {
                 "payment" | "refund" | "deposit" if ctx.reaches(crate::access::Area::Sales, false) => "receivable",
                 "expense" | "expense_payment" if ctx.reaches(crate::access::Area::Purchases, false) => "payable",
+                "payroll" if ctx.payroll_totals => "payroll",
                 _ => continue,
             };
             // Only a remaining open balance can be moved to a promised date.
             recorded.push(Flow { date: p.date, amount, source, label: p.memo, id: None });
         }
     }
-    Ok((opening, recorded))
+    (opening, recorded)
 }
 
 /// Every expected movement from `today` to `to` (what is overdue comes in or goes out today).
@@ -208,7 +197,7 @@ async fn flows(
     to: Date,
 ) -> AppResult<(Decimal, Vec<Flow>)> {
     let books = crate::ledger::Books::load(st, ctx).await?;
-    let (opening, mut out) = recorded_cash(st, ctx, &books, today, to).await?;
+    let (opening, mut out) = recorded_cash(ctx, &books, today, to);
     let items = load_items(st, ctx).await?;
     let moved: HashMap<Uuid, Date> =
         items.iter().filter_map(|(_, i)| Some((i.document_id?, v::parse_date(&i.date)?))).collect();

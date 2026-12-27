@@ -266,7 +266,7 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   draft purchase in that member's inbox; and the margin on stock sold between members is deferred until the goods are
   resold outside the group ([details](CONSOLIDATION.md)).
 - A **period-close checklist** (bank lines, drafts, approvals, payroll, clearing balances, stock, revaluation, returns)
-  with own tasks and a sign-off before the books are closed; a reconciled purchase reversed and entered again keeps its
+  with statutory reserve and capital loss reviews for mainland LLCs and joint stock companies, own tasks and a signed period range. A reconciled purchase reversed and entered again keeps its
   bank match; a configuration readiness view against the FTA's requirements.
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
   filing status, receivables, approvals and drafts on one page, plus the next excise return, the WPS

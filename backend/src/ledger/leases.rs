@@ -12,6 +12,9 @@ pub(super) struct Terms {
     incentive: Decimal,
     #[serde(default)]
     options: Option<String>,
+    /// IAS 1.69. Preserve the split in terms already posted, including on remeasurement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    principal_maturity: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,7 +95,12 @@ impl Lease {
             asset += delta;
             let base = asset;
             liability = balances[0];
-            let next = liability - balances[periods.min(12 / interval) as usize];
+            // Future interest in a rent-free interval cannot create current principal.
+            let current_part = |balance: Decimal, later: Decimal| {
+                let part = balance - later;
+                if t.principal_maturity { part.max(Decimal::ZERO) } else { part }
+            };
+            let next = current_part(liability, balances[periods.min(12 / interval) as usize]);
             post(
                 start,
                 "Right of use",
@@ -117,7 +125,7 @@ impl Lease {
                 asset -= depreciation;
                 liability += finance - payment;
                 let through = ((m + 12) / interval).min(periods) as usize;
-                let next = liability - balances[through];
+                let next = current_part(liability, balances[through]);
                 let transfer = next - short - finance + payment;
                 short = next;
                 post(
@@ -214,12 +222,17 @@ pub(super) async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     Ok(Json(list))
 }
 
-pub(super) async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(l): Input<Lease>) -> AppResult<Response> {
+pub(super) async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut l): Input<Lease>,
+) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut e = Errors::default();
     e.text("name", &l.name, 1, 200);
     e.finish()?;
     crate::dimensions::check_default(&st, &ctx, &l.dims, "dims").await?;
+    l.terms.principal_maturity = true;
     let start = l.terms.validate()?;
     match l.exemption.as_deref() {
         None | Some("low_value") => {}
@@ -250,7 +263,7 @@ pub(super) async fn modify(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(t): Input<Terms>,
+    Input(mut t): Input<Terms>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let start = t.validate()?;
@@ -277,6 +290,7 @@ pub(super) async fn modify(
     if crate::filings::locked_until(&st.db, ctx.id).await?.is_some_and(|d| d >= start) {
         return Err(AppError::conflict("period_locked", "Remeasure after the last closed period"));
     }
+    t.principal_maturity = true;
     l.modifications.push(t);
     let plan = l.plan(id, &s.accounts)?;
     sqlx::query("UPDATE leases SET data=$3 WHERE company_id=$1 AND id=$2")
@@ -334,4 +348,21 @@ pub(super) async fn postings(st: &AppState, ctx: &CompanyCtx, custom: &[CustomAc
         out.extend(entries);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saved_maturities() {
+        let saved = json!({"name":"Office","start":"2026-01-01","term_months":24,"payment":"12544","annual_rate":"12","incentive":"12544"});
+        let mut lease: Lease = serde_json::from_value(saved).unwrap();
+        assert!(json!(lease).get("principal_maturity").is_none());
+        let current = |l: &Lease| {
+            l.plan(Uuid::nil(), &[]).unwrap().schedule[0]["current"].as_str().unwrap().parse::<Decimal>().unwrap()
+        };
+        assert_eq!(current(&lease), Decimal::from(-1100));
+        lease.terms.principal_maturity = true;
+        assert_eq!(current(&lease), Decimal::ZERO);
+    }
 }
