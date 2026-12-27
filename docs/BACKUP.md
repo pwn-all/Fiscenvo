@@ -252,8 +252,9 @@ otherwise make the reserved credit available to spend while the refund is in pro
 
 Export, check and restore run as background jobs started by the member's request: the task holds the
 company key in memory only while it runs (the server has no company key of its own), and the browser
-polls the job. One job runs per company at a time. A job silent for 10 minutes (its instance stopped) shows
-as `interrupted`.
+polls the job. One job runs per company at a time. A job reports at least once a minute; one silent for 10 minutes (its
+instance stopped) is `failed` with `interrupted`, for every request alike: a restore can be checked again from the
+files already uploaded, take more files or be deleted, and the company's next job can start.
 
 The export reads one consistent snapshot (`REPEATABLE READ`) table by table with a database cursor: memory
 holds one row and one data entry of up to 4 MiB; parts are written to the instance's temporary directory
@@ -281,7 +282,7 @@ beyond these bounds before reading anything else, and the upload stops at its ca
 | One entry | 64 MiB uncompressed (`ENTRY_MAX`) | It is read into memory to check its SHA-256; an export writes data entries of about 4 MiB and files of a few MiB, so more is a zip bomb |
 | Argon2id of the manifest | `p` 1–8, `t` 1–10, `m_kib` from `8 × p` to 256 MiB, salt 16–64 bytes; exports clamp the server's own parameters to these | Memory and time per check. It runs once per check (every part must carry the same signed manifest) and waits for a slot of the server's KDF concurrency (one per CPU, shared with sign-ins) |
 | Uploads waiting for a restore | 4096 chunks (16 GiB) per member, across jobs and companies, until the jobs are deleted or expire (`413 backup_too_large`); a member's uploads are counted one at a time, so parallel uploads cannot pass it together | They are stored in the shared database |
-| Jobs | One running export, check or restore per company; starting one is atomic (`409 backup_running`) | A double click would otherwise start the same job twice (sharing its scratch files) or two exports at once |
+| Jobs | One running export, check or restore per company; starting one is atomic (`409 backup_running`) | A double click would otherwise start the same job twice or two exports at once |
 
 A backup larger than 16 GiB can still be opened with 7-Zip and the backup password, but not restored through
 the app.

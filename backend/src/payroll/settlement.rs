@@ -268,8 +268,8 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -
     .bind(seal_doc(&ctx.dek, "payroll_runs", run_id, &data))
     .fetch_one(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, "payroll.settlement_created", json!({ "run_id": run_id, "employee_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.settlement_created", json!({ "run_id": run_id, "employee_id": id })).await;
     Ok(Run { id: run_id, month: first, status: "draft".into(), kind: "settlement".into(), data, updated_at })
 }
 

@@ -1005,8 +1005,8 @@ async fn import_customers(
     }
     if let Some(mut tx) = write.filter(|_| !valid.is_empty()) {
         insert_customers(&st, &ctx, &valid, &mut tx).await?;
+        ctx.audit_tx(&mut tx, "data.imported", json!({ "customers": valid.len() })).await?;
         tx.commit().await?;
-        ctx.audit(&st.db, "data.imported", json!({ "customers": valid.len() })).await;
     }
     Ok(Json(
         json!({ "dry_run": req.dry_run, "created": { "customers": valid.len() }, "skipped": report.skipped, "errors": report.errors }),
@@ -1106,8 +1106,8 @@ async fn import_expenses(
     }
     if let Some(mut tx) = tx.filter(|_| !valid.is_empty()) {
         insert_expenses(&ctx, &valid, Some(ctx.auth.user_id), &mut tx).await?;
+        ctx.audit_tx(&mut tx, "data.imported", json!({ "expenses": valid.len() })).await?;
         tx.commit().await?;
-        ctx.audit(&st.db, "data.imported", json!({ "expenses": valid.len() })).await;
     }
     Ok(Json(json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped,
                     "duplicates": duplicates, "errors": report.errors })))
@@ -1604,6 +1604,8 @@ async fn import_backup(
         }
         advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, ..)| n.as_deref()))
             .await?;
+        let details = json!({ "format": "backup", "customers": new_customers.len(), "invoices": new_invoices.len(), "expenses": new_expenses.len() });
+        ctx.audit_tx(&mut tx, "data.imported", details).await?;
         tx.commit().await?;
         // Tax calendar: only when this company has none yet.
         let t = &b["company"]["tax_settings"];
@@ -1654,12 +1656,6 @@ async fn import_backup(
             }
             tx.commit().await?;
         }
-        ctx.audit(
-            &st.db,
-            "data.imported",
-            json!({ "format": "backup", "customers": new_customers.len(), "invoices": new_invoices.len(), "expenses": new_expenses.len() }),
-        )
-        .await;
     }
     Ok(Json(json!({
         "dry_run": req.dry_run,

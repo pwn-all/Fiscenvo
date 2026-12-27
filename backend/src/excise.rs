@@ -2024,8 +2024,8 @@ async fn put_settings(
     .bind(seal_doc(&ctx.dek, "excise_settings", ctx.id, &p))
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, "excise.settings_updated", json!({ "registered": p.registered })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "excise.settings_updated", json!({ "registered": p.registered })).await;
     Ok(Json(p))
 }
 
@@ -2179,8 +2179,8 @@ async fn add_range(
         .bind(seal_doc(&ctx.dek, "excise_stamps", id, &r))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "excise.stamps_recorded", json!({ "range_id": id, "item_id": r.item_id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "excise.stamps_recorded", json!({ "range_id": id, "item_id": r.item_id })).await;
     let mut out = json!(r);
     out["id"] = json!(id);
     Ok((StatusCode::CREATED, Json(out)))
@@ -2229,8 +2229,8 @@ async fn add_override(
         .bind(seal_doc(&ctx.dek, "excise_stamps", id, &o))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "excise.stamp_override", json!({ "override_id": id, "source_id": o.source_id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "excise.stamp_override", json!({ "override_id": id, "source_id": o.source_id })).await;
     let mut out = json!(o);
     out["id"] = json!(id);
     Ok((StatusCode::CREATED, Json(out)))

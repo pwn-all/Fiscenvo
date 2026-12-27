@@ -1537,3 +1537,87 @@ async fn purchase_files_keep_every_version() {
     let (status, err) = put(&mut ceo, Some(&a)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
+
+/// A credit note settles the invoice it corrects in the transaction that issues it: the server stops in between and
+/// neither is there. One a version left issued without settling settles on the next visit, once; the member who then
+/// takes the credit off the invoice again keeps it off.
+#[tokio::test]
+async fn a_credit_note_and_the_invoice_it_settles_never_part() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let name = format!("note-{}", fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>()));
+    let app = app(AppState::new(common::named_pool(&url, &name).await, test_config(url.clone())));
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha Owner", &format!("{name}@falcon.ae"), PW).await;
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await;
+    let key = made["recovery_key"].as_str().unwrap().to_string();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-01", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await["id"].as_str().unwrap().to_string();
+    let invoice = format!("{base}/invoices/{inv}");
+    ceo.ok("POST", &format!("{invoice}/issue"), None).await;
+    let mut draft = ceo.ok("POST", &format!("{invoice}/credit-note"), None).await;
+    let cn = draft["id"].as_str().unwrap().to_string();
+    let note = format!("{base}/invoices/{cn}");
+    draft["issue_date"] = json!("2026-11-20");
+    draft["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    draft["credit_note"]["reason"] = json!("Cancelled");
+    ceo.ok("PUT", &note, Some(draft)).await;
+    // What is left of each, and how often the credit is on them. 1,000.00 and 5% VAT: 1,050.00.
+    let state = async |b: &mut Browser| {
+        let (i, c) = (b.ok("GET", &invoice, None).await, b.ok("GET", &note, None).await);
+        let n = |v: &Value| v["payments"].as_array().unwrap().len();
+        let due = |v: &Value| v["totals"]["due"].as_str().unwrap().to_string();
+        (c["status"].as_str().unwrap().to_string(), due(&i), due(&c), n(&i), n(&c))
+    };
+    let is = |s: &str, i: &str, c: &str, n: usize| (s.to_string(), i.to_string(), c.to_string(), n, n);
+
+    // Every change of an issued document is kept as a revision: the settling is the first the issue writes.
+    let mut gate = db.begin().await.unwrap();
+    common::lock_table(&mut gate, "LOCK TABLE revisions IN SHARE MODE").await;
+    let (mut tab, to) = (ceo.clone(), format!("{note}/issue"));
+    let issuing = tokio::spawn(async move { tab.call("POST", &to, None).await });
+    common::kill_blocked(&db, &name).await;
+    gate.rollback().await.unwrap();
+    assert!(issuing.await.unwrap().0.is_server_error());
+    assert_eq!(state(&mut ceo).await, is("draft", "1050.00", "1050.00", 0));
+    ceo.ok("POST", &format!("{note}/issue"), None).await;
+    assert_eq!(state(&mut ceo).await, is("issued", "0.00", "0.00", 1));
+
+    // As a version that settled after the issue left them when it was cut off in between.
+    for id in [&inv, &cn] {
+        common::edit_sealed(&db, &base, &key, "invoices", id, |d| {
+            d["payments"] = json!([]);
+            d.as_object_mut().unwrap().remove("settles_on_issue");
+        })
+        .await;
+    }
+    sqlx::query("DELETE FROM revisions WHERE record_id = ANY($1::uuid[])")
+        .bind(vec![inv.clone(), cn.clone()])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(state(&mut ceo).await, is("issued", "1050.00", "1050.00", 0));
+    let run = format!("{base}/automation/run");
+    // Not into closed books.
+    let settings = format!("{base}/ledger/settings");
+    ceo.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["credit_notes"], 0);
+    let reopen = json!({ "books_closed_until": null, "reason": "To correct an invoice" });
+    ceo.ok("PUT", &settings, Some(reopen)).await;
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["credit_notes"], 1);
+    assert_eq!(state(&mut ceo).await, is("issued", "0.00", "0.00", 1));
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["credit_notes"], 0);
+    let applied = ceo.ok("GET", &note, None).await["payments"][0]["id"].as_str().unwrap().to_string();
+    ceo.ok("DELETE", &format!("{note}/payments/{applied}"), None).await;
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["credit_notes"], 0, "the member's decision");
+    assert_eq!(state(&mut ceo).await, is("issued", "1050.00", "1050.00", 0));
+}

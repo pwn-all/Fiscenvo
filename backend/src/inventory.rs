@@ -361,8 +361,8 @@ async fn put_settings(
     (s.location_costing_from, s.expiry_warning_days) = (old.location_costing_from, old.expiry_warning_days);
     s.largest_remainder = old.largest_remainder;
     store_settings(&mut tx, &ctx, &s).await?;
+    ctx.audit_tx(&mut tx, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await;
     Ok(Json(s))
 }
 
@@ -434,13 +434,13 @@ async fn put_options(
     }
     (s.location_costing_from, s.expiry_warning_days) = (from, Some(days));
     store_settings(&mut tx, &ctx, &s).await?;
-    tx.commit().await?;
-    ctx.audit(
-        &st.db,
+    ctx.audit_tx(
+        &mut tx,
         "stock.options_updated",
         json!({ "location_costing": s.location_costing_from.is_some(), "costing_changed": changed }),
     )
-    .await;
+    .await?;
+    tx.commit().await?;
     Ok(Json(json!({ "location_costing_from": s.location_costing_from, "expiry_warning_days": s.warning_days() })))
 }
 
@@ -810,8 +810,8 @@ async fn put_transfer(
     }
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, TRANSFERS, &t, &status).await?;
+    ctx.audit_tx(&mut tx, "stock_transfer.updated", json!({ "transfer_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock_transfer.updated", json!({ "transfer_id": id })).await;
     Ok(Json(t.to_json()))
 }
 
@@ -902,8 +902,8 @@ async fn transfer_action(
         }
     }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
+    ctx.audit_tx(&mut tx, &format!("stock_transfer.{}", t.status), json!({ "transfer_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, &format!("stock_transfer.{}", t.status), json!({ "transfer_id": id })).await;
     Ok(Json(t.to_json()))
 }
 
@@ -1192,8 +1192,8 @@ async fn put_count(
     e.opt_text("notes", &c.doc.notes, 1000);
     e.finish()?;
     c.updated_at = save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
+    ctx.audit_tx(&mut tx, "stock_count.updated", json!({ "count_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock_count.updated", json!({ "count_id": id })).await;
     Ok(Json(count_json(&st, &ctx, c).await?))
 }
 
@@ -1316,12 +1316,12 @@ async fn count_action(
         None => ctx.begin(&st.db).await?,
     };
     c.updated_at = save(&mut tx, &ctx, COUNTS, &c, &from).await?;
-    tx.commit().await?;
     let audit = match action.as_str() {
         "reject" => "stock_count.rejected".to_string(),
         _ => format!("stock_count.{}", c.status),
     };
-    ctx.audit(&st.db, &audit, json!({ "count_id": id, "adjustments": c.doc.movements.len() })).await;
+    ctx.audit_tx(&mut tx, &audit, json!({ "count_id": id, "adjustments": c.doc.movements.len() })).await?;
+    tx.commit().await?;
     Ok(Json(count_json(&st, &ctx, c).await?))
 }
 

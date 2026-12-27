@@ -2386,8 +2386,10 @@ async fn bank_claims_receipts_before_checking_other_matches() {
 
 #[tokio::test]
 async fn bank_reset_recovers_interrupted_bill_payment() {
-    let Some((db, mut ceo, base, _, acc)) = bank_fixture("interrupted").await else { return };
-    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;P;40.00;\n").await;
+    let Some((mut co, acc, ..)) = falcon_co("Falcon Interrupted LLC").await else { return };
+    let (db, base) = (co.db.clone(), co.base.clone());
+    let ceo = &mut co.owner.b;
+    let lines = statement(ceo, &base, &acc, "05/12/2026;Transfer;P;40.00;\n").await;
     let line = lines["P"]["id"].as_str().unwrap();
     let path = format!("{base}/bank/transactions/{line}");
     let bill = ceo
@@ -2402,27 +2404,14 @@ async fn bank_reset_recovers_interrupted_bill_payment() {
         .await;
     let id = bill["id"].as_str().unwrap();
     let bill_path = format!("{base}/expenses/{id}");
-    let mut gate = db.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM expenses WHERE id=$1::uuid FOR UPDATE").bind(id).execute(&mut *gate).await.unwrap();
     let body = json!({"links":[{"kind":"expense","id":id,"amount":"40"}]});
     let matching = format!("{path}/match");
-    // Save the planned link, then simulate interruption just after committing the payment.
-    let (_, planned) = tokio::join!(ceo.ok("POST", &matching, Some(body.clone())), async {
-        common::wait_blocked(&db, 1, "FROM expenses WHERE").await;
-        let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_transactions WHERE id=$1::uuid")
-            .bind(line)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        gate.rollback().await.unwrap();
-        data
-    });
-    sqlx::query("UPDATE bank_transactions SET data=$2 WHERE id=$1::uuid")
-        .bind(line)
-        .bind(planned)
-        .execute(&db)
-        .await
-        .unwrap();
+    ceo.ok("POST", &matching, Some(body.clone())).await;
+    // As a version that saved the planned link before the payment left it when it was cut off after the payment.
+    common::edit_sealed(&db, &base, &co.recovery_key, "bank_transactions", line, |t| {
+        t["links"][0]["payment_id"] = Value::Null;
+    })
+    .await;
     ceo.ok("POST", &format!("{path}/reset"), None).await;
     assert_eq!(ceo.ok("GET", &bill_path, None).await["payments"], json!([]));
     ceo.ok("POST", &matching, Some(body)).await;
@@ -3692,4 +3681,179 @@ async fn a_statement_is_read_by_its_own_notation() {
         (status, err["fields"]["content"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("not_a_statement"))
     );
+}
+
+/// The invoices' payments and what is due on each, and the line's status.
+async fn matched_state(b: &mut Browser, base: &str, line: &str, invoices: &[String]) -> (String, Vec<(usize, String)>) {
+    let list = b.ok("GET", &format!("{base}/bank/transactions?limit=500"), None).await;
+    let found = list["items"].as_array().unwrap().iter().find(|t| t["id"] == line).unwrap().clone();
+    let mut paid = Vec::new();
+    for id in invoices {
+        let i = b.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+        let due = i["totals"]["due"].as_str().unwrap().to_string();
+        paid.push((i["payments"].as_array().unwrap().len(), due));
+    }
+    (found["status"].as_str().unwrap().to_string(), paid)
+}
+
+/// One line of 3,150.00 for three invoices of 1,050.00: the server stops while the match, then its undo, writes the
+/// third one. Nothing of either is left, and asked again each is whole.
+#[tokio::test]
+async fn a_match_or_undo_cut_off_in_the_middle_leaves_nothing_behind() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let name = format!("cut-{}", fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>()));
+    let app = app(AppState::new(common::named_pool(&url, &name).await, test_config(url.clone())));
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let (mut ceo, base, customer, acc) = falcon(&app, "cut").await;
+    let mut inv = Vec::new();
+    for _ in 0..3 {
+        inv.push(issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string());
+    }
+    inv.sort();
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;Transfer;T;;3150.00\n").await;
+    let line = lines["T"]["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/bank/transactions/{line}");
+    let links: Vec<Value> = inv.iter().map(|i| json!({ "kind": "invoice", "id": i, "amount": "1050" })).collect();
+    let open = ("unmatched".to_string(), vec![(0, "1050.00".to_string()); 3]);
+    let paid = ("matched".to_string(), vec![(1, "0.00".to_string()); 3]);
+    for (url, body, before, after, books) in [
+        (format!("{path}/match"), Some(json!({ "links": links })), &open, &paid, "3150"),
+        (format!("{path}/reset"), None, &paid, &open, "0"),
+    ] {
+        let mut gate = db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE")
+            .bind(&inv[2])
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let (mut tab, to, sent) = (ceo.clone(), url.clone(), body.clone());
+        let writing = tokio::spawn(async move { tab.call("POST", &to, sent).await });
+        common::kill_blocked(&db, &name).await;
+        let (status, answer) = writing.await.unwrap();
+        gate.rollback().await.unwrap();
+        assert!(status.is_server_error(), "{status}: {answer}");
+        assert_eq!(matched_state(&mut ceo, &base, &line, &inv).await, *before, "{url}");
+        ceo.ok("POST", &url, body).await;
+        assert_eq!(matched_state(&mut ceo, &base, &line, &inv).await, *after, "{url}");
+        assert_eq!(balance(&mut ceo, &base, "2026-12-05", "1010").await, dec(books));
+    }
+}
+
+/// What versions that wrote the payments one by one left when they were cut off: a line matched to three invoices of
+/// 1,050.00 with two payments, and one whose undo had taken its payment off already. The next visit puts both back to
+/// unmatched without payments, once, but not while its day is in closed books.
+#[tokio::test]
+async fn a_half_matched_line_is_undone_by_the_next_visit() {
+    let Some((mut co, acc, customer, first)) = falcon_co("Falcon Half LLC").await else { return };
+    let (db, base, key) = (co.db.clone(), co.base.clone(), co.recovery_key.clone());
+    let b = &mut co.owner.b;
+    let mut inv = vec![first];
+    for _ in 0..3 {
+        inv.push(issue(b, &base, &json!({ "id": customer })).await["id"].as_str().unwrap().to_string());
+    }
+    let csv = "05/12/2026;Transfer;T;;3150.00\n06/12/2026;Transfer;U;;1050.00\n";
+    let lines = statement(b, &base, &acc, csv).await;
+    let id = |r: &str| lines[r]["id"].as_str().unwrap().to_string();
+    let (many, one) = (id("T"), id("U"));
+    let link = |i: &String| json!({ "kind": "invoice", "id": i, "amount": "1050" });
+    let links: Vec<Value> = inv[..3].iter().map(link).collect();
+    b.ok("POST", &format!("{base}/bank/transactions/{many}/match"), Some(json!({ "links": links }))).await;
+    b.ok("POST", &format!("{base}/bank/transactions/{one}/match"), Some(json!({ "links": [link(&inv[3])] }))).await;
+    common::edit_sealed(&db, &base, &key, "bank_transactions", &many, |t| {
+        t["links"].as_array_mut().unwrap().iter_mut().for_each(|l| l["payment_id"] = Value::Null);
+    })
+    .await;
+    for i in [&inv[2], &inv[3]] {
+        common::edit_sealed(&db, &base, &key, "invoices", i, |d| d["payments"] = json!([])).await;
+    }
+    let half =
+        |due: [&str; 3]| ("matched".to_string(), due.map(|d| (usize::from(d == "0.00"), d.to_string())).to_vec());
+    let left = half(["0.00", "0.00", "1050.00"]);
+    assert_eq!(matched_state(b, &base, &many, &inv[..3]).await, left);
+
+    let settings = format!("{base}/ledger/settings");
+    b.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-12-05" }))).await;
+    let run = format!("{base}/automation/run");
+    // The line of the 6th, after the closed books, is undone; that of the 5th is not touched.
+    assert_eq!(b.ok("POST", &run, None).await["repaired"]["bank"]["undone"], 1);
+    assert_eq!(matched_state(b, &base, &many, &inv[..3]).await, left);
+    b.ok("PUT", &settings, Some(json!({ "books_closed_until": null, "reason": "To correct a line" }))).await;
+    assert_eq!(b.ok("POST", &run, None).await["repaired"]["bank"]["undone"], 1);
+    let open = ("unmatched".to_string(), vec![(0, "1050.00".to_string()); 3]);
+    assert_eq!(matched_state(b, &base, &many, &inv[..3]).await, open);
+    assert_eq!(b.ok("POST", &run, None).await["repaired"]["bank"]["undone"], 0, "once");
+}
+
+/// A salary line and its run of 7,500.00: cut off in the middle nothing is written; a run left naming a line that does
+/// not know it is completed by the same match, freed by the line's undo, and matched by the next visit.
+#[tokio::test]
+async fn a_pay_run_and_its_bank_line_never_part() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let name = format!("run-{}", fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>()));
+    let app = app(AppState::new(common::named_pool(&url, &name).await, test_config(url.clone())));
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("{name}@falcon.ae"), "correct horse battery staple").await;
+    let profile = support::profile("Falcon Wages LLC", "شركة الصقر", "100123456700003");
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let key = made["recovery_key"].as_str().unwrap().to_string();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let p = |t: &str| format!("{base}/{t}");
+    b.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let ravi = json!({ "name": "Ravi Kumar", "person_id": "10000011", "nationality": "IN", "joining_date": "2024-01-01",
+                       "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": "5000", "housing": "2000",
+                       "transport": "500", "other_allowances": "0" });
+    b.ok("POST", &p("employees"), Some(ravi)).await;
+    let run =
+        b.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await["id"].as_str().unwrap().to_string();
+    let run_path = p(&format!("payroll/runs/{run}"));
+    b.approve_payroll(&run_path).await;
+    let acc = b.ok("POST", &p("bank/accounts"), Some(json!({ "name": "Salaries" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lines = statement(&mut b, &base, &acc, "28/11/2026;WPS SALARY;W;7500.00;\n").await;
+    let line = lines["W"]["id"].as_str().unwrap().to_string();
+    let path = p(&format!("bank/transactions/{line}"));
+    let pay = json!({ "links": [{ "kind": "payroll_run", "id": run }] });
+    // Status of the run and the line, and what the bank and salaries payable hold.
+    let state = async |b: &mut Browser| {
+        let r = b.ok("GET", &run_path, None).await["status"].as_str().unwrap().to_string();
+        let l = b.ok("GET", &p("bank/transactions"), None).await["items"][0]["status"].as_str().unwrap().to_string();
+        (r, l, balance(b, &base, "2026-12-31", "1010").await, balance(b, &base, "2026-12-31", "2200").await)
+    };
+    let owed = ("approved".to_string(), "unmatched".to_string(), dec("0"), dec("-7500"));
+    let paid = ("paid".to_string(), "matched".to_string(), dec("-7500"), dec("0"));
+
+    let mut gate = db.begin().await.unwrap();
+    let hold = "SELECT 1 FROM bank_transactions WHERE id = $1::uuid FOR UPDATE";
+    sqlx::query(hold).bind(&line).execute(&mut *gate).await.unwrap();
+    let (mut tab, to, body) = (b.clone(), format!("{path}/match"), pay.clone());
+    let writing = tokio::spawn(async move { tab.call("POST", &to, Some(body)).await });
+    common::kill_blocked(&db, &name).await;
+    assert!(writing.await.unwrap().0.is_server_error());
+    gate.rollback().await.unwrap();
+    assert_eq!(state(&mut b).await, owed);
+    b.ok("POST", &format!("{path}/match"), Some(pay.clone())).await;
+    assert_eq!(state(&mut b).await, paid);
+
+    // The run saved, its line not: as a version that wrote them one after the other left it.
+    let part = async |b: &mut Browser| {
+        common::edit_sealed(&db, &base, &key, "bank_transactions", &line, |t| t["links"] = json!([])).await;
+        let status = "UPDATE bank_transactions SET status = 'unmatched' WHERE id = $1::uuid";
+        sqlx::query(status).bind(&line).execute(&db).await.unwrap();
+        assert_eq!(state(b).await, ("paid".to_string(), "unmatched".to_string(), dec("-7500"), dec("0")));
+    };
+    part(&mut b).await;
+    b.ok("POST", &format!("{path}/match"), Some(pay.clone())).await;
+    assert_eq!(state(&mut b).await, paid, "matched again: paid once");
+    part(&mut b).await;
+    b.ok("POST", &format!("{path}/reset"), None).await;
+    assert_eq!(state(&mut b).await, owed, "the undo frees the run");
+    b.ok("POST", &format!("{path}/match"), Some(pay)).await;
+    part(&mut b).await;
+    let visit = p("automation/run");
+    assert_eq!(b.ok("POST", &visit, None).await["repaired"]["bank"]["completed"], 1);
+    assert_eq!(state(&mut b).await, paid);
+    assert_eq!(b.ok("POST", &visit, None).await["repaired"]["bank"]["completed"], 0, "once");
 }

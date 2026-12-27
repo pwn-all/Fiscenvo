@@ -331,9 +331,13 @@ pub async fn create_assembly(st: &AppState, ctx: &CompanyCtx, req: AssemblyIn) -
         created_by: Some(ctx.auth.name.clone()),
     };
     let a = inventory::insert_in(&mut tx, ctx, ASSEMBLIES, "stock_assembly_seq", "AS-", "done", doc).await?;
+    ctx.audit_tx(
+        &mut tx,
+        "stock_assembly.created",
+        json!({ "assembly_id": a.id, "number": a.number, "item_id": item.id }),
+    )
+    .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock_assembly.created", json!({ "assembly_id": a.id, "number": a.number, "item_id": item.id }))
-        .await;
     Ok(a)
 }
 
@@ -372,8 +376,8 @@ async fn cancel_assembly(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult
     crate::lots::resolve(st, ctx, &mut tx, a.doc.location_id, date, inbound, true).await?;
     a.status = "cancelled".into();
     inventory::save(&mut tx, ctx, ASSEMBLIES, &a, "done").await?;
+    ctx.audit_tx(&mut tx, "stock_assembly.cancelled", json!({ "assembly_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock_assembly.cancelled", json!({ "assembly_id": id })).await;
     Ok(a)
 }
 
@@ -655,13 +659,13 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     // meanwhile is seen too (`ensure_cost_kept`).
     let left = reserve_cost(st, ctx, &mut tx, expense.id, amount, "amount").await?;
     let l = inventory::insert_in(&mut tx, ctx, LANDED, "stock_landed_seq", "LC-", "posted", doc).await?;
-    tx.commit().await?;
-    ctx.audit(
-        &st.db,
+    ctx.audit_tx(
+        &mut tx,
         "stock_landed_cost.created",
         json!({ "landed_cost_id": l.id, "number": l.number, "expense_id": expense.id }),
     )
-    .await;
+    .await?;
+    tx.commit().await?;
     let mut out = landed_json(&l);
     out["available"] = json!(left);
     Ok((true, out))
@@ -696,8 +700,8 @@ async fn cancel_landed(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     l.status = "cancelled".into();
     let mut tx = ctx.begin(&st.db).await?;
     inventory::save(&mut tx, ctx, LANDED, &l, "posted").await?;
+    ctx.audit_tx(&mut tx, "stock_landed_cost.cancelled", json!({ "landed_cost_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock_landed_cost.cancelled", json!({ "landed_cost_id": id })).await;
     Ok(l)
 }
 

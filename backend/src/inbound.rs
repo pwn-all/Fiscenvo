@@ -1730,15 +1730,15 @@ async fn convert(
     if let (Some(po), Some(((lines, unordered), matching))) = (po.as_mut(), billing) {
         held = crate::purchasing::claim_bill(st, &mut tx, ctx, po, &expense, lines, &unordered, &matching).await?;
     }
+    let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
+    let details =
+        json!({ "inbound_id": id, "expense_id": expense.id, "overridden": overridden, "replaced": opts.replaces });
+    ctx.audit_tx(&mut tx, "inbound.converted", details).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
     if let Some(po) = &po {
         crate::purchasing::billed(st, ctx, po, &expense, held).await;
     }
-    let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
-    let details =
-        json!({ "inbound_id": id, "expense_id": expense.id, "overridden": overridden, "replaced": opts.replaces });
-    ctx.audit(&st.db, "inbound.converted", details).await;
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();
     item.expense_id = Some(expense.id);
@@ -1965,7 +1965,7 @@ async fn convert_sale(
     doc.invoice_id = Some(sale.id);
     doc.confirmed = confirm.clone().filter(|_| !blocked.is_empty());
     let mut tx = ctx.begin(&st.db).await?;
-    invoices::insert_received(st, &mut tx, ctx, &mut sale).await?;
+    let stale = invoices::insert_received(st, &mut tx, ctx, &mut sale).await?;
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', data = $3, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = 'ready'",
@@ -1982,7 +1982,7 @@ async fn convert_sale(
     let details = json!({ "inbound_id": id, "invoice_id": sale.id, "overridden": overridden });
     ctx.audit_tx(&mut tx, "inbound.booked_as_sale", details).await?;
     tx.commit().await?;
-    let sale = invoices::received_booked(st, ctx, sale).await;
+    invoices::received_booked(st, ctx, &sale, stale).await;
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();
     item.doc = doc;

@@ -486,8 +486,8 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
                 .await?;
         out.push(Item { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) });
     }
+    ctx.audit_tx(&mut tx, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await;
     for i in &out {
         crate::rules::emit(st, ctx.id, "item", i.id, "created", &[], &[]).await;
     }
@@ -2078,9 +2078,9 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
         m.expense_id = None;
     }
     let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
+    ctx.audit_tx(&mut tx, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
+        .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
-        .await;
     Ok(id)
 }
 
@@ -2560,8 +2560,8 @@ async fn update(
         Some(_) => AppError::conflict("item_changed", "This item was changed meanwhile; reload it"),
         None => AppError::not_found(),
     })?;
+    ctx.audit_tx(&mut tx, "item.updated", json!({ "item_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "item.updated", json!({ "item_id": id })).await;
     crate::rules::emit(&st, ctx.id, "item", id, "updated", &changed, &[]).await;
     Ok(Json(detail(&st, &ctx, id).await?))
 }

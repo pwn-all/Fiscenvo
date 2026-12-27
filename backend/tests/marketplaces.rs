@@ -853,3 +853,50 @@ async fn the_final_vat_periods_report_is_booked_with_its_vat() {
     assert_eq!(again["duplicate"]["status"], "booked", "{again}");
     assert_eq!(ceo.ok("POST", &format!("{mk}/import"), Some(november)).await["duplicate"], true);
 }
+
+/// An import cut off before its last steps goes on by itself at the next visit: the documents it had made are taken
+/// up again, not made twice (noon still holds 597.10: 850.50 of sales, less 84.00 refunded and 169.40 of fees).
+#[tokio::test]
+async fn an_interrupted_import_finishes_by_itself() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &format!("resume-{run}@market.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let key = made["recovery_key"].as_str().unwrap();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let noon = fixture("noon-statement-detail.json");
+    let req = json!({ "marketplace": "noon", "reference": noon["reference"], "rows": noon["rows"] });
+    let mk = format!("{base}/marketplaces");
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(req)).await;
+    let id = done["settlement"]["id"].as_str().unwrap().to_string();
+    let books = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-02-28"), None).await;
+        let sales = b.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
+        let bought = b.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().len();
+        (balance(&tb, "1160"), sales, bought)
+    };
+    let whole = books(&mut ceo).await;
+    assert_eq!(whole, (d("597.10"), 3, 1));
+    // Cut off before the import recorded that its steps were done.
+    common::edit_sealed(&db, &base, key, "marketplace_settlements", &id, |s| {
+        s["steps"].as_array_mut().unwrap().iter_mut().for_each(|x| x["done"] = json!(false));
+    })
+    .await;
+    let cut = "UPDATE marketplace_settlements SET status = 'importing' WHERE id = $1::uuid";
+    sqlx::query(cut).bind(&id).execute(&db).await.unwrap();
+    let visit = format!("{base}/automation/run");
+    assert_eq!(ceo.ok("POST", &visit, None).await["marketplaces"]["resumed"], 1);
+    assert_eq!(ceo.ok("GET", &mk, None).await["settlements"][0]["status"], "booked");
+    assert_eq!(books(&mut ceo).await, whole);
+    assert_eq!(ceo.ok("POST", &visit, None).await["marketplaces"]["resumed"], 0);
+}

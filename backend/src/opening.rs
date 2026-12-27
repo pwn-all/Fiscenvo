@@ -486,14 +486,14 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
             .await?;
     }
     io::advance_sequences(&mut tx, ctx.id, &profile, p.invoices.iter().map(|x| x.2.as_str())).await?;
-    tx.commit().await?;
-    ctx.audit(
-        &st.db,
+    ctx.audit_tx(
+        &mut tx,
         "opening_items.imported",
         json!({ "kind": req.kind, "cutover": p.cutover.to_string(), "documents": p.invoices.len() + p.expenses.len(),
                 "customers": p.customers.len() }),
     )
-    .await;
+    .await?;
+    tx.commit().await?;
     for c in p.invoices.iter().filter_map(|x| x.3.input.customer_id).collect::<HashSet<_>>() {
         crate::portal::touch(&st, &ctx, Some(c)).await;
     }

@@ -254,8 +254,8 @@ pub(super) async fn create(
         .bind(seal_doc(&ctx.dek, "leases", id, &l))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "ledger.lease_created", json!({"lease_id":id})).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.lease_created", json!({"lease_id":id})).await;
     Ok((StatusCode::CREATED, Json(json!({"id":id,"plan":plan}))).into_response())
 }
 
@@ -299,8 +299,8 @@ pub(super) async fn modify(
         .bind(seal_doc(&ctx.dek, "leases", id, &l))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "ledger.lease_modified", json!({"lease_id":id})).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.lease_modified", json!({"lease_id":id})).await;
     Ok(Json(json!(plan)))
 }
 
@@ -331,8 +331,8 @@ pub(super) async fn remove(
         return Err(AppError::conflict("lease_in_use", "Unlink the rent purchases from this lease first"));
     }
     sqlx::query("DELETE FROM leases WHERE company_id=$1 AND id=$2").bind(ctx.id).bind(id).execute(&mut *tx).await?;
+    ctx.audit_tx(&mut tx, "ledger.lease_deleted", json!({"lease_id":id})).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.lease_deleted", json!({"lease_id":id})).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -392,15 +392,11 @@ async fn put_settings(
         .bind(seal_doc(&ctx.dek, "vat_recovery", ctx.id, &s))
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     let special = s.special.as_ref().map(|x| x.kind.as_str());
-    let counts = (s.year_ends.len(), s.actual_use.len());
-    ctx.audit(
-        &st.db,
-        "tax.recovery_updated",
-        json!({ "exempt_supplies": s.exempt_supplies, "special": special, "year_ends": counts.0, "actual_use": counts.1 }),
-    )
-    .await;
+    let details = json!({ "exempt_supplies": s.exempt_supplies, "special": special, "year_ends": s.year_ends.len(),
+                          "actual_use": s.actual_use.len() });
+    ctx.audit_tx(&mut tx, "tax.recovery_updated", details).await?;
+    tx.commit().await?;
     Ok(Json(s))
 }
 

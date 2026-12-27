@@ -5718,8 +5718,8 @@ async fn put_settings(
             crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, Some(&b), &a).await?;
         }
     }
+    ctx.audit_tx(&mut tx, "tax.settings_updated", json!({ "defer_unverified_vat": req.defer_unverified_vat })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "tax.settings_updated", json!({ "defer_unverified_vat": req.defer_unverified_vat })).await;
     get_settings(State(st), ctx).await
 }
 
@@ -5809,8 +5809,8 @@ async fn put_holiday(
     .bind(holiday)
     .execute(&mut *tx)
     .await?;
+    ctx.audit_tx(&mut tx, "tax.holiday_updated", json!({ "day": day.to_string(), "holiday": holiday })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "tax.holiday_updated", json!({ "day": day.to_string(), "holiday": holiday })).await;
     list_holidays(State(st), ctx, Query(YearQuery { year: Some(day.year()) })).await
 }
 
@@ -5829,11 +5829,11 @@ async fn delete_holiday(
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    tx.commit().await?;
     if gone == 0 {
         return Err(AppError::not_found());
     }
-    ctx.audit(&st.db, "tax.holiday_removed", json!({ "day": day.to_string() })).await;
+    ctx.audit_tx(&mut tx, "tax.holiday_removed", json!({ "day": day.to_string() })).await?;
+    tx.commit().await?;
     list_holidays(State(st), ctx, Query(YearQuery { year: Some(day.year()) })).await
 }
 
@@ -6391,6 +6391,7 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         }
     }
 
+    notices.extend(crate::return_file::notices(st, ctx).await?);
     let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx).await?, today);
     notices.extend(crate::tax_account::notices(&account, ctx.id, today));
     let excise_list = excise_periods(st, ctx, today, &account).await?;
@@ -6989,8 +6990,8 @@ async fn update(
         errors.finish()?;
     }
     save_in(&mut tx, &ctx, &mut f).await?;
+    ctx.audit_tx(&mut tx, "filing.updated", json!({ "kind": kind, "period_start": start })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "filing.updated", json!({ "kind": kind, "period_start": start })).await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
@@ -7256,10 +7257,9 @@ async fn reopen(
     let submitted = f.data.filing.take().filter(|_| f.status == "submitted");
     f.status = "open".into();
     f.data.approved = None;
-    save(&st, &ctx, &mut f).await?;
     let submission = submitted.map(|r| json!({ "via": r.via, "reference": r.reference }));
-    ctx.audit(&st.db, "filing.reopened", json!({ "kind": kind, "period_start": start, "submission": submission }))
-        .await;
+    let details = json!({ "kind": kind, "period_start": start, "submission": submission });
+    save_audited(&st, &ctx, &mut f, "filing.reopened", details).await?;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
@@ -7432,8 +7432,7 @@ async fn put_classification(
             })
             .collect();
     }
-    save(&st, &ctx, &mut f).await?;
-    ctx.audit(&st.db, "filing.classified", json!({ "kind": "ct", "period_start": start })).await;
+    save_audited(&st, &ctx, &mut f, "filing.classified", json!({ "kind": "ct", "period_start": start })).await?;
     Ok(Json(classification(&st, &ctx, &f).await?))
 }
 
@@ -7752,6 +7751,7 @@ pub(crate) async fn set_loss_transfer(
     (to, pb): (&CompanyCtx, Period),
     out: corporate_tax::LossTransfer,
     into: corporate_tax::LossTransfer,
+    group: Uuid,
 ) -> AppResult<()> {
     let mut tx = from.begin_exclusive_with(&st.db, &[to.id]).await?;
     let mut a = load(st, from, "ct", pa).await?;
@@ -7811,6 +7811,10 @@ pub(crate) async fn set_loss_transfer(
     }
     save_in(&mut tx, from, &mut a).await?;
     save_in(&mut tx, to, &mut b).await?;
+    for c in [from, to] {
+        let details = json!({ "group_id": group, "period_start": pb.start.to_string() });
+        c.audit_tx(&mut tx, "ct.loss_transfer", details).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -7979,8 +7983,15 @@ async fn archive(
     if f.status != "filed" || kind == "ct" {
         return Err(AppError::conflict("not_filed", "A filed VAT or Excise return is archived"));
     }
-    crate::return_file::archive_return(&st, &ctx, &kind, f.period).await?;
+    crate::return_file::archive_return(&st, &ctx, &kind, f.period, false).await?;
     Ok(Json(crate::files::archive_listing(&st, &ctx).await?))
+}
+
+/// Whether the books now give a filed return other figures than those approved (`archive_return`, made late).
+pub(crate) async fn books_changed(st: &AppState, ctx: &CompanyCtx, kind: &str, start: Date) -> AppResult<bool> {
+    let p = resolve(st, ctx, kind, &start.to_string()).await?;
+    let f = load(st, ctx, kind, p).await?;
+    Ok(Box::pin(render(st, ctx, &f)).await?["changed_since_approval"] == true)
 }
 
 /// Tax → Archive: the periods archived at filing and at closing, with their files.

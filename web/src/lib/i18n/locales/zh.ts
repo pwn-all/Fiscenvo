@@ -12359,4 +12359,8 @@ export const zh: Record<string, string> = {
   "err.request_done": "此操作已完成。请刷新页面查看结果。",
   "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值购入的资产，在账面价值降至市场价值之前，折旧不得扣除。服务按所属月份计入，收付实现制下账单在付款时计入。",
   "mny.fx_kind.receipt": "先于账单收到的货物",
+  "notice.archive_missing": "税务档案缺少截至 {date} 期间的文件（已提交的申报表或已结账的账簿）。所有者或管理员下次打开公司时会补存缺少的文件；对申报表也可以使用“再次归档”。",
+  "notice_cta.archive_missing": "打开档案",
+  "notice.archive_differs": "截至 {date} 期间的申报表归档较晚，当时账簿的数字已有不同。申报文件显示已批准的数字，审计文件显示归档时的账簿。",
+  "notice_cta.archive_differs": "打开档案",
 };

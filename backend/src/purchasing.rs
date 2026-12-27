@@ -1181,12 +1181,12 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     po.status = po.doc.progress().into();
     save_in(&mut tx, ctx, &mut po).await?;
     link_stock(&mut tx, ctx, &po, None).await?;
-    tx.commit().await?;
     for (mid, (_, item, m)) in movements.iter().zip(&checked) {
-        ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind }))
-            .await;
+        let details = json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind });
+        ctx.audit_tx(&mut tx, "stock.movement_recorded", details).await?;
     }
-    ctx.audit(&st.db, "purchase_order.received", json!({ "purchase_order_id": id, "status": po.status })).await;
+    ctx.audit_tx(&mut tx, "purchase_order.received", json!({ "purchase_order_id": id, "status": po.status })).await?;
+    tx.commit().await?;
     Ok(po)
 }
 
@@ -1459,11 +1459,13 @@ pub async fn claim_bill(
     // Also while it waits for approval: it could not be approved.
     let booked = StoredExpense { approval: None, ..expense.clone() };
     items::ensure_effects_open(st, ctx, &[], &items::bill_effects(db, ctx, &booked).await?).await?;
-    if found.is_empty() {
-        return Ok(false);
+    let held = !found.is_empty();
+    let details = json!({ "purchase_order_id": po.id, "expense_id": expense.id, "held": held });
+    ctx.audit_tx(&mut *db, "purchase_order.billed", details).await?;
+    if held {
+        submit_bill(db, ctx, po, expense.id, &expense.data, found, Some(ctx.auth.user_id)).await?;
     }
-    submit_bill(db, ctx, po, expense.id, &expense.data, found, Some(ctx.auth.user_id)).await?;
-    Ok(true)
+    Ok(held)
 }
 
 async fn submit_bill(
@@ -1653,8 +1655,6 @@ pub(crate) async fn rematch(
 
 /// Notify approvers after committing a bill held by its matching.
 pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense, held: bool) {
-    let details = json!({ "purchase_order_id": po.id, "expense_id": expense.id, "held": held });
-    ctx.audit(&st.db, "purchase_order.billed", details).await;
     if held {
         let label = format!("{} · {}", po.number, po.doc.input.supplier.name);
         crate::approvals::notify_submitted(st, ctx, "bill", &label, expense.data.totals().total_aed).await;
@@ -1883,8 +1883,10 @@ async fn close(
     }
     po.status = "billed".into();
     po.doc.closed_at = Some(now());
-    save(&st, &ctx, &mut po).await?;
-    ctx.audit(&st.db, "purchase_order.closed", json!({ "purchase_order_id": id })).await;
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, &ctx, &mut po).await?;
+    ctx.audit_tx(&mut tx, "purchase_order.closed", json!({ "purchase_order_id": id })).await?;
+    tx.commit().await?;
     Ok(Json(with_holds(&st, &ctx, &po).await?))
 }
 
@@ -2265,17 +2267,18 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
             items::ensure_effects_open(st, ctx, &[], &effects).await?;
         }
     }
-    tx.commit().await?;
+    ctx.audit_tx(&mut tx, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id }))
+        .await?;
     if let Some(o) = &original {
-        ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": o.id, "replaced_by": id })).await;
+        ctx.audit_tx(&mut tx, "expense.reversed", json!({ "expense_id": o.id, "replaced_by": id })).await?;
     }
+    tx.commit().await?;
     if let Some(doc) = held {
         // Who entered the copy cannot release its hold; who approved it can.
         let by = e.submitted_by.unwrap_or(ctx.auth.user_id);
         crate::approvals::notify_submitted_by(st, ctx, by, "bill", &doc.label, doc.amount_aed).await;
     }
     e.updated_at = updated;
-    ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;
     if approve {
         let data = json!({ "object": "expense", "id": id, "status": "approved" });
         crate::webhooks::emit(st, ctx.id, "expense.approved", data).await;

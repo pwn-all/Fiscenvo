@@ -1116,8 +1116,8 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     if inserted.rows_affected() == 0 {
         return Err(AppError::conflict("conflict", "This day is revalued already: undo that run first"));
     }
+    ctx.audit_tx(&mut tx, "ledger.fx_revalued", json!({ "run_id": id, "date": date.to_string() })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.fx_revalued", json!({ "run_id": id, "date": date.to_string() })).await;
     let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
     let run = Run { id, date, data };
     Ok((StatusCode::CREATED, Json(run_json(&run, &books))).into_response())
@@ -1143,8 +1143,8 @@ async fn delete_run(
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "ledger.fx_revaluation_undone", json!({ "run_id": id, "date": date.to_string() })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.fx_revaluation_undone", json!({ "run_id": id, "date": date.to_string() })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

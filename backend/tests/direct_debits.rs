@@ -1221,22 +1221,21 @@ async fn a_match_checked_before_the_debit_was_recorded_records_nothing() {
     let (c, key) = w.sent(&inv, plan).await;
     let entry = json!({ "date": day(0), "description": "DD Oasis Retail", "amount": "105" });
     let line = id(&w.ceo.ok("POST", &format!("{}/bank/accounts/{}/entries", w.base, w.main), Some(entry)).await);
-    // The match has checked the invoice (210 due) and waits to save its plan on the line.
+    // The payment is being recorded, held at the invoice, when the match checks the invoice (210 due) and waits too.
     let mut gate = w.db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
-    sqlx::query("SELECT 1 FROM bank_transactions WHERE id = $1::uuid FOR UPDATE")
-        .bind(&line)
-        .execute(&mut *gate)
-        .await
-        .unwrap();
+    sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE").bind(&inv).execute(&mut *gate).await.unwrap();
+    w.fake.lock().unwrap().held.insert(key, "paid");
+    let (mut tab, path) = (w.acc.clone(), w.dd(&format!("collections/{c}/status")));
+    let asking = tokio::spawn(async move { tab.ok("POST", &path, None).await });
+    common::wait_behind(&w.db, holder, 1).await;
     let (mut tab, path) = (w.acc.clone(), format!("{}/bank/transactions/{line}/match", w.base));
     let to_invoice = json!({ "links": [{ "kind": "invoice", "id": inv }] });
     let matching = tokio::spawn(async move { tab.call("POST", &path, Some(to_invoice)).await });
-    common::wait_behind(&w.db, holder, 1).await;
-    w.fake.lock().unwrap().held.insert(key, "paid");
-    let checked = w.acc.ok("POST", &w.dd(&format!("collections/{c}/status")), None).await;
-    assert!(checked["instalments"][0]["payment_id"].is_string(), "{checked}");
+    common::wait_behind(&w.db, holder, 2).await;
     gate.commit().await.unwrap();
+    let checked = asking.await.unwrap();
+    assert!(checked["instalments"][0]["payment_id"].is_string(), "{checked}");
     let (status, body) = matching.await.unwrap();
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{body}");
     let doc = w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await;

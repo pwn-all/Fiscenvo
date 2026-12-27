@@ -306,12 +306,15 @@ pub const ARCHIVE_YEARS: u32 = 7;
 
 /// The period's audit file with its seal, the return's sealed files and the period's audit trail, kept in Files →
 /// "Tax archive/<return>" when a VAT or Excise return is filed (FTA Requirements Document 3.1.3: the FAF when data is
-/// archived). Never stops the filing: a failure is logged, and "Archive" on the return makes it again.
+/// archived). Never stops the filing: a failure is logged, the automation run makes what is missing (`automate`, `late`)
+/// and "Archive" on the return makes it again. The return's own files hold the approved figures whenever they are made;
+/// the audit file is of the books as they are, so an archive made late says when those give other figures (`differs`).
 pub async fn archive_return(
     st: &AppState,
     ctx: &CompanyCtx,
     kind: &str,
     p: crate::filings::Period,
+    late: bool,
 ) -> AppResult<Vec<uuid::Uuid>> {
     let folder = period_folder(st, ctx, kind, p).await?;
     let mut ids = Vec::new();
@@ -345,12 +348,14 @@ pub async fn archive_return(
         ids.push(crate::files::archive_file(st, ctx, folder, &name, &bytes, mime).await?);
     }
     ids.extend(crate::team::archive_audit(st, ctx, folder, p.start, crate::filings::today()).await?);
-    ctx.audit(
-        &st.db,
-        "filing.archived",
-        json!({ "kind": kind, "period_start": p.start.to_string(), "files": ids.len() }),
-    )
-    .await;
+    let mut details = json!({ "kind": kind, "period_start": p.start.to_string(), "files": ids.len() });
+    if failed.is_some() {
+        details["incomplete"] = json!(true); // without its audit file
+    }
+    if late && crate::filings::books_changed(st, ctx, kind, p.start).await? {
+        details["differs"] = json!(true);
+    }
+    ctx.audit(&st.db, "filing.archived", details).await;
     match failed {
         Some(e) => Err(e),
         None => Ok(ids),
@@ -364,8 +369,12 @@ async fn period_folder(
     kind: &str,
     p: crate::filings::Period,
 ) -> AppResult<uuid::Uuid> {
-    let title = format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end);
+    let title = return_title(kind, &p);
     crate::files::archive_folder(st, ctx, &[crate::files::ARCHIVE, &title], ARCHIVE_YEARS).await
+}
+
+fn return_title(kind: &str, p: &crate::filings::Period) -> String {
+    format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end)
 }
 
 /// Keeps `bytes` as file `name` with the return of `kind` for `p` in the tax archive (a new version of a file of that
@@ -384,7 +393,7 @@ pub async fn keep(
 
 /// `archive_return`, logged instead of failing (filing never waits on it).
 pub async fn archive_or_log(st: &AppState, ctx: &CompanyCtx, kind: &str, p: crate::filings::Period) {
-    if let Err(e) = archive_return(st, ctx, kind, p).await {
+    if let Err(e) = archive_return(st, ctx, kind, p, false).await {
         tracing::warn!("tax archive of the {kind} return from {} not written: {e:?}", p.start);
     }
 }
@@ -435,6 +444,175 @@ pub async fn archive_books_or_log(st: &AppState, ctx: &CompanyCtx, from: time::D
     if let Err(e) = archive_books(st, ctx, from, until).await {
         tracing::warn!("tax archive of the books closed to {until} not written: {e:?}");
     }
+}
+
+/// What the tax archive lacks: a filed VAT or Excise return (`kind`) or a closing of the books (`books`) without its
+/// files (a server that stopped while it wrote them, a full disk), or whose files need a word (`notice`).
+struct Gap {
+    kind: String,
+    period: crate::filings::Period,
+    /// `archive_missing`: nothing or not everything was archived; `archive_differs`: archived late, from books that
+    /// give other figures than the return.
+    notice: &'static str,
+    /// The automation run may archive it: nothing was, and it did not try within the last day.
+    due: bool,
+    /// Worth a notice. A closing the trail knows nothing of is archived quietly, unless that failed.
+    told: bool,
+}
+
+/// By the audit trail: filing and closing write there with their transaction, and the archive when it is complete. A
+/// company restored from a backup has its files but no trail: its folders tell. One filed or closed in the last ten
+/// minutes may still be at it.
+async fn gaps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Gap>> {
+    use sqlx::Row;
+    use time::{Date, OffsetDateTime};
+    let returns = sqlx::query(
+        "SELECT kind, period_start, period_end, due_date FROM filings WHERE company_id = $1 \
+         AND kind IN ('vat', 'excise') AND status = 'filed' AND updated_at < now() - interval '10 minutes' \
+         ORDER BY period_start, kind",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let closed: Option<Date> = sqlx::query_scalar("SELECT books_closed_until FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if returns.is_empty() && closed.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT action, details::text, created_at FROM audit_log WHERE company_id = $1 AND action IN \
+         ('filing.archived', 'filing.archive_failed', 'ledger.books_closed', 'ledger.books_reopened', \
+          'ledger.books_archived', 'ledger.archive_failed') ORDER BY id",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let trail: Vec<(&str, Value, OffsetDateTime)> =
+        rows.iter().map(|(a, d, at)| (a.as_str(), serde_json::from_str(d).unwrap_or_default(), *at)).collect();
+    let now = OffsetDateTime::now_utc();
+    let tried = |failed: &str, key: &str, value: &str, kind: Option<&str>| {
+        trail.iter().any(|(a, d, at)| {
+            *a == failed
+                && d[key] == value
+                && kind.is_none_or(|k| d["kind"] == k)
+                && now - *at < time::Duration::days(1)
+        })
+    };
+    let mut out = Vec::new();
+    let mut folders: Option<Vec<(String, Vec<String>)>> = None;
+    for r in &returns {
+        let kind: String = r.get("kind");
+        let period =
+            crate::filings::Period { start: r.get("period_start"), end: r.get("period_end"), due: r.get("due_date") };
+        let start = period.start.to_string();
+        let mine = |d: &Value| d["kind"] == kind.as_str() && d["period_start"] == start.as_str();
+        let notice = match trail.iter().rev().find(|(a, d, _)| *a == "filing.archived" && mine(d)) {
+            Some((_, d, _)) if d["incomplete"] == true => "archive_missing",
+            Some((_, d, _)) if d["differs"] == true => "archive_differs",
+            Some(_) => continue,
+            None => {
+                if folders.is_none() {
+                    folders = Some(crate::files::archive_contents(st, ctx).await?);
+                }
+                let title = return_title(&kind, &period);
+                if folders.iter().flatten().any(|(name, files)| *name == title && complete(files)) {
+                    continue;
+                }
+                let due = !tried("filing.archive_failed", "period_start", &start, Some(&kind));
+                out.push(Gap { kind, period, notice: "archive_missing", due, told: true });
+                continue;
+            }
+        };
+        out.push(Gap { kind, period, notice, due: false, told: true });
+    }
+    let Some(closed) = closed else { return Ok(out) };
+    let day = |v: &Value| v.as_str().and_then(crate::validate::parse_date);
+    let mut closings: Vec<(Date, Date, OffsetDateTime)> = Vec::new();
+    for (_, d, at) in trail.iter().filter(|(a, ..)| *a == "ledger.books_closed") {
+        let Some(until) = day(&d["until"]).filter(|u| *u <= closed) else { continue };
+        closings.retain(|c| c.1 != until);
+        closings.push((crate::closing::closed_from(day(&d["from"]), until), until, *at));
+    }
+    let reopened = trail.iter().any(|(a, d, _)| *a == "ledger.books_reopened" && day(&d["until"]) == Some(closed));
+    if !reopened && !closings.iter().any(|c| c.1 == closed) {
+        // Closed before closings were in the trail, or restored.
+        let ending = format!("– {closed}");
+        if folders.is_none() {
+            folders = Some(crate::files::archive_contents(st, ctx).await?);
+        }
+        let kept = |(name, files): &(String, Vec<String>)| {
+            name.starts_with("Books closed ") && name.ends_with(&ending) && complete(files)
+        };
+        if !folders.iter().flatten().any(kept) {
+            let before = closings.iter().map(|c| c.1).max();
+            closings.push((crate::closing::closed_from(before, closed), closed, OffsetDateTime::UNIX_EPOCH));
+        }
+    }
+    for (from, until, at) in closings {
+        let end = until.to_string();
+        // An hour before too: closing in the settings wrote its own entry once the files were kept.
+        let archived = trail.iter().any(|(a, d, x)| {
+            *a == "ledger.books_archived" && d["until"] == end.as_str() && *x > at - time::Duration::hours(1)
+        });
+        if archived || now - at < time::Duration::minutes(10) {
+            continue;
+        }
+        let due = !tried("ledger.archive_failed", "until", &end, None);
+        let period = crate::filings::Period { start: from, end: until, due: until };
+        let told = !due || at != OffsetDateTime::UNIX_EPOCH;
+        out.push(Gap { kind: "books".into(), period, notice: "archive_missing", due, told });
+    }
+    Ok(out)
+}
+
+/// The audit trail is the last file an archive gets.
+fn complete(files: &[String]) -> bool {
+    files.iter().any(|n| n.starts_with("audit-trail-"))
+        && files.iter().any(|n| n.ends_with(".json") || n.ends_with(".seal"))
+}
+
+/// Archives one filed return or closing whose files are missing, the oldest first, per run: each once, and tried again
+/// after a day when it failed. Owners and admins, who archive by hand too.
+// shortcut: one per run, so a long history fills in over as many visits; more per run if that ever is too slow.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < crate::company::Role::Admin || !ctx.reaches(crate::access::Area::Tax, true) {
+        return Ok(json!({}));
+    }
+    let work = async {
+        let Some(gap) = gaps(st, ctx).await?.into_iter().find(|g| g.due) else { return Ok(json!({ "archived": 0 })) };
+        let (start, end) = (gap.period.start.to_string(), gap.period.end.to_string());
+        let books = gap.kind == "books";
+        let done = if books {
+            archive_books(st, ctx, gap.period.start, gap.period.end).await
+        } else {
+            archive_return(st, ctx, &gap.kind, gap.period, true).await
+        };
+        if let Err(e) = done {
+            tracing::warn!("tax archive of {} {start} – {end} not written: {e:?}", gap.kind);
+            if books {
+                ctx.audit(&st.db, "ledger.archive_failed", json!({ "until": end })).await;
+            } else {
+                ctx.audit(&st.db, "filing.archive_failed", json!({ "kind": gap.kind, "period_start": start })).await;
+            }
+            return Ok(json!({ "archived": 0, "failed": 1 }));
+        }
+        Ok(json!({ "archived": 1 }))
+    };
+    let busy = || Ok(json!({ "skipped": "busy" }));
+    crate::with_lease(&st.db, &format!("tax-archive:{}", ctx.id), work).await?.unwrap_or_else(busy)
+}
+
+/// A filed return or closed books without (all) their files, or archived late from books that give other figures.
+pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    let gaps = gaps(st, ctx).await?;
+    let one = |g: &Gap| {
+        json!({ "code": g.notice, "kind": g.kind, "date": g.period.end.to_string(), "tone": "warn",
+                "key": format!("{}:{}:{}", g.notice, g.kind, g.period.end),
+                "href": format!("/c/{}/tax?tab=archive", ctx.id) })
+    };
+    Ok(gaps.iter().filter(|g| g.told).map(one).collect())
 }
 
 fn details(doc: &Value) -> Vec<(&'static str, String)> {

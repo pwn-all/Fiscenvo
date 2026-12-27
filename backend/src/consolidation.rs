@@ -89,7 +89,7 @@ async fn load_groups(st: &AppState, auth: &Auth) -> AppResult<Vec<(Uuid, GroupDa
     // A Tax Group defined before its members kept it moves to them now (the server holds neither key). One the user can no
     // longer write to every member stays where it is until then.
     for (id, g) in out.iter().filter(|(id, g)| g.tax_group.is_some() && !groups.contains(id)) {
-        if let Err(e) = update_locked(st, auth, *id, &version(g), |_| Ok(())).await {
+        if let Err(e) = update_locked(st, auth, *id, &version(g), None, |_| Ok(())).await {
             tracing::warn!("tax group {id} not moved to its members: {e:?}");
         }
     }
@@ -364,12 +364,14 @@ async fn save(
 
 /// Changes the stored group under its row lock, only while it is the version `read` that the change was worked out from
 /// (`version`): two requests never both act on the state the other replaces (a Tax Group return marked filed twice, a
-/// filing dropped by a stale copy, a return marked filed while the group's dates change).
+/// filing dropped by a stale copy, a return marked filed while the group's dates change). `trail`: the audit entry of
+/// each member it concerns, in the same transaction.
 pub(crate) async fn update_locked<T>(
     st: &AppState,
     auth: &Auth,
     id: Uuid,
     read: &str,
+    trail: Trail<'_>,
     change: impl FnOnce(&mut GroupData) -> AppResult<T>,
 ) -> AppResult<(GroupData, T)> {
     let mut tx = st.db.begin().await?;
@@ -379,9 +381,18 @@ pub(crate) async fn update_locked<T>(
     }
     let out = change(&mut g)?;
     save(&mut tx, st, auth, id, &g, &kept).await?;
+    if let Some((mut members, action, details)) = trail {
+        members.sort_by_key(|c| c.id); // one order for every group's entries
+        for c in members {
+            c.audit_tx(&mut tx, action, details.clone()).await?;
+        }
+    }
     tx.commit().await?;
     Ok((g, out))
 }
+
+/// The members an entry is for, its action and details (`update_locked`).
+pub(crate) type Trail<'a> = Option<(Vec<&'a CompanyCtx>, &'a str, Value)>;
 
 async fn list(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Value>>> {
     session_only(&auth)?;
@@ -433,7 +444,7 @@ async fn update(
     };
     // Written only over the group as read: the validated definition must not overwrite an election or filing saved
     // meanwhile.
-    let (g, ()) = update_locked(&st, &auth, id, &read, |cur| {
+    let (g, ()) = update_locked(&st, &auth, id, &read, None, |cur| {
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
             tax_group::keep_left(&mut tg, &cur.companies, &g.companies);

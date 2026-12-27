@@ -94,24 +94,21 @@ fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
 /// Trashes a record in the company transaction: a deletion checked against the books' close date cannot land
 /// after the books were closed over it (`CompanyCtx::begin`).
 pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
-    move_in(st, ctx, kind, id, ctx.begin(&st.db).await?).await
+    let mut tx = ctx.begin(&st.db).await?;
+    move_in(&mut tx, ctx, kind, id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
-/// Keep a caller's row lock through deletion and audit only after the commit.
-pub(crate) async fn move_in(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    kind: &str,
-    id: Uuid,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-) -> AppResult<()> {
+/// `move_to_trash` in the caller's transaction (its row lock held through the deletion).
+pub(crate) async fn move_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
     // The hierarchy lock first, as every change to the folder tree takes it before any file or folder row.
     if matches!(kind, "file" | "folder") {
-        crate::files::check_trash(&mut tx, ctx, kind, id).await?;
+        crate::files::check_trash(&mut *tx, ctx, kind, id).await?;
     }
     if kind == "file" {
-        crate::excise::index_declarations(&mut tx, ctx).await?;
+        crate::excise::index_declarations(&mut *tx, ctx).await?;
     }
     // A folder is locked before its emptiness is checked (the statement below, with a snapshot taken after the lock):
     // what is being put in it holds it (`files::hold_folder`), so it is either committed and seen, or refused.
@@ -132,13 +129,13 @@ pub(crate) async fn move_in(
         return Err(AppError::not_found());
     }
     if kind == "expense" {
-        crate::vat_records::ensure_margin_source_kept(&mut tx, ctx, id).await?;
-        crate::ledger::ensure_not_sold_id(&mut tx, ctx, id).await?;
+        crate::vat_records::ensure_margin_source_kept(&mut *tx, ctx, id).await?;
+        crate::ledger::ensure_not_sold_id(&mut *tx, ctx, id).await?;
     }
     // After its row is locked by the update: a virtual account being opened for it either committed first and is
     // seen here, or waits and finds it deleted.
     if kind == "customer" {
-        crate::virtual_accounts::ensure_none_live(&mut tx, ctx, id).await?;
+        crate::virtual_accounts::ensure_none_live(&mut *tx, ctx, id).await?;
     }
     if kind == "file" {
         // The UPDATE above holds this row against a concurrent receipt (Declaration::retain).
@@ -163,9 +160,7 @@ pub(crate) async fn move_in(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
-    ctx.audit(&st.db, &format!("{kind}.trashed"), json!({ "id": id })).await;
-    Ok(())
+    ctx.audit_tx(tx, &format!("{kind}.trashed"), json!({ "id": id })).await
 }
 
 pub fn routes() -> Router<AppState> {
@@ -353,8 +348,8 @@ pub async fn restore(
         let customer: CustomerData = open_doc(&ctx.dek, "customers", id, &data)?;
         crate::sanctions::screen_customers(&mut tx, &ctx, &[(id, &customer)]).await?;
     }
+    ctx.audit_tx(&mut tx, &format!("{kind}.restored"), json!({ "id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, &format!("{kind}.restored"), json!({ "id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

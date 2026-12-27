@@ -2355,7 +2355,8 @@ filing before the period locks. When it reports the return rejected, reopen the 
   file separately. If you close more than five years at once, the folder holds consecutive FTA Audit Files and
   their seals covering all the newly closed days. After an upgrade, check the access and retention of any older
   unmarked archive in Files. Choose **Archive again** on a filed return to add a protected copy to the managed
-  archive.
+  archive. If the files of a filed return or of closed books could not be saved, a notice names the period; they are
+  saved when an owner or admin next opens the company.
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA

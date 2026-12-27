@@ -937,8 +937,8 @@ async fn approve(
             .await?;
         expenses.push(e);
     }
+    ctx.audit_tx(&mut tx, "claim.approved", json!({ "claim_id": id, "expenses": expenses.len() })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "claim.approved", json!({ "claim_id": id, "expenses": expenses.len() })).await;
     for e in &expenses {
         expenses::inserted(&st, &ctx, e).await;
     }
@@ -958,8 +958,8 @@ async fn reject(
     c.status = "rejected".into();
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &c, "submitted").await?;
+    ctx.audit_tx(&mut tx, "claim.rejected", json!({ "claim_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "claim.rejected", json!({ "claim_id": id })).await;
     notify_decided(&st, &ctx, &c, false, comment.as_deref()).await;
     reply(&st, &ctx, id).await
 }
@@ -1053,8 +1053,8 @@ async fn put_payroll(
     crate::payroll::change_reimbursement(&mut tx, &ctx, c.payroll_run_id, target).await?;
     (c.payroll_run_id, c.doc.employee_id) = target.unzip();
     save(&mut tx, &ctx, &c, "approved").await?;
+    ctx.audit_tx(&mut tx, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "claim.payroll_set", json!({ "claim_id": id, "run_id": c.payroll_run_id })).await;
     reply(&st, &ctx, id).await
 }
 
@@ -1088,6 +1088,17 @@ pub(crate) async fn open_for_bank(
             (c.id, c.claimant_name.clone().unwrap_or_default(), c.number.clone(), c.total(), day)
         })
         .collect())
+}
+
+/// Which of these claims are approved and not reimbursed.
+pub(crate) async fn owed(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM expense_claims WHERE company_id = $1 AND id = ANY($2) AND status = 'approved'",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?)
 }
 
 /// Marks approved claims reimbursed (`paid`), or with `None` approved again (only those `source`
@@ -1151,9 +1162,9 @@ async fn settle(
 }
 
 /// Bank `line` reimbursed these claims out of the bank account with ledger code `account`, or (with
-/// `None`) its match was undone.
+/// `None`) its match was undone, in the transaction that saves the line.
 pub(crate) async fn settle_bank(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     ids: &[Uuid],
     line: Uuid,
@@ -1165,12 +1176,9 @@ pub(crate) async fn settle_bank(
         account: account.into(),
         source_id: line,
     });
-    let mut tx = ctx.begin(&st.db).await?;
-    settle(&mut tx, ctx, ids, paid.as_ref(), line).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "claim.reimbursed", json!({ "claims": ids.len(), "via": "bank", "undone": paid.is_none() }))
-        .await;
-    Ok(())
+    settle(&mut *tx, ctx, ids, paid.as_ref(), line).await?;
+    let details = json!({ "claims": ids.len(), "via": "bank", "undone": paid.is_none() });
+    ctx.audit_tx(tx, "claim.reimbursed", details).await
 }
 
 /// A payroll run was paid on `date` from `account`: the claims paid with it are reimbursed too.

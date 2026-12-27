@@ -939,18 +939,22 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // Nothing found and nothing to note (e.g. the provider could not be read): no write, so opening the
     // invoice during an outage does not keep bumping its revision under other writers.
     if stale.is_some() || (s.doc.online_payment.clone(), s.doc.payments.len()) != before {
-        invoices::save(st, ctx, s).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        invoices::save_in(&mut tx, ctx, &mut [&mut *s]).await?;
+        if !added.is_empty() {
+            let details = json!({ "invoice_id": s.id, "count": added.len() });
+            ctx.audit_tx(&mut tx, "payments.online_recorded", details).await?;
+            invoices::queue_payments(st, &mut tx, ctx, s, &added, was_paid).await?;
+            if overpaid(s) > Decimal::ZERO {
+                // Money Stripe took beyond the total (a link paid after a manual payment): recorded, as it is in
+                // the bank, and left as a credit on the customer to refund (owners and admins are emailed).
+                ctx.audit_tx(&mut tx, "payments.overpaid", json!({ "invoice_id": s.id })).await?;
+            }
+        }
+        tx.commit().await?;
+        invoices::touch_portals(st, ctx, &[&mut *s]).await;
     }
     switch_off(st, ctx, stale).await;
-    if !added.is_empty() {
-        ctx.audit(&st.db, "payments.online_recorded", json!({ "invoice_id": s.id, "count": added.len() })).await;
-        invoices::emit_payments(st, ctx, s, &added, was_paid).await;
-        if overpaid(s) > Decimal::ZERO {
-            // Money Stripe took beyond the total (a link paid after a manual payment): recorded, as it is in
-            // the bank, and left as a credit on the customer to refund (owners and admins are emailed).
-            ctx.audit(&st.db, "payments.overpaid", json!({ "invoice_id": s.id })).await;
-        }
-    }
     if !gone.is_empty() {
         // Provider link ids are identifiers, not amounts or names: they let an accountant reconcile them.
         let links: Vec<&String> = gone.iter().map(|(_, l)| l).collect();
@@ -1342,13 +1346,10 @@ async fn start_refund(
     inv.doc.online_refunds.push(r.clone());
     // Stored before the provider is asked: no refund the books do not know of. The credit note is written
     // too, so a refund recorded on it by hand meanwhile fails instead of going past its credit.
-    match cn.as_mut() {
-        Some(c) => invoices::save_all(st, ctx, &mut [&mut inv, c]).await?,
-        None => invoices::save(st, ctx, &mut inv).await?,
-    }
     let ids = json!({ "credit_note_id": cn_id, "invoice_id": inv_id, "payment_id": r.payment_id, "refund_id": id,
                       "provider": r.provider });
-    ctx.audit(&st.db, "payments.refund_started", ids).await;
+    let mut docs: Vec<&mut Stored> = std::iter::once(&mut inv).chain(cn.as_mut()).collect();
+    invoices::save_with(st, ctx, &mut docs, "payments.refund_started", ids).await?;
     let reason = cn.as_ref().and_then(|c| c.doc.input.credit_note.as_ref()).and_then(|c| c.reason.clone());
     match ask_refund(st, ctx, &currency, reason.as_deref(), &mut r, false).await {
         Ok(_) => store_refund(st, ctx, inv_id, &r, None).await,
@@ -1492,7 +1493,7 @@ async fn store_refund(
         };
         inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), rate, ..r.clone() };
         let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
-        let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
+        let mut note = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
             inv.doc.online_refunds[i].recorded = Some(pid);
             let mut cn = invoices::load(st, ctx, cn_id).await?;
@@ -1514,29 +1515,38 @@ async fn store_refund(
                 voucher: None,
                 voucher_balance: None,
             });
-            invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
+            ids["payment_id"] = json!(pid);
+            Some((pid, cn))
         } else {
             if r.status == "refunded" {
                 // An overpayment refunded: booked on the invoice itself (ledger: receivables / bank).
                 inv.doc.online_refunds[i].date = Some(date.clone());
             }
-            invoices::save(st, ctx, &mut inv).await.map(|_| None)
+            None
         };
+        let saved: AppResult<()> = async {
+            let mut tx = ctx.begin(&st.db).await?;
+            let mut docs: Vec<&mut Stored> = std::iter::once(&mut inv).chain(note.as_mut().map(|(_, cn)| cn)).collect();
+            invoices::save_in(&mut tx, ctx, &mut docs).await?;
+            match r.status.as_str() {
+                "refunded" => ctx.audit_tx(&mut tx, "payments.refund_recorded", ids).await?,
+                "failed" => ctx.audit_tx(&mut tx, "payments.refund_failed", ids).await?,
+                _ => {}
+            }
+            if let Some((pid, cn)) = &note {
+                invoices::queue_payments(st, &mut tx, ctx, cn, &[*pid], false).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
         match saved {
             Err(AppError::Api { code: "invoice_changed", .. }) => continue,
             Err(e) => return Err(e),
-            Ok(cn) if r.status == "refunded" => {
-                if let Some((pid, _)) = &cn {
-                    ids["payment_id"] = json!(pid);
-                }
-                ctx.audit(&st.db, "payments.refund_recorded", ids).await;
-                if let Some((pid, cn)) = cn {
-                    invoices::emit_payments(st, ctx, &cn, &[pid], false).await;
-                }
-            }
-            Ok(_) if r.status == "failed" => ctx.audit(&st.db, "payments.refund_failed", ids).await,
-            Ok(_) => {}
+            Ok(()) => {}
         }
+        let docs: Vec<&mut Stored> = std::iter::once(&mut inv).chain(note.as_mut().map(|(_, cn)| cn)).collect();
+        invoices::touch_portals(st, ctx, &docs).await;
         return Ok(());
     }
     Err(AppError::conflict("invoice_changed", "The invoice changed meanwhile; the refund is checked again shortly"))

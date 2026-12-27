@@ -1017,6 +1017,17 @@ pub(crate) async fn archive_bank_file(
     Ok(id)
 }
 
+/// The tax archive's folders by name, each with the names of its files, whoever asks: what `return_file` keeps complete.
+pub(crate) async fn archive_contents(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(String, Vec<String>)>> {
+    let tree = Tree::load(st, ctx, false).await?;
+    let root = tree.0.values().find(|f| f.parent_id.is_none() && f.data.managed_archive && f.data.name == ARCHIVE);
+    let Some(root) = root.map(|f| f.id) else { return Ok(Vec::new()) };
+    let files = load_all(st, ctx).await?;
+    let folders = tree.0.values().filter(|f| f.parent_id == Some(root) && f.data.managed_archive);
+    let inside = |id: Uuid| files.iter().filter(|f| f.folder_id == Some(id)).map(|f| f.data.name.clone()).collect();
+    Ok(folders.map(|f| (f.data.name.clone(), inside(f.id))).collect())
+}
+
 /// The archive's periods and their files (Tax → Archive), newest folder first; `null` before anything was archived.
 pub(crate) async fn archive_listing(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let tree = Tree::load(st, ctx, false).await?;

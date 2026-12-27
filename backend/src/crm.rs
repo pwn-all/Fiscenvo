@@ -283,6 +283,7 @@ async fn save_edit(st: &AppState, ctx: &CompanyCtx, loaded: &Deal, data: &mut De
         (data.quote_ids, data.invoice_ids) = (current.quote_ids, current.invoice_ids);
     }
     save_deal_in(&mut tx, ctx, loaded.id, data, version).await?;
+    deal_aml(st, Some(&mut tx), ctx, loaded.id, data).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -644,7 +645,7 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
     apply_deal(st, ctx, &s, &mut d, req).await?;
     crate::custom_fields::check(st, ctx, "deal", None, &mut d.custom_fields).await?;
     let id = Uuid::now_v7();
-    deal_aml(st, ctx, id, &d, true).await?;
+    deal_aml(st, None, ctx, id, &d).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
@@ -652,8 +653,8 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
         .bind(seal_doc(&ctx.dek, "crm_deals", id, &d))
         .execute(&mut *tx)
         .await?;
+    deal_aml(st, Some(&mut tx), ctx, id, &d).await?;
     tx.commit().await?;
-    deal_aml(st, ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
     crate::rules::emit(st, ctx.id, "deal", id, "created", &[], &[]).await;
     one_deal(st, ctx, id).await
@@ -697,9 +698,8 @@ async fn update_deal(
     let stage = d.stage.clone();
     apply_deal(&st, &ctx, &s, &mut d, req).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "deal", Some(id), &mut d.custom_fields).await?;
-    deal_aml(&st, &ctx, id, &d, true).await?;
+    deal_aml(&st, None, &ctx, id, &d).await?;
     save_edit(&st, &ctx, &deal, &mut d).await?;
-    deal_aml(&st, &ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
     crate::rules::emit(&st, ctx.id, "deal", id, "updated", &changed, &[]).await;
     if d.stage != stage {
@@ -1155,8 +1155,14 @@ pub async fn ensure_task(
     Ok(id)
 }
 
-/// A broker property deal's cash or virtual-asset portion, checked before the save and recorded after it.
-async fn deal_aml(st: &AppState, ctx: &CompanyCtx, id: Uuid, d: &DealData, before: bool) -> AppResult<()> {
+/// A broker property deal's cash or virtual-asset portion: checked before the save (`None`), recorded in its `tx`.
+async fn deal_aml(
+    st: &AppState,
+    mut tx: Option<&mut sqlx::PgConnection>,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    d: &DealData,
+) -> AppResult<()> {
     let on = crate::invoices::today();
     for (kind, method, amount) in
         [("deal_cash", "cash", d.property_cash), ("deal_va", "virtual_asset", d.property_virtual_asset)]
@@ -1172,10 +1178,9 @@ async fn deal_aml(st: &AppState, ctx: &CompanyCtx, id: Uuid, d: &DealData, befor
             entity: false,
             foreign: false,
         };
-        if before {
-            crate::aml::before_save(st, ctx, &ev).await?;
-        } else {
-            crate::aml::after_save(st, ctx, &ev).await?;
+        match &mut tx {
+            None => crate::aml::before_save(st, ctx, &ev).await?,
+            Some(tx) => crate::aml::after_save(st, tx, ctx, &ev).await?,
         }
     }
     Ok(())

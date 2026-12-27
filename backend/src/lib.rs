@@ -460,6 +460,8 @@ fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::respons
 /// With several instances one of them runs each round (a lease); the others skip it.
 pub async fn housekeeping(st: AppState) {
     loop {
+        // Each instance its own disk, so not under the lease.
+        let _ = tokio::task::spawn_blocking(|| backup::sweep_scratch(&std::env::temp_dir())).await;
         match with_lease(&st.db, "housekeeping", housekeeping_round(&st)).await {
             Ok(Some(())) => {}
             Ok(None) => tracing::debug!("housekeeping runs on another instance"),
@@ -654,6 +656,80 @@ mod tests {
                         text[..at].lines().count()
                     );
                 }
+            }
+        }
+    }
+
+    /// No posting stands without its trail (FTA Requirements Document 3.2.3): what posts or changes a posting writes its
+    /// audit entry with `audit_tx`, in the transaction of the change. Every action under these names does, but for the
+    /// ones listed: they read, send, prepare a draft or change a setting that posts nothing by itself. Entries whose
+    /// action is worked out are listed by their file.
+    #[test]
+    fn postings_are_audited_in_their_transaction() {
+        const POSTING: &str = "invoice. expense. bank. cheque. claim. ledger. payroll. payment_batch. payments. \
+            stock. stock_assembly. stock_landed_cost. stock_transfer. stock_count. item. delivery_note. \
+            purchase_order. pos. facility. filing. disclosure. tax_group. ct. opening_items. marketplace. \
+            migration.completed data.imported document.converted inbound.converted excise. tax_account.";
+        const OTHERS: &str = "invoice.draft_created invoice.draft_updated invoice.reminders_paused invoice.reissued \
+            invoice.bad_debt_notice expense.margin_invoice_printed bank.rule_created bank.rule_updated \
+            bank.rule_deleted bank.cash_counted cheque.reminder cheque.printed claim.created claim.deleted \
+            claim.submitted ledger.close_checklist_updated ledger.class_created ledger.account_classified \
+            ledger.books_archived ledger.archive_failed payroll.run_created payroll.settings_updated \
+            payroll.employee_created payroll.employee_updated payroll.employee_deleted payroll.attendance_applied \
+            payroll.sif_created payroll.pension_exported payroll.scheme_exported payroll.bank_settings_updated \
+            payroll.ministry_checked payroll.bank_file_status payroll.bank_file_sent payroll.import_presets_saved \
+            payroll.payslip_downloaded payroll.payslips_sent payroll.settlement_statement payroll.due_reminder \
+            payment_batch.exported payment_batch.remittance_emailed payment_batch.settings_changed \
+            payment_batch.iban_warnings_confirmed payment_batch.bank_sent payments.settings_updated \
+            payments.link_created payments.link_deactivated payments.link_unreadable payments.overpayment_skipped \
+            payments.misdated_skipped payments.currency_mismatch_skipped payments.refund_resolved \
+            payments.session_created stock.location_created stock.location_updated stock.reorder_ordered \
+            stock.valuation_exported stock.expiry_exported stock.history_exported stock_transfer.created \
+            stock_count.created stock_count.exported delivery_note.created delivery_note.updated \
+            delivery_note.proof_recorded purchase_order.created purchase_order.updated purchase_order.deleted \
+            purchase_order.cancelled purchase_order.marked_sent purchase_order.email pos.settings_updated pos.sale \
+            pos.refund filing.review_requested filing.checklist filing.exported filing.template_filled \
+            filing.archived filing.archive_failed disclosure.exported tax_group.computed excise.stamps_exported";
+        // `action` or an event name chosen in the code: attendance, settings, plugins, people, statements, webhooks, and
+        // a direct debit's status beside the payment it recorded.
+        const CHOSEN: [&str; 11] = [
+            "ai.rs",
+            "attendance.rs",
+            "auth.rs",
+            "company.rs",
+            "dimensions.rs",
+            "direct_debits.rs",
+            "lib.rs",
+            "people.rs",
+            "mod.rs",
+            "statements.rs",
+            "webhooks.rs",
+        ];
+        let others: Vec<&str> = OTHERS.split_whitespace().collect();
+        let mut files = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let (name, text) = (p.file_name().unwrap().to_str().unwrap(), std::fs::read_to_string(&p).unwrap());
+            for call in [".audit(", "crate::audit("].iter().flat_map(|c| text.split(c).skip(1)) {
+                let args = call.split(".await").next().unwrap();
+                let action = args.split('"').nth(1).filter(|a| {
+                    a.contains('.') && a.bytes().all(|b| matches!(b, b'a'..=b'z' | b'_' | b'.' | b'{' | b'}'))
+                });
+                let Some(action) = action else {
+                    assert!(CHOSEN.contains(&name), "{}: an audit entry whose action cannot be read here", p.display());
+                    continue;
+                };
+                assert!(
+                    others.contains(&action) || !POSTING.split_whitespace().any(|x| action.starts_with(x)),
+                    "{}: {action} posts, so it is written with `audit_tx` before the commit",
+                    p.display()
+                );
             }
         }
     }

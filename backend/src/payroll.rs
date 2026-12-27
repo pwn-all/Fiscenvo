@@ -1864,12 +1864,13 @@ async fn approve_run(
     if let Some(s) = &run.data.settlement {
         settlement::end_employment(&mut tx, ctx, s).await?;
     }
-    tx.commit().await?;
-    ctx.audit(&st.db, "payroll.run_approved", json!({ "run_id": id, "month": month_key(run.month), "kind": run.kind }))
-        .await;
+    let details = json!({ "run_id": id, "month": month_key(run.month), "kind": run.kind });
+    ctx.audit_tx(&mut tx, "payroll.run_approved", details).await?;
     if let Some(o) = &run.data.minimum_wage_override {
-        ctx.audit(&st.db, "payroll.minimum_wage_override", json!({ "run_id": id, "employees": o.employees })).await;
+        let details = json!({ "run_id": id, "employees": o.employees });
+        ctx.audit_tx(&mut tx, "payroll.minimum_wage_override", details).await?;
     }
+    tx.commit().await?;
     Ok(run)
 }
 
@@ -2916,8 +2917,8 @@ async fn update_run(
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
     run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    ctx.audit_tx(&mut tx, "payroll.run_updated", json!({ "run_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
     Ok(Json(run_json(&st, &ctx, &run).await?))
 }
 
@@ -2932,15 +2933,17 @@ async fn delete_run(
         return Err(AppError::conflict("not_draft", "Only a draft run can be deleted"));
     }
     // Approved or paid since it was read: its salaries are booked, so it stays.
+    let mut tx = ctx.begin(&st.db).await?;
     let deleted = sqlx::query("DELETE FROM payroll_runs WHERE id = $1 AND company_id = $2 AND status = 'draft'")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if deleted.rows_affected() == 0 {
         return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
     }
-    ctx.audit(&st.db, "payroll.run_deleted", json!({ "run_id": id })).await;
+    ctx.audit_tx(&mut tx, "payroll.run_deleted", json!({ "run_id": id })).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3101,8 +3104,8 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
     let mut tx = ctx.begin(&st.db).await?;
     run.updated_at = save_run_in(&mut tx, ctx, &run, "approved").await?;
     let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
+    ctx.audit_tx(&mut tx, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
     Ok(Json(run_json(st, ctx, &run).await?))
 }
 
@@ -3253,28 +3256,11 @@ async fn get_scheme(
 /// A bank line paid the run (`Some((date, account))`) or that match was undone (`None`), from the bank module's
 /// `payroll_run` match: an approved run becomes paid on the line's date from its account.
 /// A match moves only the salary payment. Claims outside the SIF have separate bank debits.
-/// The undo puts back what the match changed. Both dates must be open.
+/// The undo puts back what the match changed. Both dates must be open. In the transaction that saves the line; a match
+/// holds the run's lease (`bank::lease`): never paid while its salary file is being sent to the bank or asked about.
 pub(crate) async fn settle_bank(
     st: &AppState,
-    ctx: &CompanyCtx,
-    id: Uuid,
-    line: Uuid,
-    paid: Option<(Date, &str)>,
-) -> AppResult<()> {
-    // Never paid while its salary file is being sent to the bank or asked about (`bank::lease`).
-    let lease = match paid {
-        Some(_) => Some(bank::lease(st, id).await?),
-        None => None,
-    };
-    let res = settle_bank_held(st, ctx, id, line, paid).await;
-    if let Some(lease) = lease {
-        lease.release().await; // on errors too
-    }
-    res
-}
-
-async fn settle_bank_held(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     line: Uuid,
@@ -3286,12 +3272,14 @@ async fn settle_bank_held(
     let mut dates: Vec<Date> = run.data.paid_on.as_deref().and_then(v::parse_date).into_iter().collect();
     match paid {
         Some((date, account)) => {
+            // Named by this very line, which did not know it (a match cut off in between): this one completes it.
+            let named = run.data.bank.take_if(|b| b.line == line);
             if !["approved", "paid"].contains(&from.as_str()) || run.data.bank.is_some() {
                 return Err(AppError::field("links", "run_not_payable"));
             }
             loans::check_payment(st, ctx, &run, date).await?;
             let before = run.data.paid_on.clone().zip(run.data.paid_from.clone());
-            run.data.bank = Some(BankPayment { line, before, salary_only: true });
+            run.data.bank = named.or(Some(BankPayment { line, before, salary_only: true }));
             run.status = "paid".into();
             run.data.paid_on = Some(date.to_string());
             run.data.paid_from = Some(account.to_string());
@@ -3324,18 +3312,30 @@ async fn settle_bank_held(
         return Err(AppError::conflict("salary_returned", "The salary cannot be paid after its return"));
     }
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    save_run_in(&mut tx, ctx, &run, &from).await?;
+    save_run_in(&mut *tx, ctx, &run, &from).await?;
     if undo_legacy_claims {
-        crate::claims::unsettle_run(&mut tx, ctx, id).await?;
+        crate::claims::unsettle_run(&mut *tx, ctx, id).await?;
         if let (Some(on), Some(account)) = (run.data.paid_on.as_deref().and_then(v::parse_date), &run.data.paid_from) {
-            crate::claims::settle_run(&mut tx, ctx, id, on, account).await?;
+            crate::claims::settle_run(&mut *tx, ctx, id, on, account).await?;
         }
     }
-    tx.commit().await?;
     let undone = paid.is_none();
-    ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone })).await;
-    Ok(())
+    ctx.audit_tx(tx, "payroll.run_paid", json!({ "run_id": id, "via": "bank", "undone": undone })).await
+}
+
+/// The bank lines payroll runs name: `(line, run, employee)`, the run's own payment (`None`) or a returned salary.
+/// `bank` compares them with what the lines know.
+pub(crate) async fn named_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid, Option<Uuid>)>> {
+    let runs = load_runs(st, ctx).await?;
+    // Returns before the payment they are of: that is the order they are undone in.
+    let returns = runs.iter().flat_map(|r| r.data.returns.iter().rev().map(|x| (x.line, r.id, Some(x.employee_id))));
+    let paid = runs.iter().filter_map(|r| Some((r.data.bank.as_ref()?.line, r.id, None)));
+    Ok(returns.chain(paid).collect())
+}
+
+/// The run's lease for a bank line's match (`bank::lease`).
+pub(crate) async fn hold(st: &AppState, run: Uuid) -> AppResult<crate::Lease> {
+    bank::lease(st, run).await
 }
 
 /// Replay the employee's signed movements by bank date, in match order within a day.
@@ -3358,9 +3358,10 @@ fn valid_returns(data: &RunData, employee: Uuid, net: Decimal, candidate: Option
 
 /// A bank line returned an employee's salary of a paid run (`amount` > 0, it is owed again) or paid it again
 /// (< 0), from the bank module's `payroll_return` match; `None` undoes it. What is paid again never exceeds what
-/// came back, nor what came back the employee's net pay.
+/// came back, nor what came back the employee's net pay. In the transaction that saves the line.
 pub(crate) async fn record_return(
     st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     employee: Uuid,
@@ -3382,6 +3383,8 @@ pub(crate) async fn record_return(
     let net = l.net();
     match entry {
         Some((date, account, amount)) => {
+            // Recorded by this very line, which did not know it (a match cut off in between): this one replaces it.
+            run.data.returns.retain(|x| x.line != line);
             if amount.is_zero() || !valid_returns(&run.data, employee, net, Some((date, amount))) {
                 return Err(AppError::field("links", "allocations_must_equal_amount"));
             }
@@ -3405,13 +3408,9 @@ pub(crate) async fn record_return(
             }
         }
     }
-    save_run(st, ctx, &run, "paid").await?;
-    ctx.audit(
-        &st.db,
-        "payroll.salary_returned",
-        json!({ "run_id": id, "employee_id": employee, "undone": entry.is_none() }),
-    )
-    .await;
+    save_run_in(&mut *tx, ctx, &run, "paid").await?;
+    let details = json!({ "run_id": id, "employee_id": employee, "undone": entry.is_none() });
+    ctx.audit_tx(tx, "payroll.salary_returned", details).await?;
     Ok(label)
 }
 

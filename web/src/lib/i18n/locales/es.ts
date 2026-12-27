@@ -12932,4 +12932,8 @@ export const es: Record<string, string> = {
   "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
   "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
   "mny.fx_kind.receipt": "Mercancías recibidas antes de su factura",
+  "notice.archive_missing": "Al archivo fiscal le faltan ficheros del periodo hasta el {date} (una declaración presentada o libros cerrados). Lo que falta se archiva cuando un propietario o administrador vuelva a abrir la empresa; en una declaración también puede usar «Archivar de nuevo».",
+  "notice_cta.archive_missing": "Abrir el archivo",
+  "notice.archive_differs": "La declaración del periodo hasta el {date} se archivó tarde, cuando los libros daban otras cifras. Sus ficheros muestran las cifras aprobadas; su fichero de auditoría, los libros tal como estaban entonces.",
+  "notice_cta.archive_differs": "Abrir el archivo",
 };

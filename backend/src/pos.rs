@@ -1208,8 +1208,8 @@ async fn open(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Ope
         }
         other => other?,
     };
+    ctx.audit_tx(&mut tx, "pos.session_opened", json!({ "session_id": id, "number": number })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "pos.session_opened", json!({ "session_id": id, "number": number })).await;
     let s = own_session(&st, &ctx).await?.ok_or_else(no_session)?;
     Ok((StatusCode::CREATED, Json(detail(&st, &ctx, &s).await?)).into_response())
 }
@@ -1247,8 +1247,8 @@ async fn cash(
     let at = rfc3339(OffsetDateTime::now_utc());
     s.data.moves.push(CashMove { kind: req.kind.clone(), amount: round2(req.amount), reason: req.reason, at });
     save_session(&mut tx, &ctx, &s, false).await?;
+    ctx.audit_tx(&mut tx, "pos.cash_moved", json!({ "session_id": id, "kind": req.kind })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "pos.cash_moved", json!({ "session_id": id, "kind": req.kind })).await;
     Ok(Json(detail(&st, &ctx, &s).await?))
 }
 
@@ -1366,12 +1366,12 @@ async fn close(
     }
     s.data.report = Some(r);
     save_session(&mut tx, &ctx, &s, true).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "pos.session_closed", json!({ "session_id": id, "number": s.number })).await;
+    ctx.audit_tx(&mut tx, "pos.session_closed", json!({ "session_id": id, "number": s.number })).await?;
     if let Some(reason) = overridden {
         let audit = json!({ "session_id": id, "operations": unrecorded, "reason": reason });
-        ctx.audit(&st.db, "pos.closed_with_unused_approvals", audit).await;
+        ctx.audit_tx(&mut tx, "pos.closed_with_unused_approvals", audit).await?;
     }
+    tx.commit().await?;
     let row = sqlx::query(session_sql!("WHERE s.id = $1 AND s.company_id = $2"))
         .bind(id)
         .bind(ctx.id)
@@ -1406,9 +1406,10 @@ async fn void(
     s.data.receipts = req.seq;
     s.data.voided.push(req.seq);
     save_session(&mut tx, &ctx, &s, false).await?;
-    tx.commit().await?;
     let number = receipt_number(&s.data.series, req.seq);
-    ctx.audit(&st.db, "pos.receipt_voided", json!({ "session_id": id, "number": number, "reason": req.reason })).await;
+    let details = json!({ "session_id": id, "number": number, "reason": req.reason });
+    ctx.audit_tx(&mut tx, "pos.receipt_voided", details).await?;
+    tx.commit().await?;
     Ok(Json(json!({ "number": number, "next_receipt": req.seq + 1 })))
 }
 
@@ -1865,7 +1866,37 @@ async fn replay(
         let number = sale.seq.map(|n| receipt_number(&session.data.series, n));
         issue(st, ctx, id, session.id, number.as_deref()).await?;
     }
+    // The first attempt may have stopped after the issue: its cash is recorded once whoever comes first.
+    let cash: Decimal = sale.tenders.iter().filter(|t| t.method == "cash").map(|t| t.amount).sum();
+    if refund_of.is_none() && cash > Decimal::ZERO {
+        let doc = invoices::load(st, ctx, id).await?.doc;
+        let walk_in = load_settings(st, ctx).await?.walk_in_customer_id;
+        record_cash(st, ctx, &cash_event(id, &doc.input, cash, walk_in)).await?;
+    }
     Ok(Some(receipt(st, ctx, id).await?))
+}
+
+/// The cash a sale took, for the AML thresholds (docs/COMPLIANCE.md "AML").
+fn cash_event(id: Uuid, input: &InvoiceInput, cash: Decimal, walk_in: Option<Uuid>) -> crate::aml::Event {
+    crate::aml::Event {
+        // The walk-in customer is everyone without a name: identified by nobody, linked to nobody.
+        contact_id: input.customer_id.filter(|c| Some(*c) != walk_in),
+        amount: round2(cash * input.exchange_rate.unwrap_or(Decimal::ONE)),
+        method: "cash".into(),
+        source_kind: "pos".into(),
+        source_id: id,
+        on: crate::validate::parse_date(&input.issue_date).unwrap_or_else(invoices::today),
+        entity: false,
+        foreign: false,
+    }
+}
+
+/// Records it once the sale is issued: a return filed or books closed since must not fail it.
+async fn record_cash(st: &AppState, ctx: &CompanyCtx, ev: &crate::aml::Event) -> AppResult<()> {
+    let mut tx = ctx.refreshed(&st.db).await?.begin(&st.db).await?;
+    crate::aml::after_save(st, &mut tx, ctx, ev).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The payments of a sale's (or refund's) tenders. From its switch date a card tender goes to the till's clearing
@@ -2201,17 +2232,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         return Ok(Json(done).into_response());
     }
     let cash: Decimal = tenders.iter().filter(|t| t.method == "cash").map(|t| t.amount).sum();
-    let cash_ev = crate::aml::Event {
-        // The walk-in customer is everyone without a name: identified by nobody, linked to nobody.
-        contact_id: Some(customer_id).filter(|c| Some(*c) != settings.walk_in_customer_id),
-        amount: crate::calc::round2(cash * rate.unwrap_or(Decimal::ONE)),
-        method: "cash".into(),
-        source_kind: "pos".into(),
-        source_id: id,
-        on: day,
-        entity: false,
-        foreign: false,
-    };
+    let cash_ev = cash_event(id, &input, cash, settings.walk_in_customer_id);
     if cash > Decimal::ZERO {
         crate::aml::before_save(&st, &ctx, &cash_ev).await?;
     }
@@ -2255,8 +2276,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     tx.commit().await?;
     issue(&st, &ctx, id, session.id, Some(&number)).await?;
     if cash > Decimal::ZERO {
-        crate::aml::after_save(&st, &ctx, &cash_ev).await?;
+        record_cash(&st, &ctx, &cash_ev).await?;
     }
+    // Beside `invoice.issued`, which the issue wrote with the posting.
     ctx.audit(&st.db, "pos.sale", json!({ "invoice_id": id, "session_id": session.id, "offline": sale.offline })).await;
     Ok((StatusCode::CREATED, Json(receipt(&st, &ctx, id).await?)).into_response())
 }

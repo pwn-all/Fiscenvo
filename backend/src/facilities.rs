@@ -1576,8 +1576,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<F
     let f = Stored { id: Uuid::now_v7(), kind: req.kind, data };
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &f, true).await?;
+    ctx.audit_tx(&mut tx, "facility.created", json!({ "facility_id": f.id, "kind": f.kind })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "facility.created", json!({ "facility_id": f.id, "kind": f.kind })).await;
     let all = load_all(&st, &ctx).await?;
     let out = json_of(&f, &Moved::default(), &all, &HashMap::new(), crate::filings::today());
     Ok((StatusCode::CREATED, Json(out)).into_response())
@@ -1624,8 +1624,8 @@ async fn update_held(
     let f = Stored { data, ..old };
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &f, false).await?;
+    ctx.audit_tx(&mut tx, "facility.updated", json!({ "facility_id": id })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "facility.updated", json!({ "facility_id": id })).await;
     let all = load_all(&st, &ctx).await?;
     let moved = moved(&st, &ctx).await?;
     Ok(Json(json_of(&f, moved.get(&id).unwrap_or(&Moved::default()), &all, &moved, crate::filings::today())))
@@ -1642,7 +1642,6 @@ async fn remove(
     let done = remove_held(&st, &ctx, id).await;
     lease.release().await;
     done?;
-    ctx.audit(&st.db, "facility.deleted", json!({ "facility_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1661,6 +1660,7 @@ async fn remove_held(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()>
         .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "facility.deleted", json!({ "facility_id": id })).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1871,11 +1871,12 @@ async fn add_event_held(
         margin_limits(&f, &m).map_err(|code| AppError::field("amount", code))?;
     }
     save(&mut tx, &ctx, &f, false).await?;
-    tx.commit().await?;
     if let Some((bill, pid)) = paid {
-        ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": bill, "payment_id": pid })).await;
+        let details = json!({ "expense_id": bill, "payment_id": pid });
+        ctx.audit_tx(&mut tx, "expense.payment_recorded", details).await?;
     }
-    ctx.audit(&st.db, "facility.event", json!({ "facility_id": id, "kind": req.kind })).await;
+    ctx.audit_tx(&mut tx, "facility.event", json!({ "facility_id": id, "kind": req.kind })).await?;
+    tx.commit().await?;
     one(State(st), ctx, Path((Uuid::nil(), id))).await
 }
 
@@ -1974,6 +1975,8 @@ async fn undo_event_held(
                 .await?;
         }
         save(&mut tx, &ctx, &f, false).await?;
+        let details = json!({ "facility_id": id, "kind": last.kind });
+        ctx.audit_tx(&mut tx, "facility.event_undone", details).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1982,7 +1985,6 @@ async fn undo_event_held(
         lease.release().await;
     }
     done?;
-    ctx.audit(&st.db, "facility.event_undone", json!({ "facility_id": id, "kind": last.kind })).await;
     one(State(st), ctx, Path((Uuid::nil(), id))).await
 }
 

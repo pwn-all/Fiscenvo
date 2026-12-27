@@ -390,9 +390,9 @@ async fn convert(
         )
         .await?;
     }
+    ctx.audit_tx(&mut tx, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await?;
     tx.commit().await?;
     expenses::inserted(&st, &ctx, &expense).await;
-    ctx.audit(&st.db, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await;
     Ok(Json(json!({ "document": out(&doc), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
