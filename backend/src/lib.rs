@@ -644,9 +644,9 @@ mod tests {
                 for (at, _) in text.match_indices(join) {
                     let start = text[..at].rfind("sqlx::query").unwrap_or(at);
                     let end = at + text[at..].find(".bind(").unwrap_or(text.len() - at);
-                    let query = &text[start..end];
+                    let (read, query) = (&text[start..at], &text[start..end]);
                     assert!(
-                        !query.contains("u.email") || query.contains("m.valid_until > now()"),
+                        !read.contains("u.email") || query.contains("m.valid_until > now()"),
                         "{}:{}: addresses of ended memberships",
                         p.display(),
                         text[..at].lines().count()
