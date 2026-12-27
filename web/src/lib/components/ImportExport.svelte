@@ -206,7 +206,7 @@
 			<ul class="errors small">
 				{#each r.errors.slice(0, 50) as e (`${e.section}:${e.row}`)}
 					<li>
-						{#if e.section && Object.keys(r.created).length > 1}{tc('io.kind', e.section)} · {/if}
+						{#if e.section && Object.keys(r.created).length > 1}{tc('io.kind', e.section)}{' · '}{/if}
 						<span class="strong">{t('io.line', { n: line(e.row) })}</span>
 						<bdi>{Object.entries(e.fields).map(([f, code]) => f === '_' ? tc('v', code) : `${tc('io.field', f.replace(/^address\./, ''))}: ${tc('v', code)}`).join(' · ')}</bdi>
 					</li>

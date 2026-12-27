@@ -215,7 +215,7 @@
 								<dt>{t('vr.percent')}</dt>
 								<dd>{form.percent}%</dd>
 								<dt>{t('vr.from')}</dt>
-								<dd>{date(form.from)}{#if form.until} – {date(form.until)}{/if}</dd>
+								<dd>{date(form.from)}{#if form.until}{' – '}{date(form.until)}{/if}</dd>
 							{/if}
 						{/if}
 						{#each yearEnds as y, i (i)}
@@ -225,12 +225,12 @@
 						{#if form.exempt === 'yes'}
 							{#each actualUse as a, i (i)}
 								<dt>{t('vr.au_title')}</dt>
-								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()} · {a.percent.trim()}%{/if}</dd>
+								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()}{' · '}{a.percent.trim()}%{/if}</dd>
 							{/each}
 						{/if}
 						{#each years as y, i (i)}
 							<dt>{t('vg.online')}</dt>
-							<dd>{date(y.exceeded_on)} · {money(decimalInput(y.taxable))}{#if y.qualifying} · {t('vg.qualifying')}{/if}</dd>
+							<dd>{date(y.exceeded_on)} · {money(decimalInput(y.taxable))}{#if y.qualifying}{' · '}{t('vg.qualifying')}{/if}</dd>
 						{/each}
 					</dl>
 				{/if}

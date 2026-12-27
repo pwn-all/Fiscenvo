@@ -149,7 +149,7 @@
 					{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.participation_income = lines.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
 				</div>
 				{#if result(i)}
-					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{#if result(i)!.exempt_portion}{money(result(i)!.exempt_portion)} · {/if}{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
+					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{#if result(i)!.exempt_portion}{money(result(i)!.exempt_portion)}{' · '}{/if}{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
 				{/if}
 			{/each}
 			{#if editable && held.length}
@@ -215,7 +215,7 @@
 		{#if ct.loss_transfers}
 			<ul class="small plain">
 				{#each ct.loss_transfers.lines as x, i (i)}
-					<li>{x.direction === 'in' ? t('ctx.lt_from', { name: x.name, amount: money(x.amount) }) : t('ctx.lt_to', { name: x.name, amount: money(x.amount) })}{#if x.trn} · <bdi>{x.trn}</bdi>{/if}</li>
+					<li>{x.direction === 'in' ? t('ctx.lt_from', { name: x.name, amount: money(x.amount) }) : t('ctx.lt_to', { name: x.name, amount: money(x.amount) })}{#if x.trn}{' · '}<bdi>{x.trn}</bdi>{/if}</li>
 				{/each}
 			</ul>
 		{/if}
@@ -260,7 +260,7 @@
 				<Field id="ftc-e-{i}" label={t('ctx.ftc_evidence')} bind:value={x.evidence as string} optional maxlength={200} readonly={!editable} />
 				{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.foreign_tax = sources.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
 			</div>
-			{#if credit(i)}<p class="small muted">{t('ctx.ftc_credit', { attributable: money(credit(i)!.attributable), credit: money(credit(i)!.credit) })}{#if credit(i)!.unused != null} · {t('ctx.ftc_unused', { amount: money(credit(i)!.unused!) })}{/if}</p>{/if}
+			{#if credit(i)}<p class="small muted">{t('ctx.ftc_credit', { attributable: money(credit(i)!.attributable), credit: money(credit(i)!.credit) })}{#if credit(i)!.unused != null}{' · '}{t('ctx.ftc_unused', { amount: money(credit(i)!.unused!) })}{/if}</p>{/if}
 		{/each}
 		{#if editable}
 			<div><button type="button" class="btn sm" onclick={() => (inputs.foreign_tax = [...sources, { country: '', income: '', tax_paid: '', evidence: '' }])}><Icon name="plus" size={16} />{t('ctx.ftc_add')}</button></div>

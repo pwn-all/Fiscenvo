@@ -68,11 +68,11 @@
 		<dt>{t('et.ebitda')}</dt><dd class="num">{exact(schedule.ebitda.amount)} <span class="muted">· {whole(schedule.ebitda)}</span></dd>
 		<dt>{t('et.audited')}</dt>
 		<dd>
-			{audit.audited === true ? t('common.yes') : audit.audited === false ? t('common.no') : '—'}{#if audit.audited && audit.opinion} · {tc('ctx.opinion', audit.opinion)}{/if}{#if audit.audited && audit.auditor} · <bdi>{audit.auditor}</bdi>{/if}
+			{audit.audited === true ? t('common.yes') : audit.audited === false ? t('common.no') : '—'}{#if audit.audited && audit.opinion}{' · '}{tc('ctx.opinion', audit.opinion)}{/if}{#if audit.audited && audit.auditor}{' · '}<bdi>{audit.auditor}</bdi>{/if}
 		</dd>
 	</dl>
 	{#if audit.required && audit.audited !== true}
-		<div class="alert warn">{t('et.audit_required')}{#if audit.reasons?.length} ({audit.reasons.map((r) => tc('et.why', r)).join(' · ')}){/if}</div>
+		<div class="alert warn">{t('et.audit_required')}{#if audit.reasons?.length}{' ('}{audit.reasons.map((r) => tc('et.why', r)).join(' · ')}){/if}</div>
 	{/if}
 
 	<h3>{t('et.summary')}</h3>

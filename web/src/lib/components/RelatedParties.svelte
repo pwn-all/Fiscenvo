@@ -232,7 +232,7 @@
 							<span class="row tags">
 								{#if p.related_party}<span class="badge accent">{t('rp.related_party')}</span>{/if}
 								{#if p.connected_person}<span class="badge info">{t('rp.connected_person')}</span>{/if}
-								<span class="small muted">{tc('rp.basis', p.basis)} · {p.country}{#if p.trn} · <bdi>{p.trn}</bdi>{/if}{#if p.related_parties?.length} · {t('ctx.rp_with', { names: p.related_parties.map(partyName).join(', ') })}{/if}</span>
+								<span class="small muted">{tc('rp.basis', p.basis)} · {p.country}{#if p.trn}{' · '}<bdi>{p.trn}</bdi>{/if}{#if p.related_parties?.length}{' · '}{t('ctx.rp_with', { names: p.related_parties.map(partyName).join(', ') })}{/if}</span>
 							</span>
 						</span>
 						{#if canWrite()}
@@ -386,7 +386,7 @@
 											{:else}
 												{tc('tp.type', x.type)}
 											{/if}
-											<span class="small muted block">{tc('tp.by', x.by)}{#if editable && x.by === 'document'} · <button class="linkish" onclick={() => classify({ tp: { [x.id!]: null } })}>{t('tp.reset')}</button>{/if}</span>
+											<span class="small muted block">{tc('tp.by', x.by)}{#if editable && x.by === 'document'}{' · '}<button class="linkish" onclick={() => classify({ tp: { [x.id!]: null } })}>{t('tp.reset')}</button>{/if}</span>
 										</td>
 									</tr>
 								{/each}
@@ -401,7 +401,7 @@
 					<ul class="list">
 						{#each docs.tp_manual as m, i (i)}
 							<li class="row between party">
-								<span class="grow">{partyName(m.party)} · {tc('tp.type', m.type)} · {m.income ? t('tp.direction.income') : t('tp.direction.expenditure')}{#if m.description} · {m.description}{/if}</span>
+								<span class="grow">{partyName(m.party)} · {tc('tp.type', m.type)} · {m.income ? t('tp.direction.income') : t('tp.direction.expenditure')}{#if m.description}{' · '}{m.description}{/if}</span>
 								<span class="num strong">{money(m.amount)}</span>
 								{#if editable}
 									<button class="btn ghost icon" aria-label={t('common.delete')} disabled={busy} onclick={() => classify({ tp_manual: docs!.tp_manual.filter((_, j) => j !== i) })}><Icon name="trash" size={18} /></button>

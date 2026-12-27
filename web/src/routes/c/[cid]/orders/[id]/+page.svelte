@@ -327,7 +327,7 @@
 								<li class="list-item stack tight">
 									<span class="strong">{order.lines[p.line]?.description}</span>
 									<span class="small muted">
-										{t('so.ordered')} {num(p.ordered)}{#if p.goods} · {t('so.delivered_col')} {num(p.delivered)}{/if} · {t('so.invoiced_col')} {num(p.invoiced)}{#if p.on_hand !== null} · {t('so.on_hand')} {num(p.on_hand)}{/if}
+										{t('so.ordered')} {num(p.ordered)}{#if p.goods}{' · '}{t('so.delivered_col')} {num(p.delivered)}{/if} · {t('so.invoiced_col')} {num(p.invoiced)}{#if p.on_hand !== null}{' · '}{t('so.on_hand')} {num(p.on_hand)}{/if}
 									</span>
 									<span class="row tight-row">
 										{#if !p.goods}<span class="badge">{t('so.service')}</span>{/if}

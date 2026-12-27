@@ -282,7 +282,7 @@
 									<span class="grow stack tight">
 										<span class="strong">{checked.ok ? t('aiset.key_ok', { model: checked.model ?? ai.model }) : tc('aiset.problem', checked.problem ?? 'error')}</span>
 										{#if checked.balance}
-											<span class="small">{t('aiset.balance', { amount: checked.balance.amount, currency: checked.balance.currency })}{#if balanceLow} · {t('aiset.balance_low')}{/if}</span>
+											<span class="small">{t('aiset.balance', { amount: checked.balance.amount, currency: checked.balance.currency })}{#if balanceLow}{' · '}{t('aiset.balance_low')}{/if}</span>
 										{/if}
 										{#if checked.problem === 'error' && checked.message}<span class="small msg" dir="auto">{checked.message}</span>{/if}
 									</span>

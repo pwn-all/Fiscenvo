@@ -118,7 +118,7 @@
 			<div class="row end"><button class="btn primary" type="submit" disabled={busy}>{t('aml.save')}</button></div>
 		</form>
 	{:else if settings}
-		<p class="card">{tc('aml.profile', settings.profile)}{#if settings.enabled_on} · <bdi>{date(settings.enabled_on)}</bdi>{/if}</p>
+		<p class="card">{tc('aml.profile', settings.profile)}{#if settings.enabled_on}{' · '}<bdi>{date(settings.enabled_on)}</bdi>{/if}</p>
 	{/if}
 
 	<section class="card stack">

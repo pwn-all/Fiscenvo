@@ -149,7 +149,7 @@
 				<p class="amount num">{money(facts.payment.amount, facts.payment.currency)}</p>
 				{#if facts.payment.date}
 					<p class="small muted">
-						{date(facts.payment.date)}{#if facts.payment.reference} · {t('jf.reference')} <span class="mono">{facts.payment.reference}</span>{/if}
+						{date(facts.payment.date)}{#if facts.payment.reference}{' · '}{t('jf.reference')} <span class="mono">{facts.payment.reference}</span>{/if}
 					</p>
 				{/if}
 				{#if facts.payment.payer}<p class="small">{t('jf.payer')}: {facts.payment.payer}</p>{/if}
@@ -160,7 +160,7 @@
 				{#if facts.customer}
 					<a class="strong" href="/c/{cid}/customers/{facts.customer.id}">{facts.customer.legal_name ?? facts.customer.name}</a>
 					{#if facts.customer.trn}<p class="small">TRN <span class="mono">{facts.customer.trn}</span></p>{/if}
-					{#if facts.customer.licence}<p class="small">{facts.customer.licence}{#if facts.customer.licence_authority} · {facts.customer.licence_authority}{/if}</p>{/if}
+					{#if facts.customer.licence}<p class="small">{facts.customer.licence}{#if facts.customer.licence_authority}{' · '}{facts.customer.licence_authority}{/if}</p>{/if}
 					{#if facts.customer.address}<p class="small muted">{facts.customer.address}</p>{/if}
 				{:else}
 					<p class="small muted">—</p>
@@ -181,14 +181,14 @@
 
 			<span class="section-title">{t('jf.contracts')}</span>
 			{#each facts.contracts as c (c.id)}
-				<p class="row between"><span class="strong">{c.title}</span><span class="small muted">{c.filename}{#if c.end_date} · {t('ctr.until', { date: date(c.end_date) })}{/if}</span></p>
+				<p class="row between"><span class="strong">{c.title}</span><span class="small muted">{c.filename}{#if c.end_date}{' · '}{t('ctr.until', { date: date(c.end_date) })}{/if}</span></p>
 			{:else}
 				{#if facts.invoices.length}
 					<div class="alert warn stack tight">
 						<p>{t('jf.missing_contract')}</p>
 						{#each facts.candidates as c (c.id)}
 							<div class="row between">
-								<span>{c.title}{#if c.start_date} · {date(c.start_date)}{/if}</span>
+								<span>{c.title}{#if c.start_date}{' · '}{date(c.start_date)}{/if}</span>
 								{#if canWrite()}<button class="btn sm" onclick={() => link(c.id)}><Icon name="check" size={16} />{t('jf.link_contract')}</button>{/if}
 							</div>
 						{/each}

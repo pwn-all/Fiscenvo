@@ -86,7 +86,7 @@
 								<span class="stack tiny grow">
 									<span class="strong">{p.name}</span>
 									<span class="small muted">
-										{t('pk.created', { date: date(p.created_at) })}{#if p.last_used_at} · {t('pk.last_used', { date: date(p.last_used_at) })}{/if}
+										{t('pk.created', { date: date(p.created_at) })}{#if p.last_used_at}{' · '}{t('pk.last_used', { date: date(p.last_used_at) })}{/if}
 									</span>
 								</span>
 							{/if}

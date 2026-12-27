@@ -274,8 +274,8 @@
 					</div>
 					<span class="small muted">
 						{t('mnd.chg.changed_on', { date: date(c.changed_on) })}
-						{#if c.fta_due && !c.fta_confirmed_on} · {t('mnd.chg.fta_due', { date: date(c.fta_due) })}{/if}
-						{#if c.asp_due && !c.asp_notified_on} · {t('mnd.chg.asp_due', { date: date(c.asp_due) })}{/if}
+						{#if c.fta_due && !c.fta_confirmed_on}{' · '}{t('mnd.chg.fta_due', { date: date(c.fta_due) })}{/if}
+						{#if c.asp_due && !c.asp_notified_on}{' · '}{t('mnd.chg.asp_due', { date: date(c.asp_due) })}{/if}
 					</span>
 					{#if c.exposure_aed}<span class="small danger-text">{t('mnd.chg.exposure', { amount: money(c.exposure_aed) })}</span>{/if}
 					{#if isAdmin() && told[c.id]}

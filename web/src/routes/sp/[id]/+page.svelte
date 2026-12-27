@@ -183,7 +183,7 @@
 								<span class="num strong">{money(o.total, o.currency)}</span>
 							</div>
 							<p class="small muted">
-								{date(o.issue_date)}{#if o.expected_date} · {t('sp.expected', { date: date(o.expected_date) })}{/if} ·
+								{date(o.issue_date)}{#if o.expected_date}{' · '}{t('sp.expected', { date: date(o.expected_date) })}{/if} ·
 								{t('sp.subtotal', { net: money(o.net, o.currency), vat: money(o.vat, o.currency) })}
 							</p>
 							<div class="table-wrap">
@@ -227,7 +227,7 @@
 											<span class="badge {b.state === 'paid' ? 'ok' : b.state === 'in_progress' ? 'info' : ''}">{t(`sp.bs.${b.state}` as 'sp.bs.paid')}</span>
 										</span>
 										<span class="small muted">
-											{date(b.date)}{#if b.state === 'paid' && b.paid_at} · {t('sp.paid_on', { date: date(b.paid_at) })}{:else if b.due_date} · {t('sp.due_on', { date: date(b.due_date) })}{/if}
+											{date(b.date)}{#if b.state === 'paid' && b.paid_at}{' · '}{t('sp.paid_on', { date: date(b.paid_at) })}{:else if b.due_date}{' · '}{t('sp.due_on', { date: date(b.due_date) })}{/if}
 										</span>
 									</span>
 									<BillAmounts bill={b} />

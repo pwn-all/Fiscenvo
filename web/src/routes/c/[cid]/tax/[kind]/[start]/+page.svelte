@@ -483,7 +483,7 @@
 			{#if f.filing?.filed_at}
 				<div class="alert ok">
 					{t('fw.filed_info', { date: date(f.filing.filed_at), ref: f.filing.reference ?? '—' })}
-					{#if f.filing.paid_at} · {t('fw.paid_info', { date: date(f.filing.paid_at) })}{/if}
+					{#if f.filing.paid_at}{' · '}{t('fw.paid_info', { date: date(f.filing.paid_at) })}{/if}
 				</div>
 			{/if}
 			{#if f.filing?.message}<div class="alert">{f.filing.message}</div>{/if}

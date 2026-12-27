@@ -87,7 +87,7 @@
 				<li class="row between item">
 					<span class="stack tight grow">
 						<span class="strong">{p.name}</span>
-						<span class="small muted">{p.country} · {p.percent}% · {t('ctx.part_since', { date: date(p.acquired_on) })}{#if p.disposed_on} · {t('ctx.part_disposed', { date: date(p.disposed_on) })}{/if}</span>
+						<span class="small muted">{p.country} · {p.percent}% · {t('ctx.part_since', { date: date(p.acquired_on) })}{#if p.disposed_on}{' · '}{t('ctx.part_disposed', { date: date(p.disposed_on) })}{/if}</span>
 					</span>
 					{#if canWrite()}
 						<span class="row nowrap">

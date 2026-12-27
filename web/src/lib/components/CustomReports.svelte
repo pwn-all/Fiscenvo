@@ -56,7 +56,7 @@
 							<span class="stack tight grow text">
 								<strong class="ellipsis" dir="auto">{r.name}</strong>
 								<span class="small muted">
-									{tc('rb.src', r.source)}{#if r.group_by} · {t('rb.group_by')} {grouping(r)}{/if} · {t('rb.updated', { date: dateTime(r.updated_at) })}
+									{tc('rb.src', r.source)}{#if r.group_by}{' · '}{t('rb.group_by')} {grouping(r)}{/if} · {t('rb.updated', { date: dateTime(r.updated_at) })}
 								</span>
 							</span>
 							<Icon name="chevron" size={18} />

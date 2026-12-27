@@ -231,9 +231,9 @@
 								{#if tok.expired}<span class="badge danger">{t('intg.expired')}</span>{/if}
 							</span>
 							<span class="small muted">
-								{#if !tok.mine}{t('intg.by', { name: tok.user_name })} · {/if}{t('intg.created_on', { date: date(tok.created_at) })}
+								{#if !tok.mine}{t('intg.by', { name: tok.user_name })}{' · '}{/if}{t('intg.created_on', { date: date(tok.created_at) })}
 								· {tok.last_used_at ? t('intg.last_used', { date: dateTime(tok.last_used_at), ip: tok.last_used_ip ?? '' }) : t('intg.never_used')}
-								{#if tok.expires_at && !tok.expired} · {t('intg.expires_on', { date: date(tok.expires_at) })}{/if}
+								{#if tok.expires_at && !tok.expired}{' · '}{t('intg.expires_on', { date: date(tok.expires_at) })}{/if}
 							</span>
 							<span class="small muted">{t('aisc.companies')}: {tok.companies.map(nameOf).join(' · ')}</span>
 						</span>

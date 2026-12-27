@@ -201,7 +201,7 @@
 					{#if r.end_date}<dt>{t('rec.end')}</dt><dd>{date(r.end_date)}</dd>{/if}
 					{#if r.max_runs}<dt>{t('rec.max_runs')}</dt><dd>{r.max_runs}</dd>{/if}
 					<dt>{t('rec.auto_issue')}</dt><dd>{r.auto_issue ? '✓' : '—'}</dd>
-					<dt>{t('rec.auto_send')}</dt><dd>{r.auto_send ? '✓' : '—'}{#if r.auto_send && r.send_to.length} · <span class="mono">{r.send_to.join(', ')}</span>{/if}</dd>
+					<dt>{t('rec.auto_send')}</dt><dd>{r.auto_send ? '✓' : '—'}{#if r.auto_send && r.send_to.length}{' · '}<span class="mono">{r.send_to.join(', ')}</span>{/if}</dd>
 				</dl>
 				<h3 class="sub">{t('rec.upcoming')}</h3>
 				{#if r.upcoming.length && !r.paused}

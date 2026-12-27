@@ -62,7 +62,7 @@
 				<li class="card stack tight">
 					<div class="row between wrap">
 						<div class="stack tight">
-							<span class="strong"><Icon name="globe" size={16} /> {name(s)}{#if s.reference} · <span class="mono">{s.reference}</span>{/if}</span>
+							<span class="strong"><Icon name="globe" size={16} /> {name(s)}{#if s.reference}{' · '}<span class="mono">{s.reference}</span>{/if}</span>
 							<span class="small muted">{date(s.start)} – {date(s.end)} · {t('mkt.lines_n', { n: s.rows, orders: s.orders })}</span>
 						</div>
 						<div class="row wrap">
@@ -88,7 +88,7 @@
 					</div>
 					{#if s.documents.length}
 						<details>
-							<summary class="small">{t('mkt.documents')} ({s.documents.length}{#if s.payments} + {s.payments}{/if})</summary>
+							<summary class="small">{t('mkt.documents')} ({s.documents.length}{#if s.payments}{' + '}{s.payments}{/if})</summary>
 							<ul class="list">
 								{#each s.documents as d, i (i)}
 									<li>

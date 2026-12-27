@@ -267,7 +267,7 @@
 		<div class="stack tight grow">
 			<span class="strong">{tx.description || '—'}</span>
 			<span class="small muted">
-				{date(tx.date)} · {account.name}{#if tx.counterparty} · {tx.counterparty}{/if}{#if tx.reference} · <span class="mono">{tx.reference}</span>{/if}
+				{date(tx.date)} · {account.name}{#if tx.counterparty}{' · '}{tx.counterparty}{/if}{#if tx.reference}{' · '}<span class="mono">{tx.reference}</span>{/if}
 			</span>
 		</div>
 		<span class="amount" class:in={incoming}><Amount value={tx.amount} currency={account.currency} signed /></span>
@@ -363,7 +363,7 @@
 
 		{#if ai}
 			<div class="alert" role="status">
-				{t('bank.ai_says', { kind: tc('bank.ai', ai.kind) })}{#if ai.notes} — {ai.notes}{/if}
+				{t('bank.ai_says', { kind: tc('bank.ai', ai.kind) })}{#if ai.notes}{' — '}{ai.notes}{/if}
 				{#if ai.expense}<button class="btn sm" onclick={() => startExpense(ai!.expense)}>{t('bank.use')}</button>{/if}
 			</div>
 		{/if}

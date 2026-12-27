@@ -204,7 +204,7 @@
 	{#if current}
 		<div class="stack loose">
 			<div class="row between">
-				<span class="small muted">{date(current.date)} · {current.full ? t('stk.full_count') : t('stk.partial_count')}{#if current.created_by} · {current.created_by}{/if}</span>
+				<span class="small muted">{date(current.date)} · {current.full ? t('stk.full_count') : t('stk.partial_count')}{#if current.created_by}{' · '}{current.created_by}{/if}</span>
 				<span class="badge {COUNT_TONE[current.status]}">{tc('stk.cs', current.status)}</span>
 			</div>
 			{#if current.status === 'submitted'}<div class="alert warn" role="status">{t('stk.awaiting_approval', { name: current.submitted_by ?? '' })}</div>{/if}

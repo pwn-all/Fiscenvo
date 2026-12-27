@@ -79,7 +79,7 @@
 						<span class="grow stack tight">
 							<span class="strong">{it.label}</span>
 							<span class="small muted">
-								{tc('trash.type', it.type)} · {t('trash.deleted', { when: dateTime(it.deleted_at) })}{#if it.deleted_by} · {it.deleted_by}{/if}
+								{tc('trash.type', it.type)} · {t('trash.deleted', { when: dateTime(it.deleted_at) })}{#if it.deleted_by}{' · '}{it.deleted_by}{/if}
 							</span>
 							{#if it.purge_at}
 								<span class="small muted">{t('trash.purge', { date: date(it.purge_at), days: daysLeft(it.purge_at) })}</span>

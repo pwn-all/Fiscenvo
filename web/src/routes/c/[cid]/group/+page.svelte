@@ -226,7 +226,7 @@
 				<div class="head">
 					<h2>{data.group.name} · {t(`lg.view.${data.kind}`)}</h2>
 					<p class="small muted">
-						{data.from ? `${date(data.from)} – ${date(data.to)}` : `${t('lg.as_of')} ${date(data.to)}`} · {t(`lg.basis.${data.basis}`)}{#if data.kind === 'tb'} · {t('grp.balance')}{/if}
+						{data.from ? `${date(data.from)} – ${date(data.to)}` : `${t('lg.as_of')} ${date(data.to)}`} · {t(`lg.basis.${data.basis}`)}{#if data.kind === 'tb'}{' · '}{t('grp.balance')}{/if}
 					</p>
 				</div>
 				<div class="table-wrap">

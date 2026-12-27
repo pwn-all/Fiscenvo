@@ -237,7 +237,7 @@
 						<Icon name={c.provider === 'browser' ? 'users' : 'phone'} size={20} />
 						<span class="grow stack tight">
 							<span class="strong">{c.provider === 'browser' ? t('call.browser') : t('call.phone_call')}</span>
-							<span class="small muted">{dateTime(c.created_at)}{#if c.duration} · {duration(c.duration)}{/if}</span>
+							<span class="small muted">{dateTime(c.created_at)}{#if c.duration}{' · '}{duration(c.duration)}{/if}</span>
 						</span>
 						{#if c.outcome}<span class="badge" class:ok={c.outcome === 'promise_to_pay' || c.outcome === 'paid'} class:warn={c.outcome === 'opt_out' || c.outcome === 'dispute'}>{tc('call.outcome', c.outcome)}</span>{/if}
 						{#if c.status !== 'completed' && c.status !== c.outcome}<span class="badge">{tc('call.status', c.status)}</span>{/if}

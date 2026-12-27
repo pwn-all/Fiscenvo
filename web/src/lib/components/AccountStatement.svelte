@@ -163,7 +163,7 @@
 									<tr>
 										<td>
 											<a href={docHref(l.kind, l.doc_id)}>{tc('rcv.kind', l.kind)} <span class="mono">{l.number}</span></a>
-											<span class="small muted when">{date(l.doc_date ?? l.date)}{#if l.doc_date} · <bdi>{t('rcv.supplied_on', { date: date(l.date) })}</bdi>{/if}</span>
+											<span class="small muted when">{date(l.doc_date ?? l.date)}{#if l.doc_date}{' · '}<bdi>{t('rcv.supplied_on', { date: date(l.date) })}</bdi>{/if}</span>
 										</td>
 										<td class="num" class:neg={signed(l.amount)}>{fig(l.amount)}</td>
 										<td class="num">{fig(l.balance)}</td>
@@ -180,7 +180,7 @@
 									<tr>
 										<td>
 											<a href={docHref(i.kind, i.doc_id)}>{tc('rcv.kind', i.kind)} <span class="mono">{i.number}</span></a>
-											<span class="small muted when">{date(i.date)}{#if i.due_date} · {t('rcv.due_on', { date: date(i.due_date) })}{/if}</span>
+											<span class="small muted when">{date(i.date)}{#if i.due_date}{' · '}{t('rcv.due_on', { date: date(i.due_date) })}{/if}</span>
 										</td>
 										<td class="num" class:late={i.due_date && i.days > 0}>{i.due_date && i.days > 0 ? i.days : ''}</td>
 										<td class="num" class:neg={signed(i.open)}>{fig(i.open)}</td>

@@ -193,7 +193,7 @@
 			<div class="stack tight">
 				<h1>{customer.name}</h1>
 				<p class="muted small">
-					{tc('kind', customer.kind)}{#if customer.trn} · TRN <span class="mono">{customer.trn}</span>{/if}{#if customer.address.city} · {customer.address.city}{/if}
+					{tc('kind', customer.kind)}{#if customer.trn}{' · '}TRN <span class="mono">{customer.trn}</span>{/if}{#if customer.address.city}{' · '}{customer.address.city}{/if}
 				</p>
 				{#if customer.credit_hold || customer.dunning_pause}
 					<p class="row badges">
@@ -300,7 +300,7 @@
 								<button type="button" class="list-item item" onclick={() => ((editingDeal = d), (dealOpen = true))}>
 									<span class="grow stack tight">
 										<span class="strong">{d.title}</span>
-										<span class="small muted">{money(d.value, d.currency)}{#if d.expected_close} · {date(d.expected_close)}{/if}{#if d.owner_name} · {d.owner_name}{/if}</span>
+										<span class="small muted">{money(d.value, d.currency)}{#if d.expected_close}{' · '}{date(d.expected_close)}{/if}{#if d.owner_name}{' · '}{d.owner_name}{/if}</span>
 									</span>
 									<span class="badge" class:ok={d.stage_kind === 'won'} class:danger={d.stage_kind === 'lost'}>{d.stage_name}</span>
 								</button>
@@ -320,7 +320,7 @@
 								<input type="checkbox" checked={x.done} disabled={!canWrite()} aria-label={t('crm.task_done_label', { title: x.title })} onchange={() => toggleTask(x)} />
 								<button type="button" class="grow stack tight item" onclick={() => ((editingTask = x), (taskOpen = true))}>
 									<span class="strong" class:done={x.done}>{x.title}</span>
-									<span class="small muted">{#if x.due_at}{t('crm.due', { date: dateTime(x.due_at) })}{:else if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}{#if x.assignee_name} · {x.assignee_name}{/if}</span>
+									<span class="small muted">{#if x.due_at}{t('crm.due', { date: dateTime(x.due_at) })}{:else if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}{#if x.assignee_name}{' · '}{x.assignee_name}{/if}</span>
 								</button>
 								{#if x.overdue}<span class="badge danger">{t('crm.overdue')}</span>{/if}
 							</li>
@@ -351,7 +351,7 @@
 									<Icon name="file" size={20} />
 									<span class="grow stack tight">
 										<span class="strong">{c.title}</span>
-										<span class="small muted">{c.filename}{#if c.end_date} · {t('ctr.until', { date: date(c.end_date) })}{/if}</span>
+										<span class="small muted">{c.filename}{#if c.end_date}{' · '}{t('ctr.until', { date: date(c.end_date) })}{/if}</span>
 									</span>
 									{#if c.suggestion}<span class="badge info">AI</span>{/if}
 									<span class="badge" class:ok={c.state === 'active'} class:warn={c.state === 'expired'}>{tc('ctr.status', c.state)}</span>

@@ -381,7 +381,7 @@
 							{#each closed as a (a.id)}
 								<li>
 									<button type="button" class="list-item item" onclick={() => openApplicant(a.id)}>
-										<span class="grow stack tight"><span class="strong">{a.name}</span><span class="small muted">{jobTitle(a.job_id)}{#if a.decided_at} · {date(a.decided_at)}{/if}</span></span>
+										<span class="grow stack tight"><span class="strong">{a.name}</span><span class="small muted">{jobTitle(a.job_id)}{#if a.decided_at}{' · '}{date(a.decided_at)}{/if}</span></span>
 										<span class="badge {statusTone[a.status]}">{tc('rcrst', a.status)}</span>
 									</button>
 								</li>
@@ -506,7 +506,7 @@
 				<ul class="list">
 					{#each current.interviews ?? [] as iv, i (i)}
 						<li class="row between small">
-							<span><Icon name="clock" size={14} /> {dateTime(iv.at)} · {t('rcr.minutes', { n: iv.minutes })}{#if iv.location} · {iv.location}{/if}</span>
+							<span><Icon name="clock" size={14} /> {dateTime(iv.at)} · {t('rcr.minutes', { n: iv.minutes })}{#if iv.location}{' · '}{iv.location}{/if}</span>
 							<span class="muted">{iv.interviewers.map((u) => members.find((m) => m.user_id === u)?.name ?? '').filter(Boolean).join(', ')}</span>
 						</li>
 					{:else}

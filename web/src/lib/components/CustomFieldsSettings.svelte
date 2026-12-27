@@ -124,7 +124,7 @@
 								<span class="stack tight">
 									<strong dir="auto">{labelOf(f, i18n.locale)}</strong>
 									<span class="small muted">
-										{tc('cf.type', f.type)}{#if f.link} · {tc('cf.link', f.link)}{/if}
+										{tc('cf.type', f.type)}{#if f.link}{' · '}{tc('cf.link', f.link)}{/if}
 										<span dir="ltr"> · {f.key}</span>
 									</span>
 								</span>

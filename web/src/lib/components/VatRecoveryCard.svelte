@@ -13,8 +13,8 @@
 	<div class="stack tight">
 		<h2>{t('vr.section')}</h2>
 		<p class="small muted">
-			{t(`vr.method.${r.method}`)}{#if r.reference} · <span dir="ltr">{r.reference}</span>{/if}
-			{#if r.method !== 'alternative'} · {t(`vr.basis.${r.basis}`)}{/if}
+			{t(`vr.method.${r.method}`)}{#if r.reference}{' · '}<span dir="ltr">{r.reference}</span>{/if}
+			{#if r.method !== 'alternative'}{' · '}{t(`vr.basis.${r.basis}`)}{/if}
 		</p>
 	</div>
 	<div class="table-wrap">

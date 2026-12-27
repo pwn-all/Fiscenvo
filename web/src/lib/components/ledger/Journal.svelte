@@ -167,7 +167,7 @@
 						<div class="row between">
 							<div class="stack tiny">
 								<span class="strong">{j.memo}</span>
-								<span class="small muted">{date(j.date)}{#if j.reference} · {j.reference}{/if}</span>
+								<span class="small muted">{date(j.date)}{#if j.reference}{' · '}{j.reference}{/if}</span>
 							</div>
 							<div class="row">
 								{#if j.reverses}<span class="badge info">{t('lg.reversal')}</span>{/if}

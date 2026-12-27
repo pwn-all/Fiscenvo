@@ -607,7 +607,7 @@
 
 				<section class="card flush" class:dim={loading} aria-busy={loading}>
 					<div class="head row between wrap">
-						<h2>{group.name}{#if report} · {date(report.period.start)} – {date(report.period.end)}{/if}</h2>
+						<h2>{group.name}{#if report}{' · '}{date(report.period.start)} – {date(report.period.end)}{/if}</h2>
 						<span class="row">
 							{#if report?.filed}
 								<span class="badge ok">{t('ctx.tg_filed_on', { date: date(report.filed.filed_on), ref: report.filed.reference ?? '—' })}</span>
@@ -727,7 +727,7 @@
 						<ul class="list">
 							{#each transfers as x (x.from + x.to)}
 								<li class="row between">
-									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}{#if x.owner} · {x.owner} · {x.held_since}{/if}</span>
+									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}{#if x.owner}{' · '}{x.owner} · {x.held_since}{/if}</span>
 									<button class="btn sm ghost" onclick={() => takeBack(x)}>{t('ctx.lt_remove')}</button>
 								</li>
 							{/each}

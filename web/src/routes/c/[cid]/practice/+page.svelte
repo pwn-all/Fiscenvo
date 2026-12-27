@@ -159,7 +159,7 @@
 							<div class="stack tiny"><span class="small muted">{t('pr.receivable')}</span><span dir="ltr">{money(r.receivable)}</span></div>
 							<div class="stack tiny">
 								<span class="small muted">{t('pr.overdue')}</span>
-								<span dir="ltr" class:late={owing(r)}>{money(r.overdue)}{#if r.overdue_count} · {r.overdue_count}{/if}</span>
+								<span dir="ltr" class:late={owing(r)}>{money(r.overdue)}{#if r.overdue_count}{' · '}{r.overdue_count}{/if}</span>
 							</div>
 							<div class="stack tiny"><span class="small muted">{t('pr.drafts')}</span><span>{r.draft_count ?? 0}</span></div>
 							{@render deadline(t('pr.excise'), r.excise ?? null)}
@@ -203,7 +203,7 @@
 					{#each shownJobs as j (j.id)}
 						<li class="card row between wrap">
 							<span><strong>{j.company}</strong> · {jobOf(j)[1] ? tc('pr.job', jobOf(j)[1]) : j.title}</span>
-							<span>{j.due_date ? date(j.due_date) : '—'}{#if j.done} · ✓{/if}</span>
+							<span>{j.due_date ? date(j.due_date) : '—'}{#if j.done}{' · '}✓{/if}</span>
 						</li>
 					{/each}
 				</ul>

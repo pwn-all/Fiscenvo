@@ -247,7 +247,7 @@
 		{:else}
 			<dl class="review">
 				<dt>{t('svc.phone.account')}</dt>
-				<dd>{form.account === 'own' ? t('svc.phone.own') : t('svc.phone.server')}{#if form.account === 'own'} · <span class="mono" dir="ltr">{form.sid}</span>{/if}</dd>
+				<dd>{form.account === 'own' ? t('svc.phone.own') : t('svc.phone.server')}{#if form.account === 'own'}{' · '}<span class="mono" dir="ltr">{form.sid}</span>{/if}</dd>
 				{#if form.account === 'own'}<dt>{t('svc.phone.numbers')}</dt><dd class="mono" dir="ltr">{numbers().join(', ')}</dd>{/if}
 				<dt>{t('svc.phone.hours')}</dt><dd>{hoursText}</dd>
 				<dt>{t('svc.phone.max')}</dt><dd>{form.max || `${t('svc.server_default')} (${current?.instance.max_minutes ?? 10})`}</dd>

@@ -421,9 +421,9 @@
 								<span class="strong" class:done={x.done}>{x.title}</span>
 								<span class="small muted">
 									{#if x.due_at}{t('crm.due', { date: dateTime(x.due_at) })}{:else if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}
-									{#if x.assignee_name} · {x.assignee_name}{/if}
-									{#if x.customer_id} · {customers.find((c) => c.id === x.customer_id)?.name ?? ''}{/if}
-									{#if x.deal_id} · {deals.find((d) => d.id === x.deal_id)?.title ?? ''}{/if}
+									{#if x.assignee_name}{' · '}{x.assignee_name}{/if}
+									{#if x.customer_id}{' · '}{customers.find((c) => c.id === x.customer_id)?.name ?? ''}{/if}
+									{#if x.deal_id}{' · '}{deals.find((d) => d.id === x.deal_id)?.title ?? ''}{/if}
 								</span>
 							</button>
 							{#if x.overdue}<span class="badge danger">{t('crm.overdue')}</span>{/if}
@@ -449,7 +449,7 @@
 							<span class="grow stack tight">
 								<span class="strong">{c.title}</span>
 								<span class="small muted">
-									{c.party === 'customer' ? (c.customer_name ?? '') : (c.supplier_name ?? '')} · {tc('ctr.party', c.party)}{#if c.end_date} · {t('ctr.until', { date: date(c.end_date) })}{/if}
+									{c.party === 'customer' ? (c.customer_name ?? '') : (c.supplier_name ?? '')} · {tc('ctr.party', c.party)}{#if c.end_date}{' · '}{t('ctr.until', { date: date(c.end_date) })}{/if}
 								</span>
 							</span>
 							{#if c.suggestion}<span class="badge info">AI</span>{/if}

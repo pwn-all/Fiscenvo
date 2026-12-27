@@ -355,7 +355,7 @@
 								<span class="grow stack tight">
 									<span class="strong">{tc('mkt.doc', doc.kind)}</span>
 									<span class="small muted">
-										{day(doc.date)}{#if doc.emirate} · {tc('emirate', doc.emirate)}{/if}{#if doc.kind.startsWith('expense')} · {t('mkt.fee_vat')} {money(doc.vat)} · {plan.recoverable ? t('mkt.vat_recoverable') : t('mkt.vat_cost')}{/if}
+										{day(doc.date)}{#if doc.emirate}{' · '}{tc('emirate', doc.emirate)}{/if}{#if doc.kind.startsWith('expense')}{' · '}{t('mkt.fee_vat')} {money(doc.vat)} · {plan.recoverable ? t('mkt.vat_recoverable') : t('mkt.vat_cost')}{/if}
 									</span>
 								</span>
 								<span class="num strong">{money(doc.total)}</span>

@@ -163,7 +163,7 @@
 					<li class="stack tight rev">
 						<span class="row wrap small">
 							<code class="strong" dir="ltr">{a.action}</code>
-							<span class="muted">{dateTime(a.at)} · <bdi>{a.actor ?? t('hist.unknown_user')}</bdi>{#if a.ip} · <span class="ip mono" dir="ltr">{a.ip}</span>{/if}</span>
+							<span class="muted">{dateTime(a.at)} · <bdi>{a.actor ?? t('hist.unknown_user')}</bdi>{#if a.ip}{' · '}<span class="ip mono" dir="ltr">{a.ip}</span>{/if}</span>
 						</span>
 						{#if details(a.details)}<span class="small muted mono"><bdi dir="ltr">{details(a.details)}</bdi></span>{/if}
 					</li>

@@ -612,7 +612,7 @@
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 					{#if inv.raised_by_buyer}<span class="badge accent">{t('ei.raised_badge')}</span>{/if}
 				</div>
-				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}{#if inv.sales_order_id} · <a href="/c/{cid}/orders/{inv.sales_order_id}">{t('so.view_order')}</a>{/if}</p>
+				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal}{' · '}{t('ag.principal')}: {inv.principal.name}{/if}{#if inv.sales_order_id}{' · '}<a href="/c/{cid}/orders/{inv.sales_order_id}">{t('so.view_order')}</a>{/if}</p>
 			</div>
 			<div class="row actions">
 				{#if inv.status === 'draft' && canWrite()}
@@ -858,7 +858,7 @@
 										<p class="small muted">{t('plg.pay_on_demand', { name })}</p>
 									{:else}
 										<p class="small muted">
-											{money(link.amount, link.currency)}{#if link.last_checked_at} · {t('olp.checked', { time: dateTime(link.last_checked_at) })}{/if}
+											{money(link.amount, link.currency)}{#if link.last_checked_at}{' · '}{t('olp.checked', { time: dateTime(link.last_checked_at) })}{/if}
 										</p>
 									{/if}
 									<p class="small muted">{t('olp.auto_hint')}</p>

@@ -208,7 +208,7 @@
 					<span class="num strong">{money(c.total_aed)}</span>
 				</span>
 				<span class="row between wrap meta">
-					<span class="small muted"><span class="mono">{c.number}</span> · {t('ecl.receipts_n', { n: c.receipts.length })}{#if !c.mine && c.claimant_name} · {t('ecl.by', { name: c.claimant_name })}{/if}</span>
+					<span class="small muted"><span class="mono">{c.number}</span> · {t('ecl.receipts_n', { n: c.receipts.length })}{#if !c.mine && c.claimant_name}{' · '}{t('ecl.by', { name: c.claimant_name })}{/if}</span>
 					<span class="badge {CLAIM_TONE[c.status]}">{tc('ecls', c.status)}</span>
 				</span>
 			</span>
@@ -320,7 +320,7 @@
 									<span class="num">{money(r.amount, r.currency)}</span>
 								</span>
 								<span class="row between wrap meta">
-									<span class="small muted">{date(r.date)} · {tc('cat', r.category)}{#if r.notes} · {r.notes}{/if}</span>
+									<span class="small muted">{date(r.date)} · {tc('cat', r.category)}{#if r.notes}{' · '}{r.notes}{/if}</span>
 									{#if r.treatment}<span class="badge">{t(`ecl.treatment.${r.treatment}`)}</span>{/if}
 									{#if r.treatment || Number(r.vat_amount) > 0}
 										<span class="badge {r.vat_recoverable ? 'ok' : ''}">{r.vat_recoverable ? t('ecl.vat_yes') : t('ecl.vat_no')}</span>

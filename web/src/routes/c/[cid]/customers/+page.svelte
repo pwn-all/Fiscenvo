@@ -116,7 +116,7 @@
 							<span class="grow stack tight">
 								<span class="strong">{c.name}</span>
 								<span class="small muted">
-									{tc('kind', c.kind)}{#if c.trn} · TRN <span class="mono">{c.trn}</span>{/if}{#if c.address.city} · {c.address.city}{/if}
+									{tc('kind', c.kind)}{#if c.trn}{' · '}TRN <span class="mono">{c.trn}</span>{/if}{#if c.address.city}{' · '}{c.address.city}{/if}
 								</span>
 								{#if listed.some((f) => c.custom_fields?.[f.key] !== undefined)}
 									<span class="row cf-cells">

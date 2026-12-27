@@ -127,7 +127,7 @@
 						<span class="stack tight">
 							<span class="strong">{l.name} <span class="badge">{l.currency}</span>{#if l.archived}{' '}<span class="badge">{t('pl.archived')}</span>{/if}</span>
 							<span class="small muted">
-								{rule(l) || t('pl.no_rule')}{#if l.valid_from || l.valid_to} · {t('pl.valid', { from: l.valid_from ? date(l.valid_from) : '…', to: l.valid_to ? date(l.valid_to) : '…' })}{/if}
+								{rule(l) || t('pl.no_rule')}{#if l.valid_from || l.valid_to}{' · '}{t('pl.valid', { from: l.valid_from ? date(l.valid_from) : '…', to: l.valid_to ? date(l.valid_to) : '…' })}{/if}
 							</span>
 						</span>
 						{#if canWrite()}

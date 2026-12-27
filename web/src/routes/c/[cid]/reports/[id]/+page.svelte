@@ -447,7 +447,7 @@
 					<h2>{editable ? t('rb.preview') : t('rb.result')}</h2>
 					{#if out}
 						<p class="small muted">
-							{#if out.from && out.to}{date(out.from)} – {date(out.to)} · {/if}{t('rb.rows', { n: out.count })}
+							{#if out.from && out.to}{date(out.from)} – {date(out.to)}{' · '}{/if}{t('rb.rows', { n: out.count })}
 						</p>
 					{/if}
 				</div>

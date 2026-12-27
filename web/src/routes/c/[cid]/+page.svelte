@@ -251,7 +251,7 @@
 						</div>
 						<div class="stat-value"><Amount value={data.payable.total} animate /></div>
 						<span class="small muted">
-							{#if data.payable.overdue_count}<span class="late">{t('dash.payable_overdue', { amount: money(data.payable.overdue) })}</span> · {/if}{t('dash.payable_soon', { amount: money(data.payable.due_soon) })}
+							{#if data.payable.overdue_count}<span class="late">{t('dash.payable_overdue', { amount: money(data.payable.overdue) })}</span>{' · '}{/if}{t('dash.payable_soon', { amount: money(data.payable.due_soon) })}
 						</span>
 					</a>
 				</div>

@@ -161,7 +161,7 @@
 						{#each ex.declarations.zone_movements as m, i (i)}
 							<tr>
 								<td>{date(m.date)}</td>
-								<td class="mono" dir="ltr">{m.zone}{#if m.other_zone} → {m.other_zone}{/if}</td>
+								<td class="mono" dir="ltr">{m.zone}{#if m.other_zone}{' → '}{m.other_zone}{/if}</td>
 								<td>{tc('ex.mv', m.movement)}{#if m.reference}<span class="block small muted">{m.reference}</span>{/if}</td>
 								<td>{m.item_name}<span class="block small muted mono" dir="ltr">{m.item_code}</span></td>
 								<td class="num">{money(m.designated_price)}</td>
@@ -194,8 +194,8 @@
 							<td>
 								{date(l.date)}
 								<span class="block small muted">
-									{tc('ex.kind', l.kind)}{#if l.zone} · <span class="mono" dir="ltr">{l.zone}</span>{/if}
-									{#if l.reference} · {#if href}<a href={href}>{l.reference}</a>{:else}{l.reference}{/if}{/if}
+									{tc('ex.kind', l.kind)}{#if l.zone}{' · '}<span class="mono" dir="ltr">{l.zone}</span>{/if}
+									{#if l.reference}{' · '}{#if href}<a href={href}>{l.reference}</a>{:else}{l.reference}{/if}{/if}
 								</span>
 							</td>
 							<td>{l.item_name}<span class="block small muted mono" dir="ltr">{l.item_code}</span></td>

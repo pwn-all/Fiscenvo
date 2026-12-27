@@ -393,7 +393,7 @@
 						{#each drilled as i (i.doc_id)}
 							<li class="list-item">
 								<a class="grow" href={docHref(i.kind, i.doc_id)}>{tc('rcv.kind', i.kind)} <span class="mono">{i.number}</span></a>
-								<span class="small muted">{date(i.date)}{#if i.due_date} · {t('rcv.due_on', { date: date(i.due_date) })}{/if}</span>
+								<span class="small muted">{date(i.date)}{#if i.due_date}{' · '}{t('rcv.due_on', { date: date(i.due_date) })}{/if}</span>
 								<span class="num strong">{money(i.open, i.currency)}</span>
 							</li>
 						{/each}

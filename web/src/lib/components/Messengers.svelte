@@ -153,7 +153,7 @@
 							<span class="stack tiny">
 								<span class="strong">{platformName(l.platform)}</span>
 								<span class="small muted">
-									{#if !l.mine}{t('intg.by', { name: l.user_name })} · {/if}{l.linked_at ? t('msg.linked_on', { date: date(l.linked_at) }) : ''}
+									{#if !l.mine}{t('intg.by', { name: l.user_name })}{' · '}{/if}{l.linked_at ? t('msg.linked_on', { date: date(l.linked_at) }) : ''}
 								</span>
 							</span>
 							<button type="button" class="btn sm danger" onclick={() => revoke(l)}>{t('msg.revoke')}</button>

@@ -156,7 +156,7 @@
 				<span id="loan-rec" class="section-title">{t('loan.recoveries')}</span>
 				<ul class="list">
 					{#each current.recoveries as r (r.run_id)}
-						<li class="row between"><span>{monthLabel(r.month)} {r.month.slice(0, 4)}{#if r.kind === 'settlement'} · {t('stl.title')}{/if} <span class="badge">{tc('prlst', r.status)}</span></span><span class="num">{money(r.amount)}</span></li>
+						<li class="row between"><span>{monthLabel(r.month)} {r.month.slice(0, 4)}{#if r.kind === 'settlement'}{' · '}{t('stl.title')}{/if} <span class="badge">{tc('prlst', r.status)}</span></span><span class="num">{money(r.amount)}</span></li>
 					{/each}
 					<li class="row between strong"><span>{t('loan.balance')}</span><span class="num">{money(current.balance)}</span></li>
 				</ul>

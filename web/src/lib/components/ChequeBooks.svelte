@@ -173,7 +173,7 @@
 						<li class="row between wrap item">
 							<span class="stack tiny">
 								<span class="strong">{name(b.account_id)} · <span class="mono">{b.first}–{b.last}</span></span>
-								<span class="small muted">{b.next ? t('chq.book_next', { next: b.next, left: b.left }) : t('chq.book_used_up')}{#if b.voided.length} · {t('chq.voided_n', { n: b.voided.length })}{/if}</span>
+								<span class="small muted">{b.next ? t('chq.book_next', { next: b.next, left: b.left }) : t('chq.book_used_up')}{#if b.voided.length}{' · '}{t('chq.voided_n', { n: b.voided.length })}{/if}</span>
 							</span>
 							<span class="row">
 								<button class="btn sm" type="button" onclick={() => calibrate(b)}><Icon name="printer" size={16} />{t('chq.calibration')}</button>

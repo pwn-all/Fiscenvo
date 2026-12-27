@@ -516,7 +516,7 @@
 					<ul class="list">
 						{#each f.events as e, n (n)}
 							<li class="row between small">
-								<span>{date(e.date)} · {tc('tr.f_event', e.kind)}{#if e.amount}{' · '}{@const unit = facilityEventCurrency(e.kind, f.currency, e.amount_currency ?? purchases.find((b) => b.id === e.expense_id)?.currency)}{unit ? money(e.amount, unit) : e.amount}{/if}{#if e.expiry} → {date(e.expiry)}{/if}{#if e.loan_id}{' · '}<button type="button" class="link" onclick={() => { const loan = list?.find((x) => x.id === e.loan_id); if (loan) show(loan); }}>{t('tr.f_open_loan')}</button>{/if}</span>
+								<span>{date(e.date)} · {tc('tr.f_event', e.kind)}{#if e.amount}{' · '}{@const unit = facilityEventCurrency(e.kind, f.currency, e.amount_currency ?? purchases.find((b) => b.id === e.expense_id)?.currency)}{unit ? money(e.amount, unit) : e.amount}{/if}{#if e.expiry}{' → '}{date(e.expiry)}{/if}{#if e.loan_id}{' · '}<button type="button" class="link" onclick={() => { const loan = list?.find((x) => x.id === e.loan_id); if (loan) show(loan); }}>{t('tr.f_open_loan')}</button>{/if}</span>
 								<span class="muted">{e.by ?? ''}</span>
 							</li>
 						{/each}

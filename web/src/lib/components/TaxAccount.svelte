@@ -223,8 +223,8 @@
 							<span class="strong">{kindLabel(r.kind)} · {money(r.amount)}</span>
 							<span class="small muted">
 								{t('fa.submitted')} {date(r.submitted_on)}{r.reference ? ` · ${r.reference}` : ''}
-								{#if r.decided_on} · {t('fa.decided')} {date(r.decided_on)} ({t('fa.approved')} {money(r.approved ?? '0')}){/if}
-								{#if r.paid_on} · {t('fa.paid')} {date(r.paid_on)}{/if}
+								{#if r.decided_on}{' · '}{t('fa.decided')} {date(r.decided_on)} ({t('fa.approved')} {money(r.approved ?? '0')}){/if}
+								{#if r.paid_on}{' · '}{t('fa.paid')} {date(r.paid_on)}{/if}
 							</span>
 						</span>
 						<span class="badge {r.status === 'paid' ? 'ok' : ''}">{tc('fa.rst', r.status)}</span>

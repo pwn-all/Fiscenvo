@@ -621,7 +621,7 @@
 									{#each gratuity.employees as g (g.employee_id)}
 										<tr>
 											<td>
-												<span class="strong">{g.name}</span><br /><span class="small muted">{date(g.joining_date)}{#if g.end_date} – {date(g.end_date)}{/if}</span>
+												<span class="strong">{g.name}</span><br /><span class="small muted">{date(g.joining_date)}{#if g.end_date}{' – '}{date(g.end_date)}{/if}</span>
 												{#if g.scheme}<br /><span class="small muted">{t(g.scheme === 'dews' ? 'hx.scheme_dews' : 'hx.scheme_savings')}: {money(g.scheme_contributions)}</span>{/if}
 												{#if g.hours_ratio || g.temporary}<br /><span class="small muted">{g.temporary ? t('hx.temporary') : t('hx.part_time', { pct: Math.round(Number(g.hours_ratio) * 100) })}</span>{/if}
 											</td>

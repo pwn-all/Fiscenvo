@@ -321,7 +321,7 @@
 					<ul class="plain">
 						{#each result.actions as a, i (i)}
 							<li class="stack tight">
-								<strong>{i + 1}. {tc('rl.act', a.kind)}{#if a.recipients} · {t('rl.test_recipients', { n: a.recipients })}{/if}</strong>
+								<strong>{i + 1}. {tc('rl.act', a.kind)}{#if a.recipients}{' · '}{t('rl.test_recipients', { n: a.recipients })}{/if}</strong>
 								{#if a.subject}<span dir="auto">{a.subject}</span>{/if}
 								{#if a.text}<span class="small muted pre" dir="auto">{a.text}</span>{/if}
 							</li>

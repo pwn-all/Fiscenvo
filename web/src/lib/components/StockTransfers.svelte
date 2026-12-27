@@ -179,7 +179,7 @@
 						<button type="button" class="list-item row-btn" onclick={() => show(x)}>
 							<span class="grow stack tiny">
 								<span class="strong">{name(x.from_location_id)} <span class="dir" aria-hidden="true">→</span> {name(x.to_location_id)}</span>
-								<span class="small muted"><span class="mono">{x.number}</span> · {t('stk.n_lines', { n: x.lines.length })}{#if x.sent_date} · {date(x.sent_date)}{/if}</span>
+								<span class="small muted"><span class="mono">{x.number}</span> · {t('stk.n_lines', { n: x.lines.length })}{#if x.sent_date}{' · '}{date(x.sent_date)}{/if}</span>
 							</span>
 							<span class="badge {TRANSFER_TONE[x.status]}">{tc('stk.ts', x.status)}</span>
 						</button>

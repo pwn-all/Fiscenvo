@@ -186,7 +186,7 @@
 				{#if Number(item.stock.in_transit) !== 0}<span class="chip">{t('stk.in_transit')} · <strong>{num(item.stock.in_transit)}</strong></span>{/if}
 			</div>
 		{/if}
-		{#if item.stock.low}<div class="alert warn" role="status"><Icon name="alert" size={16} /> {t('items.low')}{#if !item.reorder?.length} · {t('items.reorder_level')}: {num(item.reorder_level ?? '0')}{/if}</div>{/if}
+		{#if item.stock.low}<div class="alert warn" role="status"><Icon name="alert" size={16} /> {t('items.low')}{#if !item.reorder?.length}{' · '}{t('items.reorder_level')}: {num(item.reorder_level ?? '0')}{/if}</div>{/if}
 	{/if}
 
 	{#if canWrite()}

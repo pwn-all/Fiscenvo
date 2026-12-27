@@ -174,7 +174,7 @@
 			{#if foreign}
 				<dt>{@render L('p.exchange_rate')}</dt>
 				<!-- The Central Bank's publication the rate is (Decree-Law Art. 69), when it is one (docs/FX-RATES.md). -->
-				<dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED{#if invoice.fx_source} · CBUAE {day(invoice.fx_source.date)}{/if}</dd>
+				<dd class="mono">1 {invoice.currency} = {invoice.exchange_rate} AED{#if invoice.fx_source}{' · '}CBUAE {day(invoice.fx_source.date)}{/if}</dd>
 			{/if}
 			{#each printed as f, i (i)}
 				<dt><span class="bi"><span>{f.name}</span>{#if f.name_ar}<span lang="ar" dir="rtl">{f.name_ar}</span>{/if}</span></dt>

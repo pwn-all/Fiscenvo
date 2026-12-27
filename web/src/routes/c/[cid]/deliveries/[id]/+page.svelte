@@ -241,7 +241,7 @@
 					<span class="badge {DELIVERY_TONE[note.status]}">{tc('dls', note.status)}</span>
 					{#if note.status === 'delivered'}<span class="badge {FILL_TONE[note.invoiced]}">{tc('so.invoiced', note.invoiced)}</span>{/if}
 				</div>
-				<p class="muted small">{note.customer?.name ?? ''} · {date(note.date)}{#if where} · {t('so.ships_from')}: {where}{/if}</p>
+				<p class="muted small">{note.customer?.name ?? ''} · {date(note.date)}{#if where}{' · '}{t('so.ships_from')}: {where}{/if}</p>
 			</div>
 			<div class="row actions">
 				<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>

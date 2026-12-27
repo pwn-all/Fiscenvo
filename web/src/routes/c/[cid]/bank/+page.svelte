@@ -393,7 +393,7 @@
 							<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
 						{/if}
 						<span class="small muted">
-							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })} · {/if}
+							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })}{' · '}{/if}
 							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{/if}
 						</span>
 						{#if a.comparison}<ProviderBalance balance={a.comparison} />{/if}
@@ -459,7 +459,7 @@
 									</span>
 								</span>
 								{#if x.provisional}<span class="badge info notified" title={t('bn.provisional_hint')}>{t('bn.provisional')}</span>{/if}
-								<span class="badge {statusTone[x.status]}">{tc('bank.status', x.status)}{#if x.by} · {tc('bank.by', x.by)}{/if}</span>
+								<span class="badge {statusTone[x.status]}">{tc('bank.status', x.status)}{#if x.by}{' · '}{tc('bank.by', x.by)}{/if}</span>
 								<span class="num amt" class:in={Number(x.amount) > 0}><Amount value={x.amount} currency={a?.currency ?? 'AED'} signed /></span>
 							</button>
 						</li>
