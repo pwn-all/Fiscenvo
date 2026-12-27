@@ -605,14 +605,24 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
 
 /// Units confirmed orders still have to deliver, per item: reserved for them.
 pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Decimal>> {
+    let mut out: HashMap<Uuid, Decimal> = HashMap::new();
+    for ((item, _), quantity) in reserved_at(st, ctx).await? {
+        *out.entry(item).or_default() += quantity;
+    }
+    Ok(out)
+}
+
+/// The same by the location the order ships from, if it names one.
+pub async fn reserved_at(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<(Uuid, Option<Uuid>), Decimal>> {
     let orders: Vec<Order> = load_orders(st, ctx).await?.into_iter().filter(|o| o.status == "confirmed").collect();
     if orders.is_empty() {
         return Ok(HashMap::new());
     }
     let tally = tallies(&load_notes(st, ctx).await?, &[], None);
     let catalogue = crate::items::load_items(st, ctx).await?;
-    let mut out: HashMap<Uuid, Decimal> = HashMap::new();
+    let mut out: HashMap<(Uuid, Option<Uuid>), Decimal> = HashMap::new();
     for o in &orders {
+        let from = o.doc.input.location_id;
         for (i, l) in o.doc.input.lines.iter().enumerate() {
             let Some(item) = l.item_id.filter(|_| goods(l)) else { continue };
             let delivered = tally.get(&o.key(i)).map(|t| t.delivered).unwrap_or_default();
@@ -620,9 +630,10 @@ pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid
             // A kit holds no stock: its delivery will issue the components.
             match catalogue.iter().find(|x| x.id == item).filter(|x| x.data.is_kit()) {
                 Some(kit) => {
-                    kit.data.components.iter().for_each(|c| *out.entry(c.item_id).or_default() += left * c.quantity)
+                    let parts = &kit.data.components;
+                    parts.iter().for_each(|c| *out.entry((c.item_id, from)).or_default() += left * c.quantity)
                 }
-                None => *out.entry(item).or_default() += left,
+                None => *out.entry((item, from)).or_default() += left,
             }
         }
     }

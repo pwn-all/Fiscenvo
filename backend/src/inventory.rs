@@ -1394,6 +1394,8 @@ pub struct Suggestion {
     /// The reorder point's location; `None`: the overall point on all stock.
     pub location_id: Option<Uuid>,
     pub on_hand: Decimal,
+    /// Of it, promised to customers on confirmed sales orders (`orders::reserved_at`).
+    pub reserved: Decimal,
     /// Still to arrive on open purchase orders (drafts included).
     pub on_order: Decimal,
     pub level: Decimal,
@@ -1404,13 +1406,14 @@ pub struct Suggestion {
     pub supplier: Option<Supplier>,
 }
 
-/// Items at or below a reorder point. The quantity to order is the rule's quantity (default: the level)
-/// and at least what brings stock plus open orders back above the level; nothing when open orders
-/// already do.
+/// Items whose stock, less what confirmed sales orders reserve, is at or below a reorder point. The quantity to order
+/// is the rule's quantity (default: the level) and at least what brings that stock plus open orders back above the
+/// level; nothing when open orders already do.
 pub fn suggestions(
     catalogue: &[Item],
     vals: &HashMap<Uuid, Valuation>,
     on_order: &HashMap<(Uuid, Uuid), Decimal>,
+    reserved: &HashMap<(Uuid, Uuid), Decimal>,
 ) -> Vec<Suggestion> {
     let mut out = Vec::new();
     for item in catalogue {
@@ -1427,13 +1430,14 @@ pub fn suggestions(
         }
         for (location, level, quantity) in rules {
             let on_hand = items::on_hand_at(val, location);
-            let ordered: Decimal = on_order
-                .iter()
-                .filter(|((i, l), _)| *i == item.id && location.is_none_or(|x| x == *l))
-                .map(|(_, q)| *q)
-                .sum();
-            let short = level - on_hand - ordered;
-            let low = !forecast_only && on_hand <= level;
+            let at = |list: &HashMap<(Uuid, Uuid), Decimal>| -> Decimal {
+                let here = |(i, l): &(Uuid, Uuid)| *i == item.id && location.is_none_or(|x| x == *l);
+                list.iter().filter(|(k, _)| here(k)).map(|(_, q)| *q).sum()
+            };
+            let (ordered, reserved) = (at(on_order), at(reserved));
+            let available = on_hand - reserved;
+            let short = level - available - ordered;
+            let low = !forecast_only && available <= level;
             let mut quantity =
                 if low && short >= Decimal::ZERO { quantity.unwrap_or(level).max(short) } else { Decimal::ZERO };
             let (mut daily_demand, mut order_by, mut stock_out) = (None, None, None);
@@ -1450,7 +1454,7 @@ pub fn suggestions(
                     .map(|a| -a.quantity)
                     .sum();
                 let horizon = i64::from(lead) + i64::from(safety);
-                let stock = on_hand + ordered;
+                let stock = available + ordered;
                 daily_demand = Some((issued / Decimal::from(90)).round_dp(6));
                 if issued > Decimal::ZERO {
                     let coverage = stock * Decimal::from(90);
@@ -1480,6 +1484,7 @@ pub fn suggestions(
                 unit_code: item.data.unit_code.clone(),
                 location_id: location,
                 on_hand,
+                reserved,
                 on_order: ordered,
                 level,
                 quantity,
@@ -1520,7 +1525,11 @@ pub async fn reorder_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Sugg
     }
     let vals = items::valuations(st, ctx, &catalogue).await?;
     let main = main_location(&load_locations(st, ctx).await?);
-    Ok(suggestions(&catalogue, &vals, &on_order(st, ctx, main).await?))
+    let mut reserved = HashMap::new();
+    for ((item, location), quantity) in crate::orders::reserved_at(st, ctx).await? {
+        *reserved.entry((item, location.unwrap_or(main))).or_default() += quantity;
+    }
+    Ok(suggestions(&catalogue, &vals, &on_order(st, ctx, main).await?, &reserved))
 }
 
 /// How many items are at or below a reorder point (the dashboard alert).
@@ -2061,6 +2070,7 @@ mod tests {
                 std::slice::from_ref(item),
                 &[(item.id, val)].into(),
                 &[((item.id, location), d(ordered))].into(),
+                &HashMap::new(),
             )
         };
         assert!(run(&item, events.clone(), "0").is_empty());
@@ -2113,7 +2123,8 @@ mod tests {
         let vals: HashMap<Uuid, Valuation> =
             [(overall.id, val(vec![(shop, "4"), (store, "4")])), (per.id, val(vec![(shop, "2"), (store, "4")]))].into();
         let orders: HashMap<(Uuid, Uuid), Decimal> = [((per.id, store), d("3"))].into();
-        let list = suggestions(&[overall.clone(), per.clone()], &vals, &orders);
+        let none = HashMap::new();
+        let list = suggestions(&[overall.clone(), per.clone()], &vals, &orders, &none);
         assert_eq!(list.len(), 3);
         // Overall: 8 ≤ 10, order the level (10) since nothing is on order.
         assert_eq!((list[0].location_id, list[0].on_hand, list[0].quantity), (None, d("8"), d("10")));
@@ -2122,5 +2133,15 @@ mod tests {
         assert_eq!((list[1].location_id, list[1].quantity), (Some(shop), d("20")));
         // Store: 4 ≤ 5 with 3 on order: covered, nothing to order.
         assert_eq!((list[2].on_order, list[2].quantity), (d("3"), d("0")));
+        // 12 on hand are above the level of 10; with 4 of them promised to customers, 8 are not.
+        let vals: HashMap<Uuid, Valuation> =
+            [(overall.id, val(vec![(shop, "12")])), (per.id, val(vec![(shop, "9"), (store, "9")]))].into();
+        let catalogue = [overall.clone(), per.clone()];
+        assert!(suggestions(&catalogue, &vals, &none, &none).is_empty());
+        let held = [((overall.id, shop), d("4")), ((per.id, store), d("6"))].into();
+        let list = suggestions(&catalogue, &vals, &none, &held);
+        assert_eq!((list[0].on_hand, list[0].reserved, list[0].quantity), (d("12"), d("4"), d("10")));
+        // The other item's orders ship from the store: 9 - 6 = 3 there, the shop keeps its 9.
+        assert_eq!((list.len(), list[1].location_id, list[1].quantity), (2, Some(store), d("5")));
     }
 }

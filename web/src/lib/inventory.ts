@@ -92,6 +92,8 @@ export type Suggestion = {
 	/** null: the overall reorder point on all stock. */
 	location_id: string | null;
 	on_hand: string;
+	/** Of it, promised to customers on confirmed sales orders. */
+	reserved: string;
 	on_order: string;
 	daily_demand?: string;
 	order_by?: string;

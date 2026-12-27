@@ -103,6 +103,7 @@
 								<th>{t('stk.item')}</th>
 								<th>{t('stk.location')}</th>
 								<th class="num">{t('stk.on_hand')}</th>
+								<th class="num">{t('so.reserved')}</th>
 								<th class="num">{t('stk.on_order')}</th>
 								<th class="num">{t('stk.reorder_point')}</th>
 								<th class="num">{t('stk.to_order')}</th>
@@ -122,6 +123,7 @@
 					{/if}</span></td>
 									<td>{where(r)}</td>
 									<td class="num warn-text">{num(r.on_hand)}</td>
+									<td class="num">{num(r.reserved)}</td>
 									<td class="num">{num(r.on_order)}</td>
 									<td class="num">{num(r.level)}</td>
 									<td class="num">

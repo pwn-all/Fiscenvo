@@ -351,7 +351,7 @@ invoice for them, at cost (Art. 37), instead of writing them off; only its VAT i
 
 With a lead time on the item or its preferred supplier, suggestions also consider units issued over the
 90 days through today divided by 90. This includes sales, POS, deliveries and negative adjustments and
-excludes transfers. Item settings override supplier days. At each point compare on hand plus on order
+excludes transfers. Item settings override supplier days. At each point compare available stock plus on order
 with daily demand times lead plus safety days. Below that amount, round the target up to whole units,
 subtract available and incoming stock and take the greater of this shortage and the ordinary suggestion.
 Order by the projected stock-out day less lead and safety days. Fractional days of cover round down.
@@ -359,9 +359,10 @@ Zero issues give no forecast trigger. Leaving lead time unset retains the ordina
 `get_reorder_suggestions` use the same calculation and draft order action.
 
 An item has an overall reorder point (`reorder_level`, on all its stock including transit) or points per
-location (`reorder`), which replace the overall one. An item is **low** when stock at the point's scope is
-at or below the level. The quantity to suggest is the point's quantity (default: the level itself), and at
-least what brings stock plus open orders back to the level; nothing when open purchase orders (drafts,
+location (`reorder`), which replace the overall one. An item is **low** when its available stock at the point's
+scope is at or below the level: on hand less what confirmed sales orders still have to deliver from there (an order
+that names no location ships from the main one). The quantity to suggest is the point's quantity (default: the level
+itself), and at least what brings available stock plus open orders back to the level; nothing when open purchase orders (drafts,
 sent, partly received, partly billed: what is still to arrive, at their delivery location) already do. Low items show in the
 notification bell and under Inventory → Reorder, grouped by preferred supplier.
 
@@ -372,7 +373,7 @@ usual ([PURCHASING.md](PURCHASING.md)).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
-| GET | `/stock/reorder` | viewer | `{ suggestions: [{ item_id, name, sku, unit_code, location_id (null: overall), on_hand, on_order, level, quantity, unit_cost, supplier, daily_demand?, order_by?, stock_out? }] }` |
+| GET | `/stock/reorder` | viewer | `{ suggestions: [{ item_id, name, sku, unit_code, location_id (null: overall), on_hand, reserved, on_order, level, quantity, unit_cost, supplier, daily_demand?, order_by?, stock_out? }] }` |
 | POST | `/stock/reorder/orders` | accountant | `{ lines: [{ item_id, location_id?, quantity, supplier? }] }` (supplier default: the item's preferred one, else `422 lines.<i>.supplier`) → `201 { purchase_orders: PoSummary[] }` |
 
 ## Valuation report
