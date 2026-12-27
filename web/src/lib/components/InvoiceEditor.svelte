@@ -1353,7 +1353,7 @@
 							id="inv-excl"
 							label={t('mnd.excl_label')}
 							bind:value={() => inv.einvoice_excluded ?? '', (v) => { inv.einvoice_excluded = (v || null) as EinvoiceExclusion | null; inv.exclusion_evidence = null; }}
-							options={[{ value: '', label: t('mnd.excl_none') }, ...EINVOICE_EXCLUSIONS.map((x) => ({ value: x, label: tc('mnd.excl', x) }))]}
+							options={[{ value: '', label: t('mnd.excl_none') }, ...EINVOICE_EXCLUSIONS.filter((x) => x !== 'import_agent' || app.company?.profile.vat_registered || inv.einvoice_excluded === x).map((x) => ({ value: x, label: tc('mnd.excl', x) }))]}
 							hint={t('mnd.excl_hint')}
 							error={errors.einvoice_excluded}
 						/>

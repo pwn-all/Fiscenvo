@@ -4023,7 +4023,7 @@ pub async fn received_sale(
     }
     let t = doc.totals();
     // The operator may supply a missing rate, but never override contradictory AED amounts.
-    if !crate::inbound::matches_aed(p, doc.fx(), p.exchange_rate.is_some()) {
+    if !crate::inbound::matches_aed(p, doc.fx(), true) {
         return Err(AppError::conflict("totals_differ", "The buyer's AED totals disagree with the exchange rate"));
     }
     if (round2(t.tax_inclusive), round2(t.tax_total)) != (round2(p.tax_inclusive), round2(p.tax)) {
@@ -4870,7 +4870,12 @@ pub async fn submit(
     let settings = load_asp(&st, &ctx).await?;
     if q.voluntary {
         let mut s = load_any(&st, &ctx, id, true).await?;
-        if s.issued() && s.doc.excluded().is_some() {
+        if s.issued()
+            && !s.doc.b2c
+            && s.imported.is_none()
+            && s.doc.raised_by_buyer.is_none()
+            && s.doc.excluded().is_some()
+        {
             crate::mandate::elect_voluntary(&st, &ctx, &mut s).await?;
             save(&st, &ctx, &mut s).await?;
             ctx.audit(&st.db, "einvoice.voluntary", json!({ "invoice_id": id })).await;

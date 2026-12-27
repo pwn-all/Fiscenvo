@@ -9,14 +9,21 @@ use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
 
 async fn setup(tag: &str) -> Option<(sqlx::PgPool, Browser)> {
+    setup_mail(tag, None).await.map(|(db, b, _)| (db, b))
+}
+
+async fn setup_mail(tag: &str, smtp: Option<String>) -> Option<(sqlx::PgPool, Browser, String)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url);
+    cfg.smtp_url = smtp;
+    let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
-    ceo.register("Aisha", &format!("{tag}-{run}@mandate.ae"), "correct horse battery staple").await;
-    Some((db, ceo))
+    let email = format!("{tag}-{run}@mandate.ae");
+    ceo.register("Aisha", &email, "correct horse battery staple").await;
+    Some((db, ceo, email))
 }
 
 /// A VAT-registered company with quarterly returns from 2025 and its financial year ending in `year_end`.
@@ -548,7 +555,9 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
 
 #[tokio::test]
 async fn exclusions_require_evidence_and_respect_customs_limits() {
-    let Some((_, mut b)) = setup("agent").await else { return };
+    let (smtp, inbox) = common::fake_smtp().await;
+    let Some((_, mut b, email)) = setup_mail("agent", Some(smtp)).await else { return };
+    common::verify_email(&mut b, &inbox, &email).await;
     let a = company(&mut b, "Importer LLC", 12).await;
     let buyer = customer(&mut b, &a, "Oasis", json!({})).await;
     let mut body = draft(&buyer, "2027-06-30", None, service("100"));
@@ -616,6 +625,10 @@ async fn exclusions_require_evidence_and_respect_customs_limits() {
     assert!(scope["scope"]["asp_by"].is_null() && scope["scope"]["mandatory_from"].is_null());
     let list = b.ok("GET", &format!("{a}/einvoices/worklist"), None).await;
     assert_eq!(list["exposure"]["total_aed"], "0.00");
+    body["lines"][0]["tax_category"] = json!("O");
+    body["customs_cleared_on"] = json!("2027-06-30");
+    assert_eq!(refused(&mut b, body).await["einvoice_excluded"], "invalid");
+    let mut unsent = Vec::new();
     for reason in ["board_duties", "non_taxable_individual"] {
         let mut d = draft(&buyer, "2027-01-05", None, service("100"));
         d["lines"][0]["tax_category"] = json!("O");
@@ -624,13 +637,37 @@ async fn exclusions_require_evidence_and_respect_customs_limits() {
         let s = issue(&mut b, &a, d).await;
         assert_eq!(s["einvoice_excluded"], reason);
         let path = format!("{a}/invoices/{}", s["id"].as_str().unwrap());
+        b.ok("POST", &format!("{path}/share"), None).await;
+        let mail = b.ok("POST", &format!("{path}/email"), Some(json!({"to":["buyer@example.ae"]}))).await;
+        assert_eq!(mail["ok"], true);
+        let sent = inbox.lock().unwrap().last().unwrap().clone();
+        assert!(sent.contains("application/pdf") && !sent.contains("application/xml"), "{sent}");
         let (code, err) = b.call("POST", &format!("{path}/submit?voluntary=true"), None).await;
         assert_eq!((code, err["fields"]["company.tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
         assert_eq!(b.ok("GET", &path, None).await["einvoice_excluded"], reason);
+        unsent.push(path);
     }
     let mut p = b.ok("GET", &a, None).await["profile"].clone();
     p["tin"] = json!("1001234567");
     b.ok("PUT", &a, Some(json!({"profile":p}))).await;
+    b.ok("PUT", &format!("{a}/einvoicing"), Some(json!({"provider":"sandbox"}))).await;
+    for path in unsent {
+        let sent = b.ok("POST", &format!("{path}/submit?voluntary=true"), None).await;
+        assert_eq!(sent["einvoice"]["status"], "accepted");
+        let xml = b.ok("GET", &format!("{path}/xml"), None).await;
+        assert!(xml.as_str().unwrap().contains(">1001234567<"));
+        assert_eq!(sent["totals"]["tax_total"], "0.00");
+    }
+    let mut natural = draft(&buyer, &fiscenvo::invoices::today().to_string(), None, service("100"));
+    natural["lines"][0]["tax_category"] = json!("O");
+    let original = issue(&mut b, &a, natural.clone()).await;
+    assert_eq!(original["einvoice_excluded"], "non_taxable_individual");
+    let replacement =
+        b.ok("POST", &format!("{a}/invoices/{}/reissue", original["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(replacement["credit_note"]["einvoice_excluded"], "non_taxable_individual");
+    assert!(replacement["draft"]["einvoice_excluded"].is_null());
+    let path = format!("{a}/invoices/{}/issue", replacement["draft"]["id"].as_str().unwrap());
+    assert_eq!(b.ok("POST", &path, None).await["einvoice_excluded"], "non_taxable_individual");
     claim["vat_due_from"] = json!("2027-08-02");
     let scope = b.ok("PUT", &profile, Some(claim)).await;
     assert_eq!(scope["scope"]["mandatory_from"], "2027-08-02");
@@ -642,6 +679,17 @@ async fn exclusions_require_evidence_and_respect_customs_limits() {
         assert_eq!(s["einvoice_due"].is_string(), date == "2027-08-02");
         assert_eq!(s["einvoice_excluded"].as_str(), (date == "2027-08-01").then_some("non_taxable_individual"));
     }
+    b.ok("PUT", &profile, Some(json!({"non_taxable_from":"2026-12-27","voluntary_from":"2027-01-01"}))).await;
+    b.ok("PUT", &format!("{a}/einvoicing"), Some(json!({"provider":"sandbox","auto_submit":true}))).await;
+    natural["issue_date"] = json!("2027-01-05");
+    natural["issue_date_reason"] = json!("Signed original");
+    let adopted = issue(&mut b, &a, natural).await;
+    assert!(adopted["einvoice_excluded"].is_null());
+    assert_eq!(adopted["einvoice_voluntary"], true);
+    assert_eq!(adopted["einvoice"]["status"], "accepted");
+    assert_eq!(adopted["einvoice_due"], "2027-01-25"); // 14 weekdays after Tuesday 5 January
+    let list = b.ok("GET", &format!("{a}/einvoices/worklist"), None).await;
+    assert_eq!(list["exposure"]["total_aed"], "0.00");
     // A dated end to the exclusion can put the first mandatory day on leap day.
     b.ok("PUT", &profile, Some(json!({"non_taxable_from":"2026-12-27","vat_due_from":"2028-02-29"}))).await;
     let mut cargo = draft(&buyer, "2030-03-01", None, service("100"));

@@ -946,6 +946,15 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     // The copy first, and the invoice marked as re-issued with it, before the credit note: were either refused after
     // the credit note, a retry would credit the invoice a second time.
     let mut input = orig.doc.input.clone();
+    // What issuing found by itself it finds again on the replacement's date, if it still holds (`mandate::on_issue`).
+    let evidenced = input.exclusion_evidence.as_deref().is_some_and(|e| !e.trim().is_empty());
+    if match input.einvoice_excluded.as_deref() {
+        Some("tax_group") => true,
+        Some("non_taxable_individual") => !evidenced,
+        _ => false,
+    } {
+        input.einvoice_excluded = None;
+    }
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
     let old = &orig.doc.input;

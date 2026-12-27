@@ -865,7 +865,9 @@ async fn three_way_matching() {
     assert_eq!(ceo.ok("GET", &po5, None).await["status"], "sent", "not billed by it");
 
     // PO5 is an exact amount match, but IBT-013 names the cheaper order.
-    ceo.ok("PUT", &settings, Some(json!({"matching":{"bill_on":"received","price_tolerance_pct":"0"}}))).await;
+    let mut latest = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    latest["matching"]["price_tolerance_pct"] = json!("0");
+    ceo.ok("PUT", &settings, Some(latest)).await;
     let mut cheaper = paper.clone();
     cheaper[0]["unit_price"] = json!("9.95");
     let a = open(&mut omar, &cheaper).await;
@@ -890,9 +892,39 @@ async fn three_way_matching() {
     assert_eq!(num(&posted["bills"][0]["variances"][0]["expected"]), Decimal::from(995));
     assert_eq!(omar.ok("GET", &po5, None).await["status"], "sent");
 
+    let manual = open(&mut omar, &cheaper).await;
+    receive(&mut omar, &manual, "100").await;
+    let m = omar.ok("GET", &manual, None).await;
+    let formatted = m["number"].as_str().unwrap().to_lowercase().replace('-', " ");
+    for (n, reference) in [formatted.as_str(), "NA", "Seller-42"].iter().enumerate() {
+        let doc =
+            named.replace(order_a["number"].as_str().unwrap(), reference).replace("GP-E-2", &format!("GP-REF-{n}"));
+        let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":doc}))).await;
+        let path = format!("{base}/inbound/{}", up["id"].as_str().unwrap());
+        let d = omar.ok("GET", &path, None).await;
+        match n {
+            0 => assert_eq!(d["purchase_order"]["id"], m["id"]),
+            1 => assert_eq!(d["purchase_order"]["id"], po5.rsplit('/').next().unwrap()),
+            _ => {
+                assert!(d["purchase_order"].is_null());
+                assert!(d["order_choices"].as_array().unwrap().iter().any(|o| o["id"] == m["id"]));
+                omar.ok(
+                    "POST",
+                    &format!("{path}/convert"),
+                    Some(json!({"purchase_order_id":m["id"],"allow_duplicate":true})),
+                )
+                .await;
+                let o = omar.ok("GET", &manual, None).await;
+                assert_eq!(o["bills"][0]["hold"], "pending");
+                assert_eq!(num(&o["bills"][0]["variances"][0]["expected"]), Decimal::from(995));
+                assert_eq!(num(&o["bills"][0]["variances"][0]["actual"]), Decimal::from(1000));
+            }
+        }
+    }
+
     receive(&mut omar, &po5, "100").await;
     let freight = xml.replace("GP-E-1","GP-E-3").replace("<cac:TaxTotal>", r#"
-        <cac:AllowanceCharge><cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:Amount currencyID="AED">75.00</cbc:Amount>
+        <cac:AllowanceCharge><cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:AllowanceChargeReason>FREIGHT</cbc:AllowanceChargeReason><cbc:Amount currencyID="AED">75.00</cbc:Amount>
         <cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:TaxCategory></cac:AllowanceCharge>
         <cac:TaxTotal>"#).replace(">50.00<",">53.75<").replace(">1050.00<",">1128.75<")
         .replace(">1000.00</cbc:TaxableAmount>",">1075.00</cbc:TaxableAmount>")
@@ -905,6 +937,56 @@ async fn three_way_matching() {
     assert_eq!(bill["hold"], "pending");
     assert_eq!(bill["variances"][0]["kind"], "unordered");
     assert_eq!(num(&bill["variances"][0]["actual"]), Decimal::from(75));
+
+    let mut delivered = paper.clone();
+    delivered
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"description":"Freight","quantity":"1","unit_code":"C62","unit_price":"75","tax_category":"S"}));
+    let po = open(&mut omar, &delivered).await;
+    omar.ok(
+        "POST",
+        &format!("{po}/receive"),
+        Some(json!({"date":"2026-11-05","lines":[{"line":0,"quantity":"100"},{"line":1,"quantity":"1"}]})),
+    )
+    .await;
+    let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({"xml":freight.replace("GP-E-3","GP-E-4")}))).await;
+    let path = format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let result = omar
+        .ok("POST", &path, Some(json!({"purchase_order_id":po.rsplit('/').next().unwrap(),"allow_duplicate":true})))
+        .await;
+    assert_eq!(result["expense"]["net_amount"], "1075.00");
+    let o = omar.ok("GET", &po, None).await;
+    assert_eq!(o["status"], "billed");
+    assert_eq!(o["lines"][1]["billed"], "1");
+    assert_eq!(o["bills"][0]["variances"], json!([]));
+
+    // The assistant bills the order the invoice names: 100 at 10.00 against 9.95 is held, as on the screen. A reference
+    // that is no order of ours is booked without one and said so.
+    let asked = open(&mut omar, &cheaper).await;
+    receive(&mut omar, &asked, "100").await;
+    let number = omar.ok("GET", &asked, None).await["number"].as_str().unwrap().to_string();
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let scope = json!({ "name": "Agent", "scope": "write", "expires_days": 30 });
+    let token = ceo.ok("POST", &format!("{base}/tokens"), Some(scope)).await["token"].as_str().unwrap().to_string();
+    let mut api = Browser::new(&app);
+    for (invoice, reference) in [("GP-AI-1", number.as_str()), ("GP-AI-2", "Seller-43")] {
+        let doc = named.replace(order_a["number"].as_str().unwrap(), reference).replace("GP-E-2", invoice);
+        omar.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": doc }))).await;
+        let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "import_inbound_invoice", "arguments": { "invoice": invoice } } });
+        let mut req = api.request("POST", "/mcp", &rpc.to_string(), false);
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (_, answer) = api.send(req).await;
+        let out = &answer["result"]["structuredContent"];
+        let billed = reference == number;
+        assert_eq!(out["purchase_order"].as_str(), billed.then_some(number.as_str()), "{answer}");
+        assert_eq!(out["purchase_order_not_matched"], !billed, "{answer}");
+    }
+    let o = omar.ok("GET", &asked, None).await;
+    assert_eq!((o["bills"].as_array().unwrap().len(), o["bills"][0]["hold"].as_str()), (1, Some("pending")));
+    let v = &o["bills"][0]["variances"][0];
+    assert_eq!((num(&v["expected"]), num(&v["actual"])), (Decimal::from(995), Decimal::from(1000)));
 }
 
 fn tb_amount(tb: &Value, code: &str) -> Decimal {

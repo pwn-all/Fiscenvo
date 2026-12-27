@@ -89,6 +89,8 @@ key). It decides when the checks, deadlines and notices of this page start:
   registration and the date registration is required (`vat_due_from`), even if registration is pending.
   Without an end date there is no compulsory start, ASP deadline or exposure. The Revenue phase applies
   from that end date at the earliest. The company profile's VAT registration overrides an open claim.
+  With voluntary adoption (`voluntary_from`) in force on the supply date, sales are sent as voluntary e-invoices
+  instead of being excluded.
   An excluded commercial sale by a board member or qualifying natural person needs no seller TIN.
   Voluntary transmission and XML generation still require complete PINT details. The exclusion concerns
   the seller's business, never a customer's status. B2C rules remain separate.
@@ -1008,7 +1010,7 @@ answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "receiv
 "next": "cursor" }`, oldest first, a page of at most 64 MB, each document at most 10 MB (a larger one is listed as not
 brought in); an empty list means up to date. Fiscenvo
 sends the last `next` it stored, so the bridge may forget what it gave before it. An invalid or missing `id` (including one over 1,024 bytes)
-or absent or blank XML stops the fetch without advancing the cursor. A `next` over 1,024 bytes is ignored.
+or absent or blank XML stops the fetch at that page: complete pages before it are stored, and the page is read again next time. A `next` over 1,024 bytes is ignored.
 
 Submit and status return JSON:
 
@@ -1026,7 +1028,7 @@ document as refused ("credit and re-issue"), and nothing is archived as sent. A-
 their own per document, so for them a reference an earlier version was answered with says the same.
 
 A status reply naming another reference or UUID fails with `424 asp_error`. The current state and archive
-stay intact. Refresh checks the provider URL and account as well as environment and provider for transmissions
+stay intact. A status reply may leave out `id` and `uuid`, or give them as `null`. Refresh checks the provider URL and account as well as environment and provider for transmissions
 with a saved service identifier. Earlier records without that identifier use the provider information they hold.
 A correction checks the buyer's reverse-charge declarations and verification again. A change to whether
 the supply was internal to a VAT group requires credit and reissue (`409 group_treatment_changed`).
@@ -1255,8 +1257,9 @@ or `import_agent`. There is no general override for (j). For (g)–(i), give the
 (`exclusion_evidence`) and confirm the conditions applied on the supply date. The automatic (h) choice
 uses the natural person's profile declaration. Board work excludes separate consulting. For (i) give
 `customs_value_aed` and `customs_cleared_on` for the goods, including when invoicing only the agent's fee.
-The clearance date controls the cut-off, even for an invoice dated later. A recurring schedule never repeats these facts:
-each of its drafts needs the clearance of its own consignment ([SALES.md](SALES.md#recurring-invoices)).
+The clearance date controls the cut-off, even for an invoice dated later. Only a VAT-registered seller can choose (i). A
+recurring schedule never repeats these facts: each of its drafts needs the clearance of its own consignment
+([SALES.md](SALES.md#recurring-invoices)).
 
 [MD 269/2026](https://mof.gov.ae/wp-content/uploads/2026/12/Ministerial-Decision-No.-269-of-2026-amending-MD-No.-243-of-2025-En.pdf)
 Art. 4 takes effect on Official Gazette publication. Confirm publication before applying the exclusion.
@@ -1277,6 +1280,9 @@ An excluded document is not handed over on issue, in bulk or by the retry queue 
 queued leaves the queue), and is not in the VAT return's `einvoice_not_sent`, the deadlines or the worklist.
 **Send voluntarily** (`POST …/submit?voluntary=true`, audited `einvoice.voluntary`) sends it all the same: from
 then on the transmission deadline also feeds the invoice list and bell for supplies from go-live, without penalty exposure (Art. 4(3)).
+For (g) and (h), a TIN or buyer identifier missing when the invoice was issued is taken from the company profile and the
+customer at the first voluntary sending. Until then an excluded document is emailed and shared as its PDF, without XML.
+**Credit and re-issue** leaves an exclusion found on issue out of the copy, so issuing the copy decides it again.
 
 **A member of a VAT group** (company profile, **We are a member of a VAT group**): its VAT TRN is the
 group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its own Corporate Tax TRN, not the

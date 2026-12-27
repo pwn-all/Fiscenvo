@@ -607,7 +607,7 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     assert_eq!((keys.len(), &keys[0]), (2, &keys[1]));
 
     // A status read while another still waits on the provider is refused (the document's lease): the slow one
-    // records what it was told (no id: ASP-1 stays), and the next read records the provider's new id.
+    // records what it was told (no id: ASP-1 stays), and a different id on the next read cannot replace it.
     let (mut b, p) = (ceo.clone(), format!("{base}/invoices/{eur_id}/refresh"));
     let slow = tokio::spawn(async move { b.call("POST", &p, None).await });
     held.notified().await;
@@ -616,7 +616,9 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     release.notify_one();
     let (status, done) = slow.await.unwrap();
     assert_eq!((status, done["einvoice"]["asp_ref"].as_str()), (StatusCode::OK, Some("ASP-1")), "{done}");
-    ceo.ok("POST", &format!("{base}/invoices/{eur_id}/refresh"), None).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{eur_id}/refresh"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")));
+    assert!(err["message"].as_str().unwrap().contains("different document"));
     let now = ceo.ok("GET", &format!("{base}/invoices/{eur_id}"), None).await;
-    assert_eq!(now["einvoice"]["asp_ref"], "ASP-2");
+    assert_eq!(now["einvoice"]["asp_ref"], "ASP-1");
 }

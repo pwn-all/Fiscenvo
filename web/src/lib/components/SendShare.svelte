@@ -19,6 +19,7 @@
 		id,
 		number,
 		customerEmail = null,
+		hasXml = false,
 		pause = undefined,
 		onsent
 	}: {
@@ -27,6 +28,7 @@
 		id: string;
 		number: string;
 		customerEmail?: string | null;
+		hasXml?: boolean;
 		/** An invoice's reminder pause (`undefined`: not an open invoice, no reminders to pause). */
 		pause?: DunningPause | null;
 		onsent?: () => void;
@@ -126,7 +128,7 @@
 				subject: form.subject.trim() || undefined,
 				message: form.message.trim() || undefined,
 				language: form.language,
-				attach_xml: kind === 'invoice' ? form.attach_xml : undefined,
+				attach_xml: hasXml ? form.attach_xml : undefined,
 				proforma: (kind === 'quote' || kind === 'sales-order') && form.proforma ? true : undefined
 			});
 			toast(t('mail.sent'));
@@ -304,7 +306,7 @@
 		{#if kind === 'quote' || kind === 'sales-order'}
 			<label class="check"><input type="checkbox" bind:checked={form.proforma} /><span>{t('pf.email')}</span></label>
 		{/if}
-		{#if kind === 'invoice'}
+		{#if hasXml}
 			<label class="check"><input type="checkbox" bind:checked={form.attach_xml} /><span>{t('mail.attach_xml')}</span></label>
 		{/if}
 		<div class="row end">

@@ -49,7 +49,7 @@
 			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await f.text(), filename: f.name });
 			await load();
 			toast(t('inb.uploaded'));
-			if (files.length === 1 && last) show(last);
+			if (files.length === 1 && last) await openItem(last.id);
 		} catch (err) {
 			toastError(err);
 		} finally {
@@ -61,7 +61,7 @@
 	let detail = $state<InboundDetail | null>(null);
 	let open = $state(false);
 	// `treatment` empty: line by line, as the document's VAT categories say.
-	let conv = $state({ advance_id: '', category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
+	let conv = $state({ order: '', advance_id: '', category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
 
 	// Only the latest response can enable conversion. Amounts are shown in
 	// document currency, so changing the AED rate does not change this table.
@@ -88,7 +88,7 @@
 	function show(d: InboundDetail) {
 		refreshed = undefined;
 		detail = d;
-		conv = { advance_id: '', category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
+		conv = { order: '', advance_id: '', category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
 		open = true;
 	}
 
@@ -118,6 +118,7 @@
 			if (detail.blocking?.length || preview.totals_match === false) body.confirm = conv.confirm.trim();
 			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate.trim()) body.exchange_rate = decimalInput(conv.exchange_rate).trim();
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
+			else if (conv.order) body.purchase_order_id = conv.order;
 			// A document our customer raised for us is booked as our sale: no purchase options apply (a rate only where it states none).
 			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'purchase_order_id']) delete body[k];
 			else if (detail.expected_bill && conv.replace) body.replaces = detail.expected_bill.id;
@@ -412,6 +413,9 @@
 							{/if}
 							{#if p.order_reference && !detail.purchase_order}
 								<p class="small">{t('po.unmatched', { number: p.order_reference })}</p>
+							{/if}
+							{#if detail.order_choices?.length}
+								<Field id="inb-order" label={t('po.choose_order')} bind:value={conv.order} options={[{ value: '', label: t('po.without_order') }, ...detail.order_choices.map((o) => ({ value: o.id, label: `${o.number} · ${money(o.total, p.currency)}` }))]} />
 							{/if}
 							{#if detail.purchase_order}
 								<label class="check">

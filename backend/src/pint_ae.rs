@@ -180,11 +180,18 @@ fn gln(digits: &str) -> bool {
     (10 - sum % 10) % 10 == *check
 }
 
+// Older contacts used this reporting endpoint in place of a separate onboarding status.
+pub(crate) fn legacy_not_onboarded(buyer: &CustomerData) -> bool {
+    buyer.einvoicing_status.is_none()
+        && buyer.peppol_endpoint.as_deref().map(participant) == Some((EAS_UAE_TIN, ENDPOINT_NOT_ON_PEPPOL))
+}
+
 /// Whether the buyer receives e-invoices over Peppol on `date` (`CustomerData::einvoicing_status`): not when outside
 /// the UAE framework, nor before the day a buyer not yet onboarded goes live.
 pub fn on_peppol(buyer: &CustomerData, date: &str) -> bool {
     match buyer.einvoicing_status.as_deref() {
         Some("not_subject") => false,
+        None => !legacy_not_onboarded(buyer),
         Some("not_onboarded") => buyer.einvoicing_from.as_deref().is_some_and(|d| d <= date),
         _ => true,
     }
@@ -212,7 +219,8 @@ pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<(String,
             return Some((scheme.into(), v.into()));
         }
     }
-    let off_peppol = matches!(buyer.einvoicing_status.as_deref(), Some("not_onboarded" | "not_subject"));
+    let off_peppol = legacy_not_onboarded(buyer)
+        || matches!(buyer.einvoicing_status.as_deref(), Some("not_onboarded" | "not_subject"));
     if flag(doc, FLAG_EXPORT) {
         reported(ENDPOINT_EXPORT)
     } else if off_peppol || buyer.address.country != "AE" {
@@ -2558,6 +2566,17 @@ pub mod tests {
         no_type.customer.as_mut().unwrap().data.einvoicing_status = Some("not_subject".into());
         assert_eq!(endpoint(&no_type), "0235:9900000098");
         assert_eq!(refused(&no_type), ["customer.legal_id_type=required"]);
+        let mut offline = doc_for(
+            CustomerData { peppol_endpoint: Some("9900000098".into()), einvoicing_status: None, ..buyer().data },
+            "00000000",
+            s(),
+        );
+        assert_eq!(endpoint(&offline), "0235:9900000098");
+        let contact = &mut offline.customer.as_mut().unwrap().data;
+        contact.normalize();
+        assert_eq!(contact.einvoicing_status.as_deref(), Some("not_onboarded"));
+        assert!(contact.peppol_endpoint.is_none());
+        assert_eq!(endpoint(&offline), "0235:9900000098");
         let mut legacy = doc_for(
             CustomerData {
                 peppol_endpoint: Some("9900000099".into()),

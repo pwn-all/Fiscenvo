@@ -985,9 +985,12 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
             Ok(DocView {
                 kind,
                 id,
-                // A sale to a consumer is not an e-invoice: no PINT AE XML to attach. Otherwise the copy handed to the
-                // provider, when it was (einvoices::xml).
-                xml: if s.doc.b2c { None } else { Some(crate::einvoices::xml(st, ctx, &s).await?) },
+                // Consumers and unelected exclusions can be issued without the identifiers needed for XML.
+                xml: if s.doc.b2c || s.doc.excluded().is_some() {
+                    None
+                } else {
+                    Some(crate::einvoices::xml(st, ctx, &s).await?)
+                },
                 number,
                 json: for_customer(s.to_json(None)),
                 seller: print.seller.clone(),

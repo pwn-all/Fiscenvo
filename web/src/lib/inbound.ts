@@ -50,6 +50,7 @@ export type InboundParsed = {
 	payable: string;
 	checks: string[];
 };
+type OrderMatch = { id: string; number: string; total: string; status: string };
 export type InboundDetail = InboundSummary & {
 	parsed?: InboundParsed | null;
 	suggestion?: { treatment: string; category: string };
@@ -59,7 +60,9 @@ export type InboundDetail = InboundSummary & {
 	/** The company's item each line is (by GTIN, else the seller's item id as SKU), when one is. */
 	line_items?: ({ id: string; name: string } | null)[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
-	purchase_order?: { id: string; number: string; total: string; status: string } | null;
+	purchase_order?: OrderMatch | null;
+	/** Open orders of this supplier to choose from, when its reference names none of ours. */
+	order_choices?: OrderMatch[];
 	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. */
 	expected_bill?: { id: string; date: string; description: string; net_amount: string; currency: string } | null;
 };

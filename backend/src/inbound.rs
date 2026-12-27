@@ -671,7 +671,7 @@ struct Part {
     rounding: bool,
 }
 
-/// Return each source line's purchase position as well. A long invoice may
+/// Return purchase positions for lines, then each positive header charge's first part. A long invoice may
 /// combine several lines into the same group for VAT and accounting.
 fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
     let mut parts: Vec<Part> = p
@@ -689,6 +689,7 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
             rounding: false,
         })
         .collect();
+    let mut sources: Vec<_> = (0..p.lines.len()).collect();
     // A header adjustment shares its underlying purchases' input-tax restrictions (ER Art. 53).
     if !p.allowance_charges.is_empty() {
         let mut bases = std::collections::BTreeMap::new();
@@ -699,6 +700,9 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
         for a in &p.allowance_charges {
             let description = a.reason.clone().unwrap_or_else(|| if a.charge { "Charge" } else { "Allowance" }.into());
             let total = round2(if a.charge { a.amount } else { -a.amount });
+            if a.charge && total > Decimal::ZERO {
+                sources.push(parts.len());
+            }
             let weights = bases
                 .get(&(a.tax_category.clone(), a.tax_percent))
                 .into_iter()
@@ -741,10 +745,10 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
         });
     }
     if parts.len() <= expenses::MAX_LINES {
-        return (parts, (0..p.lines.len()).collect());
+        return (parts, sources);
     }
     let mut summed: Vec<Part> = Vec::new();
-    let mut positions = Vec::with_capacity(p.lines.len());
+    let mut positions = Vec::with_capacity(parts.len());
     for x in parts {
         let i = match summed.iter().position(|s| {
             s.cat == x.cat && s.percent == x.percent && s.category == x.category && s.rounding == x.rounding
@@ -758,11 +762,9 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
                 summed.len() - 1
             }
         };
-        if positions.len() < p.lines.len() {
-            positions.push(i);
-        }
+        positions.push(i);
     }
-    (summed, positions)
+    (summed, sources.into_iter().map(|i| positions[i]).collect())
 }
 
 /// The purchase lines of a received e-invoice: one for each of its lines and document-level allowances and charges,
@@ -943,13 +945,28 @@ pub fn expense_from(
     data
 }
 
-pub(crate) fn matches_aed(p: &Parsed, fx: Decimal, require: bool) -> bool {
+pub(crate) fn matches_aed(p: &Parsed, fx: Decimal, sale: bool) -> bool {
+    let require = !sale || p.exchange_rate.is_some();
     // IBR-175-AE requires both IBT-111 and BTAE-20. Other UBL profiles can omit them.
     let mandatory = require && p.profile.as_deref().is_some_and(|c| c.contains("@ae-1"));
     let matches = |stated: Option<Decimal>, amount: Decimal| {
         stated.map_or(!mandatory, |aed| amount.checked_mul(fx).map(round2) == Some(aed))
     };
-    p.currency == "AED" || (matches(p.tax_aed, p.tax) && matches(p.tax_inclusive_aed, p.tax_inclusive))
+    // A buyer can add separately rounded AED net and VAT. Accept that exact sum
+    // on a self-billed sale, never a tolerance on VAT or an arbitrary gross.
+    let component_sum = || {
+        sale && p.tax_inclusive_aed.is_some_and(|gross| {
+            p.tax_exclusive.checked_mul(fx).map(round2).zip(p.tax_aed).and_then(|(net, tax)| net.checked_add(tax))
+                == Some(gross)
+                && p.tax_inclusive
+                    .checked_mul(fx)
+                    .map(round2)
+                    .and_then(|total| total.checked_sub(gross))
+                    .is_some_and(|diff| diff.abs() == Decimal::new(1, 2))
+        })
+    };
+    p.currency == "AED"
+        || (matches(p.tax_aed, p.tax) && (matches(p.tax_inclusive_aed, p.tax_inclusive) || component_sum()))
 }
 
 pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
@@ -957,7 +974,7 @@ pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
     let rounding = round2(p.rounding);
     if data.net_amount != round2(p.tax_exclusive) + rounding
         || data.gross() != round2(p.tax_inclusive) + rounding
-        || !matches_aed(p, data.fx(), true)
+        || !matches_aed(p, data.fx(), false)
     {
         return Err(AppError::conflict(
             "totals_mismatch",
@@ -1559,7 +1576,6 @@ async fn convert(
     ctx: &CompanyCtx,
     id: Uuid,
     opts: ConvertIn,
-    mut po: Option<crate::purchasing::Po>,
 ) -> AppResult<(Stored, expenses::StoredExpense)> {
     ctx.require(Role::Accountant)?;
     let (all, expenses_list) = with_duplicates(st, ctx).await?;
@@ -1579,13 +1595,15 @@ async fn convert(
             "A customer raised this for you: it is booked as your sale",
         ));
     }
-    if let Some(po) = &po
-        && (p.kind != "invoice"
-            || item.doc.purchase_order_id.is_some_and(|id| id != po.id)
-            || !crate::purchasing::matches_invoice(po, p))
-    {
-        return Err(AppError::field("purchase_order_id", "invalid"));
-    }
+    let mut po = if let Some(id) = opts.purchase_order_id {
+        if p.kind != "invoice" || item.doc.purchase_order_id.is_some_and(|other| other != id) {
+            return Err(AppError::field("purchase_order_id", "invalid"));
+        }
+        let (order, _) = crate::purchasing::match_for(st, ctx, p, Some(id)).await?;
+        Some(order.ok_or_else(|| AppError::field("purchase_order_id", "invalid"))?)
+    } else {
+        None
+    };
     let mut blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
@@ -1634,10 +1652,16 @@ async fn convert(
                 })
                 .collect();
             let (mut bill, mut unordered) = crate::purchasing::map_lines(&po.doc, &lines);
-            // A header charge has no ordered line to authorise it, just like a separate freight line.
-            unordered.extend(
-                p.allowance_charges.iter().filter(|a| a.charge && a.amount > Decimal::ZERO).map(|a| round2(a.amount)),
-            );
+            for (i, a) in
+                p.allowance_charges.iter().filter(|a| a.charge && round2(a.amount) > Decimal::ZERO).enumerate()
+            {
+                let net = round2(a.amount);
+                if let Some(charge) = po.doc.match_charge(&bill, a.reason.as_deref(), net, lines.len() + i) {
+                    bill.push(charge);
+                } else {
+                    unordered.push(net);
+                }
+            }
             let (_, positions) = purchase_parts(p);
             for b in &mut bill {
                 b.purchase_line = b.purchase_line.map(|i| positions[i]);
@@ -1807,19 +1831,11 @@ async fn read(
             );
         }
     }
-    // Never silently substitute another order when the portal and XML disagree.
     if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
-        out["purchase_order"] = match s.doc.purchase_order_id {
-            Some(id) => crate::purchasing::load(&st, &ctx, id)
-                .await
-                .ok()
-                .filter(|po| crate::purchasing::matches_invoice(po, p))
-                .map_or(
-                    Value::Null,
-                    |po| json!({"id": po.id, "number": po.number, "total": po.doc.totals().total, "status": po.status}),
-                ),
-            None => json!(crate::purchasing::match_for(&st, &ctx, p).await?),
-        };
+        let (suggestion, choices) = crate::purchasing::match_for(&st, &ctx, p, s.doc.purchase_order_id).await?;
+        let summary = |po: crate::purchasing::Po| json!({"id": po.id, "number": po.number, "total": po.doc.totals().total, "status": po.status});
+        out["purchase_order"] = json!(suggestion.map(summary));
+        out["order_choices"] = json!(choices.into_iter().map(summary).collect::<Vec<_>>());
     }
     if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
         // The expected bill of a recurring schedule it most likely is (B090): converting it with `replaces` books it
@@ -1892,17 +1908,7 @@ async fn post_convert(
         let invoice = json!({ "id": sale.id, "number": sale.number, "kind": sale.kind });
         return Ok(Json(json!({ "inbound": item.detail(None, &us), "invoice": invoice })));
     }
-    let po = match opts.purchase_order_id {
-        Some(po) => {
-            let po = crate::purchasing::load(&st, &ctx, po).await?;
-            if !crate::purchasing::allowed(&po.status, "bill") {
-                return Err(AppError::field("purchase_order_id", "invalid")); // checked before the expense exists
-            }
-            Some(po)
-        }
-        None => None,
-    };
-    let (item, expense) = convert(&st, &ctx, id, opts, po).await?;
+    let (item, expense) = convert(&st, &ctx, id, opts).await?;
     Ok(Json(json!({ "inbound": item.detail(None, &us), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
@@ -2119,7 +2125,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "import_inbound_invoice",
-        description: "Turn a received supplier e-invoice into an expense with the XML attached. VAT treatment and category are suggested unless given.",
+        description: "Turn a received supplier e-invoice into an expense with the XML attached. It bills the open purchase order the invoice names; when `purchase_order_not_matched` is true, tell the user it was booked without one. VAT treatment and category are suggested unless given.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2177,16 +2183,32 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         "import_inbound_invoice" => {
             let key = s("invoice").unwrap_or_default();
             let all = load_all(st, ctx).await?;
-            let id = all
+            let found = all
                 .iter()
                 .find(|x| {
                     x.id.to_string() == key
                         || x.doc.parsed.as_ref().is_some_and(|p| p.number.eq_ignore_ascii_case(&key))
                 })
-                .map(|x| x.id)
                 .ok_or_else(AppError::not_found)?;
-            let opts = ConvertIn { category: s("category"), treatment: s("treatment"), ..Default::default() };
-            let (item, expense) = convert(st, ctx, id, opts, None).await?;
+            // The order the supplier named is billed with it. A similar amount alone names none.
+            let chosen = found.doc.purchase_order_id;
+            let named = found.doc.parsed.as_ref().filter(|p| {
+                found.status == "ready"
+                    && p.kind == "invoice"
+                    && (chosen.is_some() || crate::purchasing::order_reference(p).is_some())
+            });
+            let order = match named {
+                Some(p) => crate::purchasing::match_for(st, ctx, p, chosen).await?.0,
+                None => None,
+            };
+            let unmatched = named.is_some() && order.is_none();
+            let opts = ConvertIn {
+                category: s("category"),
+                treatment: s("treatment"),
+                purchase_order_id: order.as_ref().map(|o| o.id),
+                ..Default::default()
+            };
+            let (item, expense) = convert(st, ctx, found.id, opts).await?;
             let summary = import_summary(&expense.data);
             let card = ChatAction {
                 tool: name.into(),
@@ -2194,7 +2216,9 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 summary,
                 link: Some(format!("/c/{}/expenses?open={}", ctx.id, expense.id)),
             };
-            Ok((json!({ "inbound": item.summary(None, &Us::default()), "expense_id": expense.id }), Some(card)))
+            let out = json!({ "inbound": item.summary(None, &Us::default()), "expense_id": expense.id,
+                "purchase_order": order.map(|o| o.number), "purchase_order_not_matched": unmatched });
+            Ok((out, Some(card)))
         }
         _ => Ok((json!({ "error": "unknown tool" }), None)),
     }

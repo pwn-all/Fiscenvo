@@ -71,7 +71,8 @@ statement of account): see [PORTAL.md](PORTAL.md).
 { to?: string[]; cc?: string[];          // default: the customer's email; at most 10 recipients
   subject?: string; message?: string;     // default subject: "Invoice INV-00004 from Falcon / فاتورة …"
   language?: "both" | "en" | "ar";        // default both (English, then Arabic)
-  attach_xml?: boolean }                  // invoices: attach the PINT AE XML (default true)
+  attach_xml?: boolean }                  // invoices: attach the PINT AE XML (default true; none for a
+                                          // consumer's invoice or an excluded transaction)
 ```
 
 A credit note is announced as one ("Credit note CN-00003 …", the amount credited to the account, nothing to pay). An

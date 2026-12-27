@@ -299,6 +299,7 @@ struct Received {
     pending: Vec<String>,
     broken: bool,
     bridge_down: bool,
+    bridge_limit: Option<usize>,
     receipt: Option<String>,
 }
 type Shared = Arc<Mutex<Received>>;
@@ -406,8 +407,8 @@ fn providers(fake: Shared) -> axum::Router {
                     }
                     let from: usize = after.trim_start_matches('b').parse().unwrap_or(0);
                     let docs: Vec<Value> =
-                        f.bridge.iter().skip(from).map(|(id, xml)| json!({ "id": id, "xml": (id != "pending").then_some(xml), "received_at": f.receipt })).collect();
-                    Json(json!({ "documents": docs, "next": format!("b{}", f.bridge.len().max(from)) })).into_response()
+                        f.bridge.iter().skip(from).take(f.bridge_limit.unwrap_or(usize::MAX)).map(|(id, xml)| json!({ "id": id, "xml": (id != "pending").then_some(xml), "received_at": f.receipt })).collect();
+                    Json(json!({ "documents": docs, "next": format!("b{}", from+docs.len()) })).into_response()
                 }
             }),
         )
@@ -564,13 +565,18 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
     fake.lock().unwrap().bridge[1].0 = "pending".into();
     assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
+    fake.lock().unwrap().bridge_limit = Some(1);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
+    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 8);
+    assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
     fake.lock().unwrap().bridge[1].0 = "lead".into();
-    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     // Read on to the end of the inbox, then from where it ended.
     assert_eq!(
         fake.lock().unwrap().asked[4..],
-        ["bridge:", "bridge:", "bridge:", "bridge:b2", "bridge:b2"].map(String::from)
+        ["bridge:", "bridge:", "bridge:", "bridge:b1", "bridge:b1", "bridge:b1", "bridge:b2", "bridge:b2"]
+            .map(String::from)
     );
     assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 9);
     let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
