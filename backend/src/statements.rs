@@ -12,7 +12,7 @@
 //!   confirmed (sales settings: off, warn or block, open orders counted or not); an owner or admin may go past it with
 //!   a reason, kept on the document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
@@ -622,10 +622,25 @@ pub fn summarize(items: &[Item], buckets: &[u32]) -> (Vec<AgingRow>, Vec<Decimal
     (by.into_values().collect(), totals, total)
 }
 
+/// A stock receipt or landed cost whose supplier's bill is not in the books yet, whole or in part.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct Unbilled {
+    date: String,
+    days: i64,
+    /// The purchase order's or landed cost's number.
+    reference: String,
+    description: String,
+    /// The order's supplier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    party: Option<String>,
+    aed: Decimal,
+}
+
 /// The control account on the ledger at the end of `as_of` (accrual), as an asset (1100) or a liability (2000); the
-/// part of it stock receipts and landed costs booked before their purchase (received, not billed yet); and the part an
-/// exchange revaluation run restated (`fx.rs`: on its day only, reversed the next), as documents stay at their rates.
-fn control(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]) -> (Decimal, Decimal, Decimal) {
+/// part of it stock receipts and landed costs booked before their purchase (received, not billed yet), oldest first; and
+/// the part an exchange revaluation run restated (`fx.rs`: on its day only, reversed the next), as documents stay at
+/// their rates.
+fn control(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]) -> (Decimal, Vec<Unbilled>, Decimal) {
     let sign = if account == ledger::acct::PAYABLES { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
     let zero = round2(Decimal::ZERO);
     if items.iter().any(|i| i.currency != "AED") {
@@ -636,18 +651,35 @@ fn control(books: &ledger::Books, account: &str, as_of: Date, items: &mut [Item]
             }
         }
     }
-    let (mut all, mut stock, mut revalued) = (zero, zero, zero);
+    let (mut all, mut revalued) = (zero, zero);
+    // A receipt and what its bills clear carry its id, the receipt first (`items::postings`).
+    let (mut stock, mut at): (Vec<Unbilled>, HashMap<Uuid, usize>) = Default::default();
     for p in books.postings(ledger::Basis::Accrual).iter().filter(|p| p.date <= as_of) {
         for l in p.lines.iter().filter(|l| l.account == account) {
             let x = sign * (l.debit - l.credit);
             all += x;
             match p.source {
-                "stock" => stock += x,
+                "stock" => {
+                    let i = *at.entry(p.source_id.unwrap_or_default()).or_insert(stock.len());
+                    if i == stock.len() {
+                        stock.push(Unbilled {
+                            date: p.date.to_string(),
+                            days: (as_of - p.date).whole_days(),
+                            reference: p.reference.clone(),
+                            description: p.memo.clone(),
+                            party: None,
+                            aed: zero,
+                        });
+                    }
+                    stock[i].aed += x;
+                }
                 "fx_revaluation" => revalued += x,
                 _ => {}
             }
         }
     }
+    stock.retain(|u| !u.aed.is_zero());
+    stock.sort_by(|a, b| (&a.date, &a.reference).cmp(&(&b.date, &b.reference)));
     (all, stock, revalued)
 }
 
@@ -712,7 +744,19 @@ pub async fn aging(
     by_date: bool,
     buckets: &[u32],
 ) -> AppResult<Value> {
-    let books = ledger::Books::load(st, ctx).await?;
+    aging_of(st, ctx, &ledger::Books::load(st, ctx).await?, payables, as_of, by_date, buckets).await
+}
+
+/// `aging` from books already loaded.
+pub(crate) async fn aging_of(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    books: &ledger::Books,
+    payables: bool,
+    as_of: Date,
+    by_date: bool,
+    buckets: &[u32],
+) -> AppResult<Value> {
     let (items, account): (Vec<Item>, &str) = if payables {
         let profiles = suppliers::load_all(st, ctx).await?;
         let items = books
@@ -746,15 +790,23 @@ pub async fn aging(
     items.sort_by(|a, b| {
         (a.party.to_lowercase(), &a.date, &a.number).cmp(&(b.party.to_lowercase(), &b.date, &b.number))
     });
-    let (ledger_total, stock, revalued) = control(&books, account, as_of, &mut items);
+    let (ledger_total, mut unbilled, revalued) = control(books, account, as_of, &mut items);
+    if payables && !unbilled.is_empty() {
+        let orders = crate::purchasing::load_all(st, ctx).await?;
+        for u in &mut unbilled {
+            let order = orders.iter().find(|o| !u.reference.is_empty() && o.number == u.reference);
+            u.party = order.map(|o| o.doc.input.supplier.name.clone());
+        }
+    }
     let (rows, totals, total) = summarize(&items, buckets);
-    let received = if payables { stock } else { round2(Decimal::ZERO) };
+    let received = unbilled.iter().map(|u| u.aed).sum::<Decimal>() + round2(Decimal::ZERO);
     Ok(json!({
         "as_of": as_of.to_string(), "by": if by_date { "date" } else { "due" }, "buckets": buckets,
         "labels": bucket_labels(buckets), "rows": rows, "totals": totals, "total": total, "items": items,
         "reconciliation": {
             "account": account, "ledger": ledger_total, "documents": total,
             "received_not_billed": if payables { Some(received) } else { None },
+            "unbilled": unbilled,
             "revaluation": revalued,
             "difference": ledger_total - total - received - revalued,
         },
@@ -814,10 +866,7 @@ pub fn aging_sheets(r: &Value, payables: bool) -> Vec<Sheet> {
     };
     summary.rows.push(line(format!("Ledger {} / دفتر الأستاذ", s(&rec["account"])), &rec["ledger"]));
     if payables {
-        summary.rows.push(line(
-            "Received, not billed / تم استلامها، ولم يتم إصدار فواتير لها".into(),
-            &rec["received_not_billed"],
-        ));
+        summary.rows.push(line("Received, not billed / تم الاستلام دون فاتورة".into(), &rec["received_not_billed"]));
     }
     summary.rows.push(line("Exchange revaluation / إعادة تقييم العملات الأجنبية".into(), &rec["revaluation"]));
     summary.rows.push(line("Difference / الفرق".into(), &rec["difference"]));
@@ -852,7 +901,27 @@ pub fn aging_sheets(r: &Value, payables: bool) -> Vec<Sheet> {
             s(&i["aed"]),
         ]);
     }
-    vec![summary, detail]
+    let mut out = vec![summary, detail];
+    if let Some(list) = r["reconciliation"]["unbilled"].as_array().filter(|u| !u.is_empty()) {
+        let header = [
+            "Received / تاريخ الاستلام",
+            "Days / الأيام",
+            "Order / أمر الشراء",
+            "Supplier / المورد",
+            "Description / الوصف",
+            "AED / درهم إماراتي",
+        ];
+        let row = |u: &Value| ["date", "days", "reference", "party", "description", "aed"].map(|k| s(&u[k])).to_vec();
+        out.push(Sheet {
+            title: "Received, not billed / تم الاستلام دون فاتورة".into(),
+            note: format!("At {at}"),
+            header: header.iter().map(|h| h.to_string()).collect(),
+            numeric: vec![false, true, false, false, false, true],
+            rows: list.iter().map(row).collect(),
+            strong: Vec::new(),
+        });
+    }
+    out
 }
 
 async fn aging_route(st: &AppState, ctx: &CompanyCtx, payables: bool, q: &AgingQuery) -> AppResult<Response> {

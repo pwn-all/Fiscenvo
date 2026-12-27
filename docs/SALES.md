@@ -274,7 +274,8 @@ admins get an email.
 - **One letter per customer.** A customer whose invoices just reached a level gets one email at the highest level among
   them, listing every invoice of it that reached a level (number, what is due, the due date, its link), the total due
   per currency and the invoices' PDFs (up to 10), with the statement of open items when the level says so. Beyond 20
-  invoices the letter lists the 20 due first, counts the others in its number and total, and attaches the statement. The letter
+  invoices the letter lists the 20 due first, counts the others in its number and total, and attaches the statement.
+  Credit the customer has not used yet (credit notes, overpayments, advances) is named per currency. The letter
   is claimed on the customer for the day (`dunning:{day}`), so two automation runs at once send it once; it is logged
   on each invoice (`reminder`) and on the customer's timeline (`dunning`).
 - **Pauses.** A customer (`dunning_pause: { until?, reason? }` on the customer: a dispute, a promise to pay) or one

@@ -5,7 +5,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money, monthLabel, today } from '#lib/format.ts';
+	import { date, dateTime, money, monthLabel, num, today } from '#lib/format.ts';
 	import { fixedDeductions, needsPay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type PayrollSettings, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
@@ -168,6 +168,7 @@
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
 	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
 	// Lines whose salary IBAN the bank did not confirm as the employee's: a warning before the WPS file goes out.
+	const problems = $derived(Object.entries(run?.problems ?? {}).map(([field, code]) => ({ field, name: run!.lines[Number(field.split('.')[1])]?.name ?? '', code })));
 	const ibanWarned = $derived((run?.iban_warnings ?? []).map((w) => run!.lines.find((l) => l.employee_id === w.employee_id)?.name).filter(Boolean));
 	const DEDUCTION_KINDS: DeductionKind[] = ['other', 'absence', 'advance', 'loan', 'penalty', 'overpayment', 'damage', 'iloe_fine'];
 
@@ -733,7 +734,11 @@
 					<dl class="facts">
 						<dt>{t('stl.reason')}</dt><dd>{t(`stl.r_${s.reason}`)} · {date(s.last_day)}</dd>
 						<dt>{t('stl.gratuity', { years: s.years })}</dt><dd class="num">{money(s.gratuity)}</dd>
-						<dt>{t('stl.leave_pay', { days: s.leave_days })}</dt><dd class="num">{money(s.leave_pay)}</dd>
+						<dt>
+							{t('stl.leave_pay', { days: s.leave_days })}
+							{#if s.leave_balance?.startsWith('-')}<br /><span class="small muted">{t('stl.leave_over', { n: num(s.leave_balance.slice(1)) })}</span>{/if}
+						</dt>
+						<dd class="num">{money(s.leave_pay)}</dd>
 						{#if Number(s.notice_pay)}<dt>{t('stl.notice_pay', { days: s.notice_days })}</dt><dd class="num">{money(s.notice_pay)}</dd>{/if}
 						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
 						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
@@ -872,6 +877,12 @@
 				</div>
 			{/if}
 			{#if dirty}<p class="alert warn small" role="status" dir="auto">{t('prl.unsaved')}</p>{/if}
+			{#if problems.length && !dirty && !belowMinimum.length}
+				<div class="alert warn stack tight" role="status">
+					<strong>{t('prl.problems')}</strong>
+					{#each problems as p (p.field)}<span>{p.name}: {tc('v', p.code)}</span>{/each}
+				</div>
+			{/if}
 			{#if approvalError}<div class="alert danger" role="alert">{approvalError}</div>{/if}
 			{#if belowMinimum.length}
 				<div class="alert danger stack tight" role="alert">

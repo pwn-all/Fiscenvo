@@ -8,9 +8,10 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { bankPage } from '#lib/bank.ts';
+	import { equalDecimals } from '#lib/calc.ts';
 	import { paginate } from '#lib/paging.ts';
 	import { CURRENCIES, type AiSettings } from '#lib/types.ts';
-	import type { BankAccount, BankImport, BankOverview, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
+	import type { BankAccount, BankBalances, BankImport, BankOverview, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
@@ -19,6 +20,7 @@
 	import Pager from '#lib/components/Pager.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
+	import BankTotals from '#lib/components/BankBalances.svelte';
 	import BankImportWizard from '#lib/components/BankImport.svelte';
 	import BankReconcile from '#lib/components/BankReconcile.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
@@ -78,6 +80,8 @@
 	let countOpen = $state(false);
 	let statementOpen = $state(false);
 	const chosen = $derived(overview?.accounts.find((a) => a.id === selected) ?? null);
+	let balances = $state<BankBalances | null>(null);
+	const held = $derived(new Map(balances?.accounts.map((a) => [a.id, a])));
 
 	$effect(() => {
 		const id = cid;
@@ -98,6 +102,7 @@
 	async function loadOverview() {
 		try {
 			overview = await get<BankOverview>(`${api}/accounts`);
+			get<BankBalances>(`${api}/balances`).then((b) => (balances = b), () => {}); // the figures of the dashboard's card
 			imports = await get<BankImport[]>(`${api}/imports`);
 		} catch (e) {
 			error = errorText(e);
@@ -372,8 +377,10 @@
 			{#if canWrite()}<button class="btn primary" style="margin-top: 16px" onclick={() => editAccount(null)}><Icon name="plus" size={18} />{t('bank.add_account')}</button>{/if}
 		</section>
 	{:else}
+		{#if balances?.accounts.length}<BankTotals {cid} data={balances} compact />{/if}
 		<div class="accounts">
 			{#each overview.accounts as a, i (a.id)}
+				{@const now = held.get(a.id)}
 				<div class="card acc rise" class:on={selected === a.id} style="--i: {i}">
 					<button type="button" class="pick" aria-pressed={selected === a.id} onclick={() => filter(selected === a.id ? '' : a.id, status)}>
 						<span class="row between">
@@ -387,15 +394,18 @@
 						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : a.kind === 'cash' ? t('tr.cash_badge') : null, a.custodian, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
 						{#if a.kind === 'card'}
 							<!-- A card's balance is negative while purchases are owed: shown as what is owed. -->
-							<span class="balance"><Amount value={String(-Number(a.balance))} currency={a.currency} /></span>
+							<span class="balance"><Amount value={String(-Number(now?.balance ?? a.balance))} currency={a.currency} /></span>
 							<span class="small muted">{t('bank.card_owed')}</span>
 						{:else}
-							<span class="balance"><Amount value={a.balance} currency={a.currency} /></span>
+							<span class="balance"><Amount value={now?.balance ?? a.balance} currency={a.currency} /></span>
 						{/if}
 						<span class="small muted">
 							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })}{' · '}{/if}
-							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{/if}
+							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{:else if now?.from_books && a.kind !== 'cash'}{t('dash.bank_from_books')}{/if}
 						</span>
+						{#if now?.books && !equalDecimals(now.books, now.balance_aed)}
+							<span class="small muted">{t('dash.bank_books', { amount: money(a.kind === 'card' ? String(-Number(now.books)) : now.books) })}</span>
+						{/if}
 						{#if a.comparison}<ProviderBalance balance={a.comparison} />{/if}
 					</button>
 					{#if canWrite()}<button type="button" class="btn ghost icon sm edit" aria-label={t('bank.edit_account')} onclick={() => editAccount(a)}><Icon name="edit" size={16} /></button>{/if}

@@ -721,6 +721,8 @@ the one after the current close date (the start of the year when the books were 
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
 | Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
 | Purchases of a company not registered for VAT that claim input tax ([PURCHASING.md](PURCHASING.md#lines)) | no |
+| Bank and card accounts in AED with lines up to the day that no signed [reconciliation statement](BANK.md#reconciliation-statements) covers | no |
+| Receivables (1100) and payables (2000) at the day that the open documents do not explain ([STATEMENTS.md](STATEMENTS.md#ageing-aged-receivables-and-payables)) | no |
 | A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
 **Mainland companies.** [Federal Decree-Law 32/2021 on Commercial Companies](https://uaelegislation.gov.ae/en/legislations/1542), Arts. 103, 241, 243, 308 and 309.

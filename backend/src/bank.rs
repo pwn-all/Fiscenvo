@@ -595,6 +595,24 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, 
         .collect()
 }
 
+/// Bank and card accounts in AED with statement lines up to `to` that no signed reconciliation covers
+/// (`reconciliation.rs`): their names.
+pub(crate) async fn not_signed_off(st: &AppState, ctx: &CompanyCtx, to: Date) -> AppResult<Vec<String>> {
+    let open: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT t.account_id FROM bank_transactions t WHERE t.company_id = $1 AND t.date <= $2 \
+         AND t.voided_at IS NULL AND NOT EXISTS (SELECT 1 FROM bank_reconciliations r WHERE r.company_id = $1 \
+         AND r.account_id = t.account_id AND r.status = 'locked' AND r.statement_date >= t.date)",
+    )
+    .bind(ctx.id)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?;
+    let reconciled =
+        |a: &AccountData| !a.archived && a.currency == AED && matches!(a.kind.as_str(), "" | "bank" | "card");
+    let accounts = load_accounts(st, ctx).await?.into_iter();
+    Ok(accounts.filter(|(id, a)| open.contains(id) && reconciled(a)).map(|(_, a)| a.name).collect())
+}
+
 /// Archived accounts holding lines not reconciled dated on or before `to`: `(id, name, lines)`. They still block
 /// closing (docs/LEDGER.md "Closing a period"), and only bringing the account back lets them be settled.
 pub(crate) async fn archived_unmatched(
@@ -1559,7 +1577,9 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         }
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
         let booked = books.get(&a.ledger_code).copied();
-        let held = booked.filter(|_| a.cash()).unwrap_or_else(|| balance(a, &lines));
+        // Nothing imported yet: what the books say, once something is booked on the account.
+        let unseen = lines.is_empty() && whole && a.currency == AED && booked.is_some_and(|b| !b.is_zero());
+        let held = booked.filter(|_| a.cash() || unseen).unwrap_or_else(|| balance(a, &lines));
         let aed = round2(held * rates.get(a.currency.as_str()).copied().flatten().unwrap_or_else(|| a.rate()));
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
         *totals.entry(kind).or_default() += aed;
@@ -1567,7 +1587,7 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         rows.push(json!({
             "id": id, "name": a.name, "kind": kind, "bank": a.bank, "iban": a.iban, "currency": a.currency,
             "balance": held, "balance_aed": aed, "books": booked.filter(|_| whole),
-            "last_date": lines.first().map(|t| t.date.to_string()),
+            "from_books": a.cash() || unseen, "last_date": lines.first().map(|t| t.date.to_string()),
             "unmatched": lines.iter().filter(|t| t.data.status() == "unmatched").count(),
         }));
     }

@@ -15,6 +15,8 @@
 	import Icon from '../Icon.svelte';
 
 	let { cid, onchange }: { cid: string; onchange: () => void } = $props();
+	// What to do with the accounts a check names; the others are clearing accounts on 1010.
+	const ACCOUNTS: Record<string, 'cl.chk_archived' | 'cl.chk_sign'> = { bank_unreconciled: 'cl.chk_archived', reconciliation_not_signed: 'cl.chk_sign' };
 	// The last day of the month before this one.
 	const lastMonthEnd = () => {
 		const d = new Date(today() + 'T00:00:00Z');
@@ -138,7 +140,7 @@
 								{#if !x.ok && x.remaining}
 									<span class="small">{t('cl.reserve_journal', { amount: x.remaining })}</span>
 								{/if}
-								{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t(x.key === 'bank_unreconciled' ? 'cl.chk_archived' : 'cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>
+								{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t(ACCOUNTS[x.key] ?? 'cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>
 						</span>
 						{#if !x.ok}<span class="badge {x.blocking ? 'danger' : 'warn'}">{x.count}</span><a class="btn sm" href={x.href}>{t('cl.view')}</a>{/if}
 					</li>

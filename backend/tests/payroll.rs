@@ -421,7 +421,7 @@ fn dec(v: &Value) -> Decimal {
 
 async fn tb_of(b: &mut Browser, base: &str, as_of: &str, basis: &str) -> std::collections::HashMap<String, Decimal> {
     let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis={basis}"), None).await;
-    assert_eq!(tb["total_debit"], tb["total_credit"], "{basis} trial balance balances: {tb}");
+    assert_eq!(dec(&tb["total_debit"]), dec(&tb["total_credit"]), "{basis} trial balance balances: {tb}");
     tb["rows"]
         .as_array()
         .unwrap()
@@ -504,6 +504,7 @@ async fn pensions_minimum_wage_and_the_wps_calendar() {
     let (i, _) = line_of(&jul, &hamad);
     let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{jul_id}"))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(jul["problems"], err["fields"], "the draft says so before anyone approves it");
     assert_eq!(err["fields"].as_object().unwrap().len(), 1, "only Hamad: {err}");
     assert_eq!(err["fields"][format!("lines.{i}")], "below_emirati_minimum_wage");
     let (status, err) = ceo
@@ -757,6 +758,8 @@ async fn loans_final_settlement_and_experience_certificate() {
         (status, err["fields"][format!("lines.{i}.deductions")].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_legal_limit"))
     );
+    let draft = ceo.ok("GET", &p(&format!("payroll/runs/{oct_id}")), None).await;
+    assert_eq!(draft["problems"], err["fields"]);
     ceo.ok(
         "PUT",
         &p(&format!("payroll/runs/{oct_id}")),

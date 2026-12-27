@@ -1123,6 +1123,7 @@ export const en = {
 	'dash.bank_clearing': 'With payment providers: {amount}',
 	'dash.bank_card': 'Owed on cards: {amount}',
 	'dash.bank_no_statement': 'No statement yet',
+	'dash.bank_from_books': 'From the books, no statement yet',
 	'dash.bank_unassigned': 'Recorded without an account',
 	'dash.bank_unassigned_sub': 'Payments booked to 1010 Bank before an account was chosen',
 	'dash.sales': 'Sales',

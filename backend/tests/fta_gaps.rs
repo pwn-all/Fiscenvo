@@ -3151,10 +3151,12 @@ async fn input_vat_deferred_until_verified() {
     let profile = format!("{base}/suppliers/{}", id(&echo));
     let mut lower = echo.clone();
     lower["expected_annual_aed"] = json!("80000");
-    b.ok("PUT", &profile, Some(lower)).await;
+    let saved = b.ok("PUT", &profile, Some(lower)).await;
     assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "400.00");
     assert_eq!(box9(&b.ok("GET", &format!("{base}/filings/vat/{next}"), None).await).1, "400.00");
-    b.ok("PUT", &profile, Some(echo.clone())).await;
+    let mut back = echo.clone();
+    back["updated_at"] = saved["updated_at"].clone();
+    b.ok("PUT", &profile, Some(back)).await;
     let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
                         "identity_document": true, "premises": "visit", "premises_fit": true });
     b.ok("POST", &format!("{base}/suppliers/{}/checks", id(&echo)), Some(check)).await;
@@ -3669,11 +3671,8 @@ async fn the_tax_archive_and_the_close_checklist() {
     let check =
         |c: &Value, key: &str| c["checks"].as_array().unwrap().iter().find(|x| x["key"] == key).unwrap().clone();
     let web = base.replace("/api/companies/", "/c/");
-    let from = c["period_start"].as_str().unwrap();
-    assert_eq!(
-        check(&c, "draft_invoices")["href"],
-        format!("{web}/invoices?filter=draft&from={from}&to=2026-05-31").as_str()
-    );
+    // One of the drafts is dated in June: the list is not narrowed to the period.
+    assert_eq!(check(&c, "draft_invoices")["href"], format!("{web}/invoices?filter=draft").as_str());
     let lines = check(&c, "bank_unreconciled");
     assert_eq!((lines["href"].as_str(), &lines["accounts"]), (Some(format!("{web}/bank").as_str()), &Value::Null));
     let archive = format!("{base}/bank/accounts/{}/archive", id(&account));
@@ -3700,7 +3699,13 @@ async fn the_tax_archive_and_the_close_checklist() {
     let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "P1").unwrap());
     b.ok("POST", &format!("{base}/bank/transactions/{line}/ignore"), Some(json!({ "ignored": true }))).await;
     b.call("DELETE", &format!("{base}/invoices/{draft_id}"), None).await;
-    // Only a credit note left as a draft: the link opens the list on the credit notes.
+    let mut done = task.clone();
+    done["status"] = json!("done");
+    b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
+    let (status, err) = code(admin.call("POST", &format!("{close}/close"), Some(json!({}))).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
+    b.call("DELETE", &format!("{base}/invoices/{later_id}"), None).await;
+    // Only a credit note left as a draft: the link opens the list on the credit notes of the period.
     let note = json!({ "kind": "credit_note", "customer_id": customer, "issue_date": "2026-05-25", "currency": "AED",
         "payment_means": "30", "transaction_flags": "00000000",
         "credit_note": { "original_number": "EXT-103", "original_issue_date": "2026-05-20", "previous_aed": "800",
@@ -3708,15 +3713,13 @@ async fn the_tax_archive_and_the_close_checklist() {
         "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
                     "tax_category": "S" }] });
     let note = id(&b.ok("POST", &format!("{base}/invoices"), Some(note)).await);
-    let drafts = check(&b.ok("GET", &close, None).await, "draft_invoices");
-    assert!(drafts["href"].as_str().unwrap().ends_with("&to=2026-05-31&kind=credit_note"), "{drafts}");
+    let c = b.ok("GET", &close, None).await;
+    let from = c["period_start"].as_str().unwrap();
+    assert_eq!(
+        check(&c, "draft_invoices")["href"],
+        format!("{web}/invoices?filter=draft&from={from}&to=2026-05-31&kind=credit_note").as_str()
+    );
     b.ok("DELETE", &format!("{base}/invoices/{note}"), None).await;
-    let mut done = task.clone();
-    done["status"] = json!("done");
-    b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
-    let (status, err) = code(admin.call("POST", &format!("{close}/close"), Some(json!({}))).await);
-    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
-    b.call("DELETE", &format!("{base}/invoices/{later_id}"), None).await;
     let c = b.ok("GET", &close, None).await;
     assert_eq!((c["ready"].as_bool(), c["tasks"][0]["done_by"].as_str()), (Some(true), Some("Aisha Owner")), "{c}");
     let c = admin.ok("POST", &format!("{close}/close"), Some(json!({}))).await;

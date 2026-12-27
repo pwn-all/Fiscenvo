@@ -220,6 +220,20 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         check["comparison"] = c;
         list.push(check);
     }
+    let unsigned = crate::bank::not_signed_off(st, ctx, to).await?;
+    let mut check = item("reconciliation_not_signed", unsigned.len(), false, format!("{base}/bank"));
+    check["accounts"] = json!(unsigned);
+    list.push(check);
+    // The control accounts against the open documents (docs/STATEMENTS.md "Ageing").
+    for (key, payables) in [("receivables_difference", false), ("payables_difference", true)] {
+        let buckets = &crate::statements::BUCKETS;
+        let aged = crate::statements::aging_of(st, ctx, &books, payables, to, false, buckets).await?;
+        let left = &aged["reconciliation"]["difference"];
+        let differs = left.as_str().and_then(|d| d.parse::<Decimal>().ok()).is_some_and(|d| !d.is_zero());
+        let mut check = item(key, usize::from(differs), false, format!("{base}/accounting?tab=reports"));
+        check["amount"] = left.clone();
+        list.push(check);
+    }
     let form = ctx.profile(&st.db).await?.legal_form;
     if let Some(rate) = reserve_rate(&form) {
         let reports = format!("{base}/accounting?tab=reports");

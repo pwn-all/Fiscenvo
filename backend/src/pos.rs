@@ -3599,14 +3599,14 @@ mod tests {
         (morning.id, afternoon.id) = (Uuid::from_u128(2), Uuid::from_u128(1));
         assert_eq!(points(&[morning, afternoon], None, day("2027-05-02")).0, d("99"));
         // 200 points worth 10.00 on a sale of 100.00 net take 100 x 10 / 110 = 9.09 of it: half of them are used
-        // (4.54 left of 9.09, released 4.55), the rest expires.
+        // (4.545 left, 4.55 on the books, so 4.54 released), the rest expires.
         let (sale, used) = (ev("2027-01-10", "200", "0"), ev("2027-02-10", "0", "100"));
         let sale = PointsEvent { award: Some(award(d("100"), d("10"))), ..sale };
         assert_eq!(sale.award, Some(d("9.09")));
         let mut released = Vec::new();
         let (left, expired) = point_movements(&[sale, used], Some(12), day("2028-01-10"), |_, c| released.push(c));
-        assert_eq!((left, released), (d("0"), vec![d("0"), d("4.55")]));
-        assert_eq!(round2(expired[0].1 * expired[0].2), d("4.54"));
+        assert_eq!((left, released), (d("0"), vec![d("0"), d("4.54")]));
+        assert_eq!(round2(expired[0].1 * expired[0].2), d("4.55"));
     }
 
     use super::*;

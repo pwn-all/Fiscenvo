@@ -2365,6 +2365,39 @@ async fn signing_requires_the_reviewed_statement_even_after_offsetting_entries()
     assert_eq!(saved["unmatched"], revised["unmatched"]);
 }
 
+/// Closing names what the evidence leaves open, without blocking: an account whose lines no signed reconciliation covers up
+/// to the day, and balances on 1100 and 2000 that no open document explains (docs/LEDGER.md "Closing a period").
+#[tokio::test]
+async fn the_close_compares_the_books_with_statements_and_documents() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("close-evidence").await else { return };
+    let name = b.ok("GET", &format!("{base}/bank/accounts"), None).await["accounts"][0]["name"].clone();
+    statement(&mut b, &base, &acc, "05/02/2026;Charge;F1;25.00;\n06/02/2026;Refund;F2;;25.00\n").await;
+    let check = async |b: &mut Browser, key: &str| {
+        let c = b.ok("GET", &format!("{base}/close/2026-02-28"), None).await;
+        let found = c["checks"].as_array().unwrap().iter().find(|x| x["key"] == key).unwrap().clone();
+        assert_eq!(found["blocking"], false, "{found}");
+        (found["ok"].as_bool().unwrap(), found)
+    };
+    let sign = format!("{base}/bank/accounts/{acc}/reconciliations");
+    let (ok, open) = check(&mut b, "reconciliation_not_signed").await;
+    assert_eq!((ok, &open["accounts"]), (false, &json!([name])));
+    b.ok("POST", &sign, Some(json!({ "date": "2026-02-05", "statement_balance": "-25" }))).await;
+    assert!(!check(&mut b, "reconciliation_not_signed").await.0, "the line of the 6th is not covered");
+    b.ok("POST", &sign, Some(json!({ "date": "2026-02-28", "statement_balance": "0" }))).await;
+    assert!(check(&mut b, "reconciliation_not_signed").await.0);
+    // Balances brought in by a journal have no documents behind them.
+    for key in ["receivables_difference", "payables_difference"] {
+        assert!(check(&mut b, key).await.0);
+    }
+    let journal = json!({ "date": "2026-02-10", "memo": "Old balances", "lines": [
+        { "account": "1100", "debit": "300" }, { "account": "2000", "credit": "120" }, { "account": "3000", "credit": "180" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    for (key, amount) in [("receivables_difference", "300"), ("payables_difference", "120")] {
+        let (ok, found) = check(&mut b, key).await;
+        assert_eq!((ok, found["amount"].as_str().map(dec)), (false, Some(dec(amount))), "{found}");
+    }
+}
+
 #[tokio::test]
 async fn bank_keeps_accounts_with_statement_history() {
     let Some((db, mut ceo, base, _, acc)) = bank_fixture("history").await else { return };
@@ -2894,6 +2927,20 @@ async fn balances_total_every_account_in_use() {
     let access = format!("{base}/members/{}/access", omar.id);
     co.owner.put(&access, json!({ "access": { "payroll": "totals" } })).await;
     assert_eq!(omar.get(&balances).await["books"], got["books"]);
+
+    // An account no statement was imported into: its opening balance, and what the books say once something is booked.
+    let u = &mut co.owner;
+    let savings = json!({ "name": "Savings", "opening_balance": "100" });
+    let savings = support::id(&u.post(&format!("{bank}/accounts"), savings).await);
+    let row = async |u: &mut support::User| {
+        let now = u.get(&balances).await;
+        let row = now["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Savings").unwrap().clone();
+        (support::d(&row["balance"]), row["from_books"].as_bool().unwrap(), support::d(&now["totals"]["bank"]))
+    };
+    assert_eq!(row(u).await, (dec("100"), false, dec("4522.5")));
+    let into = json!({ "date": today, "amount": "-260", "description": "To savings", "transfer_account_id": savings });
+    u.post(&format!("{bank}/accounts/{float}/entries"), into).await;
+    assert_eq!(row(u).await, (dec("260"), true, dec("4682.5")));
 
     // No account on 1010: what was recorded there is named and stays in the books' total.
     let Some(mut other) =

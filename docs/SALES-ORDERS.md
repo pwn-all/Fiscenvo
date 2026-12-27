@@ -39,8 +39,8 @@ hear `sales_order.confirmed`, `delivery_note.delivered` and `delivery_note.invoi
 `days` or fewer away).
 
 Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
-items or free text). **Create invoice** bills their lines at catalogue prices in AED (an item priced in another
-currency comes without a price, as in the invoice editor); a reverse-charge (`AE`) item takes the editor's
+items or free text). **Create invoice** bills their lines in AED at the customer's price list, else at catalogue prices
+(an item priced in another currency comes without a price, as in the invoice editor); a reverse-charge (`AE`) item takes the editor's
 goods type (electronic devices) and its barcode as the GTIN, to check before issuing.
 
 | Order status | Meaning |

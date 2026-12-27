@@ -8,7 +8,7 @@
 //! - Gratuity (Federal Decree-Law No. 33 of 2021, Art. 51): last basic wage; 21 days per year for the
 //!   first five years and 30 days per further year; part-years pro rata; nothing before one year;
 //!   unpaid absence excluded; capped at two years' wage; a day's wage is the monthly basic / 30.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -1130,7 +1130,48 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
         j["attendance"] =
             json!(suggested.into_iter().map(|(e, a)| json!({ "employee_id": e, "suggested": a })).collect::<Vec<_>>());
     }
+    if run.status == "draft" && run.kind == "regular" {
+        // What approval would refuse on its lines, seen while there is time to correct it.
+        let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
+        let mut e = Errors::default();
+        loans::check(&loans::load(st, ctx, None).await?, &runs, run, &mut e);
+        for (i, _) in line_problems(run, &runs, &employees, &load_settings(st, ctx).await?, &mut e) {
+            e.add(format!("lines.{i}"), "below_emirati_minimum_wage");
+        }
+        j["problems"] = json!(e.0.into_iter().collect::<BTreeMap<_, _>>());
+    }
     Ok(j)
+}
+
+/// Adds what the law or another run refuses on the lines of a regular run, and returns those of UAE nationals below the
+/// minimum wage, which an approver can accept with a reason: `(line, employee)`.
+fn line_problems(
+    run: &Run,
+    runs: &[Run],
+    employees: &[Employee],
+    settings: &PayrollSettings,
+    e: &mut Errors,
+) -> Vec<(usize, Uuid)> {
+    let basis = settings.minimum_wage_basis.as_deref().unwrap_or("basic");
+    let mut below = Vec::new();
+    for (i, l) in run.data.lines.iter().enumerate() {
+        if l.leave_encashment.is_some() && settled(runs, l.employee_id).is_some() {
+            e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
+        }
+        // Another run gave the shares back since this draft was saved.
+        if -l.pension_carried > pension_owed(runs, l.employee_id) {
+            e.add(format!("lines.{i}.deductions"), "exceeds_balance");
+        }
+        if !l.within_art25() {
+            e.add(format!("lines.{i}.deductions"), "exceeds_legal_limit");
+        }
+        let joining =
+            employees.iter().find(|x| x.id == l.employee_id).and_then(|x| v::parse_date(&x.data.joining_date));
+        if below_emirati_minimum(l, joining, run.month, basis) {
+            below.push((i, l.employee_id));
+        }
+    }
+    below
 }
 
 /// An imported run pays what the external payroll system paid (`paid_fixed`, net of its unpaid leave): attendance
@@ -1520,24 +1561,7 @@ async fn approve_run(
     let mut below = Vec::new();
     if run.kind == "regular" {
         let settings = load_settings(st, ctx).await?;
-        let basis = settings.minimum_wage_basis.clone().unwrap_or_else(|| "basic".into());
-        for (i, l) in run.data.lines.iter().enumerate() {
-            if l.leave_encashment.is_some() && settled(&runs, l.employee_id).is_some() {
-                e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
-            }
-            // Another run gave the shares back since this draft was saved.
-            if -l.pension_carried > pension_owed(&runs, l.employee_id) {
-                e.add(format!("lines.{i}.deductions"), "exceeds_balance");
-            }
-            if !l.within_art25() {
-                e.add(format!("lines.{i}.deductions"), "exceeds_legal_limit");
-            }
-            let joining =
-                employees.iter().find(|x| x.id == l.employee_id).and_then(|x| v::parse_date(&x.data.joining_date));
-            if below_emirati_minimum(l, joining, run.month, &basis) {
-                below.push((i, l.employee_id));
-            }
-        }
+        below = line_problems(&run, &runs, &employees, &settings, &mut e);
         measure_provisions(st, ctx, &mut run, &employees, &settings, &mut e).await?;
     }
     match (below.is_empty(), wage_override) {

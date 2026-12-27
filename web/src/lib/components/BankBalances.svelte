@@ -1,6 +1,7 @@
 <script lang="ts">
 	// The dashboard's bank card (docs/BANK.md "Balances and totals"): every account in use with its balance, and the total
 	// in AED. The books' figure shows only where it differs, so an account that is reconciled has nothing to explain.
+	// `compact`: the totals alone, above the Bank page's own list of accounts.
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { equalDecimals } from '#lib/calc.ts';
@@ -8,7 +9,7 @@
 	import Amount from './Amount.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
 
-	let { cid, data }: { cid: string; data: BankBalances } = $props();
+	let { cid, data, compact = false }: { cid: string; data: BankBalances; compact?: boolean } = $props();
 
 	const ICONS: Record<string, IconName> = { bank: 'bank', cash: 'wallet', clearing: 'repeat', card: 'receipt' };
 	// Not in a bank: floats, payment providers, and cards, whose negative balance is shown as what is owed.
@@ -19,61 +20,69 @@
 	const unmatched = $derived(data.accounts.reduce((n, a) => n + a.unmatched, 0));
 </script>
 
-<section class="card bank rise" style="--i: 3" aria-labelledby="dash-bank">
-	<div class="card-top">
-		<h2 id="dash-bank">{t('dash.bank')}</h2>
-		<a class="go" href="/c/{cid}/bank" aria-label={t('dash.bank_open')}><Icon name="arrow" size={18} /></a>
-	</div>
-	{#if !accounts.length && !data.unassigned}
-		<p class="muted">{t('bank.no_accounts')}. {t('bank.no_accounts_sub')}</p>
-		<a class="btn start" href="/c/{cid}/bank"><Icon name="plus" size={18} />{t('bank.add_account')}</a>
-	{:else}
-		<div class="sums">
-			<div class="stack tiny">
-				<span class="total"><Amount value={data.totals.bank} animate /></span>
-				<span class="small muted">{t('dash.bank_total')}</span>
-				{#if data.books && !equalDecimals(data.books.bank, data.totals.bank)}
-					<span class="small muted">{t('dash.bank_books', { amount: money(data.books.bank) })}</span>
-				{/if}
-			</div>
-			<div class="row chips">
-				{#each others as k (k)}<span class="chip">{t(`dash.bank_${k}`, { amount: money(owed(k, data.totals[k])) })}</span>{/each}
-				{#if unmatched}<span class="chip warn">{t('bank.to_reconcile', { n: unmatched })}</span>{/if}
-			</div>
-		</div>
-		<ul class="accounts">
-			{#each accounts as a (a.id)}
-				<li>
-					<a href="/c/{cid}/bank?account={a.id}">
-						<span class="icon"><Icon name={ICONS[a.kind]!} size={18} /></span>
-						<span class="stack tiny grow">
-							<span class="name">{a.name}</span>
-							<span class="small muted name">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t('dash.bank_no_statement')].filter(Boolean).join(' · ')}</span>
-						</span>
-						<span class="stack tiny figures">
-							<span class="strong">{money(owed(a.kind, a.balance), a.currency)}</span>
-							{#if a.kind === 'card'}<span class="small muted">{t('bank.card_owed')}</span>
-							{:else if a.currency !== 'AED'}<span class="small muted">≈ {money(a.balance_aed)}</span>{/if}
-							{#if a.books && !equalDecimals(a.books, a.balance_aed)}<span class="small muted">{t('dash.bank_books', { amount: money(owed(a.kind, a.books)) })}</span>{/if}
-						</span>
-					</a>
-				</li>
-			{/each}
-			{#if data.unassigned}
-				<li>
-					<a href="/c/{cid}/bank">
-						<span class="icon"><Icon name="alert" size={18} /></span>
-						<span class="stack tiny grow">
-							<span class="name">{t('dash.bank_unassigned')}</span>
-							<span class="small muted">{t('dash.bank_unassigned_sub')}</span>
-						</span>
-						<span class="figures strong">{money(data.unassigned)}</span>
-					</a>
-				</li>
+{#snippet sums()}
+	<div class="sums">
+		<div class="stack tiny">
+			<span class="total"><Amount value={data.totals.bank} animate /></span>
+			<span class="small muted">{t('dash.bank_total')}</span>
+			{#if data.books && !equalDecimals(data.books.bank, data.totals.bank)}
+				<span class="small muted">{t('dash.bank_books', { amount: money(data.books.bank) })}</span>
 			{/if}
-		</ul>
-	{/if}
-</section>
+		</div>
+		<div class="row chips">
+			{#each others as k (k)}<span class="chip">{t(`dash.bank_${k}`, { amount: money(owed(k, data.totals[k])) })}</span>{/each}
+			{#if unmatched}<span class="chip warn">{t('bank.to_reconcile', { n: unmatched })}</span>{/if}
+		</div>
+	</div>
+{/snippet}
+
+{#if compact}
+	<section class="card" aria-label={t('dash.bank')}>{@render sums()}</section>
+{:else}
+	<section class="card bank rise" style="--i: 3" aria-labelledby="dash-bank">
+		<div class="card-top">
+			<h2 id="dash-bank">{t('dash.bank')}</h2>
+			<a class="go" href="/c/{cid}/bank" aria-label={t('dash.bank_open')}><Icon name="arrow" size={18} /></a>
+		</div>
+		{#if !accounts.length && !data.unassigned}
+			<p class="muted">{t('bank.no_accounts')}. {t('bank.no_accounts_sub')}</p>
+			<a class="btn start" href="/c/{cid}/bank"><Icon name="plus" size={18} />{t('bank.add_account')}</a>
+		{:else}
+			{@render sums()}
+			<ul class="accounts">
+				{#each accounts as a (a.id)}
+					<li>
+						<a href="/c/{cid}/bank?account={a.id}">
+							<span class="icon"><Icon name={ICONS[a.kind]!} size={18} /></span>
+							<span class="stack tiny grow">
+								<span class="name">{a.name}</span>
+								<span class="small muted name">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t(a.from_books ? 'dash.bank_from_books' : 'dash.bank_no_statement')].filter(Boolean).join(' · ')}</span>
+							</span>
+							<span class="stack tiny figures">
+								<span class="strong">{money(owed(a.kind, a.balance), a.currency)}</span>
+								{#if a.kind === 'card'}<span class="small muted">{t('bank.card_owed')}</span>
+								{:else if a.currency !== 'AED'}<span class="small muted">≈ {money(a.balance_aed)}</span>{/if}
+								{#if a.books && !equalDecimals(a.books, a.balance_aed)}<span class="small muted">{t('dash.bank_books', { amount: money(owed(a.kind, a.books)) })}</span>{/if}
+							</span>
+						</a>
+					</li>
+				{/each}
+				{#if data.unassigned}
+					<li>
+						<a href="/c/{cid}/bank">
+							<span class="icon"><Icon name="alert" size={18} /></span>
+							<span class="stack tiny grow">
+								<span class="name">{t('dash.bank_unassigned')}</span>
+								<span class="small muted">{t('dash.bank_unassigned_sub')}</span>
+							</span>
+							<span class="figures strong">{money(data.unassigned)}</span>
+						</a>
+					</li>
+				{/if}
+			</ul>
+		{/if}
+	</section>
+{/if}
 
 <style>
 	.bank {

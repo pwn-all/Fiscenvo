@@ -2755,6 +2755,13 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
     }
     let items = crate::items::load_items(st, ctx).await?;
     let vat = ctx.profile(&st.db).await?.vat_registered;
+    let today = invoices::today();
+    // At the customer's prices, as on an order and at the till (`pricing.rs`).
+    let lists = crate::pricing::load_all(st, ctx).await?;
+    let list = match n.doc.customer_id {
+        Some(c) => customers::load(&st.db, ctx, c).await.ok().and_then(|c| c.data.price_list_id),
+        None => None,
+    };
     let mut lines = Vec::new();
     for (i, l) in n.doc.lines.iter().enumerate() {
         let t = b.tally(n.key(i, l));
@@ -2764,6 +2771,7 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
         }
         let item = l.item_id.and_then(|id| items.iter().find(|x| x.id == id));
         let reverse = item.filter(|x| x.data.tax_category == "AE");
+        let priced = item.map(|x| crate::pricing::price_for(&lists, list, x, qty, today));
         lines.push(Line {
             description: l.description.clone(),
             name: item.map(|x| x.data.name.clone()),
@@ -2772,7 +2780,10 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
             service_code: item.and_then(|x| x.data.service_code.clone()),
             quantity: qty,
             unit_code: l.unit_code.clone(),
-            unit_price: item.filter(|x| x.data.currency == "AED").map(|x| x.data.price).unwrap_or_default(),
+            unit_price: priced
+                .filter(|(_, currency, _)| currency == "AED")
+                .map(|(price, ..)| price)
+                .unwrap_or_default(),
             tax_category: item
                 .map_or_else(|| if vat { "S".into() } else { "O".into() }, |x| x.data.tax_category.clone()),
             exemption_code: item.and_then(|x| x.data.exemption_code.clone()),
@@ -2786,7 +2797,6 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
     if lines.is_empty() {
         return Err(AppError::conflict("nothing_to_invoice", "Everything on this note is invoiced"));
     }
-    let today = invoices::today();
     let input = InvoiceInput {
         customer_id: n.doc.customer_id,
         issue_date: today.to_string(),

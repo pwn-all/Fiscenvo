@@ -117,6 +117,8 @@ export type Settlement = {
 	gratuity: string;
 	leave_days: string;
 	leave_pay: string;
+	/** The annual leave balance in Attendance when it was drafted; negative: taken beyond what was earned. */
+	leave_balance?: string;
 	notice_days: number;
 	notice_by_worker: boolean;
 	notice_pay: string;
@@ -160,6 +162,8 @@ export type Run = {
 	employer_costs?: string;
 	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
 	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
+	/** Draft regular runs: what approval would refuse, by field (`lines.2.deductions`). */
+	problems?: Record<string, string>;
 	/** Lines whose IBAN the bank did not confirm as the employee's (latest check): a warning before the WPS file. */
 	iban_warnings?: { employee_id: string; result: string; valid: boolean }[];
 	/** The latest salary file sent to the bank for this run (docs/PAYROLL.md "Through the bank"). */

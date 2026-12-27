@@ -398,7 +398,11 @@ mod tests {
             rows.into_iter().find(|(k, _)| k.starts_with("Days paid")).map(|r| r.1)
         };
         assert_eq!(days(&run).as_deref(), Some("29"));
-        let settlement = |salary_days| crate::payroll::settlement::Settlement { salary_days, ..Default::default() };
+        let settlement = |salary_days| crate::payroll::settlement::Settlement {
+            salary_days,
+            last_day: "2026-10-15".into(),
+            ..Default::default()
+        };
         run.data.settlement = Some(settlement(0));
         assert_eq!(days(&run), None);
         run.data.settlement = Some(settlement(15));

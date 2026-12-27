@@ -3275,21 +3275,37 @@ struct Reminded {
     pay_url: Option<String>,
 }
 
+/// `n` of something in Arabic: the noun's form for one, for two, from 3 to 10 and from 11.
+fn counted_ar(n: i64, [one, two, few, many]: [&str; 4]) -> String {
+    match (n, n % 100) {
+        (1, _) => one.into(),
+        (2, _) => two.into(),
+        (_, 3..=10) => format!("{n} {few}"),
+        _ => format!("{n} {many}"),
+    }
+}
+const INVOICES_AR: [&str; 4] = ["فاتورة واحدة", "فاتورتين", "فواتير", "فاتورة"];
+
 fn when(r: &Reminded) -> (String, String) {
+    let n = r.days.abs();
+    let days = if n == 1 { "1 day".into() } else { format!("{n} days") };
+    let days_ar = counted_ar(n, ["يوم واحد", "يومين", "أيام", "يومًا"]);
     match r.days {
-        d if d > 0 => (format!("{d} days ago"), format!("{d} منذ أيام")),
+        1.. => (format!("{days} ago"), format!("منذ {days_ar}")),
         0 => ("today".into(), "اليوم".into()),
-        d => (format!("in {} days", -d), format!("في {} يومًا", -d)),
+        _ => (format!("in {days}"), format!("بعد {days_ar}")),
     }
 }
 
 /// What one reminder letter says, in English and Arabic: one invoice as reminders always said it, several as a list with
-/// what is due per currency. `more`: the currency and balance of invoices it counts without listing them. `lead`: the
-/// general and the level's message, per language.
+/// what is due per currency. `more`: the currency and balance of invoices it counts without listing them. `credits`: what
+/// the customer is owed per currency, not applied to an invoice yet. `lead`: the general and the level's message, per
+/// language.
 fn letter(
     company: &str,
     list: &[Reminded],
     more: &[(String, Decimal)],
+    credits: &BTreeMap<String, Decimal>,
     lead: (String, String),
     subject: Option<&str>,
     statement: bool,
@@ -3298,6 +3314,7 @@ fn letter(
     let c = company;
     let (mut en, mut ar) = (Vec::new(), Vec::new());
     let (subject_en, subject_ar);
+    let credit: Vec<String> = credits.iter().map(|(currency, x)| format!("{currency} {}", grouped(*x))).collect();
     if let ([r], []) = (list, more) {
         let (n, total, b, d) = (
             &r.number,
@@ -3308,16 +3325,22 @@ fn letter(
         let (w_en, w_ar) = when(r);
         if r.days > 0 {
             subject_en = format!("Reminder: invoice {n} from {c} is overdue");
-            subject_ar = format!("تذكير: الفاتورة {n} من {c} متأخرة");
+            subject_ar = format!("تذكير: الفاتورة {n} من {c} متأخرة السداد");
             en.push(format!("This is a friendly reminder that invoice {n} for {total} was due on {d} ({w_en}). The balance due is {b}."));
-            ar.push(format!("هذا تذكير ودي بأن الفاتورة {n} الخاصة بـ {total} كان موعد استحقاقها في {d} ({w_ar}). الرصيد المستحق هو {b}."));
+            ar.push(format!(
+                "هذا تذكير ودي بأن الفاتورة {n} بمبلغ {total} استحقت في {d} ({w_ar}). الرصيد المستحق هو {b}."
+            ));
         } else {
             subject_en = format!("Reminder: invoice {n} from {c} is due on {d}");
             subject_ar = format!("تذكير: الفاتورة {n} الصادرة عن {c} مستحقة الدفع في {d}");
             en.push(format!("This is a friendly reminder that invoice {n} for {total} is due on {d} ({w_en}). The balance due is {b}."));
             ar.push(format!(
-                "هذا تذكير ودي بأن الفاتورة {n} الخاصة بـ {total} مستحقة الدفع في {d} ({w_ar}). الرصيد المستحق هو {b}."
+                "هذا تذكير ودي بأن الفاتورة {n} بمبلغ {total} تستحق في {d} ({w_ar}). الرصيد المستحق هو {b}."
             ));
+        }
+        if !credit.is_empty() {
+            en.push(format!("Credit on your account not used yet: {}.", credit.join("; ")));
+            ar.push(format!("رصيد دائن في حسابكم لم يُستخدم بعد: {}.", credit.join("؛ ")));
         }
         en.push("If you have already paid, please ignore this message.".into());
         ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة.".into());
@@ -3332,9 +3355,10 @@ fn letter(
     } else {
         let k = list.len() + more.len();
         subject_en = format!("Payment reminder: {k} invoices from {c}");
-        subject_ar = format!("تذكير بالدفع: {k} فواتير من {c}");
+        let invoices_ar = counted_ar(k as i64, INVOICES_AR);
+        subject_ar = format!("تذكير بالدفع: {invoices_ar} من {c}");
         en.push(format!("This is a friendly reminder about {k} invoices on your account with {c}:"));
-        ar.push(format!("هذا تذكير ودي بشأن {k} الفواتير المسجلة في حسابك لدى {c}:"));
+        ar.push(format!("هذا تذكير ودي بشأن {invoices_ar} على حسابكم لدى {c}:"));
         let mut due: BTreeMap<&str, Decimal> = BTreeMap::new();
         for r in list {
             let (w_en, w_ar) = when(r);
@@ -3345,7 +3369,8 @@ fn letter(
         }
         if !more.is_empty() {
             en.push(format!("… and {} more, listed on your statement.", more.len()));
-            ar.push(format!("… و{} فواتير أخرى مدرجة في كشف حسابكم.", more.len()));
+            let rest = counted_ar(more.len() as i64, INVOICES_AR);
+            ar.push(format!("… إضافةً إلى {rest} غيرها مدرجة في كشف حسابكم."));
             for (currency, balance) in more {
                 *due.entry(currency).or_default() += *balance;
             }
@@ -3353,12 +3378,16 @@ fn letter(
         let total: Vec<String> = due.iter().map(|(cur, x)| format!("{cur} {}", grouped(*x))).collect();
         en.push(format!("\nTotal due: {}.", total.join("; ")));
         ar.push(format!("\nالمبلغ الإجمالي المستحق: {}.", total.join("؛ ")));
+        if !credit.is_empty() {
+            en.push(format!("Credit on your account not used yet: {}.", credit.join("; ")));
+            ar.push(format!("رصيد دائن في حسابكم لم يُستخدم بعد: {}.", credit.join("؛ ")));
+        }
         en.push("If you have already paid, please ignore this message. PDF copies are attached.".into());
-        ar.push("إذا كنت قد سددت المبلغ بالفعل، فيرجى تجاهل هذه الرسالة. نسخ PDF مرفقة.".into());
+        ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة. نسخ PDF مرفقة.".into());
     }
     if statement {
         en.push("Your statement of open items is attached.".into());
-        ar.push("مرفق طيه كشف حسابك الخاص بالبنود المفتوحة.".into());
+        ar.push("مرفق كشف حسابكم بالبنود المفتوحة.".into());
     }
     let with = |lead: &str, body: Vec<String>| {
         let lead = if lead.is_empty() { String::new() } else { format!("{lead}\n\n") };
@@ -3390,6 +3419,7 @@ async fn remind(
     template: Option<crate::messengers::Template>,
     list: &[Reached<'_>],
     new: &[Reached<'_>],
+    credits: &BTreeMap<String, Decimal>,
     general: Option<&str>,
 ) -> AppResult<Option<bool>> {
     let today = invoices::today();
@@ -3489,6 +3519,7 @@ async fn remind(
                 &company,
                 &reminded,
                 &more,
+                credits,
                 (lead(&level.message_en), lead(&level.message_ar)),
                 level.subject.as_deref(),
                 statement,
@@ -3587,7 +3618,16 @@ async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) ->
         if new.is_empty() {
             continue;
         }
-        match remind(st, ctx, mailer.as_deref(), c, &email, template, &list, &new, settings.message.as_deref()).await? {
+        // Credit notes, overpayments and advances as on the statement of open items.
+        let mut credits: BTreeMap<String, Decimal> = BTreeMap::new();
+        for s in all.iter().filter(|s| s.doc.input.customer_id == Some(id)) {
+            if let Some(i) = crate::statements::invoice_item(s, today, false, &[30]).filter(|i| i.open < Decimal::ZERO)
+            {
+                *credits.entry(i.currency).or_default() -= i.open;
+            }
+        }
+        let general = settings.message.as_deref();
+        match remind(st, ctx, mailer.as_deref(), c, &email, template, &list, &new, &credits, general).await? {
             Some(true) => sent += 1,
             Some(false) => failed += 1,
             None => {}
@@ -4156,20 +4196,32 @@ mod tests {
             url: format!("https://x/s/{n}"),
             pay_url: Some("https://pay".into()),
         };
-        let (subject, body) =
-            letter("Falcon", &[r("INV-7", 14)], &[], ("Thank you".into(), "شكرًا".into()), None, false, "both");
+        let none = BTreeMap::new();
+        let thanks = ("Thank you".into(), "شكرًا".into());
+        let (subject, body) = letter("Falcon", &[r("INV-7", 14)], &[], &none, thanks, None, false, "both");
         assert!(subject.starts_with("Reminder: invoice INV-7") && subject.contains("تذكير"));
         assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
         assert!(
-            body.contains("(14 days ago)") && body.contains("14 منذ أيام") && body.contains("Pay online: https://pay")
+            body.contains("(14 days ago)")
+                && body.contains("(منذ 14 يومًا)")
+                && body.contains("Pay online: https://pay")
         );
+        let credits = BTreeMap::from([("AED".to_string(), Decimal::new(42000, 2))]);
         let (subject, body) =
-            letter("Falcon", &[r("INV-8", -3)], &[], (String::new(), String::new()), None, false, "en");
+            letter("Falcon", &[r("INV-8", -3)], &[], &credits, (String::new(), String::new()), None, false, "en");
         assert!(subject.contains("is due on 1 Nov 2026") && body.contains("(in 3 days)") && !body.contains("منذ"));
+        assert!(
+            body.contains("The balance due is AED 500.00.\nCredit on your account not used yet: AED 420.00."),
+            "{body}"
+        );
+        let times = [1, 2, 5, -11].map(|d| when(&r("INV-9", d)));
+        assert_eq!(times.each_ref().map(|t| t.0.as_str()), ["1 day ago", "2 days ago", "5 days ago", "in 11 days"]);
+        assert_eq!(times.each_ref().map(|t| t.1.as_str()), ["منذ يوم واحد", "منذ يومين", "منذ 5 أيام", "بعد 11 يومًا"]);
         let (subject, body) = letter(
             "Falcon",
             &[r("INV-1", 35), r("INV-2", 10)],
             &[],
+            &credits,
             (String::new(), String::new()),
             Some("Final notice"),
             true,
@@ -4178,10 +4230,11 @@ mod tests {
         assert_eq!(subject, "Final notice");
         assert!(body.contains("about 2 invoices") && body.contains("INV-1") && body.contains("https://x/s/INV-2"));
         assert!(body.contains("Total due: AED 1,000.00") && body.contains("statement of open items is attached"));
+        assert!(body.contains("not used yet: AED 420.00.") && body.contains("بشأن فاتورتين على حسابكم"), "{body}");
         // 21 invoices of 500: 20 listed, the last one counted and added.
         let listed: Vec<Reminded> = (1..=20).map(|n| r(&format!("INV-{n}"), 30)).collect();
         let more = [("AED".to_string(), Decimal::new(50000, 2))];
-        let (subject, body) = letter("Falcon", &listed, &more, (String::new(), String::new()), None, true, "en");
+        let (subject, body) = letter("Falcon", &listed, &more, &none, (String::new(), String::new()), None, true, "en");
         assert!(subject.contains("21 invoices") && body.contains("about 21 invoices") && body.contains("and 1 more"));
         assert!(body.contains("Total due: AED 10,500.00"), "{body}");
     }

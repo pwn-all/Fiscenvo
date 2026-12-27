@@ -83,7 +83,8 @@ insurance (ILOE) fine** or **other**, with an amount and a note. The line's `ded
 employee's pension share and attendance's half-pay sick days. Lines of runs approved before deductions had
 types keep their total only.
 
-Federal Decree-Law No. 33 of 2021, Art. 25, checked at approval (`422 lines.N.deductions: exceeds_legal_limit`):
+Federal Decree-Law No. 33 of 2021, Art. 25, checked at approval (`422 lines.N.deductions: exceeds_legal_limit`). A draft
+regular run lists what approval would refuse on its lines, by field, in `problems`; the page names the employees:
 
 | Limit | Rule |
 | ----- | ---- |

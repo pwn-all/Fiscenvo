@@ -519,10 +519,10 @@ async fn trading_company_month() {
     omar.post(&format!("{eur_url}/mark-sent"), json!({})).await;
     omar.post(&format!("{eur_url}/receive"), json!({ "date": "2026-11-14", "receive_all": true })).await;
     check_books(&mut omar, &base, &today, "EUR goods received", unbilled("6018.45")).await;
-    // The bill needs its own publication. In this example the order rate still holds.
+    // The bill takes the rate of its day of supply (Decree-Law Art. 69). In this example the order rate still holds.
     sqlx::query(
         "INSERT INTO fx_rates (provider, date, base, currency, rate) \
-                 VALUES ('cbuae', '2026-11-15', 'EUR', 'AED', 4.0123) ON CONFLICT DO NOTHING",
+                 VALUES ('cbuae', '2026-11-14', 'EUR', 'AED', 4.0123) ON CONFLICT DO NOTHING",
     )
     .execute(&co.db)
     .await
@@ -533,7 +533,7 @@ async fn trading_company_month() {
         (billed["expense"]["treatment"].as_str(), billed["expense"]["vat_amount"].as_str()),
         (Some("import_goods"), Some("75.00"))
     );
-    assert_eq!(billed["expense"]["fx_source"]["date"], "2026-11-15");
+    assert_eq!(billed["expense"]["fx_source"]["date"], "2026-11-14");
     assert_eq!(billed["expense"]["customs"], "reverse_charge");
     assert_eq!(billed["expense"]["permit_no"], "DXB-8841");
     let eur_bill = co.p(&format!("expenses/{}", id(&billed["expense"])));

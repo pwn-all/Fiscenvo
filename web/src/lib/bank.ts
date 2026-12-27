@@ -33,7 +33,7 @@ export type BankTotals = Record<BankAccount['kind'], string>;
 /** `GET /bank/balances` (docs/BANK.md "Balances and totals"): each account in use, and the totals in AED by kind. */
 export type BankBalances = {
 	as_of: string;
-	accounts: (Pick<BankAccount, 'id' | 'name' | 'kind' | 'bank' | 'iban' | 'currency' | 'balance' | 'last_date'> & { balance_aed: string; books: string | null; unmatched: number })[];
+	accounts: (Pick<BankAccount, 'id' | 'name' | 'kind' | 'bank' | 'iban' | 'currency' | 'balance' | 'last_date'> & { balance_aed: string; books: string | null; from_books: boolean; unmatched: number })[];
 	totals: BankTotals;
 	/** What the ledger says; null for a member whose books are not whole (no accounting area or payroll totals). */
 	books: BankTotals | null;

@@ -407,6 +407,22 @@
 				{#if Number(aging.reconciliation.revaluation)}<span>{t('rcv.revaluation')}: <strong class="num">{money(aging.reconciliation.revaluation)}</strong></span>{/if}
 				<span class="badge {Number(aging.reconciliation.difference) ? 'warn' : 'ok'}">{Number(aging.reconciliation.difference) ? t('rcv.difference', { amount: money(aging.reconciliation.difference) }) : t('rcv.reconciled')}</span>
 			</div>
+			{#if aging.reconciliation.unbilled.length}
+				<details class="pad">
+					<summary>{t('rcv.unbilled', { n: aging.reconciliation.unbilled.length })}</summary>
+					<ul class="list">
+						{#each aging.reconciliation.unbilled as u, i (i)}
+							<li class="list-item">
+								<span class="grow stack tight">
+									<span>{u.description}</span>
+									<span class="small muted">{[u.party, u.reference, date(u.date), t('rcv.unbilled_days', { n: u.days })].filter(Boolean).join(' · ')}</span>
+								</span>
+								<span class="num strong">{money(u.aed)}</span>
+							</li>
+						{/each}
+					</ul>
+				</details>
+			{/if}
 		{:else if !error}
 			<div class="skeleton" style="height: 280px"></div>
 		{/if}

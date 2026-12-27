@@ -35,11 +35,13 @@ audit entry `bank.import_undone` lists the kept lines' ids (`kept`), whose histo
 
 ## Balances and totals
 
-The dashboard's **Bank accounts** card lists every account in use, and `GET /bank/balances` gives the same figures:
+The dashboard's **Bank accounts** card and the Bank page show every account in use with the same figures and totals
+(`GET /bank/balances`):
 
 - **Balance**: the opening balance plus the account's lines, as on the Bank page, in the account's currency. An account
   in another currency also shows its value in AED at today's rate ([FX-RATES.md](FX-RATES.md)), or at the account's own
-  rate when none was published in the last week (IAS 21.23(a)). A cash float holds what the books say.
+  rate when none was published in the last week (IAS 21.23(a)). A cash float holds what the books say, and so does an
+  AED account without any line (no statement imported) once something is booked on it.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It

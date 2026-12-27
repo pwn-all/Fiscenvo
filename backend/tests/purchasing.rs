@@ -1956,6 +1956,37 @@ async fn stock_takes_the_price_on_the_bill() {
     assert_eq!(stock_accounts(&mut ceo, &base).await, both);
 }
 
+/// What arrived without its bill is listed receipt by receipt beside the payables, with its order and supplier, and leaves
+/// the list as it is billed.
+#[tokio::test]
+async fn goods_received_and_not_billed_are_listed() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "unbilled").await;
+    let (po, _) = received(&mut ceo, &base).await;
+    let number = ceo.ok("GET", &po, None).await["number"].clone();
+    let aged = async |b: &mut Browser, day: &str| {
+        let r = b.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of={day}"), None).await;
+        let rec = r["reconciliation"].clone();
+        let list = rec["unbilled"].as_array().unwrap().clone();
+        assert_eq!(list.iter().map(|u| num(&u["aed"])).sum::<Decimal>(), num(&rec["received_not_billed"]), "{rec}");
+        assert_eq!(num(&rec["difference"]), Decimal::ZERO, "{rec}");
+        list
+    };
+    let list = aged(&mut ceo, "2026-11-25").await;
+    assert_eq!((list.len(), num(&list[0]["aed"]), list[0]["days"].as_i64()), (1, Decimal::from(1000), Some(20)));
+    assert_eq!((&list[0]["reference"], list[0]["party"].as_str()), (&number, Some("Gulf Paper Trading LLC")));
+    let bill = |number: &str, quantity: &str| {
+        json!({ "date": "2026-11-10", "document_number": number,
+                "lines": [{ "line": 0, "quantity": quantity, "unit_price": "10" }] })
+    };
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill("P-1", "40"))).await;
+    let list = aged(&mut ceo, "2026-11-25").await;
+    assert_eq!((list.len(), num(&list[0]["aed"]), &list[0]["reference"]), (1, Decimal::from(600), &number));
+    assert_eq!(num(&aged(&mut ceo, "2026-11-09").await[0]["aed"]), Decimal::from(1000), "before the bill");
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill("P-2", "60"))).await;
+    assert!(aged(&mut ceo, "2026-11-25").await.is_empty());
+}
+
 /// A company not registered for VAT recovers none (Decree-Law Arts. 54, 55(1)): the tax on its purchases is cost, in the
 /// stock of goods still held; purchases that claim it are counted when closing a period.
 #[tokio::test]

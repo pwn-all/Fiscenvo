@@ -223,13 +223,16 @@ async fn full_business_and_security_flow() {
     let vat = ceo.ok("GET", &format!("{base}/reports/vat?from=2027-01-01&to=2027-12-31"), None).await;
     assert_eq!(vat["boxes"]["box1_standard"]["taxable"], "7200.00"); // 7700 - 500
     assert_eq!(vat["boxes"]["box1_standard"]["vat"], "360.00");
+    // The dashboard is the ageing report of today: documents dated later are in the report of a later day.
     let dash = ceo.ok("GET", &format!("{base}/dashboard"), None).await;
-    assert_eq!(dash["receivable"], "5085.00");
-    let aged: rust_decimal::Decimal = ["current", "days_1_30", "days_31_60", "days_61_plus"]
-        .iter()
-        .map(|k| dash["aging"][k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
-        .sum();
-    assert_eq!(aged.to_string(), "5085.00", "every outstanding dirham sits in exactly one age bucket");
+    let amount = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    let ageing = format!("{base}/ledger/reports/aged-receivables");
+    let now = ceo.ok("GET", &ageing, None).await;
+    assert_eq!(amount(&dash["receivable"]) - amount(&dash["credits"]), amount(&now["total"]));
+    let buckets = ["current", "days_1_30", "days_31_60", "days_61_plus"];
+    let aged: rust_decimal::Decimal = buckets.iter().map(|k| amount(&dash["aging"][k])).sum();
+    assert_eq!(aged, amount(&dash["receivable"]), "every outstanding dirham sits in exactly one age bucket");
+    assert_eq!(ceo.ok("GET", &format!("{ageing}?as_of=2027-12-31"), None).await["total"], "5085.00");
     assert_eq!(dash["monthly"].as_array().unwrap().len(), 12);
     assert!(
         dash["monthly"][0]["expenses"].is_string()

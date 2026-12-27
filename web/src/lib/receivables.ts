@@ -25,6 +25,8 @@ export type Statement = {
 	accounts: StatementAccount[];
 };
 export type AgingRow = { party_id: string | null; party: string; currency: string; amounts: string[]; total: string; total_aed: string };
+/** A stock receipt or landed cost whose supplier's bill is not in the books yet, whole or in part. */
+export type Unbilled = { date: string; days: number; reference: string; description: string; party?: string; aed: string };
 export type Aging = {
 	as_of: string;
 	by: 'due' | 'date';
@@ -34,7 +36,7 @@ export type Aging = {
 	totals: string[];
 	total: string;
 	items: OpenItem[];
-	reconciliation: { account: string; ledger: string; documents: string; received_not_billed: string | null; revaluation: string; difference: string };
+	reconciliation: { account: string; ledger: string; documents: string; received_not_billed: string | null; unbilled: Unbilled[]; revaluation: string; difference: string };
 };
 export type Credit = { limit: string | null; hold: boolean; owed: string; orders: string; exposure: string; mode: CreditMode; include_orders: boolean };
 export type CreditMode = 'off' | 'warn' | 'block';

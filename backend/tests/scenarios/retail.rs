@@ -252,7 +252,8 @@ async fn points_spent_at_a_new_rate_release_the_carrying_amount() {
     let day = today().to_string();
     let before =
         check_books(u, &base, &day, "Earned at five fils", Expect { deposits: false, ..Default::default() }).await;
-    assert_eq!(before.get("2400"), dec("-5.25"));
+    // 105 points worth 5.25 on 100 net: 100 x 5.25 / 105.25 of the price is theirs (IFRS 15.74).
+    assert_eq!(before.get("2400"), dec("-4.99"));
     settings["loyalty"]["value"] = json!("0.10");
     u.put(&format!("{base}/pos/settings"), settings).await;
     order["client_id"] = json!(uuid::Uuid::now_v7());
@@ -261,7 +262,8 @@ async fn points_spent_at_a_new_rate_release_the_carrying_amount() {
     assert_eq!(d(&u.get(&points).await["points"]), dec("94"));
     let after =
         check_books(u, &base, &day, "Spent at ten fils", Expect { deposits: false, ..Default::default() }).await;
-    assert_eq!(after.get("2400"), dec("-9.40"), "only the 94 newly issued points remain");
+    // Only the 94 newly issued points remain, worth 9.40: 100 x 9.40 / 109.40.
+    assert_eq!(after.get("2400"), dec("-8.59"));
 }
 
 #[tokio::test]

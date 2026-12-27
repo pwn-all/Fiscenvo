@@ -1901,9 +1901,13 @@ async fn an_old_backup_keeps_its_filed_excise() {
     let base = new_company(&mut b, "Falcon Drinks LLC").await;
     let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01", "activities": ["producer"] });
     b.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    // The report gives the live company the band that the backup below, which has none, must keep.
+    let report = json!({ "filename": "laboratory.png", "file": PNG });
+    let report = b.ok("POST", &format!("{base}/files"), Some(report)).await;
+    let report = json!({ "file_id": report["id"], "version_id": report["version_id"], "accepted_on": "2026-11-01", "accredited": true });
     let drink = json!({ "name": "Mango Nectar 330 ml", "sku": "MN330", "item_type": "G", "unit_code": "H87", "price": "3",
                         "hs_code": "220299", "track_stock": true,
-                        "excise": { "category": "sweetened", "retail_price": "3", "volume_l": "0.33", "sugar_g": "4" } });
+                        "excise": { "category": "sweetened", "retail_price": "3", "volume_l": "0.33", "sugar_g": "4", "lab_report": report } });
     let drink = b.ok("POST", &format!("{base}/items"), Some(drink)).await["id"].as_str().unwrap().to_string();
     // As the upgrade left the live company: the days up to the filed return keep the recorded sugar.
     sqlx::query(
@@ -1928,6 +1932,11 @@ async fn an_old_backup_keeps_its_filed_excise() {
         for column in ["excise_evidence_from", "excise_paid_from"] {
             assert_eq!(row.as_object_mut().unwrap().remove(column), Some(json!("2026-12-01")));
         }
+        serde_json::to_vec(&row).unwrap()
+    });
+    let parts = resign(&parts, &entry(&parts, "data/items/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(row["data"]["json"]["excise"].as_object_mut().unwrap().remove("lab_report").is_some());
         serde_json::to_vec(&row).unwrap()
     });
     let target = new_company(&mut b, "Restored Drinks LLC").await;

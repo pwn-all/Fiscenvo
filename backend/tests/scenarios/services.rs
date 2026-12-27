@@ -1006,9 +1006,10 @@ async fn dashboard_earns_deposits_on_supply_and_ignores_supplier_advances() {
     let b = id(&u.post(&expenses, bill).await);
     u.post(&format!("{expenses}/{b}/apply-credit"), json!({"credit_note_id":a})).await;
     let dash = u.get(&format!("{base}/dashboard")).await;
+    // The month's costs are the profit and loss's: the hosting, and the VAT of the gift (50), which nobody pays back.
     assert_eq!(
         (before, d(&dash["monthly"][10]["revenue"]), d(&dash["revenue_month"]), d(&dash["expenses_month"])),
-        (dec("0"), dec("0"), dec("650"), dec("8000"))
+        (dec("0"), dec("0"), dec("650"), dec("8050"))
     );
     assert_eq!(d(&dash["vat_month"]), dec("75"));
     assert_eq!(report_sum(u, base, "customers", "revenue_aed").await, dec("650"));
@@ -1023,7 +1024,7 @@ async fn dashboard_earns_deposits_on_supply_and_ignores_supplier_advances() {
     cost["service_end"] = json!(first);
     u.post(&expenses, cost).await;
     let dash = u.get(&format!("{base}/dashboard")).await;
-    assert_eq!((d(&dash["revenue_month"]), d(&dash["expenses_month"])), (dec("710"), dec("8100")));
+    assert_eq!((d(&dash["revenue_month"]), d(&dash["expenses_month"])), (dec("710"), dec("8150")));
     assert_eq!((d(&dash["monthly"][10]["revenue"]), d(&dash["monthly"][10]["expenses"])), (dec("60"), dec("100")));
 }
 
@@ -1130,9 +1131,9 @@ async fn the_dashboard_agrees_with_the_reports() {
     assert!(d(&was["expenses"]) - d(&hidden["monthly"][10]["expenses"]) >= dec("10500"));
     assert_eq!(omar.get(&base).await["payroll_hidden"], json!(true));
     for path in [
-        "ledger/reports/statement?kind=profit_and_loss&format=csv",
-        "ledger/reports/general-ledger?account=6300&format=csv",
-        "ledger/reports/cash-forecast?format=csv",
+        "ledger/reports/statement?kind=profit_and_loss&format=xlsx",
+        "ledger/reports/general-ledger?account=6300&format=xlsx",
+        "ledger/reports/cash-forecast?format=xlsx",
     ] {
         let (mine, theirs) = (omar.get(&p(path)).await, co.owner.get(&p(path)).await);
         let says = |v: &Value| v.as_str().unwrap().contains("Payroll is left out");

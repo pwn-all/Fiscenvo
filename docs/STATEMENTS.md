@@ -68,7 +68,7 @@ Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/re
   lists exactly its documents; the party's name opens its statement).
 - **Reconciled** with the ledger (accrual basis): the control account on that day (1100, or 2000), the open documents,
   for payables what stock receipts and landed costs booked before their bill ("received, not billed": stock postings to
-  2000), the exchange revaluation of foreign-currency documents on the day of a revaluation run (`revaluation`: the run
+  2000; `unbilled` lists them receipt by receipt with the order, its supplier and the days they wait), the exchange revaluation of foreign-currency documents on the day of a revaluation run (`revaluation`: the run
   restates 1100 and 2000 at its rates and is reversed the next day, while the documents stay at their own rates), and
   the difference. A difference is the opening journal of documents not brought in, a journal posted to the account
   itself, or a bill booked on another day than its date (from the day it was received). By document date, an invoice
@@ -160,7 +160,8 @@ type Aging = {
   rows: { party_id; party; currency; amounts: string[]; total; total_aed }[];
   totals: string[]; total: string;  // AED, per bucket and in all
   items: Item[];
-  reconciliation: { account: "1100" | "2000"; ledger; documents; received_not_billed: string | null; revaluation; difference };
+  reconciliation: { account: "1100" | "2000"; ledger; documents; received_not_billed: string | null; revaluation; difference;
+    unbilled: { date; days: number; reference; description; party?; aed }[] };  // payables: receipts without their bill
 };
 ```
 
