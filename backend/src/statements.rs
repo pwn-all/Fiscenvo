@@ -245,7 +245,8 @@ fn supplier_of(e: &StoredExpense, profiles: &[suppliers::Profile]) -> Option<Uui
         .or_else(|| suppliers::payee(profiles, e.data.supplier_trn.as_deref(), &e.data.supplier_name).map(|p| p.id))
 }
 
-/// A purchase open at the end of `as_of`; advances only with `advances` (money held by the supplier, not payables).
+/// A purchase open at the end of `as_of`: with `advances` as the supplier's account shows it, by the document's date and
+/// with the money the supplier holds; without, as account 2000 holds it, which has a bill from the day it is booked.
 pub(crate) fn purchase_item(
     e: &StoredExpense,
     party: Option<(Uuid, &str)>,
@@ -258,6 +259,9 @@ pub(crate) fn purchase_item(
     let advance = d.category == ADVANCE && !d.credit_note;
     if advance && !advances {
         return None;
+    }
+    if !advances && e.imported.is_none() && d.tax_point().is_some_and(|booked| booked > as_of) {
+        return paid_early(e, party, as_of, by_date, buckets);
     }
     let open = purchase_open(e, as_of);
     if open.is_zero() {
@@ -286,6 +290,41 @@ pub(crate) fn purchase_item(
         total: if negative { -total } else { total },
     };
     Some(doc.item(open, as_of, by_date, buckets))
+}
+
+/// What was paid by the end of `as_of` on a purchase not booked yet: an advance on account 2000.
+fn paid_early(
+    e: &StoredExpense,
+    party: Option<(Uuid, &str)>,
+    as_of: Date,
+    by_date: bool,
+    buckets: &[u32],
+) -> Option<Item> {
+    let d = &e.data;
+    let paid: Vec<(Date, Decimal)> = if e.is_bill() {
+        d.paid().iter().filter_map(|p| Some((v::parse_date(&p.date)?, p.amount))).collect()
+    } else if d.payment_method.as_deref() == Some("employee") {
+        Vec::new() // booked with the purchase
+    } else {
+        d.paid_date().map(|p| (p, d.gross())).into_iter().collect()
+    };
+    let date = paid.iter().map(|p| p.0).filter(|p| *p <= as_of).min()?;
+    let amount: Decimal = paid.iter().filter(|p| p.0 <= as_of).map(|p| p.1).sum();
+    let open = if d.credit_note { amount } else { -amount };
+    let doc = Doc {
+        id: e.id,
+        party_id: party.map(|p| p.0),
+        party: party.map_or(d.supplier_name.as_str(), |p| p.1),
+        kind: "advance",
+        number: d.document_number.as_deref().unwrap_or_default(),
+        date,
+        booked: date,
+        due: None,
+        currency: &d.currency,
+        fx: d.fx(),
+        total: open,
+    };
+    (!open.is_zero()).then(|| doc.item(open, as_of, by_date, buckets))
 }
 
 /// One line of a statement, with the balance after it.

@@ -222,8 +222,8 @@ pub async fn receivables(u: &mut User, base: &str) -> Decimal {
 }
 
 /// Payables by document at `as_of`, at what the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the
-/// bills list counts them: a bill (`open_balance` given) from its tax point until payments made by then cover it (a
-/// supplier credit note the other way round). Apply both halves at their own document rates, since an application
+/// bills list counts them: a bill (`open_balance` given) from its tax point until payments made by then cover it, before
+/// it what was paid ahead (a supplier credit note the other way round). Apply both halves at their own document rates, since an application
 /// across rates realises an exchange difference even though no cash moves. A purchase paid when bought counts
 /// between its date and `paid_at`.
 pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
@@ -237,9 +237,7 @@ pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
             continue; // an advance is held in 1450, never owed
         }
         if e.get("due_date").is_some_and(|d| !d.is_null()) || e["imported_cutover"].is_string() {
-            if e["tax_point"].as_str().unwrap() > as_of {
-                continue;
-            }
+            let booked = e["tax_point"].as_str().unwrap() <= as_of;
             let rate = e["exchange_rate"].as_str().map_or(Decimal::ONE, |r| r.parse().unwrap());
             let sign = if e["credit_note"] == true { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             let paid: Decimal = e["payments"]
@@ -249,7 +247,7 @@ pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
                 .filter(|p| p["date"].as_str().unwrap() <= as_of)
                 .map(|p| (d(&p["amount"]) * rate).round_dp(2))
                 .sum();
-            total += d(&e["totals"]["total_aed"]) - sign * paid;
+            total += if booked { d(&e["totals"]["total_aed"]) } else { Decimal::ZERO } - sign * paid;
             continue;
         }
         let (date, paid) = (e["date"].as_str().unwrap(), e["paid_at"].as_str().unwrap_or(""));

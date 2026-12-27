@@ -1507,19 +1507,38 @@ pub(crate) async fn ledger_balances(
     codes: &[String],
     day: Date,
 ) -> AppResult<HashMap<String, Decimal>> {
-    let mut out: HashMap<String, Decimal> = codes.iter().map(|c| (c.clone(), Decimal::ZERO)).collect();
     if codes.is_empty() {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
     let basis = ledger::settings(st, ctx).await?.basis;
-    for p in ledger::postings(st, ctx, basis).await?.iter().filter(|p| p.date <= day) {
-        for l in &p.lines {
-            if let Some(b) = out.get_mut(&l.account) {
-                *b += l.debit - l.credit;
-            }
+    Ok(code_balances(&ledger::postings(st, ctx, basis).await?, codes, day))
+}
+
+fn code_balances(postings: &[Posting], codes: &[String], day: Date) -> HashMap<String, Decimal> {
+    let mut out: HashMap<String, Decimal> = codes.iter().map(|c| (c.clone(), Decimal::ZERO)).collect();
+    for l in postings.iter().filter(|p| p.date <= day).flat_map(|p| &p.lines) {
+        if let Some(b) = out.get_mut(&l.account) {
+            *b += l.debit - l.credit;
         }
     }
-    Ok(out)
+    out
+}
+
+/// What the books moved on an account up to `to` on top of its opening balance: from its opening day on, without the
+/// journal that brought the opening balance itself. An account opened with nothing holds all the books have on it.
+fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
+    let mut opening = a.opening_balance;
+    let since = a.opening_date.as_deref().and_then(v::parse_date).filter(|_| !opening.is_zero());
+    let mut sum = Decimal::ZERO;
+    for p in postings.iter().filter(|p| p.date <= to) {
+        let x: Decimal = p.lines.iter().filter(|l| l.account == a.ledger_code).map(|l| l.debit - l.credit).sum();
+        if p.source == "journal" && x == opening {
+            opening = Decimal::ZERO;
+        } else if since.is_none_or(|s| p.date >= s) {
+            sum += x;
+        }
+    }
+    sum
 }
 
 /// Compare only the same account, currency and Dubai day. An absent observation
@@ -1600,8 +1619,14 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .map(|(_, a)| a.ledger_code.clone())
         .chain(unassigned.then(|| acct::BANK.into()))
         .collect();
-    // Only the floats when the member's books are not whole.
-    let books = float_balances(&st, &ctx, &codes, today).await?;
+    // Only the floats when the member's books are not whole. Salaries paid count for everyone, as in `float_balances`.
+    let postings = if codes.is_empty() {
+        Vec::new()
+    } else {
+        let basis = ledger::settings(&st, &ctx).await?.basis;
+        ledger::postings(&st, &CompanyCtx { payroll_totals: true, ..ctx.clone() }, basis).await?
+    };
+    let books = code_balances(&postings, &codes, today);
     // One rate per currency: today's, else the first account's own.
     let mut rates: HashMap<&str, Decimal> = HashMap::new();
     let mut totals: BTreeMap<&str, Decimal> =
@@ -1615,9 +1640,13 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         }
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
         let booked = books.get(&a.ledger_code).copied();
-        // Nothing imported yet: what the books say, once something is booked on the account.
+        // Nothing imported yet: what the books moved since the account was opened, once something is booked on it.
         let unseen = lines.is_empty() && whole && a.currency == AED && booked.is_some_and(|b| !b.is_zero());
-        let held = booked.filter(|_| a.cash() || unseen).unwrap_or_else(|| balance(a, &lines, today));
+        let held = match booked {
+            Some(b) if a.cash() => b,
+            _ if unseen => balance(a, &lines, today) + moved_in_books(&postings, a, today),
+            _ => balance(a, &lines, today),
+        };
         let aed = round2(held * rates.get(a.currency.as_str()).copied().unwrap_or(Decimal::ONE));
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
         *totals.entry(kind).or_default() += aed;

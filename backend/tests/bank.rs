@@ -3041,7 +3041,8 @@ async fn balances_total_every_account_in_use() {
     co.owner.put(&access, json!({ "access": { "payroll": "totals" } })).await;
     assert_eq!(omar.get(&balances).await["books"], got["books"]);
 
-    // An account no statement was imported into: its opening balance, and what the books say once something is booked.
+    // An account no statement was imported into: its opening balance and what the books moved since, with an opening
+    // journal or without.
     let u = &mut co.owner;
     let savings = json!({ "name": "Savings", "opening_balance": "100" });
     let savings = support::id(&u.post(&format!("{bank}/accounts"), savings).await);
@@ -3053,7 +3054,18 @@ async fn balances_total_every_account_in_use() {
     assert_eq!(row(u).await, (dec("100"), false, dec("850")));
     let into = json!({ "date": today, "amount": "-260", "description": "To savings", "transfer_account_id": savings });
     u.post(&format!("{bank}/accounts/{float}/entries"), into).await;
-    assert_eq!(row(u).await, (dec("260"), true, dec("1010")));
+    assert_eq!(row(u).await, (dec("360"), true, dec("1110")));
+    let code = u.get(&format!("{bank}/accounts")).await["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Savings")
+        .unwrap()["ledger_code"]
+        .clone();
+    let opening = json!({ "date": "2026-01-01", "memo": "Opening balance",
+        "lines": [{ "account": code, "debit": "100" }, { "account": "3000", "credit": "100" }] });
+    u.post(&format!("{base}/ledger/journals"), opening).await;
+    assert_eq!(row(u).await, (dec("360"), true, dec("1110")));
 
     // No account on 1010: what was recorded there is named and stays in the books' total.
     let Some(mut other) =

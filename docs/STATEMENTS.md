@@ -70,9 +70,11 @@ Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/re
   for payables what stock receipts and landed costs booked before their bill ("received, not billed": stock postings to
   2000; `unbilled` lists them receipt by receipt with the order, its supplier and the days they wait), the exchange revaluation of foreign-currency documents on the day of a revaluation run (`revaluation`: the run
   restates 1100 and 2000 at its rates and is reversed the next day, while the documents stay at their own rates), and
-  the difference. A difference is the opening journal of documents not brought in, a journal posted to the account
-  itself, or a bill booked on another day than its date (from the day it was received). By document date, an invoice
-  ages from the day it is booked.
+  the difference. A difference is the opening journal of documents not brought in, or a journal posted to the account
+  itself. By document date, an invoice ages from the day it is booked.
+- **From the day they are booked**, like the account: an invoice from its date of supply, a purchase from the day it
+  counts (the later of its date, its supply and the day it was received, or its VAT return date). What was paid on one
+  before that day is shown as an advance. A statement of account goes by the supplier's document date.
 - Aged payables cover bills and supplier credit notes; advances are money held by the supplier (1450), not payables, and
   are left out (the supplier statement shows them).
 - PDF, XLSX (summary and detail sheets) and CSV (the documents). Management packs offer both as standard sheets

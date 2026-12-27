@@ -41,8 +41,8 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
 - **Balance**: the opening balance plus the account's lines up to today, in the account's currency; a line dated ahead
   counts from its day. An account in another currency also shows its value in AED at today's rate
   ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
-  currency (IAS 21.23(a)). A cash float holds what the books say, and so does an AED account without any line (no
-  statement imported) once something is booked on it.
+  currency (IAS 21.23(a)). A cash float holds what the books say. An AED account without any line (no statement
+  imported) shows its opening balance plus what the books moved on it since.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It

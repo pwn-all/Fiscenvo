@@ -31,6 +31,45 @@ fn quantity(on: &str, q: &str) -> serde_json::Value {
     json!({"date":on,"lines":[{"line":0,"quantity":q}]})
 }
 
+/// A purchase is owed from the day it is booked: until the supplier's invoice arrives its goods wait as received and not
+/// billed, and money paid on it before is an advance. The aged report, account 2000 and the close agree on both sides.
+#[tokio::test]
+async fn a_bill_is_payable_from_the_day_it_is_booked() {
+    let Some(mut co) = Co::start("Ali", profile("Late Bills LLC", "فواتير متأخرة", "100123456700003")).await
+    else {
+        return;
+    };
+    let order = stock_order(&mut co, false).await;
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    // 100 units at 10 arrive in October; their invoice, dated in October, in November.
+    u.post(&format!("{order}/receive"), quantity("2026-10-20", "100")).await;
+    let billed = json!({ "date": "2026-10-28", "document_number": "HT-9" });
+    let mut bill = u.post(&format!("{order}/bill"), billed).await["expense"].clone();
+    bill["received_on"] = json!("2026-11-04");
+    u.put(&format!("{base}/expenses/{}", id(&bill)), bill).await;
+    let owed = || Expect { unbilled: dec("1000"), ..Default::default() };
+    check_books(u, &base, "2026-10-31", "goods here, invoice to come", owed()).await;
+    check_books(u, &base, "2026-11-04", "invoice here", Expect::default()).await;
+    // 300 paid in October on an invoice of 1,050 received in November.
+    let rent = json!({ "date": "2026-10-15", "received_on": "2026-11-10", "due_date": "2026-11-30", "supplier_name": "Creek Rentals",
+        "supplier_country": "AE", "document_number": "CR-1", "description": "Forklift", "category": "rent", "currency": "AED",
+        "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
+    let rent = u.post(&format!("{base}/expenses"), rent).await;
+    let paid = json!({ "date": "2026-10-25", "amount": "300", "method": "30" });
+    u.post(&format!("{base}/expenses/{}/payments", id(&rent)), paid).await;
+    let t = check_books(u, &base, "2026-10-31", "paid ahead", owed()).await;
+    assert_eq!(t.get("2000"), dec("-700"), "1,000 of goods less 300 paid ahead");
+    let aged = u.get(&format!("{base}/ledger/reports/aged-payables?as_of=2026-10-31")).await;
+    let kinds: Vec<&str> = aged["items"].as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap()).collect();
+    assert_eq!((kinds, d(&aged["reconciliation"]["difference"])), (vec!["advance"], Decimal::ZERO), "{aged}");
+    let close = u.get(&format!("{base}/close/2026-10-31")).await;
+    let check = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "payables_difference").unwrap().clone();
+    assert_eq!(check["ok"], true, "{check}");
+    let t = check_books(u, &base, "2026-11-10", "both invoices here", Expect::default()).await;
+    assert_eq!(t.get("2000"), dec("-1750"), "1,000 and 1,050 less 300");
+}
+
 #[tokio::test]
 async fn stock_clears_only_the_units_on_each_bill() {
     let Some(mut co) = Co::start("Ali", profile("Stock Trading LLC", "ستوك للتجارة", "100123456700003")).await
