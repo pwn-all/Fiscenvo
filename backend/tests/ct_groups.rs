@@ -4613,6 +4613,53 @@ async fn tax_group_pair(b: &mut Browser, start: &str, pre: &str) -> (String, Str
     (p, s, format!("/api/groups/{gid}/corporate-tax"))
 }
 
+#[tokio::test]
+async fn group_asset_transfer() {
+    let Some((mut b, _)) = owner("group-asset").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let group = report.strip_suffix("/corporate-tax").unwrap();
+    let buyer = customer(&mut b, &parent, "Falcon Services LLC", "100345345300003").await;
+    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
+    let base = format!("/api/companies/{parent}");
+    let van=b.ok("POST",&format!("{base}/ledger/fixed-assets"),Some(json!({"name":"Van","acquired":"2025-01-01","cost":"80000","residual":"80000","useful_life_months":60,"paid_from":"1010"}))).await;
+    let draft=b.ok("POST",&format!("{base}/invoices"),Some(json!({"kind":"invoice","customer_id":buyer,"issue_date":"2025-12-31","currency":"AED","payment_means":"30",
+        "lines":[{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421","unit_code":"H87","quantity":"1","unit_price":"100000","tax_category":"S"}]}))).await;
+    let sale = b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let base = format!("/api/companies/{sub}");
+    let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2025-12-31","supplier_name":"Falcon Holding LLC","supplier_trn":"100123456700003","supplier_country":"AE",
+        "document_number":sale["number"],"description":"Van","category":"office","currency":"AED","net_amount":"100000","vat_amount":"5000","treatment":"standard","recoverable_percent":"100",
+        "due_date":"2026-01-31","capitalize":true,"useful_life_months":40}))).await;
+    b.ok(
+        "PUT",
+        &format!("{base}/ledger/fixed-assets/{}", bill["id"].as_str().unwrap()),
+        Some(json!({"in_use_from":"2026-01-01"})),
+    )
+    .await;
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["accounting_income"], "500000.00", "{r}");
+    assert_eq!(r["result"]["tax"], "11250.00");
+    assert_eq!(r["mismatches"], json!([]));
+    let pnl = r["schedule"]["profit_or_loss"].as_array().unwrap();
+    assert_eq!(pnl.iter().find(|x| x["key"] == "net_profit").unwrap()["amount"], "500000.00");
+    let fp = r["schedule"]["financial_position"].as_array().unwrap();
+    assert_eq!(fp.iter().find(|x| x["key"] == "ppe").unwrap()["amount"], "80000.00");
+    let tb = b.ok("GET", &format!("{group}/report?kind=tb&to=2025-12-31"), None).await;
+    let rows = tb["sections"][0]["lines"].as_array().unwrap();
+    let value = |k: &str| {
+        rows.iter()
+            .find(|x| x["code"] == k)
+            .map(|x| x["total"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("1500"), rust_decimal::Decimal::from(80000));
+    assert_eq!(value("IC"), rust_decimal::Decimal::ZERO);
+    let pl = b.ok("GET", &format!("{group}/report?kind=pl&from=2026-01-01&to=2026-01-31"), None).await;
+    assert_eq!(
+        pl["totals"].as_array().unwrap().iter().find(|x| x["key"] == "net_profit").unwrap()["total"],
+        "-2000.00"
+    );
+}
+
 async fn book_member(b: &mut Browser, id: &str, day: &str, debit: &str, credit: &str, amount: &str) {
     b.ok("POST", &format!("/api/companies/{id}/ledger/journals"), Some(journal(day, debit, credit, amount))).await;
 }

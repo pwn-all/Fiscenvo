@@ -2617,6 +2617,15 @@ async fn the_cash_forecast_counts_payroll_and_late_payers() {
     assert_eq!(payroll[0], (format!("Payroll {month}"), -net));
     assert!(payroll[1].0.ends_with("(estimate)") && payroll[1].1 == -net, "{payroll:?}");
 
+    // A recorded payment replaces the approved amount on its actual future date.
+    w.ceo.ok("POST", &w.runs(&format!("{run}/paid")), Some(json!({"date":day(1)}))).await;
+    let f = w.ceo.ok("GET", &p("ledger/reports/cash-forecast?weeks=1"), None).await;
+    let paid: Vec<_> = f["flows"].as_array().unwrap().iter().filter(|x| x["source"] == "payroll").collect();
+    assert_eq!(paid.len(), 1, "{f}");
+    assert_eq!(paid[0]["date"], day(1));
+    assert_eq!(dec(&paid[0]["amount"]), Decimal::from(-20000));
+    assert_eq!(dec(&f["periods"][0]["closing"]), dec(&f["opening"]) - Decimal::from(20000));
+
     // Oasis paid its last invoice 10 days late: with `delay`, the open one is expected 10 days after its due date.
     let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
                            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });

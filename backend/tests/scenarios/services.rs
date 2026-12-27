@@ -599,6 +599,10 @@ async fn redate(u: &mut User, base: &str, id: &str, date: &str) {
 }
 
 async fn sold_van() -> Option<(Co, Value)> {
+    van_sale(false, false).await
+}
+
+async fn van_sale(mixed: bool, foreign: bool) -> Option<(Co, Value)> {
     let mut co = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await?;
     let base = co.base.clone();
     let p = |path: &str| format!("{base}/{path}");
@@ -624,9 +628,59 @@ async fn sold_van() -> Option<(Co, Value)> {
         json!([{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421",
         "unit_code":"H87","quantity":"1","unit_price":"65000","tax_category":"S"}]),
     );
+    if mixed || foreign {
+        sale["lines"][0]["unit_price"] = json!("10000");
+    }
+    if mixed {
+        sale["lines"].as_array_mut().unwrap().push(line("Training", "1", "1000", "S"));
+    }
+    if foreign {
+        sale["currency"] = json!("EUR");
+        sale["exchange_rate"] = json!("4");
+    }
     sale["supply_date"] = json!("2026-06-30");
     let issued = issue(u, &base, sale).await;
     Some((co, issued))
+}
+
+#[tokio::test]
+async fn mixed_asset_cash() {
+    let Some((mut co, sale)) = van_sale(true, false).await else { return };
+    let path = co.p(&format!("invoices/{}/payments", id(&sale)));
+    for (date, amount) in [("2026-07-01", "3850"), ("2026-07-12", "7700")] {
+        co.owner.post(&path, json!({"date":date,"amount":amount,"method":"30"})).await;
+    }
+    for basis in ["cash", "accrual"] {
+        for (to, invest, op) in [("2026-07-01", "3500", "350"), ("2026-07-31", "10500", "1050")] {
+            let cf = co
+                .owner
+                .get(&co.p(&format!("ledger/reports/statement?kind=cash_flow&basis={basis}&from=2026-07-01&to={to}")))
+                .await;
+            assert_eq!(
+                (flow(&cf, "disposals"), flow(&cf, "operating_activities")),
+                (dec(invest), dec(op)),
+                "{basis} {cf}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn asset_receipt_fx() {
+    let Some((mut co, sale)) = van_sale(false, true).await else { return };
+    let path = co.p(&format!("invoices/{}/payments", id(&sale)));
+    co.owner.post(&path, json!({"date":"2026-07-10","amount":"10500","method":"30","rate":"4.10"})).await;
+    for basis in ["cash", "accrual"] {
+        let cf = co
+            .owner
+            .get(&co.p(&format!("ledger/reports/statement?kind=cash_flow&basis={basis}&from=2026-07-01&to=2026-07-31")))
+            .await;
+        assert_eq!(
+            (flow(&cf, "disposals"), flow(&cf, "operating_activities"), flow(&cf, "net_change")),
+            (dec("43050"), Decimal::ZERO, dec("43050")),
+            "{basis} {cf}"
+        );
+    }
 }
 
 /// B037: an asset handed over on the last day of the quarter, invoiced the next day (VAT Law Art. 25).
@@ -732,6 +786,67 @@ async fn a_lease_settles_only_its_vat_exclusive_payment() {
     assert_eq!((cash.get("6100"), cash.get("2630")), (dec("1050"), dec("0")));
 }
 
+fn flow(cf: &Value, key: &str) -> Decimal {
+    cf["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == key && r["kind"] != "heading")
+        .map_or(Decimal::ZERO, |r| d(&r["amounts"][0]))
+}
+
+#[tokio::test]
+async fn rent_free_year() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner.put(&co.p("ledger/settings"), json!({"framework":"ifrs"})).await;
+    let lease=co.owner.post(&co.p("ledger/leases"),json!({"name":"Office","start":"2026-01-01","term_months":24,"payment":"12544","annual_rate":"12","incentive":"12544"})).await;
+    let schedule = lease["plan"]["schedule"].as_array().unwrap();
+    assert!(schedule.iter().all(|m| d(&m["current"]) >= Decimal::ZERO));
+    for (date, current, long) in
+        [("2026-01-01", "0", "-10000"), ("2026-01-31", "0", "-10100"), ("2026-12-31", "-11200", "0")]
+    {
+        let t = tb(&mut co.owner, &co.base, date).await;
+        assert_eq!((t.get("2630"), t.get("2640")), (dec(current), dec(long)));
+    }
+}
+
+#[tokio::test]
+async fn lease_bill_cash() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    co.owner.put(&co.p("ledger/settings"), json!({"framework":"ifrs"})).await;
+    let lease = co
+        .owner
+        .post(
+            &co.p("ledger/leases"),
+            json!({"name":"Office","start":"2026-01-01","term_months":12,"payment":"12000","annual_rate":"0"}),
+        )
+        .await;
+    let mut rent = purchase("2026-12-31", "Annual rent", "rent", "12000", "600", "taxable");
+    rent["lease_id"] = lease["id"].clone();
+    rent["due_date"] = json!("2027-01-31");
+    let bill = co.owner.post(&co.p("expenses"), rent).await;
+    let payments = co.p(&format!("expenses/{}/payments", id(&bill)));
+    for (date, amount) in [("2027-01-05", "4200"), ("2027-01-10", "8400")] {
+        co.owner.post(&payments, json!({"date":date,"amount":amount,"method":"bank_transfer"})).await;
+    }
+    for (to, op, fin, net) in [("2027-01-05", "-200", "-4000", "-4200"), ("2027-01-31", "-600", "-12000", "-12600")] {
+        let cf = co
+            .owner
+            .get(&co.p(&format!("ledger/reports/statement?kind=cash_flow&basis=accrual&from=2027-01-01&to={to}")))
+            .await;
+        assert_eq!(
+            (flow(&cf, "operating_activities"), flow(&cf, "financing_activities"), flow(&cf, "net_change")),
+            (dec(op), dec(fin), dec(net)),
+            "{cf}"
+        );
+        assert_eq!(tb(&mut co.owner, &co.base, to).await.get("1010"), dec(net));
+    }
+}
+
 #[tokio::test]
 async fn asset_allowance_stays_in_its_tax_category() {
     let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
@@ -814,7 +929,7 @@ async fn payment_clears_the_actual_opening_receivable() {
         .post(
             &co.p("ledger/journals"),
             json!({"date":"2026-01-01","memo":"Opening balances","lines":[
-        {"account":"1100","debit":"3.67","credit":"0"},{"account":"3000","credit":"3.67","debit":"0"}]}),
+        {"account":"1100","debit":"3.67","credit":"0"},{"account":"2000","credit":"3.67","debit":"0"}]}),
         )
         .await;
     co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
@@ -825,6 +940,29 @@ async fn payment_clears_the_actual_opening_receivable() {
         .await;
     let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
     assert_eq!((t.get("1100"), t.get("1010")), (Decimal::ZERO, dec("3.67")));
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"bills","rows":[
+        {"number":"OLD-2","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf Supplies","currency":"USD","rate":"3.6725","total":"2","open":"1"}]})).await;
+    let bill = id(&co.owner.get(&co.p("expenses")).await[0]);
+    co.owner
+        .post(
+            &co.p(&format!("expenses/{bill}/payments")),
+            json!({"amount":"1","date":"2026-01-04","method":"bank_transfer"}),
+        )
+        .await;
+    let after = tb(&mut co.owner, &co.base, "2026-01-31").await;
+    assert_eq!((after.get("2000"), after.get("1010")), (Decimal::ZERO, Decimal::ZERO));
+    for code in ["1100", "2000", "1010"] {
+        let path = co.p(&format!("ledger/reports/general-ledger?account={code}&from=2026-01-04&to=2026-01-04"));
+        let gl = co.owner.get(&path).await;
+        let lines = gl["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), if code == "1010" { 2 } else { 1 });
+        for line in lines {
+            assert_eq!(line["fcy"]["currency"], "USD");
+            assert_eq!(d(&line["fcy"]["amount"]), dec("1"));
+        }
+        let csv = co.owner.get(&format!("{path}&format=csv")).await.as_str().unwrap().replace('"', "");
+        assert_eq!(csv.matches(",USD,1").count(), lines.len(), "{csv}");
+    }
 }
 
 #[tokio::test]

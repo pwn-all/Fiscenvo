@@ -291,7 +291,11 @@ The return's files carry both: the JSON whole, the CSV line by line, and **XLSX*
 ([below](#tax-groups)). An approved or filed return keeps its snapshot: a return approved before this layout existed
 shows it from the live books.
 
+IFRS for SMEs retains the distinction between finance and operating leases in Section 20 of the third edition.
+
 ### Audited financial statements
+
+Federal Decree-Law 32/2021 on Commercial Companies, Art. 27, requires every mainland LLC and joint stock company to have its accounts audited annually regardless of the tax thresholds.
 
 Audited financial statements are required (CT Law Art. 54(2); Ministerial Decision 84/2025 Art. 2 for Tax Periods from
 1 January 2025, MD 82/2023 before) of a person outside a Tax Group whose revenue exceeds AED 50 million in the period
@@ -1256,8 +1260,6 @@ for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_
 ## Open points
 
 - The FTA has published no transition rules between the cash and accrual bases.
-- Whether the lease model in IFRS for SMEs (3rd edition) stays an operating-lease model was not
-  confirmed.
 - That financial years before June 2023 do not count for the "every earlier period" relief test is our
   reading of the defined term "Tax Period".
 - EmaraTax shows every amount of the CT return in whole dirhams, the tax line too (a filed return shows 9% x

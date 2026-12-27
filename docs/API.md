@@ -2072,19 +2072,30 @@ type Disclosure = {
 };
 ```
 
+## Ledger report details
+
+On the exchange differences report `retention_release` identifies realised amounts on a retention invoice or
+its credit note. General ledger `lines[].fcy` includes foreign payments on opening documents under the current
+ledger rules. Ageing `items[].aed` uses the rounded AED settlements posted before revaluation.
+
 ## Period-close checklist
 
 [LEDGER.md](LEDGER.md#closing-a-period). Accounting area (with sales, purchases and bank to view).
 
 | Method | Path | Body | Who | Response |
 | ------ | ---- | ---- | --- | -------- |
-| GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href}], tasks, ready, signed}` |
+| GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href, amount?, remaining?}], tasks, ready, signed}` |
 | PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}]}` | accountant+ | the checklist (`422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50). `409 already_closed` while the period is closed. |
 | POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
 `deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`.
 The last counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.
+
+A signed checklist with a saved start keeps that `period_start` while closed. Drafts count by issue or posting date.
+Mainland LLC and joint stock reviews are non-blocking. At year end `statutory_reserve` gives the annual AED
+`amount` and `remaining` to transfer. At half capital `loss_llc` or `loss_jsc` gives the accumulated loss in
+`amount`. When payroll figures are withheld, `capital_review` requests a review by an administrator instead.
 
 ## Certification readiness
 

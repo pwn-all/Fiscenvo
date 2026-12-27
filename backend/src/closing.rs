@@ -52,6 +52,8 @@ pub struct Task {
 #[serde(default)]
 struct Data {
     tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_from: Option<String>,
     signed_by: Option<String>,
     signed_at: Option<String>,
     /// Why an owner closed with checks failing or tasks open.
@@ -121,13 +123,15 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
     .fetch_one(&mut *db)
     .await?;
     let in_period = |d: Option<Date>| d.is_some_and(|d| from <= d && d <= to);
-    let drafts = sqlx::query("SELECT id, data FROM invoices WHERE company_id = $1 AND deleted_at IS NULL AND kind <> 'self_billed' AND status = 'draft'")
+    let drafts = sqlx::query("SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 AND deleted_at IS NULL AND kind <> 'self_billed' AND status = 'draft'")
         .bind(c).fetch_all(&mut *db).await?;
     let mut draft_count = 0;
     for row in drafts {
-        let doc: crate::invoices::InvoiceDoc =
-            open_doc(&ctx.dek, "invoices", row.get("id"), row.get::<Vec<u8>, _>("data").as_slice())?;
-        draft_count += usize::from(in_period(v::parse_date(&doc.input.issue_date)));
+        let s = crate::invoices::decode(ctx, &row)?;
+        draft_count += usize::from(
+            in_period(v::parse_date(&s.doc.input.issue_date))
+                || crate::invoices::draft_dates(s).into_iter().any(|d| in_period(Some(d))),
+        );
     }
     let pending = crate::expenses::pending_ids(&mut *db, ctx, from, to).await?.len();
     let payroll: i64 = sqlx::query_scalar(
@@ -190,7 +194,97 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         check["comparison"] = c;
         list.push(check);
     }
+    let form = ctx.profile(&st.db).await?.legal_form;
+    if let Some(rate) = reserve_rate(&form) {
+        let reports = format!("{base}/accounting?tab=reports");
+        if crate::payroll::hidden(st, ctx).await? {
+            list.push(item("capital_review", 1, false, reports));
+        } else {
+            let month = ledger::year_end_month(st, ctx).await?;
+            let start = ledger::year_start(to, month);
+            let bs = books.balance_sheet(&postings, to, start, ledger::Basis::Accrual);
+            let equity = |code: &str| bs.equity.iter().find(|l| l.code == code).map(|l| l.amount).unwrap_or_default();
+            let capital = equity(acct::SHARE_CAPITAL);
+            let loss = -(bs.prior_years_earnings + bs.current_year_earnings + equity(acct::RETAINED_EARNINGS));
+            if capital > Decimal::ZERO && loss * Decimal::TWO >= capital {
+                let key = if form == "llc" { "loss_llc" } else { "loss_jsc" };
+                let mut check = item(key, 1, false, reports);
+                check["amount"] = json!(crate::calc::round2(loss));
+                list.push(check);
+            }
+            if u8::from(to.month()) == month && to.day() == to.month().length(to.year()) {
+                // Use a named equity account so unrelated reserves never satisfy this check.
+                let reserves: Vec<_> = custom
+                    .iter()
+                    .filter(|a| {
+                        a.kind == ledger::AccountType::Equity
+                            && matches!(
+                                v::fold(&a.name).as_str(),
+                                "statutory reserve" | "legal reserve" | "احتياطي قانوني" | "الاحتياطي القانوني"
+                            )
+                    })
+                    .map(|a| a.code.as_str())
+                    .collect();
+                let balance: Decimal = reserves.iter().map(|code| equity(code)).sum();
+                let posted: Decimal = postings
+                    .iter()
+                    .filter(|p| p.source == "journal" && start <= p.date && p.date <= to)
+                    .map(|p| {
+                        let retained: Decimal = p
+                            .lines
+                            .iter()
+                            .filter(|l| l.account == acct::RETAINED_EARNINGS)
+                            .map(|l| l.debit - l.credit)
+                            .sum();
+                        let credit: Decimal = p
+                            .lines
+                            .iter()
+                            .filter(|l| reserves.contains(&l.account.as_str()))
+                            .map(|l| l.credit - l.debit)
+                            .sum();
+                        // Exclude capital brought forward. A reversal cancels the credit.
+                        if retained.is_sign_negative() {
+                            credit.min(Decimal::ZERO).max(retained)
+                        } else {
+                            credit.max(Decimal::ZERO).min(retained)
+                        }
+                    })
+                    .sum();
+                let due = reserve_due(bs.current_year_earnings, rate, capital, balance - posted);
+                let remaining = (due - posted.max(Decimal::ZERO)).max(Decimal::ZERO);
+                let mut check = item(
+                    "statutory_reserve",
+                    usize::from(!remaining.is_zero()),
+                    false,
+                    format!("{base}/accounting?tab=journal"),
+                );
+                check["amount"] = json!(crate::calc::round2(due));
+                check["remaining"] = json!(crate::calc::round2(remaining));
+                list.push(check);
+            }
+        }
+    }
     Ok(list)
+}
+
+/// Federal Decree-Law 32/2021, Arts. 103 and 241. Free zone forms follow their own rules.
+fn reserve_rate(form: &str) -> Option<Decimal> {
+    match form {
+        "llc" => Some(Decimal::new(5, 2)),
+        "pjsc" | "private_jsc" => Some(Decimal::new(10, 2)),
+        _ => None,
+    }
+}
+
+fn reserve_due(profit: Decimal, rate: Decimal, capital: Decimal, opening: Decimal) -> Decimal {
+    let transfer = profit.max(Decimal::ZERO) * rate;
+    // Without a recorded capital figure there is no evidence for stopping the allocation.
+    let amount = if capital > Decimal::ZERO {
+        transfer.min((capital / Decimal::TWO - opening).max(Decimal::ZERO))
+    } else {
+        transfer
+    };
+    crate::calc::round2(amount)
 }
 
 /// The period a checklist closed to `end` covers (`closed_from`).
@@ -222,6 +316,12 @@ fn blocked(checks: &[Value], data: &Data) -> bool {
 async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value> {
     let (from, closed) = period(st, ctx, end).await?;
     let (_, data) = load(&st.db, ctx, end).await?;
+    let from = data
+        .signed_from
+        .as_deref()
+        .and_then(v::parse_date)
+        .filter(|_| closed.is_some_and(|c| c >= end))
+        .unwrap_or(from);
     let checks = checks(st, ctx, from, end).await?;
     let blocked = blocked(&checks, &data);
     Ok(json!({
@@ -351,8 +451,9 @@ async fn close(
             }
         }
     }
-    let action = ledger::close_books(&mut tx, &ctx, Some(end), None).await?;
+    let action = ledger::close_books(&st, &ctx, &mut tx, end).await?;
     (data.signed_by, data.signed_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    data.signed_from = Some(from.to_string());
     data.override_reason = reason.filter(|_| override_needed);
     save(&mut tx, &ctx, id, end, &data).await?;
     tx.commit().await?;
@@ -365,4 +466,21 @@ async fn close(
     let fresh = ctx.refreshed(&st.db).await?;
     crate::return_file::archive_books_or_log(&st, &fresh, from, end).await;
     Ok(Json(to_json(&st, &fresh, end).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reserve_limits() {
+        let due = |form, profit: i64, opening: i64| {
+            reserve_rate(form).map(|r| reserve_due(profit.into(), r, 1000.into(), opening.into()))
+        };
+        assert_eq!(due("llc", 1000, 0), Some(50.into()));
+        assert_eq!(due("pjsc", 1000, 0), Some(100.into()));
+        assert_eq!(due("private_jsc", 1000, 490), Some(10.into()));
+        assert_eq!(due("llc", 1000, 500), Some(0.into()));
+        assert_eq!(due("llc", -10, 0), Some(0.into()));
+        assert_eq!(due("free_zone_company", 1000, 0), None);
+    }
 }

@@ -344,6 +344,12 @@ async fn revalue_the_posted_balance_of_a_part_paid_bill() {
     co.owner.post(&co.p("ledger/fx-revaluations"), json!({"date":"2026-01-31","rates":{"USD":"3.7"}})).await;
     let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
     assert_eq!((t.get("2000"), t.get("7310")), (dec("-3.70"), dec("0.02")));
+    for (day, fx) in [("2026-01-30", "0.00"), ("2026-01-31", "0.02")] {
+        let aged = co.owner.get(&co.p(&format!("ledger/reports/aged-payables?as_of={day}"))).await;
+        assert_eq!(aged["total"], "3.68");
+        assert_eq!(aged["reconciliation"]["revaluation"], fx);
+        assert_eq!(aged["reconciliation"]["difference"], "0.00");
+    }
 }
 
 #[tokio::test]

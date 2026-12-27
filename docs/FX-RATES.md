@@ -133,7 +133,7 @@ quote keeps its estimate, so its deposit and final invoices always look up their
 available, the conversion stops (`422 exchange_rate: required`) and a scheduled run pauses for retry.
 Credit notes keep the original rate. **Credit and re-issue** applies the rate for the new supply to the
 replacement draft. A retention release clears the original carrying amount in 1105 even when its own VAT
-uses a new rate.
+uses a new rate. The realised differences report includes the release and its correcting credit as `retention_release` at the amounts posted to 7300.
 
 | Where | Rate | Recorded |
 | --- | --- | --- |

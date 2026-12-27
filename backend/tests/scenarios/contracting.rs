@@ -138,6 +138,33 @@ async fn contract() -> Option<(Co, Value)> {
 }
 
 #[tokio::test]
+async fn retention_release_fx() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    input["currency"] = json!("EUR");
+    input["exchange_rate"] = json!("4");
+    input["lines"][0]["unit_price"] = json!("10000");
+    let inv = co.p("invoices");
+    let u = &mut co.owner;
+    let original = id(&u.post(&inv, input.clone()).await);
+    u.post(&format!("{inv}/{original}/issue"), json!({})).await;
+    // A release line at its own rate, independent of the day's published FX cache.
+    input.as_object_mut().unwrap().remove("retention");
+    input["lines"][0]["retention_of"] = json!(original);
+    input["lines"][0]["unit_price"] = json!("1000");
+    input["exchange_rate"] = json!("4.2");
+    let path = format!("{inv}/{}", id(&u.post(&inv, input).await));
+    u.post(&format!("{path}/issue"), json!({})).await;
+    let report = format!("{}/ledger/reports/fx", co.base);
+    let r = u.get(&report).await;
+    assert_eq!(d(&r["currencies"][0]["realised"]), dec("200"));
+    assert_eq!(r["currencies"][0]["items"][0]["kind"], "retention_release");
+    assert_eq!(tb(u, &co.base, &today().to_string()).await.get("7300"), dec("-200"));
+    let note = u.post(&format!("{path}/credit-note"), json!({})).await;
+    u.post(&format!("{inv}/{}/issue", id(&note)), json!({})).await;
+    assert_eq!(d(&u.get(&report).await["total"]), Decimal::ZERO);
+}
+
+#[tokio::test]
 async fn release_bills_only_categories_still_held() {
     let Some((mut co, mut input)) = contract().await else { return };
     let inv = co.p("invoices");

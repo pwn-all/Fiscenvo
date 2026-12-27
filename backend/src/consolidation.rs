@@ -536,6 +536,20 @@ pub const DIFFERENCES: &str = "IC";
 pub struct Side<'a> {
     pub postings: &'a [Posting],
     pub intercompany: &'a HashMap<Uuid, (usize, bool)>,
+    pub capital: &'a HashMap<Uuid, Decimal>,
+}
+
+impl Side<'_> {
+    pub(crate) fn link(&self, p: &Posting) -> Option<(usize, bool)> {
+        let id = p.source_id?;
+        // The register shares the purchase id. Subsequent use and disposal are separate events.
+        if self.capital.contains_key(&id)
+            && matches!(p.source, "depreciation" | "impairment" | "partial_disposal" | "disposal")
+        {
+            return None;
+        }
+        self.intercompany.get(&id).copied()
+    }
 }
 
 /// Debit-minus-credit per account and member, with the eliminations column.
@@ -554,8 +568,10 @@ pub struct Mismatch {
     pub difference: Decimal,
 }
 
-pub(crate) fn eliminated(code: &str, kind: AccountType) -> bool {
-    matches!(kind, AccountType::Income | AccountType::Expense) || INTERCOMPANY_BALANCES.contains(&code)
+pub(crate) fn eliminated(code: &str, kind: AccountType, role: Option<&str>) -> bool {
+    matches!(kind, AccountType::Income | AccountType::Expense)
+        || INTERCOMPANY_BALANCES.contains(&code)
+        || matches!(role, Some(acct::RETENTION_RECEIVABLE | acct::RETENTION_PAYABLE))
 }
 
 /// Sums postings dated in `[from, to]` into the matrix and eliminates intercompany documents: their
@@ -563,7 +579,7 @@ pub(crate) fn eliminated(code: &str, kind: AccountType) -> bool {
 /// at all) goes to the `DIFFERENCES` line so the group still balances.
 pub fn matrix(
     sides: &[Side],
-    kind: impl Fn(&str) -> AccountType,
+    account: impl Fn(usize, &str) -> (AccountType, Option<&'static str>),
     from: Option<Date>,
     to: Date,
 ) -> (Matrix, Vec<Mismatch>) {
@@ -572,14 +588,23 @@ pub fn matrix(
     let mut pairs: BTreeMap<(usize, usize), (Decimal, Decimal)> = BTreeMap::new();
     for (i, side) in sides.iter().enumerate() {
         for p in side.postings.iter().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
-            let ic = p.source_id.and_then(|id| side.intercompany.get(&id));
+            let ic = side.link(p);
+            if let Some((seller, false)) = ic
+                && p.source == "expense"
+                && let Some(net) = p.source_id.and_then(|id| side.capital.get(&id))
+            {
+                pairs.entry((seller, i)).or_default().1 += net;
+            }
             for l in &p.lines {
                 let amount = l.debit - l.credit;
                 let row = m.rows.entry(l.account.clone()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO));
                 row.0[i] += amount;
-                let k = kind(&l.account);
-                if let Some(&(other, sale)) = ic.filter(|_| eliminated(&l.account, k)) {
+                let (k, role) = account(i, &l.account);
+                if let Some((other, sale)) = ic.filter(|_| eliminated(&l.account, k, role)) {
                     row.1 -= amount;
+                    if p.source == "fx_revaluation" {
+                        continue;
+                    }
                     if sale && k == AccountType::Income {
                         pairs.entry((i, other)).or_default().0 -= amount;
                     } else if !sale && k == AccountType::Expense && p.source != "stock" {
@@ -621,7 +646,7 @@ pub fn eliminated_pl(
         .map(|side| {
             let mut out = (Decimal::ZERO, Decimal::ZERO);
             for p in side.postings.iter().filter(|p| p.date >= from && p.date <= to) {
-                if !p.source_id.is_some_and(|id| side.intercompany.contains_key(&id)) {
+                if side.link(p).is_none() {
                     continue;
                 }
                 for l in &p.lines {
@@ -846,7 +871,7 @@ async fn load_members(
         })?;
         let profile = ctx.profile(&st.db).await?;
         let books = Books::load(st, &ctx).await?;
-        let postings = books.postings(basis);
+        let postings = books.group_postings(basis);
         ctx.audit(&st.db, "consolidation.report", json!({ "group_id": gid, "report": kind })).await;
         out.push(Member { ctx, name: profile.display_name().to_string(), trn: profile.trn.clone(), books, postings });
     }
@@ -894,12 +919,9 @@ async fn reconcile(
                 }
             }
         }
-        for s in m
-            .books
-            .invoices()
-            .iter()
-            .filter(|s| s.issued() && v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= on))
-        {
+        for s in m.books.invoices().iter().filter(|s| {
+            s.issued() && ledger::booked_on(s).is_some_and(|d| d <= on) && s.imported.is_none_or(|cut| cut <= on)
+        }) {
             if let Some(&(j, true)) = links.get(&s.id) {
                 let row = docs
                     .entry((i, j, v::fold(s.number.as_deref().unwrap_or_default()), s.doc.input.credit()))
@@ -911,7 +933,12 @@ async fn reconcile(
                 row["sent"] = json!(s.doc.einvoice.sent());
             }
         }
-        for e in m.books.expenses().iter().filter(|e| e.data.tax_point().is_some_and(|d| d <= on)) {
+        for e in m
+            .books
+            .expenses()
+            .iter()
+            .filter(|e| e.data.tax_point().is_some_and(|d| d <= on) && e.imported.is_none_or(|cut| cut <= on))
+        {
             if let Some(&(j, false)) = links.get(&e.id) {
                 let n = e.data.document_number.clone().unwrap_or_else(|| e.id.to_string());
                 let row = docs.entry((j, i, v::fold(&n), e.data.credit_note)).or_default();
@@ -983,10 +1010,96 @@ async fn mirror(
 /// statements and for the Tax Group's computation and accounting schedule (CT Law Art. 42(1)).
 pub(crate) struct Eliminations {
     pub links: Vec<HashMap<Uuid, (usize, bool)>>,
-    pub stock: Vec<Vec<Posting>>,
+    pub adjustments: Vec<Vec<Posting>>,
+    pub capital: Vec<HashMap<Uuid, Decimal>>,
 }
 
 impl Eliminations {
+    pub fn side<'a>(&'a self, i: usize, postings: &'a [Posting]) -> Side<'a> {
+        Side { postings, intercompany: &self.links[i], capital: &self.capital[i] }
+    }
+
+    // IFRS 10.B86(c), MD 301/2024 Art. 6(2). The sale credits the invoice price, while a
+    // separate disposal removes the carrying amount. Undo its P&L lines and carry that
+    // amount into the buyer's register, following subsequent use on the buyer's terms.
+    fn transfers(&mut self, members: &[(&CompanyCtx, &Books)], since: &[Option<Date>], to: Date) {
+        let mut registers: Vec<_> = members.iter().map(|(_, b)| b.register()).collect();
+        let mut sales = Vec::new();
+        for (i, assets) in registers.iter().enumerate() {
+            for (k, a) in assets.iter().enumerate() {
+                let Some(sale) = &a.sale else { continue };
+                let Some(&(j, true)) = self.links[i].get(&sale.invoice_id) else { continue };
+                let Some(date) = v::parse_date(&sale.date) else { continue };
+                let start = since[i].max(since[j]).max(members[i].1.rules_from()).max(members[j].1.rules_from());
+                if date <= to && start.is_none_or(|d| d <= date) {
+                    sales.push((date, i, k, j, sale.invoice_id, start));
+                }
+            }
+        }
+        sales.sort();
+        for (date, i, k, j, id, start) in sales {
+            let seller = &registers[i][k];
+            let Some(invoice) = members[i].1.invoices().iter().find(|s| s.id == id) else { continue };
+            let Some(sale) = &seller.sale else { continue };
+            let Some(mut disposal) = ledger::asset_postings(seller, Basis::Accrual)
+                .into_iter()
+                .find(|p| p.source == "disposal" && p.date == date)
+            else {
+                continue;
+            };
+            disposal.source_id = None;
+            disposal
+                .lines
+                .retain(|l| matches!(ledger::kind_by_code(&l.account), AccountType::Income | AccountType::Expense));
+            let carrying: Decimal = disposal.lines.iter().map(|l| l.debit - l.credit).sum();
+            disposal.lines.push(ledger::signed(DIFFERENCES, -carrying));
+            self.adjustments[i].push(ledger::flipped(disposal.clone()));
+            if let Some(back) = sale.returned.as_deref().and_then(v::parse_date) {
+                disposal.date = back;
+                self.adjustments[i].push(disposal);
+            }
+            // Never guess between capital bills. The differences line keeps unmatched cost visible.
+            let mut bills = members[j].1.expenses().iter().filter(|e| {
+                e.data.capitalize
+                    && !e.data.credit_note
+                    && self.links[j].get(&e.id) == Some(&(i, false))
+                    && e.data.totals().net_aed == sale.proceeds
+                    && e.data.tax_point().is_some_and(|d| d <= to && start.is_none_or(|s| d >= s))
+                    && e.data
+                        .document_number
+                        .as_deref()
+                        .is_some_and(|n| invoice.number.as_deref().is_some_and(|number| v::fold(n) == v::fold(number)))
+            });
+            let Some(e) = bills.next() else { continue };
+            if bills.next().is_some() || self.capital[j].contains_key(&e.id) {
+                continue;
+            }
+            let proceeds = sale.proceeds;
+            let Some(buyer) = registers[j].iter_mut().find(|a| a.id == e.id) else { continue };
+            self.capital[j].insert(e.id, proceeds);
+            let margin = proceeds - carrying;
+            if margin.is_zero() {
+                continue;
+            }
+            let cost = buyer.terms.accounts().0;
+            self.adjustments[j].push(Posting {
+                date: buyer.acquired,
+                source: "fixed_asset",
+                source_id: None,
+                reference: String::new(),
+                memo: String::new(),
+                lines: vec![ledger::signed(cost, -margin), ledger::signed(DIFFERENCES, margin)],
+            });
+            let original = ledger::asset_postings(buyer, Basis::Accrual);
+            buyer.cost -= margin;
+            for p in original.into_iter().map(ledger::flipped).chain(ledger::asset_postings(buyer, Basis::Accrual)) {
+                if p.date <= to {
+                    self.adjustments[j].push(Posting { source_id: None, ..p });
+                }
+            }
+        }
+    }
+
     /// Change in group inventory. At receipt, defer the internal margin against the elimination
     /// difference. On consumption, release it against the expense that used up the goods (IAS 2.34).
     fn margin(&mut self, i: usize, date: Date, amount: Decimal, against: &'static str) {
@@ -996,7 +1109,7 @@ impl Eliminations {
         }
         let (debit, credit) =
             if amount > Decimal::ZERO { (acct::INVENTORY, against) } else { (against, acct::INVENTORY) };
-        self.stock[i].push(Posting {
+        self.adjustments[i].push(Posting {
             date,
             source: "stock",
             source_id: None,
@@ -1016,7 +1129,7 @@ impl Eliminations {
     ) {
         use crate::items::EventKind;
         // The margin still held, by the member that sold the goods inside the group.
-        let (mut held, mut loss, mut seller) = (vec![Decimal::ZERO; self.stock.len()], Decimal::ZERO, i);
+        let (mut held, mut loss, mut seller) = (vec![Decimal::ZERO; self.adjustments.len()], Decimal::ZERO, i);
         for a in history {
             let total: Decimal = held.iter().sum();
             if a.kind == EventKind::Receipt {
@@ -1066,22 +1179,22 @@ impl Eliminations {
     }
 
     fn apply(&self, m: &mut Matrix, from: Option<Date>, to: Date) {
-        for p in self.stock.iter().flatten().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
+        for p in self.adjustments.iter().flatten().filter(|p| p.date <= to && from.is_none_or(|f| p.date >= f)) {
             for l in &p.lines {
                 m.rows
                     .entry(l.account.clone())
-                    .or_insert_with(|| (vec![Decimal::ZERO; self.stock.len()], Decimal::ZERO))
+                    .or_insert_with(|| (vec![Decimal::ZERO; self.adjustments.len()], Decimal::ZERO))
                     .1 += l.debit - l.credit;
             }
         }
     }
 
-    pub fn released(&self, i: usize, from: Date, to: Date) -> Decimal {
-        self.stock[i]
+    pub fn pl_adjustment(&self, i: usize, from: Date, to: Date, kind: AccountType) -> Decimal {
+        self.adjustments[i]
             .iter()
             .filter(|p| (from..=to).contains(&p.date))
             .flat_map(|p| &p.lines)
-            .filter(|l| l.account != acct::INVENTORY && l.account != DIFFERENCES)
+            .filter(|l| l.account != DIFFERENCES && ledger::kind_by_code(&l.account) == kind)
             .map(|l| l.credit - l.debit)
             .sum()
     }
@@ -1211,9 +1324,16 @@ pub(crate) async fn eliminations(
     use crate::items::EventKind;
     let mut out = Eliminations {
         links: members.iter().enumerate().map(|(i, (_, b))| intercompany(b, i, trns)).collect(),
-        stock: vec![vec![]; members.len()],
+        adjustments: vec![vec![]; members.len()],
+        capital: vec![HashMap::new(); members.len()],
     };
-    if basis != Basis::Accrual || !out.links.iter().any(|m| m.values().any(|(_, sale)| !*sale)) {
+    if basis != Basis::Accrual {
+        return Ok(out);
+    }
+    if out.links.iter().any(|m| m.values().any(|(_, sale)| *sale)) {
+        out.transfers(members, since, to);
+    }
+    if !out.links.iter().any(|m| m.values().any(|(_, sale)| !*sale)) {
         return Ok(out);
     }
     let mut stock = Vec::with_capacity(members.len());
@@ -1301,12 +1421,11 @@ async fn report(
     let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
     let books: Vec<_> = members.iter().map(|m| (&m.ctx, &m.books)).collect();
     let adjustments = eliminations(&st, &books, &trns, basis, &vec![None; books.len()], to).await?;
-    let sides: Vec<Side> = members
-        .iter()
-        .zip(&adjustments.links)
-        .map(|(m, ic)| Side { postings: &m.postings, intercompany: ic })
-        .collect();
-    let account_kind = |code: &str| kind_in(&members, code);
+    let sides: Vec<Side> = members.iter().enumerate().map(|(i, m)| adjustments.side(i, &m.postings)).collect();
+    let account_kind = |i: usize, code: &str| {
+        let a = members[i].books.account(code);
+        (a.kind, a.role)
+    };
     let consolidated = |from| {
         let (mut m, mm) = matrix(&sides, account_kind, from, to);
         adjustments.apply(&mut m, from, to);
@@ -1377,6 +1496,45 @@ mod tests {
     }
 
     #[test]
+    fn group_retention() {
+        let (sale, bill) = (Uuid::now_v7(), Uuid::now_v7());
+        let day = date!(2026 - 03 - 15);
+        let release = date!(2026 - 04 - 15);
+        let mut a =
+            vec![post(day, sale, vec![PostLine::debit("1106", d("5000")), PostLine::credit("1100", d("5000"))])];
+        let mut b =
+            vec![post(day, bill, vec![PostLine::credit("2010", d("5000")), PostLine::debit("2000", d("5000"))])];
+        for entries in [&mut a, &mut b] {
+            entries.push(ledger::flipped(Posting { date: release, ..entries[0].clone() }));
+        }
+        let sides = [
+            Side { postings: &a, intercompany: &HashMap::from([(sale, (1, true))]), capital: &HashMap::new() },
+            Side { postings: &b, intercompany: &HashMap::from([(bill, (0, false))]), capital: &HashMap::new() },
+        ];
+        for to in [day, release] {
+            let (m, _) = matrix(
+                &sides,
+                |i, c| {
+                    (
+                        kind(c),
+                        match (i, c) {
+                            (0, "1106") => Some("1105"),
+                            (1, "2010") => Some("2010"),
+                            _ => None,
+                        },
+                    )
+                },
+                None,
+                to,
+            );
+            for (balances, elim) in m.rows.values() {
+                assert_eq!(balances.iter().sum::<Decimal>() + elim, Decimal::ZERO);
+            }
+        }
+        assert!(!eliminated("1105", AccountType::Asset, None));
+    }
+
+    #[test]
     fn intercompany_sale_and_balances_are_eliminated() {
         let (sale, bill, outside) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let day = date!(2026 - 03 - 15);
@@ -1403,8 +1561,11 @@ mod tests {
             ],
         )];
         let (ica, icb) = (HashMap::from([(sale, (1, true))]), HashMap::from([(bill, (0, false))]));
-        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &b, intercompany: &icb }];
-        let (m, mismatches) = matrix(&sides, kind, None, day);
+        let sides = [
+            Side { postings: &a, intercompany: &ica, capital: &HashMap::new() },
+            Side { postings: &b, intercompany: &icb, capital: &HashMap::new() },
+        ];
+        let (m, mismatches) = matrix(&sides, |_, c| (kind(c), None), None, day);
         let total = |code: &str| m.rows[code].0.iter().sum::<Decimal>() + m.rows[code].1;
         assert_eq!(total("4000"), d("-50"), "only the outside sale is group revenue");
         assert_eq!((total("6700"), total("1100"), total("2000")), (d("0"), d("0"), d("0")));
@@ -1414,8 +1575,11 @@ mod tests {
 
         // B has not booked the bill yet: A's side is still eliminated and the difference shows.
         let none = vec![];
-        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &none, intercompany: &icb }];
-        let (m, mismatches) = matrix(&sides, kind, None, day);
+        let sides = [
+            Side { postings: &a, intercompany: &ica, capital: &HashMap::new() },
+            Side { postings: &none, intercompany: &icb, capital: &HashMap::new() },
+        ];
+        let (m, mismatches) = matrix(&sides, |_, c| (kind(c), None), None, day);
         assert_eq!(m.rows[DIFFERENCES].1, d("5"), "the eliminations still balance");
         assert_eq!(
             mismatches,
@@ -1425,7 +1589,10 @@ mod tests {
         assert!(balance.is_zero(), "the consolidated trial balance balances");
 
         // A Tax Group removes A's intercompany sale and B's matching cost, not the outside sale.
-        let sides = [Side { postings: &a, intercompany: &ica }, Side { postings: &b, intercompany: &icb }];
+        let sides = [
+            Side { postings: &a, intercompany: &ica, capital: &HashMap::new() },
+            Side { postings: &b, intercompany: &icb, capital: &HashMap::new() },
+        ];
         assert_eq!(eliminated_pl(&sides, kind, day, day), [(d("100"), d("0")), (d("0"), d("100"))]);
     }
 }

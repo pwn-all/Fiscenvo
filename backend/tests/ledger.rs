@@ -853,6 +853,22 @@ async fn the_assistant_posts_journals_by_the_rules() {
 /// A capitalised purchase and its register entry agree: once the register gives it a residual value, the purchase cannot
 /// be cut below it (an asset worth more at the end than it cost would depreciate below zero); within it, it can.
 #[tokio::test]
+async fn forecast_cash_accounts() {
+    let Some((_, mut b, base)) = falcon("deposits").await else { return };
+    let date = fiscenvo::invoices::today().to_string();
+    let l = format!("{base}/ledger");
+    b.ok("POST", &format!("{l}/accounts"), Some(json!({"code":"1171","name":"Staff housing deposits","type":"asset"})))
+        .await;
+    b.ok("POST",&format!("{l}/journals"),Some(json!({"date":date,"memo":"Capital","lines":[{"account":"1010","debit":"30000"},{"account":"3000","credit":"30000"}]}))).await;
+    b.ok("POST",&format!("{l}/journals"),Some(json!({"date":date,"memo":"Housing","lines":[{"account":"1171","debit":"25000"},{"account":"1010","credit":"25000"}]}))).await;
+    let f = b.ok("GET", &format!("{l}/reports/cash-forecast"), None).await;
+    let cf = b.ok("GET", &format!("{l}/reports/statement?kind=cash_flow&from={date}&to={date}"), None).await;
+    let closing = cf["rows"].as_array().unwrap().iter().find(|r| r["key"] == "closing_cash").unwrap();
+    assert_eq!(num(&closing["amounts"][0]), dec("5000"));
+    assert_eq!(num(&f["opening"]), dec("5000"));
+}
+
+#[tokio::test]
 async fn a_purchased_asset_keeps_its_residual_within_its_cost() {
     let Some((_app, mut ceo, base)) = falcon("residual").await else { return };
     let laptop = json!({ "date": "2026-07-01", "supplier_name": "Supplier", "supplier_country": "AE", "description": "Laptop",

@@ -1598,7 +1598,9 @@ and access and use **Archive again** to put a new copy in the managed archive.
 | Taxable income × rate | 0% up to AED 375,000, 9% above. |
 | Small Business Relief | Offered when revenue ≤ AED 3 M and the period ends by **31 Dec 2029** (Ministerial Decision 131/2026). Not for Qualifying Free Zone Persons or members of multinational groups. |
 
-Audited financial statements are needed when revenue exceeds AED 50 M, for a Qualifying Free Zone Person, and for
+Federal Decree-Law 32/2021 on Commercial Companies, Art. 27, requires every mainland LLC and joint stock company to have its accounts audited annually regardless of the tax thresholds.
+
+For Corporate Tax, audited financial statements are needed when revenue exceeds AED 50 M, for a Qualifying Free Zone Person, and for
 every Tax Group from 2025 (MD 84/2025; the check `ct_audit_required`). The return also shows its figures as EmaraTax
 lays them out, the accounting schedule and the tax summary lines 1-26 in whole dirhams
 ([CORPORATE-TAX.md](CORPORATE-TAX.md#the-return-as-emaratax-shows-it)); your adviser still reviews them.

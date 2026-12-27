@@ -3437,6 +3437,57 @@ async fn archived_evidence_cannot_be_moved_to_an_unmanaged_folder() {
 /// Filing a VAT return keeps its audit file, seal, return files and audit trail in a retained folder.
 /// The period-close checklist verifies what's open and archives the closed days.
 #[tokio::test]
+async fn capital_at_close() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({"code":"3300","name":"Statutory reserve","type":"equity"})),
+    )
+    .await;
+    let journal = async |b: &mut Browser, date: &str, dr: &str, cr: &str, amount: &str| {
+        b.ok("POST",&format!("{base}/ledger/journals"),Some(json!({"date":date,"memo":"Year end","lines":[{"account":dr,"debit":amount},{"account":cr,"credit":amount}]}))).await;
+    };
+    journal(&mut b, "2025-01-01", "1010", "3000", "1000").await;
+    journal(&mut b, "2025-06-30", "6950", "1010", "500").await;
+    let at = async |b: &mut Browser, date: &str| b.ok("GET", &format!("{base}/close/{date}"), None).await;
+    let check =
+        |report: Value, key: &str| report["checks"].as_array().unwrap().iter().find(|r| r["key"] == key).cloned();
+    let june = at(&mut b, "2025-06-30").await;
+    assert!(check(june.clone(), "statutory_reserve").is_none());
+    let loss = check(june, "loss_llc").unwrap();
+    assert_eq!(loss["amount"], "500.00");
+    assert_eq!(loss["blocking"], false);
+    journal(&mut b, "2025-11-30", "1010", "4000", "2500").await;
+    let end = "2025-12-31";
+    for (paid, left) in [("0", "100.00"), ("40", "60.00"), ("60", "0.00")] {
+        if paid != "0" {
+            journal(&mut b, end, "3100", "3300", paid).await;
+        }
+        let reserve = check(at(&mut b, end).await, "statutory_reserve").unwrap();
+        assert_eq!(reserve["amount"], "100.00");
+        assert_eq!(reserve["remaining"], left);
+        assert_eq!(reserve["ok"], left == "0.00");
+        assert_eq!(reserve["blocking"], false);
+    }
+}
+
+#[tokio::test]
+async fn signed_close_range() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    let close = format!("{base}/close/2026-02-28");
+    for r in [
+        b.ok("GET", &close, None).await,
+        b.ok("POST", &format!("{close}/close"), Some(json!({}))).await,
+        b.ok("GET", &close, None).await,
+    ] {
+        assert_eq!(r["period_start"], "2026-02-01");
+        assert_eq!(r["period_end"], "2026-02-28");
+    }
+}
+
+#[tokio::test]
 async fn the_tax_archive_and_the_close_checklist() {
     let Some((app, mut b, base, run)) = setup(true).await else { return };
     let folders = format!("{base}/files/folders");
@@ -3535,6 +3586,10 @@ async fn the_tax_archive_and_the_close_checklist() {
     let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-05-20", "currency": "AED", "payment_means": "30",
         "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
         "unit_price": "100", "tax_category": "S" }] });
+    let mut later = draft.clone();
+    later["issue_date"] = json!("2026-06-05");
+    later["supply_date"] = json!("2026-05-28");
+    let later_id = id(&b.ok("POST", &format!("{base}/invoices"), Some(later)).await);
     let draft_id = id(&b.ok("POST", &format!("{base}/invoices"), Some(draft)).await);
     let close = format!("{base}/close/2026-05-31");
     let c = b.ok("GET", &close, None).await;
@@ -3546,6 +3601,7 @@ async fn the_tax_archive_and_the_close_checklist() {
         .map(|x| x["key"].as_str().unwrap())
         .collect();
     assert_eq!(failing, ["bank_unreconciled", "draft_invoices"], "{c}");
+    assert_eq!(c["checks"].as_array().unwrap().iter().find(|x| x["key"] == "draft_invoices").unwrap()["count"], 2);
     assert_eq!(c["ready"], false);
     // An own task with its assignee; open, it blocks too.
     let me = b.ok("GET", "/api/me", None).await["user"]["id"].clone();
@@ -3566,7 +3622,11 @@ async fn the_tax_archive_and_the_close_checklist() {
     b.call("DELETE", &format!("{base}/invoices/{draft_id}"), None).await;
     let mut done = task.clone();
     done["status"] = json!("done");
-    let c = b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
+    b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
+    let (status, err) = code(admin.call("POST", &format!("{close}/close"), Some(json!({}))).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
+    b.call("DELETE", &format!("{base}/invoices/{later_id}"), None).await;
+    let c = b.ok("GET", &close, None).await;
     assert_eq!((c["ready"].as_bool(), c["tasks"][0]["done_by"].as_str()), (Some(true), Some("Aisha Owner")), "{c}");
     let c = admin.ok("POST", &format!("{close}/close"), Some(json!({}))).await;
     assert_eq!(

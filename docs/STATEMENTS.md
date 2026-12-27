@@ -62,7 +62,7 @@ Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/re
 - **By due date** (default) or **by document date** (`by=date`), in buckets of one's choice (`buckets=30,60,90`: one to
   six ascending day counts up to 999).
 - **Per customer or supplier and currency** (the amounts in that currency), with the AED total of each row (at each
-  document's own rate) and AED totals per bucket. Every document behind each figure is in `items` (the drill-down: a cell
+  document's own rate less the AED amounts actually cleared, including settlement rounding) and AED totals per bucket. Every document behind each figure is in `items` (the drill-down: a cell
   lists exactly its documents; the party's name opens its statement).
 - **Reconciled** with the ledger (accrual basis): the control account on that day (1100, or 2000), the open documents,
   for payables what stock receipts and landed costs booked before their bill ("received, not billed": stock postings to
