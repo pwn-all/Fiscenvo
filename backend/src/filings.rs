@@ -103,11 +103,24 @@ pub struct CtTransition {
     pub end: Date,
 }
 
+/// The FTA assigned other VAT periods from `start` on (Executive Regulation Art. 62(2)-(3)): of `months` months, the
+/// first one ending on `end` when it is shorter or longer. The periods before `start` stay as they were.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VatChange {
+    #[serde(with = "corporate_tax::iso_date")]
+    pub start: Date,
+    pub months: i32,
+    #[serde(default, with = "corporate_tax::iso_date_opt", skip_serializing_if = "Option::is_none")]
+    pub end: Option<Date>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// The first VAT periods; `vat_changes` has the later ones in date order (`vat_grid`).
     pub vat_months: i32,
     pub vat_anchor: Date,
     pub vat_first_end: Option<Date>,
+    pub vat_changes: Vec<VatChange>,
     pub vat_final: Option<Date>,
     pub ct_year_end_month: i32,
     pub reminders: bool,
@@ -132,6 +145,15 @@ impl Settings {
         self.ct_first.is_some_and(|(first, _)| first == start) || self.ct_transitions.iter().any(|t| t.start == start)
     }
 
+    /// The VAT calendar in force on `d`: its first day (without an end, any day of its stagger), the length of its periods
+    /// in months and the end of an odd first period.
+    pub(crate) fn vat_grid(&self, d: Date) -> (Date, i32, Option<Date>) {
+        match self.vat_changes.iter().rfind(|c| c.start <= d) {
+            Some(c) => (c.start, c.months, c.end),
+            None => (self.vat_anchor, self.vat_months, self.vat_first_end),
+        }
+    }
+
     pub(crate) fn registered(&self, d: Date) -> bool {
         (self.vat_first_end.is_none() || d >= self.vat_anchor) && self.vat_final.is_none_or(|x| d <= x)
     }
@@ -149,7 +171,7 @@ pub(crate) async fn purchase_registration(st: &AppState, ctx: &CompanyCtx) -> Ap
 
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
-        "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, ct_year_end_month, reminders, ct_first_period_start, \
+        "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, vat_changes, ct_year_end_month, reminders, ct_first_period_start, \
          ct_first_period_end, ct_uae_formation, ct_transitions, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
     )
     .bind(company)
@@ -164,6 +186,11 @@ pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>>
                 vat_months,
                 vat_anchor,
                 vat_first_end: r.get("vat_first_period_end"),
+                // Checked when saved; a backup file could bring anything, and a period of no months would not end.
+                vat_changes: serde_json::from_value::<Vec<VatChange>>(r.try_get("vat_changes")?)
+                    .ok()
+                    .filter(|c| invalid_vat_change(c, None, None).is_none())
+                    .unwrap_or_default(),
                 vat_final: r.get("vat_final_period_end"),
                 ct_year_end_month,
                 reminders: r.get("reminders"),
@@ -193,23 +220,139 @@ pub(crate) fn vat_due(h: &Holidays, end: Date) -> Date {
 /// VAT period containing `d`. Returns are due 28 days after the period ends.
 pub fn vat_period(s: &Settings, d: Date) -> Period {
     // ER Art. 62. A legacy anchor only fixes the stagger. An assigned end also fixes registration.
-    let a = s.vat_first_end.map_or(month_index(s.vat_anchor), |end| month_index(end) + 1);
-    let k = (month_index(d) - a).div_euclid(s.vat_months);
-    let mut start = first_of(a + k * s.vat_months);
-    let mut end = last_of(a + (k + 1) * s.vat_months - 1);
-    if let Some(first) = s.vat_first_end {
-        if d < s.vat_anchor {
-            end = end.min(s.vat_anchor.previous_day().unwrap_or(d));
+    let (anchor, months, first_end) = s.vat_grid(d);
+    let a = first_end.map_or(month_index(anchor), |end| month_index(end) + 1);
+    let k = (month_index(d) - a).div_euclid(months);
+    let mut start = first_of(a + k * months);
+    let mut end = last_of(a + (k + 1) * months - 1);
+    if let Some(first) = first_end {
+        if d < anchor {
+            end = end.min(anchor.previous_day().unwrap_or(d));
         } else if d <= first {
-            (start, end) = (s.vat_anchor, first);
+            (start, end) = (anchor, first);
         } else if start <= first {
             start = first.next_day().unwrap_or(d);
         }
+    }
+    if let Some(next) = s.vat_changes.iter().find(|c| d < c.start) {
+        end = end.min(next.start.previous_day().unwrap_or(d));
     }
     if let Some(last) = s.vat_final {
         if d <= last { end = end.min(last) } else { start = start.max(last.next_day().unwrap_or(d)) }
     }
     Period { start, end, due: vat_due(&s.holidays, end) }
+}
+
+/// The first of `changes` that is no VAT calendar, with its field and error: in date order, none before the registration
+/// (`first`, with an assigned first period) or after its last day, each on the 1st of a month or with the end of its first
+/// period, a month's last day.
+pub(crate) fn invalid_vat_change(
+    changes: &[VatChange],
+    first: Option<Date>,
+    last: Option<Date>,
+) -> Option<(usize, &'static str, &'static str)> {
+    let mut before = None;
+    for (i, c) in changes.iter().enumerate() {
+        if !(2018..2200).contains(&c.start.year())
+            || first.is_some_and(|d| c.start < d)
+            || before.is_some_and(|d| c.start <= d)
+            || last.is_some_and(|d| c.start > d)
+        {
+            return Some((i, "start", "out_of_range"));
+        }
+        if ![1, 3, 12].contains(&c.months) {
+            return Some((i, "months", "invalid"));
+        }
+        match c.end {
+            None if c.start.day() != 1 => return Some((i, "end", "required")),
+            // At most a year and the days before its first full month.
+            Some(end) if end < c.start || month_index(end) > month_index(c.start) + 12 => {
+                return Some((i, "end", "out_of_range"));
+            }
+            Some(end) if end.next_day().is_none_or(|n| n.day() != 1) => return Some((i, "end", "not_month_end")),
+            _ => {}
+        }
+        before = Some(c.start);
+    }
+    None
+}
+
+/// The changes of the VAT calendar of a member (`own`) of a VAT group whose representative's calendar is `rep`, which
+/// files one return for all: the representative's from the day it `joined` to the day it `left`. Its own ones before and
+/// after stay, and a calendar that has the group's periods already gets none.
+pub(crate) fn vat_changes_in_group(own: &Settings, rep: &Settings, joined: Date, left: Option<Date>) -> Vec<VatChange> {
+    let until = |s: &Settings, last: Date| Settings {
+        vat_changes: s.vat_changes.iter().filter(|c| c.start <= last).cloned().collect(),
+        vat_final: None,
+        ..s.clone()
+    };
+    let grid = |s: &Settings| (s.vat_grid(joined).1, vat_period(s, joined).end);
+    let (mine, group) = (until(own, joined), until(rep, joined));
+    let mut out = mine.vat_changes.clone();
+    if grid(&mine) != grid(&group) {
+        out.retain(|c| c.start < joined);
+        let (months, end) = grid(&group);
+        let regular = joined.day() == 1 && end == last_of(month_index(joined) + months - 1);
+        out.push(VatChange { start: joined, months, end: (!regular).then_some(end) });
+    }
+    let member = |d: Date| d > joined && left.is_none_or(|l| d <= l);
+    out.extend(rep.vat_changes.iter().filter(|c| member(c.start)).cloned());
+    out.extend(own.vat_changes.iter().filter(|c| left.is_some_and(|l| c.start > l)).cloned());
+    out
+}
+
+/// Replaces the VAT calendar changes of company `c`, whose row `tx` holds, and the periods of the returns it has not
+/// approved yet with them. `Err` with the number of the change that would move a filed or approved return or closed
+/// books; the caller names the field. A return begun for a period that is gone goes with it.
+pub(crate) async fn move_vat_periods(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    c: &CompanyCtx,
+    old: &Settings,
+    changes: &[VatChange],
+) -> AppResult<Result<(), usize>> {
+    let both = [(&old.vat_changes[..], changes), (changes, &old.vat_changes[..])];
+    let moved = both.into_iter().flat_map(|(a, b)| a.iter().filter(|x| !b.contains(x))).map(|x| x.start).min();
+    let Some(day) = moved else { return Ok(Ok(())) };
+    let new = Settings { vat_changes: changes.to_vec(), ..old.clone() };
+    let rows: Vec<(Date, Date, String)> = sqlx::query_as(
+        "SELECT period_start, period_end, status FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_end >= $2",
+    )
+    .bind(c.id)
+    .bind(day)
+    .fetch_all(&mut *tx)
+    .await?;
+    let fixed = |status: &str| matches!(status, "approved" | "submitted" | "filed");
+    if locked_until(&st.db, c.id).await?.is_some_and(|lock| day <= lock) || rows.iter().any(|r| fixed(&r.2)) {
+        return Ok(Err(changes.iter().position(|x| x.start >= day).unwrap_or_default()));
+    }
+    for (start, end, _) in rows {
+        let p = vat_period(&new, start);
+        if p.start != start {
+            sqlx::query("DELETE FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2")
+                .bind(c.id)
+                .bind(start)
+                .execute(&mut *tx)
+                .await?;
+        } else if p.end != end {
+            sqlx::query(
+                "UPDATE filings SET period_end = $3, due_date = $4 \
+                 WHERE company_id = $1 AND kind = 'vat' AND period_start = $2",
+            )
+            .bind(c.id)
+            .bind(start)
+            .bind(p.end)
+            .bind(p.due)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE companies SET vat_changes = $2 WHERE id = $1")
+        .bind(c.id)
+        .bind(sqlx::types::Json(changes))
+        .execute(&mut *tx)
+        .await?;
+    Ok(Ok(()))
 }
 
 /// Financial year containing `d` (or the company's first Tax Period, 6 to 18 months). Corporate Tax
@@ -753,11 +896,41 @@ struct Inputs {
     /// members' books post: the group's, shared over them, and a member's own wash-up the group does not report (the
     /// tax year that ended the day before it joined) (`group_inputs`; `entered`).
     members_adjustment: Option<Decimal>,
+    /// A VAT group's return: the tax years its members ended by joining (`MemberYear`).
+    member_years: Vec<MemberYear>,
+    /// A VAT group's return: the members whose such year the group's filed first return left out, with its amount
+    /// (`unreported_years`).
+    unreported_years: Vec<(Uuid, Decimal)>,
     /// A VAT group's return: what each member keeps of it once approved (`vat_group::keep_shares`).
     shares: Vec<(Uuid, crate::vat_group::Share)>,
     /// A VAT group's return: the days of the period whose input tax changes of each member's purchases it reports, the
     /// member's days in the group (`group_inputs`); its own return reports the others.
     history_days: std::collections::HashMap<Uuid, Period>,
+}
+
+/// What a VAT group's return reports of the tax year member `company` ended by joining, the day before (Executive
+/// Regulation Art. 55(4)(b)): that year's wash-up and actual-use adjustment, due in the first Tax Period of the next
+/// one (55(9)-(11)), which is the group's, and the shares of it deferred until verified, as they are released. In box 9's
+/// adjustment, as the member's books post it (`recovery::postings_net_of_assets`): its input tax is the
+/// representative's now (Art. 12(1)(a), (g)).
+#[derive(Serialize, Clone, Debug)]
+struct MemberYear {
+    company: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annual: Option<recovery::Annual>,
+    released: Decimal,
+    adjustment: Decimal,
+}
+
+impl MemberYear {
+    /// `periods`: the member's own figures of its days in the return, of its own tax years only
+    /// (`recovery::Settings::group_year`).
+    fn of(company: Uuid, periods: &[recovery::Figures]) -> Option<Self> {
+        let annual = periods.iter().find_map(|r| r.annual.clone());
+        let released: Decimal = periods.iter().map(|r| r.released).sum();
+        let adjustment = annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + released;
+        (annual.is_some() || !released.is_zero()).then_some(Self { company, annual, released, adjustment })
+    }
 }
 
 /// What the check `expense_without_einvoice` reads (Decree-Law Art. 55(1)(c), 65(5)).
@@ -851,6 +1024,8 @@ impl Inputs {
             bad_debt_candidates: Vec::new(),
             rc_unmet: Vec::new(),
             members_adjustment: None,
+            member_years: Vec::new(),
+            unreported_years: Vec::new(),
             shares: Vec::new(),
             history_days: Default::default(),
         }
@@ -1313,6 +1488,33 @@ pub(crate) struct VatSnapshot {
     pub figures: Value,
     /// A VAT group's: the partial exemption adjustments its members' books post (`entered`).
     pub members_adjustment: Option<Decimal>,
+    /// The VAT periods with residual input tax the dates cut (`PeriodCut`).
+    pub cuts: Vec<PeriodCut>,
+}
+
+/// A VAT period only part of which is in the dates of a file: the books move all it did not recover of its residual
+/// input tax to 7260 on its last day, while the purchases in the dates carry their own share of it.
+pub(crate) struct PeriodCut {
+    pub start: Date,
+    pub end: Date,
+    /// Not recovered of the period's residual input tax, and of its purchases in the dates.
+    pub lost: Decimal,
+    pub in_dates: Decimal,
+}
+
+impl PeriodCut {
+    /// The input tax the books of the dates `(from, to)` hold in other dates than the purchases it belongs to: the part
+    /// of its last day's entry of the purchases on the other side of the cut (an asset's share is in its cost from the
+    /// day it is bought: `capital_vat`).
+    pub(crate) fn timing(&self, accrual: &[ledger::Posting], (from, to): (Date, Date)) -> Decimal {
+        let capitalised = |a: Date, b: Date| -> Decimal {
+            let entries = accrual.iter().filter(|p| p.source == "capital_vat" && a <= p.date && p.date <= b);
+            let lines = entries.flat_map(|p| p.lines.iter()).filter(|l| l.account == ledger::acct::VAT_INPUT);
+            lines.map(|l| l.credit - l.debit).sum()
+        };
+        let booked = if self.end <= to { self.lost - capitalised(self.start, self.end) } else { Decimal::ZERO };
+        booked + capitalised(self.start.max(from), self.end.min(to)) - self.in_dates
+    }
 }
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
@@ -1342,25 +1544,36 @@ pub(crate) async fn snapshot(
     let mut inp = Box::pin(snapshot_inputs(st, ctx, &p, group)).await?;
     // A file can start or end inside a return. The percentage and the allocation
     // of rounding differences are still those for the entire VAT period (ER Art. 55).
+    let mut cuts = Vec::new();
     if let Some(cal) = &inp.calendar {
-        for r in &mut inp.recovery {
-            let (Some(a), Some(b)) = (v::parse_date(&r.period.start), v::parse_date(&r.period.end)) else { continue };
-            let whole = vat_period(cal, a);
+        let own = recovery::load(st, ctx).await?;
+        for (a, b) in recovery::sections(cal, start, end) {
+            // A period joined or left within is two parts, each apportioned and booked at its own end.
+            let whole = if group.is_some() { vat_period(cal, a) } else { recovery::period_part(&own, cal, a) };
             if (a, b) == (whole.start, whole.end) {
                 continue;
             }
-            let purchases: Vec<_> = inp
-                .expenses
-                .iter()
-                .filter(|e| {
-                    e.data.tax_point().is_some_and(|d| a <= d && d <= b) && e.data.residual_by_box() != [zero(); 2]
-                })
-                .collect();
-            if purchases.is_empty() {
+            let residual = |e: &&StoredExpense, from: Date| {
+                e.data.tax_point().is_some_and(|d| from <= d && d <= b) && e.data.residual_by_box() != [zero(); 2]
+            };
+            // The entry of the period's last day is in the dates: it holds the purchases before them too.
+            let booked_from = if whole.end <= b { whole.start } else { a };
+            if !inp.history.iter().any(|e| residual(&e, booked_from)) {
                 continue;
             }
             let full = Box::pin(snapshot_inputs(st, ctx, &whole, group)).await?;
             let Some(rate) = full.recovery.first().map(|r| &r.period) else { continue };
+            let purchases: Vec<_> = inp.expenses.iter().filter(|e| residual(e, a)).collect();
+            let recovered = |e: &&StoredExpense| full.residual.recovered.get(&e.id).map_or(zero(), |x| x.0 + x.1);
+            let lost = |e: &&StoredExpense| e.data.totals().residual_vat_aed - recovered(e);
+            cuts.push(PeriodCut {
+                start: whole.start,
+                end: whole.end,
+                lost: rate.not_recoverable(),
+                in_dates: purchases.iter().filter(|e| !e.data.cash_blocked()).map(lost).sum(),
+            });
+            let day = a.to_string();
+            let Some(r) = inp.recovery.iter_mut().find(|r| r.period.start == day) else { continue };
             r.period.percent = rate.percent;
             r.period.computed = rate.computed;
             r.period.recoverable = zero();
@@ -1400,6 +1613,7 @@ pub(crate) async fn snapshot(
         box7,
         bad_debts: inp.bad_debts,
         members_adjustment: inp.members_adjustment,
+        cuts,
     })
 }
 
@@ -1909,8 +2123,10 @@ fn vat_figures(
     let (in9, in10) = (get("9"), get("10"));
     // The partial exemption wash-up and actual-use adjustments and the capital assets scheme go in box 9's adjustment
     // column (Executive Regulation Art. 55(9)-(11), 58(15)-(16); VATGIT1; FTA "VAT User Guide | Returns" (2021), box 9).
+    // A VAT group's return has each member's own last tax year there too (`MemberYear`).
     let wash_up = inp.recovery.iter().fold(zero(), |sum, r| sum + r.adjustment);
-    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + auto9 + auto10);
+    let own_years = inp.member_years.iter().fold(zero(), |sum, y| sum + y.adjustment);
+    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + own_years + auto9 + auto10);
     push("9", Some(in9.0), Some(in9.1), Some(in_adj));
     push("10", Some(in10.0), Some(in10.1), None);
     push("11", Some(in_amount), Some(in_vat), Some(in_adj));
@@ -2137,6 +2353,12 @@ fn vat_figures(
         inp.bad_debts.iter().filter(|r| !r.event.written_off).map(|r| r.invoice.to_string()).collect();
     recovered.dedup();
     check(&mut checks, "bad_debt_recovered", "info", recovered);
+    let unreported = inp.unreported_years.iter().map(|(c, _)| c.to_string()).collect();
+    check(&mut checks, "member_year_unreported", "warning", unreported);
+    if let Some(c) = checks.iter_mut().find(|c| c.code == "member_year_unreported") {
+        let rows = inp.unreported_years.iter().map(|(c, x)| json!({ "company": c, "amount": x }));
+        c.detail = Some(json!(rows.collect::<Vec<_>>()));
+    }
     let ids =
         |f: &dyn Fn(&StoredExpense) -> bool| inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect();
     if inp.recovery.iter().any(|r| !r.period.computed) {
@@ -2173,6 +2395,9 @@ fn vat_figures(
                 "adjustment": wash_up,
             })
         }
+    }
+    if !inp.member_years.is_empty() {
+        figures["member_years"] = json!(inp.member_years);
     }
     // Only when there is something: figures approved before would otherwise read as changed since approval. No names:
     // the AI review gets the figures.
@@ -2365,13 +2590,15 @@ pub(crate) fn entered(
 /// period's end stays in, so 1300 holds what is recovered. The difference is split by cause: `entered` (figures of the
 /// return that book nothing) and `timing`: the VAT of the return's documents (`in_return`, as the accrual entries carry
 /// it) not in the books of the period (a date of supply in another period; on the cash basis, not paid yet), less
-/// other returns' documents in them. `unexplained` is what is left.
+/// other returns' documents in them, and of a period the dates cut the part of its last day's entry that belongs to the
+/// other side (`cut`: `PeriodCut::timing`). `unexplained` is what is left.
 pub(crate) fn vat_accounts(
     (accrual, books, basis): (&[ledger::Posting], &[ledger::Posting], ledger::Basis),
     (start, end): (Date, Date),
     in_return: &std::collections::HashSet<Uuid>,
     figures: &Value,
     entered: (Decimal, Decimal),
+    cut: Decimal,
 ) -> Value {
     let vat = |p: &ledger::Posting| -> (Decimal, Decimal) {
         let sum =
@@ -2404,6 +2631,7 @@ pub(crate) fn vat_accounts(
         let (output, input) = vat(p);
         timing = (timing.0 + output, timing.1 + input);
     }
+    timing.1 += cut;
     // Sums that cancel out can be a negative zero: shown as 0.00.
     let aed = |d: Decimal| if d.is_zero() { zero() } else { round2(d) };
     let side = |ret: Decimal, books: Decimal, entered: Decimal, timing: Decimal| {
@@ -2453,7 +2681,7 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
     }
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
     let entered = entered(shown, &f.data.corrections, basis, inp.members_adjustment, mixed.then_some(&accrual_ids));
-    Ok(vat_accounts((&accrual, &held, basis), period, &ids, shown, entered))
+    Ok(vat_accounts((&accrual, &held, basis), period, &ids, shown, entered, Decimal::ZERO))
 }
 
 /// Corporate Tax for the period from the ledger (both bases), the company CT profile and this
@@ -4270,15 +4498,7 @@ async fn group_inputs(
     }
     let me = g.member(ctx.id).ok_or_else(|| AppError::conflict("vat_group_changed", "Review VAT group membership"))?;
     let mut all = vat_inputs(st, ctx, p, Some((ctx, me, &supplies))).await?;
-    // The wash-up each member's books post at its own figures, of its own tax years only (the one that ended the day
-    // before it joined: `recovery::Settings::group_year`), with the shares of those released from deferral.
-    let own = |periods: &[recovery::Figures]| {
-        periods
-            .iter()
-            .map(|r| r.annual.as_ref().map_or(Decimal::ZERO, recovery::Annual::total) + r.released)
-            .sum::<Decimal>()
-    };
-    let mut members_adjustment = own(&all.recovery);
+    let mut member_years: Vec<MemberYear> = MemberYear::of(ctx.id, &all.recovery).into_iter().collect();
     // Whose each pooled purchase and asset is: what a member keeps of the return (`Share`).
     let mut whose: std::collections::HashMap<Uuid, Uuid> = Default::default();
     let cal = require_settings(st, ctx).await?;
@@ -4340,7 +4560,7 @@ async fn group_inputs(
             departed.push(c.id);
             continue;
         }
-        members_adjustment += own(&x.recovery);
+        member_years.extend(MemberYear::of(c.id, &x.recovery));
         // Keep navigation metadata outside approved figures. History includes
         // changes to input tax on bills from earlier periods.
         let ids = x
@@ -4425,7 +4645,8 @@ async fn group_inputs(
     // the share of its purchases from its days in too, which its own books post outside them (entered here, and in its
     // own return's reconciliation, `vat_inputs`).
     let posted = |a: &&recovery::GroupAdjustment| whose.get(&a.id).is_some_and(|c| members.iter().any(|m| m.id == *c));
-    members_adjustment += adjustments.iter().filter(posted).map(|a| a.amount).sum::<Decimal>();
+    let members_adjustment = adjustments.iter().filter(posted).map(|a| a.amount).sum::<Decimal>()
+        + member_years.iter().map(|y| y.adjustment).sum::<Decimal>();
     // What each member keeps once the return is approved: what its purchases of the period recovered, and its part of
     // the adjustments.
     let in_period = |e: &&StoredExpense| e.data.tax_point().is_some_and(|d| p.start <= d && d <= p.end);
@@ -4472,7 +4693,52 @@ async fn group_inputs(
     all.residual.windows = vec![(p.start, p.end)];
     all.residual.group_supplies = supplies;
     all.members_adjustment = Some(members_adjustment);
+    all.member_years = member_years;
     Ok(all)
+}
+
+/// The members in the group in period `p` whose own last tax year (`MemberYear`) no return reported: the group's return
+/// of the period they joined in is filed without it. With its amount, until a correction or a voluntary disclosure of
+/// that return names box 9.
+async fn unreported_years(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    g: &crate::vat_group::Group,
+    members: &[CompanyCtx],
+) -> AppResult<Vec<(Uuid, Decimal)>> {
+    let cal = require_settings(st, ctx).await?;
+    let mut out = Vec::new();
+    let mut corrected: Option<Vec<Correction>> = None;
+    for (m, c) in g.members.iter().filter_map(|m| Some((m, members.iter().find(|c| c.id == m.company)?))) {
+        let Some(joined) = v::parse_date(&m.joined) else { continue };
+        let first = vat_period(&cal, joined);
+        if first.start > p.start {
+            continue;
+        }
+        let f = load(st, ctx, "vat", first).await?;
+        let reported = |a: &Approved| {
+            let rows = a.figures["member_years"].as_array();
+            rows.into_iter().flatten().any(|y| y["company"] == json!(c.id))
+        };
+        if f.status != "filed" || f.data.approved.as_ref().is_none_or(reported) {
+            continue;
+        }
+        if corrected.is_none() {
+            let days = (first_of(1900 * 12), Date::MAX);
+            let returns = corrections_of(st, ctx, "vat", days.0, days.1).await?;
+            let disclosed = crate::disclosures::submitted_corrections(st, ctx, "vat", days.0, days.1).await?;
+            corrected = Some(returns.into_iter().chain(disclosed).map(|x| x.1).collect());
+        }
+        let names = |x: &Correction| x.box_id == "9" && x.period == first.start.to_string();
+        if corrected.iter().flatten().any(names) {
+            continue;
+        }
+        let days = m.part(&first).unwrap_or(first);
+        let own = Box::pin(vat_inputs(st, c, &days, Some((ctx, m, &[])))).await?;
+        out.extend(MemberYear::of(c.id, &own.recovery).map(|y| (c.id, y.adjustment)).filter(|y| !y.1.is_zero()));
+    }
+    Ok(out)
 }
 
 async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, Vec<Check>, Inputs)> {
@@ -4484,7 +4750,9 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     };
     let inp = if f.kind == "vat" {
         let mut inp = if let Some((g, members)) = &group {
-            Box::pin(group_inputs(st, ctx, &f.period, g, members)).await?
+            let mut inp = Box::pin(group_inputs(st, ctx, &f.period, g, members)).await?;
+            inp.unreported_years = unreported_years(st, ctx, &f.period, g, members).await?;
+            inp
         } else {
             Box::pin(vat_inputs(st, ctx, &Box::pin(own_days(st, ctx, &f.period)).await?, None)).await?
         };
@@ -4968,7 +5236,7 @@ fn settings_json(s: Option<Settings>) -> Value {
         Some(s) => json!({
             "configured": true, "vat_period_months": s.vat_months, "vat_first_period_start": s.vat_anchor.to_string(),
             "vat_first_period_end": s.vat_first_end.map(|d| d.to_string()),
-            "vat_final_period_end": s.vat_final.map(|d| d.to_string()),
+            "vat_final_period_end": s.vat_final.map(|d| d.to_string()), "vat_changes": s.vat_changes,
             "ct_year_end_month": s.ct_year_end_month, "reminders": s.reminders,
             "ct_first_period_start": s.ct_first.map(|f| f.0.to_string()),
             "ct_uae_formation": s.ct_uae_formation,
@@ -4990,6 +5258,8 @@ struct SettingsIn {
     vat_first_period_start: String,
     vat_first_period_end: Option<String>,
     vat_final_period_end: Option<String>,
+    /// Every change the FTA made to the VAT periods (`VatChange`), in date order; left out: unchanged.
+    vat_changes: Option<Vec<VatChangeIn>>,
     ct_year_end_month: i32,
     reminders: Option<bool>,
     ct_first_period_start: Option<String>,
@@ -5003,6 +5273,14 @@ struct SettingsIn {
     rc_declarations: Option<String>,
     /// Keep input VAT out of box 9 until the supplier and the supply are verified (B177); left out: unchanged.
     defer_unverified_vat: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VatChangeIn {
+    start: String,
+    months: i32,
+    end: Option<String>,
 }
 
 async fn put_settings(
@@ -5040,8 +5318,27 @@ async fn put_settings(
             d
         }
     };
-    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    // The FTA changes the periods of a VAT group as one: its representative's change is every member's.
+    let group = crate::vat_group::load(&st, &ctx).await?;
+    let mut members = Vec::new();
+    if let Some(g) = group.as_ref().filter(|g| g.representative == ctx.id && req.vat_changes.is_some()) {
+        members.extend(g.members.iter().filter(|m| m.company != ctx.id));
+    }
+    let mut tx = ctx.begin_exclusive_with(&st.db, &members.iter().map(|m| m.company).collect::<Vec<_>>()).await?;
     let old = settings(&st.db, ctx.id).await?;
+    let mut vat_changes = Vec::new();
+    for (i, c) in req.vat_changes.iter().flatten().enumerate() {
+        let start = date_of(&format!("vat_changes.{i}.start"), &Some(c.start.clone()), &mut e);
+        let end = date_of(&format!("vat_changes.{i}.end"), &c.end, &mut e);
+        match start {
+            Some(start) => vat_changes.push(VatChange { start, months: c.months, end }),
+            None if c.start.trim().is_empty() => e.add(format!("vat_changes.{i}.start"), "required"),
+            None => {}
+        }
+    }
+    if req.vat_changes.is_none() {
+        vat_changes = old.as_ref().map(|o| o.vat_changes.clone()).unwrap_or_default();
+    }
     let vat_first_end = if req.vat_first_period_end.is_none() {
         old.as_ref().and_then(|o| o.vat_first_end)
     } else {
@@ -5062,6 +5359,14 @@ async fn put_settings(
     }
     if vat_final.is_some_and(|end| Some(end) < vat_first_end.or(anchor)) {
         e.add("vat_final_period_end", "out_of_range")
+    }
+    if vat_changes.len() > 50 {
+        e.add("vat_changes", "too_many");
+    } else if req.vat_changes.as_ref().is_none_or(|c| c.len() == vat_changes.len()) // each day read
+        && let Some((i, field, code)) =
+            invalid_vat_change(&vat_changes, anchor.filter(|_| vat_first_end.is_some()), vat_final)
+    {
+        e.add(format!("vat_changes.{i}.{field}"), code);
     }
     let first_start = date_of("ct_first_period_start", &req.ct_first_period_start, &mut e);
     let first_end = date_of("ct_first_period_end", &req.ct_first_period_end, &mut e);
@@ -5185,6 +5490,7 @@ async fn put_settings(
         vat_months: req.vat_period_months,
         vat_anchor: anchor.expect("validated"),
         vat_first_end,
+        vat_changes,
         vat_final,
         ct_year_end_month: req.ct_year_end_month,
         reminders: req.reminders.unwrap_or(true),
@@ -5199,7 +5505,7 @@ async fn put_settings(
         let shifted =
             (o.vat_anchor, o.vat_months, o.vat_first_end) != (new.vat_anchor, new.vat_months, new.vat_first_end);
         if shifted || o.vat_final != vat_final {
-            if let Some(g) = crate::vat_group::load(&st, &ctx).await?
+            if let Some(g) = &group
                 && (shifted
                     || vat_final
                         .is_some_and(|last| g.member(ctx.id).is_some_and(|m| m.covers(last + Duration::days(1)))))
@@ -5220,6 +5526,28 @@ async fn put_settings(
             {
                 return Err(AppError::field("vat_first_period_start", "period_locked"));
             }
+        }
+    }
+    let kept = old.as_ref().map_or(&[][..], |o| &o.vat_changes);
+    if new.vat_changes != kept {
+        // By now the first calendar is saved as `new` has it: only the changes move here.
+        let from = Settings { vat_changes: kept.to_vec(), ..new.clone() };
+        let at = |i: usize| format!("vat_changes.{i}.start");
+        let moved = |x: &&VatChange| !kept.contains(x) || !new.vat_changes.contains(x);
+        let day = kept.iter().chain(&new.vat_changes).filter(moved).map(|c| c.start).min();
+        // A member's periods are its representative's until it leaves.
+        if let (Some(m), Some(day)) = (group.as_ref().and_then(|g| g.member(ctx.id)), day)
+            && group.as_ref().is_some_and(|g| g.representative != ctx.id)
+            && m.current(day)
+        {
+            let i = new.vat_changes.iter().position(|c| c.start >= day).unwrap_or_default();
+            return Err(AppError::field(at(i), "vat_group_history"));
+        }
+        if let Err(i) = move_vat_periods(&st, &mut tx, &ctx, &from, &new.vat_changes).await? {
+            return Err(AppError::field(at(i), "period_locked"));
+        }
+        for m in members.into_iter().filter(|m| day.is_some_and(|d| m.current(d))) {
+            crate::vat_group::follow_calendar(&st, &mut tx, &ctx, m, &new).await?;
         }
     }
     let before = old.map(|s| settings_json(Some(s)));
@@ -8244,6 +8572,7 @@ mod tests {
             vat_months: months,
             vat_anchor: anchor,
             vat_first_end: None,
+            vat_changes: vec![],
             vat_final: None,
             ct_year_end_month: ct_end,
             reminders: true,
@@ -8437,6 +8766,73 @@ mod tests {
             (monthly.start, monthly.end, monthly.due),
             (date!(2026 - 02 - 01), date!(2026 - 02 - 28), date!(2026 - 03 - 30))
         );
+    }
+
+    #[test]
+    fn vat_periods_follow_the_ftas_changes_from_their_day() {
+        let change = |start: Date, months: i32, end: Option<Date>| VatChange { start, months, end };
+        let days = |s: &Settings, d: Date| {
+            let p = vat_period(s, d);
+            (p.start, p.end)
+        };
+        let quarters = settings(3, date!(2026 - 01 - 01), 12);
+        // Months from 1 April, then quarters ending in July after a first one of two months.
+        let s = Settings {
+            vat_changes: vec![
+                change(date!(2026 - 04 - 01), 1, None),
+                change(date!(2026 - 06 - 01), 3, Some(date!(2026 - 07 - 31))),
+            ],
+            ..quarters.clone()
+        };
+        assert_eq!(vat_period(&s, date!(2026 - 03 - 31)), vat_period(&quarters, date!(2026 - 03 - 31)));
+        assert_eq!(days(&s, date!(2026 - 04 - 30)), (date!(2026 - 04 - 01), date!(2026 - 04 - 30)));
+        assert_eq!(vat_period(&s, date!(2026 - 04 - 01)).due, date!(2026 - 05 - 28));
+        assert_eq!(days(&s, date!(2026 - 06 - 15)), (date!(2026 - 06 - 01), date!(2026 - 07 - 31)));
+        assert_eq!(days(&s, date!(2026 - 08 - 01)), (date!(2026 - 08 - 01), date!(2026 - 10 - 31)));
+        // Within a quarter: the old period ends the day before, and the last day of registration still cuts.
+        let mut mid = Settings { vat_changes: vec![change(date!(2026 - 05 - 01), 1, None)], ..quarters.clone() };
+        mid.vat_final = Some(date!(2026 - 06 - 10));
+        assert_eq!(days(&mid, date!(2026 - 04 - 02)), (date!(2026 - 04 - 01), date!(2026 - 04 - 30)));
+        assert_eq!(days(&mid, date!(2026 - 06 - 02)), (date!(2026 - 06 - 01), date!(2026 - 06 - 10)));
+
+        let first = Some(date!(2026 - 01 - 01));
+        let refused = |c: VatChange| invalid_vat_change(&[c], first, Some(date!(2027 - 12 - 31))).map(|x| (x.1, x.2));
+        assert_eq!(refused(change(date!(2026 - 04 - 01), 1, None)), None);
+        assert_eq!(refused(change(date!(2025 - 12 - 01), 1, None)), Some(("start", "out_of_range")));
+        assert_eq!(refused(change(date!(2028 - 01 - 01), 1, None)), Some(("start", "out_of_range")));
+        assert_eq!(refused(change(date!(2026 - 04 - 01), 2, None)), Some(("months", "invalid")));
+        assert_eq!(refused(change(date!(2026 - 04 - 15), 3, None)), Some(("end", "required")));
+        assert_eq!(
+            refused(change(date!(2026 - 04 - 15), 3, Some(date!(2026 - 05 - 30)))),
+            Some(("end", "not_month_end"))
+        );
+        assert_eq!(refused(change(date!(2026 - 04 - 15), 3, Some(date!(2026 - 05 - 31)))), None);
+        let twice = [change(date!(2026 - 04 - 01), 1, None), change(date!(2026 - 04 - 01), 3, None)];
+        assert_eq!(invalid_vat_change(&twice, first, None), Some((1, "start", "out_of_range")));
+    }
+
+    #[test]
+    fn a_member_takes_its_vat_groups_periods_while_it_is_in_it() {
+        let rep = settings(3, date!(2026 - 01 - 01), 12);
+        let own = settings(3, date!(2026 - 02 - 01), 12);
+        let change = |start: Date, months: i32, end: Option<Date>| VatChange { start, months, end };
+        assert_eq!(vat_changes_in_group(&rep, &rep, date!(2026 - 07 - 01), None), []);
+        // Quarters from February (May to July) joining with the group's quarter, or within it on a day the FTA set.
+        let july = vat_changes_in_group(&own, &rep, date!(2026 - 07 - 01), None);
+        assert_eq!(july, [change(date!(2026 - 07 - 01), 3, None)]);
+        let august = vat_changes_in_group(&own, &rep, date!(2026 - 08 - 01), None);
+        assert_eq!(august, [change(date!(2026 - 08 - 01), 3, Some(date!(2026 - 09 - 30)))]);
+        let joined = Settings { vat_changes: august.clone(), ..own };
+        let days = |d: Date| (vat_period(&joined, d).start, vat_period(&joined, d).end);
+        assert_eq!(days(date!(2026 - 07 - 31)), (date!(2026 - 05 - 01), date!(2026 - 07 - 31)));
+        assert_eq!(days(date!(2026 - 12 - 01)), (date!(2026 - 10 - 01), date!(2026 - 12 - 31)));
+        // Registered again, nothing moves; a later change of the group's periods is the member's until it leaves.
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None), august);
+        let monthly = change(date!(2027 - 01 - 01), 1, None);
+        let rep = Settings { vat_changes: vec![monthly.clone()], ..rep };
+        let both = [august[0].clone(), monthly];
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None), both);
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), Some(date!(2026 - 12 - 31))), august);
     }
 
     /// `expense_without_einvoice`: a supplier known from its first converted e-invoice is warned of from that day, not
@@ -8671,14 +9067,14 @@ mod tests {
         let (period, none) = ((date!(2026 - 04 - 01), date!(2026 - 06 - 30)), (Decimal::ZERO, Decimal::ZERO));
         let figures =
             |output: &str| json!({ "boxes": [{ "box": "12", "vat": output }, { "box": "13", "vat": "5.00" }] });
-        let ok = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.00"), none);
+        let ok = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.00"), none, zero());
         assert_eq!(
             (&ok["ok"], &ok["output"]["books"], &ok["output"]["timing"], &ok["input"]["books"]),
             (&json!(true), &json!("50.00"), &json!("10.00"), &json!("5.00")),
             "{ok}"
         );
         // A return that says 0.01 more than its documents book.
-        let off = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none);
+        let off = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none, zero());
         assert_eq!((&off["ok"], &off["output"]["unexplained"]), (&json!(false), &json!("0.01")), "{off}");
         // The same figure entered in the return (a correction of an earlier one) explains it.
         let entered = vat_accounts(
@@ -8687,6 +9083,7 @@ mod tests {
             &ids,
             &figures("60.01"),
             (d("0.01"), Decimal::ZERO),
+            zero(),
         );
         assert_eq!(entered["ok"], true, "{entered}");
     }

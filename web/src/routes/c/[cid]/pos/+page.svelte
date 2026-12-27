@@ -7,7 +7,8 @@
 	import { api, ApiError, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { money, num } from '#lib/format.ts';
+	import { money, num, today } from '#lib/format.ts';
+	import { registeredForPurchase } from '#lib/purchasing.ts';
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import {
@@ -489,6 +490,10 @@
 
 	async function complete() {
 		if (recording) return sendReserved(recording);
+		// No VAT outside the registration, also without the network: before any money is taken (the server checks it too).
+		if (pos?.vat && cart.some((c) => !['E', 'O'].includes(c.item.tax_category)) && !registeredForPurchase(pos.vat.registered, pos.vat, today())) {
+			return void (payError = t('pos.vat_outside'));
+		}
 		busy = true;
 		payError = '';
 		terminalTx = null;

@@ -244,7 +244,7 @@ pub(crate) mod iso_date {
     }
 }
 
-mod iso_date_opt {
+pub(crate) mod iso_date_opt {
     use serde::{Deserialize, Deserializer, Serializer};
     use time::Date;
 

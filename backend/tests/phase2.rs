@@ -86,6 +86,7 @@ async fn expenses_filings_email_and_ai() {
         vat_months: 3,
         vat_anchor: time::macros::date!(2026 - 02 - 01),
         vat_first_end: None,
+        vat_changes: vec![],
         vat_final: None,
         ct_year_end_month: 12,
         reminders: true,

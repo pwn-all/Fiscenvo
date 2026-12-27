@@ -165,7 +165,14 @@ export type SessionSummary = Pick<Session, 'id' | 'number' | 'status' | 'cashier
 	net_sales: string | null;
 	difference: string | null;
 };
-export type PosState = { settings: PosSettings; max_discount: string; can_refund: boolean; session: Session | null };
+export type PosState = {
+	settings: PosSettings;
+	max_discount: string;
+	can_refund: boolean;
+	session: Session | null;
+	/** The company's VAT registration: what `registeredForPurchase` reads, kept for a till without the network. */
+	vat?: { registered: boolean; vat_first_period_start: string; vat_first_period_end?: string | null; vat_final_period_end?: string | null };
+};
 export type Receipt = {
 	document: Invoice & { seller: CompanyProfile };
 	session_id: string;

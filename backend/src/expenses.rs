@@ -5191,6 +5191,7 @@ mod tests {
             vat_months: 3,
             vat_anchor: day("2027-01-01"),
             vat_first_end: None,
+            vat_changes: vec![],
             vat_final: None,
             ct_year_end_month: 12,
             reminders: false,

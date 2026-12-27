@@ -545,7 +545,7 @@ export type InvoiceInput = {
 export const BILLING_FREQUENCIES = ['DLY', 'WKY', 'Q15', 'MTH', 'Q45', 'Q60', 'QTR', 'YRL', 'HYR', 'OTH'] as const;
 export type BillingFrequency = (typeof BILLING_FREQUENCIES)[number];
 /** A bad debt written off (Decree-Law Art. 64): the claim's date, the amount (VAT included) and the notice. */
-export type WriteOff = { id: string; date: string; amount: string; reason?: string | null; notified_on: string; notice_file_id?: string };
+export type WriteOff = { id: string; date: string; amount: string; reason?: string | null; notified_on: string; no_relief?: boolean; notice_file_id?: string };
 /** An export's evidence (Executive Regulation Art. 30), recorded after issue. */
 export type ExportEvidence = {
 	kind: 'direct' | 'indirect';
@@ -632,6 +632,10 @@ export type Invoice = InvoiceInput & {
 	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
 	write_offs?: WriteOff[];
 	relief_from?: string | null;
+	/** The VAT registration has ended: a write-off today relieves no VAT. */
+	relief_ended?: boolean;
+	/** Its VAT is in no VAT return: dated outside the VAT registration. */
+	vat_outside_registration?: boolean;
 	bad_debts?: { id: string; date: string; written_off: boolean; aed: string; vat: string }[];
 	/** A goods export: its evidence, and the day it must have left by. */
 	export_evidence?: ExportEvidence | null;
@@ -968,12 +972,15 @@ export type Expense = ExpenseInput & {
 };
 export type ExtractResult = { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string };
 
+export type VatChange = { start: string; months: number; end?: string | null };
 export type TaxSettings = {
 	configured: boolean;
 	vat_period_months: 1 | 3 | 12;
 	vat_first_period_end?: string | null; // an FTA-assigned first period's last day
 	vat_final_period_end?: string | null; // the last day of VAT registration
 	vat_first_period_start: string;
+	/** Other VAT periods the FTA assigned later, in date order: from `start`, `months` long, the first to `end` when odd. */
+	vat_changes?: VatChange[];
 	ct_year_end_month: number;
 	reminders: boolean;
 	ct_first_period_start?: string | null;
@@ -1253,6 +1260,8 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 	const to = (id: string, c = company(id)) =>
 		code.startsWith('expense_') || code.startsWith('input_tax_') || code.startsWith('cash_') || purchase.includes(code)
 			? `/c/${c}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports no purchase has
+			: code === 'member_year_unreported' // the member itself
+				? `/c/${id}/tax`
 			: code.startsWith('bank_income')
 				? `/c/${c}/bank?line=${id}`
 				: code.startsWith('correction_') || PERIOD_CHECKS.includes(code)
@@ -1307,8 +1316,9 @@ export type Filing = {
 	due_date: string;
 	status: FilingStatus;
 	checklist: ChecklistItem[];
-	/** `detail`: what a check lists beyond its references, read live (`ct_loan_interest_trued_up`: the loans' true-ups). */
-	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[]; detail?: TrueUp[] }[];
+	/** `detail`: what a check lists beyond its references, read live (`ct_loan_interest_trued_up`: the loans' true-ups;
+	 * `member_year_unreported`: each member's amount). */
+	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[]; detail?: (TrueUp & { company?: string })[] }[];
 	adjustments: Record<string, string>;
 	/** VAT: corrections of earlier returns reported in this one. */
 	corrections?: VatCorrection[];
@@ -1346,6 +1356,8 @@ export type Filing = {
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 		/** Partial exemption: only for a company that apportions input tax. */
 		recovery?: VatRecovery;
+		/** A VAT group's return: the tax year each member ended by joining, in box 9's adjustment column. */
+		member_years?: { company: string; annual?: VatRecovery['annual']; released: string; adjustment: string }[];
 		/** Bills whose input VAT changed after their tax point on a day of the period (`box9` of standard-rated bills,
 		 * `box10` of the reverse charge, both in box 9's adjustment column), and the input VAT the cash limit took from
 		 * the period's purchases. */

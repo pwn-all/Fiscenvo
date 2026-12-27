@@ -91,7 +91,7 @@
 			<span class="stack tight">
 				<span class="strong">{money(w.amount, inv.currency)}</span>
 				<span class="small muted">
-					{date(w.date)} · {t('bd.vat_relieved', { amount: money(vatOf(w.id) ?? '0') })} · {t('bd.notified', { date: date(w.notified_on) })}
+					{date(w.date)} · {#if w.no_relief}{t('bd.no_relief')}{:else}{t('bd.vat_relieved', { amount: money(vatOf(w.id) ?? '0') })}{/if} · {t('bd.notified', { date: date(w.notified_on) })}
 				</span>
 			</span>
 			{#if canWrite()}
@@ -103,7 +103,9 @@
 		<p class="small">{t('bd.recovered', { date: date(r.date), amount: money(r.aed), vat: money(r.vat) })}</p>
 	{/each}
 	{#if due > 0}
-		{#if eligible}
+		{#if eligible && inv.relief_ended}
+			<p class="small muted">{t('bd.no_relief')}</p>
+		{:else if eligible}
 			<p class="small muted">{t('bd.eligible', { date: date(inv.relief_from!) })}</p>
 		{:else if inv.relief_from}
 			<p class="small muted">{t('bd.not_yet', { date: date(inv.relief_from) })}</p>
@@ -133,7 +135,7 @@
 
 <Modal bind:open={offOpen} title={t('bd.write_off_title')}>
 	<form class="stack" onsubmit={writeOff} novalidate>
-		<p class="small muted">{t('bd.write_off_intro')}</p>
+		<p class="small muted">{t(inv.relief_ended ? 'bd.no_relief' : 'bd.write_off_intro')}</p>
 		<div class="grid c2">
 			<Field id="bd-date" label={t('bd.date')} type="date" bind:value={form.date} error={errors.date} hint={t('bd.date_hint')} />
 			<Field id="bd-amount" label={t('bd.amount')} bind:value={form.amount} inputmode="decimal" dir="ltr" error={errors.amount} />

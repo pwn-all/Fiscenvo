@@ -230,6 +230,14 @@ async fn bad_debt_relief_follows_article_64() {
     assert_eq!(vat_box(&q4, "1b").2, "0.00");
     assert_eq!(refs(&q4, "bad_debt_recovered").len(), 2);
     assert_eq!(q4["vat_accounts"]["ok"], true, "{}", q4["vat_accounts"]);
+    // The VAT summary of the quarter has box 1's VAT column.
+    let report = owner.ok("GET", &format!("{base}/reports/vat?from=2026-10-01&to=2026-12-31"), None).await;
+    let box1 = &report["boxes"]["box1_by_emirate"];
+    assert_eq!(*box1, json!([{ "emirate": "DXB", "taxable": "0.00", "vat": "102.50" }]), "{report}");
+    assert_eq!(
+        (&report["boxes"]["box1_standard"]["vat"], &report["totals"]["tax_aed"]),
+        (&json!("102.50"), &json!("102.50"))
+    );
     let faf = owner.ok("GET", &format!("{base}/faf/check?from=2026-10-01&to=2026-12-31"), None).await;
     assert_eq!(faf["supplies"]["ok"], true, "the recovered VAT is listed: {faf}");
     assert_eq!(faf["ok"], true, "{faf}");
@@ -257,6 +265,52 @@ async fn bad_debt_relief_follows_article_64() {
         .unwrap();
     let res = owner.call("POST", &off(&part), Some(w("2026-11-20", "2026-11-20"))).await;
     assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}
+
+/// After the last day of registration (30 September 2026) no return is left to reduce output tax in: a write-off books
+/// the whole 2,100 as the bad debt, and a credit note issues with a notice and is counted when the month is closed.
+#[tokio::test]
+async fn write_offs_and_credit_notes_after_the_registration() {
+    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let oasis = customer(&mut owner, &base, json!({})).await;
+    let sale = |net: &str| invoice(&oasis, "2026-05-01", json!([line("Fit-out", "S", net, "S")]));
+    let debt = id(&issued(&mut owner, &base, sale("2000")).await);
+    let returned = id(&issued(&mut owner, &base, sale("300")).await);
+    file_vat(&mut owner, &base, "2026-04-01", "2026-07-20").await;
+    let last = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                       "vat_final_period_end": "2026-09-30" });
+    owner.ok("PUT", &format!("{base}/tax-settings"), Some(last)).await;
+
+    let body = json!({ "date": "2026-12-01", "notified_on": "2026-12-01" });
+    let off = owner.ok("POST", &format!("{base}/invoices/{debt}/write-offs"), Some(body)).await;
+    assert_eq!(
+        (off["bad_debts"][0]["aed"].as_str(), off["bad_debts"][0]["vat"].as_str()),
+        (Some("2100.00"), Some("0.00"))
+    );
+    let cn = id(&owner.ok("POST", &format!("{base}/invoices/{returned}/credit-note"), None).await);
+    let mut draft = owner.ok("GET", &format!("{base}/invoices/{cn}"), None).await;
+    draft["issue_date"] = json!("2026-10-05");
+    owner.ok("PUT", &format!("{base}/invoices/{cn}"), Some(draft)).await;
+    let note = owner.ok("POST", &format!("{base}/invoices/{cn}/issue"), None).await;
+    assert_eq!((note["status"].as_str(), note["vat_outside_registration"].as_bool()), (Some("issued"), Some(true)));
+    let shown = owner.ok("GET", &format!("{base}/invoices/{debt}"), None).await;
+    assert!(shown["vat_outside_registration"].is_null(), "the sale itself was taxed in the registration");
+
+    let tb = owner.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    let bal = |code: &str| {
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap();
+        let n = |k: &str| row[k].as_str().unwrap().parse::<f64>().unwrap();
+        n("debit") - n("credit")
+    };
+    assert_eq!(bal("6950"), 2100.0);
+    assert_eq!(bal("2100"), -100.0, "115 charged less the note's 15, not less the bad debt's 100");
+    let close = async |b: &mut Browser, end: &str| {
+        let r = b.ok("GET", &format!("{base}/close/{end}"), None).await;
+        let row = r["checks"].as_array().unwrap().iter().find(|c| c["key"] == "output_vat_not_registered").cloned();
+        row.unwrap()["count"].as_u64()
+    };
+    assert_eq!(close(&mut owner, "2026-09-30").await, Some(0));
+    assert_eq!(close(&mut owner, "2026-10-31").await, Some(1));
 }
 
 /// Art. 61 and 64(3): a credit note of the invoice already reduced the VAT of what it credits, so only the rest is

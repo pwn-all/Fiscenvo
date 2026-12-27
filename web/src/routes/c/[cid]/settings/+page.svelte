@@ -172,6 +172,7 @@
 				vat_first_period_start: tax.vat_first_period_start,
 				vat_first_period_end: tax.vat_first_period_end || '',
 				vat_final_period_end: tax.vat_final_period_end || '',
+				vat_changes: (tax.vat_changes ?? []).map((c) => ({ start: c.start, months: Number(c.months), end: c.end || null })),
 				ct_year_end_month: Number(tax.ct_year_end_month),
 				reminders: tax.reminders,
 				ct_first_period_start: tax.ct_first_period_start || '',
@@ -385,6 +386,22 @@
 								/>
 								<Field id="ts-first-end" label={t('vg.first')} type="date" optional bind:value={tax.vat_first_period_end} hint={t('vg.first_hint')} error={taxErrs.vat_first_period_end} />
 								<Field id="ts-final" label={t('vg.final')} type="date" optional bind:value={tax.vat_final_period_end} hint={t('vg.final_hint')} error={taxErrs.vat_final_period_end} />
+							</div>
+							<fieldset class="stack">
+								<legend class="strong">{t('vpc.title')}</legend>
+								<p class="small muted">{t('vpc.hint')}</p>
+								{#each tax.vat_changes ?? [] as c, i (c)}
+									<div class="grid c2">
+										<Field id="ts-vpc-{i}-start" label={t('vpc.start')} type="date" bind:value={c.start} error={taxErrs[`vat_changes.${i}.start`]} />
+										<Field id="ts-vpc-{i}-months" label={t('vpc.months')} bind:value={c.months} options={periodOpts} error={taxErrs[`vat_changes.${i}.months`]} />
+										<Field id="ts-vpc-{i}-end" label={t('vpc.end')} type="date" optional bind:value={c.end} hint={t('vpc.end_hint')} error={taxErrs[`vat_changes.${i}.end`]} />
+										<div class="row end"><button type="button" class="btn ghost sm" onclick={() => tax!.vat_changes!.splice(i, 1)}><Icon name="trash" size={16} />{t('vpc.remove')}</button></div>
+									</div>
+								{/each}
+								{#if taxErrs.vat_changes || (!tax.vat_changes?.length && taxErrs['vat_changes.0.start'])}<p class="small err" role="alert">{tc('v', taxErrs.vat_changes ?? taxErrs['vat_changes.0.start'])}</p>{/if}
+								<div class="row"><button type="button" class="btn sm" onclick={() => (tax!.vat_changes = [...(tax!.vat_changes ?? []), { start: '', months: 3, end: '' }])}><Icon name="plus" size={16} />{t('vpc.add')}</button></div>
+							</fieldset>
+							<div class="grid c2">
 								<Field id="ts-ct" label={t('ts.ct_year_end')} bind:value={tax.ct_year_end_month} options={monthOpts} hint={t('ts.ct_year_end_hint')} error={taxErrs.ct_year_end_month} />
 							</div>
 							<div class="grid c2">

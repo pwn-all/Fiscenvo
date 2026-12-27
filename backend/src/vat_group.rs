@@ -378,6 +378,48 @@ pub async fn get(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -
     }
     Ok(Json(matched))
 }
+/// Gives member `m` the VAT periods its representative `rep`'s calendar `cal` has while it is in the group
+/// (`filings::vat_changes_in_group`), in `tx`, which holds its row. The representative's person must own it.
+pub(crate) async fn follow_calendar(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    rep: &CompanyCtx,
+    m: &Member,
+    cal: &filings::Settings,
+) -> AppResult<()> {
+    let c = owner(st, &rep.auth, m.company).await.map_err(|_| {
+        AppError::new(
+            StatusCode::FORBIDDEN,
+            "vat_group_owner",
+            "The VAT group's periods change for every member: an owner of all of them records it",
+        )
+    })?;
+    let (Some(own), Some(joined)) = (filings::settings(&st.db, c.id).await?, v::parse_date(&m.joined)) else {
+        return Ok(());
+    };
+    let changes = filings::vat_changes_in_group(&own, cal, joined, m.left.as_deref().and_then(v::parse_date));
+    move_member(st, tx, &c, &own, &changes).await
+}
+
+/// Records `changes` as member `c`'s VAT calendar changes, with its history and audit entries.
+async fn move_member(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    c: &CompanyCtx,
+    own: &filings::Settings,
+    changes: &[filings::VatChange],
+) -> AppResult<()> {
+    if own.vat_changes == changes {
+        return Ok(());
+    }
+    if filings::move_vat_periods(st, tx, c, own, changes).await?.is_err() {
+        return Err(AppError::field(format!("members.{}.calendar", c.id), "period_locked"));
+    }
+    let (old, new) = (json!({ "vat_changes": own.vat_changes }), json!({ "vat_changes": changes }));
+    crate::revisions::record(tx, c, "tax_settings", c.id, Some(&old), &new).await?;
+    c.audit_tx(tx, "tax.settings_updated", json!({ "vat_group": true })).await
+}
+
 /// Records the FTA's registration of the group, or a member's leaving date. Field errors name the member:
 /// `members.<company>.joined` and so on.
 pub async fn put(
@@ -401,16 +443,23 @@ pub async fn put(
     }
     group.members.sort_by_key(|m| m.company);
     let rep = group.member(group.representative).ok_or_else(|| AppError::field("representative", "invalid"))?.clone();
+    // One return for all: each member takes the representative's periods from the day it joins.
+    let rep_ctx = owner(&st, &auth, rep.company).await?;
+    let no_calendar = |id: Uuid| AppError::field(format!("members.{id}.calendar"), "no_calendar");
+    let rep_cal = filings::settings(&st.db, rep_ctx.id).await?.ok_or_else(|| no_calendar(rep_ctx.id))?;
     let mut contexts = vec![];
     let mut tins = std::collections::HashSet::new();
     for m in &mut group.members {
         let key = format!("members.{}", m.company);
         let c = owner(&st, &auth, m.company).await?;
-        let cal = filings::settings(&st.db, c.id)
-            .await?
-            .ok_or_else(|| AppError::field(format!("{key}.calendar"), "no_calendar"))?;
+        let own = filings::settings(&st.db, c.id).await?.ok_or_else(|| no_calendar(c.id))?;
         let joined =
             v::parse_date(&m.joined).ok_or_else(|| AppError::field(format!("{key}.joined"), "invalid_date"))?;
+        let last = m.left.as_deref().and_then(v::parse_date);
+        let cal = filings::Settings {
+            vat_changes: filings::vat_changes_in_group(&own, &rep_cal, joined, last),
+            ..own.clone()
+        };
         // A day the FTA set (Art. 11(2)(b)) may fall within a period, for a member other than the representative, whose
         // days are the group's.
         if m.fta_set && m.company == group.representative {
@@ -420,7 +469,8 @@ pub async fn put(
             let p = filings::vat_period(&cal, d);
             m.fta_set || if start { p.start == d } else { p.end == d }
         };
-        if !(cal.registered(joined) && boundary(joined, true) && rep.covers(joined)) {
+        let starts = m.fta_set || filings::vat_period(&rep_cal, joined).start == joined;
+        if !(cal.registered(joined) && starts && boundary(joined, true) && rep.covers(joined)) {
             return Err(AppError::field(format!("{key}.joined"), "not_period_start"));
         }
         let left = match m.left.as_deref() {
@@ -474,7 +524,7 @@ pub async fn put(
                 return Err(AppError::field(format!("{key}.left"), "period_locked"));
             }
         }
-        contexts.push((c, prior.is_none(), data, cal, profile, joined));
+        contexts.push((c, prior.is_none(), data, (own, cal), profile, joined));
     }
     // The group's returns are the representative's: a company new to the group joins after the last one filed. Read
     // after every member's version: a return filed since changes the representative's, and the update below is refused.
@@ -482,15 +532,12 @@ pub async fn put(
     if let Some((c, ..)) = contexts.iter().find(|(_, new, .., joined)| *new && rep_lock.is_some_and(|l| *joined <= l)) {
         return Err(AppError::field(format!("members.{}.joined", c.id), "period_locked"));
     }
-    let rep_cal = contexts.iter().find(|x| x.0.id == group.representative).map(|x| x.3.clone()).expect("a member");
     let mut tx = st.db.begin().await?;
-    for (c, _, original, cal, before, joined) in &contexts {
+    for (c, _, original, (own, cal), before, joined) in &contexts {
         let m = group.member(c.id).expect("a member");
         let key = format!("members.{}", c.id);
-        // One return for all: the same period length and ends as the representative's from the day it joins.
+        // Its registration, or the representative's, ends within the period it joins in.
         if !rep_cal.registered(*joined)
-            || cal.vat_months != rep_cal.vat_months
-            || (!m.fta_set && filings::vat_period(&rep_cal, *joined).start != *joined)
             || filings::vat_period(&rep_cal, *joined).end != filings::vat_period(cal, *joined).end
         {
             return Err(AppError::field(format!("{key}.calendar"), "period_mismatch"));
@@ -548,6 +595,7 @@ pub async fn put(
         if result.rows_affected() != 1 {
             return Err(AppError::conflict("company_changed", "Reload the group"));
         }
+        move_member(&st, &mut tx, c, own, &cal.vat_changes).await?;
         c.audit_tx(&mut tx, "vat_group.updated", json!({ "group_id": id })).await?;
     }
     tx.commit().await?;

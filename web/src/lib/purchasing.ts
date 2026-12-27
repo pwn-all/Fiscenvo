@@ -2,7 +2,8 @@
 import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine, type TaxSettings } from './types.ts';
 import { decimalInput, parseDec, sumAmounts } from './calc.ts';
 
-/** The last day of registration ends it; without one the profile (`current`) decides, from the assigned first period on.
+/** For a purchase, by the date it counts in the return, and a sale at the till, by its day (backend `purchase_registration`).
+ * The last day of registration ends it; without one the profile (`current`) decides, from the assigned first period on.
  * Another anchor only sets the stagger. Use the date input tax enters the books. */
 export function registeredForPurchase(current: boolean, calendar: Pick<TaxSettings, 'vat_first_period_start' | 'vat_first_period_end' | 'vat_final_period_end'> | undefined, ...dates: string[]) {
 	if (!calendar?.vat_final_period_end && !current) return false;

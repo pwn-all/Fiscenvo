@@ -699,6 +699,9 @@
 		{#if inv.raised_by_buyer}
 			<p class="alert info no-print" style="margin-bottom: 16px">{t('ei.raised_note')}</p>
 		{/if}
+		{#if inv.vat_outside_registration}
+			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t(inv.kind === 'credit_note' ? 'inv.vat_outside_note' : 'inv.vat_outside')}</p>
+		{/if}
 
 		{#if inv.approval && inv.status === 'draft'}
 			<p class="alert {inv.approval.status === 'rejected' ? 'danger' : 'warn'} no-print" role="status" style="margin-bottom: 16px">

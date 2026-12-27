@@ -836,6 +836,10 @@ async fn the_final_vat_periods_report_is_booked_with_its_vat() {
         b.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
     };
     set(&mut ceo, &mut profile, true).await;
+    // No summary with VAT for sales after the last day of registration.
+    let (status, err) = ceo.call("POST", &format!("{mk}/preview"), Some(report("12", "105"))).await;
+    let got = (status, err["fields"]["rows"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("outside_vat_registration")), "{err}");
     let done = ceo.ok("POST", &format!("{mk}/import"), Some(november.clone())).await;
     assert_eq!(done["settlement"]["status"], "booked", "{done}");
     let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;

@@ -263,6 +263,9 @@ sales. Sync the register before clearing any data.
   under a used number is refused (`409 number_taken`; `409 sale_conflict` for the same sale under another
   number), so it is never taken for synced. New sales wait until the queue is through. The invoice is issued then, dated the day of the sale (Gulf time): stock, the
   ledger and the VAT return follow from it as from any sale.
+- **VAT registration.** A cart with VAT is refused on a day outside the company's VAT registration before any money is
+  taken, offline too (the till keeps the registration's days), and again by the server (`422 lines.N.tax_category:
+  requires_vat_registration`).
 - **Conflicts.** The receipt the customer holds is a legal document, so an offline sale is recorded at the
   price and VAT treatment the till charged. The server checks the VAT category and exemption code against
   the item and its revisions since opening. An older receipt without a classification stops for resolution
@@ -534,7 +537,7 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 
 | Method | Path | Role | Body | Returns |
 | ------ | ---- | ---- | ---- | ------- |
-| GET | `/pos` | any | – | `PosState`: settings (as `PUT /pos/settings` takes them, with `walk_in_customer_id`), this member's limits and open session (with running X figures) |
+| GET | `/pos` | any | – | `PosState`: settings (as `PUT /pos/settings` takes them, with `walk_in_customer_id`), this member's limits and open session (with running X figures), and `vat`: the days the company is registered for VAT |
 | PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers: [{ name, location_id?, price_list_id? }], price_list_id?, loyalty?: { earn, value, expiry_months? } }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
 | GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand, tracking` (no cost) |
 | GET | `/pos/scan?code=` | cashier, accountant+ | – | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }`: what a scanned code is (active AED items) |
