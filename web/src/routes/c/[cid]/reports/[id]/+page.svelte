@@ -8,6 +8,7 @@
 	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
@@ -58,6 +59,7 @@
 
 	const source = $derived(meta?.sources.find((s) => s.key === def?.source) ?? null);
 	const dirty = $derived(!!def && JSON.stringify($state.snapshot(def)) !== saved);
+	guardUnsaved(() => editable && dirty);
 	const usable = $derived(source?.fields.filter((f) => f.kind !== 'id') ?? []);
 	const numeric = $derived(usable.filter((f) => f.kind === 'money' || f.kind === 'amount' || f.kind === 'number'));
 	const has = (key: string) => !!source?.fields.some((f) => f.key === key);
@@ -88,7 +90,7 @@
 			rememberCustom(await loadFields(c).catch(() => []));
 			rememberDimensions(m.sources.flatMap((s) => s.fields));
 			def = rid === 'new' ? starter(m.sources[0]!) : fromServer(await get<SavedReport>(`/api/companies/${c}/custom-reports/${rid}`));
-			saved = rid === 'new' ? '' : JSON.stringify(def);
+			saved = JSON.stringify(def);
 			currencyText = def.filters.currency.join(', ');
 			step = 1;
 			if (!canWrite()) out = await get<Output>(`/api/companies/${c}/custom-reports/${rid}/run`);
@@ -199,6 +201,7 @@
 			const url = `/api/companies/${cid}/custom-reports`;
 			const r = isNew ? await post<SavedReport>(url, body) : await put<SavedReport>(`${url}/${id}`, body);
 			toast(t('rb.saved'));
+			saved = JSON.stringify($state.snapshot(def));
 			if (isNew) return goto(`/c/${cid}/reports/${r.id}`, { replaceState: true });
 			def = fromServer(r);
 			saved = JSON.stringify(def);
@@ -217,6 +220,7 @@
 		try {
 			await del(`/api/companies/${cid}/custom-reports/${id}`);
 			toast(t('rb.deleted'));
+			saved = JSON.stringify($state.snapshot(def));
 			goto(`/c/${cid}/accounting?tab=custom`);
 		} catch (e) {
 			toastError(e);

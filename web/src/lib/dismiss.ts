@@ -44,3 +44,20 @@ export function lightDismiss(dialog: HTMLDialogElement, dismiss: () => void): ()
 
 /** Whether an `input`/`change` event inside a modal is an edit worth guarding: search boxes only filter. */
 export const isEdit = (e: Event) => (e.target as HTMLInputElement | null)?.type !== 'search';
+
+type Leaving = { type: string; to: { url: URL } | null; cancel: () => void };
+/** Without a session nothing here can be saved any more: these pages are never held back. */
+const SIGN_IN = ['/login', '/mfa', '/password'];
+/** A `beforeNavigate` callback: with unsaved work it stops the navigation, asks, and `leave`s again once they agree.
+ * Closing or reloading the tab is only stopped: the browser asks its own question. */
+export function leaveGuard<N extends Leaving>(dirty: () => boolean, ask: () => Promise<unknown>, leave: (nav: N) => void) {
+	let agreed = false;
+	return async (nav: N) => {
+		if (agreed) return void (agreed = false);
+		if (!dirty() || SIGN_IN.includes(nav.to?.url.pathname ?? '')) return;
+		nav.cancel();
+		if (nav.type === 'leave' || !(await ask())) return;
+		agreed = true;
+		leave(nav);
+	};
+}

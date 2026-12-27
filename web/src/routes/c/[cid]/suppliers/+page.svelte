@@ -11,6 +11,7 @@
 	import type { Supplier } from '#lib/suppliers.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import type { Values } from '#lib/custom.ts';
 
@@ -42,26 +43,32 @@
 
 	const shown = $derived((items ?? []).filter((s) => `${s.name} ${s.trn ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())));
 
-	// A profile whose required custom fields are not filled yet: asked for before it is created.
-	let pending = $state<object | null>(null);
+	// A profile about to be created: a new supplier's name and TRN are asked for first, and so are required custom
+	// fields not filled yet. Nothing is created before it is saved.
+	type Draft = { name: string; trn?: string | null; email?: string | null; country?: string };
+	let pending = $state<Draft | null>(null);
+	let naming = $state(false);
 	let custom = $state<Values>({});
 	let customErrors = $state<Record<string, string>>({});
 
 	/** Opens a profile, creating it first for a supplier known only from orders and purchases. */
 	async function openSupplier(s: Supplier | null) {
 		if (s?.id) return goto(`/c/${cid}/suppliers/${s.id}`);
-		const body = s ? { name: s.name, trn: s.trn, email: s.email, country: s.country } : { name: q.trim() || t('sup.new') };
-		await create(body);
+		naming = !s;
+		customErrors = {};
+		if (s) return create({ name: s.name, trn: s.trn, email: s.email, country: s.country });
+		custom = {};
+		pending = { name: q.trim(), trn: '' };
 	}
-	async function create(body: object, fields?: Values) {
+	async function create(body: Draft, fields?: Values) {
 		busy = true;
 		try {
-			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, fields ? { ...body, custom_fields: fields } : body);
+			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, { ...body, trn: body.trn?.trim() || null, custom_fields: fields });
 			pending = null;
 			await goto(`/c/${cid}/suppliers/${made.id}`);
 		} catch (e) {
 			const errs = fieldErrors(e);
-			if (Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) {
+			if (naming ? Object.keys(errs).length : Object.keys(errs).some((k) => k.startsWith('custom_fields.'))) {
 				if (!pending) custom = {};
 				pending = body;
 				customErrors = errs;
@@ -144,9 +151,13 @@
 		novalidate
 		onsubmit={(e) => {
 			e.preventDefault();
-			if (pending) create(pending, $state.snapshot(custom));
+			if (pending) create($state.snapshot(pending), $state.snapshot(custom));
 		}}
 	>
+		{#if pending && naming}
+			<Field id="supn-name" label={t('sup.name')} bind:value={pending.name} maxlength={200} error={customErrors.name} />
+			<Field id="supn-trn" label={t('sup.trn')} bind:value={pending.trn} optional dir="ltr" inputmode="numeric" error={customErrors.trn} />
+		{/if}
 		<CustomFields {cid} record="supplier" bind:values={custom} errors={customErrors} fresh idp="supn-cf" />
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (pending = null)}>{t('common.cancel')}</button>

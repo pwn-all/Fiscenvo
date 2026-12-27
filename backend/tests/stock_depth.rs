@@ -1103,3 +1103,36 @@ async fn lots_across_lines_counts_moves_and_refunds() {
         .await;
     assert_eq!(r.0, StatusCode::UNPROCESSABLE_ENTITY, "both are back: {r:?}");
 }
+
+/// Goods billed weeks before they arrive: the bill can still be chosen for the receipt after 200 later purchases, and
+/// linked, its cost moves into stock and nothing is owed twice (IAS 2.10, 2.34).
+#[tokio::test]
+async fn an_old_bill_can_still_be_linked_to_a_receipt() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "old-bill").await;
+    let buy = async |ceo: &mut Browser, date: &str, category: &str, net: &str| {
+        let e = json!({ "date": date, "supplier_name": "Atlas", "supplier_country": "AE", "description": "Purchase",
+                        "category": category, "currency": "AED", "net_amount": net, "vat_amount": "0", "treatment": "zero" });
+        ceo.ok("POST", &format!("{base}/expenses"), Some(e)).await["id"].as_str().unwrap().to_string()
+    };
+    let goods = buy(&mut ceo, "2026-10-01", "cost_of_sales", "30000").await;
+    for _ in 0..200 {
+        buy(&mut ceo, "2026-10-02", "other", "1").await;
+    }
+    let available = async |ceo: &mut Browser| {
+        let list = ceo.ok("GET", &format!("{base}/stock/landed-costs/expenses"), None).await["expenses"].clone();
+        let list = list.as_array().unwrap().clone();
+        assert_eq!(list.len(), 201, "every purchase with a cost");
+        num(&list.iter().find(|e| e["id"] == goods.as_str()).expect("the oldest one too")["available"])
+    };
+    assert_eq!(available(&mut ceo).await, d("30000"));
+    let item = json!({ "name": "Tiles", "item_type": "G", "unit_code": "H87", "price": "20", "currency": "AED",
+                       "tax_category": "S", "hs_code": "690721", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let receipt =
+        json!({ "kind": "receipt", "date": "2026-10-15", "quantity": "3000", "unit_cost": "10", "expense_id": goods });
+    ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(receipt)).await;
+    assert_eq!(available(&mut ceo).await, d("0"));
+    let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of=2026-10-31"), None).await;
+    assert_eq!((line(&bs["assets"], "1200"), line(&bs["liabilities"], "2000")), (d("30000"), d("0")), "{bs}");
+}

@@ -44,15 +44,22 @@
 		cid;
 		untrack(loadJournals);
 	});
+	let seq = 0; // the dates chosen last win, whichever answer comes last
 	$effect(() => {
-		if (view !== 'all') return;
+		if (view !== 'all') {
+			if (untrack(() => journals)) error = ''; // it was about the entries
+			return;
+		}
 		const q = `${base}/postings?from=${from}&to=${to}`;
+		const n = ++seq;
 		untrack(async () => {
+			[error, postings] = ['', null];
 			try {
-				postings = await get<Posting[]>(q);
-				page = 1;
+				const got = await get<Posting[]>(q);
+				if (n !== seq) return;
+				[postings, page] = [got, 1];
 			} catch (e) {
-				error = errorText(e);
+				if (n === seq) error = errorText(e);
 			}
 		});
 	});
@@ -78,8 +85,8 @@
 	const diff = $derived(sum('debit') - sum('credit'));
 	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
 
-	function newEntry(j?: Journal) {
-		form = journalDraft(today(), j);
+	function newEntry(j?: Journal, date = today()) {
+		form = journalDraft(date, j);
 		errors = {};
 		open = true;
 	}
@@ -115,16 +122,18 @@
 
 	// `reenter`: then opens a corrected copy of it to save (docs/LEDGER.md "Corrections by adjusting entries").
 	async function reverse(j: Journal, reenter = false) {
-		const yes = reenter
-			? await ask({ title: t('lg.reenter_title'), body: t('lg.reenter_body', { memo: j.memo }), confirm: t('lg.reenter') })
-			: await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse') });
-		if (!yes) return;
+		// An accrual is reversed on the first day of the next period, not on the day it is typed.
+		const date = { label: t('lg.reverse_date'), value: j.date > today() ? j.date : today(), min: j.date };
+		const on = reenter
+			? await ask({ title: t('lg.reenter_title'), body: t('lg.reenter_body', { memo: j.memo }), confirm: t('lg.reenter'), date })
+			: await ask({ title: t('lg.reverse_title'), body: t('lg.reverse_body', { memo: j.memo }), confirm: t('lg.reverse'), date });
+		if (typeof on !== 'string') return;
 		try {
-			const result = await post<{ approval?: string | null }>(`${base}/journals/${j.id}/reverse`, { date: today() });
+			const result = await post<{ approval?: string | null }>(`${base}/journals/${j.id}/reverse`, { date: on });
 			const pending = result.approval === 'pending';
 			toast(pending ? t('wf.journal_submitted') : t('lg.reversed_done'));
 			await loadJournals();
-			if (reenter && !pending) newEntry(j);
+			if (reenter && !pending) newEntry(j, on);
 		} catch (e) {
 			return toastError(e);
 		}
@@ -201,7 +210,7 @@
 			<Field id="pj-to" label={t('lg.to')} type="date" bind:value={to} />
 		</div>
 		{#if !postings}
-			<div class="skeleton" style="height: 200px"></div>
+			{#if !error}<div class="skeleton" style="height: 200px"></div>{/if}
 		{:else}
 			<ul class="card flush list">
 				{#each shown as p, i (i)}

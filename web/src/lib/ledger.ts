@@ -1,5 +1,6 @@
 // Ledger API types (docs/LEDGER.md) and small helpers for the accounting pages.
 import { t } from '#lib/i18n/index.svelte.ts';
+import type { CloseTask } from './types.ts';
 import type { Key } from '#lib/i18n/index.svelte.ts';
 
 export type Basis = 'accrual' | 'cash';
@@ -165,6 +166,8 @@ export type FixedAsset = {
 	/** Sold on an invoice (set by the server); `returned` when a credit note took the sale back. */
 	sale?: { invoice_id: string; date: string; proceeds: string; credited: string; returned: string | null } | null;
 	accumulated_depreciation: string;
+	/** The cost still in the books: none once disposed of, less after a partial disposal. */
+	cost_held: string;
 	net_book_value: string;
 	monthly_depreciation: string;
 	schedule: { date: string; amount: string }[];
@@ -199,3 +202,6 @@ export function toCsv(rows: (string | number | null | undefined)[][]): Blob {
 	};
 	return new Blob(['﻿' + rows.map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
 }
+
+/** A close checklist's own tasks as the server takes them: "—" in the picker is an empty string, nobody. */
+export const closeTasks = (tasks: CloseTask[]) => tasks.map((x) => ({ ...x, title: x.title.trim(), assignee: x.assignee || null }));

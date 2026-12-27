@@ -1,6 +1,18 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
 import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine } from './types.ts';
-import { decimalInput, parseDec } from './calc.ts';
+import { decimalInput, parseDec, sumAmounts } from './calc.ts';
+
+/** What a list of purchases adds up to in the books. Pending, rejected and reversed ones are listed but not counted; an
+ * advance to a supplier is money held, no cost; goods released from a customs suspension were counted when imported,
+ * their release books only the VAT. */
+export function purchaseTotals(list: Pick<Expense, 'approval' | 'reversal' | 'category' | 'customs_release' | 'totals'>[]) {
+	const booked = list.filter((e) => !e.approval && !e.reversal && e.category !== 'supplier_advance');
+	return {
+		count: booked.length,
+		net: sumAmounts(booked.filter((e) => !e.customs_release).map((e) => e.totals.net_aed)),
+		recoverable: sumAmounts(booked.map((e) => e.totals.recoverable_vat_aed))
+	};
+}
 
 /** The document's tax fields mirror its first line. Each line keeps its own decisions. */
 export function editPurchaseLine(line: Partial<PurchaseLine> = {}) {

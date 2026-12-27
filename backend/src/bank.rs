@@ -592,6 +592,31 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, 
         .collect()
 }
 
+/// Archived accounts holding lines not reconciled dated on or before `to`: `(id, name, lines)`. They still block
+/// closing (docs/LEDGER.md "Closing a period"), and only bringing the account back lets them be settled.
+pub(crate) async fn archived_unmatched(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    to: Date,
+) -> AppResult<Vec<(Uuid, String, usize)>> {
+    let lines: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT account_id, count(*) FROM bank_transactions WHERE company_id = $1 AND status = 'unmatched' \
+         AND date <= $2 AND voided_at IS NULL GROUP BY account_id",
+    )
+    .bind(ctx.id)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .collect();
+    let accounts = load_accounts(st, ctx).await?;
+    Ok(accounts
+        .into_iter()
+        .filter(|(_, a)| a.archived)
+        .filter_map(|(id, a)| lines.get(&id).map(|n| (id, a.name, *n as usize)))
+        .collect())
+}
+
 async fn load_account(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<AccountData> {
     let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM bank_accounts WHERE id = $1 AND company_id = $2")
         .bind(id)

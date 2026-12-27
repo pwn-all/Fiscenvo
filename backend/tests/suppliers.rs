@@ -214,6 +214,7 @@ async fn suppliers_portal_and_payments() {
     assert_eq!(ceo.ok("PUT", &format!("{sup}/{gulf_id}"), Some(changed)).await["iban"], "AE070331234567890123456");
     let mut back = gulf.clone();
     back["iban"] = json!("AE580260001015333439201");
+    back["updated_at"] = Value::Null; // no version sent: the last save wins
     ceo.ok("PUT", &format!("{sup}/{gulf_id}"), Some(back)).await;
 
     // --- Purchase orders -----------------------------------------------------------------------------
@@ -2674,4 +2675,36 @@ async fn a_batch_settled_while_one_of_its_lines_is_undone_stays_sent() {
     let again = json!({"account_id":account,"expense_ids":[first]});
     let (status, err) = owner.call("POST", &batches, Some(again)).await;
     assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_batch")));
+}
+
+/// Two members on one profile: the second save, made from the version the first one replaced, is refused and the first
+/// one's bank details stay. Without a version the last save wins, and a version that is no time is a field error.
+#[tokio::test]
+async fn a_supplier_changed_meanwhile_is_not_overwritten() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "versions").await;
+    let made = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "New supplier" }))).await;
+    let same = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "New supplier" }))).await;
+    assert_eq!(same["id"], made["id"], "the name is known: the same profile");
+    let path = format!("{base}/suppliers/{}", made["id"].as_str().unwrap());
+    let save = |name: &str, iban: Option<&str>, seen: &Value| json!({ "name": name, "iban": iban, "updated_at": seen });
+    let abc = save("ABC Trading", Some("AE070331234567890123456"), &made["updated_at"]);
+    let abc = ceo.ok("PUT", &path, Some(abc)).await;
+    let (status, err) = ceo.call("PUT", &path, Some(save("XYZ LLC", None, &same["updated_at"]))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_changed")), "{err}");
+    let kept = ceo.ok("GET", &path, None).await["supplier"].clone();
+    assert_eq!((kept["name"].as_str(), kept["iban"].as_str()), (Some("ABC Trading"), Some("AE070331234567890123456")));
+    // From the version saved last it goes through, and so does a save that names none.
+    let renamed = ceo.ok("PUT", &path, Some(save("ABC General", abc["iban"].as_str(), &abc["updated_at"]))).await;
+    assert_eq!(renamed["name"], "ABC General");
+    let last = ceo.ok("PUT", &path, Some(json!({ "name": "ABC", "iban": abc["iban"] }))).await;
+    assert_eq!(last["name"], "ABC");
+    let (status, err) = ceo.call("PUT", &path, Some(save("ABC", abc["iban"].as_str(), &json!("yesterday")))).await;
+    assert_eq!((status, err["fields"]["updated_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }

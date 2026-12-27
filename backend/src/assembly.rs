@@ -892,16 +892,13 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(&st, &ctx, LANDED, None).await?;
     let links = stock_links(&st, &ctx).await?;
     let mut out = Vec::new();
-    for e in list.iter().take(500) {
+    for e in &list {
         let Some(StockCost { cost, taken }) = stock_cost(e, &landed, &links).filter(|g| g.cost > Decimal::ZERO) else {
             continue;
         };
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                          "document_number": e.data.document_number, "description": e.data.description,
                          "cost": cost, "allocated": taken, "available": (cost - taken).max(Decimal::ZERO) }));
-        if out.len() >= 200 {
-            break;
-        }
     }
     Ok(Json(json!({ "expenses": out })))
 }

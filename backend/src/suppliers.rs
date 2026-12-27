@@ -83,6 +83,16 @@ pub struct SupplierData {
     pub outsourcing: Option<Outsourcing>,
 }
 
+/// A profile as an edit sends it: with `updated_at` of the version the edit started from, the save is refused
+/// (`409 supplier_changed`) if someone changed the profile since; without it, the last write wins.
+#[derive(Deserialize)]
+struct SupplierIn {
+    #[serde(flatten)]
+    data: SupplierData,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
 /// An outsourcing provider's details the Free Zone schedule asks for; its spend comes from the period's purchases.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -554,15 +564,20 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<SupplierData>,
+    Input(SupplierIn { mut data, updated_at }): Input<SupplierIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let version = v::version(&updated_at)?;
     data.normalize();
     data.validate()?;
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let lease = locked(&st, &ctx).await?;
     let done = async {
         let old = load(&st, &ctx, id).await?;
+        // Every save of a profile holds the lease: the version read here is the one replaced.
+        if version.is_some_and(|seen| seen != old.updated_at) {
+            return Err(AppError::conflict("supplier_changed", "This supplier was changed meanwhile; reload it"));
+        }
         let replaced = |a: &Option<String>, b: &Option<String>| a.is_some() && a != b;
         let bank_changed = old.data.iban != data.iban || old.data.bic != data.bic;
         let renamed = old.data.trn != data.trn || v::fold(&old.data.name) != v::fold(&data.name);

@@ -513,7 +513,7 @@ rounding when stock history is replayed.
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/landed-costs` | viewer / accountant | List; create `{ expense_id, charge: freight\|duty\|insurance\|clearing\|other, method: quantity\|value\|weight, amount? (default all available), date?, movement_ids: [] (1–200 receipts), notes?, preview? }` → `201 LandedCost` (`200`, nothing saved, with `preview`) |
 | GET | `/stock/landed-costs/:id` · POST `/stock/landed-costs/:id/cancel` | viewer · accountant | `LandedCost = { id, number, status: posted\|cancelled, expense_id, charge, method, amount, date, lines: [{ movement_id, item_id, location_id, quantity, value, amount }], notes, created_by }` |
-| GET | `/stock/landed-costs/expenses` | viewer | Purchases with cost still available: `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }` |
+| GET | `/stock/landed-costs/expenses` | viewer | Every purchase with a cost for stock, newest first (a manual receipt links to one of them too): `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }` |
 | GET | `/stock/receipts?q=` | viewer | Stock receipts to choose from, newest first: `{ receipts: [{ movement_id, item_id, name, sku, date, quantity, unit_cost, value, location_id, reference }] }` |
 
 ## Kits and assembly

@@ -2,6 +2,8 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
+	import { isEdit } from '#lib/dismiss.ts';
+	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { catalogueCost, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { invoiceDueDate } from '#lib/dates.ts';
@@ -126,6 +128,8 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
+	let edited = false;
+	guardUnsaved(() => edited);
 	let newCustomerOpen = $state(false);
 	let dueAuto = $state(untrack(() => mode === 'invoice' ? !invoice?.due_date : mode === 'quote' && !invoice));
 	const selfBilled = $derived(inv.kind === 'self_billed');
@@ -708,6 +712,7 @@
 			return;
 		}
 		error = '';
+		edited = false; // saved, the page is left without a question
 		try {
 			if (onsave) await onsave(payload());
 			else {
@@ -719,6 +724,7 @@
 				await goto(`/c/${cid}/invoices/${saved.id}`);
 			}
 		} catch (err) {
+			edited = true;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {
@@ -742,7 +748,7 @@
 	const lineErr = (i: number, f: string) => errors[`lines.${i}.${f}`];
 </script>
 
-<form class="editor" onsubmit={save} novalidate>
+<form class="editor" onsubmit={save} oninput={(e) => (edited ||= isEdit(e))} onchange={(e) => (edited ||= isEdit(e))} novalidate>
 	<div class="main stack loose">
 		{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 

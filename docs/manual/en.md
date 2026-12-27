@@ -673,6 +673,13 @@ For a reverse-charge line, the VAT breakdown says **Reverse charge**. Fiscenvo d
 sentence that the customer must account for the VAT. If you want that sentence on the invoice, put it
 in the invoice notes.
 
+**Sales → Invoices** filters the list by status and by issue date (**From**, **To**). Under it are the total and the
+balance of what it shows, one line per currency; drafts are not counted, unless you list drafts only. For what is unpaid
+of November, choose **Unpaid** and the dates of the month.
+
+Leaving an invoice, quote, order, purchase order, tax return, supplier or custom report with changes not saved asks
+first; closing the browser tab does too.
+
 ### 4.4 E-invoicing (PINT AE)
 
 UAE e-invoicing is mandatory from 1 January 2027 for businesses with revenue of AED 50 million or more,
@@ -1378,7 +1385,7 @@ the selected account. See [CRM import](../CRM-IMPORT.md) for matching a connecte
 ### 5.1 Suppliers
 
 The supplier's name, TRN and country are recorded on each expense and purchase order, and forms suggest
-suppliers you used before. **Purchases → Suppliers** lists them; open one to keep its email and **bank
+suppliers you used before. **Purchases → Suppliers** lists them; **New supplier** adds one by its name and TRN; open one to keep its email and **bank
 details** (IBAN, BIC) for paying it by bank file. Replacing bank details already on file needs an admin, and so
 does deleting a supplier that has them or changing its TRN or name. Each bill is tied to its supplier's profile
 when it is saved and is always paid to that profile: editing or adding profiles never moves it, and a supplier
@@ -2925,7 +2932,7 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save. Select the supporting files for the new entry separately. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
+| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save, or **Reverse** alone, for example for an accrual. Each asks for the date of the reversal (today unless you change it, never before the entry). Select the supporting files for the new entry separately. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
 | Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |
@@ -2998,7 +3005,8 @@ reconciled, draft invoices, purchases waiting for approval and payroll runs not 
 and shows what to review (deliveries not invoiced, balances on clearing accounts, a payment provider's clearing account
 on 1010 from before clearing accounts got their own codes, negative stock, foreign balances not revalued, VAT and
 Excise returns not filed). The count includes registered periods ending in the interval even if nobody has opened the return yet. Add your own tasks with who they are for, tick them done, then **Close the
-books** and confirm the date. The app checks again at sign-off, including purchases saved while the checklist was open.
+books** and confirm the date; tasks you have not saved yet are saved first. **Open** beside a check leads to its records.
+Bank lines left on an archived account count too: unarchive it to reconcile or ignore them. The app checks again at sign-off, including purchases saved while the checklist was open.
 With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
 close the books to the end of its year.
 

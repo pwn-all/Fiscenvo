@@ -6,6 +6,8 @@
 	import { canWrite, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { discard } from '#lib/unsaved.ts';
+	import { closeTasks } from '#lib/ledger.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import type { CloseChecklist, CloseTask } from '#lib/types.ts';
 	import ProviderBalance from '../ProviderBalance.svelte';
@@ -45,9 +47,21 @@
 			if (request === revision && day === end) toastError(e);
 		}
 	}
+	// Tasks ticked, added or changed here and not saved yet.
+	const unsaved = $derived(!!c && !c.closed && JSON.stringify(closeTasks(tasks)) !== JSON.stringify(closeTasks(c.tasks)));
+	let shown = ''; // the day whose checklist is on the screen
+	async function change(day: string) {
+		if (day === shown) return;
+		if (unsaved && !(await discard())) {
+			if (end === day) end = shown;
+			return;
+		}
+		end = shown = day;
+		load(day);
+	}
 	$effect(() => {
 		const day = end;
-		untrack(() => load(day));
+		untrack(() => change(day));
 	});
 	$effect(() => {
 		untrack(async () => {
@@ -55,23 +69,27 @@
 		});
 	});
 
+	/** `true` when saved. */
 	async function saveTasks() {
 		busy = 'tasks';
 		errors = {};
 		try {
-			// "—" in the picker is an empty string: nobody, as the server reads it.
-			c = await put<CloseChecklist>(`/api/companies/${cid}/close/${end}`, { tasks: tasks.map((x) => ({ ...x, title: x.title.trim(), assignee: x.assignee || null })) });
+			c = await put<CloseChecklist>(`/api/companies/${cid}/close/${end}`, { tasks: closeTasks(tasks) });
 			tasks = c.tasks.map((x) => ({ ...x }));
 			toast(t('common.saved'));
+			return true;
 		} catch (e) {
 			errors = fieldErrors(e);
 			if (!Object.keys(errors).length) toastError(e);
+			return false;
 		} finally {
 			busy = '';
 		}
 	}
 
 	async function close() {
+		// What is signed is what the screen shows: tasks not saved yet are saved first.
+		if (unsaved && !(await saveTasks())) return;
 		if (!(await ask({ title: t('cl.close_q', { date: date(end) }), body: t('cl.close_body', { date: date(end) }), confirm: t('cl.close'), danger: true }))) return;
 		busy = 'close';
 		errors = {};
@@ -116,7 +134,7 @@
 					<li class="list-item row between check">
 						<span class="row tight-gap grow">
 							<span class="mark" class:ok={x.ok} class:bad={!x.ok && x.blocking} aria-hidden="true"><Icon name={x.ok ? 'check' : 'alert'} size={16} /></span>
-							<span class="stack tight">{tc('cl.chk', x.key)}{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t('cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>
+							<span class="stack tight">{tc('cl.chk', x.key)}{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}{#if !x.ok && x.accounts?.length}<span class="small muted">{t(x.key === 'bank_unreconciled' ? 'cl.chk_archived' : 'cl.chk_accounts', { names: x.accounts.join(', ') })}</span>{/if}</span>
 						</span>
 						{#if !x.ok}<span class="badge {x.blocking ? 'danger' : 'warn'}">{x.count}</span><a class="btn sm" href={x.href}>{t('cl.view')}</a>{/if}
 					</li>

@@ -2,7 +2,7 @@
 	// Fixed asset register: manual assets and capitalised expenses, depreciation schedule, disposal, and the VAT
 	// capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
 	import { untrack } from 'svelte';
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { downloadBlob, getBlob, get, post, put } from '#lib/api.ts';
 	import { isAdmin, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -70,8 +70,8 @@
 		untrack(load);
 	});
 	const totals = $derived.by(() => {
-		const sum = (k: 'cost' | 'net_book_value') => (list ?? []).filter((a) => !a.reversal).reduce((s, a) => s + Number(a[k]), 0).toFixed(2);
-		return { cost: sum('cost'), nbv: sum('net_book_value') };
+		const held = (list ?? []).filter((a) => !a.reversal);
+		return { cost: sumAmounts(held.map((a) => a.cost_held)), nbv: sumAmounts(held.map((a) => a.net_book_value)) };
 	});
 
 	// Add / edit ------------------------------------------------------------------------------

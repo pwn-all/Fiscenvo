@@ -3548,6 +3548,25 @@ async fn the_tax_archive_and_the_close_checklist() {
         .collect();
     assert_eq!(failing, ["bank_unreconciled", "draft_invoices"], "{c}");
     assert_eq!(c["ready"], false);
+    // Each check opens where its records are: the drafts of the period; the bank page, or the archived account
+    // that alone holds the lines, which is named.
+    let check =
+        |c: &Value, key: &str| c["checks"].as_array().unwrap().iter().find(|x| x["key"] == key).unwrap().clone();
+    let web = base.replace("/api/companies/", "/c/");
+    let from = c["period_start"].as_str().unwrap();
+    assert_eq!(
+        check(&c, "draft_invoices")["href"],
+        format!("{web}/invoices?filter=draft&from={from}&to=2026-05-31").as_str()
+    );
+    let lines = check(&c, "bank_unreconciled");
+    assert_eq!((lines["href"].as_str(), &lines["accounts"]), (Some(format!("{web}/bank").as_str()), &Value::Null));
+    let archive = format!("{base}/bank/accounts/{}/archive", id(&account));
+    b.ok("POST", &archive, Some(json!({ "archived": true }))).await;
+    let lines = check(&b.ok("GET", &close, None).await, "bank_unreconciled");
+    assert_eq!((lines["count"].as_i64(), lines["ok"].as_bool()), (Some(1), Some(false)), "archived, it still blocks");
+    assert_eq!(lines["accounts"], json!(["Main"]));
+    assert_eq!(lines["href"], format!("{web}/bank?account={}", id(&account)).as_str());
+    b.ok("POST", &archive, Some(json!({ "archived": false }))).await;
     // An own task with its assignee; open, it blocks too.
     let me = b.ok("GET", "/api/me", None).await["user"]["id"].clone();
     let c = b
@@ -3565,6 +3584,17 @@ async fn the_tax_archive_and_the_close_checklist() {
     let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "P1").unwrap());
     b.ok("POST", &format!("{base}/bank/transactions/{line}/ignore"), Some(json!({ "ignored": true }))).await;
     b.call("DELETE", &format!("{base}/invoices/{draft_id}"), None).await;
+    // Only a credit note left as a draft: the link opens the list on the credit notes.
+    let note = json!({ "kind": "credit_note", "customer_id": customer, "issue_date": "2026-05-25", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "credit_note": { "original_number": "EXT-103", "original_issue_date": "2026-05-20", "previous_aed": "800",
+                         "reason_code": "DL8.61.1.C", "event_date": "2026-05-24" },
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
+                    "tax_category": "S" }] });
+    let note = id(&b.ok("POST", &format!("{base}/invoices"), Some(note)).await);
+    let drafts = check(&b.ok("GET", &close, None).await, "draft_invoices");
+    assert!(drafts["href"].as_str().unwrap().ends_with("&to=2026-05-31&kind=credit_note"), "{drafts}");
+    b.ok("DELETE", &format!("{base}/invoices/{note}"), None).await;
     let mut done = task.clone();
     done["status"] = json!("done");
     let c = b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
