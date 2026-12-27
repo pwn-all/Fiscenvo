@@ -2879,3 +2879,63 @@ test('a loan’s true-up: the same rule whatever a share’s return records, its
 	assert.deepEqual(['open', 'approved', 'submitted', 'filed'].map((s) => trueUpShare(share(s as 'open'))), ['ctx.trued_unmarked', 'ctx.trued_unmarked', 'ctx.trued_unmarked', 'ctx.trued_marked']);
 	assert.deepEqual([trueUpShare(share('filed', true)), trueUpShare(share('open', true))], ['ctx.trued_group_marked', 'ctx.trued_group_unmarked']);
 });
+
+import { purchaseTotals } from './purchasing.ts';
+import { leaveGuard } from './dismiss.ts';
+import { ar as arabic } from './i18n/dicts.ts';
+
+test('purchases add up as the books do: a release from customs suspension brings its VAT, not the goods again', () => {
+	const row = (net_aed: string, recoverable_vat_aed: string, more: object = {}) => ({ category: 'cost_of_sales', totals: { net_aed, recoverable_vat_aed }, ...more }) as unknown as Parameters<typeof purchaseTotals>[0][number];
+	const list = [
+		row('100000.00', '0.00'), // imported into a designated zone, suspended
+		row('100000.00', '5000.00', { customs_release: true }),
+		row('700.00', '35.00', { approval: 'pending' }),
+		row('800.00', '40.00', { reversal: { at: '2026-12-01T00:00:00Z' } }),
+		row('20000.00', '0.00', { category: 'supplier_advance' })
+	];
+	assert.deepEqual(purchaseTotals(list), { count: 2, net: '100000.00', recoverable: '5000.00' });
+});
+
+test('invoice list: totals stay per currency, self-billed credit notes count down, the address takes every filter', () => {
+	const doc = (currency: string, total: string, due: string, more: object = {}) => ({ kind: 'invoice' as const, currency, total, due, ...more });
+	assert.deepEqual(sales.listTotals([doc('USD', '50.10', '50.10'), doc('AED', '1050.00', '50.00'), doc('AED', '0.20', '0.10')]), [
+		{ currency: 'AED', total: '1050.20', due: '50.10' },
+		{ currency: 'USD', total: '50.10', due: '50.10' }
+	]);
+	const self = { kind: 'self_billed' as const };
+	assert.deepEqual(sales.listTotals([doc('AED', '210.00', '210.00', self), doc('AED', '52.50', '0.00', { ...self, credit_note: true })]), [{ currency: 'AED', total: '157.50', due: '210.00' }]);
+	assert.deepEqual(sales.listTotals([]), []);
+	for (const f of ['draft', 'overdue', 'unpaid', 'einvoice_late'] as const) assert.ok(sales.INVOICE_FILTERS.includes(f), f);
+});
+
+test('leaving with unsaved work asks once, stays on No, and never holds back the sign-in page or a clean form', async () => {
+	let [dirty, answer, asked, cancelled] = [true, false, 0, 0];
+	const left: string[] = [];
+	const nav = (path: string, type = 'link') => ({ type, to: type === 'leave' ? null : { url: new URL(path, 'https://app.test') }, cancel: () => void cancelled++ });
+	const guard = leaveGuard(() => dirty, async () => (asked++, answer), (n: ReturnType<typeof nav>) => left.push(n.to!.url.pathname));
+	await guard(nav('/c/1/customers'));
+	assert.deepEqual([cancelled, asked, left], [1, 1, []], 'No: still here');
+	answer = true;
+	await guard(nav('/c/1/customers'));
+	assert.deepEqual([cancelled, asked, left], [2, 2, ['/c/1/customers']]);
+	await guard(nav('/c/1/customers'));
+	assert.deepEqual([cancelled, asked], [2, 2], 'the navigation agreed to passes');
+	await guard(nav('/c/1/items'));
+	assert.deepEqual([cancelled, asked], [3, 3], 'the next one asks again');
+	await guard(nav('/c/1/items'));
+	await guard(nav('', 'leave'));
+	assert.deepEqual([cancelled, asked], [4, 3], 'closing the tab: the browser asks');
+	await guard(nav('/login'));
+	dirty = false;
+	await guard(nav('/c/1/items'));
+	assert.deepEqual([cancelled, asked], [4, 3]);
+});
+
+test('Arabic: the FTA is the tax authority, and accounting labels keep their meaning', () => {
+	const [e, a]: Record<string, string>[] = [en, arabic];
+	assert.deepEqual(Object.keys(e).filter((k) => /\bFTA\b/.test(e[k]!) && a[k]!.includes('التجارة الحرة')), [], 'no free trade area');
+	assert.deepEqual([a['st.col.debit'], a['st.col.credit']], [a['lg.debit'], a['lg.credit']]);
+	assert.notEqual(a['tr.rec_sign'], a['nav.logout'], 'signing off a reconciliation is not signing out');
+	assert.ok(!a['tr.reason.financial_services']!.includes('معفاة'), 'zero-rated is not exempt (Decree-Law Arts. 45, 46)');
+	assert.notEqual(a['cl.checks'], 'الشيكات', 'checks, not cheques');
+});

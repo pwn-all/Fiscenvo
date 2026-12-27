@@ -8,6 +8,8 @@
 	import { goto } from '$app/navigation';
 	import { del, get, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { isEdit } from '#lib/dismiss.ts';
+	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
@@ -65,6 +67,8 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
+	let edited = false;
+	guardUnsaved(() => edited);
 
 	async function load(path: string) {
 		try {
@@ -72,6 +76,7 @@
 			supplier = r.supplier;
 			orders = r.orders;
 			bills = r.bills;
+			edited = false;
 			const s = r.supplier;
 			form = {
 				name: s.name,
@@ -129,8 +134,11 @@
 				rc_declarations_given: $state.snapshot(form.rc_declarations_given).map((d) => ({ ...d, valid_until: d.valid_until || undefined })),
 				outsourcing: form.outsourcing.on
 					? { ct_trn: blank(form.outsourcing.ct_trn), fte: blank(decimalInput(form.outsourcing.fte)), supervised: form.outsourcing.supervised }
-					: null
+					: null,
+				// Against the version shown: another member's save since is refused (409), not overwritten.
+				updated_at: supplier?.updated_at
 			});
+			edited = false;
 			toast(t('sup.saved'));
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -145,6 +153,7 @@
 		try {
 			await del(`/api/companies/${cid}/suppliers/${id}`);
 			toast(t('sup.deleted'));
+			edited = false;
 			goto(`/c/${cid}/suppliers`);
 		} catch (e) {
 			toastError(e);
@@ -171,7 +180,7 @@
 		</div>
 
 		<div class="grid two">
-			<form class="card stack" onsubmit={save} novalidate>
+			<form class="card stack" onsubmit={save} oninput={(e) => (edited ||= isEdit(e))} onchange={(e) => (edited ||= isEdit(e))} novalidate>
 				<h2>{t('sup.details')}</h2>
 				<Field id="sup-name" label={t('sup.name')} bind:value={form.name} error={errors.name} readonly={!write} />
 				<div class="grid two-tight">

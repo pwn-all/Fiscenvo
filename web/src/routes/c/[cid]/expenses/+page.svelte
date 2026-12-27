@@ -7,8 +7,8 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
-	import { sumAmounts } from '#lib/calc.ts';
 	import type { AiSettings, Expense, ExpenseInput } from '#lib/types.ts';
+	import { purchaseTotals } from '#lib/purchasing.ts';
 	import { payeeOf, type Supplier } from '#lib/suppliers.ts';
 	import ExpenseForm from '#lib/components/ExpenseForm.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -117,6 +117,7 @@
 		const i = list.findIndex((x) => x.id === e.id);
 		if (i >= 0) items = list.with(i, e);
 		editing = e;
+		load(); // a credit applied to it changed the other purchase too
 	}
 
 	function saved(e: Expense) {
@@ -185,13 +186,16 @@
 			toastError(err);
 		}
 	}
-	const byId = (id: string | null | undefined) => (items ?? []).find((x) => x.id === id);
+	/** Opens a linked purchase, which the list's dates may leave out. */
+	async function openById(id: string) {
+		try {
+			edit(items?.find((x) => x.id === id) ?? (await get<Expense>(`/api/companies/${cid}/expenses/${id}`)));
+		} catch (err) {
+			toastError(err);
+		}
+	}
 
-	// Pending, rejected and reversed expenses are listed but not counted.
-	// An advance to a supplier is money held, no cost.
-	const booked = $derived((items ?? []).filter((e) => !e.approval && !e.reversal && e.category !== 'supplier_advance'));
-	const net = $derived(sumAmounts(booked.map((e) => e.totals.net_aed)));
-	const recoverable = $derived(sumAmounts(booked.map((e) => e.totals.recoverable_vat_aed)));
+	const sums = $derived(purchaseTotals(items ?? []));
 </script>
 
 <svelte:head><title>{t('exp.title')} · {t('app.name')}</title></svelte:head>
@@ -219,8 +223,8 @@
 
 	{#if items?.length}
 		<div class="grid c2 totals">
-			<div class="card kpi"><span class="muted small">{t('exp.total_net')}</span><span class="value">{money(net)}</span><span class="small muted">{t('exp.count', { n: booked.length })}{#if booked.length < items.length}{' · '}{t('apr.excluded')}{/if}</span></div>
-			<div class="card kpi"><span class="muted small">{t('exp.total_recoverable')}</span><span class="value">{money(recoverable)}</span></div>
+			<div class="card kpi"><span class="muted small">{t('exp.total_net')}</span><span class="value">{money(sums.net)}</span><span class="small muted">{t('exp.count', { n: sums.count })}{#if sums.count < items.length}{' · '}{t('apr.excluded')}{/if}</span></div>
+			<div class="card kpi"><span class="muted small">{t('exp.total_recoverable')}</span><span class="value">{money(sums.recoverable)}</span></div>
 		</div>
 	{/if}
 
@@ -274,9 +278,9 @@
 			<div class="row wrap">
 				{#if editing.reversal}
 					<span class="small muted">{t('exp.reversed_on', { date: date(editing.reversal.at.slice(0, 10)) })}</span>
-					{#if byId(editing.reversal.replaced_by)}<button class="btn sm ghost" onclick={() => edit(byId(editing!.reversal!.replaced_by)!)}>{t('exp.open_correction')}</button>{/if}
-				{:else if editing.corrects && byId(editing.corrects)}
-					<button class="btn sm ghost" onclick={() => edit(byId(editing!.corrects)!)}>{t('exp.open_reversed')}</button>
+					{#if editing.reversal.replaced_by}<button class="btn sm ghost" onclick={() => openById(editing!.reversal!.replaced_by!)}>{t('exp.open_correction')}</button>{/if}
+				{:else if editing.corrects}
+					<button class="btn sm ghost" onclick={() => openById(editing!.corrects!)}>{t('exp.open_reversed')}</button>
 				{/if}
 				{#if editing.treatment === 'margin_goods' && !editing.supplier_trn && !editing.credit_note}
 					<!-- Goods for the profit margin scheme bought from a person who is not registered (Executive Regulation Art. 29(6)(b)). -->
@@ -317,7 +321,7 @@
 			ondelete={editing && canWrite() && !editing.locked && !editing.reversal && !editing.adjusting_only ? () => remove(editing!) : undefined}
 		/>
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
-			<BillPayments {cid} expense={editing} others={items ?? []} onchange={relinked} />
+			<BillPayments {cid} expense={editing} onchange={relinked} />
 		{/if}
 		{#if editing?.id && (editing.open_balance === undefined || editing.category === 'supplier_advance') && !correcting && !editing.approval && !editing.reversal && editing.payment_method !== 'employee' && editing.payment_method !== 'marketplace' && (editing.voucher || canWrite())}
 			<!-- A purchase paid when bought: its payment voucher (docs/SALES.md "Vouchers"); numbered by a member who writes. -->

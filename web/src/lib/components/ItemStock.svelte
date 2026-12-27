@@ -7,9 +7,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length } from '#lib/validators.ts';
-	import type { Expense } from '#lib/types.ts';
 	import { expiryState, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
-	import { locName, type Locations, type StockOptions } from '#lib/inventory.ts';
+	import { locName, type LandedExpense, type Locations, type StockOptions } from '#lib/inventory.ts';
 	import { ADJUSTMENT_EVENTS, RECEIPT_EVENTS } from '#lib/excise.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -29,7 +28,8 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
-	let expenses = $state<Expense[]>([]);
+	// Purchases with cost no receipt or landed cost has taken yet: the ones a receipt can be linked to.
+	let expenses = $state<LandedExpense[]>([]);
 	let locs = $state<Locations | null>(null);
 	// History filter: one location's movements with that location's balance.
 	let at = $state('');
@@ -89,9 +89,9 @@
 		// Put-away happens inside a location with bins.
 		if (m === 'move' && !locs?.locations.find((l) => l.id === f.location_id)?.bins?.length) f.location_id = locs?.locations.find((l) => l.bins?.length)?.id ?? '';
 		if (m === 'move' && !tracked) f.lots = [{ lot: null, bin: null, quantity: '' }]; // put-away always names the bin it comes from
-		if (m === 'receipt' && !expenses.length) {
+		if (m === 'receipt') {
 			try {
-				expenses = (await get<Expense[]>(`/api/companies/${cid}/expenses`)).slice(0, 50);
+				expenses = (await get<{ expenses: LandedExpense[] }>(`/api/companies/${cid}/stock/landed-costs/expenses`)).expenses.filter((x) => Number(x.available) > 0);
 			} catch {
 				/* linking a bill is optional */
 			}
@@ -255,7 +255,7 @@
 					bind:value={f.expense_id}
 					optional
 					hint={t('items.expense_hint')}
-					options={[{ value: '', label: t('common.none') }, ...expenses.map((x) => ({ value: x.id, label: `${x.supplier_name} · ${date(x.date)} · ${money(x.totals.total_aed)}` }))]}
+					options={[{ value: '', label: t('common.none') }, ...expenses.map((x) => ({ value: x.id, label: [x.supplier_name, x.document_number, date(x.date), money(x.available)].filter(Boolean).join(' · ') }))]}
 					error={errors.expense_id}
 				/>
 			{/if}

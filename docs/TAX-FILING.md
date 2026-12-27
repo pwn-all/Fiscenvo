@@ -1221,7 +1221,7 @@ stateDiagram-v2
 - **Unsaved edits.** On the return's screen, an edit not saved yet (an adjustment, box 2, 6 or 7, a correction, the
   notes) is saved before *Request review*, a checklist item, *Mark handled* or the AI review runs, and before
   *Approve* asks, so its figures are on screen when the approval is confirmed and no edit is lost; a save the server
-  refuses stops the action. Every change names the version the screen shows, a return never saved too
+  refuses stops the action. Leaving the return with unsaved edits asks first. Every change names the version the screen shows, a return never saved too
   ([API.md](API.md#revisions)): a save, a checklist item, a review request or a reopening once another member saved,
   approved or reopened it meanwhile; an approval also once its figures changed (an invoice issued in the period since
   the screen showed them); a submission or *Mark filed* once the approval shown was reopened or replaced. Each is

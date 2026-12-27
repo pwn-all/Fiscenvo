@@ -104,12 +104,16 @@
 		}
 	}
 
+	let seq = 0; // the account or tab chosen last wins, whichever answer comes last
 	async function loadTxs() {
+		const n = ++seq;
 		const qs = new URLSearchParams();
 		if (selected) qs.set('account_id', selected);
 		if (status !== 'all') qs.set('status', status);
 		try {
-			txs = (await get<{ items: BankTx[] }>(`${api}/transactions?${qs}`)).items;
+			const { items } = await get<{ items: BankTx[] }>(`${api}/transactions?${qs}`);
+			if (n !== seq) return;
+			txs = items;
 			// A file's link to a line opens it (`?line=`).
 			const line = page.url.searchParams.get('line');
 			if (line && !current) {
@@ -118,7 +122,7 @@
 				else if (status !== 'all') filter(selected, 'all');
 			}
 		} catch (e) {
-			error = errorText(e);
+			if (n === seq) error = errorText(e);
 		}
 	}
 
@@ -208,6 +212,7 @@
 
 	async function archiveAccount(archived: boolean, body = t('bank.archive_body')) {
 		if (!editing) return;
+		if (editing.counts.unmatched) body += ' ' + t('bank.archive_unmatched', { n: editing.counts.unmatched });
 		if (archived && !(await ask({ title: t('bank.archive_title'), body, confirm: t('bank.archive') }))) return;
 		try {
 			await post(`${api}/accounts/${editing.id}/archive`, { archived });

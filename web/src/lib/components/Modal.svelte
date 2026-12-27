@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { tick, untrack, type Snippet } from 'svelte';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { ask, modals } from '#lib/dialog.svelte.ts';
+	import { modals } from '#lib/dialog.svelte.ts';
+	import { discard } from '#lib/unsaved.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
 	import { hiddenProblems, problemsIn, type Problem } from '#lib/refusal.ts';
 	import Icon from './Icon.svelte';
@@ -75,7 +76,7 @@
 
 	/** The user closes (backdrop, Esc, ×, swipe): unsaved work is discarded only once they agree. Code closing never asks. */
 	async function dismiss() {
-		if ((dirty ?? edited) && !(await ask({ title: t('common.discard_title'), body: t('common.discard_body'), confirm: t('common.discard'), danger: true }))) return;
+		if ((dirty ?? edited) && !(await discard())) return;
 		open = false;
 	}
 

@@ -40,12 +40,16 @@
 	const query = (format?: string) =>
 		new URLSearchParams({ ...(by === 'months' ? { months: '6' } : { weeks: '13' }), ...(delay ? { delay: 'true' } : {}), ...(scenario ? { scenario } : {}), ...(format ? { format } : {}) });
 
+	let seq = 0; // the horizon or scenario chosen last wins, whichever answer comes last
 	async function load() {
+		const n = ++seq;
 		try {
-			[f, items] = await Promise.all([get<Forecast>(`${base}/reports/cash-forecast?${query()}`), get<Item[]>(`${base}/forecast-items`)]);
+			const got = await Promise.all([get<Forecast>(`${base}/reports/cash-forecast?${query()}`), get<Item[]>(`${base}/forecast-items`)]);
+			if (n !== seq) return;
+			[f, items] = got;
 			error = '';
 		} catch (e) {
-			error = errorText(e);
+			if (n === seq) error = errorText(e);
 		}
 	}
 	$effect(() => {

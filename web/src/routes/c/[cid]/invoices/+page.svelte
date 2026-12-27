@@ -9,6 +9,7 @@
 	import type { InvoiceKind, InvoiceSummary } from '#lib/types.ts';
 	import InvoiceList from '#lib/components/InvoiceList.svelte';
 	import CustomFilters from '#lib/components/CustomFilters.svelte';
+	import { INVOICE_FILTERS, listTotals } from '#lib/sales.ts';
 	import { linkNames, listFields, loadFields, passes, type FieldDef } from '#lib/custom.ts';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -18,21 +19,27 @@
 	let items = $state<InvoiceSummary[] | null>(null);
 	let error = $state('');
 	let q = $state('');
-	type Filter = 'all' | 'draft' | 'unpaid' | 'overdue' | 'paid' | 'einvoice_send' | 'einvoice_late' | 'einvoice_refused';
-	const askedFilter = page.url.searchParams.get('filter');
-	let filter = $state<Filter>(askedFilter === 'einvoice_send' || askedFilter === 'einvoice_late' || askedFilter === 'einvoice_refused' ? askedFilter : 'all');
+	// `?filter=`, `?from=` and `?to=` open the list so (the close checklist's drafts of its period).
+	let filter = $state(INVOICE_FILTERS.find((f) => f === page.url.searchParams.get('filter')) ?? 'all');
+	let from = $state(page.url.searchParams.get('from') ?? '');
+	let to = $state(page.url.searchParams.get('to') ?? '');
 	// Custom fields shown as columns, with filters for choices and yes/no (docs/CUSTOMIZATION.md).
 	let listed = $state<FieldDef[]>([]);
 	let custom = $state<Record<string, string>>({});
 	let names = $state<Record<string, string>>({});
 
+	let seq = 0; // the tab chosen last wins, whichever answer comes last
 	async function load(id: string, k: string) {
+		const n = ++seq;
 		try {
-			items = await get<InvoiceSummary[]>(`/api/companies/${id}/invoices?kind=${k}`);
-			listed = k === 'self_billed' ? [] : listFields(await loadFields(id).catch(() => []), 'sales');
-			names = await linkNames(id, listed);
+			const got = await get<InvoiceSummary[]>(`/api/companies/${id}/invoices?kind=${k}`);
+			if (n !== seq) return;
+			items = got;
+			const fields = k === 'self_billed' ? [] : listFields(await loadFields(id).catch(() => []), 'sales');
+			const linked = await linkNames(id, fields);
+			if (n === seq) [listed, names] = [fields, linked];
 		} catch (e) {
-			error = errorText(e);
+			if (n === seq) error = errorText(e);
 		}
 	}
 
@@ -66,6 +73,7 @@
 		(items ?? []).filter((i) => {
 			const text = q.trim().toLowerCase();
 			if (text && !`${i.number ?? ''} ${i.customer_name}`.toLowerCase().includes(text)) return false;
+			if ((from && i.issue_date < from) || (to && i.issue_date > to)) return false;
 			if (!passes(i.custom_fields, custom)) return false;
 			switch (filter) {
 				case 'draft':
@@ -88,6 +96,9 @@
 			}
 		})
 	);
+
+	// Drafts are no sales yet: added up only when they alone are listed.
+	const counted = $derived(filter === 'draft' ? shown : shown.filter((i) => i.status === 'issued'));
 
 	// E-invoices (docs/E-INVOICING.md "Transmission"): issued, not to a consumer, not brought over from another app, not
 	// excluded (MD 243/2025 Art. 4; sent voluntarily, it is one again), not a sale our customer raised (it transmits it).
@@ -173,6 +184,8 @@
 		<select aria-label={t('inv.status_filter')} bind:value={filter} class="status">
 			{#each filters as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
 		</select>
+		<label class="day small">{t('common.from')}<input type="date" bind:value={from} max={to || undefined} /></label>
+		<label class="day small">{t('common.to')}<input type="date" bind:value={to} min={from || undefined} /></label>
 		<CustomFilters fields={listed} bind:filter={custom} />
 		{#if filter === 'einvoice_send' && canWrite() && shown.length}
 			<button class="btn primary" onclick={sendAll} disabled={sending}><Icon name="send" size={18} />{sending ? t('common.loading') : t('einv.submit_all', { n: shown.length })}</button>
@@ -198,6 +211,12 @@
 			<div class="stack" style="padding: 16px">{#each [1, 2, 3, 4, 5] as i (i)}<div class="skeleton" style="height: 40px"></div>{/each}</div>
 		{:else if shown.length}
 			<InvoiceList items={shown} {cid} fields={listed} {names} />
+			<div class="sums small">
+				<span class="muted">{filter === 'draft' ? `${t('status.draft')}: ${counted.length}` : t('inv.counted', { n: counted.length })}{#if counted.length < shown.length}{' · '}{t('inv.drafts_left_out')}{/if}</span>
+				{#each listTotals(counted) as s (s.currency)}
+					<span>{t('col.total')} <strong class="num">{money(s.total, s.currency)}</strong> · {t('col.due')} <strong class="num">{money(s.due, s.currency)}</strong></span>
+				{/each}
+			</div>
 		{:else}
 			<div class="empty">
 				<h3>{items.length ? t('inv.empty_filtered') : kind === 'self_billed' ? t('sb.empty') : t('inv.empty')}</h3>
@@ -234,6 +253,22 @@
 	.status {
 		width: auto;
 		min-width: 160px;
+	}
+	.day {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.day input {
+		width: auto;
+	}
+	.sums {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 4px;
+		padding: var(--s2);
+		border-block-start: 1px solid var(--border);
 	}
 	.worklist {
 		display: grid;

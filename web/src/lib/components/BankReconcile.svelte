@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { ApiError, del, get, post } from '#lib/api.ts';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
-	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import type { Expense, ExpenseInput } from '#lib/types.ts';
@@ -176,16 +176,22 @@
 		const body = split
 			? { lines: rows.map((r) => ({ account: r.account, amount: decimalInput(r.amount), vat: isIncome(r.account) ? r.vat : undefined, dims: isPl(r.account) ? r.dims : undefined })), note: note || undefined }
 			: { account: target, note: note || undefined, vat: income ? incomeVat : undefined, dims: isPl(target) ? dims : undefined };
-		busy = true;
 		dimErrs = {};
+		const rule = !split && alsoRule
+			? { contains: ruleText.trim(), direction: incoming ? 'in' : 'out', account: target, vat: income ? incomeVat : undefined, auto: true }
+			: null;
+		if (rule && rule.contains.length < 2) return void (dimErrs = { contains: rule.contains ? 'too_short' : 'required' });
+		busy = true;
 		try {
 			const updated = await post<BankTx>(`${base}/categorise`, { ...body, einvoice_reason: reason || undefined });
-			if (!split && alsoRule && ruleText.trim().length >= 2) {
-				await post(`/api/companies/${cid}/bank/rules`, { contains: ruleText.trim(), direction: incoming ? 'in' : 'out', account: target, vat: income ? incomeVat : undefined, auto: true });
-				toast(t('bank.rule_saved'));
-			}
 			onchange(updated);
 			toast(split ? t('tr.split_saved') : t('bank.categorised_to', { account: accountName(target) }));
+			// The rule on its own: refused, the line is posted all the same.
+			if (rule)
+				await post(`/api/companies/${cid}/bank/rules`, rule).then(
+					() => toast(t('bank.rule_saved')),
+					(err) => toast(t('bank.rule_failed', { reason: errorText(err) }), 'err')
+				);
 		} catch (err) {
 			// Zero-rated income after the go-live: say why there is no e-invoice, or issue one from the line.
 			if (err instanceof ApiError && err.fields?.vat === 'needs_einvoice') needsEinvoice = true;
@@ -401,7 +407,7 @@
 					<Field id="br-note" label={t('bank.note')} bind:value={note} optional maxlength={500} />
 					{#if !split}
 						<label class="check"><input type="checkbox" bind:checked={alsoRule} onchange={() => (ruleText ||= (tx.counterparty || tx.description).split(/\s+/).slice(0, 2).join(' '))} /><span>{t('bank.also_rule')}</span></label>
-						{#if alsoRule}<Field id="br-rule" label={t('bank.rule_text')} bind:value={ruleText} />{/if}
+						{#if alsoRule}<Field id="br-rule" label={t('bank.rule_text')} bind:value={ruleText} error={dimErrs.contains} />{/if}
 					{/if}
 					<div class="row between">
 						{#if !split}<button type="button" class="btn sm ghost" onclick={startSplit}><Icon name="sliders" size={16} />{t('tr.split')}</button>{:else}<button type="button" class="btn sm ghost" onclick={() => (split = false)}>{t('tr.one_account')}</button>{/if}

@@ -499,7 +499,8 @@ the principal's: nothing is booked.
 
 Balanced manual entries (opening balances, accruals, corrections). They are never edited or deleted:
 **Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
-one sent at the same moment, gets `409 already_reversed`). Neither a journal nor its
+one sent at the same moment, gets `409 already_reversed`), dated today or on the `date` given: the screen asks for
+it, so an accrual of 31 December typed back on 20 January is reversed on 1 January. Neither a journal nor its
 reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
 journal list opens a copy to correct and save once the reversal posts. While a reversal waits for approval,
 the original stays in the books (`reversal_pending: true`, `reversed: false`). After approval, choose **Copy**
@@ -689,8 +690,8 @@ the one after the current close date (the start of the year when the books were 
 
 | Check | Blocks closing |
 | ----- | -------------- |
-| Bank lines not reconciled, dated on or before the day | yes |
-| Draft invoices dated in the period | yes |
+| Bank lines not reconciled, dated on or before the day, those of archived accounts included (`accounts` names these accounts: unarchive one to reconcile or ignore its lines) | yes |
+| Draft invoices and credit notes dated in the period (`href` opens the invoice list on them) | yes |
 | Purchases waiting for approval dated in the period | yes |
 | Payroll runs of its months not approved | yes |
 | Deliveries not invoiced | no, to review |
@@ -704,7 +705,8 @@ The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the memb
 who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
 owners and admins) checks the blocking entries and tasks after waiting for earlier writers, then signs and sets
 the close-the-books date under the same company lock. A closed period's task list is read-only until the books are
-reopened. While a blocking check fails or a task is
+reopened. On the screen, **Close the books** saves tasks not saved yet first, and changing the
+date with unsaved tasks asks before dropping them. While a blocking check fails or a task is
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
 sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 
@@ -832,7 +834,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET / PUT / DELETE | `/recurring-journals/:id` | viewer / accountant | With `upcoming` and `history` (`status`: posted, pending, rejected) |
 | POST | `/recurring-journals/:id/pause` | accountant | `{ paused }` |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
-| GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
+| GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `cost_held` (the cost still in the books: none after a disposal, less after a partial one; the page's total adds these up), `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
 | GET, POST | `/asset-classes` | viewer, admin | List or create a class with `name`, `intangible`, `cost_account`, `accumulated_account`, `expense_account`, `impairment_account`, `useful_life_months` and method fields above |
 | GET | `/fixed-assets/roll-forward?from=&to=&format=` | viewer | Inclusive dates, JSON, CSV, XLSX or PDF |

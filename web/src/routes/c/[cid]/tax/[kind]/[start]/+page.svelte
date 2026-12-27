@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { ApiError, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num } from '#lib/format.ts';
@@ -284,6 +285,7 @@
 	// The form as last loaded or saved, against what it shows now.
 	let loaded = $state('');
 	const unsaved = $derived(editable && (box7Dirty || JSON.stringify(body()) !== loaded));
+	guardUnsaved(() => unsaved);
 
 	/** Shows why `e` refused an action; a return changed meanwhile (`409 filing_changed`: saved, approved or filed by
 	 * another member, its figures moved by the books) is shown as it is now, to be reviewed before trying again. */

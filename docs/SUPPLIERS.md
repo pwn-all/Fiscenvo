@@ -5,7 +5,7 @@ Purchases → **Suppliers** lists the suppliers of your purchase orders and purc
 copy of the supplier; a profile is found for them by TRN, else by name (the rule incoming
 e-invoices use, [INBOUND.md](INBOUND.md); names compare folded: case, spaces, Unicode forms and invisible
 characters aside, so a look-alike spelling is the same supplier). A supplier has one profile: creating it again returns the existing
-one.
+one. **New supplier** asks for the name and TRN and creates the profile when they are saved.
 
 A profile also keeps the **reverse charge declarations the company gave** the supplier (`rc_declarations_given`: the
 goods, the day given, until when; metal scrap one per purchase), records VAT law asks to keep for those supplies
@@ -411,7 +411,7 @@ or name to a profile with them: admin):
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
 | POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month }, einvoicing_since? }` | `201` profile, or `200` the existing profile of that supplier. `422 payment_terms.days: out_of_range` (over 365), `einvoicing_since: invalid_date` |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
-| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
+| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile & `{ updated_at? }` | profile / `204`. `409 supplier_changed` (someone saved the profile since the `updated_at` sent; without it the last save wins), `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
 A profile also takes `address?` (as a company address; its country is the profile's), `offices?: { label, address }[]`,

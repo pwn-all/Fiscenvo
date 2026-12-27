@@ -879,3 +879,27 @@ async fn a_purchased_asset_keeps_its_residual_within_its_cost() {
     // (3,600 - 3,000) over 36 months.
     assert_eq!((num(&row["cost"]), num(&row["monthly_depreciation"])), (dec("3600"), dec("16.67")), "{row}");
 }
+
+/// The register's cost still held is what the cost account holds: nothing of an asset disposed of, the rest of one
+/// retired in part (IAS 16.67). 100,000 scrapped and 100,000 less 25,000 retired leave 75,000.
+#[tokio::test]
+async fn the_register_holds_the_cost_the_books_hold() {
+    let Some((_app, mut ceo, base)) = falcon("cost-held").await else { return };
+    let url = format!("{base}/ledger/fixed-assets");
+    let van = |name: &str, more: Value| {
+        let mut v = json!({ "name": name, "acquired": "2025-01-10", "cost": "100000", "residual": "0", "useful_life_months": 60 });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    ceo.ok("POST", &url, Some(van("Scrapped", json!({ "disposed": "2025-11-30", "proceeds": "0" })))).await;
+    let part = json!({ "partial_disposals": [{ "date": "2025-12-01", "amount": "25000" }] });
+    ceo.ok("POST", &url, Some(van("Kept", part))).await;
+    let register = ceo.ok("GET", &url, None).await;
+    let row = |name: &str| register.as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone();
+    assert_eq!((num(&row("Scrapped")["cost"]), num(&row("Scrapped")["cost_held"])), (dec("100000"), dec("0")));
+    assert_eq!((num(&row("Kept")["cost"]), num(&row("Kept")["cost_held"])), (dec("100000"), dec("75000")));
+    let today = fiscenvo::invoices::today();
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
+    let cost = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1500").unwrap_or_else(|| panic!("{tb}"));
+    assert_eq!(num(&cost["debit"]), dec("75000"), "{cost}");
+}

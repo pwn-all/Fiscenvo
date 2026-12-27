@@ -20,7 +20,7 @@ export async function mountPage(t, entry, stub = () => false) {
 			},
 			load(id) {
 				if (id === '\0empty') return 'export default function empty() {}';
-				if (id === '$app/navigation') return 'export const goto = () => {};';
+				if (id === '$app/navigation') return 'export const goto = () => {}; export const beforeNavigate = () => {};';
 				if (id === '$app/state') return 'export const page = { params: { cid:"demo",kind:"vat",start:"2026-01-01" }, url:new URL(location.href) };';
 				if (id === '/mount.svelte.js') return "import { mount } from 'svelte';\n" + entry;
 			}

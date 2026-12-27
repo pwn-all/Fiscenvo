@@ -15,7 +15,9 @@
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
 
-	let { cid, expense, others, onchange }: { cid: string; expense: Expense; others: Expense[]; onchange: (e: Expense) => void } = $props();
+	let { cid, expense, onchange }: { cid: string; expense: Expense; onchange: (e: Expense) => void } = $props();
+	// Every purchase, whatever the page's list is filtered to: the supplier's credit may be of any date.
+	let others = $state<Expense[] | null>(null);
 
 	const base = $derived(`/api/companies/${cid}/expenses/${expense.id}`);
 	const advance = $derived(expense.category === 'supplier_advance');
@@ -27,9 +29,15 @@
 			: o.supplier_trn && expense.supplier_trn
 				? o.supplier_trn === expense.supplier_trn
 				: fold(o.supplier_name) === fold(expense.supplier_name);
+	// Loaded again with each change of the bill: a credit just applied has less left.
+	$effect(() => {
+		if (!(canWrite() && isBill && open > 0) && !expense.payments?.some((p) => p.applied_with)) return;
+		void expense.updated_at;
+		get<Expense[]>(`/api/companies/${cid}/expenses`).then((l) => (others = l), toastError);
+	});
 	// Open supplier credit notes and advances of this supplier, in this currency.
 	const credits = $derived(
-		others.filter(
+		(others ?? []).filter(
 			(o) =>
 				o.id !== expense.id &&
 				!o.approval &&
@@ -131,7 +139,7 @@
 	const MONEY = ['bank_transfer', 'cheque', 'cash', 'card'];
 
 	const payments = $derived(expense.payments ?? []);
-	const label = (p: BillPayment) => others.find((o) => o.id === p.applied_with)?.document_number;
+	const label = (p: BillPayment) => others?.find((o) => o.id === p.applied_with)?.document_number;
 
 	// Input VAT the bill gives back while unpaid and recovers when paid (Executive Regulation Art. 54(2); a supplier's
 	// write-off notice, Decree-Law Art. 64(2)), each change in the VAT return of its day.
@@ -259,7 +267,7 @@
 					</div>
 					<button type="button" class="btn" disabled={!pick || !!busy} onclick={apply}>{t('pay.apply_btn')}</button>
 				</div>
-			{:else}
+			{:else if others}
 				<p class="small muted">{t('pay.apply_none')}</p>
 			{/if}
 		</div>

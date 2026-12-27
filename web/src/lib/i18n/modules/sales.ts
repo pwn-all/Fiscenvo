@@ -189,6 +189,8 @@ export const en = {
 	'err.refund_exceeds': 'More than can still be refunded from this payment.',
 	'err.overpayment_refunded': 'This payment cannot be removed: part of what was paid on this invoice was refunded to the customer as an overpayment.',
 	'err.recurring_changed': 'The schedule changed. Reload it before saving.',
+	'inv.counted': 'Issued documents counted: {n}',
+	'inv.drafts_left_out': 'Drafts are not counted.',
 	'err.customer_changed': 'Someone else changed this customer after you opened it. Close it and open it again to see their changes, then make yours.'
 } as const satisfies Record<string, string>;
 
@@ -378,5 +380,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.refund_exceeds': 'لا يزال من الممكن استرداد مبلغ أكبر من هذا المبلغ المدفوع.',
 	'err.overpayment_refunded': 'لا يمكن حذف هذا الدفع: فقد تم رد جزء مما تم دفعه في هذه الفاتورة إلى العميل باعتباره دفعة زائدة.',
 	'err.recurring_changed': 'تم تغيير الجدول. أعد تحميله قبل الحفظ.',
+	'inv.counted': 'عدد المستندات الصادرة المحتسبة: {n}',
+	'inv.drafts_left_out': 'لا تُحتسب المسودات.',
 	'err.customer_changed': 'قام شخص آخر بتعديل بيانات هذا العميل بعد أن فتحتها. أغلقها وافتحها مرة أخرى لترى التغييرات التي أجراها، ثم قم بإجراء تغييراتك.'
 };

@@ -8,6 +8,8 @@ export type Ask = {
 	password?: boolean;
 	/** Ask for a reason (this label, at least 3 characters); resolves with it. */
 	reason?: string;
+	/** Ask for a date (this label, `value` proposed, none before `min`); resolves with it. */
+	date?: { label: string; value: string; min?: string };
 };
 
 type Pending = Ask & { resolve: (v: string | boolean) => void };
@@ -18,7 +20,7 @@ export const dialog = $state<{ current: Pending | null }>({ current: null });
  * fields of the last refusal: the latest lists them at its top (Modal.svelte), so no toast. */
 export const modals = $state<{ open: HTMLDialogElement[]; refused: number; fields: Record<string, string> }>({ open: [], refused: 0, fields: {} });
 
-/** Resolves `false` on cancel, the password or the reason when asked for, otherwise `true`. */
+/** Resolves `false` on cancel, the password, the reason or the date when asked for, otherwise `true`. */
 export function ask(opts: Ask): Promise<string | boolean> {
 	dialog.current?.resolve(false);
 	return new Promise((resolve) => (dialog.current = { ...opts, resolve }));

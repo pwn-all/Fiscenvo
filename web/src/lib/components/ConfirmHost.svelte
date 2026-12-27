@@ -5,11 +5,13 @@
 
 	let open = $state(false);
 	let password = $state('');
+	let day = $state('');
 	const cur = $derived(dialog.current);
 
 	$effect(() => {
 		if (cur) {
 			password = '';
+			day = cur.date?.value ?? '';
 			open = true;
 		}
 	});
@@ -24,6 +26,7 @@
 		e.preventDefault();
 		if (cur?.password && !password) return;
 		if (cur?.reason && password.trim().length < 3) return;
+		if (cur?.date) return finish(day); // the browser refuses an empty one, or one before `min`
 		finish(cur?.password ? password : cur?.reason ? password.trim() : true);
 	}
 </script>
@@ -43,6 +46,11 @@
 				<label for="confirm-reason">{cur.reason}</label>
 				<!-- svelte-ignore a11y_autofocus -->
 				<textarea id="confirm-reason" rows="3" maxlength="500" bind:value={password} autofocus required minlength="3"></textarea>
+			</div>
+		{:else if cur?.date}
+			<div class="field">
+				<label for="confirm-date">{cur.date.label}</label>
+				<input id="confirm-date" type="date" min={cur.date.min} bind:value={day} required />
 			</div>
 		{/if}
 		<div class="row end">

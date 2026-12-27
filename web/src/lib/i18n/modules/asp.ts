@@ -128,7 +128,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'asp.env.production': 'الإنتاج',
 	'asp.env.production_hint': 'الفواتير الإلكترونية الحقيقية: يتم تسليمها إلى عملائك وإبلاغها إلى هيئة الضرائب الإماراتية (FTA).',
 	'asp.env.sandbox': 'البيئة التجريبية',
-	'asp.env.sandbox_hint': 'بيئة الاختبار الخاصة بـ A-Cube: شبكة اختبار Peppol، ولا يصل أي شيء إلى هيئة التجارة الحرة (FTA).',
+	'asp.env.sandbox_hint': 'بيئة الاختبار الخاصة بـ A-Cube: شبكة اختبار Peppol، ولا يصل أي شيء إلى الهيئة الاتحادية للضرائب.',
 	'asp.sandbox_note': 'بيئة الاختبار (Sandbox): تُرسل المستندات إلى شبكة الاختبار فقط. قم بالتحويل إلى بيئة الإنتاج قبل إرسال الفواتير الإلكترونية الفعلية.',
 	'asp.acube.email': 'البريد الإلكتروني لحساب A-Cube',
 	'asp.acube.password': 'كلمة مرور A-Cube',

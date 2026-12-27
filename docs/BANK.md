@@ -541,7 +541,9 @@ shows in the account list (marked `archived`) and in the lines list when asked f
 leaves everything that adds to it: imports and bank feeds (`409 account_archived`; a feed sync skips it
 and keeps its checkpoint for when it is unarchived), automatic matching and rules, manual reconciliation
 of its lines (`409 account_archived`), the default lines list, the feed mapping picker and the import
-picker. Unarchiving brings it all back.
+picker. Unarchiving brings it all back. Lines left to reconcile keep blocking the close of the books
+([LEDGER.md](LEDGER.md#closing-a-period)): the screen says how many before it archives, and the close checklist names
+the archived accounts that hold them.
 
 A line dated in a filed VAT period cannot be matched, categorised, turned into an expense or reset
 (`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays

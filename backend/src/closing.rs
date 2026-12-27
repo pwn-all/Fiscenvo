@@ -121,13 +121,16 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
     .fetch_one(&mut *db)
     .await?;
     let in_period = |d: Option<Date>| d.is_some_and(|d| from <= d && d <= to);
-    let drafts = sqlx::query("SELECT id, data FROM invoices WHERE company_id = $1 AND deleted_at IS NULL AND kind <> 'self_billed' AND status = 'draft'")
+    let drafts = sqlx::query("SELECT id, kind, data FROM invoices WHERE company_id = $1 AND deleted_at IS NULL AND kind <> 'self_billed' AND status = 'draft'")
         .bind(c).fetch_all(&mut *db).await?;
-    let mut draft_count = 0;
+    let (mut draft_count, mut credit_notes) = (0, 0);
     for row in drafts {
         let doc: crate::invoices::InvoiceDoc =
             open_doc(&ctx.dek, "invoices", row.get("id"), row.get::<Vec<u8>, _>("data").as_slice())?;
-        draft_count += usize::from(in_period(v::parse_date(&doc.input.issue_date)));
+        if in_period(v::parse_date(&doc.input.issue_date)) {
+            draft_count += 1;
+            credit_notes += usize::from(row.get::<String, _>("kind") == "credit_note");
+        }
     }
     let pending = crate::expenses::pending_ids(&mut *db, ctx, from, to).await?.len();
     let payroll: i64 = sqlx::query_scalar(
@@ -139,9 +142,11 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
     .fetch_one(&mut *db)
     .await?;
     let base = format!("/c/{c}");
+    // The list shows one kind at a time: the invoices first, the credit notes once only they are left.
+    let kind = if draft_count > 0 && draft_count == credit_notes { "&kind=credit_note" } else { "" };
     Ok(vec![
         item("bank_unreconciled", unmatched as usize, true, format!("{base}/bank")),
-        item("draft_invoices", draft_count, true, format!("{base}/invoices?status=draft")),
+        item("draft_invoices", draft_count, true, format!("{base}/invoices?filter=draft&from={from}&to={to}{kind}")),
         item("purchases_pending_approval", pending, true, format!("{base}/approvals")),
         item("payroll_not_approved", payroll as usize, true, format!("{base}/payroll")),
     ])
@@ -151,6 +156,14 @@ async fn blocking(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Date, to:
 pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Value>> {
     let c = ctx.id;
     let mut list = blocking(&mut *st.db.acquire().await?, ctx, from, to).await?;
+    // The bank page leaves archived accounts out of its list: name those that hold some of the lines.
+    let archived = crate::bank::archived_unmatched(st, ctx, to).await?;
+    if let Some(bank) = list.iter_mut().find(|c| c["key"] == "bank_unreconciled" && !archived.is_empty()) {
+        bank["accounts"] = json!(archived.iter().map(|(_, name, _)| name).collect::<Vec<_>>());
+        if bank["count"] == json!(archived.iter().map(|(_, _, lines)| lines).sum::<usize>()) {
+            bank["href"] = json!(format!("/c/{c}/bank?account={}", archived[0].0));
+        }
+    }
     let deliveries = crate::orders::to_invoice(st, ctx).await?["count"].as_u64().unwrap_or(0) as usize;
     // Balances the books hold at the period's end on the accounts that should be clear.
     let books = Box::pin(ledger::Books::load_for_revaluation(st, ctx)).await?;

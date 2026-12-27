@@ -1,5 +1,6 @@
 // Types and helpers for quotes, recurring invoices, customer email and share links.
-import type { CompanyProfile, Invoice, InvoiceInput } from './types.ts';
+import type { CompanyProfile, Invoice, InvoiceInput, InvoiceSummary } from './types.ts';
+import { sumAmounts } from './calc.ts';
 
 /** Bilingual A4 and receipt printers follow the issued type (VAT Executive Regulation Arts. 59 and 60).
  * Drafts and offline receipts have no type yet. Apply the same category test as pint_ae::type_code. */
@@ -186,3 +187,16 @@ export const splitEmails = (s: string) =>
 		.split(/[,;\s]+/)
 		.map((x) => x.trim())
 		.filter(Boolean);
+
+/** The filters of the invoice list, also in its address (`?filter=`). */
+export const INVOICE_FILTERS = ['all', 'draft', 'unpaid', 'overdue', 'paid', 'einvoice_send', 'einvoice_late', 'einvoice_refused'] as const;
+
+/** Total and balance of listed documents, one row per currency. Self-billed invoices share their list with the credit
+ * notes against them, which count down. */
+export function listTotals(list: Pick<InvoiceSummary, 'kind' | 'credit_note' | 'currency' | 'total' | 'due'>[]) {
+	const sum = (rows: typeof list, k: 'total' | 'due') => sumAmounts(rows.map((i) => (i.kind === 'self_billed' && i.credit_note ? `-${i[k]}` : i[k])));
+	return [...new Set(list.map((i) => i.currency))].sort().map((currency) => {
+		const rows = list.filter((i) => i.currency === currency);
+		return { currency, total: sum(rows, 'total'), due: sum(rows, 'due') };
+	});
+}
