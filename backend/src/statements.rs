@@ -156,7 +156,7 @@ fn invoice_item(s: &Stored, as_of: Date, by_date: bool, buckets: &[u32]) -> Opti
         number: s.number.as_deref().unwrap_or_default(),
         date,
         booked: crate::ledger::booked_on(s).unwrap_or(date),
-        due: s.doc.input.due_date.as_deref().and_then(v::parse_date).filter(|_| !credit),
+        due: s.doc.due_on(open, as_of).filter(|_| !credit),
         currency: &s.doc.input.currency,
         fx: s.doc.fx(),
         total: if credit { -t.tax_inclusive } else { t.tax_inclusive },
@@ -416,9 +416,11 @@ fn kind_label(kind: &str) -> &'static str {
         "invoice" => "Invoice / الفاتورة",
         "credit_note" => "Credit note / إشعار دائن",
         "payment" => "Payment / الدفع",
+        "cheque" => "Cheque received / شيك مستلم",
+        "cheque_returned" => "Cheque returned unpaid / شيك مرتجع",
         "refund" => "Refund / استرداد الأموال",
         "write_off" => "Written off / تم شطبها",
-        "retention" => "Retention / الاحتفاظ",
+        "retention" => "Retention / المبالغ المحتجزة",
         "bill" => "Bill / فاتورة",
         "advance" => "Advance / دفعة مقدمة",
         _ => "",
@@ -434,7 +436,7 @@ pub fn bucket_labels(buckets: &[u32]) -> Vec<String> {
         low = b + 1;
     }
     let last = buckets.last().copied().unwrap_or(0);
-    out.push(format!("Over {last} days / خلال {last} يومًا"));
+    out.push(format!("Over {last} days / أكثر من {last} يومًا"));
     out
 }
 
@@ -465,7 +467,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                     "Due / مستحق",
                     "Days late / أيام التأخير",
                     "Total / الإجمالي",
-                    "Open / فتح",
+                    "Open / المبلغ المفتوح",
                 ];
                 let mut sh = Sheet {
                     title: format!("Open items / البنود المفتوحة · {}", a.currency),
@@ -823,7 +825,7 @@ pub fn aging_sheets(r: &Value, payables: bool) -> Vec<Sheet> {
         "Due / مستحق",
         "Days / الأيام",
         "Currency / العملة",
-        "Open / فتح",
+        "Open / المبلغ المفتوح",
         "AED / درهم إماراتي",
     ];
     let mut detail = Sheet {
@@ -1533,7 +1535,58 @@ mod tests {
         assert_eq!(bucket(15, &[15, 45]), 1);
         assert_eq!(bucket(16, &[15, 45]), 2);
         assert_eq!(bucket(46, &[15, 45]), 3);
-        assert_eq!(bucket_labels(&[15, 45]).len(), 4);
+        let labels = bucket_labels(&[15, 45]);
+        assert_eq!((labels.len(), labels[3].as_str()), (4, "Over 45 days / أكثر من 45 يومًا"));
+    }
+
+    #[test]
+    fn every_line_of_a_statement_says_what_it_is() {
+        // The kinds of `portal::statement` and `supplier_entries`.
+        for kind in [
+            "invoice",
+            "credit_note",
+            "payment",
+            "cheque",
+            "cheque_returned",
+            "refund",
+            "write_off",
+            "retention",
+            "bill",
+            "advance",
+        ] {
+            assert!(!kind_label(kind).is_empty(), "{kind}");
+        }
+    }
+
+    /// 105,000 due on 9 February 2026 less 10,000 of retention, paid on 5 February: the retention is due when released.
+    #[test]
+    fn released_retention_is_due_from_its_release() {
+        let mut inv =
+            doc("invoice", "INV-1", "2026-01-10", Some("2026-02-09"), "100000", vec![("2026-02-05", "95000", false)]);
+        inv.doc.input.retention =
+            Some(crate::invoices::Retention { percent: d("10"), vat: "upfront".into(), ..Default::default() });
+        assert!(invoice_item(&inv, date!(2026 - 12 - 31), false, &BUCKETS).is_none(), "held: not asked for");
+        let release = |date: &str, amount: &str| crate::invoices::RetentionEvent {
+            date: date.into(),
+            amount: d(amount),
+            kind: "release".into(),
+            ..Default::default()
+        };
+        inv.doc.retention_events.push(release("2027-01-10", "10000"));
+        let item = |s: &Stored, on: Date| invoice_item(s, on, false, &BUCKETS).unwrap();
+        let on = item(&inv, date!(2027 - 01 - 10));
+        assert_eq!((on.open, on.days, on.bucket, on.due_date.as_deref()), (d("10000.00"), 0, 0, Some("2027-01-10")));
+        assert_eq!(item(&inv, date!(2027 - 02 - 10)).days, 31);
+        let late = |s: &Stored, on: Date| s.overdue(&s.doc.totals(), on);
+        assert_eq!([date!(2027 - 01 - 10), date!(2027 - 01 - 11)].map(|on| late(&inv, on)), [false, true]);
+        // In two halves: a payment of 5,000 settles the older one, and the other counts from its own day.
+        inv.doc.retention_events = vec![release("2027-01-10", "5000"), release("2027-06-10", "5000")];
+        assert_eq!(item(&inv, date!(2027 - 06 - 10)).days, 151, "the older half is still open");
+        inv.doc.payments.push(Payment { date: "2027-03-01".into(), amount: d("5000"), ..Default::default() });
+        assert_eq!((item(&inv, date!(2027 - 06 - 10)).open, item(&inv, date!(2027 - 06 - 10)).days), (d("5000.00"), 0));
+        // While part of the invoice itself is unpaid, it is late since the invoice's own due date.
+        inv.doc.payments.clear();
+        assert_eq!(item(&inv, date!(2027 - 06 - 10)).due_date.as_deref(), Some("2026-02-09"));
     }
 
     /// Open items add up to the closing balance; credit applied counts on both documents; payments after the day do

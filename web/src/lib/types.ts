@@ -281,6 +281,8 @@ export type Adjustment = {
 	tax_category: TaxCategory;
 	exemption_code?: string;
 	on_behalf?: boolean;
+	/** The percentage is of the lines before the retention left off them (set by the server). */
+	before_retention?: boolean;
 };
 /** An earlier invoice a document names (IBG-03). */
 export type InvoiceRef = { invoice_id?: string; number?: string; issue_date?: string };

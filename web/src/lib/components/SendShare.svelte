@@ -150,9 +150,9 @@
 		const tab = blankTab();
 		busy = 'wa';
 		try {
-			type Wa = { url: string; phone: string | null; number: string; company: string; currency: string; amount: string | null; date: string | null; pay_url: string | null };
+			type Wa = { kind: string; url: string; phone: string | null; number: string; company: string; currency: string; amount: string | null; date: string | null; pay_url: string | null };
 			const r = await post<Wa>(`${base}/whatsapp`);
-			const text = whatsappText({ kind, company: r.company, number: r.number, currency: r.currency, amount: r.amount, date: r.date ? date(r.date) : null, url: r.url, pay_url: r.pay_url });
+			const text = whatsappText({ kind: r.kind === 'credit_note' ? 'credit-note' : kind, company: r.company, number: r.number, currency: r.currency, amount: r.amount, date: r.date ? date(r.date) : null, url: r.url, pay_url: r.pay_url });
 			if ((await openWhatsapp(tab, r.phone, text)) === 'copied') toast(t('rcv.wa_copied'));
 			await load();
 		} catch (e) {

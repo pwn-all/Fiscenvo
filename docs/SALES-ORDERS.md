@@ -181,7 +181,9 @@ as delivered).
   certified, this certificate).
 - **Advance recovery.** With `advance_recovery` on the order (a percent), each invoice deducts that share of its
   net from the order's deposits instead of all that is left of them: a 10% advance recovered 10% a certificate is
-  30,000 of a 300,000 certificate. Without it, each invoice deducts all that is left of the deposits.
+  30,000 of a 300,000 certificate. Without it, each invoice deducts all that is left of the deposits. Either way at
+  most what the invoice asks for now, its net less the retention withheld in each VAT category: with 10% retention a
+  certificate of 40,000 deducts 36,000 of an advance, and the next one goes on with the rest.
 - **Variations.** An approved variation adds lines to a confirmed order (`POST /sales-orders/:id/variation`): the
   order's own lines, deliveries and invoices stay; the contract value grows and later certificates bill the new
   lines.
@@ -204,8 +206,12 @@ defects-liability period ends) and the VAT treatment:
   It waits in **1105 Retention receivable** (Dr 1100 for the rest, Dr 1105 for the retention / Cr 4000, Cr 2100),
   is not in the invoice's *due* (reminders, statements, payment links ask for the rest) and is stated in the
   e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date
-  (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice).
-- **`on_release`**: the tax invoice deducts retention separately for each tax category and exemption
+  (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice). Payments settle the invoice itself first, then its
+  releases, oldest first: once only released retention is open, the invoice is late (ageing, statements, reminders,
+  *overdue*, cash flow forecast) from the oldest release not settled, never from its original due date.
+- **`on_release`** (a percentage discount on the document is of the work before retention: 5% of 100,000 with 10,000
+  left off is 5,000; documents issued by versions that took it after the retention keep their figures): the tax invoice
+  deducts retention separately for each tax category and exemption
   reason. It rounds cumulative shares to keep the total exact, so VAT is on the rest. The work certified is earned all
   the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
   **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its

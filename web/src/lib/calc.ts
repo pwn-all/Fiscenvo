@@ -175,13 +175,14 @@ export function computeTotals(
 	}
 
 	// Discounts and charges on the whole document change their category's taxable amount before its VAT is rounded
-	// (`calc::compute_doc` on the server): an amount, or a percentage of that category's lines.
-	const linesOf = (cat: TaxCategory) =>
-		lines.reduce((sum, l, i) => (l.tax_category === cat ? sum + (parseDec(lineOut[i]!.net) ?? ZERO).v : sum), 0n);
+	// (`calc::compute_doc` on the server): an amount, or a percentage of that category's lines, before the retention left
+	// off them.
+	const linesOf = (cat: TaxCategory, beforeRetention?: boolean) =>
+		lines.reduce((sum, l, i) => (l.tax_category === cat && !(beforeRetention && l.retention) ? sum + (parseDec(lineOut[i]!.net) ?? ZERO).v : sum), 0n);
 	let allowances = 0n;
 	let charges = 0n;
 	const adjOut = adjustments.map((a) => {
-		const base = a.amount ? null : linesOf(a.tax_category);
+		const base = a.amount ? null : linesOf(a.tax_category, a.before_retention);
 		const amount = a.amount
 			? round2(parseDec(a.amount) ?? ZERO)
 			: round2({ v: (base ?? 0n) * (parseDec(a.percent) ?? ZERO).v, s: 2 + (parseDec(a.percent) ?? ZERO).s + 2 });

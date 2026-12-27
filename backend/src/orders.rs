@@ -1409,7 +1409,8 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
     delivery.date = day.map(|d| d.to_string()).or(delivery.date);
     let delivery = Some(delivery).filter(|d| *d != invoices::Delivery::default());
     let certificate = wanted.is_some().then(|| certificate(o, &book.invoices, &lines, None));
-    let lines = with_deductions(&book.invoices, o, lines);
+    let retention = retention_for(o, &book.invoices, None);
+    let lines = with_deductions(&book.invoices, o, lines, retention.as_ref());
     let input = InvoiceInput {
         issue_date: today.to_string(),
         due_date: None,
@@ -1418,7 +1419,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
         deposit: false,
         lines,
         delivery,
-        retention: retention_for(o, &book.invoices, None),
+        retention,
         advance_recovery: None,
         certificate,
         // The order's sales fields, as a quote's carry to its invoice.
@@ -1432,15 +1433,23 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
     Ok(inv)
 }
 
-/// The lines plus what is left of the order's deposits, deducted up to the net they bill in each category, or up to
-/// the order's advance recovery share of it (B151: a 10% advance recovered 10% a certificate).
-fn with_deductions(docs: &[Stored], o: &Order, mut lines: Vec<Line>) -> Vec<Line> {
+/// The lines plus what is left of the order's deposits, deducted up to what they ask for now in each category (their net
+/// less the `retention` withheld of it), or up to the order's advance recovery share of their net (B151: a 10% advance
+/// recovered 10% a certificate).
+fn with_deductions(docs: &[Stored], o: &Order, mut lines: Vec<Line>, retention: Option<&Retention>) -> Vec<Line> {
     let left = deposits_left(docs, None);
     let share = |n: Decimal| o.doc.input.advance_recovery.map_or(n, |p| round2(n * p / Decimal::ONE_HUNDRED));
+    let mut held: BTreeMap<String, Decimal> = BTreeMap::new();
+    for l in retention.map(|r| invoices::retention_lines(&lines, r)).unwrap_or_default() {
+        *held.entry(l.tax_category).or_default() += l.unit_price;
+    }
     let mut room: BTreeMap<String, Decimal> = calc::compute(&lines, &[], Decimal::ONE)
         .breakdown
         .into_iter()
-        .map(|b| (b.category, share(b.taxable)))
+        .map(|b| {
+            let payable = b.taxable - held.get(&b.category).copied().unwrap_or_default();
+            (b.category, share(b.taxable).min(payable))
+        })
         .collect();
     let mut deps: Vec<&Stored> =
         docs.iter().filter(|s| left.contains_key(&s.id) && s.doc.input.sales_order_id == Some(o.id)).collect();
@@ -1763,18 +1772,18 @@ struct StatusIn {
     credit_override_reason: Option<String>,
 }
 
+/// What the order still holds that no invoice bills. An advance credited is asked for again; work or goods credited are
+/// not: the order bills them once.
 fn unbilled_aed(o: &Order, docs: &[Stored]) -> Decimal {
-    let billed: Decimal =
-        docs.iter()
-            .filter(|s| s.issued() && s.doc.input.sales_order_id == Some(o.id))
-            .map(|s| {
-                if s.kind == "credit_note" {
-                    -s.doc.totals().tax_inclusive_aed
-                } else {
-                    s.doc.totals().tax_inclusive_aed
-                }
-            })
-            .sum();
+    let billed: Decimal = docs
+        .iter()
+        .filter(|s| s.issued() && s.doc.input.sales_order_id == Some(o.id))
+        .map(|s| match (s.kind.as_str(), s.doc.input.deposit) {
+            ("credit_note", true) => -s.doc.totals().tax_inclusive_aed,
+            ("credit_note", false) => Decimal::ZERO,
+            _ => s.doc.totals().tax_inclusive_aed,
+        })
+        .sum();
     (o.totals().tax_inclusive_aed - billed).max(Decimal::ZERO)
 }
 
@@ -2937,6 +2946,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
             xml: None,
             print: order_print(o, seller.clone(), buyer, fields),
             seller,
+            credit: false,
         });
     }
     let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
@@ -2944,9 +2954,6 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
         return Err(AppError::conflict("not_delivered", "Deliver the goods before sending or sharing the note"));
     }
     let mut json = crate::sales::for_customer(note_doc_json(n, &b, invoices::today()));
-    for k in ["delivered_by", "invoiced", "deadline", "overdue"] {
-        json.as_object_mut().expect("object").remove(k);
-    }
     let fields = printed(st, ctx, "delivery", &n.doc.custom_fields).await?;
     json["printed"] = json!(fields);
     if let Some(p) = json.get_mut("proof").and_then(Value::as_object_mut) {
@@ -2967,6 +2974,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
         xml: None,
         print: note_print(n, &b, seller.clone(), location, fields),
         seller,
+        credit: false,
     })
 }
 

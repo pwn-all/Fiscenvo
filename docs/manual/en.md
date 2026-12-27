@@ -941,6 +941,9 @@ Fiscenvo takes the original number, date and previous value from the invoice. Fo
 issued elsewhere, enter its value in AED after earlier credits, excluding VAT. The printed note shows
 the previous value, the corrected value, the difference and the VAT on that difference.
 
+When you credit an invoice in parts, the last credit note takes exactly the VAT that is left, so its VAT can differ
+from 5% by a fils or two and the invoice ends at zero.
+
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
 and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the
@@ -1162,15 +1165,16 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
 1. On the order (or the quote), tick **Retention**: the percent the customer holds back, an optional cap, the release
    schedule (for example 50% at completion, 50% when the defects-liability period ends) and how VAT is charged:
    **Charged now on the whole amount**, or **Invoiced with VAT when released**. **Advance recovery %** deducts that
-   share of each invoice from the advance.
+   share of each invoice from the advance; left empty, an invoice deducts as much of the advance as it asks for after
+   the retention.
 2. Confirm the order. **Bill progress** asks how far each line is (cumulative percent) and drafts the invoice for
    what is new since the last certificate, less the advance recovered and the retention. Fill in only the lines
    that changed. Check the preview, which rounds the ordered quantity to four decimal places. The invoice prints a
    progress certificate block (contract value, certified to date, previously certified, this certificate).
 3. **Add variation** adds an approved variation's lines to the confirmed order.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
-   VAT due (no VAT again); for retention invoiced when released, **Invoice the release** drafts its tax invoice with
-   VAT. **Write off** books what will never be paid as a bad debt.
+   VAT due from that day (no VAT again); for retention invoiced when released, **Invoice the release** drafts its tax
+   invoice with VAT. **Write off** books what will never be paid as a bad debt.
 
 Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work
 (Decree-Law Art. 26). **Retention report** (on the order and the invoice) lists what is held by age, and the dashboard

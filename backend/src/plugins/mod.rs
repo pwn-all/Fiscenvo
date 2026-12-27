@@ -1068,7 +1068,7 @@ pub async fn payment_create(
     // The due date, today (UAE) and the time: providers want an absolute link expiry, and plugins have no clock.
     let mut input = json!({ "invoice_id": inv.id, "number": inv.number, "amount": due.to_string(), "currency": currency,
                             "description": format!("Invoice {}", inv.number.clone().unwrap_or_default()), "buyer": buyer,
-                            "due_date": inv.doc.input.due_date, "today": crate::invoices::today().to_string(),
+                            "due_date": inv.doc.due_on(due, time::Date::MAX).map(|d| d.to_string()), "today": crate::invoices::today().to_string(),
                             "now": rfc3339(OffsetDateTime::now_utc()) });
     let trigger = match &session {
         Some(s) => {

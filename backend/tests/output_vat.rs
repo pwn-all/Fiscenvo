@@ -780,6 +780,61 @@ async fn a_sale_cannot_be_credited_twice() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
 }
 
+/// VAT is rounded per document, so two halves of a sale can round to a fils more or less than its VAT: the note that
+/// returns the rest carries the VAT that is left, and nothing stays open on the invoice.
+#[tokio::test]
+async fn a_sale_returned_in_parts_is_credited_to_the_last_fils() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    // Two units; 5% of 21.00 is 1.05, of 50.10 2.51 (2.505), of USD 20.00 1.00.
+    for (currency, price, vat) in
+        [("AED", "10.50", ["0.53", "0.52"]), ("AED", "25.05", ["1.25", "1.26"]), ("USD", "10.00", ["0.50", "0.50"])]
+    {
+        let mut two = line("Lamp", "G", price, "S");
+        two["quantity"] = json!("2");
+        let mut body = invoice(&buyer, "2026-01-10", json!([two]));
+        body["currency"] = json!(currency);
+        if currency == "USD" {
+            body["exchange_rate"] = json!("3.6725");
+        }
+        let sale = id(&issued(&mut b, &base, body).await);
+        for vat in vat {
+            let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+            let path = format!("{base}/invoices/{}", id(&note));
+            note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+            note["lines"][0]["quantity"] = json!("1");
+            b.ok("PUT", &path, Some(note)).await;
+            let note = b.ok("POST", &format!("{path}/issue"), None).await;
+            assert_eq!(note["totals"]["tax_total"], vat, "{currency} {price}: {}", note["totals"]);
+            assert_eq!(note["totals"]["breakdown"][0]["tax"], vat);
+            let xml = b.call("GET", &format!("{path}/xml"), None).await.1;
+            assert!(xml.as_str().unwrap().contains(&format!("currencyID=\"{currency}\">{vat}</cbc:TaxAmount>")));
+        }
+        let sale = b.ok("GET", &format!("{base}/invoices/{sale}"), None).await;
+        assert_eq!(sale["totals"]["due"], "0.00", "{currency} {price}");
+    }
+}
+
+/// 5% off work of 100,000 with 10% retention invoiced when released: 5,000 of the work, so 85,000 is taxed now, and the
+/// credit note of the invoice takes back the same.
+#[tokio::test]
+async fn a_discount_is_of_the_work_not_of_what_retention_leaves() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Fit-out", "S", "100000", "S")]));
+    body["retention"] = json!({ "percent": "10", "vat": "on_release" });
+    body["adjustments"] =
+        json!([{ "charge": false, "percent": "5", "reason": "Agreed discount", "tax_category": "S" }]);
+    let sale = issued(&mut b, &base, body).await;
+    let t = &sale["totals"];
+    assert_eq!(
+        [&t["allowance_total"], &t["tax_exclusive"], &t["tax_total"], &t["tax_inclusive"]],
+        ["5000.00", "85000.00", "4250.00", "89250.00"]
+    );
+    let note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+    assert_eq!(note["totals"]["tax_inclusive"], "89250.00", "{}", note["totals"]);
+}
+
 #[tokio::test]
 async fn cheap_return_cannot_put_more_units_back_than_were_sold() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };

@@ -251,6 +251,10 @@ test('document discounts and charges change their category before its VAT (calc:
 	assert.equal(t.tax_inclusive, '1007.50');
 	assert.deepEqual(t.adjustments, [{ amount: '50.00', base: '1000.00' }, { amount: '10.00', base: null }]);
 	assert.deepEqual(t.breakdown.map((b) => [b.category, b.taxable, b.tax]), [['S', '950.00', '47.50'], ['O', '10.00', '0.00']]);
+	// 10% off work of 1,000 with 100 of retention left off is 100, not 10% of the 900 billed now.
+	const retained = [line({ quantity: '1', unit_price: '1000' }), line({ quantity: '-1', unit_price: '100', retention: true })];
+	const off = computeTotals(retained, [], undefined, 'AED', [{ charge: false, percent: '10', tax_category: 'S', before_retention: true }]);
+	assert.deepEqual([off.allowance_total, off.adjustments?.[0]?.base, off.tax_exclusive, off.tax_total], ['100.00', '1000.00', '800.00', '40.00']);
 	// 10% of 100.01 (3 × 33.335) is 10.00: 90.01 taxed 4.50, as the server rounds it.
 	const edge = computeTotals([line({ quantity: '3', unit_price: '33.335' })], [], undefined, 'AED', [{ charge: false, percent: '10', tax_category: 'S' }]);
 	assert.deepEqual([edge.tax_exclusive, edge.tax_total], ['90.01', '4.50']);
@@ -2425,6 +2429,9 @@ test('WhatsApp: the wa.me link carries the +971 number, the share link and one a
 	assert.equal(whatsappUrl('0501234567', text), null, 'a local number is no E.164 number: share or copy instead');
 	assert.equal(whatsappUrl(null, text), null);
 	assert.ok(!whatsappText({ kind: 'delivery-note', company: 'F', number: 'DN-1', url: 'u' }).match(/\d+\.\d\d/), 'a delivery note has no price');
+	const credit = whatsappText({ kind: 'credit-note', company: 'F', number: 'CN-3', currency: 'AED', amount: '1050', url: 'u' });
+	assert.ok(credit.includes('credit note CN-3, AED 1,050.00 credited') && credit.includes('الإشعار الدائن CN-3'), credit);
+	assert.ok(!/\bdue\b|invoice|مستحقة|الفاتورة/.test(credit), 'a credit note asks for nothing');
 	assert.equal(groupedAmount('-1234567.8'), '-1,234,567.80');
 });
 

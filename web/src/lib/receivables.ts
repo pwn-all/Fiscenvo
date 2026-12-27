@@ -70,11 +70,11 @@ export function whatsappUrl(phone: string | null | undefined, text: string): str
 }
 
 export type WhatsappDoc = {
-	kind: 'invoice' | 'quote' | 'sales-order' | 'delivery-note' | 'portal';
+	kind: 'invoice' | 'credit-note' | 'quote' | 'sales-order' | 'delivery-note' | 'portal';
 	company: string;
 	number?: string;
 	currency?: string;
-	/** What is still due on an invoice, else the total; none on a delivery note or the portal. */
+	/** What is still due on an invoice, what a credit note credits, else the total; none on a delivery note or the portal. */
 	amount?: string | null;
 	date?: string | null;
 	url: string;
@@ -87,6 +87,7 @@ export function whatsappText(d: WhatsappDoc): string {
 	const [n, c, date] = [d.number ?? '', d.company, d.date ?? ''];
 	const en: Record<WhatsappDoc['kind'], string> = {
 		invoice: `${c}: invoice ${n}, ${amount} due${date ? ` by ${date}` : ''}.`,
+		'credit-note': `${c}: credit note ${n}, ${amount} credited to your account.`,
 		quote: `${c}: quotation ${n}, ${amount}${date ? `, valid until ${date}` : ''}.`,
 		'sales-order': `${c}: sales order ${n}, ${amount}.`,
 		'delivery-note': `${c}: delivery note ${n}.`,
@@ -94,6 +95,7 @@ export function whatsappText(d: WhatsappDoc): string {
 	};
 	const ar: Record<WhatsappDoc['kind'], string> = {
 		invoice: `${c}: الفاتورة ${n}، ${amount} مستحقة${date ? ` بحلول ${date}` : ''}.`,
+		'credit-note': `${c}: الإشعار الدائن ${n}، ${amount} مقيَّدة لصالحكم في حسابكم.`,
 		quote: `${c}: عرض السعر ${n}، ${amount}${date ? `، صالح حتى ${date}` : ''}.`,
 		'sales-order': `${c}: أمر البيع ${n}، ${amount}.`,
 		'delivery-note': `${c}: إشعار التسليم ${n}.`,
