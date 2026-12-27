@@ -227,7 +227,9 @@ before joining or after leaving are left out.
 | paid / half-pay / unpaid leave days | Calendar days of approved leave by pay |
 | over_daily_cap | Days with more than 2 hours of overtime (Art. 19(1); allowed only to prevent serious loss, Executive Regulation Art. 15(3)) |
 
-- **Approval.** A manager approves a month once it has ended (`409 period_open` before), and once no
+- **Approval.** A manager approves a month once it has ended (`409 period_open` before), or, for someone who leaves in it,
+  once their last working day (the employee's end date) has: the final pay is due within 14 days of it (Decree-Law 33/2021
+  Art. 53). If they stay on after all, reopen the month: it holds the days to the end date it was approved with. And once no
   edit request, pending leave or open shift is left in it (`409 unresolved`).
   - The approval stores the month's figures: they no longer change.
   - Shifts, leave and calendar changes in that month are refused (`409 timesheet_approved`) until it is
@@ -287,9 +289,13 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   month ends) is priced at the pay of that month's approved run, or the line's where no run paid it here. Its unpaid days
   and half-pay days were already paid in full then, so they come back as an amount (`overpaid`: the month's fixed pay ×
   days / that month's days, less the days its run already left unpaid), not as unpaid days of the run's own month; they are
-  still no gratuity service. Overpaid wages come back within 20% of the wage (Art. 25(1)(b)): `unrecovered` shows the rest,
+  still no gratuity service. Overpaid wages come back within 20% of the wage (Art. 25(1)(b)) and, with the pension share and
+  the other deductions, half of it (Art. 25(2)): `unrecovered` shows the rest,
   to be deducted as overpaid wages in later runs. May's 5 unpaid days on 10,000, added to June after a raise to 12,000:
   10,000 × 5 / 31 = 1,612.90.
+- **Figures that changed are reviewed again.** When the earlier month's run is approved at another pay, or the overtime
+  rates change, after a timesheet was added, the run is not approved (`409 attendance_changed`) until **Update** takes the
+  new figures.
 - **A leaver's timesheets** no run took are taken by the [final settlement](PAYROLL.md#final-settlement).
 - **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again
   replaces them instead of adding twice, and **Take out** reverses them exactly.

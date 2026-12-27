@@ -225,7 +225,7 @@ impl Held {
     /// The change to 2300. Both the ledger and the as-of report use the same approved service history.
     pub fn accrue(&mut self, l: &RunLine, employee: Option<&super::Employee>, month_end: Date) -> Decimal {
         let g = self.gratuities.entry(l.employee_id).or_default();
-        g.unpaid += super::not_service(l);
+        g.unpaid += super::not_service(l, Date::MAX);
         g.insured |= super::covered(l);
         if let Some(terms) = l.savings() {
             g.scheme = Some(terms);

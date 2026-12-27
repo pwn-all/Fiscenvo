@@ -278,9 +278,9 @@ impl Pension {
     }
 }
 
-/// GPSSA contribution salaries a run for `month` keeps from an earlier month: January's pay counts for the whole calendar
-/// year, the pay of the month of joining for who joined later in it (Decree-Law 57/2023 Art. 10(2); Law 7/1999
-/// Art. 10). A salary typed on the employee is not looked up: it is how a raise backdated to January is entered.
+/// GPSSA contribution salaries a run for `month` counts: January's pay holds for the whole calendar year, the pay of the
+/// month of joining for who joined later in it (Decree-Law 57/2023 Art. 10(2); Law 7/1999 Art. 10). A salary typed on
+/// the employee is not looked up: it is how a raise backdated to January is entered.
 pub(super) async fn bases(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -289,24 +289,47 @@ pub(super) async fn bases(
     month: Date,
 ) -> AppResult<HashMap<Uuid, Decimal>> {
     let january = Date::from_calendar_date(month.year(), Month::January, 1).expect("a date");
+    let this = month_bounds(month).0;
     let mut out = HashMap::new();
     for e in employees {
         let Some(p) = e.data.pension.as_ref().filter(|p| p.scheme == "gpssa" && p.salary.is_none()) else { continue };
         let Some(joined) = v::parse_date(&e.data.joining_date) else { continue };
         let (first, last) = month_bounds(joined.max(january));
-        if first >= month_bounds(month).0 {
+        if first > this {
+            continue;
+        }
+        let approved = super::paid_line(runs, e.id, first);
+        // What the fund was told that month, under the same law.
+        let told =
+            approved.and_then(|l| l.pension.as_ref()).filter(|c| p.rates().is_some_and(|r| r.scheme == c.scheme));
+        if let Some(c) = told {
+            out.insert(e.id, c.salary);
+            continue;
+        }
+        // The month's own draft keeps the pay it was made with; one being made has the pay as it is now.
+        let drafted = || {
+            let month = runs.iter().filter(|r| first == this && r.kind == "regular" && r.month == first);
+            month.flat_map(|r| &r.data.lines).find(|l| l.employee_id == e.id)
+        };
+        // A register's line holds what it paid, not the pay in the contract.
+        let line = approved.or_else(drafted).filter(|l| l.paid_fixed.is_none());
+        if first == this && line.is_none() {
+            continue;
+        }
+        if let Some((l, [housing, transport, other_allowances])) = line.and_then(|l| Some((l, l.allowances?))) {
+            let pay = EmployeeData { basic: l.basic, housing, transport, other_allowances, ..Default::default() };
+            out.insert(e.id, p.base(&pay));
             continue;
         }
         let saved = crate::revisions::versions(st, ctx, "employees", e.id).await?;
-        // A register's line holds what it paid, not the pay in the contract.
-        let line = super::paid_line(runs, e.id, first).filter(|l| l.paid_fixed.is_none());
         out.insert(e.id, p.base(base_pay(&saved, &e.data, line, last)));
     }
     Ok(out)
 }
 
-/// The version of an employee whose pay was in force in the month ending on `last`: the one its approved line was made
-/// from, else the one saved at its end, or first since when the employee was added here later.
+/// The version of an employee whose pay was in force in the month ending on `last`: the one saved at its end, or first
+/// since when the employee was added here later. Where the month's line was made from another pay (a raise saved ahead,
+/// a run made late), the nearest version it was made from, the earlier ones first.
 fn base_pay<'a>(
     saved: &'a [(OffsetDateTime, EmployeeData)],
     now: &'a EmployeeData,
@@ -314,11 +337,12 @@ fn base_pay<'a>(
     last: Date,
 ) -> &'a EmployeeData {
     let end = last.next_day().expect("a day").midnight().assume_offset(offset!(+4));
-    let versions = || saved.iter().map(|(until, d)| (Some(*until), d)).chain([(None, now)]);
-    line.and_then(|l| versions().find(|(_, d)| d.basic == l.basic && d.fixed() == l.fixed))
-        // People adds employees before their pay is set.
-        .or_else(|| versions().find(|(until, d)| until.is_none_or(|u| u > end) && !d.basic.is_zero()))
-        .map_or(now, |(_, d)| d)
+    let versions: Vec<_> = saved.iter().map(|(until, d)| (Some(*until), d)).chain([(None, now)]).collect();
+    // People adds employees before their pay is set.
+    let in_force = versions.iter().position(|(until, d)| until.is_none_or(|u| u > end) && !d.basic.is_zero());
+    let at = in_force.unwrap_or(versions.len() - 1);
+    let made = |i: &usize| line.is_some_and(|l| versions[*i].1.basic == l.basic && versions[*i].1.fixed() == l.fixed);
+    versions[(0..=at).rev().chain(at + 1..versions.len()).find(made).unwrap_or(at)].1
 }
 
 #[cfg(test)]
@@ -447,6 +471,18 @@ mod tests {
         let late = [(datetime!(2026-06-03 09:00 +4), pay("0")), (datetime!(2026-09-01 09:00 +4), pay("12000"))];
         assert_eq!(base_pay(&late, &now, None, last).basic, d("12000"));
         assert_eq!(base_pay(&[], &now, None, last).basic, d("17000"));
+        // Pay moved between allowances, the total kept, before January: the version in force counts, not the first alike.
+        let split = |housing: &str, transport: &str| EmployeeData {
+            housing: d(housing),
+            transport: d(transport),
+            ..pay("10000")
+        };
+        let moved = [
+            (datetime!(2025-12-31 09:00 +4), split("2000", "0")),
+            (datetime!(2026-02-01 09:00 +4), split("1000", "1000")),
+        ];
+        let line = RunLine { basic: d("10000"), fixed: d("12000"), ..Default::default() };
+        assert_eq!(base_pay(&moved, &now, Some(&line), last).housing, d("1000"));
     }
 
     #[test]

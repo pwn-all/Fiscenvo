@@ -185,6 +185,15 @@ async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Settings, 
 
 /// The settings for a change, read under the company row's lock (two admins never overwrite each other);
 /// `version` (when given) must still be the stored one.
+/// The settings with the probation end of the People profile where none is set here, as pay and balances count it.
+async fn effective_settings(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Settings> {
+    let mut settings = load_settings(st, ctx).await?.0;
+    for (id, end) in crate::people::probation_ends(st, ctx, employee).await? {
+        settings.people.entry(id).or_default().probation_end.get_or_insert(end);
+    }
+    Ok(settings)
+}
+
 async fn settings_for_update(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -712,12 +721,8 @@ impl Book {
     async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>, first: Date) -> AppResult<Self> {
         let (from, to) = month_bounds(first);
         let (shifts, deleted_shifts) = load_shifts(st, ctx, employee, from, to).await?;
-        let mut settings = load_settings(st, ctx).await?.0;
-        for (id, end) in crate::people::probation_ends(st, ctx, employee).await? {
-            settings.people.entry(id).or_default().probation_end.get_or_insert(end);
-        }
         Ok(Self {
-            settings,
+            settings: effective_settings(st, ctx, employee).await?,
             shifts,
             deleted_shifts,
             leaves: load_leave(st, ctx, employee).await?,
@@ -1499,7 +1504,7 @@ async fn get_holidays(ctx: CompanyCtx, Query(q): Query<YearQuery>) -> AppResult<
 async fn team_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let now = now();
     let today = now.date();
-    let (s, _) = load_settings(st, ctx).await?;
+    let s = effective_settings(st, ctx, None).await?;
     let open = load_flagged(st, ctx, None, false).await?;
     let (shifts, _) = load_shifts(st, ctx, None, today, today).await?;
     let leaves = load_leave(st, ctx, None).await?;
@@ -1845,6 +1850,12 @@ async fn month_rows(st: &AppState, ctx: &CompanyCtx, first: Date) -> AppResult<V
         .collect())
 }
 
+/// The day an employee's month ends: its last day, or the last working day of who leaves in it.
+fn closes(e: &Employee, first: Date) -> Date {
+    let (from, to) = month_bounds(first);
+    e.data.active_in(from, to).map_or(to, |(_, last)| last)
+}
+
 async fn get_timesheets(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1857,7 +1868,8 @@ async fn get_timesheets(
         .iter()
         .map(|(e, m)| {
             json!({ "employee_id": e.id, "name": e.data.name, "department": e.data.department, "totals": m.totals,
-                    "status": if m.approved.is_some() { "approved" } else { "open" } })
+                    "status": if m.approved.is_some() { "approved" } else { "open" },
+                    "closed": closes(e, first) < now().date() })
         })
         .collect();
     Ok(Json(json!({ "month": month_key(first), "closed": month_bounds(first).1 < now().date(), "employees": rows })))
@@ -1882,7 +1894,7 @@ async fn get_timesheet(
         .collect();
     Ok(Json(json!({
         "employee": { "id": e.id, "name": e.data.name, "department": e.data.department },
-        "month": month_key(first), "closed": to < book.now.date(), "sheet": book.month(&e, first).to_json(),
+        "month": month_key(first), "closed": closes(&e, first) < book.now.date(), "sheet": book.month(&e, first).to_json(),
         "shifts": book.shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(), "leave": leave,
         "deleted_shifts": book.deleted_shifts.iter().map(|x| x.to_json(book.now)).collect::<Vec<_>>(),
         "balances": book.balances(&e, to.min(book.now.date())),
@@ -1912,7 +1924,9 @@ struct MonthIn {
     month: String,
 }
 
-/// A manager approves a month that has ended, once no edit request, leave request or open shift is left in it.
+/// A manager approves a month that has ended, or the last one of a leaver once their last working day has (their final
+/// pay is due within 14 days of it: Decree-Law 33/2021 Art. 53), when no edit request, leave request or open shift is
+/// left in it.
 async fn approve_timesheet(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1921,19 +1935,19 @@ async fn approve_timesheet(
 ) -> AppResult<Json<Value>> {
     let first = month_of(Some(&req.month))?;
     ensure_can_decide(&st, &ctx, id).await?;
-    let e = crate::payroll::load_employee(&st, &ctx, id).await?;
     let (from, to) = month_bounds(first);
-    if to >= now().date() {
-        return Err(AppError::conflict("period_open", "A month can be approved once it has ended"));
-    }
-    if e.data.active_in(from, to).is_none() {
-        return Err(AppError::conflict("not_employed", "This employee was not employed in this month"));
-    }
     let mut tx = ctx.begin(&st.db).await?;
     // The figures are read under the locks every change to them takes (the settings' company row, then the
     // employee's: `ensure_open_months`), so the month stored is the month as it is.
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR NO KEY UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     lock_employee(&mut tx, &ctx, id).await?;
+    let e = crate::payroll::load_employee(&st, &ctx, id).await?;
+    if closes(&e, first) >= now().date() {
+        return Err(AppError::conflict("period_open", "A month can be approved once it has ended"));
+    }
+    if e.data.active_in(from, to).is_none() {
+        return Err(AppError::conflict("not_employed", "This employee was not employed in this month"));
+    }
     let book = Book::load(&st, &ctx, Some(id), first).await?;
     let m = book.month(&e, first);
     if m.approved.is_some() {

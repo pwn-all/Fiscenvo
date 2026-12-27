@@ -452,11 +452,13 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
    and leave on the same page. An owner or admin decides on **Time → Today**. Keep each break when correcting
    a shift. A supervisor’s correction supersedes the pending request. **Removed shifts** shows the earlier
    punches, corrections and removal reason. Sick leave starts a new service year on the joining anniversary.
-4. After the month ends, approve each employee's month in **Time → Timesheets**. The approved month is
+4. After the month ends, approve each employee's month in **Time → Timesheets**. For someone who leaves, set the last
+   working day on the employee: their last month can be approved from the day after it. The approved month is
    locked. Export it to CSV or Excel.
 5. In the payroll run, choose **Add to the run** under "From approved timesheets" to add overtime, unpaid
    days and half-pay sick days to the run. A month already paid counts at its own pay: overtime is added and unpaid days
-   are taken back as an amount.
+   are taken back as an amount. If that month's pay is approved or changed later, the run asks you to **Update** the
+   figures and review the pay before you approve it.
 
 Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
 
@@ -519,7 +521,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    Record salary returns and replacement payments in date order, including a replacement returned by the bank.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home, overtime of approved timesheets no run took and outstanding loans are worked out; approve and pay it
-   within 14 days. What the leaver owes beyond the settlement is shown as still owed. Download
+   within 14 days. What the leaver owes comes off the gratuity, leave, notice pay and ticket in full, and off the last
+   salary and overtime within the limits on deductions from wages; the rest is shown as still owed. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
    the days left after the settlement. If the month's run already paid days after the last working day, the
@@ -527,12 +530,13 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the last day count before it (the deduction's note says how many). Unpaid days the run cannot date are never
    deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
    fallen after the last day. The settlement shows what more was overpaid if they fell before it; add it as a
-   deduction in the draft when they did. If unused leave, the pay, unpaid days or timesheets changed since you drafted
-   the settlement, recreate it. Approve the last month's timesheet before you create the settlement.
+   deduction in the draft when they did. If unused leave, the pay, a loan, unpaid days or timesheets changed since you drafted
+   the settlement, recreate it. Approve the last month's timesheet before you create the settlement (from the day after
+   the last working day).
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
-   payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
-   before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.
+   payment dates, late payments and workers paid below 85% of their wage; a salary the bank returned counts as unpaid
+   until you match its replacement. The bell and an email remind you before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.
 6. **Salary slips**: on an approved run, download each employee's bilingual salary slip, or **Email the salary
    slips** (each employee gets an encrypted link to their own). Employees linked to their record find them in
    **My profile**.

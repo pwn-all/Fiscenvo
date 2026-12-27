@@ -102,7 +102,7 @@ export type RunLine = {
 	hours_ratio?: string | null;
 	temporary?: boolean;
 };
-export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the 20% limit left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string };
+export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the limits on deductions left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string };
 
 /** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off. */
 export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance'>): string {
@@ -160,8 +160,9 @@ export type Run = {
 	paid_by?: string;
 	source?: 'imported' | null;
 	employer_costs?: string;
-	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
-	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
+	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. `changed`:
+	 * the line does not have these figures (not added yet, or worked out otherwise since). */
+	attendance?: { employee_id: string; suggested: AttendanceApplied; changed: boolean }[];
 	/** Draft regular runs: what approval would refuse, by field (`lines.2.deductions`). */
 	problems?: Record<string, string>;
 	/** Lines whose IBAN the bank did not confirm as the employee's (latest check): a warning before the WPS file. */
@@ -249,12 +250,14 @@ export type WpsMonth = {
 	paid_on?: string | null;
 	late_days?: number | null;
 	overdue_days: number;
+	/** Of an approved run: what is not paid yet, salaries the bank returned included. */
+	outstanding?: string | null;
 	under_85: string[];
 	wps_ratio?: string | null;
 	/** The ministry's own reading of the month, when the bank was asked. */
 	ministry?: { status: string; date?: string | null } | null;
 };
-export type WpsCompliance = { year: number; months: WpsMonth[]; ministry_checked_at?: string | null; settlements: { run_id: string; employee_id: string; name?: string; last_day: string; due_on: string; status: RunStatus; paid_on?: string | null; late_days: number }[] };
+export type WpsCompliance = { year: number; months: WpsMonth[]; ministry_checked_at?: string | null; settlements: { run_id: string; employee_id: string; name?: string; last_day: string; due_on: string; status: RunStatus; paid_on?: string | null; late_days: number; overdue_days: number; outstanding: string }[] };
 
 // POST /payroll/import report (backend/src/payroll/import.rs).
 export type PayrollImportReport = {
