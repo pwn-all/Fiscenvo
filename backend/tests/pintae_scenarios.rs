@@ -44,8 +44,8 @@ async fn company_on(tag: &str, local_asp: bool) -> Option<(Router, Browser, Stri
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.allow_insecure_asp = local_asp;
     let app = app(AppState::new(db, cfg));
@@ -2019,7 +2019,7 @@ async fn imported_numbers_and_normal_series_cannot_stall_self_billing() {
     let (cn, _) = self_billed_credit(&mut ceo, &base, &sb, "2026-06-02").await;
     assert_eq!(cn["number"], "SBCN-00005");
     // A backup made before imports advanced these counters restores a stale sequence.
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     sqlx::query("UPDATE companies SET self_billing_seq=0, self_billing_credit_seq=4 WHERE id=$1")
         .bind(base.rsplit('/').next().unwrap().parse::<uuid::Uuid>().unwrap())
         .execute(&db)

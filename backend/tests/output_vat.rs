@@ -22,8 +22,8 @@ async fn setup_with(profile_extra: Value, clock: fn(AppState) -> AppState) -> Op
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(clock(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
@@ -139,7 +139,7 @@ async fn bad_debt_relief_follows_article_64() {
     // The VAT was not reported in a filed return yet (Art. 64(1)(a); VATP024).
     let res = owner.call("POST", &off(&big), Some(w("2026-07-11", "2026-07-11"))).await;
     assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("vat_not_reported")), "{}", res.1);
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let path = format!("{base}/filings/vat/2026-01-01");
     for item in fiscenvo::filings::VAT_CHECKLIST {
         owner.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
@@ -345,7 +345,7 @@ async fn a_backdated_retention_release_keeps_a_filed_bad_debt_recovery() {
 #[tokio::test]
 async fn bad_debt_relief_leaves_out_credit_notes_and_the_cutover() {
     let Some((_, mut owner, base)) = setup(json!({})).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let oasis = customer(&mut owner, &base, json!({})).await;
     let sale =
         id(&issued(&mut owner, &base, invoice(&oasis, "2026-01-10", json!([line("Fit-out", "S", "10000", "S")])))
@@ -954,7 +954,7 @@ async fn a_discount_is_of_the_work_not_of_what_retention_leaves() {
 #[tokio::test]
 async fn a_repriced_draft_is_refused_like_a_new_one() {
     let Some((_, mut b, first)) = setup(json!({})).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut profile = b.ok("GET", &first, None).await["profile"].clone();
     profile["legal_name"] = json!("Falcon Works LLC");
     let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
@@ -1065,7 +1065,7 @@ async fn credit_waiting_for_a_write_off_rechecks_relief() {
     file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
     let note = id(&b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await);
     // Queue the write-off first, then the credit, behind the same original row.
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut held = db.begin().await.unwrap();
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM invoices WHERE id=$1::uuid FOR UPDATE")
         .bind(&sale)
@@ -1210,7 +1210,7 @@ async fn linked_notes_follow_the_original_branch() {
 #[tokio::test]
 async fn credits_of_invoices_stored_without_an_emirate() {
     let Some((_, mut b, _)) = setup(json!({})).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let profile = json!({ "legal_name": "Falcon Services LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
         "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },

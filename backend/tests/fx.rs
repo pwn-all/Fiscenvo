@@ -83,8 +83,8 @@ async fn exchange_rates() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // The cache outlives test runs: start from nothing for the days used here.
     sqlx::query("DELETE FROM fx_rates WHERE provider = 'cbuae' AND date BETWEEN '2019-01-01' AND '2019-12-31'")
         .execute(&db)
@@ -423,8 +423,8 @@ async fn live_keyless_providers() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.fx.url = None;
     let st = AppState::new(db.clone(), cfg);
@@ -459,8 +459,8 @@ async fn exchange_differences() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
@@ -659,8 +659,8 @@ async fn the_first_revaluation_restates_a_bank_only_currency() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);

@@ -1549,10 +1549,10 @@ pub fn gate(
 /// Every minute: active campaigns of companies with the assistant on and their automatic work not paused, one instance
 /// per company.
 pub async fn worker(st: AppState) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut life = st.work();
+    while !crate::rest(&mut life, Duration::from_secs(60)).await {
         if st.cfg.agent.key.is_some()
-            && let Err(e) = work_round(&st, OffsetDateTime::now_utc()).await
+            && let Some(Err(e)) = crate::round(work_round(&st, OffsetDateTime::now_utc())).await
         {
             tracing::warn!("outreach worker: {}", error_text(&e));
         }
@@ -1567,6 +1567,9 @@ pub async fn work_round(st: &AppState, now: OffsetDateTime) -> AppResult<()> {
     .fetch_all(&st.db)
     .await?;
     for company in companies {
+        if st.stopping() {
+            break;
+        }
         let round = async {
             match agent_ctx(st, company).await {
                 Ok(ctx) => run_company(st, &ctx, now, false).await.map(|_| ()),

@@ -276,8 +276,8 @@ async fn world(tweak: impl FnOnce(&mut Config)) -> Option<World> {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (addr, fake) = fake().await;
     let mut cfg = config(&url, addr);
     tweak(&mut cfg);

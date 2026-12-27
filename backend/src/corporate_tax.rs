@@ -2358,7 +2358,7 @@ fn pl_code(c: &str) -> bool {
 /// related parties and the QFZP rules are saved on separate routes, and none may overwrite a change another
 /// made meanwhile.
 async fn update_profile(
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    mut tx: crate::db::Tx,
     ctx: &CompanyCtx,
     change: impl FnOnce(&mut Profile),
 ) -> AppResult<Profile> {

@@ -99,8 +99,8 @@ fn sid(v: &Value) -> String {
 
 async fn file_store() -> Option<(sqlx::PgPool, Browser, String)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("folders-{}@falcon.ae", Uuid::new_v4()), PW).await;
@@ -265,7 +265,7 @@ async fn retention_follows_the_latest_version_in_uae_time() {
 #[tokio::test]
 async fn only_proven_unfulfilled_requests_reopen_on_upgrade() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut tx = db.begin().await.unwrap();
     // In order: all refused, incomplete log, accepted file, queued upload, revoked link, different company.
     sqlx::raw_sql(
@@ -303,8 +303,8 @@ async fn files_workspace() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -982,8 +982,8 @@ async fn links_follow_access_and_the_trash() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -1306,8 +1306,8 @@ async fn evidence_links_to_entries_and_runs() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1489,8 +1489,8 @@ fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) 
 #[tokio::test]
 async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fake_url = format!("http://{}", listener.local_addr().unwrap());
     let state = std::sync::Arc::new(std::sync::Mutex::new(UaePass::default()));
@@ -1702,8 +1702,8 @@ async fn uploads_and_the_trash_take_turns_on_a_folder() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -1773,8 +1773,8 @@ async fn folder_moves_take_turns() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -1825,8 +1825,8 @@ async fn folder_moves_take_turns() {
 #[tokio::test]
 async fn an_assistants_link_keeps_a_colleagues_rename() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("link-{}@falcon.ae", Uuid::new_v4()), PW).await;
@@ -1879,8 +1879,8 @@ async fn an_assistants_link_keeps_a_colleagues_rename() {
 #[tokio::test]
 async fn an_assistants_link_keeps_to_the_limit_and_the_folders() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

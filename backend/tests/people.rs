@@ -34,8 +34,8 @@ async fn people_and_recruitment_end_to_end() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
@@ -674,8 +674,8 @@ async fn iloe_and_emiratisation() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -792,8 +792,8 @@ async fn adding_an_employee_with_pay_terms() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -1057,8 +1057,8 @@ async fn uploads_from_outside_are_scanned_for_malware() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (clamd, scanned) = fake_clamd().await;
     let mut cfg = test_config(url.clone());
     cfg.clamd = Some(clamd);

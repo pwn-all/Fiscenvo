@@ -122,8 +122,8 @@ async fn customer_portal() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -496,8 +496,8 @@ async fn the_portal_lists_only_the_customers_live_subscriptions() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);

@@ -21,8 +21,8 @@ async fn key_changes_that_race() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     let (smtp, inbox) = fake_smtp().await;
     cfg.smtp_url = Some(smtp);
@@ -140,8 +140,8 @@ async fn screening_company() -> Option<(sqlx::PgPool, Browser, String, impl Fn(&
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("race-screen-{}@falcon.ae", Uuid::new_v4()), PW).await;

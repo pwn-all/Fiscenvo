@@ -328,11 +328,14 @@ pub async fn signed_in(st: &AppState, user: Uuid, fingerprint: &str, ip: &str, m
 
 /// Sends pending alerts every 20 seconds. Safe to run on every instance.
 pub async fn worker(st: AppState) {
+    let mut life = st.work();
     loop {
-        if let Err(e) = deliver_pending(&st).await {
+        if let Some(Err(e)) = crate::round(deliver_pending(&st)).await {
             tracing::warn!("security alerts failed: {e:?}");
         }
-        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        if crate::rest(&mut life, std::time::Duration::from_secs(20)).await {
+            return;
+        }
     }
 }
 
@@ -342,7 +345,12 @@ pub async fn worker(st: AppState) {
 pub async fn deliver_pending(st: &AppState) -> AppResult<usize> {
     let mut sent = 0;
     loop {
-        let mut tx = st.db.begin().await?;
+        if st.stopping() {
+            return Ok(sent);
+        }
+        let mut tx = st.begin(None).await?;
+        // Up to 50 letters go out before its next statement.
+        crate::db::may_rest(&mut tx, "1h").await?;
         let rows = sqlx::query(
             "SELECT id, company_id, user_id, action, details::text AS details, ip, created_at FROM audit_log \
              WHERE alert_pending ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED",

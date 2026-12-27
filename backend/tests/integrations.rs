@@ -134,8 +134,8 @@ async fn tokens_oauth_mcp_and_confirmations() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (claude_url, claude) = fake_claude().await;
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = claude_url;
@@ -627,8 +627,8 @@ async fn cards_say_what_a_confirmation_does() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (claude_url, claude) = fake_claude().await;
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
@@ -724,8 +724,8 @@ async fn write_tokens_cannot_send_to_customers() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

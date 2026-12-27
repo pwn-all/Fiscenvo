@@ -34,8 +34,8 @@ async fn boot() -> Option<(sqlx::PgPool, axum::Router)> {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     Some((db.clone(), app(AppState::new(db, test_config(url)))))
 }
 
@@ -1098,8 +1098,8 @@ async fn a_file_expiring_in_25_days_is_emailed_once() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -1173,8 +1173,8 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

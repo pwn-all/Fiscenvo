@@ -61,8 +61,8 @@ async fn residency_keeps_company_data_in_country() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (port, seen) = fake().await;
     let (local, abroad) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
 

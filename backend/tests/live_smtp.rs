@@ -26,8 +26,8 @@ async fn live_company_smtp() {
     };
     let port: u16 = std::env::var("LIVE_SMTP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(587);
     let to = std::env::var("LIVE_SMTP_TO").unwrap_or_else(|_| user.clone());
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // The production path: no private addresses, no plaintext.
     let mut cfg = test_config(url);
     (cfg.allow_private_smtp, cfg.allow_insecure_smtp) = (false, false);

@@ -47,8 +47,8 @@ async fn full_business_and_security_flow() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     // Email is on: account recovery needs a code sent to the owner's address.
     let (smtp, inbox) = fake_smtp().await;
@@ -423,8 +423,8 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // Fake e-invoicing provider: an HTML page with 200 first, then a proper answer.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let keys = seen.clone();

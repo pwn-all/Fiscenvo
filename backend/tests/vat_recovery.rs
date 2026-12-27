@@ -27,8 +27,8 @@ async fn setup_keyed() -> Option<(Browser, String, String)> {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
@@ -831,7 +831,7 @@ async fn a_return_reads_only_the_purchases_its_rules_need() {
         let net = (dec(vat) * dec("20")).to_string();
         post(&mut b, &base, purchase(date, &net, vat, attribution, json!({}))).await;
     }
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     sqlx::query("UPDATE expenses SET data = decode('00', 'hex') WHERE id = $1::uuid")
         .bind(&old)
         .execute(&db)
@@ -846,7 +846,7 @@ async fn a_return_reads_only_the_purchases_its_rules_need() {
 
 /// Marks the VAT period `start..=end` filed (the period lock reads only these columns).
 async fn file_vat(base: &str, start: &str, end: &str) {
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     sqlx::query(
         "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) \
          VALUES ($1::uuid, 'vat', $2::date, $3::date, $3::date, 'filed', '\\x00')",
@@ -1754,7 +1754,7 @@ async fn a_legacy_return_keeps_a_mixed_bills_later_changes_direct() {
     approve_and_file(&mut b, &base, "2027-07-01").await;
     // As an older version filed it: the direct 50 only.
     let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
         .bind(cid)
         .fetch_one(&db)
@@ -2236,7 +2236,7 @@ async fn rent_waits_for_lease_removal() {
             })),
         )
         .await;
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut tx = db.begin().await.unwrap();
     sqlx::query("DELETE FROM leases WHERE id=$1::uuid")
         .bind(lease["id"].as_str().unwrap())

@@ -79,8 +79,8 @@ async fn device_bound_sessions() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url.clone());
     (cfg.cookie_secure, cfg.dbsc) = (true, true);
     let app = app(AppState::new(db.clone(), cfg));
@@ -276,8 +276,8 @@ async fn a_lapsed_binding_stays_and_dbsc_off_asks_for_nothing() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url.clone());
     (cfg.cookie_secure, cfg.dbsc) = (true, true);
     let on = app(AppState::new(db.clone(), cfg.clone()));

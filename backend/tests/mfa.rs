@@ -59,8 +59,8 @@ async fn mfa_is_mandatory() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url.clone());
     let (smtp, inbox) = fake_smtp().await;
     cfg.smtp_url = Some(smtp);
@@ -259,8 +259,8 @@ async fn a_replayed_authenticator_code_is_recorded_and_alerted() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let email = format!("replay-{run}@falcon.ae");

@@ -141,6 +141,8 @@ mod portal;
 mod pos;
 #[path = "../practice.rs"]
 mod practice;
+#[path = "../program.rs"]
+mod program;
 #[path = "../projects.rs"]
 mod projects;
 #[path = "../purchasing.rs"]

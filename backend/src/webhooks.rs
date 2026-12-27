@@ -269,7 +269,7 @@ pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
                        ORDER BY d2.next_attempt_at, d2.created_at LIMIT 1 FOR UPDATE OF d2 SKIP LOCKED) \
          RETURNING d.id, d.endpoint_id, d.event_id, d.attempts"
     );
-    while sent < 20 {
+    while sent < 20 && !st.stopping() {
         let Some(r) = sqlx::query(sqlx::AssertSqlSafe(claim.as_str())).fetch_optional(&st.db).await? else {
             break;
         };
@@ -440,9 +440,10 @@ async fn deliver_one(
 
 /// Delivers due events every few seconds and prunes old ones hourly. Runs on every instance.
 pub async fn worker(st: AppState) {
+    let mut life = st.work();
     let mut round: u64 = 0;
     loop {
-        if let Err(e) = deliver_due(&st).await {
+        if let Some(Err(e)) = crate::round(deliver_due(&st)).await {
             tracing::warn!("webhook delivery failed: {e:?}");
         }
         if round % 1200 == 0 {
@@ -454,7 +455,9 @@ pub async fn worker(st: AppState) {
                 .await;
         }
         round += 1;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        if crate::rest(&mut life, Duration::from_secs(3)).await {
+            return;
+        }
     }
 }
 

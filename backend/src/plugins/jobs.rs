@@ -318,6 +318,7 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         filed_seq: r.get("filed_seq"),
         // An auditor's grant (they make none) or an ended membership opens nothing: the query above.
         auditor: false,
+        turns: st.turns.clone(),
     })
 }
 
@@ -559,6 +560,9 @@ pub async fn run_due(st: &AppState, company: Option<Uuid>) -> AppResult<usize> {
     }
     let mut ran = 0;
     for _ in 0..20 {
+        if st.stopping() {
+            break;
+        }
         let Some(r) = sqlx::query(
             "UPDATE plugin_jobs j SET state = 'running', lease_until = now() + interval '2 minutes', attempts = j.attempts + 1 \
              WHERE j.id = (SELECT id FROM plugin_jobs WHERE ($1::uuid IS NULL OR company_id = $1) \
@@ -672,9 +676,10 @@ async fn finish(st: &AppState, id: Uuid, attempts: i32, outcome: Result<(), Stri
 
 /// Runs due plugin jobs every few seconds and prunes finished ones daily. Runs on every instance.
 pub async fn worker(st: AppState) {
+    let mut life = st.work();
     let mut round: u64 = 0;
     loop {
-        if let Err(e) = run_due(&st, None).await {
+        if let Some(Err(e)) = crate::round(run_due(&st, None)).await {
             tracing::warn!("plugin jobs failed: {e:?}");
         }
         if round % 17_280 == 0 {
@@ -690,6 +695,8 @@ pub async fn worker(st: AppState) {
             .await;
         }
         round += 1;
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if crate::rest(&mut life, Duration::from_secs(5)).await {
+            return;
+        }
     }
 }

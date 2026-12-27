@@ -73,8 +73,8 @@ async fn company_smtp() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (instance_smtp, instance_inbox) = fake_smtp().await;
     let (port, company_lines) = auth_smtp().await;
     let mut cfg = test_config(url.clone());

@@ -410,8 +410,8 @@ async fn setup(tweak: impl FnOnce(&mut Config)) -> Option<Setup> {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let fakes = fakes().await;
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
@@ -859,12 +859,7 @@ async fn contact_restrictions_and_one_attempt_at_a_time() {
     assert_eq!(take(&s.fakes.twilio).len(), 1, "one call dialled");
 
     // The rules run on the locked transaction, not on a second connection: one connection is enough.
-    let small = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(3))
-        .connect(&std::env::var("DATABASE_URL_TEST").unwrap())
-        .await
-        .unwrap();
+    let small = fiscenvo::db::connect_with(&std::env::var("DATABASE_URL_TEST").unwrap(), 1).await.unwrap();
     let small = app(AppState::new(small, s.cfg.clone()));
     let (mut a, mut b) = (s.ceo.clone(), s.ceo.clone());
     (a.app, b.app) = (small.clone(), small);

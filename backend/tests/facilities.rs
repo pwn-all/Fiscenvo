@@ -23,8 +23,8 @@ async fn setup_ai(who: &str, ai: Option<String>) -> Option<(Router, sqlx::PgPool
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     if let Some(ai) = ai {
         cfg.ai_anthropic_url = ai;

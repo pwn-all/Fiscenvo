@@ -46,8 +46,8 @@ async fn bank_payment_justification() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = fake_writer().await;
     let app = app(AppState::new(db.clone(), cfg));

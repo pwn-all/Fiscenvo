@@ -36,8 +36,8 @@ async fn expenses_filings_email_and_ai() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let (ai_url, ai_seen) = fake_ai().await;
     let mut cfg = test_config(url);
@@ -539,8 +539,8 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (ai_url, arrived, release) = held_ai().await;
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = ai_url.clone();
@@ -686,8 +686,8 @@ async fn the_ai_review_states_its_coverage() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (ai_url, ai_seen) = fake_ai().await;
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = ai_url;
@@ -763,8 +763,8 @@ async fn the_ai_review_states_its_coverage() {
 
 async fn approved_return_with_bridge() -> Option<(Browser, String, String, Arc<Notify>, Arc<Notify>)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.allow_insecure_asp = true;
     let app = app(AppState::new(db, cfg));

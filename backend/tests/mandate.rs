@@ -14,8 +14,8 @@ async fn setup(tag: &str) -> Option<(sqlx::PgPool, Browser)> {
 
 async fn setup_mail(tag: &str, smtp: Option<String>) -> Option<(sqlx::PgPool, Browser, String)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.smtp_url = smtp;
     let app = app(AppState::new(db.clone(), cfg));
@@ -803,8 +803,8 @@ async fn changes_of_registered_data_are_reported_to_the_fta_and_the_provider() {
 #[tokio::test]
 async fn deadlines_are_emailed_once_per_stage() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

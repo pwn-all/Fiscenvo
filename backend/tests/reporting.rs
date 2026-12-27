@@ -72,8 +72,8 @@ fn total<'a>(r: &'a Value, key: &str) -> &'a Value {
 
 async fn trading_pair() -> Option<(Browser, String, String, String, Value)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut u = Browser::new(&app);
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
@@ -174,7 +174,7 @@ async fn group_closing_fx() {
         .await;
     }
     // The run's day is closed under the earlier ledger rules in neither, one or both companies: the group is the same.
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     for (seller, buyer) in [(false, false), (true, false), (false, true), (true, true)] {
         for (base, closed) in [(&a, seller), (&b, buyer)] {
             sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date WHERE id = $1::text::uuid")
@@ -209,8 +209,8 @@ async fn budgets_and_group_consolidation() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let (trn_a, trn_b, trn_out) = ("100123456700003", "100765432100003", "100555666700003");

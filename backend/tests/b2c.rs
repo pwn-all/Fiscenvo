@@ -17,8 +17,8 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // A provider that counts what reaches it.
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();

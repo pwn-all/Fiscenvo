@@ -2305,7 +2305,7 @@ pub async fn insert_tx(
     date: Date,
     file: Option<(&[u8], &str)>,
     allow_duplicate: bool,
-) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
+) -> AppResult<(StoredExpense, crate::db::Tx)> {
     ensure_open(st, ctx, &data, None).await?;
     crate::ledger::check_accounts(st, ctx, &mut data).await?;
     (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy

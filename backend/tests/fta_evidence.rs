@@ -86,8 +86,8 @@ async fn member(app: &Router, owner: &mut Browser, base: &str, role: &str, name:
 async fn fta_evidence_pack() {
     let url = std::env::var("DATABASE_URL_TEST").expect("DATABASE_URL_TEST");
     let mut pack = Pack { dir: std::env::var("FTA_EVIDENCE_DIR").expect("FTA_EVIDENCE_DIR").into(), rows: vec![] };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.allow_insecure_asp = true; // the e-invoicing provider below is a local stand-in
     let app = app(AppState::new(db.clone(), cfg));

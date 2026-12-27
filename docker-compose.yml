@@ -43,6 +43,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # A database host that is gone is given up after about 25 seconds instead of 15 minutes (docs/OPERATIONS.md
+    # "Limits of waiting").
+    sysctls:
+      net.ipv4.tcp_retries2: 6
     environment:
       DATABASE_URL: postgres://fiscenvo:${POSTGRES_PASSWORD}@db/fiscenvo?sslmode=require
       COOKIE_SECURE: ${COOKIE_SECURE:-true}

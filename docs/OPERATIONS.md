@@ -116,7 +116,40 @@ flowchart LR
 - Encrypt the database volumes and the backup repository at rest (cloud KMS or LUKS). Business data is
   already encrypted by the application; disk encryption also covers metadata such as email addresses,
   document numbers and dates.
-- Size the connection pool: each instance opens up to 20 connections.
+- Size PostgreSQL's `max_connections`: each instance opens up to 20 connections (and one more while it updates the
+  schema at start).
+- `GET /api/health` asks the database, for at most 2 seconds, and answers `503` while it does not answer, so the load
+  balancer sends nobody to an instance that cannot work. Let it take an instance out after a few failures in a row, not
+  after one, and do not restart instances because of it: they work again by themselves once the database answers.
+- An instance stops on SIGTERM (`docker stop`, `systemctl stop`), SIGINT and, unless it was started with `nohup`, SIGHUP:
+  it takes no new connections, finishes the requests under way, lets the background work end after its current piece
+  and exits with 0. What is not finished after 8 seconds is rolled back, so leave it at least the 10 seconds that
+  Docker allows by default. A full backup or restore under way is interrupted: a restore leaves the company empty, and
+  either is started again.
+
+### Limits of waiting
+
+No request waits for ever, and one company cannot take all connections of an instance:
+
+| What | Limit | Then |
+| ---- | ----- | ---- |
+| A transaction waits for its turn (at most 8 of the 20 connections, 4 of them for one company, belong to transactions that need a second connection; 2 more to full backups and restores) | 30 seconds, holding nothing | `503 busy` |
+| A request waits for a free connection, or for the database to accept one | 5 seconds | `503 busy` |
+| A connection is asked whether it lives, before each use and after it | 1 second | It is closed and replaced |
+| A statement waits for a record another request is changing (`lock_timeout`) | 10 seconds | `409 busy` |
+| A transaction says nothing (`idle_in_transaction_session_timeout`): its server hangs | 60 seconds; 10 minutes for closing books, filing, key rotation, backup and restore; 1 hour for the delivery of security alerts | PostgreSQL ends it and frees its records |
+| A server is gone without closing its connections (PostgreSQL's TCP keepalives) | 60 seconds | PostgreSQL ends its sessions |
+| The work of a request | 5 minutes; 30 minutes for automatic work, the assistant and MCP, imports, moving from another app, backup parts, tax filings and archives, audit files, sending email and key rotation | Stopped and rolled back, its connection freed: `503 request_interrupted` for a write (look whether it was saved), `503 busy` for a read |
+| A round of background work | 1 hour; 6 hours for a full backup or restore | Ended, tried again at the next round (a backup is started again) |
+
+The Linux of an application server repeats unanswered packets for about 15 minutes before it gives up a connection. To
+notice a database host that is gone within about 25 seconds, `docker-compose.yml` sets `net.ipv4.tcp_retries2` to 6 in
+the app's container. Set the same on other installations (`sysctl -w net.ipv4.tcp_retries2=6`, or the container's
+`--sysctl`); without it the limits above still end every request.
+
+`lock_timeout` and `idle_in_transaction_session_timeout` can be set in the database address, for example
+`DATABASE_URL=postgres://…/fiscenvo?options=-c%20lock_timeout%3D20s`. A connection pooler between the app and
+PostgreSQL must pass the `options` start-up parameter on.
 
 ## Backups and point-in-time recovery
 
@@ -168,7 +201,7 @@ Suggested targets; set your own in the business continuity plan.
 
 | Scenario | Recovery | RPO | RTO |
 | -------- | -------- | --- | --- |
-| One instance fails | The load balancer drops it | 0 | Seconds |
+| One instance fails | The load balancer drops it; the database frees what it held (at most 60 seconds) | 0 | Seconds, a minute for a company it was writing for |
 | Database primary fails | Automatic failover to the replica | Seconds (asynchronous replication) | 5 minutes |
 | Zone lost | Instances and replica in the other zone | Seconds | 15 minutes |
 | Region or provider lost | Restore from the backup repository in the second location | 1 minute (`archive_timeout`) | 4 hours |

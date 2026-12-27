@@ -1293,7 +1293,8 @@ async fn mcp(State(st): State<AppState>, meta: ReqMeta, mut headers: HeaderMap, 
     };
     // As every write of the HTTP API (`auth::require_session`): to its end, and once per `Idempotency-Key`.
     let key = headers.remove(idempotency::HEADER);
-    crate::auth::to_its_end(async move {
+    let state = st.clone();
+    crate::auth::to_its_end(&state, (state.time_limit)("/mcp"), async move {
         let user = session.user_id;
         let Some(key) = key else { return mcp_answer(&st, session, &body).await };
         let work = mcp_answer(&st, session, &body);

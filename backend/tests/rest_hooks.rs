@@ -71,8 +71,8 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let state = AppState::new(db.clone(), test_config(url.clone()));
     let app = app(state.clone());
     let (hook, seen) = receiver().await;
@@ -311,8 +311,8 @@ async fn rest_hooks_stop_with_the_company_grant() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let state = AppState::new(db.clone(), test_config(url.clone()));
     let app = app(state.clone());
     let (hook, _) = receiver().await;

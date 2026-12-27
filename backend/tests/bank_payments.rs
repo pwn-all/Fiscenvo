@@ -230,8 +230,8 @@ async fn supplier_payments_through_the_bank() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
@@ -703,8 +703,8 @@ async fn edit_batch(db: &sqlx::PgPool, base: &str, recovery: &str, batch: &str, 
 /// The fake bank and a connected company with two suppliers: (database, bank, owner, base, account, recovery key).
 async fn bank_company() -> Option<(sqlx::PgPool, Shared, Browser, String, String, String)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });

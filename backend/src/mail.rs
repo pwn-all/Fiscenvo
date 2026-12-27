@@ -231,6 +231,9 @@ pub(crate) async fn send_reminder(
             if delivered.contains(&user) {
                 continue;
             }
+            if st.stopping() {
+                return Ok(false); // the next round goes on with the others
+            }
             if mailer.send(&address, &subject, body.clone()).await.is_err() {
                 tracing::warn!(%company, %user, "SMTP declined a reminder, will retry");
                 complete = false;

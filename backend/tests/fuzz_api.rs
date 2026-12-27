@@ -173,8 +173,8 @@ async fn fuzz_api_imports() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // At thousands of iterations per target the run can take over an hour: the session must outlive it.
     let mut cfg = test_config(url);
     (cfg.session_ttl_secs, cfg.session_idle_secs) = (86_400, 86_400);

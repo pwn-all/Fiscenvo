@@ -327,12 +327,7 @@ async fn load(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppRes
     Ok((s, held, docs))
 }
 
-async fn save_event(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    s: &mut Stored,
-) -> AppResult<()> {
+async fn save_event(st: &AppState, ctx: &CompanyCtx, mut tx: crate::db::Tx, s: &mut Stored) -> AppResult<()> {
     let stale = crate::payments::retire_stale_link(s);
     invoices::save_in(&mut tx, ctx, &mut [s]).await?;
     tx.commit().await?;

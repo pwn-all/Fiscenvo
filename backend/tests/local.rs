@@ -35,8 +35,8 @@ async fn local_mode_access_setting() {
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
 
     // A server answers 404 on every local-mode endpoint.
-    let shared = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&shared).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let shared = fiscenvo::db::connect(&url).await.unwrap();
     let server = app(AppState::new(shared.clone(), test_config(url.clone())));
     let mut someone = Browser::new(&server);
     someone.register("Omar", &format!("local-srv-{run}@falcon.ae"), PW).await;
@@ -51,8 +51,8 @@ async fn local_mode_access_setting() {
     let name = format!("{}_local_{run}", fresh.path().trim_start_matches('/'));
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\""))).execute(&shared).await.unwrap();
     fresh.set_path(&name);
-    let db = sqlx::PgPool::connect(fresh.as_str()).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(fresh.as_str()).await.unwrap();
+    let db = fiscenvo::db::connect(fresh.as_str()).await.unwrap();
 
     let dir = std::env::temp_dir().join(format!("einv-local-api-{run}"));
     fiscenvo::local::create_private_dir(&dir).unwrap();
@@ -261,13 +261,13 @@ async fn two_first_sign_ups_at_once_make_one_account() {
         return;
     };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
-    let shared = sqlx::PgPool::connect(&url).await.unwrap();
+    let shared = fiscenvo::db::connect(&url).await.unwrap();
     let mut fresh = url::Url::parse(&url).unwrap();
     let name = format!("{}_first_{run}", fresh.path().trim_start_matches('/'));
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\""))).execute(&shared).await.unwrap();
     fresh.set_path(&name);
-    let db = sqlx::PgPool::connect(fresh.as_str()).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(fresh.as_str()).await.unwrap();
+    let db = fiscenvo::db::connect(fresh.as_str()).await.unwrap();
     let dir = std::env::temp_dir().join(format!("einv-local-first-{run}"));
     fiscenvo::local::create_private_dir(&dir).unwrap();
     let local = LocalConfig::generate(23_457, 24_568);

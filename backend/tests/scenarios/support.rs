@@ -117,8 +117,8 @@ impl Co {
             eprintln!("DATABASE_URL_TEST not set, skipping");
             return None;
         };
-        let db = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::migrate!().run(&db).await.unwrap();
+        fiscenvo::db::migrate(&url).await.unwrap();
+        let db = fiscenvo::db::connect(&url).await.unwrap();
         let mut cfg = test_config(url);
         tweak(&mut cfg);
         let app = app(AppState::new(db.clone(), cfg));

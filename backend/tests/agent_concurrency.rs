@@ -59,8 +59,8 @@ async fn a_slow_turn_does_not_undo_a_confirmation() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = fake_claude().await;
     let app = app(AppState::new(db.clone(), cfg));
@@ -176,8 +176,8 @@ async fn a_turn_the_provider_breaks_off_keeps_what_it_did() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = exhausted_claude().await;
     let app = app(AppState::new(db.clone(), cfg));

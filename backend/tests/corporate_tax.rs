@@ -14,8 +14,8 @@ async fn corporate_tax_from_the_books() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -184,8 +184,8 @@ async fn ct_profile_parts_saved_together_all_stay() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -240,8 +240,8 @@ const PW: &str = "correct horse battery staple";
 /// A registered owner on a fresh database connection, or `None` without `DATABASE_URL_TEST`.
 async fn owner(prefix: &str) -> Option<Browser> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut b = Browser::new(&app);
@@ -2079,7 +2079,7 @@ async fn a_displaced_filing_allows_reinstating_its_calendar() {
     let ct = format!("{base}/filings/ct/2025-01-01");
     file(&mut b, &ct, "2026-03-01").await;
     // A previous installation overwrote the financial year without a transition.
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     sqlx::query("UPDATE companies SET ct_year_end_month=6 WHERE id=$1")
         .bind(base.rsplit('/').next().unwrap().parse::<uuid::Uuid>().unwrap())
         .execute(&db)
@@ -2916,7 +2916,7 @@ async fn legacy_loss_survives_two_disclosures() {
         b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
     }
     file(&mut b, &ct(2025), "2026-03-01").await;
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let recovery = b.ok("POST", &format!("{base}/recovery-key"), Some(json!({"password":PW}))).await;
     let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id=$1")
         .bind(cid)

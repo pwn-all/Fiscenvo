@@ -793,7 +793,7 @@ struct DocumentIn {
 /// Draft preparation may wait for a rate or a quote number. Merge just the link under
 /// the row lock, rolling the draft back if any of its inputs changed in the meantime.
 async fn link_document(
-    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    mut tx: crate::db::Tx,
     ctx: &CompanyCtx,
     deal: &Deal,
     kind: &str,
@@ -1480,13 +1480,16 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
 
 /// Task reminders every minute, so a task due at 16:00 reminds at 16:00 (housekeeping runs hourly).
 pub async fn worker(st: AppState) {
+    let mut life = st.work();
     loop {
-        match send_reminders(&st).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("sent {n} task reminder(s)"),
-            Err(e) => tracing::warn!("task reminders failed: {e:?}"),
+        match crate::round(send_reminders(&st)).await {
+            None | Some(Ok(0)) => {}
+            Some(Ok(n)) => tracing::info!("sent {n} task reminder(s)"),
+            Some(Err(e)) => tracing::warn!("task reminders failed: {e:?}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        if crate::rest(&mut life, std::time::Duration::from_secs(60)).await {
+            return;
+        }
     }
 }
 

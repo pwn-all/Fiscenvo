@@ -2924,7 +2924,7 @@ pub(crate) async fn insert_draft_tx(
     mut input: InvoiceInput,
     member: bool,
     creation: Option<&str>,
-) -> AppResult<(Stored, Customer, sqlx::Transaction<'static, sqlx::Postgres>)> {
+) -> AppResult<(Stored, Customer, crate::db::Tx)> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;

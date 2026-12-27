@@ -2863,7 +2863,7 @@ export const es: Record<string, string> = {
   "err.opening_settlement":
     "Esto se liquidó antes de la migración y forma parte del saldo inicial.",
   "err.busy":
-    "Hay otra importación en curso para esta empresa. Inténtelo de nuevo en un momento.",
+    "Alguien está trabajando ahora con los mismos registros o el servidor está ocupado. Inténtelo de nuevo en un momento.",
   "v.not_configured": "Sin configurar",
   "sev.title": "Actividad de seguridad reciente",
   "sev.hint":

@@ -80,8 +80,8 @@ async fn webhooks_deliver_signed_thin_events() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let state = AppState::new(db.clone(), test_config(url.clone()));
     let app = app(state.clone());
     let (hook, seen, code, probe) = receiver(db.clone()).await;
@@ -349,8 +349,8 @@ async fn webhook_targets_must_be_public_and_the_key_set() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url.clone());
     cfg.webhooks.allow_private = false;
     let app = app(AppState::new(db.clone(), cfg));

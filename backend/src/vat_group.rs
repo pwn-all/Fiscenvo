@@ -532,7 +532,7 @@ pub async fn put(
     if let Some((c, ..)) = contexts.iter().find(|(_, new, .., joined)| *new && rep_lock.is_some_and(|l| *joined <= l)) {
         return Err(AppError::field(format!("members.{}.joined", c.id), "period_locked"));
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.begin(Some(group.representative)).await?;
     for (c, _, original, (own, cal), before, joined) in &contexts {
         let m = group.member(c.id).expect("a member");
         let key = format!("members.{}", c.id);

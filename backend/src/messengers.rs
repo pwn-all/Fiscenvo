@@ -437,7 +437,7 @@ async fn create_link(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
     messenger_key(&st)?;
     st.cfg.residency_check(reqwest::Url::parse(&api).ok().as_ref().and_then(|u| u.host_str()).unwrap_or_default())?;
     st.guard.hit(&format!("messenger-link:{}", ctx.auth.user_id), 10, 3600).await?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.begin(Some(ctx.id)).await?;
     // FOR SHARE conflicts with both switches (an UPDATE of this row): a switch-off either sees this link
     // and revokes it, or runs first and the link is refused here.
     let (ai_on, on): (bool, bool) =
@@ -641,7 +641,9 @@ async fn put_bot(
     let platform = platform_of(&platform)?;
     let key = bot_key_required(&st)?;
     st.guard.hit(&format!("messenger-bot:{}", ctx.id), 20, 3600).await?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.begin(Some(ctx.id)).await?;
+    // The platform is asked in between, at most 30 s each time.
+    crate::db::may_rest(&mut tx, "5min").await?;
     // One change of the company's bots at a time (the id must stay the same for its links and URL).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("msgbot:{}", ctx.id))
@@ -1329,10 +1331,10 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
 /// Every few seconds: deliveries not handled at once (their chat was busy, or an instance restarted),
 /// and link codes that expired unused (their token and grant go with them).
 pub async fn worker(st: AppState) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut life = st.work();
+    while !crate::rest(&mut life, Duration::from_secs(3)).await {
         if st.cfg.messengers.key.is_some()
-            && let Err(e) = work_round(&st).await
+            && let Some(Err(e)) = crate::round(work_round(&st)).await
         {
             tracing::warn!("messenger worker: {}", error_text(&e));
         }

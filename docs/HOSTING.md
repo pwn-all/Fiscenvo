@@ -41,8 +41,10 @@ the two Azure or Oracle regions), or a second provider in the UAE.
 
 The topology is the one in [OPERATIONS.md → High-availability topology](OPERATIONS.md#high-availability-topology):
 
-- a TLS load balancer with the health check `GET /api/health`;
-- two or more application containers in different zones, from the release image;
+- a TLS load balancer with the health check `GET /api/health` (`503` while the database does not answer);
+- two or more application containers in different zones, from the release image, each with
+  `net.ipv4.tcp_retries2=6` and at least 10 seconds between SIGTERM and the kill
+  ([OPERATIONS.md → Limits of waiting](OPERATIONS.md#limits-of-waiting));
 - PostgreSQL 18 (the version in `docker-compose.yml`), a primary and a streaming replica in another
   zone, reachable only from the application network, through one endpoint that follows the primary;
 - an encrypted backup repository in a second UAE location;

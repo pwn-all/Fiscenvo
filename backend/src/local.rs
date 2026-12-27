@@ -424,6 +424,52 @@ async fn set_access(
     Ok(Json(json!({ "url": url })))
 }
 
+/// Ctrl+C, SIGTERM (`docker stop`, systemd), or the terminal window closed, or the user logging out or the computer
+/// shutting down.
+pub async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        // Started with `nohup`, the terminal may close: a handler would undo that.
+        let mut hup = (!hangup_ignored()).then(|| signal(SignalKind::hangup()).expect("SIGHUP handler"));
+        let hangup = async {
+            match &mut hup {
+                Some(hup) => hup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hangup => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        let mut close = ctrl_close().expect("console close handler");
+        let mut logoff = ctrl_logoff().expect("logoff handler");
+        let mut shutdown = ctrl_shutdown().expect("shutdown handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn hangup_ignored() -> bool {
+    let mut now = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: without a new action `sigaction` only writes the current one to `now`.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), now.as_mut_ptr()) == 0
+            && now.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The install: data folder, single instance, PostgreSQL, web app (feature `desktop`)
 // ---------------------------------------------------------------------------
@@ -716,34 +762,6 @@ mod desktop {
                 std::thread::spawn(move || opener.wait());
             }
             Err(e) => tracing::warn!("local mode: cannot open the browser ({e}); open {url}"),
-        }
-    }
-
-    /// Ctrl+C, or the terminal window closed, or the user logging out or the computer shutting down.
-    pub async fn stop_signal() {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-            let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-                _ = hup.recv() => {}
-            }
-        }
-        #[cfg(windows)]
-        {
-            use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
-            let mut close = ctrl_close().expect("console close handler");
-            let mut logoff = ctrl_logoff().expect("logoff handler");
-            let mut shutdown = ctrl_shutdown().expect("shutdown handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = close.recv() => {}
-                _ = logoff.recv() => {}
-                _ = shutdown.recv() => {}
-            }
         }
     }
 }

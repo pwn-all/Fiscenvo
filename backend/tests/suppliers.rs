@@ -94,8 +94,8 @@ async fn suppliers_portal_and_payments() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -820,8 +820,8 @@ async fn supplier_payment_guards() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1235,8 +1235,8 @@ async fn bills_from_before_links() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1432,8 +1432,8 @@ async fn batches_net_supplier_credit_notes() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1783,8 +1783,8 @@ async fn bills_stay_open_until_paid() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, account) = bills_company(&app, "bills").await;
     let exp = format!("{base}/expenses");
@@ -1968,8 +1968,8 @@ async fn cash_basis_recognises_each_payment_line_by_line() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, _) = bills_company(&app, "cashbills").await;
     ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "basis": "cash" }))).await;
@@ -2019,8 +2019,8 @@ async fn payment_terms_set_due_dates() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, _) = bills_company(&app, "terms").await;
     let customer = |name: &str, terms: Value| {
@@ -2087,8 +2087,8 @@ async fn supplier_addresses_offices_and_history() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, _) = bills_company(&app, "offices").await;
     let address = |street: &str, city: &str, emirate: &str| json!({ "street": street, "city": city, "emirate": emirate, "country": "AE" });
@@ -2208,8 +2208,8 @@ async fn supplier_checks_before_input_tax() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let (mut ceo, base, _) = bills_company(&app, "verify").await;
     let run = crypto::hex(&crypto::random_bytes::<4>());
@@ -2434,8 +2434,8 @@ async fn supplier_checks_before_input_tax() {
 #[tokio::test]
 async fn historical_match_does_not_pay_new_batch() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, main_id) = bills_company(&app, "partial-batch").await;
     ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Pi Paper","iban":"AE580260001015333439201"})))
@@ -2478,8 +2478,8 @@ async fn historical_match_does_not_pay_new_batch() {
 #[tokio::test]
 async fn batch_matched_partly_before_bill_payments_is_paid_by_the_rest() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut ceo = Browser::new(&app);
     let run = crypto::hex(&crypto::random_bytes::<4>());
@@ -2544,8 +2544,8 @@ async fn batch_matched_partly_before_bill_payments_is_paid_by_the_rest() {
 #[tokio::test]
 async fn bill_payment_and_batch_compete_under_the_bill_lock() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut owner, base, account) = bills_company(&app, "batch-race").await;
     let profile = owner
@@ -2591,8 +2591,8 @@ async fn batch_to_an_account_abroad_needs_the_explanation() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, account) = bills_company(&app, "abroad").await;
     let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
@@ -2634,8 +2634,8 @@ async fn batch_to_an_account_abroad_needs_the_explanation() {
 #[tokio::test]
 async fn undone_batch_line_keeps_its_bills_from_another_batch() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut owner, base, account) = bills_company(&app, "batch-undo").await;
     let profile = owner
@@ -2687,8 +2687,8 @@ async fn undone_batch_line_keeps_its_bills_from_another_batch() {
 #[tokio::test]
 async fn a_batch_settled_while_one_of_its_lines_is_undone_stays_sent() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut owner, base, account) = bills_company(&app, "batch-race").await;
     let profile = owner
@@ -2759,8 +2759,8 @@ async fn a_supplier_changed_meanwhile_is_not_overwritten() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, _) = bills_company(&app, "versions").await;
     let made = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "New supplier" }))).await;

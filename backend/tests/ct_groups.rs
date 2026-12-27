@@ -112,8 +112,8 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -498,8 +498,8 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
 #[tokio::test]
 async fn representative_files_outside_supplies_and_locks_both_members() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let mut b = Browser::new(&app);
     let run = uuid::Uuid::now_v7();
@@ -622,8 +622,8 @@ async fn refused(b: &mut Browser, path: &str, body: Value) -> Value {
 #[tokio::test]
 async fn vat_group_registration_is_checked() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     let run = uuid::Uuid::now_v7();
@@ -757,8 +757,8 @@ async fn vat_group_registration_is_checked() {
 /// Falcon North outside it: the pool, the browser, the companies and the consolidation group's path.
 async fn vat_group_of_two(run: &str) -> (sqlx::PgPool, Browser, [String; 3], String) {
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("{run}-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -920,8 +920,8 @@ async fn file(b: &mut Browser, path: &str, filed_at: &str) {
 #[tokio::test]
 async fn a_member_joining_on_a_day_the_fta_set_brings_only_its_days() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgm-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1083,8 +1083,8 @@ async fn a_member_leaves_on_a_day_the_fta_set() {
 #[tokio::test]
 async fn assigned_calendar_and_emirate_split() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("shop-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1161,8 +1161,8 @@ async fn assigned_calendar_and_emirate_split() {
 #[tokio::test]
 async fn group_apportions_residual_input_tax_over_all_members() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgp-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1231,8 +1231,8 @@ async fn group_apportions_residual_input_tax_over_all_members() {
 #[tokio::test]
 async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgw-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1351,8 +1351,8 @@ async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns
 #[tokio::test]
 async fn a_member_that_left_keeps_nothing_of_a_return_approved_again() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgs-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1399,8 +1399,8 @@ async fn a_member_that_left_keeps_nothing_of_a_return_approved_again() {
 #[tokio::test]
 async fn joining_a_group_keeps_the_residual_vat_recovered_before() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgj-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1457,8 +1457,8 @@ async fn file_vat_return(b: &mut Browser, id: &str, start: &str, filed_at: &str)
 #[tokio::test]
 async fn the_group_reports_the_last_tax_year_of_a_member_that_joined() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgy-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1573,8 +1573,8 @@ async fn the_group_reports_the_last_tax_year_of_a_member_that_joined() {
 #[tokio::test]
 async fn a_member_on_other_quarters_joins_a_vat_group() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgs-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -1625,8 +1625,8 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1904,8 +1904,8 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
 #[tokio::test]
 async fn loss_transfers_need_both_owners_and_one_financial_year() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -2052,8 +2052,8 @@ async fn vat_summary_excludes_sales_inside_effective_membership() {
 #[tokio::test]
 async fn supplies_made_before_joining_stay_taxable_on_both_sides() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgj-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2130,8 +2130,8 @@ async fn supplies_made_before_joining_stay_taxable_on_both_sides() {
 #[tokio::test]
 async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2207,8 +2207,8 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
 #[tokio::test]
 async fn filing_a_group_return_locks_its_members_in_one_order() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgl-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2253,8 +2253,8 @@ async fn filing_a_group_return_locks_its_members_in_one_order() {
 #[tokio::test]
 async fn the_group_return_and_its_files_carry_every_member() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgf-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -2356,8 +2356,8 @@ fn journal(date: &str, debit: &str, credit: &str, amount: &str) -> Value {
 /// A browser of a new owner on the test database, with the database.
 async fn owner(prefix: &str) -> Option<(Browser, sqlx::PgPool)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Aisha", &format!("{prefix}-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -4333,8 +4333,8 @@ async fn bought(
 #[tokio::test]
 async fn a_group_that_ends_washes_its_last_year_up_in_its_final_return() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vge-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -4406,8 +4406,8 @@ async fn a_group_that_ends_washes_its_last_year_up_in_its_final_return() {
 #[tokio::test]
 async fn a_members_group_days_from_joining_to_leaving() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgd-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -4536,8 +4536,8 @@ async fn a_members_group_days_from_joining_to_leaving() {
 #[tokio::test]
 async fn a_members_scheme_year_in_a_filed_group_return_keeps_its_use() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let mut b = Browser::new(&app);
     b.register("Owner", &format!("vgs-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
@@ -4734,8 +4734,8 @@ async fn trial_balance(b: &mut Browser, cid: &str, as_of: &str) -> Value {
 #[tokio::test]
 async fn a_members_days_are_the_same_live_and_restored() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // Q4 2026 is filed in January 2027: a later filing clock (returns are filed once their period ended).
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);
@@ -4819,8 +4819,8 @@ async fn a_members_days_are_the_same_live_and_restored() {
 #[tokio::test]
 async fn a_member_registered_again_after_a_restore_keeps_its_groups_returns() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // Q4 2026 is filed in January 2027: a later filing clock (returns are filed once their period ended).
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let mut b = Browser::new(&app);

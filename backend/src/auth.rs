@@ -257,6 +257,7 @@ fn session_cookie(cfg: &Config, value: &str, max_age: i64) -> HeaderValue {
 
 /// Middleware for every authenticated route.
 pub async fn require_session(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let (state, limit) = (st.clone(), (st.time_limit)(req.uri().path()));
     let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let run = async move {
         match authenticate(&st, req).await {
@@ -265,14 +266,25 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
             Err(e) => e.into_response(),
         }
     };
-    if read { run.await } else { to_its_end(run).await }
+    if read { run.await } else { to_its_end(&state, limit, run).await }
 }
 
 /// A write runs to its end in a task of its own: hyper drops a handler's future when the client disconnects (a
 /// closed tab, a proxy's timeout), which would stop a write between its steps (a bank line saved as matched
-/// before its payments are recorded). Only the response is lost then.
-pub(crate) async fn to_its_end(run: impl Future<Output = Response> + Send + 'static) -> Response {
+/// before its payments are recorded). Only the response is lost then. It ends at `limit`, and a stopping server waits
+/// for it a little.
+pub(crate) async fn to_its_end(
+    st: &AppState,
+    limit: std::time::Duration,
+    run: impl Future<Output = Response> + Send + 'static,
+) -> Response {
     use tracing::Instrument;
+    let working = st.work();
+    let run = async move {
+        let done = crate::within(limit, false, run).await;
+        drop(working);
+        done
+    };
     tokio::spawn(run.in_current_span()).await.unwrap_or_else(|e| {
         tracing::error!("request handler failed: {e}");
         AppError::internal("request handler failed").into_response()

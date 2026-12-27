@@ -705,6 +705,7 @@ fn batch_len(sizes: &[(Uuid, i32)]) -> usize {
 /// tokens and the recovery key, and drops pending invitations (they carry the old key).
 // shortcut: re-encrypts everything in one transaction; fine for SME volumes, batch it for very large tenants.
 pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult<i32> {
+    crate::db::may_rest(tx, "10min").await?;
     let row = sqlx::query(
         "SELECT key_version, data, logo_enc, asp_enc, filing_enc, ai_enc, payments_enc, recovery_public_key FROM companies \
          WHERE id = $1 FOR UPDATE",
@@ -1024,6 +1025,8 @@ pub(crate) async fn archive_audit(
     let f = q.filter()?;
     let key = crate::return_file::key(&st.db).await?;
     let limit = crate::files::FILE_MAX - seal_csv(&key, String::new()).len();
+    // The query keeps its connection while each part is written on others.
+    let _turn = ctx.turns.turn(Some(ctx.id)).await?;
     let mut entries = audit_rows(st, ctx, &f, None, None);
     let mut ids = Vec::new();
     let header = list_header(AUDIT_COLUMNS);

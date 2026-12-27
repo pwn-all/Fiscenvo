@@ -60,8 +60,8 @@ async fn key_check_refusals_and_alerts() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_deepseek_url = fake_provider().await;
     let app = app(AppState::new(db.clone(), cfg));

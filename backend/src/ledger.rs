@@ -5652,7 +5652,7 @@ fn sale_values(s: &Stored) -> Vec<Decimal> {
 pub(crate) async fn sell_assets(
     st: &AppState,
     ctx: &CompanyCtx,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::PgConnection,
     s: &Stored,
     original: Option<Uuid>,
 ) -> AppResult<()> {
@@ -5672,7 +5672,7 @@ pub(crate) async fn sell_assets(
         )
         .bind(ctx.id)
         .bind(id)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await?;
         let stored: Vec<StoredAsset> = rows
             .iter()
@@ -5728,7 +5728,7 @@ pub(crate) async fn sell_assets(
                 }
                 if sale.debited.is_none() && earlier_debits.is_none() {
                     let mut amounts = HashMap::<Uuid, Decimal>::new();
-                    for d in invoices::load_kinds(&mut **tx, ctx, false).await?.iter().filter(|d| {
+                    for d in invoices::load_kinds(&mut *tx, ctx, false).await?.iter().filter(|d| {
                         d.issued() && d.doc.input.debit_note.as_ref().and_then(|n| n.original_invoice_id) == original
                     }) {
                         for (line, amount) in d.doc.input.lines.iter().zip(sale_values(d)) {
@@ -5783,7 +5783,7 @@ pub(crate) async fn sell_assets(
         .bind(ctx.id)
         .bind(expense_id)
         .bind(seal_doc(&ctx.dek, "fixed_assets", row_id, &data))
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     }
     Ok(())
