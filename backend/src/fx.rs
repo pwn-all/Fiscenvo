@@ -1002,6 +1002,9 @@ pub struct RunData {
     pub posted_bank: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub complete_bank: bool,
+    /// Include direct supplier payments only in runs saved with this rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bill_bank: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1073,7 +1076,13 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
     let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
-    let mut data = RunData { posted_bank: true, complete_bank: true, by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut data = RunData {
+        posted_bank: true,
+        complete_bank: true,
+        bill_bank: true,
+        by: Some(ctx.auth.user_id),
+        ..Default::default()
+    };
     let mut e = Errors::default();
     for currency in books.foreign_currencies(date) {
         let given = req.rates.get(&currency).copied();

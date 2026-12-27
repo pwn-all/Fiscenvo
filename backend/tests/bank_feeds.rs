@@ -1144,8 +1144,11 @@ async fn bank_notifications_between_statements() {
     let debit_id = debit["id"].as_str().unwrap().to_string();
     acct.ok("POST", &format!("{base}/bank/transactions/{debit_id}/categorise"), Some(json!({ "account": "7100" })))
         .await;
-    fake.lock().unwrap().lines =
-        vec![booked("s1", day, "-100.00", "R1"), booked("s2", day, "250.00", "R2"), booked("s3", day, "-4.00", "R3")];
+    fake.lock().unwrap().lines = vec![
+        booked("s1", "2026-12-16", "-100.00", "R1"),
+        booked("s2", day, "250.00", "R2"),
+        booked("s3", day, "-4.00", "R3"),
+    ];
     let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
     assert_eq!(
         (s["accounts"][0]["imported"].as_u64(), s["accounts"][0]["duplicates"].as_u64()),
@@ -1156,6 +1159,10 @@ async fn bank_notifications_between_statements() {
     assert_eq!(got.len(), 3, "{got:?}");
     assert!(got.iter().all(|l| l["provisional"] == false));
     let paired = got.iter().find(|l| l["id"] == debit_id.as_str()).unwrap();
+    assert_eq!(paired["date"], day);
+    assert_eq!(s["accounts"][0]["issues"], json!([{"line":debit_id,"code":"date_kept","booking_date":"2026-12-16"}]));
+    let saved = viewer.ok("GET", &feeds, None).await;
+    assert_eq!(saved["connections"][0]["last"]["accounts"][0]["issues"], s["accounts"][0]["issues"]);
     assert_eq!(
         (paired["status"].as_str(), paired["description"].as_str()),
         (Some("categorised"), Some("Notified e1")),
@@ -1475,6 +1482,25 @@ async fn bank_notifications_between_statements() {
     assert!(got.iter().all(|l| l["amount"] != "-21.00"), "the unconfirmed line is gone: {got:?}");
     let kept: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-20.00").collect();
     assert_eq!((kept.len(), kept[0]["provisional"].as_bool()), (1, Some(false)), "the statement's line stays: {got:?}");
+    // A changed reconciled amount waits for reset while unrelated lines continue to arrive.
+    fake.lock().unwrap().queue = vec![notified("chg", "ext-aed", "2026-12-21", "-25.00", Some("CHG"))];
+    automation(&mut acct).await;
+    let changed = lines(&mut ceo).await.into_iter().find(|l| l["description"] == "Notified chg").unwrap();
+    let path = format!("{base}/bank/transactions/{}", changed["id"].as_str().unwrap());
+    acct.ok("POST", &format!("{path}/categorise"), Some(json!({"account":"7100"}))).await;
+    fake.lock().unwrap().lines =
+        vec![booked("n-chg", "2026-12-21", "-25.50", "CHG"), booked("clean", "2026-12-22", "-45.00", "OK")];
+    let partial = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(partial["imported"], 1);
+    assert_eq!(partial["accounts"][0]["skipped"], 1);
+    assert_eq!(partial["accounts"][0]["issues"][0]["line"], changed["id"]);
+    assert_eq!(partial["accounts"][0]["issues"][0]["code"], "feed_line_changed");
+    acct.ok("POST", &format!("{path}/reset"), None).await;
+    let retry = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(retry["accounts"][0]["issues"], json!([]));
+    let got = lines(&mut ceo).await;
+    assert!(got.iter().any(|l| l["id"] == changed["id"] && l["amount"] == "-25.50" && l["provisional"] == false));
+    assert_eq!(got.iter().filter(|l| l["amount"] == "-45.00").count(), 1);
 }
 
 /// A statement's ids are the bank's postings, whatever order notifications and statements come in: two postings of the

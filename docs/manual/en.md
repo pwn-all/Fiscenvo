@@ -1865,6 +1865,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   accounts only, with a priority; they post, split (by percent, amount or the rest) or make a purchase. **Try on the
   last 90 days** shows what a rule would do before you save it.
 - For transfers, categorise the first line to the other account. Match the reciprocal line within five days.
+  When the bank deducts a fee in transit, check the shortfall shown against 7100 in Suggestions before accepting the same-currency transfer.
   For different currencies review the AED exchange difference in Suggestions before accepting a wide spread.
   Both dates must be open.
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
@@ -1879,7 +1880,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
-  takes the final amount and date while unmatched. Reset and sync again if the bank changed a reconciled amount or date. On confirmation, nothing is added twice. A line the statement
+  takes the final amount and date while unmatched. Bank feeds links to changed lines. A reconciled date stays in the books when only the booking date differs. For a changed amount in an open period, reset and sync again. Other lines continue to arrive. On confirmation, nothing is added twice. A line the statement
   never brings stays marked **Notified**: undo its bank notification under **Imports** to remove it (lines the
   statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
   there.
@@ -1889,13 +1890,16 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
   repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
-  type the **Interest in this repayment** from the bank statement; a variable-rate instalment suggested on the line
+  type the **Interest in this repayment** from the bank statement. Interest rounded by the bank, up to AED 1.00 in all, stays in accrued interest and the next instalment is still
+  suggested. A variable-rate instalment suggested on the line
   has the same field beside **Accept**, and **Accept clear matches** leaves it to you), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
 - Matching a facility fee records a purchase with zero VAT recovery. In Purchases enter the receipt date
-  and recoverable percentage when you have the tax invoice. Resetting and matching reuses the purchase.
+  and recoverable percentage when you have the tax invoice. If the VAT return of the payment's period is already
+  filed, leave the purchase and enter the VAT in the adjustment column of box 9 in the return for the day you
+  received the invoice. Resetting and matching reuses the purchase.
 - For a guarantee claim, record the invocation and match only what the bank debited after using the margin.
   Undo those debits before taking back the invocation.
 - When a loan pays a supplier directly, select the bill first. Enter what the supplier receives in the bill's currency.
@@ -1969,7 +1973,8 @@ day reduces forecast cash on that date if you have access to payroll totals.
 **Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
 month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
 approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
-and your own items. Ordinary AED cheques count even before allocation, security cheques only once called.
+and your own items. Ordinary AED cheques count even before allocation, in place of the open documents of the same customer or supplier
+they cover; security cheques only once called.
 With bank access, sent supplier transfers count net of credits on the execution date. Tick **Customers pay as late as they usually do** to move invoices by each customer's average
 delay. **Add an item** for a what-if (a new loan, a large order) or name a **Scenario** to see it only when chosen;
 move an invoice's or bill's expected date when you know better. Owners and admins set a **Low-balance alert**: the

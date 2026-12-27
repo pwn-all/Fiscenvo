@@ -2686,8 +2686,20 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
             return Err(filings::adjusting_entries_only("purchase"));
         }
     }
-    // Neither the old nor the new version may post into a filed period.
-    ensure_open(&st, &ctx, &e.data, e.imported).await?;
+    // Neither the old nor the new version may post into a filed period. The tax invoice of a charge that recovered
+    // nothing may arrive once the return of its payment is filed: the refusal says where its VAT goes (Art. 55).
+    let late_invoice = e.data.recoverable_percent.is_zero()
+        && !data.recoverable_percent.is_zero()
+        && data.tax_point() > e.data.tax_point()
+        && !filings::is_locked(&st.db, ctx.id, data.tax_point()).await?;
+    ensure_open(&st, &ctx, &e.data, e.imported).await.map_err(|err| match err {
+        AppError::Api { code: "period_locked", .. } if late_invoice => AppError::conflict(
+            "late_tax_invoice",
+            "The return of this purchase's period is filed: keep the purchase as it is and enter the VAT in box 9's \
+             adjustment column of the return for the day its tax invoice was received",
+        ),
+        err => err,
+    })?;
     ensure_open(&st, &ctx, &data, e.imported).await?;
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.

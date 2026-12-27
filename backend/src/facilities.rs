@@ -373,7 +373,9 @@ pub async fn instalments(
 }
 
 /// Allocate principal and accrued interest independently, earliest first. Only variable-rate rows
-/// use the count of interest payments because their scheduled amounts are estimates.
+/// use the count of interest payments because their scheduled amounts are estimates. The bank rounds each
+/// instalment its own way: what fixed-rate interest differs by in all, up to `SETTLEMENT_GAP`, stays on 2620 until
+/// the last repayment and is neither the next instalment nor taken off it.
 fn remaining(d: &FacilityData, m: &Moved) -> impl Iterator<Item = (Instalment, Decimal, Decimal)> {
     let mut principal = m.repaid;
     let settled = closed_on(d, m).is_some();
@@ -388,7 +390,14 @@ fn remaining(d: &FacilityData, m: &Moved) -> impl Iterator<Item = (Instalment, D
         } else if !variable {
             let used = row.interest.min(applied);
             applied -= used;
-            row.interest - used
+            let left = row.interest - used;
+            if left.is_zero() || (used > Decimal::ZERO && p == row.principal && left <= SETTLEMENT_GAP) {
+                Decimal::ZERO
+            } else if used <= SETTLEMENT_GAP {
+                row.interest
+            } else {
+                left
+            }
         } else if !row.interest.is_zero() && paid > 0 {
             paid -= 1;
             Decimal::ZERO
@@ -776,7 +785,8 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 
 /// A fils: what the app's principal of a loan may differ from the bank's and still be repaid in full.
 const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
-/// The most principal the bank's final settlement may leave of the app's: the rounding of its schedule, AED 1.00.
+/// The most principal the bank's final settlement may leave of the app's, and the most a fixed rate's interest paid may
+/// differ from the schedule's: the rounding of its schedule, AED 1.00.
 const SETTLEMENT_GAP: Decimal = Decimal::ONE;
 /// How many days before an instalment's due date the bank's final settlement may come and still be that instalment,
 /// with no confirmation of what it leaves: a debit brought forward over a weekend or a holiday.
@@ -2227,6 +2237,26 @@ mod tests {
             schedule(&loan("100000", "2026-01-01", "2126-01-01", "100", "equal", 12, "30/360"))[0].principal,
             d("1000.00")
         );
+    }
+
+    /// What 120,000 at 6% in 12 equal parts (600, 550, 500 … of interest) asks next once its first instalments were
+    /// repaid with this much interest in all: rounding up to AED 1.00 either way is not carried over, a part payment is.
+    #[test]
+    fn interest_rounding_is_not_the_next_instalment() {
+        let f = loan("120000", "2026-01-01", "2027-01-01", "6", "equal", 1, "30/360");
+        let next = |repaid: &str, interest: &str| {
+            let m = Moved { drawn: d("120000"), repaid: d(repaid), interest: d(interest), ..Default::default() };
+            let (r, p, i) = remaining(&f, &m).find(|(_, p, i)| !(p + i).is_zero()).unwrap();
+            (r.date, p, i)
+        };
+        let (feb, mar) = ("2026-02-01".to_string(), "2026-03-01".to_string());
+        assert_eq!(next("0", "0"), (feb.clone(), d("10000"), d("600")));
+        for interest in ["599.00", "599.99", "600.00", "600.01", "601.00"] {
+            assert_eq!(next("10000", interest), (mar.clone(), d("10000"), d("550")), "{interest}");
+        }
+        assert_eq!(next("10000", "598.99"), (feb.clone(), d("0"), d("1.01")));
+        assert_eq!(next("10000", "240"), (feb, d("0"), d("360")));
+        assert_eq!(next("20000", "1149.98").0, "2026-04-01", "two instalments a fils short each");
     }
 
     /// The current portion is what the schedule repays in the next 12 months (IAS 1.69): a 24-month loan at its start.

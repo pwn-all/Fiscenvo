@@ -206,6 +206,34 @@ fn recorded_cash(ctx: &CompanyCtx, books: &crate::ledger::Books, today: Date, to
     (opening, recorded)
 }
 
+/// A cheque recorded without its document (`amount`, signed) is the money of the open documents of its party, earliest
+/// first: they keep only what it does not cover, or the same money would count twice.
+fn cover(
+    flows: &mut [Flow],
+    parties: &HashMap<Uuid, (Option<Uuid>, String)>,
+    (contact, name): (Option<Uuid>, &str),
+    amount: Decimal,
+) {
+    let source = if amount > Decimal::ZERO { "receivable" } else { "payable" };
+    let mut open: Vec<&mut Flow> = flows
+        .iter_mut()
+        .filter(|f| f.source == source && f.amount.is_sign_positive() == amount.is_sign_positive())
+        .filter(|f| {
+            f.id.and_then(|id| parties.get(&id)).is_some_and(|(c, n)| match (contact, c) {
+                (Some(a), Some(b)) => a == *b,
+                _ => n == name,
+            })
+        })
+        .collect();
+    open.sort_by_key(|f| f.date);
+    let mut left = amount.abs();
+    for f in open {
+        let covered = left.min(f.amount.abs());
+        left -= covered;
+        f.amount -= if amount > Decimal::ZERO { covered } else { -covered };
+    }
+}
+
 /// Every expected movement from `today` to `to` (what is overdue comes in or goes out today).
 async fn flows(
     st: &AppState,
@@ -216,6 +244,8 @@ async fn flows(
 ) -> AppResult<(Decimal, Vec<Flow>)> {
     let books = crate::ledger::Books::load(st, ctx).await?;
     let (opening, mut out) = recorded_cash(ctx, &books, today, to);
+    // Whose AED document it is (contact and name), for the cheques recorded without one.
+    let mut parties: HashMap<Uuid, (Option<Uuid>, String)> = HashMap::new();
     let items = load_items(st, ctx).await?;
     let moved: HashMap<Uuid, Date> =
         items.iter().filter_map(|(_, i)| Some((i.document_id?, v::parse_date(&i.date)?))).collect();
@@ -229,6 +259,9 @@ async fn flows(
             let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             let lateness = s.doc.input.customer_id.and_then(|c| late.get(&c)).copied().unwrap_or(0);
             let who = s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
+            if s.doc.input.currency == "AED" {
+                parties.insert(s.id, (s.doc.input.customer_id, v::fold(&who)));
+            }
             for (due, amount) in asked(s, today) {
                 out.push(Flow {
                     date: at(s.id, due, lateness),
@@ -291,6 +324,9 @@ async fn flows(
                 continue;
             }
             let due = e.data.due_date.as_deref().and_then(v::parse_date);
+            if e.data.currency == "AED" {
+                parties.insert(e.id, (e.data.supplier_id, v::fold(&e.data.supplier_name)));
+            }
             out.push(Flow {
                 date: at(e.id, due, 0),
                 amount: -round2(open * e.data.fx()),
@@ -340,6 +376,9 @@ async fn flows(
             crate::cheques::open_for_forecast(st, ctx).await?.into_iter().filter(|c| !c.by_hand && c.currency == "AED")
         {
             let amount = if c.incoming { c.amount } else { -c.amount };
+            if c.unallocated {
+                cover(&mut out, &parties, (c.contact_id, &v::fold(&c.party)), amount);
+            }
             let label = format!("Cheque {} {}", c.number, c.party);
             out.push(Flow { date: c.cheque_date.max(today), amount, source: "cheque", label, id: Some(c.id) });
         }

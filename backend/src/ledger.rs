@@ -3415,6 +3415,7 @@ pub(crate) struct BankAmounts {
     pub payments: HashMap<(Uuid, Option<Uuid>), Decimal>,
     pub legacy_credits: HashMap<Uuid, Decimal>,
     pub receipts: HashMap<String, Vec<BankReceipt>>,
+    pub bill_payments: HashMap<String, Vec<BankReceipt>>,
     pub cheques: HashMap<Uuid, Decimal>,
 }
 
@@ -3458,6 +3459,24 @@ impl Sources {
                 let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
                 for m in bill_payments_aed(e, &bill_values(e, total, self.rules_from)) {
                     out.payments.insert((e.id, Some(m.id)), sign * m.money);
+                    if e.data.currency != "AED"
+                        && !m.cheque
+                        && !m.retention
+                        && e.imported.is_none_or(|cut| m.day > cut)
+                        && e.data.paid().iter().any(|p| {
+                            p.id == m.id
+                                && p.account.is_some()
+                                && crate::expenses::MONEY_METHODS.contains(&p.method.as_str())
+                        })
+                    {
+                        out.bill_payments.entry(m.account).or_default().push((
+                            m.id,
+                            e.data.currency.clone(),
+                            m.day,
+                            sign * m.amount,
+                            sign * m.money,
+                        ));
+                    }
                     if m.cheque
                         && let Some((_, _, line)) = m.cleared
                     {
@@ -3482,7 +3501,7 @@ impl Sources {
 /// supplier retention still owed (2010), and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::at`). Deemed supplies hold no receivable.
-fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool) -> Vec<Open> {
+fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) -> Vec<Open> {
     let current = src.rules_from.is_none_or(|from| day >= from);
     let mut out = Vec::new();
     for s in src.invoices.iter().filter(|s| s.doc.input.currency != "AED" && !s.doc.deemed) {
@@ -3549,7 +3568,7 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool
         }
     }
     for a in &src.fx_accounts {
-        let (fcy, carried) = a.at(day, posted_bank, complete_bank);
+        let (fcy, carried) = a.at(day, rules);
         out.push(Open { document: None, account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
     // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
@@ -3569,7 +3588,7 @@ fn revaluations(src: &Sources, group: bool) -> Vec<Posting> {
     let mut out = Vec::new();
     for run in &src.runs {
         let mut by: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-        for o in open_foreign(src, run.date, run.data.posted_bank, run.data.complete_bank) {
+        for o in open_foreign(src, run.date, Some(&run.data)) {
             if let Some(rate) = run.data.rates.get(&o.currency) {
                 let diff = round2(o.fcy * rate) - o.carried;
                 // Keep the run intact in the member's ledger. In group reports keep
@@ -3950,7 +3969,7 @@ impl Books {
     }
     /// Signed AED balances before revaluation, including the actual settlement rounding.
     pub(crate) fn foreign_balances(&self, day: Date, account: &str) -> HashMap<Uuid, Decimal> {
-        open_foreign(&self.src, day, true, true)
+        open_foreign(&self.src, day, None)
             .into_iter()
             .filter(|o| o.account == account)
             .filter_map(|o| Some((o.document?, o.carried)))
@@ -4006,7 +4025,7 @@ impl Books {
     }
     /// The currencies of the balances a revaluation run on `day` restates (B063).
     pub fn foreign_currencies(&self, day: Date) -> Vec<String> {
-        let mut all: Vec<String> = open_foreign(&self.src, day, true, true).into_iter().map(|o| o.currency).collect();
+        let mut all: Vec<String> = open_foreign(&self.src, day, None).into_iter().map(|o| o.currency).collect();
         all.sort();
         all.dedup();
         all

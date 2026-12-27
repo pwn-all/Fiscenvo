@@ -160,6 +160,8 @@ pub struct Answer {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Resume {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issues: Vec<bank::FeedIssue>,
     from: String,
     to: String,
     cursor: String,
@@ -779,20 +781,28 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         }
         // Lines the account already had from statement files stay with them.
         lines.retain(|l| handover.is_none_or(|h| l.line.date >= h));
-        let (imported, duplicates, skipped) =
+        let (imported, duplicates, skipped, mut issues) =
             bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &lines, false).await?;
         imported_total += imported;
+        if let Some(prev) = resume {
+            issues.extend(prev.issues);
+        }
+        // Never advance beyond an unresolved booking, even when it came on an earlier page.
+        let retry = issues.iter().filter(|i| i.code != "date_kept").filter_map(|i| date(&i.booking_date)).min();
         // The checkpoint moves only once the whole range was read; otherwise the next sync resumes it.
         let incomplete = cursor.is_some();
         match cursor.take() {
             Some(c) => {
-                f.data.resume.insert(ext.clone(), Resume { from: from.to_string(), to: to.to_string(), cursor: c });
+                f.data.resume.insert(
+                    ext.clone(),
+                    Resume { from: from.to_string(), to: to.to_string(), cursor: c, issues: issues.clone() },
+                );
             }
             None => {
                 f.data.resume.remove(&ext);
                 if let Some(d) = latest {
                     let keep = f.data.synced_to.get(&ext).and_then(|s| date(s)).max(Some(d)).unwrap_or(d);
-                    f.data.synced_to.insert(ext.clone(), keep.to_string());
+                    f.data.synced_to.insert(ext.clone(), retry.map_or(keep, |r| r.min(keep)).to_string());
                 }
             }
         }
@@ -805,7 +815,7 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             unfinished.get_or_insert_with(|| ext.clone());
         }
         results.push(json!({ "account": ext, "bank_account_id": app, "imported": imported, "duplicates": duplicates,
-                             "skipped": skipped, "invalid": bad, "balance": balance, "incomplete": incomplete }));
+                             "skipped": skipped, "issues":issues, "invalid": bad, "balance": balance, "incomplete": incomplete }));
     }
     // An account never reached goes first next time; else the one the budget cut short.
     f.data.next_account = skipped.or(unfinished);

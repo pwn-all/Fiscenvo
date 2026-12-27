@@ -205,7 +205,7 @@ notes (what is written off as a bad debt is no longer open). Customer retention 
 in 1105 and amounts held back from suppliers in 2010 until release. The run also covers
 foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
 lines matched or posted, each carried at the rate it was posted at, including signed immediate supplier
-credits and receipts explicitly recorded into an account of the invoice currency before statement matching.
+credits, customer receipts and supplier payments or refunds recorded explicitly on a bank account in the document currency before statement matching.
 Each payment counts once. Saved runs keep their calculation method. For unrecorded receipts, a line still to reconcile is not in the books, and
 the invoice it may pay is revalued instead; an account with nothing left in its currency but dirhams still carried, as
 when USD 1,000 came in at 3.60 and went out at 3.70, is restated to nil). Each currency's closing rate is the one typed, else the Central Bank of

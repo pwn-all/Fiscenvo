@@ -541,7 +541,11 @@ between two own accounts posts once, from the money-out side, when both legs are
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived. Within five days reciprocal categorisations
 pair once, at equal amounts for the same currency or within 1% in AED for different currencies.
-Both dates must be open. For a wider spread review the signed AED gain or loss in Suggestions and
+Both dates must be open. A same-currency receipt short by up to 10% of the amount sent (or up to 100 in its currency,
+when that is more) is not categorised to the other account on its own (`422 account: confirm_transfer`): if the
+shortfall is a bank fee, match it to the debit as a transfer. The fee posts to 7100 at the receiving line’s rate, with
+any separate exchange difference on 7300. A wider gap is taken for another transfer; Suggestions still offers the pair.
+For different currencies with a wider spread review the signed AED gain or loss in Suggestions and
 match the specific counterpart with a transfer link. Reset breaks the saved pairing.
 
 Each bank account has its own ledger code (1010, 1011, …, skipping codes of custom ledger accounts;
