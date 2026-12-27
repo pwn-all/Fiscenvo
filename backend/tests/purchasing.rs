@@ -2021,4 +2021,15 @@ async fn an_unregistered_company_books_input_vat_as_cost() {
     let url = format!("{base}/expenses/{}", chairs["id"].as_str().unwrap());
     b.ok("PUT", &url, Some(chairs)).await;
     assert_eq!(claims(&b.ok("GET", &close, None).await), 1);
+
+    // The file omits the percentage. Its default cannot create a claim.
+    let row = json!({"date":"2026-11-15","supplier_name":"Supply Co","supplier_country":"AE",
+        "description":"Printer","category":"other","currency":"AED","document_number":"FILE-1",
+        "net_amount":"1000","vat_amount":"50","treatment":"standard"});
+    let file = b.ok("POST", &format!("{base}/import/expenses"), Some(json!({"rows":[row]}))).await;
+    assert_eq!(file["created"]["expenses"], 1);
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+    // The explicit edit above claimed 50 on the chairs. The import adds only cost.
+    assert_eq!((tb_amount(&tb, "7900"), tb_amount(&tb, "1300")), (Decimal::from(2050), Decimal::from(50)));
+    assert_eq!(claims(&b.ok("GET", &close, None).await), 1);
 }

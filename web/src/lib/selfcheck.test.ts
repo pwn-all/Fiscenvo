@@ -6,7 +6,7 @@ import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecima
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { editPurchaseLine, purchaseLineInput, receiptQuantities, supplierCategory } from './purchasing.ts';
+import { editPurchaseLine, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
 
 test('Foreign tax IDs can identify private buyers and sole traders', () => {
 	const c = { kind: 'individual', foreign_tax_id: 'TIN12345' };
@@ -36,6 +36,15 @@ test('Foreign orders exclude reverse charge from the amount to pay', () => {
 	assert.equal(total('AE'), '1050.00');
 	assert.equal(total('GB'), '1000.00');
 	assert.equal(supplierCategory('Z', 'GB'), 'Z');
+});
+
+test('Purchase eligibility follows the registration dates including the final day', () => {
+	const cal = { vat_first_period_start: '2026-01-15', vat_first_period_end: '2026-03-31', vat_final_period_end: '2026-11-30' };
+	assert.equal(registeredForPurchase(false, cal, '2026-11-20', '2026-11-30'), true);
+	assert.equal(registeredForPurchase(false, cal, '2026-11-20', '2026-12-01'), false);
+	assert.equal(registeredForPurchase(true, cal, '2026-01-14'), false);
+	assert.equal(registeredForPurchase(true, cal, '2026-01-15'), true);
+	assert.equal(registeredForPurchase(false, { vat_first_period_start: '2026-01-01' }, '2026-11-20'), false);
 });
 
 test('Purchase edits keep each line’s VAT use, tax treatment and supporting details', () => {

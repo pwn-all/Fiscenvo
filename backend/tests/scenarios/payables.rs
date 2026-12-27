@@ -33,6 +33,40 @@ fn document(supplier: &str, trn: Option<&str>, country: &str, number: &str, date
 }
 
 #[tokio::test]
+async fn purchase_recovery_uses_the_registration_on_its_tax_date() {
+    let mut profile = profile("Falcon Trading LLC", "", "100123456700003");
+    profile["vat_registered"] = json!(false);
+    let Some(mut co) = Co::start("Owner", profile).await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let cal = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","vat_final_period_end":"2026-11-30","ct_year_end_month":12});
+    u.put(&format!("{base}/tax-settings"), cal).await;
+    let path = format!("{base}/expenses");
+    let row = |number: &str, on: &str| {
+        document(
+            "Gulf",
+            Some(TRN_GULF),
+            "AE",
+            number,
+            on,
+            json!({"category":"other","net_amount":"10000","vat_amount":"500"}),
+        )
+    };
+    let late = u.post(&path, row("G1", "2026-11-20")).await;
+    assert_eq!(d(&late["recoverable_percent"]), dec("100"));
+    let close = u.get(&format!("{base}/close/2026-11-30")).await;
+    let check = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "input_vat_not_registered").unwrap();
+    assert_eq!(check["count"], 0);
+    let ret = check_vat(u, &base, "2026-10-01", "2026-11-30", "late bill").await;
+    assert_eq!(vat_box(&ret, "9"), (dec("10000"), dec("500"), Decimal::ZERO));
+    let after = u.post(&path, row("G2", "2026-12-05")).await;
+    assert_eq!(d(&after["recoverable_percent"]), Decimal::ZERO);
+    let tb = check_books(u, &base, "2026-12-31", "after deregistration", Expect::default()).await;
+    assert_eq!(tb.get("1300"), dec("500"));
+    assert_eq!(tb.get("7900"), dec("20500"));
+}
+
+#[tokio::test]
 async fn credit_cancels_the_taxable_part_of_an_unpaid_bill() {
     let Some(mut co) = Co::start("Owner", profile("Falcon Trading LLC", "", "100123456700003")).await else { return };
     let base = co.base.clone();

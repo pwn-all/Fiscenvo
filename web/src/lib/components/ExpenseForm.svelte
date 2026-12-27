@@ -19,10 +19,11 @@
 		type ExpenseInput,
 		type ExtractResult,
 		type PurchaseLine,
+		type TaxSettings,
 		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import { purchaseProject, type ProjectList } from '#lib/projects.ts';
-	import { editPurchaseLine, purchaseLineInput } from '#lib/purchasing.ts';
+	import { editPurchaseLine, purchaseLineInput, registeredForPurchase } from '#lib/purchasing.ts';
 	import type { BankOverview } from '#lib/bank.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
@@ -299,7 +300,12 @@
 
 	// A company with exempt supplies says what each purchase is used for (partial exemption).
 	let exemptSupplies = $state(false);
+	let calendar = $state<TaxSettings>();
 	onMount(() => {
+		get<TaxSettings>(`/api/companies/${cid}/tax-settings`).then(
+			(s) => (calendar = s),
+			() => {} // without access to the tax settings the company's profile decides
+		);
 		get<VatRecoverySettings>(`/api/companies/${cid}/tax-settings/recovery`).then(
 			(s) => (exemptSupplies = s.exempt_supplies),
 			() => {} // without access to the tax settings the choice shows only when already made
@@ -582,7 +588,10 @@
 		}))
 	);
 	// Not registered for VAT: the server books the VAT of a new purchase as cost (docs/PURCHASING.md "Lines").
-	const noRecovery = $derived(!expense && app.company?.profile.vat_registered === false);
+	const noRecovery = $derived(!expense && !registeredForPurchase(
+		!!app.company?.profile.vat_registered, calendar, x.date, x.supply_date || '', more.received_on,
+		more.vat_later && more.doc !== 'credit_note' ? more.vat_date : ''
+	));
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
 	const imported = $derived(split ? lines.some((l) => l.treatment === 'import_goods') : x.treatment === 'import_goods');

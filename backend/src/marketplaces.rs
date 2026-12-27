@@ -320,6 +320,7 @@ fn totals_of(line: &Line) -> calc::Totals {
     calc::compute(std::slice::from_ref(line), &[], Decimal::ONE)
 }
 
+#[cfg(test)]
 fn total_of(line: &Line) -> Decimal {
     totals_of(line).tax_inclusive
 }
@@ -360,15 +361,23 @@ fn creditable(rooms: &[(Decimal, Decimal)], gross: Decimal, standard: bool) -> (
     best
 }
 
-/// The issued summaries of `customer` for one destination up to `until` with something left to credit, newest first,
-/// all issued alike: one credit note can name them together (`invoices::credit_references`).
-fn summaries<'a>(
-    docs: &'a [invoices::Stored],
+// Within one delivery destination a note must also match the establishment,
+// online flag and e-invoicing treatment of each original.
+struct Room {
+    date: String,
+    id: Option<Uuid>,
+    left: (Decimal, Decimal),
+    alike: (String, bool, bool, bool, bool, Option<String>, bool),
+}
+
+fn summaries(
+    docs: &[invoices::Stored],
     customer: Uuid,
     emirate: Option<&str>,
     until: &str,
     standard: bool,
-) -> Vec<(&'a invoices::Stored, (Decimal, Decimal))> {
+    company: Option<&str>,
+) -> Vec<Room> {
     let left = invoices::credits::left(docs, customer, if standard { "S" } else { "O" });
     let mut out: Vec<_> = docs
         .iter()
@@ -382,14 +391,64 @@ fn summaries<'a>(
     out.sort_by(|(a, _), (b, _)| {
         (&b.doc.input.issue_date, b.created_at, b.id).cmp(&(&a.doc.input.issue_date, a.created_at, a.id))
     });
-    let alike = |s: &invoices::Stored| {
-        let excluded = s.doc.excluded().map(str::to_string);
-        (s.doc.b2c, s.doc.deemed, s.doc.intra_group, excluded, s.doc.einvoice_voluntary)
-    };
-    if let Some(first) = out.first().map(|(s, _)| alike(s)) {
-        out.retain(|(s, _)| alike(s) == first);
+    out.into_iter()
+        .map(|(s, left)| {
+            let (location, online, _) = invoices::credit_location(s, company);
+            Room {
+                date: s.doc.input.issue_date.clone(),
+                id: Some(s.id),
+                left,
+                alike: (
+                    location.into(),
+                    online,
+                    s.doc.b2c,
+                    s.doc.deemed,
+                    s.doc.intra_group,
+                    s.doc.excluded().map(str::to_string),
+                    s.doc.einvoice_voluntary,
+                ),
+            }
+        })
+        .collect()
+}
+
+// The preview, booking and a resumed draft all allocate newest first, splitting
+// at changes of treatment or the reference limit. A preview consumes its rooms
+// so later months cannot credit the same amount again.
+fn refund_notes(rooms: &mut [Room], template: &Step, registered: bool) -> Vec<(Step, Vec<Uuid>)> {
+    let mut remaining = template.amount;
+    let mut notes = Vec::new();
+    let mut open: Vec<_> = rooms.iter_mut().filter(|r| r.date <= template.date && r.left.0 > Decimal::ZERO).collect();
+    for group in open.chunk_by_mut(|a, b| a.alike == b.alike) {
+        for batch in group.chunks_mut(1 + MAX_REFERENCES) {
+            let left: Vec<_> = batch.iter().map(|r| r.left).collect();
+            let (n, amount) = creditable(&left, remaining, registered);
+            if n == 0 {
+                continue;
+            }
+            let t = totals_of(&summary_line(String::new(), amount, registered));
+            let (mut net, mut vat) = (t.tax_exclusive, t.tax_total);
+            for room in &mut batch[..n] {
+                let (x, y) = (net.min(room.left.0), vat.min(room.left.1));
+                (net, vat) = (net - x, vat - y);
+                room.left = (room.left.0 - x, room.left.1 - y);
+            }
+            let step = Step {
+                amount,
+                total: t.tax_inclusive,
+                ecommerce: batch[0].alike.1,
+                original: batch[0].id,
+                id: None,
+                ..template.clone()
+            };
+            notes.push((step, batch[1..n].iter().filter_map(|r| r.id).collect()));
+            remaining -= amount;
+            if remaining.is_zero() {
+                return notes;
+            }
+        }
     }
-    out
+    notes
 }
 
 /// Salted, order-independent fingerprint of a report: its settlement id when it has one, else its rows.
@@ -678,20 +737,25 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     } else {
         // VATP033: a refund corrects a supply to the same destination. Per destination, what is left on the summaries,
         // newest first: (date, id once issued, net and VAT).
-        type Room = (String, Option<Uuid>, (Decimal, Decimal));
+        let establishment = company.address.emirate.as_deref();
         let mut rooms: BTreeMap<&Option<String>, Vec<Room>> = BTreeMap::new();
         for ((month, emirate), (from, to, gross_sales, gross_refunds)) in &sums.months {
             let period = format!("{name} sales {from} – {to}");
             let rooms = rooms.entry(emirate).or_insert_with(|| match profile.customer_id {
-                Some(c) => summaries(&docs, c, emirate.as_deref(), &end, registered)
-                    .into_iter()
-                    .map(|(s, room)| (s.doc.input.issue_date.clone(), Some(s.id), room))
-                    .collect(),
+                Some(c) => summaries(&docs, c, emirate.as_deref(), &end, registered, establishment),
                 None => Vec::new(),
             });
             if *gross_sales > Decimal::ZERO {
                 let t = totals_of(&summary_line(period.clone(), *gross_sales, registered));
-                rooms.insert(0, (to.to_string(), None, (t.tax_exclusive, t.tax_total)));
+                rooms.insert(
+                    0,
+                    Room {
+                        date: to.to_string(),
+                        id: None,
+                        left: (t.tax_exclusive, t.tax_total),
+                        alike: (establishment.unwrap_or("DXB").into(), true, true, false, false, None, false),
+                    },
+                );
                 let total = t.tax_inclusive;
                 steps.push(Step {
                     kind: "invoice".into(),
@@ -708,32 +772,19 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
             if *gross_refunds > Decimal::ZERO {
                 // A refund corrects the summaries this import makes (of its month or before) and the earlier ones of
                 // these customers, up to what is left on them; `run` works it out again on the issued documents.
-                let until = to.to_string();
-                rooms.retain(|r| r.2.0 > Decimal::ZERO);
-                let mut open: Vec<&mut Room> = rooms.iter_mut().filter(|r| r.0 <= until).collect();
-                let left: Vec<_> = open.iter().map(|r| r.2).collect();
-                let (n, amount) = creditable(&left, *gross_refunds, registered);
-                if n > 0 {
-                    let t = totals_of(&summary_line(period, amount, registered));
-                    let original = open[0].1;
-                    let (mut net, mut vat) = (t.tax_exclusive, t.tax_total);
-                    for room in open.iter_mut().take(n).map(|r| &mut r.2) {
-                        let (x, y) = (net.min(room.0), vat.min(room.1));
-                        (net, vat) = (net - x, vat - y);
-                        *room = (room.0 - x, room.1 - y);
-                    }
-                    steps.push(Step {
-                        kind: "credit_note".into(),
-                        date: until,
-                        amount,
-                        total: t.tax_inclusive,
-                        month: Some(month.clone()),
-                        ecommerce: true,
-                        emirate: emirate.clone(),
-                        from: Some(from.to_string()),
-                        original,
-                        ..Default::default()
-                    });
+                let template = Step {
+                    kind: "credit_note".into(),
+                    date: to.to_string(),
+                    amount: *gross_refunds,
+                    month: Some(month.clone()),
+                    emirate: emirate.clone(),
+                    from: Some(from.to_string()),
+                    ..Default::default()
+                };
+                let mut amount = Decimal::ZERO;
+                for (step, _) in refund_notes(rooms, &template, registered) {
+                    amount += step.amount;
+                    steps.push(step);
                 }
                 if amount < *gross_refunds {
                     unbooked += *gross_refunds - amount;
@@ -750,7 +801,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         if same { profile.supplier_trn.clone() } else { None }
     });
     let supplier = FeeSupplier { name: &supplier_name, trn: supplier_trn.as_deref() };
-    let mut recoverable = registered && fee_invoice.is_some() && supplier.trn.is_some();
+    let fee_registered = crate::filings::purchase_registration(st, ctx).await?(sums.end.expect("rows"));
+    let mut recoverable = fee_registered && fee_invoice.is_some() && supplier.trn.is_some();
     let mut percent = None;
     let mut credited = FeeCredits::default();
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
@@ -761,7 +813,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
             return Err(AppError::field("rows", "fee_vat_sign"));
         }
         let mut original = None;
-        if credit && registered && vat > Decimal::ZERO {
+        if credit && fee_registered && vat > Decimal::ZERO {
             let existing = duplicate.as_ref().and_then(|s| s.data.steps.iter().find(|x| x.kind == "expense_credit"));
             if let Some(done) = existing.filter(|x| x.id.is_some()) {
                 // A re-import never tries to credit the same amount a second time.
@@ -1064,10 +1116,14 @@ async fn run(
     // An interrupted plan may predate a second invoice for an order, or the explicit reference format.
     let docs = if resume && s.orders_mode { invoices::load_all(st, ctx).await? } else { Vec::new() };
     let current = order_invoices(&s.marketplace, &docs);
-    let registered = ctx.profile(&st.db).await?.vat_registered;
+    let company = ctx.profile(&st.db).await?;
+    let registered = company.vat_registered;
     let reference = payment_reference(s, id);
     let ours = |p: &invoices::Payment| p.method == METHOD && p.reference.as_deref() == Some(reference.as_str());
-    for i in 0..s.steps.len() {
+    let mut next = 0;
+    while next < s.steps.len() {
+        let i = next;
+        next += 1;
         if s.steps[i].done {
             continue;
         }
@@ -1086,16 +1142,22 @@ async fn run(
                     let mut credit = None;
                     if step.kind == "credit_note" {
                         let docs = invoices::load_all(st, ctx).await?;
-                        let open = summaries(&docs, customer, step.emirate.as_deref(), &step.date, registered);
-                        let left: Vec<_> = open.iter().map(|(_, room)| *room).collect();
-                        let (n, amount) = creditable(&left, step.amount, registered);
-                        step.amount = amount;
-                        step.total = total_of(&summary_line(String::new(), amount, registered));
-                        let short = s.steps[i].total - step.total;
+                        let mut open = summaries(
+                            &docs,
+                            customer,
+                            step.emirate.as_deref(),
+                            &step.date,
+                            registered,
+                            company.address.emirate.as_deref(),
+                        );
+                        let notes = refund_notes(&mut open, &step, registered);
+                        let short = step.total - notes.iter().map(|(s, _)| s.total).sum::<Decimal>();
                         s.unbooked += short;
                         s.left += short;
-                        (s.steps[i].amount, s.steps[i].total) = (step.amount, step.total);
-                        if n == 0 {
+                        let mut notes = notes.into_iter();
+                        let Some((mut first, refs)) = notes.next() else {
+                            s.steps[i].amount = Decimal::ZERO;
+                            s.steps[i].total = Decimal::ZERO;
                             s.steps[i].id = None;
                             s.steps[i].done = true;
                             save_step(st, ctx, id, s).await?;
@@ -1104,9 +1166,12 @@ async fn run(
                                 crate::trash::move_in(st, ctx, "invoice", d.id, tx).await?;
                             }
                             continue;
-                        }
-                        let o = open[0].0;
-                        s.steps[i].original = Some(o.id);
+                        };
+                        first.id = step.id;
+                        step = first;
+                        s.steps[i] = step.clone();
+                        s.steps.splice(next..next, notes.map(|(s, _)| s));
+                        let o = docs.iter().find(|o| Some(o.id) == step.original).expect("issued summary");
                         credit = Some(CreditNoteRef {
                             original_invoice_id: Some(o.id),
                             original_number: o.number.clone(),
@@ -1115,13 +1180,9 @@ async fn run(
                             reason_code: "DL8.61.1.D".into(),
                             reason: Some(format!("Refunds to {} customers", label(&s.marketplace))),
                             event_date: None,
-                            references: open[1..n]
-                                .iter()
-                                .map(|(s, _)| invoices::InvoiceRef {
-                                    invoice_id: Some(s.id),
-                                    number: s.number.clone().unwrap_or_default(),
-                                    issue_date: s.doc.input.issue_date.clone(),
-                                })
+                            references: refs
+                                .into_iter()
+                                .map(|id| invoices::InvoiceRef { invoice_id: Some(id), ..Default::default() })
                                 .collect(),
                             previous_aed: None,
                             values: Vec::new(),

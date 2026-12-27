@@ -365,7 +365,7 @@ impl Claim {
         self.claimant == Some(ctx.auth.user_id)
     }
 
-    fn to_json(&self, ctx: &CompanyCtx, registered: bool) -> Value {
+    fn to_json(&self, ctx: &CompanyCtx, registered: &impl Fn(Date) -> bool) -> Value {
         let receipts: Vec<Value> = self
             .receipts
             .iter()
@@ -376,7 +376,7 @@ impl Claim {
                 o["file_type"] = json!(r.file_type);
                 o["expense_id"] = json!(r.expense_id);
                 o["total_aed"] = json!(r.data.total_aed());
-                o["vat_recoverable"] = json!(r.data.recoverable(registered));
+                o["vat_recoverable"] = json!(r.data.recoverable(v::parse_date(&r.data.date).is_some_and(registered)));
                 o
             })
             .collect();
@@ -508,13 +508,9 @@ async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Claim, from: 
     Ok(())
 }
 
-async fn registered(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
-    Ok(ctx.profile(&st.db).await?.vat_registered)
-}
-
 async fn reply(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Json<Value>> {
     let c = load_one(st, ctx, id).await?;
-    Ok(Json(c.to_json(ctx, registered(st, ctx).await?)))
+    Ok(Json(c.to_json(ctx, &filings::purchase_registration(st, ctx).await?)))
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +630,7 @@ async fn checked_receipt(st: &AppState, ctx: &CompanyCtx, mut r: Receipt) -> App
     r.normalize();
     r.validate()?;
     if r.treatment.is_some() {
-        r.check_registration(registered(st, ctx).await?)?;
+        r.check_registration(v::parse_date(&r.date).is_some_and(filings::purchase_registration(st, ctx).await?))?;
     }
     // Active values only; none is required of the claimant (the purchase booked on approval checks them again).
     let mut e = Errors::default();
@@ -870,10 +866,11 @@ async fn approve(
     let confirmed = std::mem::take(&mut req.allow_duplicates);
     let comment = comment_of(&req);
     let mut c = decidable(&st, &ctx, id, true, req.updated_at.as_deref(), &comment).await?;
-    let registered = registered(&st, &ctx).await?;
+    let registration = filings::purchase_registration(&st, &ctx).await?;
     let claimant = c.claimant_name.clone().unwrap_or_default();
     let mut booked = Vec::new();
     for r in &c.receipts {
+        let registered = v::parse_date(&r.data.date).is_some_and(&registration);
         r.data.check_registration(registered)?;
         let mut data = r.data.expense(&c.number, &claimant, registered);
         data.normalize();
@@ -1326,9 +1323,13 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
 // ---------------------------------------------------------------------------
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let registered = registered(&st, &ctx).await?;
+    let registered = filings::purchase_registration(&st, &ctx).await?;
     Ok(Json(
-        load(&st, &ctx, Filter::default(), sees_all(&ctx)).await?.iter().map(|c| c.to_json(&ctx, registered)).collect(),
+        load(&st, &ctx, Filter::default(), sees_all(&ctx))
+            .await?
+            .iter()
+            .map(|c| c.to_json(&ctx, &registered))
+            .collect(),
     ))
 }
 
@@ -1393,10 +1394,10 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     }
     Some(
         async {
-            let registered = registered(st, ctx).await?;
+            let registered = filings::purchase_registration(st, ctx).await?;
             let f = Filter { status: input["status"].as_str(), ..Default::default() };
             let list: Vec<Value> =
-                load(st, ctx, f, sees_all(ctx)).await?.iter().map(|c| c.to_json(ctx, registered)).collect();
+                load(st, ctx, f, sees_all(ctx)).await?.iter().map(|c| c.to_json(ctx, &registered)).collect();
             Ok((json!({ "claims": list }), None))
         }
         .await,

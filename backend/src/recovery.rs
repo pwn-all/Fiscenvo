@@ -557,6 +557,9 @@ pub struct CapitalScheme {
     /// An absent marker on a stored scheme preserves its first-use calendar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_use_year: Option<bool>,
+    /// A purchase scheme dates acquisition from supply. Unmarked schemes retain the posting date.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) supply_acquisition: bool,
     /// Day monitoring begins (Art. 58(1)).
     /// Default: the acquisition date.
     pub first_use: Option<String>,

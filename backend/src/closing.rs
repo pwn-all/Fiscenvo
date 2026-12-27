@@ -193,12 +193,14 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     let missing_rates = books.missing_closing_rates(to);
     let unfiled = crate::filings::unfiled_returns(st, ctx, from, to).await?;
     // Purchases of a company not registered for VAT that still claim input tax (Decree-Law Arts. 54, 55(1)).
-    let claimed = if ctx.profile(&st.db).await?.vat_registered {
+    let registered = crate::filings::purchase_registration(st, ctx).await?;
+    let claimed = if registered(from) && registered(to) {
         0
     } else {
-        let purchases = crate::expenses::load_range(st, ctx, Some(from), Some(to)).await?;
-        purchases
+        crate::expenses::load_range(st, ctx, Some(from), Some(to))
+            .await?
             .iter()
+            .filter(|e| e.data.tax_point().is_some_and(|d| !registered(d)))
             .filter(|e| e.data.parts().iter().any(|p| !p.self_assessed() && !p.claimable_vat_aed().is_zero()))
             .count()
     };

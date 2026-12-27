@@ -2979,7 +2979,7 @@ async fn run_bill(
     b.vat_rate(st, ctx).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;
-    if !ctx.profile(&st.db).await?.vat_registered {
+    if d.book && !crate::filings::purchase_registration(st, ctx).await?(day) {
         b.recover_nothing();
     }
     crate::ledger::check_accounts(st, ctx, &mut b).await?;

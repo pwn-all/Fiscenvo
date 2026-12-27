@@ -641,7 +641,7 @@ In the editable e-commerce split, each row shows its automatic relief beside the
 Enter only additional adjustments.
 
 Every credit note consumes the original invoice's remaining amount by tax category, VAT and returned
-quantities. A credit with several references requires the same establishment emirate, online flag and, for online sales, delivery emirate. For several references the original comes first, then the additional invoices in order.
+quantities. Linked credits and debits inherit a missing establishment from the original, using the company emirate if the original has none. An invoice brought over from another app without an emirate leaves the note its own. All references must agree on establishment emirate, online flag and, for online sales, delivery emirate. For several references the original comes first, then the additional invoices in order.
 Unapplying a credit does not restore the VAT. Issuing a credit and writing off a debt lock the same
 invoice, so both operations check the outstanding consideration after all earlier credits.
 
@@ -914,7 +914,8 @@ capital assets scheme** on the asset; the form suggests it when the cost is AED 
 60 months or more. Fiscenvo does not refuse a smaller asset: staged payments can make one qualify.
 
 **The figures (Art. 58).** The asset is monitored over 10 (buildings) or 5 consecutive tax years from its first use
-in the business (58(1)). Year 1 is the tax year of acquisition (58(3)). Select the first-use basis for
+in the business (58(1)). Year 1 is the tax year of acquisition (58(3)): for a capitalised purchase, of its date of
+supply, whenever its tax invoice arrives. Select the first-use basis for
 internally developed assets and those owned before VAT registration (58(14), (17)). The register keeps each
 scheme’s selected calendar. Check it before entering changes of use.
 

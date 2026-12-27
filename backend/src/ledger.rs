@@ -2468,11 +2468,13 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
         .filter_map(|a| {
             let scheme = a.capital_scheme.clone()?;
             let purchase = expenses.iter().find(|e| a.source == "expense" && e.id == a.id);
+            let acquired =
+                purchase.filter(|_| scheme.supply_acquisition).and_then(|e| e.data.supply_day()).unwrap_or(a.acquired);
             Some(crate::recovery::CapitalAsset {
                 id: a.id,
                 name: a.name.clone(),
-                acquired: a.acquired,
-                first_use: opt_day(&scheme.first_use).unwrap_or(a.acquired),
+                acquired,
+                first_use: opt_day(&scheme.first_use).unwrap_or(acquired),
                 input_tax: scheme.input_tax.unwrap_or_default(),
                 purchase: purchase.map(|e| Box::new(e.data.clone())),
                 attribution: purchase.map(|e| capital_use(&e.data).to_owned()),
@@ -4830,12 +4832,12 @@ async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
     Ok(Json(register(&src).iter().chain(&reversed).map(|a| asset_json(a, today)).collect()))
 }
 
-/// `linked`: the acquisition date, cost and use (`ATTRIBUTIONS`) of the capitalised purchase an overlay belongs to.
-fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &str)>) -> AppResult<()> {
+/// `linked`: the posting date and capitalised purchase an overlay belongs to.
+fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, &StoredExpense)>) -> AppResult<()> {
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000_i64);
     let (acquired, cost) = match linked {
-        Some(x) => (Some(x.0), x.1),
+        Some((day, e)) => (Some(day), expense_cost(e)),
         None => {
             e.text("name", &a.name, 1, 200);
             let acquired = v::parse_date(&a.acquired);
@@ -4870,7 +4872,9 @@ fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &
     }
     e.opt_text("notes", &a.notes, 1000);
     if let Some(c) = &a.capital_scheme {
-        c.validate(&mut e, acquired, linked.map(|l| l.2), a.disposed.as_deref());
+        let purchase = linked.map(|(_, bill)| &bill.data);
+        let start = purchase.filter(|_| c.supply_acquisition).and_then(|d| d.supply_day()).or(acquired);
+        c.validate(&mut e, start, purchase.map(capital_use), a.disposed.as_deref());
     }
     e.finish()
 }
@@ -4988,6 +4992,7 @@ async fn create_asset(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Inp
 fn scheme_calendar(a: &mut AssetData, stored: Option<&AssetData>) {
     if let Some(s) = &mut a.capital_scheme {
         let prior = stored.and_then(|d| d.capital_scheme.as_ref());
+        s.supply_acquisition = prior.is_none_or(|old| old.supply_acquisition);
         if s.first_use_year.is_none() {
             s.first_use_year = prior.map_or(Some(false), |c| c.first_use_year);
         } else if s.first_use_year == Some(true) && prior.is_some_and(|c| c.first_use_year.is_none()) {
@@ -5196,7 +5201,7 @@ async fn update_asset(
         a.terms.class = None;
         a.terms.class_id = None;
         let acquired = e.data.tax_point().ok_or_else(AppError::not_found)?;
-        validate_asset(&a, &chart, Some((acquired, expense_cost(e), capital_use(&e.data))))?;
+        validate_asset(&a, &chart, Some((acquired, e)))?;
         ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))

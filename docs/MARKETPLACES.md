@@ -77,7 +77,7 @@ flag and the destination, if supplied. For each calendar month and destination t
   series. Being to a consumer, it is never an e-invoice and is never sent to the ASP
   ([E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It counts in the VAT return in the period of
   its date;
-- **one credit note** for the month's refunds: a tax credit note (Decree-Law Art. 70, Executive
+- **one or more credit notes** for the month's refunds, split by establishment, online status, e-invoicing treatment and reference limit. Each is a tax credit note (Decree-Law Art. 70, Executive
   Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the summaries of the same
   customer and destination (in AED) up to its date, the newest first, each up to what earlier credit notes left on it:
   the first is the credit note's original, the others its further references (at most 50). A summary stands for many

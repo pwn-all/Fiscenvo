@@ -1009,8 +1009,11 @@ async fn a_member_leaving_within_a_quarter_keeps_it_in_its_calendar() {
     let rep = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-10-01"), None).await;
     assert_eq!(vat_box(&own, "1b"), ("-1000.00".into(), "-50.00".into()));
     assert_eq!(own["vat"]["bad_debt_relief"]["1b"], "-100.00");
-    assert_eq!(vat_box(&own, "12").1, "-150.00");
-    assert_eq!(vat_box(&rep, "12").1, "0.00");
+    // Box 12 has VAT only, without an amount column.
+    for (filing, due) in [(&own, "-150.00"), (&rep, "0.00")] {
+        let total = filing["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "12").unwrap();
+        assert_eq!(total["vat"], due);
+    }
 }
 
 /// A member leaves on a day the FTA set within a period (Executive Regulation Art. 11(2)(b)): the group's return takes
