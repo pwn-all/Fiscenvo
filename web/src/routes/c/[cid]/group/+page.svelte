@@ -81,11 +81,14 @@
 	function toggle(id: string, on: boolean) {
 		draft.companies = on ? [...draft.companies, id] : draft.companies.filter((c) => c !== id);
 	}
+	let busy = $state(false);
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		errs = {};
 		// The version edited: a group changed meanwhile (a Tax Group return marked filed) is not overwritten (`409 group_changed`).
 		const body = { name: draft.name, companies: draft.companies, year_end_month: Number(draft.year_end_month), revision: draft.revision || undefined };
+		if (busy) return;
+		busy = true;
 		try {
 			const g = draft.id ? await put<Group>(`/api/groups/${draft.id}`, body) : await post<Group>('/api/groups', body);
 			editing = false;
@@ -101,6 +104,8 @@
 				editing = false;
 				await loadGroups();
 			}
+		} finally {
+			busy = false;
 		}
 	}
 	async function remove() {
@@ -302,7 +307,7 @@
 		/>
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (editing = false)}>{t('common.cancel')}</button>
-			<button class="btn primary" type="submit">{t('common.save')}</button>
+			<button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button>
 		</div>
 	</form>
 </Modal>

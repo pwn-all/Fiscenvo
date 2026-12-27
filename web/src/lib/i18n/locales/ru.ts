@@ -12770,4 +12770,11 @@ export const ru: Record<string, string> = {
   "ig.until_title": "Доступ: {name}",
   "ig.until_saved": "Дата окончания сохранена",
   "bank.booked_on": "Банк провёл операцию {date}. Отмените сверку строки, чтобы перенести её на этот день.",
+  "form.unclear_amount": "«{typed}» может значить {whole} или {part}. Напишите {whole} или {part}.",
+  "form.date_title": "Дата {date} верна?",
+  "form.date_body": "Эта дата отстоит от сегодняшней больше чем на год. Документ учитывается в периоде своей даты.",
+  "form.date_yes": "Дата верна",
+  "auth.again_title": "Войдите, чтобы продолжить",
+  "auth.again_sub": "Страница и всё, что вы на ней ввели, сохранятся. Войдите как {email}, затем сохраните.",
+  "auth.again_leave": "Уйти со страницы",
 };

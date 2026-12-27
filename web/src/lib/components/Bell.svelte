@@ -6,7 +6,7 @@
 	// the app is closed. Suggestions (add a passkey, finish setting up) are here too, never strips atop the page.
 	import { onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, put } from '#lib/api.ts';
+	import { del, get, poll, put } from '#lib/api.ts';
 	import { answerPasskeyOffer, offerPasskey } from '#lib/passkeys.ts';
 	import { showReminder, SETUP_STEPS, unfinished, type SetupStatus } from '#lib/setup.ts';
 	import { app, canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
@@ -47,7 +47,7 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{
+			const r = await poll<{
 				tasks: BellTask[];
 				notices?: Notice[];
 				low_stock?: number;

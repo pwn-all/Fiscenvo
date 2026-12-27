@@ -26,8 +26,9 @@ fixtures in `backend/tests/fixtures/crm/` (checked by the web self-checks too).
 | Kommo / amoCRM | Pipeline or list → Export (CSV/Excel) | long-lived token of a private integration |
 | Any CSV | columns picked by hand | – |
 
-**Files** are read on the user's device: CSV (`,` `;` or tab, UTF-8 or the app's older encoding:
-ISO-8859-1 for Salesforce's default export, Windows-1251 for Russian Bitrix24 and Kommo accounts), XLSX
+**Files** are read on the user's device: CSV (`,` `;` or tab; UTF-8, UTF-16 with its mark, or the older
+encoding: Windows-1251 for Bitrix24 and Kommo, else Arabic Windows-1256 or Western Windows-1252, whichever gives whole
+words), XLSX
 (the first worksheet), Bitrix24's ".xls" (an HTML table) and ZIP archives (the CSVs the preset knows are
 taken, the rest ignored). Each file is recognised by its name and columns as companies, people, deals,
 notes and logged activities, tasks and planned activities, users (to read owner ids as emails) or stages

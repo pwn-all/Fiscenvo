@@ -102,12 +102,16 @@
 	}
 
 	async function redeliver(ep: string, d: Delivery) {
+		if (busy) return;
+		busy = d.id;
 		try {
 			await post(`${base}/${ep}/deliveries/${d.id}/redeliver`);
 			toast(t('wh.redelivered'));
 			await showLog(ep);
 		} catch (err) {
 			toastError(err);
+		} finally {
+			busy = '';
 		}
 	}
 
@@ -155,7 +159,7 @@
 											<span class="badge {d.state === 'delivered' ? 'ok' : d.state === 'failed' ? 'danger' : 'warn'}">{tc('wh.state', d.state)}</span>
 											<span class="muted" dir="ltr">{d.last_status ?? d.last_error ?? ''}{d.duration_ms != null ? ` · ${d.duration_ms} ms` : ''}</span>
 											{#if d.attempts > 1}<span class="muted">{t('wh.attempts', { count: String(d.attempts) })}</span>{/if}
-											{#if d.state !== 'delivering'}<button type="button" class="btn ghost sm" onclick={() => redeliver(ep.id, d)}>{t('wh.redeliver')}</button>{/if}
+											{#if d.state !== 'delivering'}<button type="button" class="btn ghost sm" disabled={!!busy} onclick={() => redeliver(ep.id, d)}>{t('wh.redeliver')}</button>{/if}
 										</span>
 									</li>
 								{/each}

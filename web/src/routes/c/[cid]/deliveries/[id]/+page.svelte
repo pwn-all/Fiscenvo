@@ -164,7 +164,7 @@
 		try {
 			const lines = note.lines
 				.map((l) => ({ line: l.line, quantity: (qty[l.line ?? 0] ?? '').trim(), lots: $state.snapshot(lots[l.line ?? 0] ?? []) }))
-				.filter((l) => Number(l.quantity) > 0);
+				.filter((l) => !(Number(l.quantity) <= 0)); // what is no number is refused, not left out
 			note = await put<Delivery>(base, { date: note.date, location_id: note.location_id ?? undefined, notes: note.notes ?? undefined, lines, custom_fields: $state.snapshot(custom) });
 			editOpen = false;
 			toast(t('dlv.saved_toast'));

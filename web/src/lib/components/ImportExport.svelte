@@ -4,8 +4,9 @@
 	import { canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { date, today } from '#lib/format.ts';
-	import { autoMap, INVALID_CELL, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import { autoMap, INVALID_CELL, mapCustomer, mapExpense, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
 	import Field from './Field.svelte';
@@ -31,10 +32,10 @@
 		}
 	}
 
-	const readText = (input: HTMLInputElement) => {
+	const pickText = (input: HTMLInputElement) => {
 		const file = input.files?.[0];
 		input.value = '';
-		return file ? file.text().then((text) => ({ name: file.name, text })) : null;
+		return file ? readText(file).then((text) => ({ name: file.name, text })) : null;
 	};
 
 	const created = (r: ImportResult) => Object.values(r.created).reduce((a, n) => a + (n ?? 0), 0);
@@ -63,7 +64,7 @@
 	}
 
 	async function pickBackup(e: Event) {
-		const picked = await readText(e.currentTarget as HTMLInputElement);
+		const picked = await pickText(e.currentTarget as HTMLInputElement);
 		if (!picked) return;
 		backupError = '';
 		backupResult = null;
@@ -93,7 +94,7 @@
 	let allowed = $state<number[]>([]);
 
 	async function pickCsv(e: Event) {
-		const picked = await readText(e.currentTarget as HTMLInputElement);
+		const picked = await pickText(e.currentTarget as HTMLInputElement);
 		if (!picked) return;
 		csvError = '';
 		csvResult = null;
@@ -128,7 +129,7 @@
 	});
 	const custom = $derived(csv ? customColumns(csv.headers, defs, kind === 'customers' ? 'customer' : 'purchase') : []);
 	const withCustom = <T,>(row: T, cells: string[]) => {
-		const values = Object.fromEntries(custom.filter((c) => cells[c.index]?.trim()).map((c) => [c.key, cells[c.index]!.trim()]));
+		const values = Object.fromEntries(custom.filter((c) => cells[c.index]?.trim()).map((c) => [c.key, c.type === 'number' ? decimalInput(cells[c.index]!) : cells[c.index]!.trim()]));
 		return Object.keys(values).length ? { ...row, custom_fields: values } : row;
 	};
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(csv?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);

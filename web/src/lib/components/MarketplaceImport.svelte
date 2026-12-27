@@ -5,7 +5,7 @@
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
-	import { mapSettlement, normDecimal, parseCsv, presetKind, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
+	import { mapSettlement, normDecimal, parseCsv, presetKind, readText, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
 	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -88,7 +88,7 @@
 		remembered = false;
 		changed();
 		try {
-			const parsed = /\.xlsx$/i.test(picked.name) ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await picked.text());
+			const parsed = /\.xlsx$/i.test(picked.name) ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await readText(picked));
 			if (selection !== form) return;
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error('empty');
 			file = { ...parsed, name: picked.name };

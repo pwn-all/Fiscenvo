@@ -6,6 +6,7 @@
 	import { ACCEPT, readDataUrl, seesLink, uploadProblem } from '#lib/files.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { paginate } from '#lib/paging.ts';
 	import { journalDraft } from '#lib/journal.ts';
@@ -91,6 +92,7 @@
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(form.date))) return;
 		busy = true;
 		errors = {};
 		const { attach } = form;

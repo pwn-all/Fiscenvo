@@ -6,6 +6,7 @@
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { money, today } from '#lib/format.ts';
 	import { catalogueCost, computeTotals } from '#lib/calc.ts';
 	import type { Item } from '#lib/items.ts';
@@ -77,6 +78,7 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		errs = {};
+		if (!(await dateIsRight(f.issue_date, order?.issue_date))) return;
 		busy = true;
 		const blank = (v?: string | null) => (v && v.trim() ? v.trim() : null);
 		const body: PoInput = {

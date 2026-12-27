@@ -233,6 +233,13 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
 
 ### 2.8 Theme, codes and suggestions
 
+- **When your session ends** (an hour without use, or another network) while you have something unsaved, the page stays
+  and **Sign in to continue** opens over it: sign in, then save. Otherwise you come back to the page you were on. Closing
+  a form, going back in the browser or reloading asks first when something in it is not saved.
+- **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
+  was read. In Russian and Spanish `1,500` could mean two amounts, so the app asks you to write it another way.
+- **Dates.** Saving a document dated more than a year from today asks **Is 27 Dec 2062 right?**, because the document counts
+  in the period of its date.
 - **Theme.** Fiscenvo follows your device's light or dark setting and switches when the device does. To keep one,
   open the account menu (your initials) and pick **Match device**, light (sun) or dark (moon), or use **Settings →
   Preferences → Theme**. The choice is kept in this browser. Printing always uses the light theme.

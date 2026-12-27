@@ -6,6 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money } from '#lib/format.ts';
 	import type { AiSettings, Expense, ExpenseInput } from '#lib/types.ts';
 	import { purchaseTotals } from '#lib/purchasing.ts';
@@ -74,10 +75,14 @@
 	// An expected bill confirmed by the supplier's invoice (`POST /expenses/:id/confirm`).
 	let confirmForm = $state({ number: '', date: '', received_on: '' });
 	let confirmErrs = $state<Record<string, string>>({});
+	let confirming = $state(false);
 	async function confirmExpected(ev: SubmitEvent) {
 		ev.preventDefault();
 		if (!editing) return;
+		if (!(await dateIsRight(confirmForm.date))) return;
 		confirmErrs = {};
+		if (confirming) return;
+		confirming = true;
 		try {
 			const e = await post<Expense>(`/api/companies/${cid}/expenses/${editing.id}/confirm`, {
 				document_number: confirmForm.number,
@@ -90,6 +95,8 @@
 		} catch (err) {
 			confirmErrs = fieldErrors(err);
 			toastError(err);
+		} finally {
+			confirming = false;
 		}
 	}
 
@@ -304,7 +311,7 @@
 				<Field id="xp-date" label={t('wf.confirm_date')} type="date" bind:value={confirmForm.date} error={confirmErrs.date} />
 				<Field id="xp-received" label={t('wf.confirm_received')} type="date" bind:value={confirmForm.received_on} optional error={confirmErrs.received_on} />
 			</div>
-			<div class="row end"><button class="btn primary" type="submit"><Icon name="check" size={18} />{t('wf.confirm')}</button></div>
+			<div class="row end"><button class="btn primary" type="submit" disabled={confirming}><Icon name="check" size={18} />{t('wf.confirm')}</button></div>
 		</form>
 	{/if}
 	{#key [editing, correcting]}

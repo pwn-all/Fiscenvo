@@ -3,7 +3,8 @@ import { ApiError, get, onUnauthorized } from './api';
 import { areaOf, type Area, type Level } from './access';
 import { t, tc } from './i18n/index.svelte';
 import type { Company, Me } from './types';
-import { modals } from './dialog.svelte';
+import { modals, signedOut } from './dialog.svelte';
+import { hasUnsaved } from './unsaved';
 import { namesFields } from './refusal';
 
 export const app = $state<{ me: Me | null; company: Company | null; online: boolean; worked: number }>({
@@ -18,9 +19,16 @@ export const app = $state<{ me: Me | null; company: Company | null; online: bool
 export const didWork = (r: unknown): boolean =>
 	r === true || (typeof r === 'number' ? r > 0 : !!r && typeof r === 'object' && Object.values(r).some(didWork));
 
-onUnauthorized(() => {
+onUnauthorized((reason, background) => {
+	if ((app.me || app.company) && (background || hasUnsaved())) {
+		signedOut.reason ??= reason;
+		return true;
+	}
+	if (background) return true;
+	signedOut.reason = null;
 	app.me = null;
 	app.company = null;
+	return false;
 });
 
 export async function loadMe(): Promise<Me> {

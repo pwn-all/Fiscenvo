@@ -94,6 +94,8 @@
 		e.preventDefault();
 		if (!editing) return;
 		errors = {};
+		if (busy) return;
+		busy = true;
 		try {
 			editing = await post<ChequeBook>(`${base}/${editing.id}/void`, { number: voidForm.number.trim(), reason: voidForm.reason.trim() });
 			toast(t('chq.voided'));
@@ -102,6 +104,8 @@
 		} catch (err) {
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 </script>
@@ -153,7 +157,7 @@
 						<Field id="void-no" field="number" label={t('chq.number')} bind:value={voidForm.number} dir="ltr" error={errors.number} />
 						<Field id="void-reason" label={t('chq.reason')} bind:value={voidForm.reason} error={errors.reason} />
 					</div>
-					<div class="row end"><button class="btn danger" type="submit">{t('chq.void')}</button></div>
+					<div class="row end"><button class="btn danger" type="submit" disabled={busy}>{t('chq.void')}</button></div>
 				</form>
 			{/if}
 			{#if editing.voided.length}

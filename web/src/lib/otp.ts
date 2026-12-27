@@ -1,13 +1,13 @@
 // The six boxes of a one-time code (components/CodeInput.svelte). Plain TypeScript for the self-checks. The boxes
 // are an array, so clearing one in the middle leaves it empty instead of shifting the digits after it. They read
 // left to right in Arabic too (the group is dir="ltr"), so ArrowLeft is always the box before.
-import { decimalInput } from './calc.ts';
+import { normalizeDigits } from './calc.ts';
 
 export const CODE_LENGTH = 6;
 export type Boxes = { boxes: string[]; focus: number };
 
 /** The digits of what was typed, pasted or filled in by the device; Arabic-Indic digits read as 0–9. */
-export const codeDigits = (text: string): string[] => [...decimalInput(text).replace(/\D/g, '')];
+export const codeDigits = (text: string): string[] => [...normalizeDigits(text).replace(/\D/g, '')];
 
 export const complete = (boxes: string[]) => boxes.length === CODE_LENGTH && boxes.every((d) => /^\d$/.test(d));
 

@@ -14,7 +14,7 @@ globalThis.$state = Object.assign((value) => value, { raw: (value) => value });
 
 registerHooks({
 	resolve(specifier, context, next) {
-		if (specifier.startsWith('$app/')) return { url: APP, format: 'module', shortCircuit: true };
+		if (specifier.startsWith('$app/') || specifier === 'svelte') return { url: APP, format: 'module', shortCircuit: true };
 		// Vite's imports without an extension ('./device', './state.svelte').
 		if (specifier.startsWith('.') && !specifier.endsWith('.ts') && context.parentURL?.startsWith(LIB)) {
 			const url = new URL(`${specifier}.ts`, context.parentURL);

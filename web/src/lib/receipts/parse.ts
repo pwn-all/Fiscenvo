@@ -1,7 +1,7 @@
 // On-device receipt understanding: turns OCR text into the same raw shape the cloud AI returns
 // (see backend `expenses::extract_schema`). Pure functions, no browser APIs, unit-tested.
 import { isTrn } from '../validators.ts';
-import { suggestVat, sumAmounts } from '../calc.ts';
+import { decimalInput, normalizeDigits, suggestVat, sumAmounts } from '../calc.ts';
 import { uaeToday } from '../dates.ts';
 
 export type Treatment = 'standard' | 'zero' | 'exempt' | 'out_of_scope' | 'reverse_charge' | 'import_goods';
@@ -34,15 +34,6 @@ export type RawReceipt = {
 	confidence: Confidence;
 	issues: Issue[];
 };
-
-/** Arabic-Indic and Extended Arabic-Indic digits → ASCII. */
-export function normalizeDigits(s: string): string {
-	return s
-		.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x660))
-		.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x6f0))
-		.replace(/٫/g, '.') // Arabic decimal separator
-		.replace(/٬/g, ','); // Arabic thousands separator
-}
 
 // Amounts as integer fils (1/100 AED) to avoid float drift.
 const toFils = (whole: string, frac: string) => BigInt(whole.replace(/[.,\s]/g, '')) * 100n + BigInt(frac.padEnd(2, '0').slice(0, 2));
@@ -333,7 +324,7 @@ export function toSuggestion(raw: Partial<RawReceipt>): ReceiptSuggestion {
 	const s: Record<string, string> = {};
 	const str = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 	const dec = (v: unknown) => {
-		const t = typeof v === 'string' ? v.replace(/,/g, '').trim() : '';
+		const t = typeof v === 'string' ? decimalInput(v) : '';
 		return /^\d+(\.\d{1,2})?$/.test(t) ? sumAmounts([t]) : null;
 	};
 	const put = (k: string, v: string | null) => v !== null && (s[k] = v);

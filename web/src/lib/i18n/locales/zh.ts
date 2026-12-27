@@ -12277,4 +12277,11 @@ export const zh: Record<string, string> = {
   "ig.until_title": "{name} 的访问权限",
   "ig.until_saved": "结束日期已保存",
   "bank.booked_on": "银行于 {date} 入账。重置该行即可将其移至该日期。",
+  "form.unclear_amount": "“{typed}”可能是 {whole} 或 {part}。请输入 {whole} 或 {part}。",
+  "form.date_title": "{date} 正确吗？",
+  "form.date_body": "该日期距今天超过一年。单据计入其日期所在的期间。",
+  "form.date_yes": "日期正确",
+  "auth.again_title": "请登录以继续",
+  "auth.again_sub": "此页面及您输入的内容会保持不变。请以 {email} 登录，然后保存。",
+  "auth.again_leave": "离开此页面",
 };

@@ -5,16 +5,22 @@
 	import { onNavigate } from '$app/navigation';
 	import { applyLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { startTheme } from '#lib/theme.svelte.ts';
-	import { app, loadResidency } from '#lib/state.svelte.ts';
+	import { app, loadResidency, toast } from '#lib/state.svelte.ts';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import ConfirmHost from '#lib/components/ConfirmHost.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import AccountBanner from '#lib/components/AccountBanner.svelte';
-	import { decimalInput } from '#lib/calc.ts';
+	import SignInAgain from '#lib/components/SignInAgain.svelte';
+	import { signedInElsewhere } from '#lib/auth.ts';
+	import { signedOut } from '#lib/dialog.svelte.ts';
+	import { askBeforeLeaving, noteEdit } from '#lib/unsaved.ts';
+	import { decimalInput, normalizeDigits, unclearAmount } from '#lib/calc.ts';
 
 	let { children }: { children: Snippet } = $props();
 
 	startTheme(); // app.html painted it already; this follows the device and the choice from here on
+
+	askBeforeLeaving();
 
 	// Route changes animate with the View Transitions API where the browser has it.
 	onNavigate((nav) => {
@@ -28,12 +34,16 @@
 		});
 	});
 
-	// Every decimal field: "2,000.00" becomes "2000.00" when the value is committed (leaving the field or Enter),
-	// so the bound state and what the server receives agree with the live totals.
+	// Every decimal field: "2,000.00" and "2000,00" become "2000.00" when the value is committed (leaving the field or
+	// Enter), so the person sees how it was understood and the server receives the same.
 	function commitDecimal(e: Event) {
 		const el = e.target;
 		if (!(el instanceof HTMLInputElement) || el.inputMode !== 'decimal') return;
 		if (e instanceof KeyboardEvent && e.key !== 'Enter') return;
+		if (unclearAmount(el.value)) {
+			const typed = normalizeDigits(el.value).trim();
+			toast(t('form.unclear_amount', { typed, whole: typed.replace(',', ''), part: typed.replace(',', '.') }), 'err');
+		}
 		const v = decimalInput(el.value);
 		if (v === el.value) return;
 		el.value = v;
@@ -53,7 +63,8 @@
 	});
 </script>
 
-<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} />
+<svelte:window onstorage={signedInElsewhere} />
+<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} oninputcapture={noteEdit} onchangecapture={noteEdit} />
 
 {#if !app.online}
 	<div class="offline no-print" role="status">
@@ -68,6 +79,7 @@
 
 <Toasts />
 <ConfirmHost />
+{#if signedOut.reason}<SignInAgain />{/if}
 
 <style>
 	.offline {

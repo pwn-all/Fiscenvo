@@ -7,8 +7,10 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { parseSchedule } from '#lib/importers.ts';
 	import { CURRENCIES, type Expense } from '#lib/types.ts';
 	import { facilityEventCurrency, type BankOverview, type Facility, type FacilityKind } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -159,14 +161,6 @@
 		if (!orders.length) get<{ id: string; number: string; supplier_name?: string | null }[]>(`/api/companies/${cid}/purchase-orders`).then((o) => (orders = o), () => {});
 	}
 
-	/** The bank's own schedule pasted as lines of date, principal, interest. */
-	const parseSchedule = (text: string) =>
-		text
-			.split(/\r?\n/)
-			.map((l) => l.split(/[;,\t]/).map((c) => c.trim()))
-			.filter((c) => c[0])
-			.map(([d, p, i]) => ({ date: d, principal: decimalInput(p ?? ''), interest: decimalInput(i ?? '0') }));
-
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		const f = form;
@@ -259,6 +253,7 @@
 	async function record(e: SubmitEvent) {
 		e.preventDefault();
 		if (!current || !ev.kind || !amountCurrency || (needsBill(ev.kind) && !ev.expense_id)) return;
+		if (!(await dateIsRight(ev.date))) return;
 		busy = true;
 		try {
 			current = await post<Facility>(`${api}/${current.id}/events`, {

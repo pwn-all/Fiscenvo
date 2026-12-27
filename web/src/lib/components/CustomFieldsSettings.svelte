@@ -5,6 +5,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import { LINKS, loadDefinitions, saveDefinitions, labelOf, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
 	import SetupCard from './SetupCard.svelte';
 	import Modal from './Modal.svelte';
@@ -88,7 +89,7 @@
 		const f: FieldDef = { ...$state.snapshot(form) };
 		f.options = ['choice', 'multi_choice'].includes(f.type) ? optionsText.split('\n').map((o) => o.trim()).filter(Boolean) : [];
 		const d = defaultText.trim();
-		f.default = !d || f.type === 'link' ? null : f.type === 'yes_no' ? d === 'yes' : f.type === 'multi_choice' ? d.split(';').map((x) => x.trim()).filter(Boolean) : d;
+		f.default = !d || f.type === 'link' ? null : f.type === 'yes_no' ? d === 'yes' : f.type === 'multi_choice' ? d.split(';').map((x) => x.trim()).filter(Boolean) : f.type === 'number' ? decimalInput(d) : d;
 		if (!PRINTED.includes(f.record)) f.print = false;
 		const list = $state.snapshot(fields ?? []) as FieldDef[];
 		const at = index >= 0 ? index : list.length;

@@ -8,6 +8,7 @@
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
+	import { unclearAmount } from '#lib/calc.ts';
 	import { weekdayName } from '#lib/reports.ts';
 	import type { Member } from '#lib/types.ts';
 	import {
@@ -25,6 +26,7 @@
 		linkOptions,
 		recordHref,
 		type Action,
+		type Cond,
 		type FieldDef,
 		type ObjectKey,
 		type Rule,
@@ -123,6 +125,8 @@
 	const err = (prefix: string) => errs[prefix];
 	const fieldOf = (key: string | null | undefined) => custom.find((f) => f.key === key);
 
+	const isNumber = (c: Cond) => /^(totals\.|days_|price$|value$)/.test(c.field) || (c.field.startsWith('cf.') && fieldOf(c.field.slice(3))?.type === 'number');
+
 	function body(): RuleDef {
 		const def = $state.snapshot(form) as RuleDef;
 		const range = DAYS[def.event];
@@ -140,8 +144,10 @@
 	}
 
 	async function save() {
+		// The server compares what is no number as text: one that could be two is refused here.
+		errs = Object.fromEntries(form.conditions.flatMap((c, i) => (isNumber(c) && unclearAmount(c.value ?? '') ? [[`conditions.${i}.value`, 'invalid_decimal']] : [])));
+		if (Object.keys(errs).length) return void (step = 2);
 		busy = true;
-		errs = {};
 		try {
 			const saved = rule ? await put<Rule>(`/api/companies/${cid}/automation-rules/${rule.id}`, body()) : await post<Rule>(`/api/companies/${cid}/automation-rules`, body());
 			toast(t('rl.saved'));
@@ -221,7 +227,7 @@
 						{:else if c.field === 'stage' && stages.length}
 							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} options={[{ value: '', label: '—' }, ...stages.map((s) => ({ value: s.id, label: s.name }))]} error={err(`conditions.${i}.value`)} />
 						{:else}
-							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} dir="auto" error={err(`conditions.${i}.value`)} />
+							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} inputmode={isNumber(c) ? 'decimal' : undefined} dir="auto" error={err(`conditions.${i}.value`)} />
 						{/if}
 					{:else}
 						<span></span>
@@ -277,7 +283,7 @@
 							{:else if f?.type === 'yes_no'}
 								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} options={[{ value: 'yes', label: t('cf.yes') }, { value: 'no', label: t('cf.no') }]} />
 							{:else}
-								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} type={f?.type === 'date' ? 'date' : 'text'} dir="auto" optional />
+								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} type={f?.type === 'date' ? 'date' : 'text'} inputmode={f?.type === 'number' ? 'decimal' : undefined} dir="auto" optional />
 							{/if}
 						</div>
 					{:else if a.kind === 'add_tag'}

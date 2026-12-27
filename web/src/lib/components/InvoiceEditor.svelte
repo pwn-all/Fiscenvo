@@ -9,6 +9,7 @@
 	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { clean, consumerContact, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
 	import {
 		BILLING_FREQUENCIES,
@@ -718,6 +719,7 @@
 			busy = false;
 			return;
 		}
+		if (!(await dateIsRight(inv.issue_date, invoice?.issue_date)) || !(await dateIsRight(inv.supply_date, invoice?.supply_date))) return void (busy = false);
 		error = '';
 		try {
 			let to: string | undefined;

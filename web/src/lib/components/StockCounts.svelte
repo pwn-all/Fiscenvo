@@ -6,6 +6,7 @@
 	import { downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
@@ -66,6 +67,7 @@
 
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(nf.date))) return;
 		busy = true;
 		try {
 			const c = await post<Count>(base, { ...nf, item_ids: nf.full ? [] : nf.item_ids, notes: nf.notes.trim() || undefined });

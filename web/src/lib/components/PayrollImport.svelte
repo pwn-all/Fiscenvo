@@ -4,7 +4,7 @@
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { autoMap, mapPayroll, parseCsv, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import { autoMap, mapPayroll, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
 	import type { ImportPreset, PayrollImportReport, PayrollSettings, Run } from '#lib/payroll.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -57,7 +57,7 @@
 		fixes = {};
 		try {
 			const xlsx = /\.xlsx$/i.test(picked.name);
-			const parsed = xlsx ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await picked.text());
+			const parsed = xlsx ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await readText(picked));
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error('empty');
 			file = { ...parsed, name: picked.name };
 			applyPreset();

@@ -7,6 +7,7 @@
 	import { downloadBlob, get, post, postBlob, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { addMonths } from '#lib/notices.ts';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
@@ -122,6 +123,7 @@
 		e.preventDefault();
 		errors = {};
 		if (direction === 'in' && form.cheque_date && addMonths(form.cheque_date, 6) < form.date && !(await ask({ title: t('chq.stale'), body: t('chq.late') }))) return;
+		if (!(await dateIsRight(form.date)) || !(await dateIsRight(form.cheque_date))) return;
 		const amount = decimalInput(form.amount).trim();
 		const party = form.party.trim() || contacts.find((c) => c.value === form.contact)?.label || '';
 		const body = {
@@ -203,6 +205,7 @@
 		const c = current!;
 		actErrors = {};
 		if (action === 'edit' && c.direction === 'in' && act.cheque_date && addMonths(act.cheque_date, 6) < c.date && !(await ask({ title: t('chq.stale'), body: t('chq.late') }))) return;
+		if (!(await dateIsRight(action === 'edit' ? null : act.date)) || !(await dateIsRight(act.cheque_date, c.cheque_date))) return;
 		busy = true;
 		try {
 			let saved: Cheque;

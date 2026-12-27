@@ -46,9 +46,12 @@
 		}
 	}
 
+	let busy = $state(false);
 	async function addAccount(e: SubmitEvent) {
 		e.preventDefault();
 		errors = {};
+		if (busy) return;
+		busy = true;
 		try {
 			await post(`${base}/accounts`, account);
 			toast(t('lg.account_added'));
@@ -57,6 +60,8 @@
 		} catch (err) {
 			errors = fieldErrors(err);
 			toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 </script>
@@ -114,7 +119,7 @@
 				<Field id="acc-name" label={t('lg.account')} bind:value={account.name} error={errors.name} />
 				<Field id="acc-type" label={t('lg.type')} bind:value={account.type} options={TYPES.map((x) => ({ value: x, label: t(`lg.type.${x}`) }))} error={errors.type} />
 			</div>
-			<div class="row end"><button class="btn primary">{t('lg.add_account')}</button></div>
+			<div class="row end"><button class="btn primary" disabled={busy}>{t('lg.add_account')}</button></div>
 		</form>
 	{/if}
 	{/if}

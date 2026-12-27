@@ -82,7 +82,8 @@ For an app without a connector here (or a manual ledger), Settings → Import / 
 cut-over** brings in the customers' invoices and credit notes, or the suppliers' bills and credit notes, still open at
 the cut-over, from the old app's aged receivables or payables export (CSV or XLSX, mapped in the browser: number, date,
 due date, customer or supplier, TRN, currency, exchange rate, total, what is still open, a type column for credit
-notes). Step by step: what and when, the file, the columns, then a check before the import.
+notes). Step by step: what and when, the file, the columns, then a check before the import. A CSV is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or
+Western (1252) Excel, whichever gives whole words.
 
 Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Credit Note`, `CN`,
 `Credit Memo` and `Return` all reduce the balance. `FALSE`, `No`, `0`, `Invoice`, `Bill` and a blank

@@ -5,6 +5,7 @@
 	import { post } from '#lib/api.ts';
 	import { fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { BankAccount, BankTx, LedgerAccount } from '#lib/bank.ts';
@@ -32,6 +33,7 @@
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(form.date))) return;
 		const amount = decimalInput(form.amount).trim();
 		busy = true;
 		try {

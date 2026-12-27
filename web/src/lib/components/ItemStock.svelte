@@ -5,6 +5,7 @@
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length } from '#lib/validators.ts';
 	import { expiryState, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
@@ -117,6 +118,7 @@
 		e.preventDefault();
 		errors = validate();
 		if (Object.keys(errors).length) return;
+		if (!(await dateIsRight(f.date))) return;
 		busy = true;
 		error = '';
 		try {

@@ -6,6 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
@@ -63,6 +64,7 @@
 		if (!isDecimal(amount, 2) || Number(amount) <= 0) errors.amount = 'invalid_decimal';
 		else if (Number(amount) > open) errors.amount = 'amount_exceeds_due';
 		if (Object.keys(errors).length) return;
+		if (!(await dateIsRight(form.date))) return;
 		busy = 'record';
 		try {
 			const saved = await post<Expense>(`${base}/payments`, {
@@ -156,6 +158,7 @@
 		if (!isDate(note.date)) noteErrors.date = 'invalid_date';
 		if (!isDecimal(amount, 2) || Number(amount) <= 0) noteErrors.amount = 'invalid_decimal';
 		if (Object.keys(noteErrors).length) return;
+		if (!(await dateIsRight(note.date))) return;
 		busy = 'notice';
 		try {
 			onchange(await post<Expense>(`${base}/bad-debt-notice`, { date: note.date, amount }));

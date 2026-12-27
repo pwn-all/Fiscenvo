@@ -6,6 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, monthLabel, today } from '#lib/format.ts';
 	import { dataUrl } from '#lib/crm.ts';
 	import type { Employee, Loan, LoanInput } from '#lib/payroll.ts';
@@ -52,6 +53,7 @@
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!(await dateIsRight(form.date, current?.date))) return;
 		busy = true;
 		errors = {};
 		try {

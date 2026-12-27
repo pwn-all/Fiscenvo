@@ -192,7 +192,7 @@
 		try {
 			const lines = goodsLines
 				.map((p) => ({ line: p.line, quantity: (dv.qty[p.line] ?? '').trim(), lots: $state.snapshot(dv.lots[p.line] ?? []) }))
-				.filter((l) => Number(l.quantity) > 0);
+				.filter((l) => !(Number(l.quantity) <= 0)); // what is no number is refused, not left out
 			const note = await post<Delivery>(`${base}/deliver`, { date: dv.date, location_id: dv.location_id || undefined, lines, deliver: dv.now, custom_fields: $state.snapshot(dv.custom) });
 			deliverOpen = false;
 			toast(t(dv.now ? 'dlv.delivered_toast' : 'dlv.created_toast'));

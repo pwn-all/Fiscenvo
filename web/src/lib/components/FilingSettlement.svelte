@@ -7,6 +7,7 @@
 	import { errorText, fieldErrors, isAdmin, canWrite, toast, toastError } from '#lib/state.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import type { Disclosure, Filing, TaxAccount } from '#lib/types.ts';
@@ -31,6 +32,7 @@
 	const o = $derived(acc?.obligations.find((x) => x.kind === kind && x.period_start === start && !x.disclosure_id));
 
 	async function record() {
+		if (!(await dateIsRight(pay.on_date))) return;
 		busy = 'pay';
 		errors = {};
 		try {

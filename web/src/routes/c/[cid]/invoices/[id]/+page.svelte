@@ -6,6 +6,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
@@ -301,6 +302,7 @@
 		e.preventDefault();
 		if (!closing) return;
 		if (!close.note.trim()) return (closeErrors = { note: 'required' });
+		if (!(await dateIsRight(close.date))) return;
 		busy = 'close';
 		try {
 			const res = await post<Invoice>(`${base}/refunds/${closing.id}/resolve`, close);
@@ -317,6 +319,7 @@
 	async function addPayment(e: SubmitEvent) {
 		e.preventDefault();
 		if (!isDecimal(pay.amount, 2) || Number(pay.amount) <= 0) return (payError = 'invalid_decimal');
+		if (!(await dateIsRight(pay.date))) return;
 		if (credit && refundTo) return refundOnline();
 		const ok = await act(
 			'pay',
@@ -359,6 +362,7 @@
 	async function applyCredit(e: SubmitEvent) {
 		e.preventDefault();
 		if (!isDecimal(apply.amount, 2) || Number(apply.amount) <= 0) return (applyError = 'invalid_decimal');
+		if (!(await dateIsRight(apply.date))) return;
 		const ok = await act('apply', () => post<Invoice>(`${base}/apply-credit`, apply), t('cr.applied'));
 		if (ok) applyOpen = false;
 	}

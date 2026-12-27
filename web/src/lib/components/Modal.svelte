@@ -2,7 +2,7 @@
 	import { tick, untrack, type Snippet } from 'svelte';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { modals } from '#lib/dialog.svelte.ts';
-	import { discard } from '#lib/unsaved.ts';
+	import { discard, guardUnsaved } from '#lib/unsaved.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
 	import { hiddenProblems, problemsIn, type Problem } from '#lib/refusal.ts';
 	import Icon from './Icon.svelte';
@@ -79,6 +79,9 @@
 		if ((dirty ?? edited) && !(await discard())) return;
 		open = false;
 	}
+
+	// Back, a link or reloading asks the same question. A form that saved and moves on (`goto`) does not.
+	guardUnsaved((how) => how !== 'goto' && open && (dirty ?? edited));
 
 	$effect(() => lightDismiss(el, dismiss));
 </script>

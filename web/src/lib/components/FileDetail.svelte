@@ -214,6 +214,8 @@
 		if (!f || !file) return;
 		const problem = uploadProblem(f.name, f.size);
 		if (problem) return toast(tc('v', problem), 'err');
+		if (busy) return;
+		busy = true;
 		try {
 			const saved = await post<FileDetail>(`${base}/versions`, { filename: f.name, file: await readDataUrl(f) });
 			set({ ...file, ...saved });
@@ -222,6 +224,8 @@
 			if (previewable(saved.mime)) load(base);
 		} catch (err) {
 			toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 	async function download(version?: { id: string; filename: string }) {
@@ -248,11 +252,15 @@
 		}
 	}
 	async function toExpense() {
+		if (busy) return;
+		busy = true;
 		try {
 			const doc = await post<{ id: string }>(`${base}/expense`);
 			goto(`/c/${cid}/documents?review=${doc.id}`);
 		} catch (e) {
 			toastError(e);
+		} finally {
+			busy = false;
 		}
 	}
 	async function revoke(l: PublicLink) {
@@ -283,6 +291,8 @@
 		e.preventDefault();
 		if (!requestedVersion || requestedVersion !== file?.version_id || requestedVersion !== previewVersion) return;
 		signErrors = {};
+		if (busy) return;
+		busy = true;
 		try {
 			signed = await post<PublicLink & { emailed?: boolean }>(`${base}/signature`, { version_id: requestedVersion, name: signer, email: signerEmail || null, message: signMessage || null, send: signSend, method: signMethod });
 			load(base);
@@ -295,6 +305,8 @@
 			}
 			signErrors = fieldErrors(err);
 			if (!Object.keys(signErrors).length) toastError(err);
+		} finally {
+			busy = false;
 		}
 	}
 	const purchases = $derived(level('purchases') === 'full');
@@ -332,7 +344,7 @@
 					<button class="btn sm" class:primary={panel === 'share'} onclick={() => (panel = panel === 'share' ? null : 'share')}><Icon name="link" size={16} />{t('fl.share')}</button>
 					{#if previewable(f.mime)}
 						<button class="btn sm" disabled={previewVersion !== f.version_id} class:primary={panel === 'sign'} onclick={() => ((requestedVersion = previewVersion), (panel = panel === 'sign' ? null : 'sign'), (signed = null))}><Icon name="pen" size={16} />{t('fl.sign')}</button>
-						{#if purchases}<button class="btn sm" onclick={toExpense} title={t('fl.to_expense_hint')}><Icon name="receipt" size={16} />{t('fl.to_expense')}</button>{/if}
+						{#if purchases}<button class="btn sm" disabled={busy} onclick={toExpense} title={t('fl.to_expense_hint')}><Icon name="receipt" size={16} />{t('fl.to_expense')}</button>{/if}
 					{/if}
 					<button class="btn sm ghost" onclick={() => save({ archived: !f.archived })}><Icon name="box" size={16} />{f.archived ? t('fl.unarchive') : t('fl.archive')}</button>
 					<button class="btn sm ghost danger" onclick={remove} disabled={kept} title={kept ? t('fl.keep_until', { date: date(f.keep_until) }) : undefined}><Icon name="trash" size={16} />{t('trash.move')}</button>
@@ -370,7 +382,7 @@
 								/>
 							{/if}
 							<label class="row check"><input type="checkbox" bind:checked={signSend} />{t('fl.send_email')}</label>
-							<div class="row end"><button class="btn primary"><Icon name="send" size={18} />{t('fl.sign')}</button></div>
+							<div class="row end"><button class="btn primary" disabled={busy}><Icon name="send" size={18} />{t('fl.sign')}</button></div>
 						</form>
 					{/if}
 				</section>
@@ -438,7 +450,7 @@
 				<div class="row between">
 					<h3>{t('fl.history')}</h3>
 					{#if f.can_write}
-						<label class="btn sm"><Icon name="upload" size={16} />{t('fl.new_version')}<input class="sr-only" type="file" onchange={newVersion} /></label>
+						<label class="btn sm"><Icon name="upload" size={16} />{t('fl.new_version')}<input class="sr-only" type="file" disabled={busy} onchange={newVersion} /></label>
 					{/if}
 				</div>
 				<ul class="list versions">

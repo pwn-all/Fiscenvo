@@ -1,5 +1,7 @@
 // Signed fetch wrapper for the Fiscenvo API (see docs/API.md, "Session security").
 import { goto } from '$app/navigation';
+import { signedOut } from './dialog.svelte';
+import { hasUnsaved } from './unsaved';
 import { fingerprint, sha256hex, signMessage, wirePath } from './device';
 
 export class ApiError extends Error {
@@ -24,9 +26,10 @@ const SESSION_ERRORS = new Set([
 	'bad_signature'
 ]);
 
-let unauthorizedHook: (() => void) | null = null;
-/** Called before redirecting to /login so app state can be cleared. */
-export function onUnauthorized(fn: () => void) {
+let unauthorizedHook: ((reason: string, background: boolean) => boolean) | null = null;
+/** Called when the session is lost: true when the page stays (someone signs in over it), else the app's state is cleared
+ * before the way to /login. */
+export function onUnauthorized(fn: (reason: string, background: boolean) => boolean) {
 	unauthorizedHook = fn;
 }
 
@@ -43,9 +46,10 @@ function learnClock(res: Response): boolean {
 	return changed;
 }
 
-async function request(method: string, path: string, body?: unknown, retried = false): Promise<Response> {
+async function request(method: string, path: string, body?: string, background = false, retried = false): Promise<Response> {
+	if (background && signedOut.reason) throw new ApiError(401, signedOut.reason, ''); // waits for the sign-in
 	path = wirePath(path, location.origin);
-	const text = body === undefined ? '' : JSON.stringify(body);
+	const text = body ?? '';
 	const ts = Math.round(Date.now() + clockOffset).toString();
 	const headers: Record<string, string> = { 'X-Einv-Fp': await fingerprint() };
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -60,7 +64,7 @@ async function request(method: string, path: string, body?: unknown, retried = f
 		res = await fetch(path, {
 			method,
 			headers,
-			body: body === undefined ? undefined : text,
+			body,
 			credentials: 'same-origin',
 			cache: 'no-store'
 		});
@@ -78,19 +82,21 @@ async function request(method: string, path: string, body?: unknown, retried = f
 		}
 		const err = new ApiError(res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
-		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, true);
+		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, background, true);
+		// Neither a background request nor one with unsaved work leaves the page: the error says what to do first.
+		const stay = background || hasUnsaved();
 		// A session without a second factor can only set one up.
-		if (res.status === 403 && err.error === 'mfa_setup_required' && location.pathname !== '/mfa') {
+		if (res.status === 403 && err.error === 'mfa_setup_required' && location.pathname !== '/mfa' && !stay) {
 			await goto('/mfa');
 		}
 		// An owner or admin asked for a new password: nothing else answers until it is changed.
-		if (res.status === 403 && err.error === 'password_change_required' && location.pathname !== '/password') {
+		if (res.status === 403 && err.error === 'password_change_required' && location.pathname !== '/password' && !stay) {
 			await goto('/password');
 		}
-		if (res.status === 401 && SESSION_ERRORS.has(err.error)) {
-			unauthorizedHook?.();
+		if (res.status === 401 && SESSION_ERRORS.has(err.error) && path !== '/api/auth/logout' && !unauthorizedHook?.(err.error, background)) {
 			const here = location.pathname;
 			if (!['/login', '/register', '/recover', '/invite', '/forgot', '/reset'].includes(here)) {
+				sessionStorage.setItem('return_to', here + location.search + location.hash); // auth.ts `afterAuth`
 				await goto(`/login?reason=${encodeURIComponent(err.error)}`);
 			}
 		}
@@ -99,14 +105,30 @@ async function request(method: string, path: string, body?: unknown, retried = f
 	return res;
 }
 
-export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
-	const res = await request(method, path, body);
-	if (res.status === 204) return undefined as T;
-	const type = res.headers.get('content-type') ?? '';
-	return (type.includes('json') ? await res.json() : undefined) as T;
+// A double click sends a write once: the same request while the first is on its way shares its answer.
+const writing = new Map<string, Promise<unknown>>();
+
+export function api<T = void>(method: string, path: string, body?: unknown, background = false): Promise<T> {
+	const text = body === undefined ? undefined : JSON.stringify(body);
+	const key = `${method} ${path} ${text}`;
+	const same = writing.get(key);
+	if (same) return same as Promise<T>;
+	const answer = (async () => {
+		const res = await request(method, path, text, background);
+		if (res.status === 204) return undefined as T;
+		const type = res.headers.get('content-type') ?? '';
+		return (type.includes('json') ? await res.json() : undefined) as T;
+	})();
+	if (method === 'GET') return answer;
+	writing.set(key, answer);
+	const done = () => void writing.delete(key);
+	answer.then(done, done);
+	return answer;
 }
 
 export const get = <T>(path: string) => api<T>('GET', path);
+/** A GET nobody asked for (a timer): it never leaves the page, whatever it answers. */
+export const poll = <T>(path: string) => api<T>('GET', path, undefined, true);
 export const post = <T = void>(path: string, body?: unknown) => api<T>('POST', path, body ?? {});
 export const put = <T = void>(path: string, body: unknown) => api<T>('PUT', path, body);
 export const del = <T = void>(path: string) => api<T>('DELETE', path);
@@ -118,12 +140,12 @@ export async function getBlob(path: string): Promise<Blob> {
 
 /** Signed POST returning a Blob (generated PDF/ZIP bundles). */
 export async function postBlob(path: string, body: unknown): Promise<Blob> {
-	return (await request('POST', path, body)).blob();
+	return (await request('POST', path, JSON.stringify(body))).blob();
 }
 
 /** Signed POST returning a file and the name the server gave it (`Content-Disposition`). */
 export async function postFile(path: string, body: unknown): Promise<{ blob: Blob; name: string | null }> {
-	const res = await request('POST', path, body);
+	const res = await request('POST', path, JSON.stringify(body));
 	const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? null;
 	return { blob: await res.blob(), name };
 }

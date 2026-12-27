@@ -4,11 +4,12 @@
 	// computes it, and the server repeats every check (catalogue prices, discount limit, tenders).
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { ApiError, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { api, ApiError, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
 	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
+	import { guardUnsaved } from '#lib/unsaved.ts';
 	import {
 		AED, byCode, cardDue, cardRefund, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
 		sameAmount, shelfPrice, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
@@ -103,15 +104,15 @@
 			(e) => void (offline = isNetwork(e))
 		);
 
-	/** Sends waiting offline sales in order; online sales wait until they are through. */
-	async function sync() {
+	/** Sends waiting offline sales in order; online sales wait until they are through. A lost session refuses no sale. */
+	async function sync(background = false) {
 		if (!till || syncing || !queued || recording) return;
 		syncing = true;
 		try {
 			const r = await till.sync<SaleBody, Receipt>(
-				(body) => post<Receipt>(`${base}/sales`, body).then((x) => ({ number: x.document.number ?? '', conflicts: x.conflicts })),
+				(body) => api<Receipt>('POST', `${base}/sales`, body, background).then((x) => ({ number: x.document.number ?? '', conflicts: x.conflicts })),
 				(q) => q.receipt.document.number ?? '',
-				isNetwork,
+				(e) => isNetwork(e) || (e instanceof ApiError && e.status === 401),
 				describe
 			);
 			queued = (await till.pending()).length;
@@ -124,7 +125,7 @@
 		}
 	}
 	$effect(() => {
-		const retry = () => sync();
+		const retry = () => sync(true);
 		addEventListener('online', retry);
 		const timer = setInterval(retry, 30_000);
 		return () => (removeEventListener('online', retry), clearInterval(timer));
@@ -262,6 +263,7 @@
 
 	// --- Cart ------------------------------------------------------------------------------------------
 	let cart = $state<CartLine[]>([]);
+	guardUnsaved(() => cart.length > 0);
 	let orderDiscount = $state('');
 	let customer = $state<PosCustomer | null>(null);
 	let cartOpen = $state(false); // phones: the cart is a sheet
@@ -688,6 +690,7 @@
 	const refundPending = $derived(!!sent || Object.keys(cardOps).length > 0);
 	const refundLocked = $derived(busy || refundPending);
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
+	const badReturn = (qty: string) => !!qty.trim() && !parseDec(qty);
 	const refundLines = $derived(
 		sale ? back.map((qty, i) => ({ line: i, quantity: qty.trim() })).filter((l) => Number(l.quantity) > 0) : []
 	);
@@ -1221,7 +1224,7 @@
 							<span>{l.name || l.description}</span>
 							<span class="small muted">{t('pos.sold_qty', { n: num(l.quantity) })}{Number(sale.returned[i]) > 0 ? ` · ${t('pos.returned_qty', { n: num(sale.returned[i]!) })}` : ''}</span>
 						</span>
-						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" disabled={refundLocked || Number(left(i)) <= 0} />
+						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" aria-invalid={badReturn(back[i]!)} disabled={refundLocked || Number(left(i)) <= 0} />
 						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={refundLocked || Number(left(i)) <= 0}>{t('pos.all')}</button>
 					</div>
 				{/each}
@@ -1233,7 +1236,7 @@
 			</div>
 			<Field disabled={refundLocked} id="refund-reason" label={t('pos.refund_reason')} bind:value={refundReason} optional maxlength={500} />
 			{#if refundPending && !busy}<p class="hint" role="status" dir="auto">{t('pos.refund_retry')}</p>{/if}
-			<button class="btn primary block big" disabled={busy || !refundLines.length || !!previewError} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
+			<button class="btn primary block big" disabled={busy || !refundLines.length || back.some(badReturn) || !!previewError} onclick={doRefund}>{t('pos.refund_total', { amount: money(refundTotal, sale.document.currency) })}</button>
 		{/if}
 		{#if previewError || refundError}<div class="alert danger" role="alert" dir="auto">{previewError || refundError}</div>{/if}
 	</div>

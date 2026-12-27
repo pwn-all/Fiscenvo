@@ -20,6 +20,9 @@ export const dialog = $state<{ current: Pending | null }>({ current: null });
  * fields of the last refusal: the latest lists them at its top (Modal.svelte), so no toast. */
 export const modals = $state<{ open: HTMLDialogElement[]; refused: number; fields: Record<string, string> }>({ open: [], refused: 0, fields: {} });
 
+/** Why the session ended while the page stays open (SignInAgain.svelte asks over it); null while signed in. */
+export const signedOut = $state<{ reason: string | null }>({ reason: null });
+
 /** Resolves `false` on cancel, the password, the reason or the date when asked for, otherwise `true`. */
 export function ask(opts: Ask): Promise<string | boolean> {
 	dialog.current?.resolve(false);

@@ -29,7 +29,7 @@ const reports = await import('./reports.ts');
 const { settingsTabs } = await import('./settings.ts');
 const { app } = await import('./state.svelte.ts');
 const { setTheme, startTheme, ui } = await import('./theme.svelte.ts');
-const { guardUnsaved } = await import('./unsaved.ts');
+const { askBeforeLeaving, guardUnsaved, hasUnsaved, noteEdit } = await import('./unsaved.ts');
 
 beforeEach(() => {
 	browser(globals());
@@ -203,7 +203,15 @@ test('A new question closes the one before as declined', async () => {
 });
 
 test('A page with unsaved work asks before it is left, then goes on the way they were leaving', async () => {
-	guardUnsaved(() => true);
+	let dirty = false;
+	guardUnsaved((how) => dirty && how !== 'goto'); // a modal: code that saved and moves on is not asked
+	askBeforeLeaving();
+	assert.equal(hasUnsaved(), false);
+	guards.at(-1)({ type: 'link', to: { url: new URL('https://app.test/c/1/bank') }, cancel: () => assert.fail('nothing to lose') });
+	dirty = true;
+	assert.equal(hasUnsaved(), true);
+	guards.at(-1)({ type: 'goto', to: { url: new URL('https://app.test/c/1/bank') }, cancel: () => assert.fail('saved') });
+	guardUnsaved(() => true); // a second form on the page: still one question
 	const back: number[] = [];
 	const leave = async (agree: boolean, nav: object) => {
 		let held = false;
@@ -226,6 +234,10 @@ test('A page with unsaved work asks before it is left, then goes on the way they
 	await leave(true, { type: 'link', willUnload: true, to: { url: new URL('https://pay.example/') } });
 	assert.equal(location.href, 'https://pay.example/');
 	assert.equal(visits.length, 1);
+	let reload = false;
+	dialog.current = null;
+	await guards.at(-1)({ type: 'leave', to: null, cancel: () => (reload = true) });
+	assert.ok(reload && !dialog.current, 'reloading: the browser asks');
 });
 
 test('Past a credit limit an owner gives a reason and it goes on; others, and other errors, do not', async () => {

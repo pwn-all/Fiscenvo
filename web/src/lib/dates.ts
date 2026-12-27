@@ -28,6 +28,12 @@ export function uaeToday(now = new Date()): string {
 	return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(now);
 }
 
+/** A document date more than a year from today, before or after: a typing mistake more often than not. */
+export function unlikelyDate(ymd: string, today = uaeToday()): boolean {
+	const year = (by: number) => String(Number(today.slice(0, 4)) + by) + today.slice(4);
+	return /^\d{4}-\d{2}-\d{2}$/.test(ymd) && (ymd < year(-1) || ymd > year(1));
+}
+
 /** The last UAE day of something that ends at this moment: a membership's `valid_until` is the midnight after it. */
 export const lastDay = (until: string) => uaeToday(new Date(Date.parse(until) - 1));
 

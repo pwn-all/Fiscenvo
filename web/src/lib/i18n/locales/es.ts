@@ -12850,4 +12850,11 @@ export const es: Record<string, string> = {
   "ig.until_title": "Acceso de {name}",
   "ig.until_saved": "Fecha de finalización guardada",
   "bank.booked_on": "El banco la contabilizó el {date}. Restablezca la línea para pasarla a ese día.",
+  "form.unclear_amount": "«{typed}» puede significar {whole} o {part}. Escriba {whole} o {part}.",
+  "form.date_title": "¿Es correcta la fecha {date}?",
+  "form.date_body": "Esta fecha dista más de un año de hoy. El documento cuenta en el período de su fecha.",
+  "form.date_yes": "La fecha es correcta",
+  "auth.again_title": "Inicie sesión para continuar",
+  "auth.again_sub": "Esta página y lo que ha escrito en ella se conservan. Inicie sesión como {email} y después guarde.",
+  "auth.again_leave": "Salir de esta página",
 };

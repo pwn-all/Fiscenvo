@@ -68,11 +68,11 @@ type Leaving = { type: string; to: { url: URL } | null; cancel: () => void };
 const SIGN_IN = ['/login', '/mfa', '/password'];
 /** A `beforeNavigate` callback: with unsaved work it stops the navigation, asks, and `leave`s again once they agree.
  * Closing or reloading the tab is only stopped: the browser asks its own question. */
-export function leaveGuard<N extends Leaving>(dirty: () => boolean, ask: () => Promise<unknown>, leave: (nav: N) => void) {
+export function leaveGuard<N extends Leaving>(dirty: (how: string) => boolean, ask: () => Promise<unknown>, leave: (nav: N) => void) {
 	let agreed = false;
 	return async (nav: N) => {
 		if (agreed) return void (agreed = false);
-		if (!dirty() || SIGN_IN.includes(nav.to?.url.pathname ?? '')) return;
+		if (!dirty(nav.type) || SIGN_IN.includes(nav.to?.url.pathname ?? '')) return;
 		nav.cancel();
 		if (nav.type === 'leave' || !(await ask())) return;
 		agreed = true;

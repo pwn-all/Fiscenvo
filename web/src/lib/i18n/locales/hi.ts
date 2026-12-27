@@ -12537,4 +12537,11 @@ export const hi: Record<string, string> = {
   "ig.until_title": "{name} का एक्सेस",
   "ig.until_saved": "अंतिम तिथि सेव हो गई",
   "bank.booked_on": "बैंक ने इसे {date} को दर्ज किया। लाइन को उस दिन पर ले जाने के लिए उसे रीसेट करें।",
+  "form.unclear_amount": "“{typed}” का अर्थ {whole} या {part} हो सकता है। {whole} या {part} लिखें।",
+  "form.date_title": "क्या {date} सही है?",
+  "form.date_body": "यह तारीख आज से एक साल से ज़्यादा दूर है। दस्तावेज़ अपनी तारीख की अवधि में गिना जाता है।",
+  "form.date_yes": "तारीख सही है",
+  "auth.again_title": "जारी रखने के लिए साइन इन करें",
+  "auth.again_sub": "यह पेज और इसमें लिखा सब कुछ वैसा ही रहेगा। {email} के रूप में साइन इन करें, फिर सहेजें।",
+  "auth.again_leave": "यह पेज छोड़ें",
 };

@@ -142,6 +142,7 @@
 			if (started.authorize_url) {
 				// Salesforce sends the browser back to /crm/import/callback, which returns here.
 				sessionStorage.setItem('crm_import_return', JSON.stringify({ cid, id: started.id }));
+				open = false; // no question about unsaved work on the way to the other app
 				location.assign(started.authorize_url);
 				return;
 			}

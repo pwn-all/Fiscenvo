@@ -299,7 +299,8 @@ is also bound to the device:
 1. **Device key.** On register, login or recover, the browser generates a non-extractable
    ECDSA P-256 key pair with WebCrypto, stores the `CryptoKeyPair` in IndexedDB and sends the
    public key as `device_key`: base64url (no padding) of the 65-byte raw uncompressed point
-   (`crypto.subtle.exportKey("raw", publicKey)`).
+   (`crypto.subtle.exportKey("raw", publicKey)`). Store the pair only once the server took it: a request signed with
+   another key ends the session.
 2. **Fingerprint.** `fingerprint` is a lowercase hex SHA-256 of stable browser traits
    (user agent, languages, time zone, hardware concurrency, platform, colour depth).
 3. **Every authenticated request** carries:
