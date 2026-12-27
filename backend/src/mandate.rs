@@ -353,6 +353,7 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
         vat_months: 1,
         vat_anchor: DECIDED_ON,
         vat_first_end: None,
+        vat_changes: vec![],
         vat_final: None,
         ct_year_end_month: end_month,
         reminders: false,

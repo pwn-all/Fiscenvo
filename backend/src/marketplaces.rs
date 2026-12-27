@@ -702,6 +702,14 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     {
         return Err(AppError::field("rows", "final_vat_period"));
     }
+    // And the other way round: no summary with VAT for sales outside the registration (`invoices::sale_registration`).
+    if registered
+        && !orders_mode
+        && duplicate.as_ref().is_none_or(|s| s.status != "booked")
+        && rows.iter().zip(&dates).any(|(r, d)| r.kind == "sale" && r.amount > Decimal::ZERO && !registered_on(*d))
+    {
+        return Err(AppError::field("rows", "outside_vat_registration"));
+    }
     if registered && !orders_mode {
         let split = crate::filings::ecommerce_dates(st, ctx).await?;
         for (i, (r, d)) in rows.iter().zip(&dates).enumerate() {

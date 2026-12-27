@@ -162,9 +162,14 @@ Before you prepare returns, open **Settings → Tax & filing** and enter:
 | First day of any VAT period | Your VAT registration certificate. It fixes your FTA "stagger". |
 | Assigned first VAT period: last day | Only if the FTA gave you a first period that starts on your registration day: then enter that day as the first day above, and the last day of that first period here. |
 | Last day of VAT registration | Only when you deregister: your final VAT period ends that day. |
+| VAT periods changed by the FTA | Only if the FTA later gives you another period length, or quarters that end in other months: choose **Add a change** and enter the first day of the new periods and their length. Periods already filed stay as they are. |
 | Financial year end month | Your Corporate Tax registration (most companies: December) |
 | Email reminders | On by default. Sent to owners, admins and accountants. |
 | We refund VAT to tourists under the Tax Refunds for Tourists Scheme | Tick it only if you are registered with the scheme's operator: box 2 of your returns then takes the refunds. |
+
+After the last day of VAT registration your invoices take only **Exempt** or **Out of scope** lines. A sale supplied up to
+that day still carries VAT, whenever you invoice it: enter its date of supply. A credit note dated after it can be issued,
+but no return takes its VAT back: correct the return of the sale with a voluntary disclosure.
 
 The VAT return is due 28 days after the period ends. The Corporate Tax return is due on the last day
 of the 9th month after the financial year ends. If a due date falls on the UAE weekend or an official holiday of
@@ -2419,7 +2424,8 @@ the liability settled. A pending submission does not qualify.
 The VAT share of the amount goes into the adjustment column of the invoice's emirate box (1a to 1g) of the return for
 that date, and your books move the amount out of receivables into **6950 Bad debts**. The customer no longer sees it
 as owed, and no reminders go out. If the customer pays later, record the payment as usual: what the payment brings back
-beyond any part still open makes its VAT due again in that period. **Cancel write-off** takes a mistake back while its
+beyond any part still open makes its VAT due again in that period. After your last day of VAT registration a write-off
+claims no VAT: the whole amount becomes a bad debt. **Cancel write-off** takes a mistake back while its
 period is open. *Tax → VAT registers → Bad debts* lists every write-off and recovery.
 
 ### 6.10 Domestic reverse charge
@@ -2558,8 +2564,8 @@ the return in which the purchase is released claims it.
    an owner of every one of them.
 2. Open **VAT group**, choose the representative member and enter the group TRN from the certificate.
 3. For each member enter its first day in the group (and, when it leaves, its last day), as the FTA approved them.
-   Each member needs its tax calendar and its own TIN in its company profile. A company added later joins after the
-   last group return filed, never into it.
+   Each member needs its tax calendar and its own TIN in its company profile. From its first day in the group it takes
+   the representative's VAT periods. A company added later joins after the last group return filed, never into it.
 4. From then on, invoices carry the group TRN. Sales to another member have no VAT and are not sent as e-invoices
    until the end of 2028; record purchases from another member as out of scope.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
@@ -2569,6 +2575,10 @@ When the members have different owners, an owner of each other member can open *
 in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
 its API tokens) can then prepare and file the group return and FAF without that owner signed in. Untick it to end it
 at any time.
+
+Joining ends a member's own tax year for input VAT. The yearly correction of that year is in the group's first return
+with that member, in the adjustment column of box 9, one row per member. If that return was filed without it, the checks
+of the group's next returns name the amount to correct.
 
 Input VAT used for both taxable and exempt supplies is recovered at the group's percentage. Once the representative
 approves a group return, each member's own books and bills show what the group recovered of its purchases, and its

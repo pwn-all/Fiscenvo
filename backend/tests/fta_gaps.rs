@@ -2461,6 +2461,86 @@ async fn the_calendar_and_return_inputs_keep_saved_periods() {
     assert_eq!(refused(res, "adjustments.5").1.as_deref(), Some("duplicate"));
 }
 
+/// The FTA gives a quarterly filer monthly periods from 1 April, its first quarter filed (Executive Regulation Art.
+/// 62(2)): the filed quarter stays, April is due on 1 June (28 May is Eid Al Adha), and a change that would move a filed period is refused.
+#[tokio::test]
+async fn the_fta_changes_the_vat_periods_after_a_return_is_filed() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let settings = format!("{base}/tax-settings");
+    let cal = |changes: Value| json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "vat_changes": changes });
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    // Begun for the old quarter: April takes it over.
+    b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(json!({ "notes": "Prepared" }))).await;
+    for (change, field, want) in [
+        (json!([{ "start": "2026-03-01", "months": 1 }]), "vat_changes.0.start", "period_locked"),
+        (json!([{ "start": "2026-04-01", "months": 2 }]), "vat_changes.0.months", "invalid"),
+        (json!([{ "start": "2026-04-15", "months": 3 }]), "vat_changes.0.end", "required"),
+        (json!([{ "start": "", "months": 3 }]), "vat_changes.0.start", "required"),
+    ] {
+        assert_eq!(
+            refused(b.call("PUT", &settings, Some(cal(change))).await, field).1.as_deref(),
+            Some(want),
+            "{field}"
+        );
+    }
+    let monthly = json!([{ "start": "2026-04-01", "months": 1 }]);
+    let saved = b.ok("PUT", &settings, Some(cal(monthly.clone()))).await;
+    assert_eq!(saved["vat_changes"], monthly, "{saved}");
+    let period = async |b: &mut Browser, start: &str| {
+        let r = b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+        [&r["period_end"], &r["due_date"], &r["status"], &r["notes"]]
+            .map(|v| v.as_str().unwrap_or_default().to_string())
+    };
+    assert_eq!(period(&mut b, "2026-01-01").await, ["2026-03-31", "2026-04-28", "filed", ""]);
+    let april = period(&mut b, "2026-04-01").await;
+    assert_eq!((april[0].as_str(), april[1].as_str(), april[3].as_str()), ("2026-04-30", "2026-06-01", "Prepared"));
+    assert_eq!(period(&mut b, "2026-05-01").await[0], "2026-05-31");
+    assert_eq!(b.call("GET", &format!("{base}/filings/vat/2026-05-02"), None).await.0, StatusCode::NOT_FOUND);
+    // Settings saved without the changes keep them; April filed, its change stays, and a later one is added.
+    let plain = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    assert_eq!(b.ok("PUT", &settings, Some(plain)).await["vat_changes"], monthly);
+    file_vat(&mut b, &base, "2026-04-01", "2026-05-20").await;
+    let gone = refused(b.call("PUT", &settings, Some(cal(json!([])))).await, "vat_changes.0.start");
+    assert_eq!(gone.1.as_deref(), Some("period_locked"));
+    let later = json!([monthly[0], { "start": "2026-05-01", "months": 3, "end": "2026-06-30" }]);
+    b.ok("PUT", &settings, Some(cal(later))).await;
+    assert_eq!(period(&mut b, "2026-05-01").await[0], "2026-06-30");
+    assert_eq!(period(&mut b, "2026-07-01").await[0], "2026-09-30");
+}
+
+/// Only a Registrant charges tax (Decree-Law Art. 65(1)): registered from 15 January to 10 November 2026, with the
+/// profile's switch still on, invoices for supplies outside those days take no tax, whenever they are issued.
+#[tokio::test]
+async fn sales_outside_the_vat_registration_charge_no_vat() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let cal = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-15", "vat_first_period_end": "2026-03-31",
+                      "vat_final_period_end": "2026-11-10", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    let buyer = json!({ "kind": "individual", "name": "Sara", "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let mut issue = async |date: &str, supply: Option<&str>, price: &str, category: &str| {
+        let line = json!({ "description": "Repair", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+                           "tax_category": category });
+        let body = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": date, "supply_date": supply, "currency": "AED",
+                           "payment_means": "10", "transaction_flags": "00000000", "lines": [line] });
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        b.call("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    for (date, price) in [("2026-01-10", "1000"), ("2026-11-11", "10000")] {
+        let res = issue(date, None, price, "S").await;
+        let want = (StatusCode::UNPROCESSABLE_ENTITY, Some("requires_vat_registration".to_string()));
+        assert_eq!(refused(res, "lines.0.tax_category"), want, "{date}");
+    }
+    let last_day = issue("2026-12-05", Some("2026-11-10"), "20000", "S").await;
+    assert_eq!(last_day.0, StatusCode::OK, "{}", last_day.1);
+    let after = issue("2026-11-11", None, "10000", "O").await;
+    assert_eq!(after.0, StatusCode::OK, "{}", after.1);
+    let r = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(r["period_end"], "2026-11-10");
+    assert_eq!(vat_box(&r, "1b"), ("20000.00".into(), "1000.00".into()));
+}
+
 /// B095: a voluntary disclosure of a filed VAT return, from its approved figures: the difference, the 20 Business
 /// Days, the penalty, approval and submission, its entries and its tax in the FTA account; the same box cannot be
 /// corrected again in a later return; the audit file lists it; a second disclosure starts from the first.

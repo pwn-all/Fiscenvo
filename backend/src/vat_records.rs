@@ -82,7 +82,8 @@ struct WriteOffIn {
 /// Writes off what the customer still owes, or part of it, as a bad debt and claims the VAT on it back
 /// (docs/TAX-FILING.md "Bad debt relief"). Refused unless every condition of Art. 64(1) holds on its date: the VAT
 /// was charged and reported in a filed return (VATP024: "accounted for VAT to the FTA via its tax returns"), more
-/// than six months have passed since the date of supply, and the customer was told the amount on or before it.
+/// than six months have passed since the date of supply, and the customer was told the amount on or before it. After the
+/// last day of the VAT registration there is no return to claim it in: the whole amount is written off (`no_relief`).
 async fn write_off(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -131,7 +132,10 @@ async fn write_off(
             return Err(AppError::field("notice_file_id", "invalid"));
         }
     }
-    ensure_reported(&st, &ctx, &s, date).await?;
+    let no_relief = !crate::filings::purchase_registration(&st, &ctx).await?(date);
+    if !no_relief {
+        ensure_reported(&st, &ctx, &s, date).await?;
+    }
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
@@ -145,6 +149,7 @@ async fn write_off(
         notice_file_id: req.notice_file_id,
         after_credits: Some((c.gross, c.vat_aed)),
         account,
+        no_relief,
     });
     // More than was owed on its date (retention released only later, B151): not written off then.
     if !s.doc.bad_debts().consistent {
@@ -156,7 +161,7 @@ async fn write_off(
     invoices::touch_portals(&st, &ctx, &[&mut s]).await;
     crate::payments::switch_off(&st, &ctx, stale).await;
     ctx.audit(&st.db, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await;
-    Ok(Json(s.to_json(None)))
+    Ok(Json(invoices::issued_json(&st, &ctx, &s, None).await?))
 }
 
 /// `409 vat_not_reported` unless the return of the supply's period is filed: the relief adjusts output tax "paid for
@@ -237,7 +242,7 @@ async fn cancel_write_off(
     invoices::save(&st, &ctx, &mut s).await?;
     crate::payments::switch_off(&st, &ctx, stale).await;
     ctx.audit(&st.db, "invoice.write_off_cancelled", json!({ "invoice_id": id, "write_off_id": wid })).await;
-    Ok(Json(s.to_json(None)))
+    Ok(Json(invoices::issued_json(&st, &ctx, &s, None).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -286,6 +291,7 @@ async fn notice(
         date: today.to_string(),
         amount,
         after_credits: Some((c.gross, c.vat_aed)),
+        no_relief: !crate::filings::purchase_registration(&st, &ctx).await?(today),
         ..Default::default()
     });
     let vat_aed = preview
@@ -1194,6 +1200,29 @@ mod tests {
         usd.doc.write_offs = vec![off("2027-08-01", "105")];
         let e = &usd.doc.bad_debts().events[0];
         assert_eq!((e.aed, e.vat), (d("385.61"), d("18.36")));
+    }
+
+    /// Written off after the last day of registration: no VAT comes off, alone or after a part relieved before. A later
+    /// payment first recovers what was relieved.
+    #[test]
+    fn a_write_off_after_the_registration_relieves_no_vat() {
+        let ended = |date: &str, amount: &str| WriteOff { no_relief: true, ..off(date, amount) };
+        let events = |s: &Stored| -> Vec<(Decimal, Decimal)> {
+            s.doc.bad_debts().events.iter().map(|e| (e.aed, e.vat)).collect()
+        };
+        let mut s = sale("2000", "S", "S");
+        s.doc.write_offs = vec![ended("2027-12-01", "2100")];
+        assert_eq!(events(&s), [(d("2100"), d("0"))]);
+        assert!(s.doc.totals().due.is_zero());
+        s.doc.write_offs = vec![off("2027-07-20", "1050"), ended("2027-12-01", "1050")];
+        s.doc.payments = vec![paid("2027-12-10", "1575")];
+        assert_eq!(
+            events(&s),
+            [(d("1050"), d("50")), (d("1050"), d("0")), (d("1575"), d("50"))],
+            "1,050 relieved comes back with its 50, then 525 of the rest"
+        );
+        let b = s.doc.bad_debts();
+        assert!(b.consistent && b.unrecovered == d("525"));
     }
 
     /// B151 with Art. 64: 1,000 + 50 VAT withholding 100 upfront, its 950 due written off. 100 paid while the retention

@@ -135,6 +135,7 @@ async fn export_backup(
             "vat_period_months": t.vat_months, "vat_first_period_start": t.vat_anchor.to_string(),
             "vat_first_period_end": t.vat_first_end.map(|d| d.to_string()),
             "vat_final_period_end": t.vat_final.map(|d| d.to_string()),
+            "vat_changes": t.vat_changes,
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
             "ct_first_period_start": t.ct_first.map(|(a,_)| a.to_string()),
             "ct_first_period_end": t.ct_first.map(|(_,b)| b.to_string()),
@@ -1608,14 +1609,21 @@ async fn import_backup(
             let changes = serde_json::from_value::<Vec<filings::CtTransition>>(
                 t.get("ct_transitions").cloned().unwrap_or_else(|| json!([])),
             );
+            let periods = serde_json::from_value::<Vec<filings::VatChange>>(
+                t.get("vat_changes").cloned().unwrap_or_else(|| json!([])),
+            )
+            .ok()
+            .filter(|c| {
+                c.len() <= 50 && filings::invalid_vat_change(c, anchor.filter(|_| first.is_some()), last).is_none()
+            });
             let mut tx = ctx.begin_exclusive(&st.db).await?;
             let natural = crate::corporate_tax::profile_on(&mut *tx, &ctx).await?.entity
                 == crate::corporate_tax::Entity::NaturalPerson;
-            if let (Some(a), Some(m), Some(c), Ok(changes)) = (anchor, months, ct, changes)
+            if let (Some(a), Some(m), Some(c), Ok(changes), Some(periods)) = (anchor, months, ct, changes, periods)
                 && ct_start.is_some() == ct_end.is_some()
                 && filings::valid_ct_calendar(c as i32, ct_start.zip(ct_end), &changes, natural)
             {
-                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9, ct_uae_formation=$10 WHERE id=$1 AND vat_period_months IS NULL")
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9, ct_uae_formation=$10, vat_changes=$11 WHERE id=$1 AND vat_period_months IS NULL")
                     .bind(ctx.id)
                     .bind(m as i32)
                     .bind(a)
@@ -1626,6 +1634,7 @@ async fn import_backup(
                     .bind(ct_end)
                     .bind(sqlx::types::Json(changes))
                     .bind(t["ct_uae_formation"].as_bool().unwrap_or(false))
+                    .bind(sqlx::types::Json(periods))
                     .execute(&mut *tx)
                     .await?;
             }

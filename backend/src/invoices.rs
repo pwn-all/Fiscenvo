@@ -1174,6 +1174,10 @@ pub struct WriteOff {
     pub after_credits: Option<(Decimal, Decimal)>,
     /// The company's bad-debts account (role 6950, `ledger::role_code`), computed when written off.
     pub account: String,
+    /// Written off outside the VAT registration: no Tax Period is left to reduce output tax in (Art. 64(1)), so the
+    /// whole amount is the bad debt.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_relief: bool,
 }
 
 /// A write-off, or a later payment that recovered part of what was written off ([`InvoiceDoc::bad_debts`]).
@@ -1435,6 +1439,9 @@ impl InvoiceDoc {
         moves.sort();
         let withheld = self.retention_unreleased(&t, Date::MIN); // upfront, before any release
         let (mut open, mut relieved, mut relieved_aed) = (t.tax_inclusive - withheld, Decimal::ZERO, Decimal::ZERO);
+        // Written off without VAT relief (`WriteOff::no_relief`): recovered after what was relieved, whose VAT is due
+        // again first.
+        let (mut plain, mut plain_aed) = (Decimal::ZERO, Decimal::ZERO);
         let mut account = String::new();
         for (date, kind, i) in moves {
             let before = share(basis, relieved, relieved_aed);
@@ -1444,6 +1451,16 @@ impl InvoiceDoc {
             }
             if kind == 1 {
                 let w = &self.write_offs[i];
+                if w.no_relief {
+                    out.consistent &= w.amount <= open;
+                    let aed = round2(w.amount * fx);
+                    (open, account) = (open - w.amount, w.account.clone());
+                    (plain, plain_aed) = (plain + w.amount, plain_aed + aed);
+                    let (id, amount, vat) = (w.id, w.amount, round2(Decimal::ZERO));
+                    let account = account.clone();
+                    out.events.push(BadDebt { date, written_off: true, id, amount, aed, vat, account });
+                    continue;
+                }
                 if relieved.is_zero() {
                     basis = w.after_credits;
                 }
@@ -1465,14 +1482,17 @@ impl InvoiceDoc {
             let p = &self.payments[i];
             let settled = p.amount.min(open.max(Decimal::ZERO));
             open -= settled;
-            let back = (p.amount - settled).min(relieved);
+            let back = (p.amount - settled).min(relieved + plain);
             if back <= Decimal::ZERO {
                 continue;
             }
-            relieved -= back;
+            let (first, rest) = (back.min(relieved), back - back.min(relieved));
+            (relieved, plain) = (relieved - first, plain - rest);
             // Recovered in full: what is left of the relief, so nothing stays behind in receivables or 2100.
-            let aed = if relieved.is_zero() { relieved_aed } else { round2(back * fx) };
-            relieved_aed -= aed;
+            let first_aed = if relieved.is_zero() { relieved_aed } else { round2(first * fx) };
+            let rest_aed = if plain.is_zero() { plain_aed } else { round2(rest * fx) };
+            (relieved_aed, plain_aed) = (relieved_aed - first_aed, plain_aed - rest_aed);
+            let aed = first_aed + rest_aed;
             let vat = before - share(basis, relieved, relieved_aed);
             out.events.push(BadDebt {
                 date,
@@ -1484,7 +1504,7 @@ impl InvoiceDoc {
                 account: account.clone(),
             });
         }
-        out.unrecovered = relieved;
+        out.unrecovered = relieved + plain;
         out
     }
     /// Our revenue and output VAT in AED (unsigned) as the ledger books them, for reports that read documents:
@@ -2641,7 +2661,7 @@ async fn read(
         (None, Some(cid)) => customers::load(&st.db, &ctx, cid).await.ok(),
         _ => None,
     };
-    let mut out = s.to_json(live.as_ref());
+    let mut out = issued_json(&st, &ctx, &s, live.as_ref()).await?;
     if s.doc.input.retention.is_some() && s.issued() {
         out = crate::retention::with_state(out, &s, &load_all(&st, &ctx).await?);
     }
@@ -3029,7 +3049,7 @@ pub async fn issue(
     crate::validate::InputOr(req): crate::validate::InputOr<IssueIn>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let invoice = Box::pin(issue_or_submit(&st, &ctx, id, req)).await?;
-    let mut out = invoice.to_json(None);
+    let mut out = issued_json(&st, &ctx, &invoice, None).await?;
     if !invoice.issued() {
         out["approval"] = crate::approvals::state_of(&st, &ctx, "invoice", id).await?;
         return Ok((StatusCode::ACCEPTED, Json(out)));
@@ -3295,6 +3315,14 @@ pub(crate) async fn issue_loaded(
             a.tax_category = "O".into();
             a.exemption_code = None;
         }
+    }
+    if !self_billed {
+        sale_registration(st, ctx, &s.doc.input).await?;
+        // A supply of the registration is taxed whenever it is invoiced, also once the profile says it ended; a note as
+        // the invoice it corrects was.
+        let on = crate::filings::tax_date(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        let original = corrected.as_ref().and_then(|o| o.doc.seller.as_ref()).is_some_and(|p| p.vat_registered);
+        seller.vat_registered |= original || crate::filings::purchase_registration(st, ctx).await?(on);
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
@@ -3761,6 +3789,70 @@ pub(crate) fn group_sale(
     Ok(internal)
 }
 
+/// Refuses tax on a sale supplied outside the company's VAT registration, a day of the first period not begun yet or
+/// after the last day: only a Registrant issues a tax invoice (Decree-Law Art. 65(1)) and no return could declare it.
+/// Exempt and out-of-scope lines stand. A note follows the supply it corrects, whenever it is issued (Art. 61-62), and
+/// an invoice that only gives back the tax of an advance taxed on its own day charges none.
+pub(crate) async fn sale_registration(st: &AppState, ctx: &CompanyCtx, input: &InvoiceInput) -> AppResult<()> {
+    if input.kind == "self_billed" || input.credit() || input.debit_note.is_some() {
+        return Ok(());
+    }
+    let taxed = |c: &str| c != "E" && c != "O";
+    let Some(on) = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date)) else { return Ok(()) };
+    if !input.lines.iter().any(|l| taxed(&l.tax_category)) && !input.adjustments.iter().any(|a| taxed(&a.tax_category))
+        || crate::filings::purchase_registration(st, ctx).await?(on)
+    {
+        return Ok(());
+    }
+    let t = calc::compute_doc(&input.lines, &input.adjustments, &[], input.exchange_rate.unwrap_or(Decimal::ONE));
+    let settled = input.lines.iter().any(|l| l.deposit_id.is_some()) && t.tax_total.is_zero() && t.margin_vat.is_zero();
+    let refused = |c: &str| taxed(c) && !(settled && c == "S");
+    let mut e = Errors::default();
+    for (i, _) in input.lines.iter().enumerate().filter(|(_, l)| refused(&l.tax_category)) {
+        e.add(format!("lines.{i}.tax_category"), "requires_vat_registration");
+    }
+    for (i, _) in input.adjustments.iter().enumerate().filter(|(_, a)| refused(&a.tax_category)) {
+        e.add(format!("adjustments.{i}.tax_category"), "requires_vat_registration");
+    }
+    e.finish()
+}
+
+/// An issued sales document whose VAT no return of ours reports: its tax date is outside the VAT registration
+/// (`filings::purchase_registration`). A credit note issued after the last day needs a voluntary disclosure of the
+/// supply's return, VAT charged then is payable all the same (Decree-Law Art. 65(4)).
+pub(crate) fn vat_outside_registration(s: &Stored, registered: impl Fn(Date) -> bool) -> bool {
+    let vat = || {
+        let t = s.doc.totals();
+        t.tax_total_aed + t.margin_vat_aed
+    };
+    s.issued()
+        && s.kind != "self_billed"
+        && crate::filings::in_returns(s)
+        && crate::filings::tax_date(s).is_some_and(|d| !registered(d))
+        && !vat().is_zero()
+}
+
+/// `to_json` with what the end of the VAT registration changes for it: the notice of `vat_outside_registration`, and
+/// that a write-off today relieves no VAT (`WriteOff::no_relief`).
+pub(crate) async fn issued_json(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    customer: Option<&Customer>,
+) -> AppResult<Value> {
+    let mut out = s.to_json(customer);
+    if s.issued() {
+        let registered = crate::filings::purchase_registration(st, ctx).await?;
+        if vat_outside_registration(s, &registered) {
+            out["vat_outside_registration"] = json!(true);
+        }
+        if s.kind == "invoice" && !registered(today()) {
+            out["relief_ended"] = json!(true);
+        }
+    }
+    Ok(out)
+}
+
 /// Without the buyer's declarations and a verified registration a reverse-charge supply is standard rated (Decree-Law
 /// Art. 48(4); VATP047): refused on issue (or booked from the buyer's self-billed invoice), unless the company chose
 /// to be warned in its VAT return instead.
@@ -4085,6 +4177,7 @@ pub async fn received_sale(
         updated_at: now,
     };
     rc_refused(st, ctx, &s).await?;
+    sale_registration(st, ctx, &s.doc.input).await?;
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
     Ok(s)
 }
@@ -5153,8 +5246,22 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let mut box1: std::collections::BTreeMap<String, (Decimal, Decimal)> = Default::default();
     let group = crate::vat_group::load(&st, &ctx).await?;
     let mut internal_vat = Vec::new();
+    let documents = load_all(&st, &ctx).await?;
+    // VAT due again on a bad debt recovered in the dates: box 1's VAT column too, without a value (Decree-Law Art. 64).
+    for s in documents.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
+        if group.as_ref().is_some_and(|g| g.internal_sale(ctx.id, s)) {
+            continue;
+        }
+        for e in s.doc.bad_debts().events.iter().filter(|e| !e.written_off && from <= e.date && e.date <= to) {
+            let emirate = crate::filings::reporting_emirate(s, profile.address.emirate.as_deref(), split(e.date));
+            box1.entry(emirate.to_string()).or_insert((zero, zero)).1 += e.vat;
+            if let Some(row) = rows.iter_mut().find(|r| r.0 == "S") {
+                (row.3, row.4) = (row.3 + e.vat, row.4 + 1);
+            }
+        }
+    }
     // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
-    for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
+    for s in documents.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
         let Some(date) = crate::filings::tax_date(s) else { continue };
         if date < from || date > to {
             continue;

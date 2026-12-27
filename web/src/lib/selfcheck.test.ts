@@ -2645,6 +2645,7 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 	const c = () => 'c1';
 	assert.deepEqual(checkLinks('bank_income_zero_rated', ['b1', 'b1', 'b2'], c), ['/c/c1/bank?line=b1', '/c/c1/bank?line=b2'], 'a split bank line once');
 	assert.deepEqual(checkLinks('bank_income', ['b1'], c), ['/c/c1/bank?line=b1']);
+	assert.deepEqual(checkLinks('member_year_unreported', ['m1'], c), ['/c/m1/tax'], 'the member itself');
 	assert.deepEqual(checkLinks('excise_correction_needs_voluntary_disclosure', ['2026-05-01'], c), ['/c/c1/tax/excise/2026-05-01']);
 	assert.deepEqual(checkLinks('correction_needs_voluntary_disclosure', ['2026-01-01'], c), ['/c/c1/tax/vat/2026-01-01']);
 	assert.deepEqual(checkLinks('ct_filed_return_losses_changed', ['2027-01-01'], c), ['/c/c1/tax/ct/2027-01-01']);

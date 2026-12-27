@@ -231,7 +231,8 @@ is booked with a journal once it is known.
 - **The final VAT period.** Sales up to the last day of VAT registration are taxable, also when their report arrives
   once *VAT registered* is off in the company profile. Such a report is refused (`422 rows: final_vat_period`): tick
   *VAT registered*, book the reports of the final period, then clear it again. A report that goes on after the last day
-  is split at it, and its later part booked with *VAT registered* off.
+  is split at it, and its later part booked with *VAT registered* off; with it on, sales outside the registration are
+  refused (`422 rows: outside_vat_registration`).
 
 ## Security
 

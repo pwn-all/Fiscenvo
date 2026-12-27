@@ -5,7 +5,7 @@
 	import { ApiError, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
-	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
@@ -103,7 +103,7 @@
 		const a: Record<string, string> = { ...next.adjustments };
 		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
 		// manual part only: the partial exemption and capital assets adjustments are added by the server.
-		const washUp = next.vat?.recovery?.adjustment;
+		const washUp = washUpOf(next);
 		const unpaid = next.vat?.input_vat;
 		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
 		const relief: Record<string, string | undefined> = next.vat?.bad_debt_relief ?? {};
@@ -188,7 +188,11 @@
 		{ title: 'fw.group_net', ids: ['12', '13', '14'] }
 	];
 	const payable = $derived(Number(f?.vat?.payable ?? 0));
-	const washUp = $derived(Number(f?.vat?.recovery?.adjustment) ? f!.vat!.recovery!.adjustment : null);
+	/** Box 9's adjustment worked out by the server: partial exemption, and in a VAT group's return the last tax year of
+	 * members before they joined. */
+	const washUpOf = (x: Filing | null) => sumAmounts([x?.vat?.recovery?.adjustment ?? '0', ...(x?.vat?.member_years ?? []).map((y) => y.adjustment)]);
+	const washUp = $derived(Number(washUpOf(f)) ? washUpOf(f) : null);
+	const memberName = (id: string) => app.me?.companies.find((c) => c.id === id)?.name ?? id;
 	// What bills' input VAT changes add to box 9's adjustment column, the reverse charge's too: the inputs have no other
 	// (docs/TAX-FILING.md "Unpaid bills").
 	const billsAdj = (id: string) => {
@@ -613,6 +617,24 @@
 			{#if f.vat_accounts}<VatAccountsCard accounts={f.vat_accounts} />{/if}
 
 			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
+			{#if f.vat?.member_years?.length}
+				<section class="card stack">
+					<h2>{t('vr.member_years')}</h2>
+					<p class="small muted">{t('vr.member_years_hint')}</p>
+					<div class="table-wrap">
+						<table class="table">
+							<tbody>
+								{#each f.vat.member_years as y (y.company)}
+									<tr>
+										<td>{memberName(y.company)}{#if y.annual}<span class="hint block">{date(y.annual.year_start)} – {date(y.annual.year_end)} · {t('vr.annual_recovered')}: {money(y.annual.recovered)} · {t('vr.annual_recoverable', { percent: y.annual.computed ? String(Number(y.annual.percent)) : '—' })}: {money(y.annual.recoverable)}</span>{/if}</td>
+										<td class="num strong">{money(y.adjustment)}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			{/if}
 
 			{#if f.vat?.input_vat}
 				<section class="card stack">
@@ -714,6 +736,7 @@
 									{#each c.detail ?? [] as l (l.loan)}<span class="small">{t('ctx.trued_loan', { name: l.name, date: date(l.date), amount: money(l.amount) })}{' · '}{l.periods.map((p) => `${t('ctx.trued_period', { date: date(p.start) })}: ${money(p.amount)} (${t(trueUpShare(p))})`).join(', ')}</span>{/each}
 									{#each trueUpNotes(c.detail ?? []) as k (k)}<span class="small">{t(k)}</span>{/each}
 								{/if}
+								{#if c.code === 'member_year_unreported'}{#each c.detail ?? [] as l (l.company)}<span class="small">{memberName(l.company ?? '')}: {money(l.amount)}</span>{/each}{/if}
 								{#if c.code === 'ct_errors_tax_group_period'}<span class="small">{c.refs.map((p) => t('ctx.trued_period', { date: date(p) })).join(', ')}</span>{/if}
 								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">

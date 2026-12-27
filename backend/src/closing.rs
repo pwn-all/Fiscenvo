@@ -234,6 +234,22 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
             .filter(|e| e.data.parts().iter().any(|p| !p.self_assessed() && !p.claimable_vat_aed().is_zero()))
             .count()
     };
+    // Sales documents and bad debts of a day outside the registration whose VAT no return reports (Decree-Law Art. 65(4)).
+    let charged = if registered(from) && registered(to) {
+        0
+    } else {
+        let within = |d: Date| from <= d && d <= to;
+        crate::invoices::load_all(st, ctx)
+            .await?
+            .iter()
+            .filter(|s| {
+                let dated = crate::filings::tax_date(s).is_some_and(within);
+                let debts = s.doc.bad_debts().events;
+                (dated && crate::invoices::vat_outside_registration(s, &registered))
+                    || debts.iter().any(|e| within(e.date) && !registered(e.date) && !e.vat.is_zero())
+            })
+            .count()
+    };
     let base = format!("/c/{c}");
     list.extend([
         item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
@@ -243,6 +259,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("fx_not_revalued", missing_rates, false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled, false, format!("{base}/tax")),
         item("input_vat_not_registered", claimed, false, format!("{base}/expenses")),
+        item("output_vat_not_registered", charged, false, format!("{base}/invoices")),
     ]);
     let on_bank = crate::bank::clearing_on_bank_code(st, ctx).await?;
     let mut check = item("clearing_on_bank_code", on_bank.len(), false, format!("{base}/bank"));

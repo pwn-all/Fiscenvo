@@ -859,6 +859,9 @@ type Invoice = {
   bad_debts?: { id: string; date: string; written_off: boolean; aed: string; vat: string }[]; // read-only: the
                                   // write-offs and the payments recovering them, with the VAT relieved or due again
   relief_from?: string | null;    // read-only, issued invoices: the day after which bad-debt relief is possible
+  relief_ended?: true;            // read-only, issued invoices: the VAT registration ended, a write-off relieves no VAT
+  vat_outside_registration?: true; // read-only, issued documents: their VAT is dated outside the VAT registration, in no
+                                  // return (TAX-FILING.md "Tax calendar")
   export_evidence?: ExportEvidence; // a goods export's evidence (below)
   export_deadline?: string;       // read-only, goods exports only: the day the goods must have left by
   created_at: string; updated_at: string; issued_at?: string;
@@ -956,7 +959,7 @@ attachments?, embed_pdf?, issue_date_reason?`.
   adjustments.N.amount: required` (neither or both of amount and percent), `adjustments.N.reason: required` (no
   reason or code), `adjustments.N.reason_code: invalid` (not UNCL 5189 / 7161), `adjustments.N.tax_category: invalid`
   (`N`; on issue `AE` without reverse-charge lines, or a taxed one on an e-invoice whose lines are all exempt or out of
-  scope) or `requires_vat_registration` (a taxed one, seller not registered), `adjustments.N.exemption_code: required`,
+  scope) or `requires_vat_registration` (a taxed one, seller not registered on the date of supply; `lines.N.tax_category` likewise), `adjustments.N.exemption_code: required`,
   `adjustments.N.amount: out_of_range` (a discount taking its category below zero), `adjustments: invalid` (a
   margin-scheme invoice, an advance or a document deducting one). `on_behalf` (charges): collected for someone else,
   booked to 2050. A percentage is of its category's lines before the retention left off them (`before_retention`,
@@ -1652,6 +1655,14 @@ type TaxSettings = {
                                   // out_of_range before the first day; required for a first day not on the 1st)
   vat_final_period_end?: string | null; // last day of registration: the final period ends that day
                                   // (PUT: these two left out, unchanged; "" clears)
+  vat_changes: { start: string; months: 1 | 3 | 12; end?: string }[]; // other VAT periods the FTA assigned later, in
+                                  // date order: from `start`, the first one to `end` (a month end) when it is odd or
+                                  // `start` is not a 1st. PUT: the whole list; left out, unchanged. 422
+                                  // vat_changes.N.start: required | invalid_date | out_of_range (not after the one
+                                  // before, or after the last day of registration) | period_locked (a filed or approved
+                                  // period or closed books) | vat_group_history (a member: the representative records
+                                  // it, 403 vat_group_owner unless an owner of every member); .months: invalid;
+                                  // .end: required | out_of_range | not_month_end
   ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
   ct_first_period_start?: string | null; // first CT period (both dates, 6–18 months, omit to keep, empty strings to clear)
   ct_first_period_end?: string | null;
@@ -1734,11 +1745,13 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
   `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`: in a period the member, or for a
   company new to the group the representative, filed or closed), `.left` (`invalid_date`,
-  `not_period_end`: not the last day of one of its own VAT periods and of the representative's, unless `fta_set`;
+  `not_period_end`: not the last day of one of the representative's VAT periods, unless `fta_set`;
   `same_period`: joined and left within one period; `required` once the representative left, `deregistered`,
   `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
   (`vat_group_tin`: not VAT registered, no TIN of its own, the group TRN's or another member's), `.calendar`
-  (`no_calendar`, `period_mismatch`); `409 vat_group_history` (another registration, TRN, representative or first
+  (`no_calendar`; `period_mismatch`: its registration or the representative's ends within the period it joins in;
+  `period_locked`: the representative's periods would move one it filed). The member's tax calendar gets the
+  representative's VAT periods from its first day (`vat_changes`); `409 vat_group_history` (another registration, TRN, representative or first
   day; a last day already set), `409 company_changed` (a member changed meanwhile). Audited `vat_group.updated`
   (`group_id`) in every member.
 - The consolidation group's companies cannot be removed, nor the group be deleted, once a member holds its
@@ -2137,7 +2150,7 @@ opening documents under the current ledger rules. Ageing `items[].aed` uses the 
 | POST | `/api/companies/:cid/close/:period_end/close` | `{reason?, updated_at}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_changed` when the tasks changed since the `updated_at` read (required as on `PUT`); `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
-`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `write_down_changed`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`,
+`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `write_down_changed`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`, `output_vat_not_registered`,
 `reconciliation_not_signed` (`accounts` names them), `receivables_difference` and `payables_difference` (`amount`: what
 1100 or 2000 holds that no open document explains).
 `returns_not_filed` counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.

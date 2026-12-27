@@ -280,6 +280,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "vat_first_period_start",
     "vat_first_period_end",
     "vat_final_period_end",
+    "vat_changes",
     "excise_evidence_from",
     "excise_movements_from",
     "ct_year_end_month",

@@ -2794,6 +2794,30 @@ async fn a_partial_faf_uses_the_whole_periods_percentage_at_both_ends() {
     assert_eq!(p["ok"], true);
     assert_eq!(faf["vat_accounts"]["basis"], "accrual");
     assert_eq!(faf["vat_accounts"]["ok"], true);
+
+    // Another company, its quarters ending in January: November has 100 for taxable supplies, 100 for exempt ones and 50
+    // shared, half of it recovered. The 25 lost is booked on 31 January: timing in 2026, and the other way in 2027.
+    let Some((mut b, base)) = setup().await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-02-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    for (net, vat, use_) in [("2000", "100", "taxable"), ("2000", "100", "exempt"), ("1000", "50", "residual")] {
+        post(&mut b, &base, purchase("2026-11-10", net, vat, use_, json!({}))).await;
+    }
+    for (from, to, books, ret, timing) in [
+        ("2026-11-01", "2027-01-31", "125", "125", "0"),
+        ("2026-01-01", "2026-12-31", "150", "125", "-25"),
+        ("2027-01-01", "2027-12-31", "-25", "0", "25"),
+    ] {
+        let faf = b.ok("GET", &format!("{base}/faf/check?from={from}&to={to}"), None).await;
+        let input = &faf["vat_accounts"]["input"];
+        assert_eq!(
+            [&input["books"], &input["return"], &input["timing"]].map(n),
+            [books, ret, timing],
+            "{from}: {input}"
+        );
+        assert_eq!(faf["vat_accounts"]["ok"], true, "{from}: {input}");
+    }
 }
 
 #[tokio::test]

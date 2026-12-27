@@ -990,6 +990,15 @@ async fn state(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Va
         Some(s) => detail(&st, &ctx, &s).await?,
         None => Value::Null,
     };
+    // The days it may charge VAT on, for a till without the network (`invoices::sale_registration`).
+    let cal = crate::filings::settings(&st.db, ctx.id).await?;
+    let day = |d: Option<time::Date>| d.map(|d| d.to_string());
+    out["vat"] = json!({
+        "registered": ctx.profile(&st.db).await?.vat_registered,
+        "vat_first_period_start": day(cal.as_ref().map(|c| c.vat_anchor)),
+        "vat_first_period_end": day(cal.as_ref().and_then(|c| c.vat_first_end)),
+        "vat_final_period_end": day(cal.as_ref().and_then(|c| c.vat_final)),
+    });
     Ok(Json(out))
 }
 
@@ -2134,6 +2143,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     };
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
+    invoices::sale_registration(&st, &ctx, &input).await?; // before any money is taken
     let totals = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE));
     let total = totals.tax_inclusive;
     if req.preview {

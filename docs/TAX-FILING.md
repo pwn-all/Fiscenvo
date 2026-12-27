@@ -169,6 +169,7 @@ seen, so it is refused (`409 template_ecommerce`); enter that return on EmaraTax
 | First day of any VAT period | Certificate. It fixes your FTA "stagger": e.g. stagger 1 = Feb–Apr, May–Jul, … |
 | Assigned first VAT period: last day (optional) | When the FTA assigned a first period that starts on the registration day (Executive Regulation Art. 62(2)): the first day above is then the registration day, this is the first period's last day (a month end) and the regular periods start the day after |
 | Last day of VAT registration (optional) | On deregistration: the final VAT period ends that day; no period after it |
+| VAT periods changed by the FTA (optional) | The FTA's notice of another period length, or of quarters ending in other months (Executive Regulation Art. 62(2)-(3)): the first day of the new periods, their length and, when the first one is shorter or longer or does not start on the 1st of a month, its last day |
 | Financial year end month | Corporate Tax registration (most companies: December) |
 | Email reminders | On by default; sent to owners, admins and accountants |
 | In the Tax Refunds for Tourists Scheme | Retailers registered with the scheme's operator (Cabinet Decision 41/2018): box 2 of the VAT return takes the refunds |
@@ -177,6 +178,26 @@ Without an assigned first period, the first day only fixes the stagger: periods 
 change of the period length, the first day or the first period's end is refused once a VAT period is filed or the
 books are closed, and while the company is in a VAT group (`409`/`422 period_locked`, `vat_group_history`); so is a
 last day of registration inside a closed period.
+
+**The FTA changes the periods.** Each change is kept with its first day (`vat_changes`), and every return, due date,
+reminder, tax year, forecast and audit file takes the calendar in force on its date. An owner or admin adds one from
+the day after the last filed period or closed books (`422 vat_changes.N.start: period_locked`, also for a period with
+an approved return: reopen it first). The periods before it stay; one still open ends the day before. A return begun
+for an old period that starts with a new one becomes that period's; one that starts within a new period is removed.
+The tax year under way (Art. 55(1)-(5)) runs on to the first year end of the new periods, or ends with the old ones
+when that would be more than 12 months; when the FTA names another end, record it in the recovery settings. In a VAT
+group the representative records the change, signed in as an owner of every member, and it applies to all of them.
+
+**Sales outside the registration.** Only a Registrant issues tax invoices (Decree-Law Art. 65(1)). A sale whose date of
+supply (else its issue date) is before an assigned first period or after the last day of registration takes only
+exempt or out-of-scope lines, whatever *VAT registered* says: issuing refuses the others (`422 lines.N.tax_category:
+requires_vat_registration`), from the invoice page, a recurring schedule, an order, the API, the assistant and the
+till, and so is a sale booked from a customer's self-billed invoice. A supply made up to the last day is taxed whenever
+it is invoiced. An invoice that only deducts an advance taxed in the registration may give its tax back. Credit and
+debit notes follow the sale they correct and issue on any day: one dated outside the registration shows that its VAT is
+in no return (`vat_outside_registration`): the return of the sale is corrected by a voluntary disclosure. **Accounting →
+Close** counts such documents, and bad debts with VAT dated so (`output_vat_not_registered`): VAT that was charged is
+payable all the same (Art. 65(4)).
 
 The dashboard estimates VAT for the current period only. With no current return available, it
 shows VAT on this month's sales. A filed return with an outstanding balance remains on the
@@ -242,7 +263,9 @@ invoices** are purchases: the expense booked when they are issued counts in box 
 note's (a supplier credit note) reduces box 9 in the period of its date.
 Documents brought over at a migration cut-over were reported by the previous app ([MIGRATION.md](MIGRATION.md))
 and are left out too. The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
-(Decree-Law Art. 25-26), and excludes sales between members according to their effective membership dates.
+(Decree-Law Art. 25-26), and excludes sales between members according to their effective membership dates. The VAT due
+again on a bad debt recovered in the dates is in its box 1 as in the return's; the relief of a write-off, an adjustment,
+is only in the return.
 It lists internal documents with VAT for review, including sales issued before recording the group.
 
 **Deposits and deliveries** ([SALES-ORDERS.md](SALES-ORDERS.md)): a deposit is a tax invoice for an advance
@@ -483,6 +506,7 @@ with box 1 as a whole.
 | `domestic_reverse_charge_conditions` | Reverse-charge supplies issued without the buyer's declarations or its verified TRN on the date of supply (issued while the company chose warnings, or before the check existed): they are standard rated, 5% in box 1 ([Domestic reverse charge](#domestic-reverse-charge); error). |
 | `bad_debt_candidates` | Issued invoices with VAT still unpaid more than six months after their supply by the period's end: their VAT can be relieved once written off and the customer told ([Bad debt relief](#bad-debt-relief); information). |
 | `bad_debt_recovered` | Payments received in the period on invoices written off: the VAT of what they recover is due again, in box 1 (information). |
+| `member_year_unreported` | A VAT group's return: the yearly correction of a member's last tax year before it joined is in no return, because the group's first return was filed without it. Names the amount of each member (`detail`: `[{company, amount}]`) until a correction or a voluntary disclosure of that return names box 9 ([VAT groups](#vat-groups); warning). |
 | `export_evidence_missing` | Exports of goods not shown to have left the UAE by their deadline (90 days, or the FTA's extension) by the period's end or today, whichever is earlier: taxed at 5% as supplies in the UAE (Executive Regulation Art. 30(9)) until the evidence is recorded or a debit note charges the VAT ([Exports](#exports); warning). |
 | `dz_goods_standard_rated` | Goods sold at 5% by a company in a designated zone to a customer in one: outside the scope while they stay under customs control ([Designated zones](#designated-zones); warning). |
 | `delivery_emirate_missing` | In a return that reports e-commerce supplies by emirate, e-commerce invoices without a UAE delivery emirate: they stay in box 1 of the emirate of the establishment until the delivery address is added ([E-commerce supplies by emirate](#e-commerce-supplies-by-emirate); warning; the references are the invoices). |
@@ -551,8 +575,8 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 
 | Column | What it holds |
 | ------ | ------------- |
-| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group a member's own wash-up the group's return does not report (the tax year that ended the day before it joined; the members' books hold the group's share of each period's residual input tax and of its yearly adjustments) |
-| Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period |
+| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group's return filed without it, the last tax year of a member before it joined (the members' books hold the group's share of each period's residual input tax and of its yearly adjustments) |
+| Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period. In an audit file whose dates cut a VAT period, also the part of the residual input tax moved to 7260 on that period's last day that belongs to purchases on the other side of the cut |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
 
 An invoice's entry is booked on its date of supply ([LEDGER.md](LEDGER.md#date-of-supply)), the date the return counts
@@ -637,7 +661,9 @@ On an issued invoice (not an advance, a deemed supply or an invoice billed as a 
    were reported by the previous app), while the FTA account lacks evidence of settlement by the claim date
    (`vat_unpaid`, Art. 64(1)(a)), and in a filed period or closed books (`period_locked`). A submission awaiting
    confirmation cannot support relief. A settled representative return covers its VAT group members. A return
-   filed before the FTA account was kept has no assessment to settle and counts once filed.
+   filed before the FTA account was kept has no assessment to settle and counts once filed. Dated after the last day of
+   VAT registration it relieves nothing, as no Tax Period is left to reduce output tax in: the whole amount goes to
+   **6950** (`no_relief`), and the return of the supply need not be filed. A later payment first recovers what was relieved.
 
 In the editable e-commerce split, each row shows its automatic relief beside the manual adjustment.
 Enter only additional adjustments.
@@ -999,11 +1025,13 @@ Arts. 10-12; FTA Taxable Person Guide, tax groups).
 **Registering it.** On **Consolidation**, pick a group of your companies that holds exactly the VAT group's members
 (create one if needed) and open **VAT group**, with an owner of every member signed in: the representative member,
 the group TRN from the certificate, then each member's first day in the group and, when it leaves, its last day (the
-first and the last day of one of its VAT periods, and the last day of one of the group's: a member whose registration
+first and the last day of one of the group's VAT periods: a member whose registration
 ends mid-quarter leaves at the end of a group period, Executive Regulation Art. 11(2)(a), `422 members.<id>.left:
-not_period_end`; or any day the FTA set: below). Every member needs its tax calendar with the representative's
-period length and period ends, its VAT registration, and its own TIN in its company profile, which cannot be the
+not_period_end`; or any day the FTA set: below). Every member needs a tax calendar, its VAT registration, and its own TIN in its company profile, which cannot be the
 group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each member keeps its own Peppol identifier).
+One return covers all, so from its first day in the group a member takes the representative's VAT periods: a calendar
+with other ones gets a change on that day ([Tax calendar](#tax-calendar)), its own last period ends the day before, and
+the group's periods stay its own after it leaves until another change.
 The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
 change of registered data to report to the FTA and the provider ([E-INVOICING.md](E-INVOICING.md)). Once saved, the
 representative, the group TRN and a member's first day stay, and a last day once entered stays; a first day on or
@@ -1080,9 +1108,15 @@ audit file), each member's books hold the share the group recovered of its own p
 the period's end), not its own percentage's, and post their share of the group's yearly adjustments instead of their
 own: the wash-up and actual-use adjustment by purchase (each purchase's share of what the year's final percentage
 recovers, less its share of what each period recovered, both on running totals so the members' entries add up to the
-return's to the fils) and the capital assets scheme years of their own assets at the group's percentage. Only a
-member's own wash-up of the tax year that ended the day before it joined, which the group's return does not report,
-stays at its own figures (shown as entered in the reconciliation).
+return's to the fils) and the capital assets scheme years of their own assets at the group's percentage.
+
+**The last tax year before joining.** Joining ends each member's tax year the day before, the representative's too
+(Art. 55(4)(b)). Its wash-up and actual-use adjustment, at the member's own figures, belong in the first Tax Period of
+the next tax year (55(9)-(11)), which is the group's, and the member's input tax is the representative's from then on
+(Art. 12(1)(a), (g)): they go in the adjustment column of box 9 of the group's return of the period the member joins in,
+one row per member (`member_years`), and the member's books post them on its first day in the group. A share waiting for
+a supplier's verification follows in the group's return of its release. A group whose return of that period is already
+filed without them keeps it as filed; its later returns name the amount (`member_year_unreported`).
 
 **Each member keeps the group's figures.** Approving a group return (only then are its figures final) seals into
 every member, with that member's key, what its purchases of the period recovered, its part of the yearly
@@ -1188,7 +1222,9 @@ exceeded, that year's taxable e-commerce supplies (AED 100,000,000.00 does not c
 Within the window, invoices flagged as e-commerce go to box 1a-1g of their UAE delivery address's emirate; other
 invoices are unchanged. Each emirate's box then shows its two rows as EmaraTax does: e-commerce supplies and other
 standard-rated supplies, each with amount, VAT and adjustment (entered per row), the box being their sum; bad-debt
-relief follows its invoice. Mark corrections and voluntary disclosure rows for online sales as e-commerce.
+relief follows its invoice. A credit note is reported by the period of its own date: neither Art. 72 nor VATP033 says
+which emirate takes a note of a sale from the other side of the window's first or last day (the total tax is the same).
+Mark corrections and voluntary disclosure rows for online sales as e-commerce.
 Use separate rows to correct both channels in one emirate. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
 emirate, which stay in the emirate of the establishment. The return's export and its JSON, CSV, XLSX and XML files
 carry the rows after the boxes (`emirate_split`: `1c_online`, `1c_other`, …).
