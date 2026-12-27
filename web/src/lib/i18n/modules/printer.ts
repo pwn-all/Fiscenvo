@@ -38,7 +38,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'printer.dialog': 'نافذة الطباعة في النظام',
 	'printer.dialog_hint': 'أي طابعة، من خلال نافذة الطباعة',
 	'printer.usb': 'طابعة USB',
-	'printer.usb_hint': 'Direct، للطابعات الحرارية التي تعمل عبر USB',
+	'printer.usb_hint': 'مباشرة، للطابعات الحرارية التي تعمل عبر USB',
 	'printer.serial': 'منفذ تسلسلي',
 	'printer.serial_hint': 'مباشرة، للطابعات COM، والطابعات التسلسلية USB، والطابعات التسلسلية التي تعمل عبر البلوتوث',
 	'printer.browsers': 'تتطلب الطباعة المباشرة استخدام متصفح Chrome أو Edge على جهاز كمبيوتر أو على نظام أندرويد.',

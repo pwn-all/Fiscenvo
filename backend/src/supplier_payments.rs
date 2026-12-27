@@ -180,10 +180,12 @@ pub fn owed(e: &StoredExpense) -> Option<Option<String>> {
 }
 
 /// When a purchase is still open in the books, a bill still owed or a supplier credit note whose money is still
-/// to come back: approved, a bill (`StoredExpense::is_bill`) with something left, `Some(due date)`. It stays open
-/// past its due date until a payment is recorded.
+/// to come back: approved, a bill (`StoredExpense::is_bill`) with something left, `Some(due date)`, that of retention
+/// its release (`StoredExpense::due_on`). It stays open past its due date until a payment is recorded.
 fn open(e: &StoredExpense) -> Option<Option<String>> {
-    (e.booked() && e.is_bill() && e.open_balance() > Decimal::ZERO).then(|| e.data.due_date.clone())
+    let left = e.open_balance();
+    (e.booked() && e.is_bill() && left > Decimal::ZERO)
+        .then(|| e.due_on(left, invoices::today()).map(|d| d.to_string()))
 }
 
 #[derive(Clone, Debug)]

@@ -1159,7 +1159,7 @@
 									direction={isCredit ? 'in' : 'out'}
 									bins={lotBins}
 									quantity={line.quantity}
-									bind:value={() => line.lots ?? [], (v) => (line.lots = v)}
+									bind:value={() => line.lots ?? [], (v) => ((line.lots = v), (edits.edited = true))}
 									location_id={inv.location_id || undefined}
 									date={inv.issue_date}
 									{errors}

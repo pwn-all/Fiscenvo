@@ -57,7 +57,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'onb.step': 'الخدمات',
 	'onb.title': 'إعداد الخدمات',
 	'onb.sub': 'قم بتفعيل ما تحتاجه الآن وتجاهل الباقي. كل شيء يبقى في «الإعدادات»، وتعرض لوحة التحكم قائمة بما تبقى.',
-	'onb.progress': '{done} من {total} الإعداد',
+	'onb.progress': 'تم إعداد {done} من {total}',
 	'onb.skipped_n': 'تم تخطي {n}',
 	'onb.setup_now': 'إعداد الآن',
 	'onb.skip': 'تخطٍّ',

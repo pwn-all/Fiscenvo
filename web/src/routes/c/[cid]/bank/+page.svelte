@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import ProviderBalance from '#lib/components/ProviderBalance.svelte';
 	import { ApiError, del, get, post, put, getBlob, downloadBlob } from '#lib/api.ts';
@@ -33,7 +34,11 @@
 
 	const cid = $derived(page.params.cid!);
 	// Statement lines, or the cheque register (docs/BANK.md "Cheques"): `?view=cheques&cheque=<id>` opens one.
-	let view = $state<'lines' | 'cheques'>(page.url.searchParams.get('view') === 'cheques' ? 'cheques' : 'lines');
+	const view = $derived(page.url.searchParams.get('view') === 'cheques' ? 'cheques' : 'lines');
+	const show = (query: string) => goto(query, { replace: true, reset: false });
+	$effect(() => {
+		if (view === 'cheques') reconcileOpen = false; // a matched line's cheque
+	});
 	const api = $derived(`/api/companies/${cid}/bank`);
 	let overview = $state<BankOverview | null>(null);
 	let txs = $state<BankTx[] | null>(null);
@@ -118,7 +123,9 @@
 		if (!line) return;
 		let active = true;
 		get<Results>(`${api}/transactions?line=${encodeURIComponent(line)}`).then((r) => {
-			if (active && r.items[0]) open(r.items[0]);
+			if (!active || !r.items[0]) return;
+			open(r.items[0]);
+			show('?'); // the same link opens it again
 		}).catch((e) => { if (active) error = errorText(e); });
 		return () => { active = false; };
 	});
@@ -362,8 +369,8 @@
 	{#if overview}<BankFeeds {cid} onsynced={() => (loadOverview(), loadTxs())} />{/if}
 
 	<div class="tabs views" role="tablist" aria-label={t('bank.title')}>
-		<button role="tab" aria-selected={view === 'lines'} onclick={() => (view = 'lines')}>{t('chq.view_lines')}</button>
-		<button role="tab" aria-selected={view === 'cheques'} onclick={() => (view = 'cheques')}>{t('chq.view_cheques')}</button>
+		<button role="tab" aria-selected={view === 'lines'} onclick={() => show('?')}>{t('chq.view_lines')}</button>
+		<button role="tab" aria-selected={view === 'cheques'} onclick={() => show('?view=cheques')}>{t('chq.view_cheques')}</button>
 	</div>
 
 	{#if view === 'cheques'}

@@ -84,7 +84,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'pim.issues': 'المشكلات',
 	'pim.create_unknown': 'إضافة الموظفين الجدد ({n}) من هذا الكشف',
 	'pim.import_n': 'استيراد {n} موظفين',
-	'pim.imported': 'تم استيراد الكشف كمسيرة رواتب مسودة',
+	'pim.imported': 'تم استيراد الكشف كمسودة مسير رواتب',
 	'pim.source': 'مستورد',
 	'pim.match.employee_id': 'مطابق بالمعرّف',
 	'pim.match.person_id': 'مطابق ببطاقة العمل',

@@ -79,9 +79,9 @@
 		if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => now() && (forecast = f), () => {});
 		try {
 			const d = await get<Dashboard>(`/api/companies/${id}/dashboard`);
-			if (now()) data = d;
+			if (now()) [data, error] = [d, ''];
 		} catch (e) {
-			if (now()) error = errorText(e);
+			if (now() && !data) error = errorText(e); // figures on the screen stay
 		}
 	}
 

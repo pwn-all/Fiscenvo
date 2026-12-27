@@ -66,7 +66,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'va.go': 'فتح الحساب في البنك',
 	'va.status.pending': 'قيد الفتح',
 	'va.status.active': 'فتح',
-	'va.status.closing': 'مغلق',
+	'va.status.closing': 'قيد الإغلاق',
 	'va.status.rejected': 'مرفوض من قبل البنك',
 	'va.status.closed': 'مغلق',
 	'va.pending_note': 'يقوم البنك بفتحها. قم بالتحديث لمعرفة ما إذا كان قد اكتمل الأمر أم لا.',

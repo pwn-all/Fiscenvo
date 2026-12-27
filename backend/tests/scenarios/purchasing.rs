@@ -56,7 +56,7 @@ async fn a_bill_is_payable_from_the_day_it_is_booked() {
         "supplier_country": "AE", "document_number": "CR-1", "description": "Forklift", "category": "rent", "currency": "AED",
         "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
     let rent = u.post(&format!("{base}/expenses"), rent).await;
-    let paid = json!({ "date": "2026-10-25", "amount": "300", "method": "30" });
+    let paid = json!({ "date": "2026-10-25", "amount": "300", "method": "bank_transfer" });
     u.post(&format!("{base}/expenses/{}/payments", id(&rent)), paid).await;
     let t = check_books(u, &base, "2026-10-31", "paid ahead", owed()).await;
     assert_eq!(t.get("2000"), dec("-700"), "1,000 of goods less 300 paid ahead");

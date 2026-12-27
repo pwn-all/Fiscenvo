@@ -28,13 +28,16 @@ export function num(value: string | number, maxDp = 4): string {
 	return new Intl.NumberFormat(intlLocale(), { maximumFractionDigits: maxDp }).format(Number(value));
 }
 
+/** A date on its own in right-to-left text: its digits never join a Latin number before it ("INV-00036 · 17/12/2026"). */
+const isolated = (text: string) => (intlLocale().startsWith('ar') ? `\u2068${text}\u2069` : text);
+
 export function date(value: string | null | undefined): string {
 	if (!value) return '';
 	// A calendar date at UTC noon, so no time zone shifts it; a moment on its UAE day, as the server books it.
 	const plain = /^\d{4}-\d{2}-\d{2}$/.test(value);
 	const d = new Date(plain ? value + 'T12:00:00Z' : value);
 	if (Number.isNaN(d.getTime())) return value;
-	return new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeZone: plain ? 'UTC' : 'Asia/Dubai' }).format(d);
+	return isolated(new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeZone: plain ? 'UTC' : 'Asia/Dubai' }).format(d));
 }
 
 /** A date in the Umm al-Qura Hijri calendar ("Shawwal 1, 1449 AH"), shown beside the Gregorian one where Islamic
@@ -55,7 +58,7 @@ export function dateTime(value: string | null | undefined): string {
 	if (!value) return '';
 	const d = new Date(value);
 	if (Number.isNaN(d.getTime())) return value;
-	return new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(d);
+	return isolated(new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(d));
 }
 
 export function monthLabel(ym: string): string {

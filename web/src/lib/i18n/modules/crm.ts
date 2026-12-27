@@ -361,7 +361,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'jf.reset': 'العودة إلى القالب',
 	'jf.preview': 'معاينة PDF',
 	'jf.pdf': 'تنزيل PDF',
-	'jf.zip': 'تنزيل الأصول (ZIP)',
+	'jf.zip': 'تنزيل الملفات الأصلية (ZIP)',
 	'jf.preview_title': 'معاينة الرد على البنك',
 
 	'trash.type.deal': 'صفقة',

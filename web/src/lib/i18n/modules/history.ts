@@ -83,6 +83,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'amd.kind.payment_batch_settings': 'إعدادات الدفع للموردين',
 	'amd.kind.recurring': 'الفواتير المتكررة',
 	'amd.kind.purchase_orders': 'أوامر الشراء',
-	'amd.kind.recurring_bills': 'الفواتير المتكررة',
+	'amd.kind.recurring_bills': 'فواتير الموردين المتكررة',
 	'amd.kind.recurring_journals': 'القيود المتكررة'
 };

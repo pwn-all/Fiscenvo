@@ -100,6 +100,8 @@ test('Dates: a calendar date is the same day in every time zone, and what is no 
 	applyLocale('ar');
 	assert.match(format.hijri('2026-03-20'), /1447/);
 	assert.deepEqual([format.hijri('soon'), format.hijri('2026-99-99'), format.hijri(undefined)], ['', '', '']);
+	// In Arabic a date stands on its own: beside "INV-00036" its digits would join the number.
+	for (const shown of [format.date('2026-12-17'), format.dateTime('2026-12-17T08:00:00Z')]) assert.match(shown, /^\u2068.*2026.*\u2069$/);
 });
 
 test('The theme follows the device until one is chosen, and paper is always light', () => {

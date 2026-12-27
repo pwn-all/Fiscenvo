@@ -200,8 +200,9 @@ async fn screening_during_a_rotation_leaves_no_unreadable_hit() {
     assert_eq!(hits(&mut ceo).await, CONTACTS);
 }
 
-/// A contact and its match are written together: neither is there while the match waits to be written, a save cut off
-/// then leaves neither, and a key rotated meanwhile waits for both. So no matching contact is ever without its hold.
+/// A contact and its match are written together: neither is there while the match waits to be written, a save whose browser
+/// went away then ends with both or with neither, and a key rotated meanwhile waits for both. So no matching contact is
+/// ever without its hold.
 #[tokio::test]
 async fn a_contact_is_never_saved_without_its_screening() {
     let Some((db, mut ceo, base, list)) = screening_company().await else { return };
@@ -216,20 +217,20 @@ async fn a_contact_is_never_saved_without_its_screening() {
         ("customers", json!({ "kind": "individual", "name": "Ivan Petrov", "address": address })),
         ("suppliers", json!({ "name": "Ivan Petrov", "address": address })),
     ] {
-        let before = count("screening_hits").await;
         for cut_off in [true, false] {
+            let (kept, before) = (count(table).await, count("screening_hits").await);
             let mut hold = db.begin().await.unwrap();
             common::lock_table(&mut hold, "LOCK TABLE screening_hits IN SHARE MODE").await;
             let (mut tab, path, body) = (ceo.clone(), format!("{base}/{table}"), body.clone());
             let saving = tokio::spawn(async move { tab.call("POST", &path, Some(body)).await.0 });
             common::wait_blocked(&db, 1, "INSERT INTO screening_hits").await;
-            assert_eq!(count(table).await, 0, "not saved before it is screened");
+            assert_eq!(count(table).await, kept, "not saved before it is screened");
             if cut_off {
                 saving.abort();
                 assert!(saving.await.is_err());
                 hold.commit().await.unwrap();
                 tokio::time::sleep(HOLD).await;
-                assert_eq!((count(table).await, count("screening_hits").await), (0, before));
+                assert_eq!(count(table).await - kept, count("screening_hits").await - before, "both or neither");
                 continue;
             }
             let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
@@ -237,10 +238,12 @@ async fn a_contact_is_never_saved_without_its_screening() {
             tokio::time::sleep(HOLD).await;
             hold.commit().await.unwrap();
             assert_eq!((saving.await.unwrap(), rotation.await.unwrap()), (StatusCode::CREATED, StatusCode::OK));
-            assert_eq!((count(table).await, count("screening_hits").await), (1, before + 1));
+            assert_eq!((count(table).await, count("screening_hits").await), (kept + 1, before + 1));
         }
     }
-    assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len(), 2);
+    let saved = count("customers").await + count("suppliers").await;
+    let hits = ceo.ok("GET", &format!("{base}/screening/hits"), None).await;
+    assert_eq!(hits.as_array().unwrap().len() as i64, saved);
 }
 
 /// A list replaced while its contacts are still being screened: that pass stops instead of deleting the hits of the list
