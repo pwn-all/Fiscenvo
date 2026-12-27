@@ -3935,7 +3935,7 @@ impl Books {
     }
     /// Signed AED balances before revaluation, including the actual settlement rounding.
     pub(crate) fn foreign_balances(&self, day: Date, account: &str) -> HashMap<Uuid, Decimal> {
-        open_foreign(&self.src, day, true)
+        open_foreign(&self.src, day, true, true)
             .into_iter()
             .filter(|o| o.account == account)
             .filter_map(|o| Some((o.document?, o.carried)))
