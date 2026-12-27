@@ -2639,6 +2639,7 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 	assert.deepEqual(checkLinks('excise_correction_needs_voluntary_disclosure', ['2026-05-01'], c), ['/c/c1/tax/excise/2026-05-01']);
 	assert.deepEqual(checkLinks('correction_needs_voluntary_disclosure', ['2026-01-01'], c), ['/c/c1/tax/vat/2026-01-01']);
 	assert.deepEqual(checkLinks('ct_filed_return_losses_changed', ['2027-01-01'], c), ['/c/c1/tax/ct/2027-01-01']);
+	assert.deepEqual(checkLinks('ct_filed_return_relief_lost', ['2025-01-01'], c), ['/c/c1/tax/ct/2025-01-01']);
 	assert.deepEqual(checkLinks('input_tax_recovered_late', ['e1'], c), ['/c/c1/expenses?open=e1']);
 	assert.deepEqual(checkLinks('box6_differs_from_customs', ['6'], c), ['/c/c1/expenses'], 'box 6 itself: the purchases');
 	assert.deepEqual(checkLinks('excise_deduction_evidence_missing', ['i1', 'i1'], c), ['/c/c1/invoices/i1'], 'one link per document');

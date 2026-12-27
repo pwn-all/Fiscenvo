@@ -1468,8 +1468,11 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   input tax; none when the books already hold the right figures, as after filing approved figures that differed from
   the books) with 2100, 2150 or 2600, and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
-- **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,
-  this period), submission stops with `409 already_corrected`. Remove the conflicting draft correction first.
+- **Before submission.** If a later return, even a draft, already corrects this period and box, submission stops with
+  `409 already_corrected`. Remove the conflicting draft correction first. For Corporate Tax this holds for any error of
+  this period in a return not filed yet. The errors filed returns corrected stay there: the disclosure starts from the
+  period with them (`filings::ct_with_errors`), counts them for the AED 10,000 limit (`before.corrected_in_returns`)
+  and hands on the losses those returns were already taxed on.
   Successive disclosures of one return are submitted in order: each starts from the one submitted before it, so none
   may be dated before it (on the same day, the one recorded first goes first, so one recorded earlier cannot follow it
   that day): `409 disclosure_order`.
@@ -1483,7 +1486,9 @@ A Corporate Tax disclosure records the change to adjusted income **before** the 
 and loss relief in `taxable_income`. For omitted sales, add a separate `revenue` row for the change in gross
 revenue. A cost-only change needs no revenue row. Small Business Relief is tested again against the corrected
 revenue in this and later periods (MD 73/2023 Art. 2). A corrected AED 3,100,000 rules out relief even if the
-return originally showed AED 2,900,000. The original approval and submission keep their figures.
+return originally showed AED 2,900,000. The original approval and submission keep their figures. Later filed returns
+that took the relief are listed (`relief_lost`): each needs its own disclosure, with a zero row if its own figures were
+right.
 
 The calculation reruns the interest cap (MD 126/2023 Arts. 8–10). An increase of AED 20m in income can raise
 the limit from AED 12m to AED 15m and leave AED 5m of AED 20m interest to carry forward. A later filed year

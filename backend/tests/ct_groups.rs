@@ -2794,6 +2794,8 @@ async fn an_error_of_a_return_with_a_capped_foreign_credit_keeps_the_tax_paid() 
     let f = ceo.ok("PUT", &format!("{base}/filings/ct/2026-01-01"), Some(errors)).await;
     let periods = &f["ct"]["prior_period_errors"]["periods"];
     assert_eq!(periods[0]["tax_impact"], "0.00", "{periods}");
+    // The foreign tax left over pays it, so 2026 is not taxed on it (Tax Procedures Law Art. 10(5)).
+    assert_eq!(f["ct"]["prior_period_errors"]["total"], "0.00");
 }
 
 /// A Subsidiary taken out of the group after its returns were filed keeps its place in them: a disclosure of 2024

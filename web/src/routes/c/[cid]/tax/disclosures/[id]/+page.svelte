@@ -277,6 +277,8 @@
 					{#if d.rd_overused?.length}
 						<div class="alert warn" role="status">{t('vd.rd_overused', { periods: d.rd_overused.map((x) => `${date(x.period_start)} (${money(x.amount)})`).join(', ') })}</div>
 					{/if}
+					{#if d.relief_lost?.length}<div class="alert warn" role="status">{t('vd.relief_lost', { periods: d.relief_lost.map((x) => date(x)).join(', ') })}</div>{/if}
+					{#if d.before.corrected_in_returns && d.status !== 'submitted'}<p class="small muted">{t('vd.in_returns', { amount: money(String(d.before.corrected_in_returns)) })}</p>{/if}
 					{#if d.transfers_reduced?.length}
 						<div class="alert warn stack tight" role="status">
 							<span>{t('vd.transfers_reduced')}</span>

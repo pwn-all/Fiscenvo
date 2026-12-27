@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Errors of earlier Tax Periods corrected in this Corporate Tax return (fields 9.5.1-9.5.4; docs/CORPORATE-TAX.md
-	// "Errors of earlier periods"): each adds to taxable income; the server tests its tax impact against AED 10,000.
+	// "Errors of earlier periods"): the server works out what each adds to taxable income and tests its tax impact against AED 10,000.
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { money } from '#lib/format.ts';
 	import Field from './Field.svelte';
@@ -12,7 +12,7 @@
 		editable,
 		addable = true,
 		impacts
-	}: { rows: Row[]; errors: Record<string, string>; editable: boolean; addable?: boolean; impacts: { period: string; increase: string; tax_impact: string | null }[] } = $props();
+	}: { rows: Row[]; errors: Record<string, string>; editable: boolean; addable?: boolean; impacts: { period: string; increase: string; tax_impact: string | null; loss_unused?: string }[] } = $props();
 	const err = (i: number, f: string) => errors[`ct_errors.${i}.${f}`];
 	const impact = (p: string) => impacts.find((x) => x.period === p);
 </script>
@@ -31,7 +31,7 @@
 			<Field id="cte-desc-{i}" label={t('cte.description')} bind:value={r.description} maxlength={300} readonly={!editable} error={err(i, 'description')} />
 			{#if effect?.tax_impact || editable}
 				<div class="row between span2">
-					<span class="small muted">{#if effect?.tax_impact}{t('cte.period_effect', { amount: money(effect.tax_impact), increase: money(effect.increase) })}{/if}</span>
+					<span class="small muted">{#if effect?.tax_impact}{t('cte.period_effect', { amount: money(effect.tax_impact), increase: money(effect.increase) })}{/if}{#if effect?.loss_unused}{' · '}{t('cte.loss_unused', { amount: money(effect.loss_unused) })}{/if}</span>
 					{#if editable}<button type="button" class="btn ghost sm" onclick={() => (rows = rows.filter((_, k) => k !== i))}>{t('cte.remove')}</button>{/if}
 				</div>
 			{/if}
