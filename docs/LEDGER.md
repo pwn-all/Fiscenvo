@@ -98,8 +98,9 @@ default account stays out of that company's chart. Moving them now would move po
 
 | | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
 |---|---|---|
-| Revenue | On the date of supply ([below](#date-of-supply)), or spread by days over the invoice's service period (`period_start`–`period_end`) | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
+| Revenue | On the date of supply ([below](#date-of-supply)), or spread by days over the invoice's service period (`period_start`–`period_end`) | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); credit applied from a credit note takes that note's own lines, accounts and VAT off first ([below](#credit-applied-on-the-cash-basis)); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
+| Advances to suppliers | An asset (1450) until applied to a bill | A cost of the day they are paid (7900 Other expenses); applied to a bill, they move to its accounts and 1300 ([PURCHASING.md](PURCHASING.md#supplier-advances)) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
 | Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision: gratuity is a cost when, and only as far as, money leaves a bank or cash account (10xx) against it, paid from 2300 or from another liability a journal moved it to first (e.g. 2200); money coming back (e.g. a reversed payment) undoes the cost |
 | Asset sales | Gain or loss on disposal | Proceeds when received (4100) |
@@ -109,6 +110,19 @@ The company setting is the default; every report and `profit_and_loss` can show 
 On the cash basis a chargeback first reduces excess payments held as customer credit. Only the part
 that takes receipts below the amount due reduces sales and VAT. When upgrading, postings through
 the last approved return or books closure retain their previous treatment.
+
+#### Credit applied on the cash basis
+
+Credit applied between an invoice and a credit note moves no money, and neither the credited part of the invoice nor
+the note reaches revenue. What is received pays for what the credit leaves: the invoice's net, VAT, asset price,
+charges collected for others and each income account and dimension, less the note's own, by the share of the note applied.
+A supplier credit note does the same to a bill's costs, input VAT and self-assessed VAT, to the purchase's part of the
+partial exemption and to the goods its payments clear ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Example: an
+invoice of 1,000 standard-rated and 1,000 zero-rated (2,050) with the zero-rated line credited: the 1,050 received is
+sales of 1,000 and VAT of 50. Credit applied after a receipt or a payment moves the difference on the day it is applied;
+credit that settles a document alone books only what its accounts and VAT differ by. In a company with
+`ledger_rules_from`, entries before that day keep the split in the whole document's proportion; the first entry from
+that day on takes the difference. A note brought over from another app counts in the document's own proportion.
 
 When one journal clears several provisions, the cash books allocate the net payment once, in
 order of gratuity, pension, savings contributions and accrued interest. A balance transferred to
@@ -230,7 +244,7 @@ between an invoice and a credit note at different rates is accepted: the invoice
 applied (its receivable at its rate against the credit at the credit note's), so 1100 nets to zero once both are
 settled; a supplier credit note applied to a bill (by hand or set off in a payment batch) the same on the bill's side
 (2000), and an advance applied leaves 1450 at the advance's rate, the difference in the bill's entry. On the cash basis
-applied credit books nothing. Payments recorded before rates were kept have none and post at
+applied credit books no exchange difference. Payments recorded before rates were kept have none and post at
 the document's rate.
 
 The payment or credit application that clears the balance takes the remaining fils. A later
@@ -242,7 +256,8 @@ rule was introduced keep their original amounts.
 of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
 retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
-retention still payable (2010). The carrying value is the posted AED amount less the actual settlement
+retention still payable (2010), and purchases paid on a later day than bought (a credit card settled since), unless an
+employee paid (runs from `ledger_rules_from` on). The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
@@ -771,7 +786,7 @@ in the notes separately. The finance and operating lease model continues.
 | Statement | What it shows |
 |---|---|
 | Profit and loss | revenue, cost of sales, gross profit, other income, operating expenses, **finance costs** on their own line (IFRS for SMEs 5.5(b); IAS 1.82(b)), profit before tax, income tax (8xxx), profit for the period. Labelled IFRS for SMEs, or IAS 1 for a company that ticked *Full IFRS* (Accounting → Settings). For full IFRS and statements whose latest period is in a financial year beginning on or after 1 January 2027, **IFRS 18** (IFRS 18.C1; its comparatives, 2026 included, the same way, C2-C3): operating profit, income from investments (interest and dividends received, IFRS 18.53), **profit before financing and income taxes**, finance costs (IFRS 18.59), profit before income taxes (IFRS 18.69) |
-| Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities |
+| Balance sheet | classified current and non-current (IAS 1.60; IFRS for SMEs 4.4): non-current assets, current assets, total assets; equity with the earnings of earlier years and of this year not yet closed to retained earnings; non-current and current liabilities. 2610 Bank borrowings stands in both: the principal its [facilities](FACILITIES.md) repay more than twelve months after the column's date is non-current, the rest current (IAS 1.69); what no facility explains follows the account's sub-type. The Corporate Tax return's schedule and a Tax Group's split it the same way |
 | Cash flows | the indirect method (IAS 7.18(b); IFRS for SMEs 7.8), [below](#cash-flows) |
 | Changes in equity | share capital, retained earnings and other equity: at the start, the profit for the period, each equity account's movement (contributions, drawings, distributions), at the end; the end equals the balance sheet's equity. No other comprehensive income is booked (IAS 1.106; IFRS for SMEs 6.3) |
 | Trial balance | each account's debit or credit balance at a date. The balance check here and in the balance sheet compares exact amounts, ignoring trailing zeros. |
@@ -841,17 +856,21 @@ Every line of every posting of the period with money (an account of sub-type `ca
 exactly one place, so operating, investing and financing activities with the effect of exchange rates add up to the
 change in cash to the fils (`ledger::statements::flows`):
 
-- a posting with neither money nor income or costs (an asset or a lease taken on credit, a reclassification, an
-  opening balance in kind) is no cash flow (IAS 7.43);
+- a posting with neither money nor income or costs that touches a non-current asset, equity, borrowings or income tax (an
+  asset or a lease taken on credit, an opening balance in kind) is no cash flow (IAS 7.43). One between working-capital
+  accounts (an invoice for a later period: 1100, 2400 and 2100) moves each of their lines, so each line is the change of
+  its account (IAS 7.20(a)) but for what those entries and the purchases of fixed assets moved on it;
 - **operating**: profit before tax; what a posting without money moved on non-current assets against income or costs
-  (depreciation, amortisation, impairment, an asset sold on an invoice at its carrying amount) added back; the gains and
+  (depreciation, amortisation, impairment, an asset sold on an invoice at its carrying amount), or on equity and
+  borrowings (interest the bank added to a loan, a cost the owner paid), added back; the gains and
   losses of disposals for money moved to investing; unrealised exchange differences on cash taken out (shown as the
   effect of exchange rates, IAS 7.28); the change of each working-capital account (current assets, liabilities but
   borrowings and lease liabilities; provisions included); income tax paid (Corporate Tax 8xxx and 2600 Corporate Tax
   payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
-- **investing**: money for non-current assets, the bill of a capitalised purchase paid (however it is paid: a payment
-  recorded on it, a matched bank line or a payment batch all post its payment under the bill; test
-  `bank_payment_of_a_capitalised_bill_is_investing`), and each receipt's gross fixed-asset share including attributable VAT and realised FX.
+- **investing**: money for non-current assets, all the money paid for a capitalised purchase, when bought or on its bill
+  (a payment recorded on it, a matched bank line or a payment batch all post under the bill; test
+  `bank_payment_of_a_capitalised_bill_is_investing`), its VAT and realised exchange difference included, so neither is
+  working capital or an operating flow (IAS 7.16(a); on the cash basis the purchase is a cost, operating), and each receipt's gross fixed-asset share including attributable VAT and realised FX.
   Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25).
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease principal). A linked rent bill moves to cash flows on settlement, proportionately for instalments.

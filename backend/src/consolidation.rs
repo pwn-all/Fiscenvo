@@ -1279,8 +1279,8 @@ impl Sold {
 struct Stock {
     products: HashMap<Uuid, crate::items::ItemData>,
     values: HashMap<Uuid, crate::items::Valuation>,
-    // (Receipt, bill) → units and AED amount of the receipt that bill paid for.
-    bills: HashMap<(Uuid, Uuid), (Decimal, Decimal)>,
+    // (Receipt, bill) → units and AED amount of the receipt that bill paid for, and the exchange part of that amount.
+    bills: HashMap<(Uuid, Uuid), (Decimal, Decimal, Decimal)>,
     // Invoice → seller's product → actual units and cost issued (including delivery notes).
     sold: HashMap<Uuid, HashMap<Uuid, Sold>>,
 }
@@ -1307,8 +1307,12 @@ impl Stock {
             for m in items::load_movements(st, ctx).await? {
                 for b in m.data.shares() {
                     let bill = bills.get(&b.expense_id);
+                    // What the rate moved between the receipt and its bill is not in the stock (`ReceiptBill::exchange`).
+                    let exchange = bill.zip(v::parse_date(&m.data.date)).and_then(|(e, d)| b.exchange(e, d));
                     let share = stock.bills.entry((m.id, b.expense_id)).or_default();
-                    *share = (share.0 + b.quantity, share.1 + bill.map_or(b.amount, |e| b.net(&e.data)));
+                    share.0 += b.quantity;
+                    share.1 += bill.map_or(b.amount, |e| b.net(&e.data));
+                    share.2 += exchange.map_or(Decimal::ZERO, |x| x.1);
                 }
             }
         }
@@ -1419,7 +1423,7 @@ pub(crate) async fn eliminations(
                     .flatten()
             };
             let receipts: Decimal =
-                buyer.values.values().flat_map(|v| &v.history).filter_map(share).map(|(_, price)| price).sum();
+                buyer.values.values().flat_map(|v| &v.history).filter_map(share).map(|(_, price, _)| price).sum();
             if receipts > net
                 || net <= Decimal::ZERO
                 || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
@@ -1433,11 +1437,11 @@ pub(crate) async fn eliminations(
                 let Some(product) = stock[j].product(&sold, &buyer.products[id]) else { continue };
                 let cost = sold.get_mut(&product).expect("matched product");
                 for a in buyer.values[id].history.iter() {
-                    let Some((units, price)) = share(a) else { continue };
+                    let Some((units, price, exchange)) = share(a) else { continue };
                     let Some(part) = cost.take(units) else { continue };
                     out.links[i].insert(a.source_id, (j, false));
                     let margin = margins.entry(*id).or_default().entry(a.source_id).or_insert((j, Decimal::ZERO));
-                    *margin = (j, margin.1 + price - part);
+                    *margin = (j, margin.1 + price - exchange - part);
                 }
             }
         }

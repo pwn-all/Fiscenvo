@@ -2165,6 +2165,67 @@ async fn stock_takes_the_price_on_the_bill() {
     assert_eq!(stock_accounts(&mut ceo, &base).await, both);
 }
 
+/// An order of EUR 1,000 dated 2 October and received on 20 October at 4.00, billed on 11 November at 4.108401. The goods
+/// cost 4,000.00, the rate of the day they came in; what the euros owed rose by since is an exchange difference (IAS 21.21-22,
+/// 28). At a dearer price, 1,050 on the bill, the 50 euros more are stock at 4.00 and the rest is the rate's.
+#[tokio::test]
+async fn goods_received_keep_the_rate_of_their_day() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "receiptrate").await;
+    for (day, rate) in [("2026-10-20", "4.00"), ("2026-11-11", "4.108401")] {
+        sqlx::query(
+            "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1::text::date, 'EUR', 'AED', $2::text::numeric) \
+             ON CONFLICT (provider, date, base, currency) DO UPDATE SET rate = excluded.rate",
+        )
+        .bind(day)
+        .bind(rate)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "90", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Berlin Ventile GmbH", "country": "DE" }, "issue_date": "2026-10-02",
+        "currency": "EUR", "exchange_rate": "3.95", "lines": [{ "item_id": item["id"], "description": "Valve", "quantity": "100",
+        "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] });
+    let fx = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+        tb_amount(&tb, "7300")
+    };
+    let mut expected = aed(["0", "0", "0", "0"]);
+    let (mut lost, mut received) = (Decimal::ZERO, Decimal::ZERO);
+    // 1,000 × 4.108401 = 4,108.40; 1,050 × 4.108401 = 4,313.82, of which 4,200.00 at 4.00. Reverse charge: 5% in 1300.
+    for (price, stock, vat, owed, difference) in
+        [("10", "4000", "205.42", "-4108.40", "108.40"), ("10.50", "4200", "215.69", "-4313.82", "113.82")]
+    {
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order.clone())).await;
+        let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+        ceo.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-10-20", "receive_all": true }))).await;
+        // The day before the bills: what came in, at 4.00.
+        received += Decimal::from(4000);
+        let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-10"), None).await;
+        assert_eq!((tb_amount(&tb, "1200"), tb_amount(&tb, "2000")), (received, -received), "{tb}");
+        let bill = json!({ "date": "2026-11-11", "document_number": format!("DE-{price}"),
+                           "lines": [{ "line": 0, "quantity": "100", "unit_price": price }] });
+        let billed = ceo.ok("POST", &format!("{url}/bill"), Some(bill)).await["expense"].clone();
+        assert_eq!(num(&billed["exchange_rate"]), Decimal::new(4108401, 6), "{billed}");
+        let add = aed([stock, "0", vat, owed]);
+        expected = [0, 1, 2, 3].map(|i| expected[i] + add[i]);
+        lost += difference.parse::<Decimal>().unwrap();
+        assert_eq!(stock_accounts(&mut ceo, &base).await, expected, "{price}");
+        assert_eq!(fx(&mut ceo).await, lost, "{price}");
+    }
+    let report = format!("{base}/ledger/reports/fx?from=2026-11-01&to=2026-11-30");
+    let report = ceo.ok("GET", &report, None).await;
+    let items = report["currencies"][0]["items"].as_array().unwrap();
+    assert!(items.iter().all(|i| i["kind"] == "receipt"), "{report}");
+    assert_eq!((report["currencies"][0]["currency"].as_str(), num(&report["total"])), (Some("EUR"), -lost), "{report}");
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of=2026-11-30"), None).await;
+    assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+    assert!(aged["reconciliation"]["unbilled"].as_array().unwrap().is_empty(), "{aged}");
+}
+
 /// What arrived without its bill is listed receipt by receipt beside the payables, with its order and supplier, and leaves
 /// the list as it is billed.
 #[tokio::test]

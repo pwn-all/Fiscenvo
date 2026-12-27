@@ -8536,7 +8536,7 @@ export const zh: Record<string, string> = {
   "bill.account_default": "该类别的科目",
   "bill.badge_due": "{date} 到期",
   "bill.badge_open": "待付 {amount}",
-  "bill.advance_hint": "在供应商开具账单前预付的款项，作为资产暂存，并在账单生成时抵扣。不涉及增值税：供应商开具发票的预付款属于其自身的采购行为。",
+  "bill.advance_hint": "在供应商开具账单前预付的款项，作为资产暂存，并在账单生成时抵扣；在收付实现制下，于付款当日计为费用。不涉及增值税：供应商开具发票的预付款属于其自身的采购行为。",
   "ben.title": "员工福利",
   "ben.intro": "除非适用例外情况（《执行条例》第53条第1款第(c)项），否则员工为个人利益使用的商品所产生的进项税额将被阻止抵扣。",
   "ben.exception": "例外情况",
@@ -12358,4 +12358,5 @@ export const zh: Record<string, string> = {
   "err.request_interrupted": "服务器在处理此请求时中断。请先刷新页面，确认是否已保存，然后再重新操作。",
   "err.request_done": "此操作已完成。请刷新页面查看结果。",
   "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值购入的资产，在账面价值降至市场价值之前，折旧不得扣除。服务按所属月份计入，收付实现制下账单在付款时计入。",
+  "mny.fx_kind.receipt": "先于账单收到的货物",
 };

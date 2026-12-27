@@ -1049,7 +1049,7 @@ pub struct ReceiveIn {
     pub location_id: Option<Uuid>,
 }
 
-/// Books goods in: tracked catalogue items get a stock receipt at the order price in AED.
+/// Books goods in: tracked catalogue items get a stock receipt at the order price, in AED at the rate of that day.
 pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveIn) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
     let mut po = load(st, ctx, id).await?;
@@ -1093,7 +1093,13 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     }
     e.finish()?;
     let location = crate::inventory::location_for(st, ctx, req.location_id.or(po.doc.input.location_id)).await?;
-    let fx = po.doc.input.fx();
+    // The goods cost what the price is worth on the day they come in (IAS 21.21-22): the Central Bank's rate, as on the
+    // bill; the order's on its own day, and when none was published or could be read.
+    let d = &po.doc.input;
+    let mut rate = d.exchange_rate.filter(|_| date == d.issue_date);
+    crate::fx::vat_rate(st, ctx, &d.currency, &date, &mut rate).await?;
+    let fx = rate.unwrap_or_else(|| d.fx());
+    let foreign = d.currency != "AED";
     let catalogue = items::load_items(st, ctx).await?;
     // Importing excise goods is a taxable event of the importer (Excise Decree-Law 7/2017 Arts. 2, 4 and 10): goods
     // from abroad say who paid their excise.
@@ -1131,12 +1137,13 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             supplier_excise_declaration: r.supplier_excise_declaration.clone(),
             ..Default::default()
         };
-        let m = items::checked_movement(st, ctx, item, m).await.map_err(|e| match e {
+        let mut m = items::checked_movement(st, ctx, item, m).await.map_err(|e| match e {
             AppError::Validation(f) => {
                 AppError::Validation(f.into_iter().map(|(k, code)| (format!("lines.{i}.{k}"), code)).collect())
             }
             e => e,
         })?;
+        m.exchange_rate = foreign.then_some(fx);
         checked.push((i, item, m));
     }
     // The stock and the order change together: a second receipt of the same units at once (or a retry
@@ -1672,6 +1679,7 @@ fn receipt_shares(queue: &mut VecDeque<Billed>, quantity: Decimal, unit_cost: De
             quantity: take,
             amount: through - cost,
             billed: b.of.map(|of| (of - b.left, of)),
+            rate: None,
             legacy_cash: false,
         });
         cost = through;
@@ -1809,7 +1817,8 @@ async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill
                 continue;
             }
             let before = m.receipt_bills.len();
-            for share in shares {
+            for mut share in shares {
+                share.rate = m.exchange_rate;
                 if bill.is_none_or(|id| id == share.expense_id)
                     && !m.receipt_bills.iter().any(|b| b.expense_id == share.expense_id)
                 {

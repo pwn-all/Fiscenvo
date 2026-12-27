@@ -377,6 +377,50 @@ async fn loans_accrue_interest_and_split_instalments() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
 
+/// 600,000 drawn on 1 December 2026 and repaid in 60 equal instalments of 10,000 from 1 January 2027: at the year's end
+/// the 12 of 2027 are current and 480,000 is not (IAS 1.69), on the balance sheet, in its files and in the Corporate Tax
+/// return's schedule as in the commitments report, together what 2610 holds. A year earlier there is no loan.
+#[tokio::test]
+async fn the_balance_sheet_splits_a_loan_by_when_it_falls_due() {
+    let Some((_app, _db, mut ceo, base, acc)) = setup("loansplit").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let terms = json!({ "rate": "6", "method": "equal", "every": 1, "day_count": "30/360" });
+    let loan = json!({ "kind": "loan", "name": "ENBD term loan", "bank": "Emirates NBD", "reference": "TL-6000",
+                       "account_id": acc, "amount": "600000", "start": "2026-12-01", "expiry": "2031-12-01", "loan": terms });
+    let loan = ceo.ok("POST", &format!("{base}/bank/facilities"), Some(loan)).await;
+    let lines = statement(&mut ceo, &base, &acc, "01/12/2026;LOAN DISBURSEMENT TL-6000;L0;;600,000.00\n").await;
+    take(&mut ceo, &base, &lines["L0"], &loan, "drawdown").await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "2610").await, dec("-600000"));
+
+    let report = format!("{base}/ledger/reports/statement?kind=balance_sheet&to=2026-12-31&compare=previous_year");
+    let bs = ceo.ok("GET", &report, None).await;
+    let rows: Vec<&Value> = bs["rows"].as_array().unwrap().iter().filter(|r| r["key"] == "2610").collect();
+    let amounts = |r: &Value| (dec(r["amounts"][0].as_str().unwrap()), dec(r["amounts"][1].as_str().unwrap()));
+    assert_eq!(rows.len(), 2, "{bs}");
+    assert_eq!((amounts(rows[0]), amounts(rows[1])), ((dec("480000"), dec("0")), (dec("120000"), dec("0"))));
+    let total = |key: &str| {
+        let r = bs["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] == "subtotal").unwrap();
+        dec(r["amounts"][0].as_str().unwrap())
+    };
+    // December's interest, 3,000 of which 2,903.23 by 31 December, is current.
+    assert_eq!((total("non_current_liabilities"), total("current_liabilities")), (dec("480000"), dec("122903.23")));
+    let due = ceo.ok("GET", &format!("{base}/bank/facilities/report?date=2026-12-31"), None).await;
+    let part = |name: &str| {
+        let r = due["rows"].as_array().unwrap().iter().find(|r| r[0] == name).unwrap_or_else(|| panic!("{due}"));
+        dec(r[5].as_str().unwrap())
+    };
+    assert_eq!((part("Loan: current portion"), part("Loan: non-current portion")), (dec("120000"), dec("480000")));
+    let (status, csv) = ceo.call("GET", &format!("{report}&format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(csv.as_str().unwrap().contains("480000") && csv.as_str().unwrap().contains("120000"), "{csv}");
+    let ct = ceo.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    let schedule = &ct["ct"]["accounting_schedule"];
+    let position = schedule["financial_position"].as_array().unwrap_or_else(|| panic!("{schedule}"));
+    let line = |key: &str| dec(position.iter().find(|l| l["key"] == key).unwrap()["amount"].as_str().unwrap());
+    assert_eq!((line("non_current_liabilities"), line("current_liabilities")), (dec("480000"), dec("122903.23")));
+}
+
 /// A repayment beyond the instalment repays principal ahead, split as the bank's statement does: of 60,000 paid on the
 /// first due date, January's 600 of interest is interest, 59,400 is principal (2610 60,600, 2620 clear; the cash basis
 /// expenses 600); without the bank's interest it is refused. The bank's payoff of the 60,600 left with 303 of interest

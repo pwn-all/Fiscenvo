@@ -9143,7 +9143,7 @@ export const es: Record<string, string> = {
   "bill.account_default": "La cuenta de la categoría",
   "bill.badge_due": "Vencimiento {date}",
   "bill.badge_open": "Por pagar: {amount}",
-  "bill.advance_hint": "Importe abonado a un proveedor antes de recibir su factura, que se contabiliza como activo y se aplica a la factura cuando esta se emite. Sin IVA: un anticipo facturado por el proveedor se considera una compra en sí misma.",
+  "bill.advance_hint": "Importe abonado a un proveedor antes de recibir su factura, que se contabiliza como activo y se aplica a la factura cuando esta se emite; con el criterio de caja es un gasto del día en que se paga. Sin IVA: un anticipo facturado por el proveedor se considera una compra en sí misma.",
   "ben.title": "Beneficio para el empleado",
   "ben.intro": "Se bloquea el IVA soportado sobre lo que el personal utiliza para su propio beneficio, salvo que se aplique una excepción (Reglamento de Ejecución, art. 53, apartado 1, letra c)).",
   "ben.exception": "Excepción",
@@ -12931,4 +12931,5 @@ export const es: Record<string, string> = {
   "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
   "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
   "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
+  "mny.fx_kind.receipt": "Mercancías recibidas antes de su factura",
 };
