@@ -636,6 +636,10 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&p).unwrap();
+            // One user's address by id says nothing of the company (`mail::member_email` does): only alerts about the
+            // person's own account read it.
+            let by_id = concat!("SELECT email FROM users ", "WHERE id");
+            assert!(p.ends_with("alerts.rs") || !text.contains(by_id), "{}: not asked whether a member", p.display());
             for join in ["memberships m JOIN users u ON", "users u JOIN memberships m ON"] {
                 for (at, _) in text.match_indices(join) {
                     let start = text[..at].rfind("sqlx::query").unwrap_or(at);

@@ -2114,11 +2114,7 @@ pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
 
 async fn notify_decided(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, approved: bool, comment: Option<&str>) {
     let Some(uid) = e.submitted_by.filter(|u| *u != ctx.auth.user_id) else { return };
-    let Ok(Some(email)) =
-        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1").bind(uid).fetch_optional(&st.db).await
-    else {
-        return;
-    };
+    let Ok(Some(email)) = mail::member_email(&st.db, ctx.id, uid).await else { return };
     let total = grouped(e.data.totals().total_aed);
     let (supplier, who) = (&e.data.supplier_name, &ctx.auth.name);
     let link = format!("{}/c/{}/expenses?open={}", st.cfg.public_url, ctx.id, e.id);

@@ -152,6 +152,18 @@ impl Mailer {
     }
 }
 
+/// Where a letter to one person goes: the address of a current member. Whoever has left the company gets none.
+pub(crate) async fn member_email(db: &sqlx::PgPool, company: Uuid, user: Uuid) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) AND m.user_id = $2",
+    )
+    .bind(company)
+    .bind(user)
+    .fetch_optional(db)
+    .await?)
+}
+
 /// Owners and admins handle FTA payments, registration and e-invoicing. Accountants
 /// also get filing reminders and requests to review a return.
 pub(crate) async fn tax_recipients(

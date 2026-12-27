@@ -1234,6 +1234,86 @@ async fn document_approvals() {
     }
 }
 
+/// The decision on an invoice, an expense and an expense claim goes to who submitted them, and the reminder of a document
+/// to the member asked for it, only while they are a member: not once revoked, nor after the last day of their membership.
+#[tokio::test]
+async fn nobody_who_left_is_written_to() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "left").await;
+    let saved =
+        ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({ "invoices": { "enabled": true } }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/expense-approvals/settings"),
+        Some(json!({ "enabled": true, "updated_at": saved["updated_at"] })),
+    )
+    .await;
+    let customer = ceo
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC",
+             "trn": "100999888777003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await;
+    let today = fiscenvo::invoices::today();
+    let id = |v: &Value| v["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    let mut submitted = Vec::new();
+    let mut users = Vec::new();
+    for name in ["Sara", "Omar", "Lina"] {
+        let mut b = member(&app, &mut ceo, &base, &inbox, (name, "accountant", &run)).await;
+        let user = id(&b.ok("GET", "/api/me", None).await["user"]);
+        let invoice = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": today.to_string(), "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+        let invoice = id(&b.ok("POST", &format!("{base}/invoices"), Some(invoice)).await);
+        let (status, out) = b.call("POST", &format!("{base}/invoices/{invoice}/issue"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+        let expense = json!({ "date": today.to_string(), "supplier_name": format!("{name} Supplies"), "description": "Chairs",
+            "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "0", "treatment": "zero", "recoverable_percent": "100" });
+        let expense = b.ok("POST", &format!("{base}/expenses"), Some(expense)).await;
+        assert_eq!(expense["approval"], "pending");
+        let claim = id(&b.ok("POST", &format!("{base}/claims"), Some(json!({ "title": "Visit" }))).await);
+        let receipt = json!({ "date": today.to_string(), "supplier_name": "Taxi", "amount": "50", "vat_amount": "0",
+                              "vat_document": "none", "category": "travel", "notes": "To the customer" });
+        b.ok("POST", &format!("{base}/claims/{claim}/receipts"), Some(receipt)).await;
+        b.ok("POST", &format!("{base}/claims/{claim}/submit"), None).await;
+        let request = json!({ "title": format!("Timesheet of {name}"), "member_id": user, "send": true,
+                              "due_date": (today + time::Duration::days(1)).to_string() });
+        assert_eq!(ceo.ok("POST", &format!("{base}/files/requests"), Some(request)).await["emailed"], true);
+        submitted.extend([
+            format!("invoices/{invoice}"),
+            format!("expenses/{}", id(&expense)),
+            format!("claims/{claim}"),
+        ]);
+        users.push(user);
+    }
+    // Omar is revoked; Lina's last day has passed and the hourly housekeeping has not run yet.
+    ceo.ok("DELETE", &format!("{base}/members/{}", users[1]), None).await;
+    sqlx::query("UPDATE memberships SET valid_until = now() - interval '1 second' WHERE user_id = $1::uuid")
+        .bind(&users[2])
+        .execute(&db)
+        .await
+        .unwrap();
+    for path in &submitted {
+        ceo.ok("POST", &format!("{base}/{path}/reject"), Some(json!({ "comment": "Customer is insolvent" }))).await;
+    }
+    assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["files"]["reminded"], 1);
+    let letters = |name: &str| {
+        let to = format!("{}-{run}@falcon.ae", name.to_lowercase());
+        let inbox = inbox.lock().unwrap();
+        let about = |m: &String| {
+            let text = common::decode_mail(m);
+            text.contains("rejected your") || text.contains("Reminder: ")
+        };
+        inbox.iter().filter(|m| m.contains(&to) && about(m)).count()
+    };
+    for _ in 0..100 {
+        if letters("Sara") == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!((letters("Sara"), letters("Omar"), letters("Lina")), (4, 0, 0));
+}
+
 /// The maker's save committing after the approver's check and before the issue (`approvals::decide`), then the issue
 /// the approval makes.
 async fn approve_after_a_save(

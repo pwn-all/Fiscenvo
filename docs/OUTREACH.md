@@ -72,7 +72,8 @@ email whose open invoices changed since drafting, skips the draft and the next r
 customer ends it. Sending hours are checked at that moment, not when the round started. A step whose
 draft waits in Approvals is never drafted twice (pausing and resuming included), and a draft of an
 earlier step cannot be approved (`409 draft_outdated`). With the assistant off, **Check replies now**
-still reads the mailbox but drafts and sends nothing, and approvals are refused (`409 agent_disabled`). A transient failure puts it back and retries after 15, 30, 45 and
+still reads the mailbox but drafts and sends nothing, and approvals are refused (`409 agent_disabled`). So it does in a
+restored company until its automatic work is resumed ([BACKUP.md](BACKUP.md)); a message a person approves there still goes. A transient failure puts it back and retries after 15, 30, 45 and
 60 minutes; after the fifth failure the customer stops and owners and admins get an email
 (`outreach.failed`).
 

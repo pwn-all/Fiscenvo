@@ -368,6 +368,9 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
             .unwrap();
         if paused {
             outreach::work_round(&state, at(2, 10)).await.unwrap();
+            // Nor when a person checks the replies.
+            let round = outreach::run_company(&state, &ctx, at(2, 10), true).await.unwrap();
+            assert_eq!(round, json!({ "replies": 0, "calls": 0, "steps": 0 }));
             assert!(ceo.ok("GET", &format!("{out}/approvals"), None).await.as_array().unwrap().is_empty());
         }
     }

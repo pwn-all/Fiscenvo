@@ -2064,7 +2064,7 @@ async fn a_restored_company_sends_nothing_until_it_is_resumed() {
 /// whose download broke off, at its first bytes too, is still there to be downloaded again.
 #[tokio::test]
 async fn a_backup_counts_once_every_part_is_downloaded() {
-    let Some((_, mut b)) = backup_owner().await else { return };
+    let Some((db, mut b)) = backup_owner().await else { return };
     let base = new_company(&mut b, "Falcon Trading LLC").await;
     // Three incompressible receipts in 1 MB parts: several parts.
     for n in 0..3 {
@@ -2081,6 +2081,21 @@ async fn a_backup_counts_once_every_part_is_downloaded() {
     let parts = done["info"]["parts"].as_array().unwrap().clone();
     assert!(parts.len() > 1, "{done}");
     assert_eq!(counted(&mut b).await, false, "made, not downloaded");
+    // The job is kept an hour from its last activity: a part read or confirmed in its last minute starts the hour again.
+    let last_minute = async || {
+        sqlx::query("UPDATE backup_jobs SET expires_at = now() + interval '1 minute' WHERE id = $1::uuid")
+            .bind(&job)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    let an_hour_left = async || -> bool {
+        sqlx::query_scalar("SELECT expires_at > now() + interval '59 minutes' FROM backup_jobs WHERE id = $1::uuid")
+            .bind(&job)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
     for (i, p) in parts.iter().enumerate() {
         assert_eq!(counted(&mut b).await, false, "{i} of {} parts downloaded", parts.len());
         let path = format!("{base}/backup/jobs/{job}/parts/{}", p["n"]);
@@ -2089,15 +2104,19 @@ async fn a_backup_counts_once_every_part_is_downloaded() {
         let mut body = res.into_body();
         assert!(http_body_util::BodyExt::frame(&mut body).await.unwrap().is_ok());
         drop(body);
+        last_minute().await;
         let (status, part) = bytes(&b, &path).await;
         assert_eq!((status, part.len() as u64), (StatusCode::OK, p["size"].as_u64().unwrap()));
+        assert!(an_hour_left().await, "downloaded");
         assert_eq!(counted(&mut b).await, false, "nobody said it arrived");
         let received = format!("{path}/received");
         let (status, e) = b.call("POST", &received, Some(json!({ "size": part.len() - 1 }))).await;
         assert_eq!((status, &e["fields"]["size"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")));
+        last_minute().await;
         for _ in 0..2 {
             b.ok("POST", &received, Some(json!({ "size": part.len() }))).await;
         }
+        assert!(an_hour_left().await, "confirmed");
         assert_eq!(bytes(&b, &path).await.0, StatusCode::GONE);
     }
     assert_eq!(counted(&mut b).await, true);

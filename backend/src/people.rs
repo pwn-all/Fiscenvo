@@ -746,10 +746,12 @@ pub(crate) async fn probation_ends(
 }
 
 /// Where an employee receives their own documents (payslips): their work email, else their personal one, else
-/// their login's.
+/// their login's while they are a member.
 pub(crate) async fn emails(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
     let logins: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT e.id, u.email FROM employees e JOIN users u ON u.id = e.user_id WHERE e.company_id = $1",
+        "SELECT e.id, u.email FROM employees e JOIN users u ON u.id = e.user_id \
+         JOIN memberships m ON m.company_id = e.company_id AND m.user_id = e.user_id \
+         WHERE e.company_id = $1 AND (m.valid_until IS NULL OR m.valid_until > now())",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
