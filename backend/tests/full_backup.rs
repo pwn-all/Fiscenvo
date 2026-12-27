@@ -300,8 +300,8 @@ fn resign_without(
 
 async fn backup_owner() -> Option<(sqlx::PgPool, Browser)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Owner", &format!("restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
     Some((db, b))
@@ -399,8 +399,8 @@ async fn full_backup_round_trip() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
 
     // --- The backup accounts for every table and company column of the schema -------------------------
     let problems = fiscenvo::backup::tables::coverage_problems(&db).await.unwrap();
@@ -1287,8 +1287,8 @@ async fn legacy_json_backup_rules() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1507,8 +1507,8 @@ async fn concurrent_legacy_merges_record_one_purchase() {
 #[tokio::test]
 async fn backup_before_recorded_bill_payments() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("old-bills-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = async |b: &mut Browser, name: &str| {
@@ -1573,8 +1573,8 @@ async fn backup_before_recorded_bill_payments() {
 #[tokio::test]
 async fn backup_after_a_customer_purge() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("purged-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = async |b: &mut Browser, name: &str| {
@@ -1644,8 +1644,8 @@ async fn backup_after_a_customer_purge() {
 #[tokio::test]
 async fn backup_before_mandate_forms_were_indexed() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("old-forms-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Trading LLC") }))).await;
@@ -1783,8 +1783,8 @@ fn purchase(date: &str, net: &str, vat: &str, attribution: &str, supplier: (&str
 #[tokio::test]
 async fn a_restored_vat_group_member_keeps_its_books() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(common::later_filings(AppState::new(db.clone(), test_config(url)))));
     b.register("Aisha", &format!("vg-restore-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", true).await;
@@ -1848,8 +1848,8 @@ async fn a_restored_vat_group_member_keeps_its_books() {
 #[tokio::test]
 async fn a_restored_members_own_return_closes_its_days_only() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(common::later_filings(AppState::new(db.clone(), test_config(url)))));
     b.register("Aisha", &format!("vg-days-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let rep = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
@@ -1873,8 +1873,8 @@ async fn a_restored_members_own_return_closes_its_days_only() {
 #[tokio::test]
 async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("refund-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
@@ -2024,8 +2024,8 @@ async fn an_old_backup_keeps_the_time_its_drafts_bill() {
 #[tokio::test]
 async fn a_restored_company_sends_nothing_until_it_is_resumed() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

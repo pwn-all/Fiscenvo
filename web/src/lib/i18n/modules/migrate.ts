@@ -87,7 +87,7 @@ export const en = {
 	'v.full_backup_required': 'Use a full company backup to retain linked records and settlement history.',
 	'err.pending_backup_refund': 'A credit note refund is still pending. Resolve it and export again or restore a full backup.',
 	'err.opening_settlement': 'This was settled before you moved over and is part of the opening balance.',
-	'err.busy': 'Another import is running for this company. Try again in a moment.',
+	'err.busy': 'Someone is working on the same records right now, or the server is busy. Try again in a moment.',
 	'v.not_configured': 'Not set up'
 };
 
@@ -179,6 +179,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.full_backup_required': 'استخدم نسخة احتياطية كاملة للشركة للاحتفاظ بالسجلات المرتبطة وسجل التسويات.',
 	'err.pending_backup_refund': 'لا يزال استرداد المبلغ الوارد في إشعار الدائن معلقًا. قم بحل المشكلة ثم قم بالتصدير مرة أخرى أو استعد نسخة احتياطية كاملة.',
 	'err.opening_settlement': 'سُدّد هذا قبل الانتقال وهو جزء من الرصيد الافتتاحي.',
-	'err.busy': 'يجري استيراد آخر لهذه الشركة. حاول مرة أخرى بعد قليل.',
+	'err.busy': 'يعمل شخص آخر على السجلات نفسها الآن، أو أن الخادم مشغول. حاول مرة أخرى بعد قليل.',
 	'v.not_configured': 'غير مُعدّ'
 };

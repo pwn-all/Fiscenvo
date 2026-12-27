@@ -348,7 +348,7 @@ pub(crate) async fn insert_quote_tx(
     st: &AppState,
     ctx: &CompanyCtx,
     input: InvoiceInput,
-) -> AppResult<(Quote, sqlx::Transaction<'static, sqlx::Postgres>)> {
+) -> AppResult<(Quote, crate::db::Tx)> {
     ctx.require(Role::Accountant)?;
     let mut input = checked_quote_input(st, ctx, input).await?;
     crate::custom_fields::check(st, ctx, "quote", None, &mut input.custom_fields).await?;

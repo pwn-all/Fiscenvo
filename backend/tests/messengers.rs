@@ -229,8 +229,8 @@ async fn messenger_assistant() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let resume = Arc::new(tokio::sync::Notify::new());
     let (fake, seen) = fakes(resume.clone()).await;
     let mut cfg = test_config(url.clone());

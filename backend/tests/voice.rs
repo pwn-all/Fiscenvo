@@ -71,8 +71,8 @@ async fn voice_input_and_spoken_replies() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (fake, seen) = fake_speech().await;
     let mut cfg = test_config(url);
     cfg.ai_openai_url = fake.clone();

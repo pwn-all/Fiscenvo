@@ -103,7 +103,7 @@ pub(crate) async fn move_in(
     ctx: &CompanyCtx,
     kind: &str,
     id: Uuid,
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    mut tx: crate::db::Tx,
 ) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
     // The hierarchy lock first, as every change to the folder tree takes it before any file or folder row.

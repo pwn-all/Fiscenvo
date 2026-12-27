@@ -4450,7 +4450,7 @@ async fn assess_filed(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx, fi
 /// The transaction that saves `f`. A filed VAT or Excise return closes its period (`filed_vat_periods`,
 /// `excise::filed_periods`): filing it holds the company row `FOR UPDATE` and counts the filing, so a write that
 /// checked the period lock before waits for it and is then refused (`CompanyCtx::begin`, `409 period_locked`).
-async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<crate::db::Tx> {
     if f.status != "filed" || f.kind == "ct" {
         return ctx.begin(&st.db).await;
     }

@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fiscenvo::local::lan;
-use fiscenvo::{AppState, alerts, app, config::Config, housekeeping};
-use sqlx::postgres::PgPoolOptions;
+use fiscenvo::{AppState, alerts, app, config::Config, db, housekeeping};
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -41,17 +40,13 @@ async fn run() {
     if let Some(dir) = fiscenvo::local::data_dir() {
         fiscenvo::local::use_embedded_web(&mut cfg, &dir);
     }
-    serve(
-        cfg,
-        None,
-        async {
-            let _ = tokio::signal::ctrl_c().await;
-        },
-        None,
-        |_| {},
-    )
-    .await;
+    serve(cfg, None, fiscenvo::local::stop_signal(), SERVER_GRACE, |_| {}).await;
+    // Not back to the runtime: it would wait for blocking work (a page being drawn) beyond the grace.
+    std::process::exit(0);
 }
+
+/// With the second for closing the database's connections less than the 10 s after which Docker kills the program.
+const SERVER_GRACE: Duration = Duration::from_secs(8);
 
 #[cfg(not(feature = "desktop"))]
 async fn local_mode() {
@@ -102,7 +97,7 @@ async fn local_mode() {
             }
         };
         // A closed window leaves a few seconds: stop waiting for open connections and stop the database.
-        serve(run.cfg, run.tls, stop, Some(Duration::from_secs(3)), |cfg| {
+        serve(run.cfg, run.tls, stop, Duration::from_secs(3), |cfg| {
             tracing::info!("local mode: open {} in your browser; press Ctrl+C here to stop Fiscenvo", cfg.public_url);
             if std::mem::take(&mut first) {
                 local::open_browser(&cfg.public_url);
@@ -133,22 +128,26 @@ fn fail(message: &str) {
     std::process::exit(1);
 }
 
-/// Connects and migrates, listens, runs the background workers and serves until `stop`. `grace` limits the
-/// wait for open connections after `stop`; `ready` runs once the port is open.
+/// Connects and migrates, listens, runs the background workers and serves until `stop`. Then no new work is taken up,
+/// and `grace` limits the wait for the work under way: what is not finished by then is rolled back. `ready` runs once
+/// the port is open.
 async fn serve(
     cfg: Config,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     stop: impl Future<Output = ()> + Send + 'static,
-    grace: Option<Duration>,
+    grace: Duration,
     ready: impl FnOnce(&Config),
 ) {
     tracing::info!("{}", cfg.posture());
-    let db = PgPoolOptions::new()
-        .max_connections(20)
-        .connect(&cfg.database_url)
-        .await
-        .expect("cannot connect to PostgreSQL");
-    sqlx::migrate!().run(&db).await.expect("database migration failed");
+    let mut stop = Box::pin(stop);
+    // Told to stop while still starting: a migration under way is rolled back.
+    let db = tokio::select! {
+        () = &mut stop => return,
+        db = async {
+            db::migrate(&cfg.database_url).await.expect("cannot prepare the database");
+            db::connect(&cfg.database_url).await.expect("cannot connect to PostgreSQL")
+        } => db,
+    };
     let bind = cfg.bind;
     if !cfg.cookie_secure {
         tracing::warn!("COOKIE_SECURE=false: development mode, never use this in production");
@@ -158,7 +157,7 @@ async fn serve(
         match tokio::net::TcpListener::bind(bind).await {
             Ok(listener) => break listener,
             // Local mode serving again: the previous run's port is being freed.
-            Err(_) if grace.is_some() && tries < 20 => tries += 1,
+            Err(_) if cfg.local.is_some() && tries < 20 => tries += 1,
             Err(e) => panic!("cannot bind: {e}"),
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -183,12 +182,13 @@ async fn serve(
         tokio::spawn(fiscenvo::plugins::jobs::worker(state.clone())),
     ];
     let stopped = Arc::new(tokio::sync::Notify::new());
-    let stopping = stopped.clone();
+    let (stopping, told) = (stopped.clone(), state.clone());
     let shutdown = async move {
         stop.await;
+        told.stop();
         stopping.notify_one();
     };
-    let app = app(state);
+    let app = app(state.clone());
     let server: std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match tls {
         None => Box::pin(
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -205,18 +205,15 @@ async fn serve(
             .into_future(),
         ),
     };
-    match grace {
-        None => server.await.expect("server error"),
-        Some(grace) => tokio::select! {
-            res = server => res.expect("server error"),
-            _ = async {
-                stopped.notified().await;
-                tokio::time::sleep(grace).await;
-            } => tracing::warn!("closing the connections still open"),
-        },
+    tokio::select! {
+        // Writes whose browser is gone and the background workers outlive the connections.
+        () = async { server.await.expect("server error"); state.idle().await } => {}
+        () = async { stopped.notified().await; tokio::time::sleep(grace).await } => {
+            tracing::warn!("stopping with work under way: it is rolled back");
+        }
     }
     for worker in workers {
         worker.abort();
     }
-    db.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), db.close()).await;
 }

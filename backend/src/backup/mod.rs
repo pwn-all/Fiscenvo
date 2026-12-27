@@ -42,6 +42,8 @@ const CHUNK: usize = 4 * 1024 * 1024;
 /// A running job that has not reported for this long died with its instance (parts and uploads are
 /// deleted an hour after a job's last activity: `interval '1 hour'` below).
 const STALE_SECS: i64 = 600;
+/// A job that waits for a database whose address went silent ends after this, with its connection and its place.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// Rows inserted per statement during a restore (by size of their JSON).
 const BATCH: usize = 8 * 1024 * 1024;
 /// Chunks a member's restore uploads may hold together (16 GiB in 4 MiB chunks): they sit in the shared
@@ -116,6 +118,16 @@ async fn report(st: &AppState, id: Uuid, status: &str, info: &Value) -> AppResul
         return Err(AppError::conflict("cancelled", "The backup job was deleted"));
     }
     Ok(())
+}
+
+/// Waits for one of the server's places for backups, reporting meanwhile, so the job is not taken for dead.
+async fn place(st: &AppState, job: Uuid, status: &str, info: &Value) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(60), st.turns.backup()).await {
+            Ok(place) => return Ok(place),
+            Err(_) => report(st, job, status, info).await?,
+        }
+    }
 }
 
 fn running(status: &str) -> bool {
@@ -276,6 +288,10 @@ impl Drop for Scratch {
     }
 }
 
+fn too_long() -> AppError {
+    io("ended after 6 hours")
+}
+
 fn io(e: impl std::fmt::Display) -> AppError {
     AppError::internal(format!("backup: {e}"))
 }
@@ -336,7 +352,8 @@ async fn start_export(
     // The key stays in this task's memory only while it runs.
     tokio::spawn(async move {
         let mut info = json!({ "part_size_mb": req.part_size_mb });
-        let result = export(&st2, &ctx2, id, password, limit, &mut info).await.map(|_| "ready");
+        let work = export(&st2, &ctx2, id, password, limit, &mut info);
+        let result = tokio::time::timeout(LONGEST, work).await.unwrap_or_else(|_| Err(too_long())).map(|_| "ready");
         finish(&st2, id, result, info).await;
     });
     ctx.audit(&st.db, "data.export_started", json!({ "format": "full", "job": id })).await;
@@ -388,12 +405,14 @@ async fn export(
     limit: u64,
     info: &mut Value,
 ) -> AppResult<()> {
+    let _place = place(st, job, "running", info).await?;
     let scratch = Scratch::new(job)?;
     let mut writer = Some(PartsWriter::new(&scratch.0, limit, password.clone()));
     let entry_limit = (limit / 8).clamp(64 * 1024, CHUNK as u64) as usize;
     let cols = tables::columns(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
     let mut tx = ctx.snapshot(&st.db).await?;
+    crate::db::may_rest(&mut tx, "10min").await?;
     // The till commits its tenders before issue. An interrupted sale or refund must
     // be resumed on its original register before its ids can change on restore.
     let pending: bool = sqlx::query_scalar(
@@ -791,7 +810,8 @@ async fn run(
     let (password, apply, st2, ctx2) = (Zeroizing::new(req.password), !req.dry_run, st.clone(), ctx.clone());
     tokio::spawn(async move {
         let mut info = json!({});
-        let result = restore(&st2, &ctx2, id, &password, apply, &mut info).await;
+        let work = restore(&st2, &ctx2, id, &password, apply, &mut info);
+        let result = tokio::time::timeout(LONGEST, work).await.unwrap_or_else(|_| Err(too_long()));
         if let Err(AppError::Api { code, .. }) = &result {
             ctx2.audit(&st2.db, "data.import_refused", json!({ "format": "full", "job": id, "reason": code })).await;
         }
@@ -979,6 +999,7 @@ async fn restore(
     apply: bool,
     info: &mut Value,
 ) -> AppResult<()> {
+    let _place = place(st, job, if apply { "restoring" } else { "checking" }, info).await?;
     let scratch = Scratch::new(job)?;
     let mut reader = Some(open_uploads(st, job, &scratch, password).await?);
     let m = reader.as_ref().expect("reader").manifest.clone();

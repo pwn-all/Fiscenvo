@@ -211,8 +211,8 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let (ai_url, seen) = fake_ai().await;
     let (imap_port, mails, slow_imap) = fake_imap("billing@falcon.ae", "imap-pass-123").await;
@@ -905,8 +905,8 @@ async fn live_draft_and_classify() {
         eprintln!("DATABASE_URL_TEST, LIVE_PROVIDER and LIVE_KEY are required");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();

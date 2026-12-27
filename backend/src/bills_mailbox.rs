@@ -268,11 +268,7 @@ async fn fetch(st: &AppState, ctx: &CompanyCtx, manual: bool) -> AppResult<Value
 
 // A slow fetch can outlive its lease. Pin this acquisition through each checkpoint so that
 // a subsequent mailbox change cannot inherit a message, UID or result from the old account.
-async fn checkpoint(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    lease: &crate::Lease,
-) -> AppResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+async fn checkpoint(st: &AppState, ctx: &CompanyCtx, lease: &crate::Lease) -> AppResult<crate::db::Tx> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("SELECT 1 FROM job_leases WHERE key=$1 AND owner=$2 AND until > clock_timestamp() FOR SHARE")
         .bind(&lease.key)

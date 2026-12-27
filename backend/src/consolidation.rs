@@ -372,7 +372,7 @@ pub(crate) async fn update_locked<T>(
     read: &str,
     change: impl FnOnce(&mut GroupData) -> AppResult<T>,
 ) -> AppResult<(GroupData, T)> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.begin(Some(auth.user_id)).await?;
     let (mut g, kept) = lock(&mut tx, st, auth, id).await?;
     if version(&g) != read {
         return Err(AppError::conflict("group_changed", GROUP_CHANGED));
@@ -501,7 +501,7 @@ async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) ->
     session_only(&auth)?;
     // Checked and deleted under the row lock a Tax Group return is marked filed under (`update_locked`): one marked
     // filed meanwhile keeps the group.
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.begin(Some(auth.user_id)).await?;
     let (old, _) = lock(&mut tx, &st, &auth, id).await?;
     protect_members(&st, &auth, id, &old.companies).await?;
     tax_group::filed_kept(&old)?;

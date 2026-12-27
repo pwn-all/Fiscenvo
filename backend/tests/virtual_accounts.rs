@@ -242,8 +242,8 @@ async fn virtual_accounts_through_the_bridge() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge(&db, true).await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
@@ -614,8 +614,8 @@ async fn restored_pending_virtual_account_keeps_its_key() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge(&db, true).await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
@@ -677,8 +677,8 @@ async fn a_corrected_e_invoice_keeps_the_virtual_account() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, _fake) = fake_bridge(&db, true).await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
@@ -766,8 +766,8 @@ async fn statement_account() -> Option<(sqlx::PgPool, Browser, Shared, String, S
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge(&db, true).await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
@@ -872,8 +872,8 @@ async fn closing_keeps_a_statements_references() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge(&db, true).await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });

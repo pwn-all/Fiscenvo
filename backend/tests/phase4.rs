@@ -219,8 +219,8 @@ async fn payments_and_agent() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (stripe_url, stripe) = fake_stripe().await;
     let (claude_url, claude) = fake_claude().await;
     let mut cfg = test_config(url);
@@ -650,8 +650,8 @@ async fn stripe_on_demand_sessions_and_overpayments() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (stripe_url, stripe) = fake_stripe().await;
     let mut cfg = test_config(url);
     cfg.stripe_api_url = stripe_url;
@@ -927,8 +927,8 @@ async fn stripe_checkout_session_rejects_mismatched_and_missing_currency() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (stripe_url, stripe) = fake_stripe().await;
     let mut cfg = test_config(url);
     cfg.stripe_api_url = stripe_url;
@@ -1036,8 +1036,8 @@ async fn a_fixed_link_is_not_offered_for_another_amount() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (stripe_url, stripe) = fake_stripe().await;
     let mut cfg = test_config(url);
     cfg.stripe_api_url = stripe_url;

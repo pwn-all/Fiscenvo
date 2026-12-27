@@ -43,6 +43,14 @@ impl AppError {
 
 impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
+        // No connection was free, or the database takes none.
+        if matches!(e, sqlx::Error::PoolTimedOut) {
+            return crate::db::busy();
+        }
+        // `lock_timeout`: another request held the row all that time.
+        if e.as_database_error().and_then(|d| d.code()).is_some_and(|c| c == "55P03") {
+            return Self::conflict("busy", "Someone else is changing the same records; try again in a moment");
+        }
         Self::Internal(format!("database: {e}"))
     }
 }

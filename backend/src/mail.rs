@@ -282,6 +282,9 @@ pub(crate) async fn send_reminder(
             if delivered.contains(&user) {
                 continue;
             }
+            if st.stopping() {
+                return Ok(false); // the next round goes on with the others
+            }
             match mailer.send(&address, &subject, body.clone()).await {
                 Ok(()) => {}
                 // It may have arrived: not sent every hour for as long as the server confirms nothing.

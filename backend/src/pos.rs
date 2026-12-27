@@ -2830,7 +2830,7 @@ async fn start_op(
 
 /// `start_op` on the session's `data` locked in `tx`.
 async fn add_op(
-    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    mut tx: crate::db::Tx,
     ctx: &CompanyCtx,
     session: Uuid,
     mut data: SessionData,

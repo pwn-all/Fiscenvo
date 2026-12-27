@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::asp;
 use crate::auth::Auth;
 use crate::crypto::{self, Secret32};
+use crate::db::Tx;
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, audit};
@@ -116,6 +117,7 @@ pub struct CompanyCtx {
     pub filed_seq: i64,
     /// An auditor (B161): an accountant who reads every area their role reaches and the audit log, and changes nothing.
     pub auditor: bool,
+    pub(crate) turns: crate::db::Turns,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -264,6 +266,7 @@ impl CompanyCtx {
             books_closed_until,
             filed_seq,
             auditor,
+            turns: st.turns.clone(),
         })
     }
 
@@ -285,7 +288,8 @@ impl CompanyCtx {
         if self.reaches(area, write) { Ok(()) } else { Err(crate::access::restricted()) }
     }
 
-    /// One committed version of the books, readable with the key unwrapped by this request.
+    /// One committed version of the books, readable with the key unwrapped by this request. It takes no turn: ask the
+    /// pool for nothing while it is open.
     pub(crate) async fn snapshot(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = db.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
@@ -301,25 +305,26 @@ impl CompanyCtx {
 
     /// Starts a write transaction pinned to the key version this request unwrapped.
     /// Key rotation and closing the books lock the same row `FOR UPDATE`, so writes never interleave with either.
-    pub async fn begin(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+    /// It waits for its turn first (`db::Turns`), so what runs inside it can take a second connection.
+    pub async fn begin(&self, db: &PgPool) -> AppResult<Tx> {
         self.begin_locked(db, "FOR KEY SHARE").await
     }
 
     /// `begin` holding the company row `FOR UPDATE`, for closing the books, marking a VAT or Excise return filed and
     /// anything that may rotate the key (`team::rotate`): two requests upgrading `begin`'s shared lock would deadlock.
-    pub async fn begin_exclusive(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
-        self.begin_locked(db, "FOR UPDATE").await
+    /// Such work goes through the whole books, so it may take minutes between two statements.
+    pub async fn begin_exclusive(&self, db: &PgPool) -> AppResult<Tx> {
+        let mut tx = self.begin_locked(db, "FOR UPDATE").await?;
+        crate::db::may_rest(&mut tx, "10min").await?;
+        Ok(tx)
     }
 
     /// `begin_exclusive` holding `others`' company rows `FOR UPDATE` too (a VAT group's members when its return is
     /// filed), all taken in id order as every write locking several companies takes them (`vat_group::put`,
     /// account recovery): any other order deadlocks against them.
-    pub async fn begin_exclusive_with(
-        &self,
-        db: &PgPool,
-        others: &[Uuid],
-    ) -> AppResult<Transaction<'static, Postgres>> {
-        let mut tx = db.begin().await?;
+    pub async fn begin_exclusive_with(&self, db: &PgPool, others: &[Uuid]) -> AppResult<Tx> {
+        let mut tx = self.turns.begin(db, Some(self.id)).await?;
+        crate::db::may_rest(&mut tx, "10min").await?;
         let ids: Vec<Uuid> = others.iter().copied().chain([self.id]).collect();
         sqlx::query("SELECT id FROM companies WHERE id = ANY($1) ORDER BY id FOR UPDATE")
             .bind(&ids)
@@ -329,8 +334,8 @@ impl CompanyCtx {
         Ok(tx)
     }
 
-    async fn begin_locked(&self, db: &PgPool, lock: &'static str) -> AppResult<Transaction<'static, Postgres>> {
-        let mut tx = db.begin().await?;
+    async fn begin_locked(&self, db: &PgPool, lock: &'static str) -> AppResult<Tx> {
+        let mut tx = self.turns.begin(db, Some(self.id)).await?;
         self.check_locked(&mut tx, lock).await?;
         Ok(tx)
     }
@@ -371,6 +376,8 @@ impl CompanyCtx {
     }
 
     pub async fn audit(&self, db: &PgPool, action: &str, details: serde_json::Value) {
+        // The entry waits for the company row while the key is rotated: with a turn, a few at a time.
+        let _turn = self.turns.turn(Some(self.id)).await;
         audit(db, Some(self.id), Some(self.auth.user_id), action, self.via(details), &self.auth.ip).await;
     }
 

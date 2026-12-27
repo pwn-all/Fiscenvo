@@ -33,8 +33,8 @@ struct Setup {
 }
 
 async fn setup(url: String) -> Setup {
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);

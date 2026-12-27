@@ -49,8 +49,8 @@ async fn bank_import_and_reconciliation() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let pw = "correct horse battery staple";
@@ -356,8 +356,8 @@ async fn bank_match_is_exact_and_once() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -501,8 +501,8 @@ async fn bank_bill_settlement_allocations() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -639,8 +639,8 @@ async fn bank_match_calls_stripe_outside_the_line_lock() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // Fake Stripe: one answer for every call; a link deactivation notes whether the line is locked.
     let key = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let locked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
@@ -723,8 +723,8 @@ async fn bank_codes_fx_and_races() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -883,8 +883,8 @@ async fn bank_payments_post_to_the_line_account() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -1001,8 +1001,8 @@ async fn bank_payment_of_a_capitalised_bill_is_investing() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, _, acc) = falcon(&app, "capex").await;
     let bill = json!({ "date": "2026-11-20", "supplier_name": "Gulf Motors", "document_number": "V-1", "description": "Van",
@@ -1083,8 +1083,8 @@ async fn bank_writes_finish_when_the_client_disconnects() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, customer, acc) = falcon(&app, "disconnect").await;
     let (bank, inv) = (format!("{base}/bank"), issue(&mut ceo, &base, &customer).await);
@@ -1168,8 +1168,8 @@ async fn bank_matches_recorded_receipts_and_other_currencies() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, customer, acc) = falcon(&app, "receipts").await;
     let bank = format!("{base}/bank");
@@ -1377,8 +1377,8 @@ async fn bank_workspace_differences_splits_rules_and_refunds() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, customer, acc) = falcon(&app, "b077").await;
     let bank = format!("{base}/bank");
@@ -1535,8 +1535,8 @@ async fn bank_cash_floats_entries_and_counts() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut ceo, base, _customer, acc) = falcon(&app, "b080").await;
     let bank = format!("{base}/bank");
@@ -1659,8 +1659,8 @@ async fn bank_reconciliation_statements_are_signed_off() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, _customer, acc) = falcon(&app, "b078").await;
     let bank = format!("{base}/bank");
@@ -1777,8 +1777,8 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (mut ceo, base, customer, acc) = falcon(&app, "b065").await;
     let bank = format!("{base}/bank");
@@ -1879,8 +1879,8 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
 
 async fn bank_fixture(who: &str) -> Option<(sqlx::PgPool, Browser, String, Value, String)> {
     let url = std::env::var("DATABASE_URL_TEST").ok()?;
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let (b, base, customer, acc) = falcon(&app, who).await;
     Some((db, b, base, customer, acc))
@@ -2137,8 +2137,8 @@ async fn foreign_bill_bank_balance() {
 #[tokio::test]
 async fn an_imported_foreign_bill_paid_by_a_line_is_revalued_once() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut b = Browser::new(&app);
@@ -2552,8 +2552,8 @@ async fn own_accounts_on_bank_codes_stay_ordinary() {
 #[tokio::test]
 async fn clearing_account_on_1010_is_named_by_the_close_checklist() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -3633,8 +3633,8 @@ async fn a_bank_exclusion_cannot_extend_the_tax_group_window() {
 #[tokio::test]
 async fn registration_counts_net_zero_rated_bank_supplies_only() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
     let (mut b, base, _, acc) = falcon(&app, "bankturnover").await;
     let day = fiscenvo::filings::today().replace_day(1).unwrap().previous_day().unwrap();

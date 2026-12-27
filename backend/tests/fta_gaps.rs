@@ -19,8 +19,8 @@ async fn setup(vat_registered: bool) -> Option<(Router, Browser, String, String)
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(common::later_filings(AppState::new(db, test_config(url))));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = Browser::new(&app);
@@ -69,7 +69,7 @@ async fn closing_rechecks_purchases_that_commit_while_it_waits() {
         .await;
     let close = format!("{base}/close/2026-03-31");
     assert_eq!(b.ok("GET", &close, None).await["ready"], true);
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut tx = db.begin().await.unwrap();
     // An edit holds the company's normal writer lock and puts the bill back up for approval.
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM companies WHERE id=$1::uuid FOR KEY SHARE")
@@ -333,7 +333,7 @@ async fn closing_the_books_locks_every_module() {
 #[tokio::test]
 async fn closing_the_books_and_writes_do_not_interleave() {
     let Some((_, mut owner, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let cid = base["/api/companies/".len()..].to_string();
     let settings = format!("{base}/ledger/settings");
     // The basis and the close date are saved together or not at all.
@@ -484,7 +484,7 @@ async fn duplicate_purchases_need_a_confirmation() {
     b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
     b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
     // Two saves of one document at the same moment: one is recorded, the other is a duplicate.
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut hold = db.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("expense_documents:{}", &base["/api/companies/".len()..]))
@@ -505,14 +505,9 @@ async fn duplicate_purchases_need_a_confirmation() {
     }
     got.sort();
     assert_eq!(got, [201, 409]);
-    // Saves waiting for that lock can hold every database connection: the one holding it reads on its own.
+    // With two connections in all: one save at a time has its turn, and the other holds nothing while it waits.
     let url_db = std::env::var("DATABASE_URL_TEST").unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect(&url_db)
-        .await
-        .unwrap();
+    let pool = fiscenvo::db::connect_with(&url_db, 2).await.unwrap();
     let mut narrow = b.clone();
     narrow.app = app(AppState::new(pool, test_config(url_db)));
     let mut hold = db.begin().await.unwrap();
@@ -527,7 +522,7 @@ async fn duplicate_purchases_need_a_confirmation() {
             async move { tab.call("POST", &url, Some(expense("2026-03-01", "DEWA", trn, Some(number)))).await.0 },
         )
     });
-    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    common::wait_blocked(&db, 1, "pg_advisory_xact_lock").await;
     hold.commit().await.unwrap();
     for save in saves {
         assert_eq!(save.await.unwrap(), StatusCode::CREATED);
@@ -663,7 +658,7 @@ async fn every_posting_date_respects_closed_books() {
 #[tokio::test]
 async fn vat_summary_cutover_credit_and_trashed_drafts() {
     let Some((_, mut owner, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let cid: uuid::Uuid = base.trim_start_matches("/api/companies/").parse().unwrap();
     let customer = owner
         .ok(
@@ -924,7 +919,7 @@ async fn vat_return_files_are_sealed() {
     let mut cfg = test_config(url.clone());
     cfg.fta_registration = Some("FTA-TAS-000123".into());
     cfg.fta_vendor_name = Some("Gulf Software Vendor LLC".into());
-    b.app = app(AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg));
+    b.app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), cfg));
     for (format, want) in [
         ("json", ["\"vendor_fta_registration\": \"FTA-TAS-000123\"", "\"vendor_name\": \"Gulf Software Vendor LLC\""]),
         ("csv", ["\"vendor_fta_registration\",\"FTA-TAS-000123\"", "\"vendor_name\",\"Gulf Software Vendor LLC\""]),
@@ -1044,7 +1039,7 @@ async fn purchase_import_keeps_document_kinds_and_checks_headers() {
 #[tokio::test]
 async fn an_import_and_a_purchase_typed_in_at_once() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let trn = Some("100111222333003");
     let mut hold = db.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1558,7 +1553,7 @@ async fn official_holidays_move_open_deadlines() {
 #[tokio::test]
 async fn filing_a_return_and_writes_into_its_period_never_interleave() {
     let Some((_, mut owner, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let cid = base["/api/companies/".len()..].to_string();
     let monthly = json!({ "vat_period_months": 1, "vat_first_period_start": "2021-01-01", "ct_year_end_month": 12 });
     owner.ok("PUT", &format!("{base}/tax-settings"), Some(monthly)).await;
@@ -2136,7 +2131,7 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
     let (smtp, inbox) = reminder_server();
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
-    let mailing = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg);
+    let mailing = AppState::new(fiscenvo::db::connect(&url).await.unwrap(), cfg);
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
     let mail = mail_to(&inbox, &to).await;
@@ -2214,7 +2209,7 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
 async fn the_fta_account_is_sealed_and_entries_made_before_with_it() {
     let Some((_, mut b, base, run)) = setup(true).await else { return };
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
     let acc = format!("{base}/tax-account");
     let entries = format!("{acc}/entries");
@@ -2458,14 +2453,14 @@ async fn fta_refunds_by_bank_line_and_their_guards() {
     let (smtp, inbox) = reminder_server();
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
-    let mailing = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg);
+    let mailing = AppState::new(fiscenvo::db::connect(&url).await.unwrap(), cfg);
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
     let mail = mail_to(&inbox, &to).await;
     let refund_by = lot["refund_by"].as_str().unwrap();
     assert!(mail.contains(&format!("can be claimed for refund until {refund_by}")) && !mail.contains("750"), "{mail}");
     // Without a mail server nothing is sent (or logged as sent).
-    let silent = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), test_config(url.clone()));
+    let silent = AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url.clone()));
     assert_eq!(fiscenvo::tax_account::send_reminders(&silent).await.unwrap(), 0);
 }
 
@@ -2661,7 +2656,7 @@ async fn voluntary_disclosures_from_the_filed_return() {
         (vd["difference"].as_str(), vd["route"].as_str(), vd["status"].as_str()),
         (Some("12000.00"), Some("required"), Some("draft"))
     );
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
     let h = fiscenvo::filings::holidays(&db, cid).await.unwrap();
     let aware = time::Date::from_calendar_date(2026, time::Month::August, 3).unwrap();
@@ -3097,8 +3092,8 @@ fn month_start(back: i32) -> time::Date {
 #[tokio::test]
 async fn registration_thresholds_and_the_exempt_person_deadline() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -3199,8 +3194,8 @@ async fn registration_thresholds_and_the_exempt_person_deadline() {
 #[tokio::test]
 async fn expected_registration_and_deregistration_are_noticed() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -3692,7 +3687,7 @@ async fn archived_evidence_cannot_be_moved_to_an_unmanaged_folder() {
 #[tokio::test]
 async fn archived_evidence_is_kept_seven_years_after_its_tax_period() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     sell(&mut b, &base, "2026-02-10", None, "1000").await;
     file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
     let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
@@ -4047,7 +4042,7 @@ async fn the_tax_archive_and_the_close_checklist() {
 #[tokio::test]
 async fn the_tax_archive_keeps_every_audit_entry_in_sealed_parts() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let company = base.trim_start_matches("/api/companies/");
     sqlx::query(
         "INSERT INTO audit_log(company_id,action,created_at) \
@@ -4496,7 +4491,7 @@ async fn an_assessment_received_after_the_submission() {
     // 10 June and 10 July, both having read it without one: the first is kept, the second is refused (it would replace
     // a final penalty).
     let assess = format!("{vd}/assessment");
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut hold = db.begin().await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
     sqlx::query("SELECT 1 FROM disclosures WHERE id = $1::uuid FOR UPDATE")
@@ -4648,7 +4643,7 @@ async fn a_request_cannot_be_removed_while_its_payment_is_posting() {
     let mut payment = vat_entry("refund_paid", "1000", "2026-06-01");
     payment["refund_id"] = json!(request);
 
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut held = db.begin().await.unwrap();
     let blocker: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -4705,7 +4700,7 @@ async fn a_bank_reset_queued_first_prevents_a_stale_fta_payment() {
     let mut payment = vat_entry("payment", "1000", "2026-05-20");
     payment["bank_tx_id"] = json!(line);
     payment["period_start"] = json!("2026-01-01");
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let mut held = db.begin().await.unwrap();
     let blocker: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM bank_transactions WHERE id=$1::uuid FOR UPDATE")
@@ -4743,7 +4738,7 @@ async fn registration_keeps_the_first_reasonable_expectation_date() {
         "lines":[{"description":"Design work","item_type":"S","quantity":"1","unit_code":"C62",
         "unit_price":amount,"tax_category":"O"}]})
     };
-    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
     let filings = format!("{base}/filings");
     for (day, amount) in [(today, "375000.00"), (today + time::Duration::days(3), "0.01")] {
         let invoice = b.ok("POST", &format!("{base}/invoices"), Some(sale(day, amount))).await;
@@ -5025,7 +5020,7 @@ async fn a_tax_reminder_retries_only_the_recipients_smtp_refused() {
             "unit_price":"400000","tax_category":"O"}]});
     b.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let admin = format!("admin-{run}@falcon.ae");
     let owner = format!("owner-{run}@falcon.ae");
     for reject in [true, false] {

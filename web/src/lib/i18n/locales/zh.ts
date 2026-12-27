@@ -2632,7 +2632,7 @@ export const zh: Record<string, string> = {
   "v.before_cutover": "必须晚于您的迁移日期",
   "v.not_restorable": "从其他应用迁移而来：不会从备份中恢复",
   "err.opening_settlement": "此项在您迁移前已结清，属于期初余额的一部分。",
-  "err.busy": "此公司正在进行另一项导入。请稍后重试。",
+  "err.busy": "有人正在处理相同的记录，或服务器繁忙。请稍后重试。",
   "v.not_configured": "未设置",
   "sev.title": "近期安全活动",
   "sev.hint":

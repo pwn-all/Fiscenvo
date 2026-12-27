@@ -34,6 +34,7 @@ pub mod crypto;
 pub mod ct_schedule;
 pub mod custom_fields;
 pub mod customers;
+pub mod db;
 pub mod dbsc;
 pub mod dimensions;
 pub mod direct_debits;
@@ -124,13 +125,18 @@ pub mod webhooks;
 pub mod words;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router, middleware};
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
+use tokio::sync::watch;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -150,6 +156,14 @@ pub struct AppState {
     /// UAE calendar day for VAT adjustments and filing deadlines.
     pub filing_day: fn() -> time::Date,
     pub mailer: Option<Arc<mail::Mailer>>,
+    /// Who may hold a connection while asking for another.
+    pub turns: db::Turns,
+    /// How long the work of a request to this path may take ([`time_limit`]).
+    pub time_limit: fn(&str) -> Duration,
+    /// Turns true when the server is told to stop. Whoever holds a receiver is waited for a little: see [`Self::stop`].
+    life: Arc<watch::Sender<bool>>,
+    /// When the database last answered `/api/health`, and whether it did: one question at a time, one a second.
+    checked: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
 }
 
 impl AppState {
@@ -165,6 +179,10 @@ impl AppState {
             .expect("HTTP client");
         Self {
             guard: Arc::new(auth::Guard::new(db.clone())),
+            turns: db::Turns::new(&db),
+            time_limit,
+            life: Arc::new(watch::Sender::new(false)),
+            checked: Arc::default(),
             db,
             filing_day: filings::today,
             mailer: mail::Mailer::from_config(cfg.smtp_url.as_deref(), &cfg.mail_from, cfg.cookie_secure).map(Arc::new),
@@ -172,6 +190,32 @@ impl AppState {
             cfg: Arc::new(cfg),
             http,
         }
+    }
+
+    /// A transaction that asks the pool for more while it is open; `whose`: the company (or the user) whose work it is. A
+    /// company's own writes use `CompanyCtx::begin`; one that only talks to its own connection needs no turn (`db.begin()`).
+    pub async fn begin(&self, whose: Option<Uuid>) -> AppResult<db::Tx> {
+        self.turns.begin(&self.db, whose).await
+    }
+
+    /// Work that a stop waits for, while the receiver lives.
+    pub(crate) fn work(&self) -> watch::Receiver<bool> {
+        self.life.subscribe()
+    }
+
+    /// The server is stopping: take up no new piece of work.
+    pub(crate) fn stopping(&self) -> bool {
+        *self.life.borrow()
+    }
+
+    /// Tells background work to stop.
+    pub fn stop(&self) {
+        self.life.send_replace(true);
+    }
+
+    /// Ends once all work ([`Self::work`]) has.
+    pub async fn idle(&self) {
+        self.life.closed().await;
     }
 
     /// Every call to an outside service (AI, speech, Stripe, GLEIF) starts here: https only (plain
@@ -388,7 +432,93 @@ impl Drop for Lease {
     }
 }
 
-async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> Json<serde_json::Value> {
+/// The pause of a background worker between two rounds: true when the server is stopping.
+pub(crate) async fn rest(life: &mut watch::Receiver<bool>, time: Duration) -> bool {
+    tokio::select! {
+        _ = life.wait_for(|stop| *stop) => true,
+        () = tokio::time::sleep(time) => false,
+    }
+}
+
+/// A round of a background worker, ended after an hour: one waiting for a database whose address went silent would
+/// otherwise wait for ever, with its connection.
+pub(crate) async fn round<T>(work: impl Future<Output = T>) -> Option<T> {
+    let done = tokio::time::timeout(Duration::from_secs(3600), work).await.ok();
+    if done.is_none() {
+        tracing::warn!("a background round took over an hour and was ended");
+    }
+    done
+}
+
+/// Requests that may work long: they go through a company's whole books, many files or messages, or ask an AI several
+/// times.
+const LONG: [&str; 21] = [
+    "/automation/run",
+    "/chats/",
+    "/mcp",
+    "/import",
+    "/migrate",
+    "/ai",
+    "/extract",
+    "/parse",
+    "/justification",
+    "/backup",
+    "/archive",
+    "/filings/",
+    "/faf",
+    "/sync",
+    "/fetch",
+    "/outreach",
+    "/practice",
+    "/email",
+    "/einvoices/submit",
+    "/rotate-key",
+    "/members/",
+];
+
+/// After this the work of a request is stopped and its connection freed.
+pub fn time_limit(path: &str) -> Duration {
+    Duration::from_secs(60 * if LONG.iter().any(|l| path.contains(l)) { 30 } else { 5 })
+}
+
+/// `run` within `limit`. A write that was stopped may have been saved: the app says so.
+pub(crate) async fn within(limit: Duration, read: bool, run: impl Future<Output = Response>) -> Response {
+    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+        tracing::error!("a request was stopped after {} s", limit.as_secs());
+        let e = if read {
+            db::busy()
+        } else {
+            AppError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request_interrupted",
+                "This took too long and was stopped: look whether it was saved before you do it again",
+            )
+        };
+        e.into_response()
+    })
+}
+
+async fn limited(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let limit = (st.time_limit)(req.uri().path());
+    let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    within(limit, read, next.run(req)).await
+}
+
+/// Whether the database answers, asked at most once a second however many ask here.
+async fn database_answers(st: &AppState) -> bool {
+    let mut checked = st.checked.lock().await;
+    if let Some((_, ok)) = checked.filter(|(at, _)| at.elapsed() < Duration::from_secs(1)) {
+        return ok;
+    }
+    let asked = tokio::time::timeout(Duration::from_secs(2), sqlx::query("SELECT 1").execute(&st.db)).await;
+    let ok = matches!(asked, Ok(Ok(_)));
+    *checked = Some((Instant::now(), ok));
+    ok
+}
+
+/// `503` while the database does not answer, so a load balancer sends nobody here.
+async fn health(State(st): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let ok = database_answers(&st).await;
     let c = &st.cfg;
     // Which outside services may receive company data, so the UI can switch the others off.
     let residency = json!({
@@ -404,9 +534,9 @@ async fn health(axum::extract::State(st): axum::extract::State<AppState>) -> Jso
             "gleif": c.url_allowed(config::GLEIF_API),
         },
     });
-    Json(
-        json!({ "ok": true, "version": version::VERSION, "build": version::info().await, "email": st.mailer.is_some(), "residency": residency }),
-    )
+    let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let body = json!({ "ok": ok, "version": version::VERSION, "build": version::info().await, "email": st.mailer.is_some(), "residency": residency });
+    (status, Json(body))
 }
 
 pub fn app(state: AppState) -> Router {
@@ -451,6 +581,7 @@ pub fn app(state: AppState) -> Router {
         .merge(private)
         .route("/api/{*rest}", any(|| async { AppError::not_found() }))
         .fallback_service(web::static_files(&state.cfg.web_dir))
+        .layer(middleware::from_fn_with_state(state.clone(), limited))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(DefaultBodyLimit::max(auth::BODY_LIMIT))
         .layer(middleware::from_fn_with_state(headers, web::security_headers))
@@ -459,8 +590,7 @@ pub fn app(state: AppState) -> Router {
 }
 
 /// A handler that panics answers the generic 500 instead of dropping the connection; what it said goes to the log only.
-fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
-    use axum::response::IntoResponse;
+fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
     let said = err.downcast_ref::<String>().map(String::as_str).or_else(|| err.downcast_ref::<&str>().copied());
     AppError::internal(format!("handler panicked: {}", said.unwrap_or("?"))).into_response()
 }
@@ -468,13 +598,16 @@ fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::respons
 /// Hourly: deletes expired sessions, stale invitations and reset tokens, and sends deadline reminders.
 /// With several instances one of them runs each round (a lease); the others skip it.
 pub async fn housekeeping(st: AppState) {
+    let mut life = st.work();
     loop {
-        match with_lease(&st.db, "housekeeping", housekeeping_round(&st)).await {
-            Ok(Some(())) => {}
-            Ok(None) => tracing::debug!("housekeeping runs on another instance"),
-            Err(e) => tracing::warn!("housekeeping lock failed: {e:?}"),
+        match round(with_lease(&st.db, "housekeeping", housekeeping_round(&st))).await {
+            None | Some(Ok(Some(()))) => {}
+            Some(Ok(None)) => tracing::debug!("housekeeping runs on another instance"),
+            Some(Err(e)) => tracing::warn!("housekeeping lock failed: {e:?}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        if rest(&mut life, Duration::from_secs(3600)).await {
+            return;
+        }
     }
 }
 
@@ -585,6 +718,19 @@ async fn housekeeping_round(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_long_work_gets_a_long_limit() {
+        let minutes = |tail: &str| super::time_limit(&format!("/api/companies/0/{tail}")).as_secs() / 60;
+        for ordinary in ["invoices", "invoices/1/issue", "bank/transactions/1/match", "dashboard", "members"] {
+            assert_eq!(minutes(ordinary), 5, "{ordinary}");
+        }
+        for long in
+            ["automation/run", "import/backup", "filings/vat/2026-01-01/mark-filed", "chats/1/messages", "ai/check"]
+        {
+            assert_eq!(minutes(long), 30, "{long}");
+        }
+    }
+
     #[tokio::test]
     async fn a_panic_answers_a_plain_500() {
         use tower::ServiceExt;

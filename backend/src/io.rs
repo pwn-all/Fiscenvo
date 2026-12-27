@@ -1019,7 +1019,7 @@ async fn purchase_import(
     st: &AppState,
     ctx: &CompanyCtx,
     dry_run: bool,
-) -> AppResult<(Option<sqlx::Transaction<'static, sqlx::Postgres>>, Vec<expenses::StoredExpense>)> {
+) -> AppResult<(Option<crate::db::Tx>, Vec<expenses::StoredExpense>)> {
     let mut tx = if dry_run { None } else { Some(ctx.begin(&st.db).await?) };
     let mut existing = match tx.as_deref_mut() {
         Some(tx) => expenses::documents_locked(tx, ctx).await?,

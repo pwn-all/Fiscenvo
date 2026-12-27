@@ -112,8 +112,8 @@ fn db_url() -> Option<String> {
 #[tokio::test]
 async fn passkeys_unlock_keys_and_reject_forgeries() {
     let Some(url) = db_url() else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db.clone(), test_config(url)));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let (email, pw) = (format!("pk-{run}@falcon.ae"), "correct horse battery staple");
@@ -237,8 +237,8 @@ async fn passkeys_unlock_keys_and_reject_forgeries() {
 #[tokio::test]
 async fn email_verification_gates_companies_and_invitations() {
     let Some(url) = db_url() else { return };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

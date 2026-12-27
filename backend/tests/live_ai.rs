@@ -99,8 +99,8 @@ async fn live_agent() {
         eprintln!("DATABASE_URL_TEST, LIVE_PROVIDER and LIVE_KEY are required");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     // test_config points AI at a dead address so normal tests never call out; this one must.
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
@@ -288,8 +288,8 @@ async fn live_agent_workflows() {
         eprintln!("DATABASE_URL_TEST, LIVE_PROVIDER and LIVE_KEY are required");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_anthropic_url = "https://api.anthropic.com".into();
     cfg.ai_openai_url = "https://api.openai.com".into();
@@ -463,8 +463,8 @@ async fn live_agent_payments() {
         eprintln!("DATABASE_URL_TEST, LIVE_PROVIDER and LIVE_KEY are required");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
@@ -592,8 +592,8 @@ async fn live_voice() {
         eprintln!("DATABASE_URL_TEST and LIVE_GOOGLE_KEY are required");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.ai_openai_url = "https://api.openai.com".into();
     cfg.ai_google_url = "https://generativelanguage.googleapis.com".into();
@@ -659,8 +659,8 @@ async fn live_setup(prefix: &str) -> Option<(axum::Router, sqlx::PgPool, Browser
         eprintln!("DATABASE_URL_TEST, LIVE_PROVIDER and LIVE_KEY are required");
         return None;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (smtp, inbox) = common::fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);

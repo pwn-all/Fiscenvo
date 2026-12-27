@@ -43,8 +43,8 @@ async fn openai_agent_uses_the_responses_api() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (openai_url, openai) = fake_openai().await;
     let mut cfg = test_config(url);
     cfg.ai_openai_url = openai_url;

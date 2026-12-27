@@ -278,7 +278,7 @@ pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
     let (started, mut sent, mut lanes) = (Instant::now(), 0, FuturesUnordered::new());
     loop {
         // Bounded, so the worker's hourly work gets its turn under a steady stream of events.
-        while lanes.len() < LANES && started.elapsed() < Duration::from_secs(600) {
+        while lanes.len() < LANES && started.elapsed() < Duration::from_secs(600) && !st.stopping() {
             let Some(claim) = claim_endpoint(st).await? else { break };
             lanes.push(serve(st, &key, claim));
         }
@@ -322,7 +322,7 @@ async fn serve(st: &AppState, key: &Secret32, (endpoint, lease): (Uuid, OffsetDa
          RETURNING id, event_id, attempts"
     );
     let (started, mut sent) = (Instant::now(), 0);
-    while sent < CLAIM_ROWS && started.elapsed() < CLAIM_TIME {
+    while sent < CLAIM_ROWS && started.elapsed() < CLAIM_TIME && !st.stopping() {
         let next = async {
             let row: Option<(Uuid, Uuid, i32)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(claim.as_str())).bind(endpoint).fetch_optional(&st.db).await?;
@@ -518,9 +518,10 @@ async fn deliver_one(
 
 /// Delivers due events every few seconds and prunes old ones hourly. Runs on every instance.
 pub async fn worker(st: AppState) {
+    let mut life = st.work();
     let mut cleaned: Option<Instant> = None;
     loop {
-        if let Err(e) = deliver_due(&st).await {
+        if let Some(Err(e)) = crate::round(deliver_due(&st)).await {
             tracing::warn!("webhook delivery failed: {e:?}");
         }
         if cleaned.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
@@ -532,7 +533,9 @@ pub async fn worker(st: AppState) {
                 .execute(&st.db)
                 .await;
         }
-        tokio::time::sleep(POLL).await;
+        if crate::rest(&mut life, POLL).await {
+            return;
+        }
     }
 }
 

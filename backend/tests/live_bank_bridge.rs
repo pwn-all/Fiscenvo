@@ -25,8 +25,8 @@ async fn live_bridge_sync() {
     let provider = std::env::var("LIVE_BRIDGE_PROVIDER").unwrap_or_else(|_| "demo".into());
     let credentials: Value =
         serde_json::from_str(&std::env::var("LIVE_BRIDGE_CREDENTIALS").unwrap_or_else(|_| "{}".into())).unwrap();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let mut cfg = test_config(url);
     cfg.bank_bridge = Some(fiscenvo::bankfeeds::Bridge { url: bridge, token });
     let app = app(AppState::new(db.clone(), cfg));

@@ -225,8 +225,8 @@ async fn bank_feeds_through_the_bridge() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
@@ -463,8 +463,8 @@ async fn a_company_bridge_set_in_the_panel() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     // No operator bridge. The fake listens on loopback: allowed only with the development switch, as for
     // every URL an admin enters (a second instance below runs without it).
@@ -573,8 +573,8 @@ async fn iban_checks_with_the_bank() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = fake_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
@@ -1081,8 +1081,8 @@ async fn an_undone_line_moves_to_the_day_the_bank_booked_it() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = notify_bridge().await;
     let mut cfg = test_config(url);
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
@@ -1153,8 +1153,8 @@ async fn bank_notifications_between_statements() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = notify_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
@@ -1609,8 +1609,8 @@ async fn statement_ids_are_the_postings() {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return;
     };
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!().run(&db).await.unwrap();
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
     let (bridge_url, fake) = notify_bridge().await;
     let mut cfg = test_config(url.clone());
     cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
