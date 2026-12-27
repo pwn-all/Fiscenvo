@@ -12276,4 +12276,5 @@ export const zh: Record<string, string> = {
   "chk.ct_tp_evidence_missing": "请确认转让定价调减的证据。申报表已包含该项扣除。",
   "ig.until_title": "{name} 的访问权限",
   "ig.until_saved": "结束日期已保存",
+  "bank.booked_on": "银行于 {date} 入账。重置该行即可将其移至该日期。",
 };

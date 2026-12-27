@@ -74,6 +74,8 @@ export type BankTx = {
 	einvoice_reason?: string | null;
 	/** From the bank's notification: its statement has not brought the line yet. */
 	provisional?: boolean;
+	/** The day its statement booked it, while a reconciled line keeps the notified one. */
+	booked_on?: string | null;
 };
 export type BankSplit = { account: string; amount: string; vat?: string | null; note?: string | null };
 export type BankSuggestion = {

@@ -12536,4 +12536,5 @@ export const hi: Record<string, string> = {
   "chk.ct_tp_evidence_missing": "ट्रांसफर प्राइसिंग में कमी के साक्ष्य की पुष्टि करें। रिटर्न में यह कटौती शामिल है।",
   "ig.until_title": "{name} का एक्सेस",
   "ig.until_saved": "अंतिम तिथि सेव हो गई",
+  "bank.booked_on": "बैंक ने इसे {date} को दर्ज किया। लाइन को उस दिन पर ले जाने के लिए उसे रीसेट करें।",
 };

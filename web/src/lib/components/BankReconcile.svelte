@@ -269,6 +269,7 @@
 			<span class="small muted">
 				{date(tx.date)} · {account.name}{#if tx.counterparty}{' · '}{tx.counterparty}{/if}{#if tx.reference}{' · '}<span class="mono">{tx.reference}</span>{/if}
 			</span>
+			{#if tx.booked_on}<span class="small muted">{t('bank.booked_on', { date: date(tx.booked_on) })}</span>{/if}
 		</div>
 		<span class="amount" class:in={incoming}><Amount value={tx.amount} currency={account.currency} signed /></span>
 	</div>
