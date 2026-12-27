@@ -405,6 +405,13 @@ code,
 .btn.block {
 	width: 100%;
 }
+@media (max-width: 639px) {
+	/* A long label wraps instead of leaving the screen. */
+	.btn:not(.icon) {
+		white-space: normal;
+		padding-block: 6px;
+	}
+}
 
 /* The round "open" arrow on cards (↗). It nudges toward where it leads on hover. */
 .go {

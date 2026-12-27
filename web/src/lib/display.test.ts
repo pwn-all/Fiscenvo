@@ -59,6 +59,9 @@ test('Texts take their values; an unknown code is shown as it is, never an empty
 	assert.equal(t('no.such.key' as never), 'no.such.key');
 	assert.deepEqual([tc('emirate', 'DXB'), tc('emirate', 'Mars'), tc('emirate', null)], ['Dubai', 'Mars', '']);
 	assert.deepEqual(bi('p.change'), { en: 'Change', ar: 'الباقي' });
+	// A value that ends with a full stop ("31 дек. 2026 г.") brings the one of its sentence along.
+	const ends = (date: string) => t('fw.period_open', { date }).slice(-10);
+	assert.deepEqual([ends('31 Dec 2026'), ends('31 дек. 2026 г.')], [' Dec 2026.', 'к. 2026 г.']);
 });
 
 /** No-break spaces and isolates as plain text. */
