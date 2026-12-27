@@ -2157,8 +2157,9 @@ fn out(e: &StoredExpense, residual: (Decimal, Decimal), locked: bool, frozen: bo
         o.insert("paid_account".into(), json!(last.and_then(|p| p.account.clone())));
         o.insert("open_balance".into(), json!(e.open_balance()));
         o.insert("retention_held".into(), json!(retention_held(e))); // B151: in retention payable until released
-        let overdue = e.data.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < crate::invoices::today());
-        o.insert("overdue".into(), json!(overdue && e.open_balance() > Decimal::ZERO));
+        let (open, today) = (e.open_balance(), crate::invoices::today());
+        let overdue = open > Decimal::ZERO && e.due_on(open, today).is_some_and(|d| d < today);
+        o.insert("overdue".into(), json!(overdue));
     } else if e.data.category == "supplier_advance" {
         o.insert("open_balance".into(), json!(e.open_balance())); // what is left to apply
     }

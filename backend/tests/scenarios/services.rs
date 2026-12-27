@@ -1090,6 +1090,12 @@ async fn the_dashboard_agrees_with_the_reports() {
     assert_eq!(figures(&dash, &["receivable", "credits", "overdue"]), ["1050", "420", "1050"].map(dec));
     assert_eq!(figures(&dash["aging"], &["current", "days_1_30", "days_31_60"]), ["0", "1050", "0"].map(dec));
     assert_eq!((&dash["overdue_count"], &dash["payable"]["overdue_count"]), (&json!(1), &json!(1)));
+    let list = u.get(&p("invoices")).await;
+    let row = list.as_array().unwrap().iter().find(|i| i["id"] == late.as_str()).unwrap();
+    assert_eq!(
+        (row["payment_status"].as_str(), &row["overdue"], d(&row["due"])),
+        (Some("unpaid"), &json!(true), dec("1050"))
+    );
     let owed = figures(&dash["payable"], &["total", "credits", "overdue", "due_soon"]);
     assert_eq!(owed, ["3675", "210", "1050", "2100"].map(dec));
     let ar = u.get(&p("ledger/reports/aged-receivables")).await;

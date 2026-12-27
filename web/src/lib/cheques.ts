@@ -1,9 +1,10 @@
 import { sumAmounts } from './calc.ts';
 
-/** What the drawee has paid of a cheque collected in parts, every collection added up; nothing for any other. */
-export const collected = (c: Pick<Cheque, 'paid' | 'prior'>) => (c.paid ? sumAmounts([...(c.prior ?? []).map((p) => p.clearing?.amount), c.paid]) : null);
+/** What the drawee has paid of a cheque collected in parts, every collection added up; nothing for any other, nor once it
+ * bounced. */
+export const collected = (c: Pick<Cheque, 'status' | 'paid' | 'prior'>) => (c.paid && c.status !== 'bounced' ? sumAmounts([...(c.prior ?? []).map((p) => p.clearing?.amount), c.paid]) : null);
 
-export function chequeTotals(items: Pick<Cheque, 'amount' | 'paid' | 'prior' | 'currency'>[]) {
+export function chequeTotals(items: Pick<Cheque, 'status' | 'amount' | 'paid' | 'prior' | 'currency'>[]) {
 	const groups = new Map<string, string[]>();
 	for (const c of items) {
 		if (!groups.has(c.currency)) groups.set(c.currency, []);

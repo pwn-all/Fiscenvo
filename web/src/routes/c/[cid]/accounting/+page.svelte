@@ -3,6 +3,7 @@
 	import PayrollLeftOut from '#lib/components/PayrollLeftOut.svelte';
 	// Accounting: reports, journal, chart of accounts, fixed assets and the accounting basis.
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import Leases from '#lib/components/ledger/Leases.svelte';
 	import { get, put } from '#lib/api.ts';
@@ -25,7 +26,10 @@
 	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'leases' | 'close' | 'settings';
 	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'leases', 'close', 'settings'];
 	const cid = $derived(page.params.cid!);
-	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'reports');
+	// The address names the tab: a check of the close opens another one, and leaving unsaved tasks asks first.
+	const named = $derived(page.url.searchParams.get('tab') as Tab);
+	const tab = $derived<Tab>(TABS.includes(named) ? named : 'reports');
+	const show = (x: Tab) => goto(`?tab=${x}`, { replace: true, reset: false });
 	let settings = $state<LedgerSettings | null>(null);
 	let accounts = $state<Account[]>([]);
 	let error = $state('');
@@ -61,7 +65,7 @@
 	<PayrollLeftOut />
 	<div class="tabs" role="tablist">
 		{#each TABS.filter(x=>x!=='leases'||settings?.framework==='ifrs') as x (x)}
-			<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>{t(`lg.tab.${x}`)}</button>
+			<button role="tab" aria-selected={tab === x} onclick={() => show(x)}>{t(`lg.tab.${x}`)}</button>
 		{/each}
 	</div>
 	{#if error}

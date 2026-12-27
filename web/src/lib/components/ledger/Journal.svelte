@@ -208,7 +208,7 @@
 			<Field id="pj-to" label={t('lg.to')} type="date" bind:value={to} />
 		</div>
 		{#if !postings}
-			{#if !error}<div class="skeleton" style="height: 200px"></div>{/if}
+			{#if !error.all}<div class="skeleton" style="height: 200px"></div>{/if}
 		{:else}
 			<ul class="card flush list">
 				{#each shown as p, i (i)}

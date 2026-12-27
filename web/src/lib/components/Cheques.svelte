@@ -400,7 +400,7 @@
 			</div>
 			<dl class="facts">
 				<dt>{t('chq.cheque_date')}</dt><dd>{date(c.cheque_date)}{#if DATED.includes(c.status)}{' · '}{c.stale ? t('chq.stale') : when(c)}{/if}</dd>
-				{#if c.paid}<dt>{t('chq.paid_by_drawee')}</dt><dd>{money(collected(c), c.currency)}</dd>{/if}
+				{#if collected(c)}<dt>{t('chq.paid_by_drawee')}</dt><dd>{money(collected(c), c.currency)}</dd>{/if}
 				{#if c.residual}<dt>{t('chq.residual')}</dt><dd>{money(c.residual, c.currency)}</dd>{/if}
 				{#if c.deposited_on}<dt>{t('chq.deposited_on')}</dt><dd>{date(c.deposited_on)}</dd>{/if}
 				{#if c.cleared}<dt>{t('chq.cleared_on')}</dt><dd>{date(c.cleared.date)} · {c.cleared.line ? t('chq.by_line') : t('chq.by_hand')}</dd>{/if}

@@ -353,6 +353,12 @@ async fn the_dashboard_ages_foreign_documents_and_released_retention() {
     assert_eq!(seen(u).await, ["3.68", "3.68", "3.68", "0"].map(dec));
     u.post(&format!("{held}/retention/release"), json!({ "date": day(0) })).await;
     assert_eq!(seen(u).await, ["3.68", "103.68", "3.68", "100"].map(dec));
+    // The purchase itself and the bills to pay give the same day.
+    let bill = u.get(&held).await;
+    assert_eq!((&bill["overdue"], d(&bill["open_balance"])), (&json!(false), dec("100")), "{bill}");
+    let bills = u.get(&p("payment-batches/bills")).await;
+    let bill = bills.as_array().unwrap().iter().find(|b| held.ends_with(b["id"].as_str().unwrap())).unwrap();
+    assert_eq!((bill["due_date"].as_str(), &bill["overdue"]), (Some(day(0).as_str()), &json!(false)), "{bill}");
 }
 
 #[tokio::test]

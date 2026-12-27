@@ -1062,6 +1062,7 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
                 status = "cleared".into();
             } else {
                 pay_all(st, &mut tx, ctx, &c, date, None, &mut touched).await?;
+                c.data.paid = None; // a part marked cleared by hand went back too
             }
         }
         "partial" => {

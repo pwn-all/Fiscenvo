@@ -59,7 +59,8 @@ currency first.
 Accounting → Reports → Aged receivables / Aged payables, and `GET /ledger/reports/aged-receivables|aged-payables`:
 
 - Retention released is due from its release, not from its invoice's due date
-  ([SALES-ORDERS.md](SALES-ORDERS.md#retention)).
+  ([SALES-ORDERS.md](SALES-ORDERS.md#retention)). A document has one due date: while part of the invoice itself is
+  unpaid, that is the invoice's.
 - **As at any day** (`as_of`): payments, credit applied and write-offs dated after it are ignored.
 - **By due date** (default) or **by document date** (`by=date`), in buckets of one's choice (`buckets=30,60,90`: one to
   six ascending day counts up to 999).

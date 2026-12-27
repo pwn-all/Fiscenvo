@@ -1601,7 +1601,15 @@ impl Stored {
     }
 
     pub fn summary(&self, customer_name: &str, today: Date) -> Value {
-        let t = self.doc.totals();
+        let mut t = self.doc.totals();
+        let ahead = self.doc.payments.iter().filter(|p| v::parse_date(&p.date).is_some_and(|d| d > today));
+        let ahead: Decimal = ahead.map(|p| p.amount).sum();
+        if self.issued() && !ahead.is_zero() {
+            // As the aged reports count it: a payment dated ahead has not come yet.
+            let open = statements::invoice_open(self, today);
+            t.due = (if self.kind == "credit_note" { -open } else { open }).max(round2(Decimal::ZERO));
+            t.paid -= ahead;
+        }
         // When what it still asks for fell due, as in statements; the document keeps its own due date.
         let due = self.doc.due_on(t.due, today).map(|d| d.to_string());
         json!({

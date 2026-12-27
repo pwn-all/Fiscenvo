@@ -1279,4 +1279,12 @@ async fn issued_cheques_by_schedule_and_partly_paid() {
     u.post(&p(&format!("cheques/{}/clear", ids[1])), json!({ "date": "2026-08-02" })).await;
     let t = check_books(u, &base, "2026-08-31", "issued cheques partly paid", Expect::default()).await;
     assert_eq!((t.get("2060"), t.get("2000"), t.get("1010")), (dec("0"), dec("-325"), dec("-725")));
+    // The bank sends the first back after all: nothing of it was collected, all of it is owed again.
+    let back = json!({ "date": "2026-09-01", "reason": "Signature differs" });
+    let back = u.post(&p(&format!("cheques/{}/bounce", ids[0])), back).await;
+    assert_eq!(
+        (back["status"].as_str(), &back["paid"], &back["residual"]),
+        (Some("bounced"), &Value::Null, &Value::Null)
+    );
+    assert_eq!(open(u.get(&p(&format!("expenses/{bill}"))).await), "525.00");
 }
