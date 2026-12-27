@@ -709,7 +709,8 @@ goods without an HS code, which e-invoices need.
 **Natural persons.** If you are neither VAT registered nor required to register, enter the first eligible
 day under the Revenue option after confirming MD 269/2026 is in force. Enter the first day VAT registration
 is required or effective as soon as you know it. The exclusion ends that day even if a TRN is pending.
-Companies, including one-person LLCs, cannot claim this exclusion.
+Companies, including one-person LLCs, cannot claim this exclusion. If you also enter a voluntary start date, your
+sales from that day are sent as e-invoices, without penalties.
 
 Providers commit to 100 free exchanges and reports per customer per year from signing. Check the MoF
 provider list at renewal. Accreditation lasts two years (MD 168/2026 Arts. 9 and 13).
@@ -811,7 +812,8 @@ customs value (up to AED 1,000) and clearance date (through 30 June 2027), even 
 Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
-and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of
+and does not send them. The customer gets the PDF without an XML file. You can still choose **Send voluntarily** on the
+invoice; if your TIN was missing when you issued it, enter it in the company profile first. If your company is a member of
 a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
 your TIN comes from it, not from the group's TRN. Until the group is set up under **Consolidation**, a sale to a
 customer with the group's TRN is then issued out of scope as a sale inside the group. Resolve mismatched
@@ -1677,7 +1679,8 @@ its settings. A new account or folder starts at its oldest message.
 
 ### 5.6 Incoming e-invoices
 
-Check the supplier's order reference before booking. A conflicting order is left unselected and extra freight
+Check the supplier's order reference before booking. When it names none of your orders, choose one of that
+supplier's open orders or book without an order. Freight that is on the order is matched to its line; extra freight
 can place a bill on hold. Check blocked costs in the preview, including their share of discounts.
 An earlier provider receipt governs an unbooked copy. After booking, review the VAT period if an earlier
 receipt is flagged. Buyer-issued credits apply to the referenced sales in order. Ask the buyer to correct

@@ -291,6 +291,10 @@ impl CustomerData {
 
     // Reporting addresses are transaction-specific, never participant identifiers.
     pub(crate) fn discard_predefined(&mut self) {
+        if crate::pint_ae::legacy_not_onboarded(self) {
+            self.einvoicing_status = Some("not_onboarded".into());
+            self.einvoicing_from = None;
+        }
         if self.peppol_endpoint.as_deref().is_some_and(crate::pint_ae::predefined) {
             self.peppol_endpoint = None;
         }

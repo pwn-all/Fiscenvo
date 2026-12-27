@@ -93,13 +93,15 @@ the order is billed (turned into a purchase).
     lines are regrouped, because they no longer say what each receipt cost.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name) and currency. An explicit order number
-  (IBT-013) takes precedence. A conflicting reference prevents a suggestion. Otherwise an invoice
-  with no named order matches a net amount within
+  (IBT-013, however its case, spaces and punctuation are written) takes precedence. A reference that names none of your
+  orders suggests none, and you can choose one of the supplier's open orders. An invoice with no reference (or `NA`)
+  matches a net amount within
   1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when
   nothing was received). The e-invoice's lines are matched to the order's: by the order line they name
   (`OrderLineReference/LineID`, BT-132, numbered from 1 as on the order), else the order line of the same item, else
   the same description, else the same position when both have as many lines; a line on no order line is a difference
-  (`unordered`), as is a positive header charge. A line is one of your items when its GTIN (BT-157, `StandardItemIdentification`, scheme 0160) is that
+  (`unordered`), as is a positive header charge, unless exactly one unbilled order line has its description and
+  amount. A line is one of your items when its GTIN (BT-157, `StandardItemIdentification`, scheme 0160) is that
   item's barcode, else when the seller's item identifier (BT-155, `SellersItemIdentification`) is its SKU (case aside),
   and only one item matches; the e-invoice's detail names it under the line (`line_items`). The purchase is the
   e-invoice as the supplier issued it.
@@ -259,7 +261,8 @@ An order the supplier answered in its portal carries `supplier_ack: { decision: 
 note }` (summaries: `supplier_ack: decision`), written in by the next member request.
 
 `POST /api/companies/:cid/inbound/:id/convert` accepts `purchase_order_id`. `GET /inbound/:id` returns a
-suggested `purchase_order` (`{ id, number, total, status }`) for invoices that are ready to convert.
+suggested `purchase_order` (`{ id, number, total, status }`) for invoices that are ready to convert, and
+`order_choices` (the same fields) when the supplier's reference names none of your orders.
 
 ## Lines
 

@@ -179,7 +179,8 @@ the buyer's lines, discounts and charges, dates, rate and number (scoped to the 
 against the buyer's totals, and marks the received document converted (`invoice_id`) in one commit. Details,
 refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). A document in another
 currency that states no rate (no `TaxExchangeRate` and no VAT in AED to derive it from) takes the `exchange_rate`
-given (*Book as a sale* then asks for it). Stated AED tax and gross must agree with the rate to the fils.
+given (*Book as a sale* then asks for it). Stated AED tax and gross must agree with the rate to the fils. The gross
+may also be the sum of the net and the tax, each rounded to AED (USD 10.03 + 0.50 at 3.6725: 36.84 + 1.84 = 38.68, not 38.67).
   For PINT AE with a rate, both are required (`409 totals_differ`). A credit naming several sales links
   the buyer's numbers in order, and applies the credit against the outstanding balances in that order.
   An unresolved additional reference blocks booking. A linked credit in the same currency must use the sale's original
@@ -191,10 +192,13 @@ e-invoices.
 ## Matching purchase orders
 
 A supplier invoice's `OrderReference/ID` (IBT-013, `parsed.order_reference`) selects an open order with the
-same supplier and currency. An unmatched reference or conflict with the portal order leaves the suggestion
-empty. Conversion refuses a conflicting order ID. Only invoices without a named order use the nearest amount.
-A positive document charge such as freight is checked as an unordered amount, even when every goods line
-matches. See [Purchasing](PURCHASING.md).
+same supplier and currency. Letter case, spaces and punctuation do not matter (`po 00007` is `PO-00007`), and `NA`
+is no reference. A reference that names one of your orders decides: conversion refuses any other order, and the
+suggestion is empty when that order cannot be billed. A reference that names none of your orders suggests nothing
+(unless the supplier chose the order in its portal). The detail then lists the supplier's open orders
+(`order_choices`), and one can be chosen on purpose. Only invoices without a reference use the nearest amount.
+A positive document charge such as freight bills the one unbilled order line with the same description and exactly
+the same outstanding amount. Any other is an unordered amount. See [Purchasing](PURCHASING.md).
 
 ## The sealed company inbox
 
@@ -235,4 +239,6 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 
 Assistant and MCP tools:
 - `list_inbound_invoices` (read, all members);
-- `import_inbound_invoice` (write, accountant+; by id or supplier invoice number).
+- `import_inbound_invoice` (write, accountant+; by id or supplier invoice number). It bills the order the invoice
+  names or the supplier chose in its portal (`purchase_order`: its number). `purchase_order_not_matched: true` says that
+  order could not be matched and the invoice was booked without one.

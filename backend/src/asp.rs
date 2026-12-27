@@ -274,10 +274,13 @@ pub async fn status(
             let res = req.send().await.map_err(offline)?;
             let code = res.status();
             let body = crate::json_capped(res, 1024 * 1024).await;
-            if body.get("id").is_some_and(|id| id.as_str().map(str::trim) != Some(asp_ref))
-                || body
-                    .get("uuid")
-                    .is_some_and(|id| uuid.is_none() || id.as_str().and_then(|v| v.trim().parse().ok()) != uuid)
+            // A bridge may omit either identifier or serialize it as null/blank.
+            let malformed = |v: &Value| !v.is_null() && !v.is_string();
+            if code.is_success()
+                && (malformed(&body["id"])
+                    || malformed(&body["uuid"])
+                    || nonblank(&body["id"]).is_some_and(|id| id != asp_ref)
+                    || nonblank(&body["uuid"]).is_some_and(|u| uuid.is_none() || u.parse().ok() != uuid))
             {
                 return Err(asp_error("The provider returned a different document or version"));
             }
@@ -360,26 +363,39 @@ async fn bridge_incoming(
         if let Some(key) = &s.api_key {
             req = req.bearer_auth(key);
         }
-        let res = req.send().await.map_err(offline)?;
-        let code = res.status();
-        let body = crate::json_capped(res, INBOX_BYTES).await;
-        let Some(docs) = body["documents"].as_array().filter(|_| code.is_success()) else {
-            return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
-        };
-        for d in docs {
-            // Acknowledging the page lets the bridge discard every record on it.
-            let id = reference(&d["id"]).ok_or_else(|| asp_error("Invalid inbox document reference"))?;
-            let xml = d["xml"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| asp_error("Missing inbox document XML"))?;
-            if !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
-                let xml = Some(xml.to_string()).filter(|x| x.len() <= INBOX_XML_MAX);
-                out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
+        // Only a completely readable page may advance the cursor. Preserve earlier
+        // deliveries even when a later request fails or one sibling has no XML yet.
+        let start = out.len();
+        let page: AppResult<_> = async {
+            let res = req.send().await.map_err(offline)?;
+            let code = res.status();
+            let body = crate::json_capped(res, INBOX_BYTES).await;
+            let Some(docs) = body["documents"].as_array().filter(|_| code.is_success()) else {
+                return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
+            };
+            for d in docs {
+                let id = reference(&d["id"]).ok_or_else(|| asp_error("Invalid inbox document reference"))?;
+                let xml = d["xml"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| asp_error("Missing inbox document XML"))?;
+                if !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
+                    let xml = Some(xml.to_string()).filter(|x| x.len() <= INBOX_XML_MAX);
+                    out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
+                }
             }
+            Ok((docs.is_empty(), reference(&body["next"]).map(str::to_string)))
         }
-        let next = reference(&body["next"]).map(str::to_string);
-        if docs.is_empty() || next.is_none() || next == cursor || full(&out) {
+        .await;
+        let (empty, next) = match page {
+            Ok(page) => page,
+            Err(e) if start == 0 => return Err(e),
+            Err(_) => {
+                out.truncate(start);
+                return Ok((out, cursor));
+            }
+        };
+        if empty || next.is_none() || next == cursor || full(&out) {
             return Ok((out, next.or(cursor)));
         }
         cursor = next;

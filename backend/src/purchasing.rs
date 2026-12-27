@@ -451,6 +451,38 @@ impl PoDoc {
         }
     }
 
+    /// A header charge gives no quantity. Only one unused line with exactly this
+    /// outstanding value and description can identify it. Receipt checks still apply.
+    pub(crate) fn match_charge(
+        &self,
+        bill: &[BilledLine],
+        reason: Option<&str>,
+        net: Decimal,
+        position: usize,
+    ) -> Option<BilledLine> {
+        let name = v::fold(reason?);
+        if name.is_empty() {
+            return None;
+        }
+        let mut candidates = self.input.lines.iter().enumerate().filter(|(i, l)| {
+            l.quantity > l.billed
+                && l.net(l.quantity - l.billed) == net
+                && v::fold(&l.description) == name
+                && !bill.iter().any(|b| b.line == *i)
+        });
+        let (line, l) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(BilledLine {
+            line,
+            purchase_line: Some(position),
+            quantity: l.quantity - l.billed,
+            unit_price: l.unit_price,
+            net,
+        })
+    }
+
     /// What the next bill covers when it names no lines: what arrived and is not billed yet; when nothing arrived at
     /// all, what was ordered and is not billed yet.
     fn billable(&self) -> Vec<BilledLine> {
@@ -1801,33 +1833,64 @@ async fn close(
     Ok(Json(with_holds(&st, &ctx, &po).await?))
 }
 
-/// IBT-013 identifies the order before any comparison of amounts.
-pub(crate) fn matches_invoice(po: &Po, invoice: &crate::inbound::Parsed) -> bool {
+// Our numbers are PO-{seq:05}. Ignore formatting, keeping foreign references distinct from missing ones.
+pub(crate) fn order_reference(invoice: &crate::inbound::Parsed) -> Option<String> {
+    let n: String = v::fold(invoice.order_reference.as_deref()?).chars().filter(|c| c.is_alphanumeric()).collect();
+    if n.is_empty() || n == "na" {
+        return None;
+    }
+    Some(n.strip_prefix("po").map_or(n.clone(), |digits| format!("PO-{digits}")))
+}
+
+fn matches_invoice(po: &Po, invoice: &crate::inbound::Parsed) -> bool {
     let supplier = &po.doc.input.supplier;
     let same = match (&invoice.supplier.trn, &supplier.trn) {
         (Some(a), Some(b)) => a == b,
         _ => supplier.name.trim().eq_ignore_ascii_case(invoice.supplier.name.trim()),
     };
-    same && po.doc.input.currency == invoice.currency
-        && allowed(&po.status, "bill")
-        && invoice.order_reference.as_ref().is_none_or(|n| n == &po.number)
+    same && po.doc.input.currency == invoice.currency && allowed(&po.status, "bill")
 }
 
-/// Without a reference suggest the nearest billable net within 1% (at least 1.00).
-pub async fn match_for(st: &AppState, ctx: &CompanyCtx, invoice: &crate::inbound::Parsed) -> AppResult<Option<Value>> {
+/// A named order (including a closed one) prevents substituting another. With a foreign
+/// reference offer deliberate choices only, unless the supplier already chose in the portal.
+pub(crate) async fn match_for(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    invoice: &crate::inbound::Parsed,
+    selected: Option<Uuid>,
+) -> AppResult<(Option<Po>, Vec<Po>)> {
+    let reference = order_reference(invoice);
+    let named: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM purchase_orders WHERE company_id = $1 AND number = $2")
+            .bind(ctx.id)
+            .bind(&reference)
+            .fetch_optional(&st.db)
+            .await?;
+    if named.is_some() && selected.is_some() && named != selected {
+        return Ok((None, vec![]));
+    }
+    if let Some(id) = named.or(selected) {
+        return match load(st, ctx, id).await {
+            Ok(po) => Ok((matches_invoice(&po, invoice).then_some(po), vec![])),
+            // The order the supplier chose was cancelled and deleted since.
+            Err(AppError::Api { code: "not_found", .. }) => Ok((None, vec![])),
+            Err(e) => Err(e),
+        };
+    }
+    let candidates = load_all(st, ctx).await?.into_iter().filter(|p| matches_invoice(p, invoice));
+    if reference.is_some() {
+        return Ok((None, candidates.collect()));
+    }
     let net = invoice.tax_exclusive;
     let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
-    let best = load_all(st, ctx)
-        .await?
-        .into_iter()
-        .filter(|p| matches_invoice(p, invoice))
+    let best = candidates
         .filter_map(|p| {
             let target: Decimal = p.doc.billable().iter().map(|b| b.net).sum();
             let gap = (target - net).abs();
-            (invoice.order_reference.is_some() || gap <= tolerance).then_some((gap, p))
+            (gap <= tolerance).then_some((gap, p))
         })
         .min_by_key(|(gap, _)| *gap);
-    Ok(best.map(|(_, p)| json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status })))
+    Ok((best.map(|(_, p)| p), vec![]))
 }
 
 /// A supplier invoice line as `map_lines` reads it: the order line it names (BT-132), the company's item it is

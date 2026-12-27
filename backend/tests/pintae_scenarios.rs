@@ -1588,6 +1588,23 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("totals_differ")));
     assert_eq!(ceo.ok("GET", &url, None).await["status"], "ready");
 
+    // 10.03 × 3.6725 = 36.835175, 0.50 × 3.6725 = 1.83625.
+    // 36.84 + 1.84 = 38.68, though 10.53 × 3.6725 rounds to 38.67.
+    let split = stated
+        .replace("SB-USD", "SB-SPLIT")
+        .replace(">12000.00<", ">10.03<")
+        .replace(">12000<", ">10.03<")
+        .replace(">12600.00<", ">10.53<")
+        .replace(">600.00<", ">0.50<")
+        .replace(">2160<", ">1.84<")
+        .replace(">45360<", ">38.68<");
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":split}))).await;
+    let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let done = ceo.ok("POST", &url, Some(json!({"allow_duplicate":true}))).await;
+    let sale = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(num(&sale["totals"]["tax_inclusive"]), dec("10.53"));
+    assert_eq!(num(&sale["totals"]["tax_total_aed"]), dec("1.84"));
+
     // One 3,150 credit clears the first 2,100 and half the second.
     let mut booked = Vec::new();
     for number in ["SB-A", "SB-B"] {

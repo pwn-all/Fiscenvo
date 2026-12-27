@@ -622,7 +622,7 @@
 				{:else if inv.status === 'issued'}
 					<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 					<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
-					{#if !inv.b2c}<button class="btn" onclick={() => xml()} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
+					{#if !inv.b2c && !excluded}<button class="btn" onclick={() => xml()} disabled={!!busy}><Icon name="download" size={18} />{t('view.xml')}</button>{/if}
 					{#if canWrite()}
 						{#if inv.kind === 'invoice'}
 							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('view.credit_note')}</button>
@@ -828,6 +828,7 @@
 						<SendShare
 							{cid}
 							kind="invoice"
+							hasXml={!inv.b2c && !excluded}
 							id={inv.id}
 							number={inv.number ?? ''}
 							customerEmail={inv.customer?.email ?? null}

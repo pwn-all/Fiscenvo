@@ -792,11 +792,12 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
             get(move |Path(id): Path<String>| {
                 let b = b2.clone();
                 async move {
-                    let mut v = json!({ "id": id, "status": "accepted" });
+                    let mut v = json!({ "id": id, "status": "accepted", "uuid":null });
                     if let Some(uuid) = b.lock().unwrap().holds.clone() {
                         v["uuid"] = json!(uuid);
                     }
                     if b.lock().unwrap().report {
+                        v["id"] = Value::Null;
                         v["exchange_status"] = json!("accepted");
                         v["reporting_status"] = json!("reported");
                         v["reporting_reference"] = json!("FTA-9");

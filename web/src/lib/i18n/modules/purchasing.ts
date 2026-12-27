@@ -3,6 +3,8 @@ export const en = {
 	'nav.purchase_orders': 'Purchase orders',
 	'nav.approvals': 'Approvals',
 
+	'po.choose_order': 'Select an open order for this supplier',
+	'po.without_order': 'Book without an order',
 	'po.unmatched': 'No matching open purchase order for {number}. Check the reference before booking.',
 	'po.title': 'Purchase orders',
 	'po.intro': 'Order from suppliers, receive goods into stock and turn the order into a purchase when the bill arrives.',
@@ -129,6 +131,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'nav.purchase_orders': 'أوامر الشراء',
 	'nav.approvals': 'الموافقات',
 
+	'po.choose_order': 'اختر أمر شراء مفتوحًا لهذا المورّد',
+	'po.without_order': 'تسجيل دون أمر شراء',
 	'po.unmatched': 'لا يوجد أمر شراء مفتوح مطابق للمرجع {number}. تحقّق من المرجع قبل التسجيل.',
 	'po.title': 'أوامر الشراء',
 	'po.intro': 'اطلب من الموردين، واستلم البضائع إلى المخزون، وحوّل الأمر إلى مشتريات عند وصول الفاتورة.',

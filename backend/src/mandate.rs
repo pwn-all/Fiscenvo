@@ -588,7 +588,12 @@ pub async fn on_issue(
             None
         }
         (None, None) if p.non_taxable(on) && !s.doc.b2c && s.kind != "self_billed" && !s.doc.input.agent() => {
-            Some("non_taxable_individual".into())
+            if day(&p.voluntary_from).is_some_and(|from| on >= from) {
+                s.doc.einvoice_voluntary = true;
+                None
+            } else {
+                Some("non_taxable_individual".into())
+            }
         }
         (None, None) => found_exclusion(s, customer, on).map(str::to_string),
     };
@@ -599,7 +604,47 @@ pub async fn on_issue(
 pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     let p = saved_profile(st, ctx).await?;
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let relaxed = matches!(s.doc.excluded(), Some("non_taxable_individual" | "board_duties"));
     s.doc.einvoice_voluntary = true;
+    // Complete missing electronic identifiers only before the very first transmission.
+    // Keep the issued VAT identities, group treatment, addresses and payment details.
+    if relaxed && s.doc.einvoice.status == "not_sent" && s.doc.einvoice.attempts.is_empty() {
+        if let Some(seller) = s.doc.seller.as_mut()
+            && seller.tin.is_none()
+        {
+            seller.tin = ctx.profile(&st.db).await?.tin;
+        }
+        if pint_ae::check(&s.doc).is_err()
+            && let Some(customer) = s.doc.customer.as_mut()
+        {
+            let mut current = crate::customers::load(&st.db, ctx, customer.id)
+                .await
+                .map_err(|_| AppError::field("customer_id", "invalid"))?
+                .data;
+            current.discard_predefined();
+            let buyer = &mut customer.data;
+            if buyer.tin.is_none() {
+                buyer.tin = current.tin;
+            }
+            if buyer.foreign_tax_id.is_none() {
+                buyer.foreign_tax_id = current.foreign_tax_id;
+            }
+            if buyer.legal_id.is_none() || (buyer.legal_id == current.legal_id && buyer.legal_id_type.is_none()) {
+                buyer.legal_id = current.legal_id;
+                buyer.legal_id_type = current.legal_id_type;
+                buyer.legal_id_authority = current.legal_id_authority;
+                buyer.passport_country = current.passport_country;
+            }
+            if buyer.legal_name.is_none() {
+                buyer.legal_name = current.legal_name;
+            }
+            if buyer.peppol_endpoint.is_none() && buyer.einvoicing_status.is_none() {
+                buyer.peppol_endpoint = current.peppol_endpoint;
+                buyer.einvoicing_status = current.einvoicing_status;
+                buyer.einvoicing_from = current.einvoicing_from;
+            }
+        }
+    }
     pint_ae::check(&s.doc)?;
     set_deadline(st, ctx, s, &p, on).await
 }
@@ -657,6 +702,9 @@ async fn check_exclusion(
             }
             let Some(seller) = s.doc.seller.as_ref() else { return field("invalid") };
             if reason == "import_agent" {
+                if !seller.vat_registered {
+                    return field("invalid");
+                }
                 let cleared =
                     day(&input.customs_cleared_on).ok_or_else(|| AppError::field("customs_cleared_on", "required"))?;
                 if cleared > date!(2027 - 06 - 30) {
