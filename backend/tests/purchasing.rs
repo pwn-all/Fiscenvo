@@ -1335,8 +1335,10 @@ async fn nobody_who_left_is_written_to() {
         .await
         .unwrap();
     for path in &submitted {
-        let seen = ceo.ok("GET", &format!("{base}/{path}"), None).await["updated_at"].clone();
-        let no = json!({ "comment": "Customer is insolvent", "updated_at": seen });
+        let mut no = json!({ "comment": "Customer is insolvent" });
+        if path.starts_with("claims/") {
+            no["updated_at"] = ceo.ok("GET", &format!("{base}/{path}"), None).await["updated_at"].clone();
+        }
         ceo.ok("POST", &format!("{base}/{path}/reject"), Some(no)).await;
     }
     assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["files"]["reminded"], 1);

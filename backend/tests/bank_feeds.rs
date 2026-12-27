@@ -1121,7 +1121,8 @@ async fn an_undone_line_moves_to_the_day_the_bank_booked_it() {
     }
     let sign = json!({ "date": "2026-10-31", "statement_balance": "10000" });
     let signed = b.ok("POST", &format!("{base}/bank/accounts/{acc}/reconciliations"), Some(sign)).await;
-    assert_eq!((signed["status"].as_str(), signed["difference"].as_str()), (Some("locked"), Some("0.00")), "{signed}");
+    let left: rust_decimal::Decimal = signed["difference"].as_str().unwrap().parse().unwrap();
+    assert_eq!((signed["status"].as_str(), left.is_zero()), (Some("locked"), true), "{signed}");
 }
 
 #[tokio::test]

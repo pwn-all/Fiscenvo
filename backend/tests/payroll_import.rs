@@ -217,9 +217,9 @@ async fn payroll_register_import() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// An imported register books the gratuity provision a run made here would (Executive Regulation Art. 30): Lina works
-/// 24 of 48 hours (basic 6,000, joined 1 January 2024), so November 2026 holds half the full-time 12,254.79: 6,127.40;
-/// Ravi's temporary contract of six months earns none.
+/// An imported register books the gratuity provision a run made here would (Executive Regulation Art. 30): Lina is paid
+/// 6,000 for 24 of 48 hours since 1 January 2024. November 2026 holds 6,000 / 30 x 21 x 1,065 / 365 = 12,254.79, half of
+/// what 12,000 for the whole week would earn; Ravi's temporary contract of six months earns none.
 #[tokio::test]
 async fn an_imported_register_provides_for_part_time_and_temporary_staff() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -269,7 +269,7 @@ async fn an_imported_register_provides_for_part_time_and_temporary_staff() {
     let tb = ceo
         .ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30&to=2026-11-30&basis=accrual"), None)
         .await;
-    assert_eq!(account(&tb, "2300").1, "6127.40", "{tb}");
+    assert_eq!(account(&tb, "2300").1, "12254.79", "{tb}");
 }
 
 /// The register paid 6,000 for a month with 15 unpaid days of 30; the contract is 12,000. Ten days of leave encashed on
