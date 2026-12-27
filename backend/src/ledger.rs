@@ -653,6 +653,8 @@ pub(crate) fn with_role_accounts(mut e: StoredExpense, custom: &[CustomAccount])
 /// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
 pub(crate) fn kind_by_code(code: &str) -> AccountType {
     match code.as_bytes().first() {
+        // The group's balancing line is no cost, or an entry that eliminates one would add tax adjustments of its own.
+        _ if code == crate::consolidation::DIFFERENCES => AccountType::Asset,
         Some(b'1') => AccountType::Asset,
         Some(b'2') => AccountType::Liability,
         Some(b'3') => AccountType::Equity,
