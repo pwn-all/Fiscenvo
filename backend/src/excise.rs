@@ -334,7 +334,8 @@ pub fn tax(item: &ExciseItem, date: Date, quantity: Decimal, half_up: bool) -> (
 /// What a stock movement of excise goods is for excise. Receipts: an import or production (else a
 /// purchase of duty-paid goods). Negative adjustments: `input` (used to make other excise goods),
 /// `consumed` (used up inside a designated zone), `lost` (a shortage the FTA did not excuse) and
-/// `destroyed` (destroyed with the FTA's approval, a notified or natural shortage).
+/// `destroyed` (destroyed with the FTA's approval, a notified shortage, or a natural one within a valid laboratory report and
+/// declared: docs/EXCISE.md "Natural shortage").
 pub const RECEIPT_EVENTS: [&str; 2] = ["import", "production"];
 pub const ADJUSTMENT_EVENTS: [&str; 4] = ["input", "consumed", "lost", "destroyed"];
 

@@ -803,8 +803,8 @@ impl Book {
         let typed: u32 = runs.map(|(month, days, brought)| days.saturating_sub(known(*month).max(*brought))).sum();
         let unpaid = (unpaid + absent) as u32 + typed;
         // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
-        let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.payroll.full_time);
-        let accrued = calc::annual_accrued(joining, until, unpaid, ratio);
+        let a_year = calc::annual_days(e.data.hours_per_week, self.payroll.full_time);
+        let accrued = calc::annual_accrued(joining, until, unpaid, a_year);
         // Days paid in cash instead (Executive Regulation Art. 19(1)), by approved payroll runs.
         let payouts = self.payroll.encashed.get(&e.id).into_iter().flatten();
         let encashed: Decimal = payouts.clone().map(|(_, days)| days).sum();
@@ -828,7 +828,7 @@ impl Book {
         let available = round2(accrued + person.annual_adjustment - taken - encashed);
         let settlement = available + Decimal::from(ahead);
         // What is earned in the first six months cannot be taken yet, but is owed all the same.
-        let earned = calc::annual_earned(joining, until, unpaid, ratio);
+        let earned = calc::annual_earned(joining, until, unpaid, a_year);
         let annual = AnnualBalance { available, settlement, unused: settlement + later + earned - accrued };
         let report = json!({
             "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,

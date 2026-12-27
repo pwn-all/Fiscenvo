@@ -559,24 +559,21 @@ impl Default for Rates {
     }
 }
 
-/// The hourly wage: the monthly wage over 30 days (Decree-Law Art. 67: a month is 30 days), over the normal
-/// hours of the schedule's working day. The law has no formula; basic ÷ 30 ÷ 8 is common practice.
-pub fn hourly(monthly: Decimal, daily_normal: u32) -> Decimal {
-    monthly / Decimal::from(30) / (Decimal::from(daily_normal.max(1)) / Decimal::from(60))
-}
-
-/// Overtime pay for a period's minutes. Overtime-exempt employees get none.
+/// Overtime pay for a period's minutes. Overtime-exempt employees get none. The hourly wage is the monthly wage over 30
+/// days (Decree-Law Art. 67: a month is 30 days), over the normal hours of the schedule's working day. The law has no
+/// formula; basic ÷ 30 ÷ 8 is common practice.
 pub fn overtime_pay(t: &Totals, rates: &Rates, basic: Decimal, fixed: Decimal, exempt: bool) -> Decimal {
     if exempt {
         return round2(Decimal::ZERO);
     }
-    let wage = hourly(if rates.basis == "fixed" { fixed } else { basic }, t.daily_normal);
-    let h = |m: u32| Decimal::from(m) / Decimal::from(60);
-    let mut pay = h(t.overtime) * rates.overtime + h(t.night) * rates.night;
+    let wage = if rates.basis == "fixed" { fixed } else { basic };
+    let of = |minutes: u32, rate: Decimal| Decimal::from(minutes) * rate;
+    let mut minutes = of(t.overtime, rates.overtime) + of(t.night, rates.night);
     if rates.pay_rest_days {
-        pay += h(t.rest_day) * rates.rest_day + h(t.holiday) * rates.holiday;
+        minutes += of(t.rest_day, rates.rest_day) + of(t.holiday, rates.holiday);
     }
-    round2(wage * pay)
+    // Divided once, last: thirds of an hour's wage cut off before that can lose a fils.
+    round2(wage * minutes / Decimal::from(30 * u64::from(t.daily_normal.max(1))))
 }
 
 // ---------------------------------------------------------------------------
@@ -599,9 +596,9 @@ fn months_between(from: Date, to: Date) -> i32 {
 
 /// Annual leave accrued from `joining` to `as_of` (Decree-Law Art. 29(1)): nothing in the first six months,
 /// then what was earned since joining (`annual_earned`).
-pub fn annual_accrued(joining: Date, as_of: Date, unpaid_days: u32, ratio: Option<Decimal>) -> Decimal {
+pub fn annual_accrued(joining: Date, as_of: Date, unpaid_days: u32, year: Decimal) -> Decimal {
     let (months, _) = leave_service(joining, as_of, unpaid_days);
-    if months < 6 { Decimal::ZERO } else { annual_earned(joining, as_of, unpaid_days, ratio) }
+    if months < 6 { Decimal::ZERO } else { annual_earned(joining, as_of, unpaid_days, year) }
 }
 
 /// Completed months and days from `joining` to `as_of`, less the unpaid days.
@@ -614,23 +611,25 @@ fn leave_service(joining: Date, as_of: Date, unpaid_days: u32) -> (i32, i64) {
 }
 
 /// Annual leave earned from `joining` to `as_of`: two days for each month of service in the first year (Decree-Law
-/// Art. 29(1)(b)), then 30 days a year, the last part-year pro rata. The days of the first six months are owed before
+/// Art. 29(1)(b)), then 30 days a year, the last part-year pro rata. A year of service is 365 days, as for the gratuity
+/// (`payroll::gratuity`), also when they include 29 February. The days of the first six months are owed before
 /// they can be taken, which the provision counts (IAS 19.13(a), 19.15). Unpaid leave is not service (Art. 33(2)); unpaid absence is treated alike (as Art. 51(4) does for the
-/// gratuity: the law has no express rule for leave). `ratio`: a part-time worker's hours as a share of full time
-/// (`payroll::provisions::ratio`), whose leave is that share of the full-time days (`part_time_days`).
-pub fn annual_earned(joining: Date, as_of: Date, unpaid_days: u32, ratio: Option<Decimal>) -> Decimal {
+/// gratuity: the law has no express rule for leave). `year`: the days a full year earns (`annual_days`).
+pub fn annual_earned(joining: Date, as_of: Date, unpaid_days: u32, year: Decimal) -> Decimal {
     let (months, days) = leave_service(joining, as_of, unpaid_days);
-    let share = ratio.map_or(Decimal::ONE, |r| part_time_days(r) / Decimal::from(30));
-    if months < 12 {
-        return round2(Decimal::from(2 * months) * share);
+    if days < 365 {
+        return round2(Decimal::from(2 * months) * year / Decimal::from(30));
     }
-    round2(Decimal::from(30) * share * Decimal::from(days) / Decimal::from(365))
+    round2(year * Decimal::from(days) / Decimal::from(365))
 }
 
-/// A part-time worker's annual leave days: the full-time 30 days times their hours' share, part of a day counted as a
-/// day, never below five (Executive Regulation, Cabinet Resolution No. 1 of 2022, Art. 18).
-pub fn part_time_days(ratio: Decimal) -> Decimal {
-    (Decimal::from(30) * ratio).ceil().max(Decimal::from(5)).min(Decimal::from(30))
+/// The annual leave days of a year: 30, and for a part-time worker of `hours` a week those times their share of the
+/// `full_time` week, part of a day counted as a day, never below five (Executive Regulation, Cabinet Resolution No. 1 of
+/// 2022, Art. 18). The hours are multiplied before they are divided: a rounded share would make a day of nothing.
+// shortcut: leave taken in part days still uses whole days of the balance; count its hours once half days are kept.
+pub fn annual_days(hours: Option<Decimal>, full_time: Decimal) -> Decimal {
+    let full = Decimal::from(30);
+    hours.map_or(full, |h| (full * h / full_time).ceil().max(Decimal::from(5)).min(full))
 }
 
 /// The service year (from the joining anniversary) a date falls in, from 0.
@@ -870,9 +869,10 @@ mod tests {
             daily_normal: 480,
             ..Default::default()
         };
-        assert_eq!(hourly(d("6000"), 480), d("25"));
         assert_eq!(overtime_pay(&t(120, 0, 0, 0), &r, d("6000"), d("9000"), false), d("62.50"));
         assert_eq!(overtime_pay(&t(0, 120, 0, 0), &r, d("6000"), d("9000"), false), d("75.00"));
+        // 4,150 / 240 × 2 × 1.5 is 51.875: half a fils goes up.
+        assert_eq!(overtime_pay(&t(0, 120, 0, 0), &r, d("4150"), d("9000"), false), d("51.88"));
         assert_eq!(overtime_pay(&t(0, 0, 480, 0), &r, d("6000"), d("9000"), false), d("300.00"));
         assert_eq!(overtime_pay(&t(0, 0, 0, 480), &r, d("6000"), d("9000"), false), d("300.00"));
         assert_eq!(overtime_pay(&t(120, 0, 0, 0), &r, d("6000"), d("9000"), true), d("0.00"), "exempt");
@@ -884,25 +884,26 @@ mod tests {
 
     #[test]
     fn annual_leave_accrues_per_article_29() {
+        let full = d("30");
         let join = date!(2026 - 01 - 15);
-        assert_eq!(annual_accrued(join, date!(2026 - 07 - 13), 0, None), d("0"), "under six months");
-        assert_eq!(annual_accrued(join, date!(2026 - 07 - 14), 0, None), d("12"), "six months: 2 days a month");
-        assert_eq!(annual_accrued(join, date!(2026 - 12 - 31), 0, None), d("22"));
-        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, None), d("30.00"), "a full year");
-        assert_eq!(annual_accrued(join, date!(2028 - 01 - 14), 0, None), d("60.00"), "two years");
+        assert_eq!(annual_accrued(join, date!(2026 - 07 - 13), 0, full), d("0"), "under six months");
+        assert_eq!(annual_accrued(join, date!(2026 - 07 - 14), 0, full), d("12"), "six months: 2 days a month");
+        assert_eq!(annual_accrued(join, date!(2026 - 12 - 31), 0, full), d("22"));
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, full), d("30.00"), "a full year");
+        assert_eq!(annual_accrued(join, date!(2028 - 01 - 14), 0, full), d("60.00"), "two years");
         assert_eq!(
-            annual_accrued(join, date!(2027 - 04 - 14), 0, None),
+            annual_accrued(join, date!(2027 - 04 - 14), 0, full),
             d("37.40"),
             "the last part-year pro rata: 30 × 455 / 365"
         );
-        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 10, None), d("22"), "unpaid days are not service");
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 10, full), d("22"), "unpaid days are not service");
         // Joined 1 July: two days for each completed month are earned from the start, taken from six months on.
         let july = date!(2026 - 07 - 01);
-        let both = |to| (annual_earned(july, to, 0, None), annual_accrued(july, to, 0, None));
+        let both = |to| (annual_earned(july, to, 0, full), annual_accrued(july, to, 0, full));
         assert_eq!(both(date!(2026 - 07 - 30)), (d("0"), d("0")));
         assert_eq!(both(date!(2026 - 11 - 30)), (d("10"), d("0")));
         assert_eq!(both(date!(2026 - 12 - 31)), (d("12"), d("12")));
-        assert_eq!(annual_earned(july, date!(2026 - 11 - 30), 0, Some(d("0.5"))), d("5.00"));
+        assert_eq!(annual_earned(july, date!(2026 - 11 - 30), 0, d("15")), d("5.00"));
         assert_eq!(service_year(join, date!(2027 - 01 - 13)), 0);
         assert_eq!(service_year(join, date!(2027 - 01 - 14)), 0);
         assert_eq!(service_year(join, date!(2027 - 01 - 15)), 1);
@@ -910,11 +911,23 @@ mod tests {
         assert_eq!(service_year(date!(2024 - 02 - 29), date!(2025 - 03 - 01)), 1);
         // Part time (Executive Regulation Art. 18): 20 of 40 hours, 15 days a year; never below five; part of a day
         // is a day.
-        let half = Some(d("0.5"));
+        let year = |hours: &str, full: &str| annual_days(Some(d(hours)), d(full));
+        let half = year("20", "40");
         assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, half), d("15.00"));
         assert_eq!(annual_accrued(join, date!(2026 - 07 - 14), 0, half), d("6.00"), "six months: one day a month");
-        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, Some(d("0.1"))), d("5.00"));
-        assert_eq!((part_time_days(d("0.45")), part_time_days(d("0.166666"))), (d("14"), d("5")));
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, year("4", "40")), d("5.00"));
+        assert_eq!((year("18", "40"), year("8", "48")), (d("14"), d("5")));
+        // 32 of 48 hours are 20 days exactly, a quarter of an hour more is a 21st; as many hours as full time, or more, 30.
+        assert_eq!((year("32", "48"), year("32.25", "48")), (d("20"), d("21")));
+        assert_eq!((year("48", "48"), year("50", "48"), annual_days(None, d("48"))), (d("30"), d("30"), d("30")));
+        assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 0, year("32", "48")), d("20.00"));
+        // 365 days of service are a year, also over 29 February: 1 January to 30 December 2028. A day less, or an unpaid
+        // one, is eleven months.
+        let leap = date!(2028 - 01 - 01);
+        let to = |last, unpaid| annual_accrued(leap, last, unpaid, full);
+        assert_eq!((to(date!(2028 - 12 - 29), 0), to(date!(2028 - 12 - 30), 0)), (d("22"), d("30")));
+        assert_eq!((to(date!(2028 - 12 - 30), 1), to(date!(2028 - 12 - 31), 1)), (d("22"), d("30")));
+        assert_eq!(to(date!(2028 - 12 - 31), 0), d("30.08"), "30 × 366 / 365");
     }
 
     #[test]

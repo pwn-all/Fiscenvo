@@ -76,8 +76,8 @@ export const en = {
 	'ex.evh.production': 'Due now, unless produced in a designated zone',
 	'ex.evh.input': 'Deductible when the goods were duty paid',
 	'ex.evh.consumed': 'Due when it happens in a designated zone',
-	'ex.evh.lost': 'Due when it happens in a designated zone',
-	'ex.evh.destroyed': 'No excise effect',
+	'ex.evh.lost': 'Due when it happens in a designated zone. Also the part of a natural shortage without a valid laboratory report or above its percentage',
+	'ex.evh.destroyed': 'No excise effect. A natural shortage only with a valid report of a laboratory the FTA approved, within its percentage and declared on EmaraTax',
 	'ex.permit_no': 'Customs declaration',
 
 	'ex.zone': 'Designated zone',
@@ -279,8 +279,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'ex.evh.production': 'مستحقة الدفع الآن، ما لم يتم إنتاجها في منطقة محددة',
 	'ex.evh.input': 'قابلة للخصم إذا كانت الضريبة الانتقائية على السلع مدفوعة',
 	'ex.evh.consumed': 'يستحق السداد عند حدوثه في منطقة محددة',
-	'ex.evh.lost': 'يستحق السداد عند حدوثه في منطقة محددة',
-	'ex.evh.destroyed': 'لا أثر على الضريبة الانتقائية',
+	'ex.evh.lost': 'يستحق السداد عند حدوثه في منطقة محددة، ومنه ما لا يغطيه تقرير مختبر سارٍ من النقص الطبيعي أو ما يتجاوز النسبة الواردة فيه',
+	'ex.evh.destroyed': 'لا أثر على الضريبة الانتقائية. لا يُدرج النقص الطبيعي هنا إلا بتقرير سارٍ من مختبر معتمد من الهيئة، وفي حدود النسبة الواردة فيه، وبعد التصريح عنه عبر منصة EmaraTax',
 	'ex.permit_no': 'البيان الجمركي',
 
 	'ex.zone': 'منطقة محددة',

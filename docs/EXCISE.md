@@ -25,6 +25,7 @@ or the Ministry of Finance; the Arabic originals prevail.
 | Cabinet Decision No. 197 of 2025 on Excise Goods, Tax Rates and the Excise Price (in force 1 January 2026; repeals No. 52 of 2019) | Categories (Art. 2), rates and sugar bands (Art. 10), excise price (Art. 11), designated retail sales price (Art. 12), lab reports (Art. 13) |
 | Cabinet Decision No. 52 of 2019 (until 31 December 2025) | 50% on carbonated and sweetened drinks before 2026 |
 | Cabinet Decision No. 55 of 2019 on the Excise Price of Tobacco Products (from 1 December 2019; cited in the FTA guides ETGTP1 and ETGTP2, §6.3) and Cabinet Decision No. 137 of 2026, which replaced it (in force 1 September 2026) | Minimum excise price |
+| FTA Decision No. 6 of 2025 on shortage due to the natural characteristics of excise goods, as amended by No. 1 of 2026, as FTA Public Clarification EXTP014 states it (read in a published copy, not on tax.gov.ae) | When a natural shortage in a zone is no release |
 | FTA Decision No. 10 of 2025 (sugar and other sweeteners) and No. 11 of 2025 (additional deduction cases) | Sugar content; the 2026 transition deduction |
 | EmaraTax user manuals EX200, EX201, EX202A, EX202B, EX203, EX204; FTA *Excise Tax Returns User Guide* (2021); FTA *Taxable Person Guide for Excise Tax* (January and February 2026) | Return boxes, declarations, movement types, deadlines |
 | Cabinet Decision No. 42 of 2018 on Marking Tobacco and Tobacco Products; FTA Decisions No. 3 of 2018, No. 2 of 2019 and No. 3 of 2021 (as amended by No. 18 of 2026); Cabinet Resolution No. 33 of 2019 | Digital tax stamps |
@@ -50,7 +51,7 @@ The law needs some decisions the software cannot make. Fiscenvo asks for them in
 | Question | Where | Why |
 | -------- | ----- | --- |
 | Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Invoices issued from 14 December 2026 on are decided one by one by their own export evidence (below); the switch decides only for invoices issued before, so filed returns keep their figures. Off: those exports are listed in the return checks, not deducted. |
-| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a natural loss; destruction needs FTA approval (Executive Regulation Art. 12). A stock count difference in a zone is recorded as `lost`: record an excused shortage as a `destroyed` adjustment before approving the count. |
+| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a [natural shortage](#natural-shortage) that meets the FTA's conditions; destruction needs FTA approval (Executive Regulation Art. 12). A stock count difference in a zone is recorded as `lost`: record an excused shortage as a `destroyed` adjustment before approving the count. |
 | Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
 | How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
 | Sugar content | The item | From an accepted laboratory report. Left empty (no accepted report), the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13(4)). The ready-to-drink volume is always required for drinks. |
@@ -117,7 +118,8 @@ of the EX200 return.
 | Goods leave a zone for a duty-paid location | Transfer zone → other location, on the sent date | Due | 3 or 4 |
 | Sale in the UAE from a zone | Delivery in the UAE from the zone, including to a foreign buyer | Due | 3 or 4 |
 | Consumption or an unexcused shortage in a zone (also a stock count shortage there) | Adjustment, event `consumed` or `lost`, at the zone | Due | 3 (nothing crosses customs) |
-| Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
+| Destroyed with approval, a notified shortage, or a [natural shortage](#natural-shortage) within the reported percentage and declared | Adjustment, event `destroyed` | None | – |
+| Natural shortage without a valid report or a declaration, or above the reported percentage | Adjustment, event `lost`, at the zone | Due | 3 |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
 | Export from a zone | Delivery abroad from the zone with evidence under ER Art. 14 | Suspended | – |
 | Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the release date | 7 |
@@ -193,6 +195,23 @@ Notes:
   filed return moves (`409 excise_filed`), registering from an earlier date included.
 - Closed books ([LEDGER.md](LEDGER.md#closing-the-books)) count as filed for all of these: excise events
   post to the ledger, so none dated on or before the close date may move.
+
+### Natural shortage
+
+Evaporation, residues that cannot be recovered and the like, in a designated zone, are no release only when all of these hold
+(Executive Regulation Art. 12(5)(b); FTA Decision No. 6 of 2025 as amended by No. 1 of 2026, EXTP014):
+- a laboratory the FTA approved (an Independent Competent Entity) has issued a report with the percentage for the goods, and
+  the report is valid. It lasts one year; apply for the next one within 30 Business Days of its expiry, otherwise the shortage
+  between the expiry and the new report is taxed. A change of operations that moves the percentage is notified within 20
+  Business Days;
+- the shortage is declared to the FTA on EmaraTax, and the evidence is kept;
+- it is within the percentage of the report. What is above it is released for consumption.
+
+Transition: reports issued within 12 months from 1 July 2025 and applied for by 31 March 2026 are valid until 30 June 2027.
+
+Record the part that meets the conditions as `destroyed` and the rest as `lost`. The app does not keep the report or check the
+percentage: 100 litres lost without a valid report at AED 1.09 a litre are AED 109 as `lost` and nothing as `destroyed`.
+Losses from negligence, theft or inefficiency are never natural.
 
 ## Return
 
