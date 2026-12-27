@@ -59,8 +59,8 @@ How it compares with Zoho Books, QuickBooks, Xero, Odoo and Wafeq, row by row wi
   payment files. [PURCHASING.md](docs/PURCHASING.md)
 - **Inventory and point of sale.** Locations, batches, serials and landed costs; a till that sells offline and
   prints 80 mm receipts. [ITEMS.md](docs/ITEMS.md) · [POS.md](docs/POS.md)
-- **Bank.** Statement import (CSV, MT940, CAMT.053, OFX, QIF), reconciliation rules, post-dated cheques, loans
-  and letters of credit. [BANK.md](docs/BANK.md)
+- **Bank.** Every account's balance and the total on the dashboard, statement import (CSV, MT940, CAMT.053, OFX,
+  QIF), reconciliation rules, post-dated cheques, loans and letters of credit. [BANK.md](docs/BANK.md)
 - **Payroll, attendance and HR.** WPS salary files, gratuity, GPSSA pensions, clock-in, leave and employee
   documents with expiry reminders. [PAYROLL.md](docs/PAYROLL.md)
 - **AI and integrations.** An optional assistant on your own API key, an MCP server, 20 plugins (17 payment
