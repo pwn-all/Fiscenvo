@@ -295,3 +295,26 @@ async fn integrity_sees_one_snapshot_during_a_posting() {
     assert_eq!(during["ok"], true);
     assert_eq!(check(&mut owner, &base, "").await["ok"], true);
 }
+
+/// Custom fields set on an issued invoice and on a booked purchase are new versions of them in the chain, not changes
+/// made behind it.
+#[tokio::test]
+async fn custom_fields_of_posted_records_enter_the_chain() {
+    let Some(w) = world().await else { return };
+    let (mut ceo, base, cid, invoice) = company(&w, "fields").await;
+    let fields = json!([
+        { "key": "note", "record": "sales", "label": "Note", "type": "text" },
+        { "key": "centre", "record": "purchase", "label": "Cost centre", "type": "text" }
+    ]);
+    ceo.ok("PUT", &format!("{base}/custom-fields"), Some(json!({ "fields": fields }))).await;
+    let expense = ceo.ok("GET", &format!("{base}/expenses"), None).await[0]["id"].as_str().unwrap().to_string();
+    for (object, id, key) in [("invoice", &invoice, "note"), ("expense", &expense, "centre")] {
+        let before = last_entry(&w.db, cid, id).await;
+        let path = format!("{base}/custom-fields/values/{object}/{id}");
+        let set = ceo.ok("PUT", &path, Some(json!({ "values": { key: "A1" } }))).await;
+        assert_eq!(set["custom_fields"][key], "A1");
+        assert!(last_entry(&w.db, cid, id).await > before, "{object}: a new entry");
+        let r = check(&mut ceo, &base, "").await;
+        assert_eq!((r["ok"].clone(), r["postings"]["changed_count"].clone()), (json!(true), json!(0)), "{object}: {r}");
+    }
+}

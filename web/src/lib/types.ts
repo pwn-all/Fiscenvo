@@ -187,6 +187,8 @@ export type Company = {
 	auditor?: boolean;
 	/** Payroll is left out of the books this member sees (no grant of payroll totals): their reports say so. */
 	payroll_hidden?: boolean;
+	/** Restored from a backup: nothing is sent or issued on its own until an owner or admin resumes it. */
+	automation_paused?: boolean;
 };
 
 export type Customer = {

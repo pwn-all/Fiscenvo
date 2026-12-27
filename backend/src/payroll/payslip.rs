@@ -233,7 +233,8 @@ async fn send(
     let company = ctx.profile(&st.db).await?.legal_name;
     let (title, intro) = title(&run);
     let month = month_key(run.month);
-    let (mut sent, mut skipped) = (0, Vec::new());
+    // Every link is made before the first email leaves: a request that has to be retried mails nobody twice.
+    let (mut letters, mut skipped) = (Vec::new(), Vec::new());
     for l in &run.data.lines {
         let Some(address) = to.get(&l.employee_id) else {
             skipped.push(json!({ "employee_id": l.employee_id, "name": l.name }));
@@ -250,8 +251,11 @@ async fn send(
             crate::mail::FOOTER
         );
         let subject = format!("Your salary slip for {month} / كشوف راتبك لـ {month}");
-        crate::mail::send_later_with(Some(mailer.clone()), vec![address.clone()], subject, body);
-        sent += 1;
+        letters.push((address.clone(), subject, body));
+    }
+    let sent = letters.len();
+    for (address, subject, body) in letters {
+        crate::mail::send_later_with(Some(mailer.clone()), vec![address], subject, body);
     }
     ctx.audit(&st.db, "payroll.payslips_sent", json!({ "run_id": id, "sent": sent, "skipped": skipped.len() })).await;
     Ok(Json(json!({ "sent": sent, "skipped": skipped })))

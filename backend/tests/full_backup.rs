@@ -249,9 +249,23 @@ fn forge(part: &[u8], name: &str, data: Option<&[u8]>) -> Vec<u8> {
 /// and the manifest updated and signed again with the password: an edit by someone who knows the password
 /// passes the integrity checks.
 fn resign(parts: &[Vec<u8>], name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) -> Vec<Vec<u8>> {
+    resign_without(parts, name, edit, None)
+}
+
+/// `resign` of a backup made before `table` existed: its manifest does not list it.
+fn resign_without(
+    parts: &[Vec<u8>],
+    name: &str,
+    edit: impl Fn(Vec<u8>) -> Vec<u8>,
+    table: Option<&str>,
+) -> Vec<Vec<u8>> {
     let (dir, paths) = scratch(parts);
     let mut r = PartsReader::open(&paths, ZIP_PW).unwrap();
     let mut m = r.manifest.clone();
+    if let Some(table) = table {
+        m.tables.remove(table).expect("a table of the backup");
+        m.entries.retain(|e| !e.name.starts_with(&format!("data/{table}/")));
+    }
     let added = !m.entries.iter().any(|e| e.name == name);
     if added {
         m.entries.push(archive::Entry { name: name.into(), part: 1, size: 0, sha256: String::new() });
@@ -1876,4 +1890,191 @@ async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
     assert_eq!(acc["refunds"][0]["status"], "paid");
     assert_eq!(acc["lots"][0]["refund_by"], "2027-11-20");
     assert_eq!(acc["lots"][0]["remaining"], "250.00");
+}
+
+/// A backup of schema 81 has no Excise cutoffs for laboratory evidence and paid duty. A filed return of drinks whose sugar
+/// was recorded without a report keeps its band (under 5 g: nothing due), not the top one (0.33 l × 1.09 × 20,000 =
+/// AED 7,194.00), and so do the books of its month.
+#[tokio::test]
+async fn an_old_backup_keeps_its_filed_excise() {
+    let Some((db, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Falcon Drinks LLC").await;
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01", "activities": ["producer"] });
+    b.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let drink = json!({ "name": "Mango Nectar 330 ml", "sku": "MN330", "item_type": "G", "unit_code": "H87", "price": "3",
+                        "hs_code": "220299", "track_stock": true,
+                        "excise": { "category": "sweetened", "retail_price": "3", "volume_l": "0.33", "sugar_g": "4" } });
+    let drink = b.ok("POST", &format!("{base}/items"), Some(drink)).await["id"].as_str().unwrap().to_string();
+    // As the upgrade left the live company: the days up to the filed return keep the recorded sugar.
+    sqlx::query(
+        "UPDATE companies SET excise_evidence_from = '2026-12-01', excise_paid_from = '2026-12-01' WHERE id = $1::uuid",
+    )
+    .bind(base.rsplit('/').next().unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
+    let made = json!({ "kind": "receipt", "date": "2026-11-05", "quantity": "20000", "unit_cost": "1", "excise": "production" });
+    b.ok("POST", &format!("{base}/items/{drink}/movements"), Some(made)).await;
+    approve(&mut b, &format!("{base}/filings/excise/2026-11-01")).await;
+    let books = async |b: &mut Browser, base: &str| {
+        b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await["rows"].clone()
+    };
+    let before = books(&mut b, &base).await;
+    assert!(before.to_string().contains("20000.00") && !before.to_string().contains("7194"), "{before}");
+
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let parts = resign(&parts, &entry(&parts, "data/companies/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        for column in ["excise_evidence_from", "excise_paid_from"] {
+            assert_eq!(row.as_object_mut().unwrap().remove(column), Some(json!("2026-12-01")));
+        }
+        serde_json::to_vec(&row).unwrap()
+    });
+    let target = new_company(&mut b, "Restored Drinks LLC").await;
+    let done = restore(&mut b, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(done["status"], "restored", "{done}");
+    let cutoffs: (Option<time::Date>, Option<time::Date>) =
+        sqlx::query_as("SELECT excise_evidence_from, excise_paid_from FROM companies WHERE id = $1::uuid")
+            .bind(target.rsplit('/').next().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let day = Some(time::macros::date!(2026 - 12 - 01));
+    assert_eq!(cutoffs, (day, day), "the day after the approved return, as an upgrade in place sets them");
+    assert_eq!(books(&mut b, &target).await, before);
+}
+
+/// The time a draft invoice bills is known in an older backup by the entries' own link only (migration 0582): the
+/// restored draft holds it all the same, so an edit of the time stops the draft from being issued.
+#[tokio::test]
+async fn an_old_backup_keeps_the_time_its_drafts_bill() {
+    let Some((db, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Studio LLC").await;
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = b.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let project =
+        json!({ "name": "Website", "customer_id": customer, "billing": "project_rate", "hourly_rate": "400" });
+    let project = b.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    let time = json!({ "project_id": project, "date": "2026-12-07", "minutes": 120, "description": "Design" });
+    let time = b.ok("POST", &format!("{base}/time-entries"), Some(time)).await;
+    b.ok("POST", &format!("{base}/projects/{project}/invoice"), Some(json!({ "entry_ids": [time["id"]] }))).await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let parts = resign_without(&parts, &entry(&parts, "data/companies/"), |bytes| bytes, Some("project_time_billings"));
+    let target = new_company(&mut b, "Restored Studio LLC").await;
+    assert_eq!(restore(&mut b, &target, &parts, ZIP_PW, true).await["status"], "restored");
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_time_billings p JOIN time_entries t ON t.id = p.entry_id \
+         AND t.invoice_id = p.invoice_id AND t.updated_at = p.entry_version WHERE p.company_id = $1::uuid",
+    )
+    .bind(target.rsplit('/').next().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(held, 1);
+}
+
+/// A restored company may be a copy of one still in use: its due invoice and overdue reminder wait, whoever opens it,
+/// until an owner or admin resumes its automatic work. The company the backup came from carries on.
+#[tokio::test]
+async fn a_restored_company_sends_nothing_until_it_is_resumed() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    let email = format!("copy-{run}@falcon.ae");
+    b.register("Owner", &email, PW).await;
+    verify_email(&mut b, &inbox, &email).await;
+    let base = new_company(&mut b, "Falcon Trading LLC").await;
+    let buyer = format!("buyer-{run}@oasis.ae");
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003", "email": buyer,
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = b.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let day = |n: i64| (fiscenvo::invoices::today() + time::Duration::days(n)).to_string();
+    let doc = |issue: i64, due: i64| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": day(issue), "due_date": day(due), "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000",
+                "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let late = b.ok("POST", &format!("{base}/invoices"), Some(doc(-20, -17))).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{late}/issue"), None).await;
+    let schedule = json!({ "template": doc(0, 0), "frequency": "monthly", "start_date": day(0), "auto_issue": true, "auto_send": true });
+    b.ok("POST", &format!("{base}/recurring"), Some(schedule)).await;
+    b.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "reminders": { "enabled": true, "offsets": [14] } })))
+        .await;
+
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let copy = new_company(&mut b, "Copy of Falcon LLC").await;
+    assert_eq!(restore(&mut b, &copy, &parts, ZIP_PW, true).await["status"], "restored");
+    let mails = || inbox.lock().unwrap().iter().filter(|m| m.contains(&buyer)).count();
+    let issued = async |b: &mut Browser, base: &str| {
+        let all = b.ok("GET", &format!("{base}/invoices"), None).await;
+        all.as_array().unwrap().iter().filter(|i| i["status"] == "issued").count()
+    };
+    assert_eq!(b.ok("GET", &copy, None).await["automation_paused"], true);
+    assert_eq!(b.ok("POST", &format!("{copy}/automation/run"), None).await["skipped"], "restored");
+    assert_eq!((issued(&mut b, &copy).await, mails()), (1, 0), "only the invoice of the backup");
+    // The live company is not held.
+    assert!(b.ok("GET", &base, None).await["automation_paused"].is_null());
+    let ran = b.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(
+        (&ran["sales"]["recurring"]["sent"], &ran["sales"]["reminders"]["sent"]),
+        (&json!(1), &json!(1)),
+        "{ran}"
+    );
+    assert_eq!((issued(&mut b, &base).await, mails()), (2, 2));
+
+    // Resumed by an admin, never by an accountant, the copy does its own due work.
+    let mate = format!("acc-{run}@falcon.ae");
+    let invite =
+        b.ok("POST", &format!("{copy}/invitations"), Some(json!({ "email": mate, "role": "accountant" }))).await;
+    let mut acc = Browser::new(&app);
+    acc.register("Omar", &mate, PW).await;
+    verify_email(&mut acc, &inbox, &mate).await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    assert_eq!(acc.call("POST", &format!("{copy}/automation/resume"), None).await.0, StatusCode::FORBIDDEN);
+    b.ok("POST", &format!("{copy}/automation/resume"), None).await;
+    let ran = b.ok("POST", &format!("{copy}/automation/run"), None).await;
+    assert_eq!(
+        (&ran["sales"]["recurring"]["sent"], &ran["sales"]["reminders"]["sent"]),
+        (&json!(1), &json!(1)),
+        "{ran}"
+    );
+    let resumed = b.ok("GET", &format!("{copy}/audit?action=automation.resumed"), None).await;
+    assert_eq!(resumed.as_array().unwrap().len(), 1);
+}
+
+/// The readiness check counts a full backup only when every part of it was downloaded, not one that failed or was left.
+#[tokio::test]
+async fn a_backup_counts_once_every_part_is_downloaded() {
+    let Some((_, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Falcon Trading LLC").await;
+    // Three incompressible receipts in 1 MB parts: several parts.
+    for n in 0..3 {
+        let file = json!({ "filename": format!("scan-{n}.pdf"), "file": pdf(900_000, n + 1) });
+        b.ok("POST", &format!("{base}/files"), Some(file)).await;
+    }
+    let counted = async |b: &mut Browser| {
+        let r = b.ok("GET", &format!("{base}/certification"), None).await;
+        r["items"].as_array().unwrap().iter().find(|i| i["key"] == "recent_backup").unwrap()["ok"].clone()
+    };
+    let body = json!({ "password": PW, "zip_password": ZIP_PW, "part_size_mb": 1 });
+    let job = b.ok("POST", &format!("{base}/backup/export"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let done = wait(&mut b, &base, &job).await;
+    let parts = done["info"]["parts"].as_array().unwrap().clone();
+    assert!(parts.len() > 1, "{done}");
+    assert_eq!(counted(&mut b).await, false, "made, not downloaded");
+    for (i, p) in parts.iter().enumerate() {
+        assert_eq!(counted(&mut b).await, false, "{i} of {} parts downloaded", parts.len());
+        assert_eq!(bytes(&b, &format!("{base}/backup/jobs/{job}/parts/{}", p["n"])).await.0, StatusCode::OK);
+    }
+    assert_eq!(counted(&mut b).await, true);
+    let audit = b.ok("GET", &format!("{base}/audit?action=data."), None).await;
+    let actions: Vec<&str> = audit.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["data.exported", "data.export_started"]);
 }

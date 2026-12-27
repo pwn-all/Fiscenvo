@@ -41,7 +41,7 @@ groups.
 | `members` | Members, pending invitations, assistant chats, bell notices from automation rules | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
 | `links` | Public share links, customer and supplier portals, the answers given on them and invoices suppliers sent that no member opened yet; the careers page; links of Files (shares, signature and document requests) and their files | Their keys are in links already sent; share again. Applied portal answers are already in the quotes and purchase orders, opened invoices in the purchases inbox; signed copies and received uploads are files. |
 | `logs` | The audit log, the chain of posted documents, the automation rules' run log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry; restored records join the chain when they are next written. |
-| `transient` | Queued webhook events, automation events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
+| `transient` | The loaded sanctions list (load it again), queued webhook events, automation events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
 | `consent` | Who switched AI, messengers or agents on | A person's consent is given again in the restored company. |
 | `keys` | The company's id, keys, recovery key and creation time | The restored company keeps its own. |
 
@@ -163,13 +163,26 @@ returns, refuses them).
    tax calendar continue where they were. The ledger and the VAT returns are computed from these records,
    so their figures are identical. For a backup made before migration 0540, the original ledger
    calculations apply through the last closed day or end of an approved or filed period, including
-   VAT group periods. Newer backups carry their own cutoff. Instructions to a bank keep the key the bank knows them by: a salary file or a
+   VAT group periods. The Excise cutoffs an older backup lacks (warehouse movements, rounding, laboratory evidence of sugar,
+   duty already paid) are set the same way, so the figures of filed Excise returns stay as filed. Newer backups carry their own cutoffs. Instructions to a bank keep the key the bank knows them by: a salary file or a
    virtual account whose key was its row id keeps the old id as its key, so after connecting the bank again it is
    asked about, and sent again, as the same instruction. As the audit log stays behind, a supplier payment batch
    or a pay run restored without a record of its downloaded bank or WPS file counts as downloaded: it is not sent
    through the bank as well. A direct-debit mandate from a backup made before mandates kept their signed form's id
    beside the record (migration 0316) has the form read out of its sealed record at the next visit of a member;
    until then nothing in that company's trash is purged, so the payer's signed form is never lost.
+
+**Automatic work starts paused.** The company the backup came from may still be in use, on this server or another, with
+the same customers and the same next numbers. So a restored company issues no recurring document, sends no payment
+reminder, statement or management pack, runs no automation rule and fetches nothing from banks or providers until an
+owner or admin chooses **Resume automatic work** in the notice at the top of the app
+(`POST /automation/resume`, `companies.automation_paused`). Schedules, rules and settings come back as they were and
+carry on from there; what fell due meanwhile is then made. Documents a member issues or sends by hand are not held
+back, and deadline reminders to the company's own members (tax, payroll, contracts, cheques) are sent from both copies.
+
+A sanctions list is the server's public data and is not in a backup; the matches and the decisions on them are. They keep
+holding invoices and payments in the restored company, and Settings → Compliance asks to load the list again, because
+nobody new is screened before that ([COMPLIANCE.md](COMPLIANCE.md#sanctions-screening)).
 
 If a register has recorded tenders and is still issuing the sale or refund, the export stops with
 `pos_pending`. Finish the transaction on its register, then start a new backup. A paid draft cannot
@@ -245,6 +258,10 @@ and then stored in `backup_chunks` in 4 MiB chunks, so any instance can serve th
 chunks are deleted when it has been downloaded; whatever is left is deleted an hour after the job's last
 activity (hourly housekeeping). Uploaded parts are stored the same way and copied to temporary files for
 the check. The restore keeps a map of old to new ids in memory (about 64 bytes per record).
+
+The audit log says `data.export_started` when a backup is asked for and `data.exported` (`format: "full"`) once its last
+part was downloaded. The [certification readiness](API.md#certification-readiness) check counts only the second: a backup that failed or was left on the server is
+in nobody's hands.
 
 Temporary disk space needed: the size of the backup, on the instance that runs the job.
 

@@ -338,6 +338,12 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.recovery_public_key", "keys", KEYS),
     ("companies.recovery_wrapped_dek", "keys", KEYS),
     ("companies.rotate_requested", "keys", KEYS),
+    (
+        "companies.automation_paused",
+        "transient",
+        "Automatic work starts paused in a restored company, until an owner or admin says it is the live one",
+    ),
+    ("screening_settings.list_id", "transient", "The public sanctions list the server holds: load it again"),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
     ("companies.vat_group_enc", "keys", VAT_GROUP),
     ("companies.vat_group_from", "keys", VAT_GROUP),

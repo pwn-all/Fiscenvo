@@ -885,9 +885,11 @@ async fn act(
         "notify" => {
             let name = company().await?.display_name().to_string();
             let line = render(text, rec, &name);
-            for (user, _) in
-                audience(st, actor.id, o, &rule.def.event, &a.members, Some((actor, id))).await.map_err(|_| "failed")?
-            {
+            let to = audience(st, actor.id, o, &rule.def.event, &a.members, Some((actor, id)))
+                .await
+                .map_err(|_| "failed")?;
+            let mut tx = actor.begin(&st.db).await.map_err(|_| "failed")?;
+            for (user, _) in to {
                 let nid = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO automation_notices (id, company_id, user_id, rule_id, object, record_id, data) \
@@ -900,11 +902,11 @@ async fn act(
                 .bind(o.key)
                 .bind(id)
                 .bind(seal_doc(&actor.dek, "automation_notices", nid, &json!({ "text": line })))
-                .execute(&st.db)
+                .execute(&mut *tx)
                 .await
                 .map_err(|_| "failed")?;
             }
-            Ok(())
+            tx.commit().await.map_err(|_| "failed")
         }
         "task" => {
             actor.need(Area::Crm, true).map_err(|_| "access")?;

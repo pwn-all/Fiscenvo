@@ -1786,3 +1786,56 @@ async fn folder_moves_take_turns() {
     let shown = names(&ceo.ok("GET", &at("files/folders"), None).await);
     assert!(shown.contains(&"Alpha".to_string()) && shown.contains(&"Beta".to_string()), "{shown:?}");
 }
+
+/// The assistant links a file while a colleague renames it: both the new name and the link stay.
+#[tokio::test]
+async fn an_assistants_link_keeps_a_colleagues_rename() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("link-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                          "legal_id_authority": "DET", "vat_registered": false, "address": address });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", sid(&made["company"]));
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Maryam", "address": address })),
+        )
+        .await;
+    let file = json!({ "filename": "scan.png", "file": data_url("image/png", PNG) });
+    let file = sid(&ceo.ok("POST", &format!("{base}/files"), Some(file)).await);
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = json!({ "name": "Assistant", "scope": "write", "expires_days": 30 });
+    let token = ceo.ok("POST", &format!("{base}/tokens"), Some(token)).await["token"].as_str().unwrap().to_string();
+
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM files WHERE id = $1::uuid FOR UPDATE")
+        .bind(&file)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let path = format!("{base}/files/{file}");
+    let mut colleague = ceo.clone();
+    let link = json!({ "file_id": file, "kind": "customer", "record_id": customer["id"] });
+    let (renamed, linked, ()) = tokio::join!(
+        colleague.call("PUT", &path, Some(json!({ "name": "Passport of Maryam" }))),
+        async {
+            common::wait_behind(&db, holder, 1).await;
+            mcp(&app, &token, "link_document", link).await
+        },
+        async {
+            common::wait_behind(&db, holder, 2).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    assert_eq!(renamed.0, StatusCode::OK, "{}", renamed.1);
+    assert!(linked.contains("\"ok\":true"), "{linked}");
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!((now["name"].as_str(), &now["links"][0]["id"]), (Some("Passport of Maryam"), &customer["id"]), "{now}");
+}

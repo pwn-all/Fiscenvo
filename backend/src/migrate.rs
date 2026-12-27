@@ -13,6 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::TryStreamExt;
 use reqwest::Method;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -401,7 +402,8 @@ async fn start(
     e.finish()?;
     st.guard.hit(&format!("migrate:{}", ctx.id), 20, 3600).await?;
     // One move at a time per company.
-    sqlx::query("DELETE FROM data_migrations WHERE company_id = $1").bind(ctx.id).execute(&st.db).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("DELETE FROM data_migrations WHERE company_id = $1").bind(ctx.id).execute(&mut *tx).await?;
     let id = Uuid::now_v7();
     let state = crypto::b64u(&crypto::random_bytes::<32>());
     let oauth = req.source != "tally";
@@ -418,8 +420,9 @@ async fn start(
     .bind(if oauth { "connecting" } else { "upload" })
     .bind(oauth.then(|| crypto::sha256(state.as_bytes()).to_vec()))
     .bind(seal_doc(&ctx.dek, AAD, id, &data))
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "migration.started", json!({ "source": req.source, "cutover": req.cutover })).await;
     let authorize_url = app.filter(|_| oauth).map(|app| authorize_url(&st, &app, &req.source, &dc, &state));
     Ok((StatusCode::CREATED, Json(json!({ "id": id, "authorize_url": authorize_url }))))
@@ -2666,18 +2669,19 @@ async fn archive(
 ) -> AppResult<Json<Vec<Value>>> {
     let from = q.from.as_deref().and_then(v::parse_date);
     let to = q.to.as_deref().and_then(v::parse_date);
-    let rows = sqlx::query(
+    let needle = q.q.unwrap_or_default().trim().to_lowercase();
+    // A search reads on until 200 match: the names are sealed, so only this loop can compare them.
+    let mut rows = sqlx::query(
         "SELECT id, data FROM archived_documents WHERE company_id = $1 AND ($2::date IS NULL OR date >= $2) \
-         AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC LIMIT 5000",
+         AND ($3::date IS NULL OR date <= $3) ORDER BY date DESC LIMIT CASE WHEN $4 THEN 200 END",
     )
     .bind(ctx.id)
     .bind(from)
     .bind(to)
-    .fetch_all(&st.db)
-    .await?;
-    let needle = q.q.unwrap_or_default().trim().to_lowercase();
+    .bind(needle.is_empty())
+    .fetch(&st.db);
     let mut out = Vec::new();
-    for r in rows {
+    while let Some(r) = rows.try_next().await? {
         let id: Uuid = r.get("id");
         let mut d: Value = open_doc(&ctx.dek, "archived_documents", id, r.get::<Vec<u8>, _>("data").as_slice())?;
         let hay = format!("{} {}", text(&d["number"]), text(&d["contact"])).to_lowercase();

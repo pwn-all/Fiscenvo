@@ -779,7 +779,14 @@ async fn auditors_read_only_until_their_end_date() {
     .await
     .unwrap();
     assert!(audit_reads >= 10, "each read is in the owner's audit log: {audit_reads}");
+    // The practice view shows this company's figures too: a read like the others.
+    auditor.ok("GET", "/api/practice", None).await;
+    auditor.ok("GET", "/api/practice/board", None).await;
     let owners_view = ceo.ok("GET", &format!("{base}/audit?action=auditor.read"), None).await;
+    for path in ["/api/practice", "/api/practice/board"] {
+        let logged = owners_view.as_array().unwrap().iter().filter(|e| e["details"]["path"] == path).count();
+        assert_eq!(logged, 1, "{path}");
+    }
     assert!(
         owners_view
             .as_array()

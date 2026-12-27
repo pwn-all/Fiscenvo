@@ -1768,7 +1768,7 @@ async fn api_token_scopes() {
         let write_refused = r.method == "DELETE"
             || (r.method == "POST"
                 && (critical.contains(&last)
-                    || t == "automation/run"
+                    || t.starts_with("automation/")
                     || t.starts_with("pos/")
                     || t == "pos"
                     || t == "inbox"

@@ -414,8 +414,12 @@ Members restricted from the AML area get `403`.
 `backend/src/sanctions.rs`. An admin loads a list (the UN Consolidated List XML, or a spreadsheet whose first sheet has
 `name` and `dob` columns; an unpacked part over 64 MB is refused) with a version label. The rows are stored on the
 server, but only the company that loaded a list screens with it: another company's upload never screens or holds this
-company's contacts. Loading a list turns screening on and screens every customer and supplier again; a contact is also
-screened when it is created or edited.
+company's contacts, and two companies may give their lists the same label. Loading a list turns screening on and screens
+every customer and supplier again; a contact is also screened when it is created or edited. The same list can be loaded
+again, for example when screening was interrupted: a decision stays while the contact and the listed person are the same.
+A company restored from a backup keeps its matches and decisions, which hold on their own, but not the list: load it
+again to screen new contacts (`GET /screening/lists` answers `loaded: false` until then). A match restored without its
+list goes only when its unchanged contact matches nobody on the new one, or when an admin decides.
 
 Names are folded (the same letters, Arabic letter forms, Mohamed/Muhammad, token order) and compared with Jaro-Winkler
 at 0.92, or an exact key. A different date of birth does not match; a missing one still can. A potential hit holds
@@ -462,7 +466,8 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
-| POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`, `409 version_exists`) |
+| GET | `/screening/lists` | – | `{enabled, version, loaded}`: `loaded: false` with `enabled: true` in a company restored without its list |
+| POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: load the list again |
 | GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |
 | PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
 | GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |

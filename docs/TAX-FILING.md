@@ -1568,8 +1568,8 @@ whose VAT return is not filed moves that period's 1300/1310 entries: file the VA
 
 When a VAT or Excise return is marked filed or the books are closed, Fiscenvo saves a copy in
 Files → **Tax archive**. Owners and admins with Tax access can open this managed folder. Retention
-lasts at least five years after the end of the latest version's UAE calendar year. Extend this
-period where needed, including for records you rely on for Corporate Tax. The folder holds the
+lasts at least seven years after the end of the latest version's UAE calendar year, as the records of a Corporate Tax
+return are kept (Decree-Law 47/2022 Art. 56(1)). Extend this period where needed. The folder holds the
 period's FTA Audit File with its `.seal`, the
 return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
 Document 3.1.3). When a closing spans more than five years, the folder covers the whole interval and holds a

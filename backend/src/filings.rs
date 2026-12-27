@@ -5415,7 +5415,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             ),
             "vat_registration_voluntary" => (
                 "Your supplies or expenses of the last 12 months passed AED 187,500: you may register for VAT voluntarily.".to_string(),
-                "إذا تجاوزت مشترياتك أو مصروفاتك خلال الـ 12 شهراً الماضية مبلغ 187,500 درهم إماراتي، فيمكنك التسجيل في ضريبة القيمة المضافة طواعيةً.".to_string(),
+                "إذا تجاوزت توريداتك أو مصروفاتك خلال الـ 12 شهراً الماضية مبلغ 187,500 درهم إماراتي، فيمكنك التسجيل في ضريبة القيمة المضافة طواعيةً.".to_string(),
             ),
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),

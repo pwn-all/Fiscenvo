@@ -6,6 +6,7 @@
 //!   token calls it, because the server never holds a company key on its own;
 //! - HTTP routes (`private_routes` behind the session middleware, `public_routes` without).
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 
@@ -381,6 +382,16 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
 /// customer portals, automation rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
+    // A company restored from a backup may be a copy of one still in use: it issues and sends nothing on its own until
+    // an owner or admin says it is the live one (`automation_resume`; docs/BACKUP.md "Automatic work").
+    let paused: bool = sqlx::query_scalar("SELECT automation_paused FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if paused {
+        crate::direct_debits::index_forms(st, ctx).await?;
+        return Ok(json!({ "skipped": "restored" }));
+    }
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
         // E-invoices queued while the provider did not answer, and those it has not finished with (after "sales",
@@ -442,6 +453,21 @@ async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
     Ok(Json(automate(&st, &ctx).await?))
 }
 
+/// This restored company is the live one: its automatic work starts again.
+async fn automation_resume(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    // `automation/…` is open to every member (`access::route_scope`), so the area is checked here.
+    ctx.need(crate::access::Area::Settings, true)?;
+    let resumed = sqlx::query("UPDATE companies SET automation_paused = false WHERE id = $1 AND automation_paused")
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if resumed.rows_affected() > 0 {
+        ctx.audit(&st.db, "automation.resumed", json!({})).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -449,6 +475,7 @@ async fn automation_run(State(st): State<AppState>, ctx: CompanyCtx) -> AppResul
 pub fn private_routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/automation/run", post(automation_run))
+        .route("/api/companies/{cid}/automation/resume", post(automation_resume))
         .merge(ledger::routes())
         .merge(items::routes())
         .merge(inventory::routes())

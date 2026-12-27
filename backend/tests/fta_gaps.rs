@@ -3418,16 +3418,16 @@ async fn a_wash_up_share_waits_for_its_purchase_to_be_verified() {
 async fn archived_evidence_cannot_be_moved_to_an_unmanaged_folder() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     // Keep an older archive's longer retention without reusing its folder.
-    let legacy = json!({"name":"Tax archive", "area":"tax", "retention_years":7});
+    let legacy = json!({"name":"Tax archive", "area":"tax", "retention_years":10});
     let old = b.ok("POST", &format!("{base}/files/folders"), Some(legacy)).await;
     sell(&mut b, &base, "2026-02-10", None, "1000").await;
     file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
     let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
     assert_ne!(archive["folder_id"], old["id"]);
-    assert_eq!(archive["retention_years"], 7);
+    assert_eq!(archive["retention_years"], 10);
     let evidence = &archive["periods"][0]["files"][0];
     let target =
-        b.ok("POST", &format!("{base}/files/folders"), Some(json!({"name":"Other", "retention_years":7}))).await;
+        b.ok("POST", &format!("{base}/files/folders"), Some(json!({"name":"Other", "retention_years":10}))).await;
     // Its retention can later be switched off and its access is different.
     let to = json!({"name":evidence["name"], "folder_id":target["id"]});
     let (status, err) = b.call("PUT", &format!("{base}/files/{}", id(evidence)), Some(to)).await;
@@ -3456,7 +3456,7 @@ async fn the_tax_archive_and_the_close_checklist() {
     renamed["name"] = json!("Public");
     let (status, err) = b.call("PUT", &path, Some(renamed)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("managed_archive")));
-    managed["retention_years"] = json!(1);
+    managed["retention_years"] = json!(6);
     let (status, err) = b.call("PUT", &path, Some(managed.clone())).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err["fields"]["retention_years"], "out_of_range");
@@ -3479,7 +3479,8 @@ async fn the_tax_archive_and_the_close_checklist() {
     ] {
         assert!(names.contains(&want), "{want}: {names:?}");
     }
-    assert_eq!(archive["retention_years"], 5);
+    // Seven full years: what a Corporate Tax return rests on (Decree-Law 47/2022 Art. 56(1)).
+    assert_eq!(archive["retention_years"], 7);
     // The archived audit file's seal verifies, and later activity does not change it.
     let faf = period["files"]
         .as_array()

@@ -100,6 +100,7 @@ async fn summary(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Value> {
     if !Scope::In(Reports, &[Sales, Purchases, Tax, Bank]).allows(&ctx.limits, false) {
         return Err(crate::access::restricted());
     }
+    audit_read(st, &ctx, "/api/practice").await;
     let dash = invoices::receivables(&invoices::load_all(st, &ctx).await?, invoices::today());
     let tax = filings::overview_data(st, &ctx).await?;
     // Expenses waiting for a decision only matter to those who decide (owners and admins).
@@ -132,6 +133,13 @@ async fn summary(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Value> {
         "approvals": approvals,
         "last_bank_import": last_import.map(rfc3339),
     }))
+}
+
+/// An auditor's read of a company through the practice view, as the company's own routes log theirs (`CompanyCtx`).
+async fn audit_read(st: &AppState, ctx: &CompanyCtx, path: &str) {
+    if ctx.auditor {
+        ctx.audit(&st.db, "auditor.read", json!({ "path": path })).await;
+    }
 }
 
 /// Ministerial Resolution 340/2026: wages are due on the 1st of the next month. On the 1st, that day.
@@ -241,6 +249,9 @@ async fn board(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Value>>
         };
         // A role or a restriction without CRM (a cashier, an employee, `crm: none`) sees no tasks of that company.
         let crm = crate::access::Scope::In(crate::access::Area::Crm, &[]).allows_member(ctx.role, &ctx.limits, false);
+        if crm {
+            audit_read(&st, &ctx, "/api/practice/board").await;
+        }
         let all =
             if crm { crate::crm::tasks_json(&st, &ctx, false, true).await.unwrap_or_default() } else { Vec::new() };
         let tasks: Vec<Value> =
@@ -265,10 +276,23 @@ async fn template_copy(State(st): State<AppState>, auth: Auth, Input(req): Input
     let to = CompanyCtx::load(&st, auth.clone(), req.to).await?;
     from.require(Role::Admin)?;
     to.require(Role::Admin)?;
-    from.need(crate::access::Area::Settings, false)?;
-    to.need(crate::access::Area::Settings, true)?;
     if from.id == to.id {
         return Err(AppError::field("to", "invalid"));
+    }
+    // As the company routes of the same records (`access::route_scope`), on both sides, before anything is copied.
+    use crate::access::{Area::*, Scope};
+    let mut needed = vec![Scope::In(Settings, &[])];
+    for part in &req.parts {
+        needed.push(match part.as_str() {
+            "accounts" => Scope::In(Accounting, &[]),
+            "fields" | "rules" => Scope::In(Settings, &[]),
+            "folders" => Scope::In(Files, &[]),
+            "packs" => Scope::In(Reports, &crate::access::Area::ALL),
+            _ => return Err(AppError::field("parts", "invalid")),
+        });
+    }
+    if needed.iter().any(|s| !s.allows(&from.limits, false) || !s.allows(&to.limits, true)) {
+        return Err(crate::access::restricted());
     }
     let mut copied = Vec::new();
     for part in &req.parts {
@@ -277,8 +301,7 @@ async fn template_copy(State(st): State<AppState>, auth: Auth, Input(req): Input
             "fields" => copy_fields(&st, &from, &to).await?,
             "rules" => copy_rules(&st, &from, &to).await?,
             "folders" => copy_folders(&st, &from, &to).await?,
-            "packs" => copy_packs(&st, &from, &to).await?,
-            _ => return Err(AppError::field("parts", "invalid")),
+            _ => copy_packs(&st, &from, &to).await?,
         }
         copied.push(part.clone());
     }
@@ -319,6 +342,7 @@ async fn copy_rules(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         .bind(from.id)
         .fetch_all(&st.db)
         .await?;
+    let mut tx = to.begin(&st.db).await?;
     for r in &rows {
         let id: Uuid = r.get("id");
         let mut data: Value = open_doc(&from.dek, "automation_rules", id, r.get::<Vec<u8>, _>("data").as_slice())?;
@@ -337,17 +361,22 @@ async fn copy_rules(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         .bind(r.get::<String, _>("event"))
         .bind(false)
         .bind(seal_doc(&to.dek, "automation_rules", nid, &data))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
 async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppResult<()> {
-    let rows = sqlx::query("SELECT id, parent_id, data FROM file_folders WHERE company_id = $1 AND deleted_at IS NULL")
-        .bind(from.id)
-        .fetch_all(&st.db)
-        .await?;
+    let tree = crate::files::Tree::load(st, from, false).await?;
+    let mut rows =
+        sqlx::query("SELECT id, parent_id, data FROM file_folders WHERE company_id = $1 AND deleted_at IS NULL")
+            .bind(from.id)
+            .fetch_all(&st.db)
+            .await?;
+    // A folder closed to this member stays out, with everything below it.
+    rows.retain(|r| tree.reaches(from, Some(r.get("id")), false));
     let mut map: std::collections::HashMap<Uuid, Uuid> = std::collections::HashMap::new();
     for r in &rows {
         let id = r.get("id");
@@ -386,7 +415,12 @@ async fn copy_packs(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         .bind(from.id)
         .fetch_all(&st.db)
         .await?;
+    let packs = sqlx::query("SELECT id, next_run, data FROM report_packs WHERE company_id = $1")
+        .bind(from.id)
+        .fetch_all(&st.db)
+        .await?;
     let mut map: std::collections::HashMap<Uuid, Uuid> = std::collections::HashMap::new();
+    let mut tx = to.begin(&st.db).await?;
     for r in &reports {
         let id: Uuid = r.get("id");
         let data: Value = open_doc(&from.dek, "custom_reports", id, r.get::<Vec<u8>, _>("data").as_slice())?;
@@ -398,13 +432,9 @@ async fn copy_packs(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         .bind(nid)
         .bind(to.id)
         .bind(seal_doc(&to.dek, "custom_reports", nid, &data))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     }
-    let packs = sqlx::query("SELECT id, next_run, data FROM report_packs WHERE company_id = $1")
-        .bind(from.id)
-        .fetch_all(&st.db)
-        .await?;
     for r in &packs {
         let id: Uuid = r.get("id");
         let mut data: crate::packs::PackDef =
@@ -418,9 +448,10 @@ async fn copy_packs(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
             .bind(to.id)
             .bind(r.get::<Date, _>("next_run"))
             .bind(seal_doc(&to.dek, "report_packs", nid, &data))
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

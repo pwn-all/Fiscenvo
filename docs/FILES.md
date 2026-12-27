@@ -329,8 +329,9 @@ Files (FTA Requirements Document 3.1.3): one folder per period (`VAT 2026-01-01 
 2026-05-31`) with the FTA Audit File and its `.seal` (closing the books: the company's own, a VAT group member's too; the group's
 is kept with its return), the return's sealed files, the filled EmaraTax offline template
 (each time one is made: [TAX-FILING.md](TAX-FILING.md#emaratax-offline-template)) and the audit trail export. The folder
-is for current owners and admins with Tax access. It keeps records through at least five years after the end
-of the UAE calendar year of the newest version (`409 retention` on deletion). Extend it for real estate.
+is for current owners and admins with Tax access. It keeps records through at least seven years after the end
+of the UAE calendar year of the newest version (`409 retention` on deletion): the same books, bank and salary files
+support the Corporate Tax return (Federal Decree-Law No. 47 of 2022, Art. 56(1)). Extend it for real estate.
 Archiving a period again adds versions and keeps the earlier copies. The archive is in the full backup
 like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
 
@@ -416,7 +417,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
-| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit, `403 owner_only` to shorten retention). A managed folder can only change retention (`409 managed_archive`). Its effective minimum is five years (`422 retention_years: out_of_range`). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle or past the depth limit, `403 owner_only` to shorten retention). A managed folder can only change retention (`409 managed_archive`). Its effective minimum is seven years (`422 retention_years: out_of_range`). Folders are made and moved one at a time per company, each checked against the tree as it is then, so two moves at once cannot make a loop |
 | DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty` or `managed_archive`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |

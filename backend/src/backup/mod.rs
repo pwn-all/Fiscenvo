@@ -338,7 +338,7 @@ async fn start_export(
         let result = export(&st2, &ctx2, id, password, limit, &mut info).await.map(|_| "ready");
         finish(&st2, id, result, info).await;
     });
-    ctx.audit(&st.db, "data.exported", json!({ "format": "full", "job": id })).await;
+    ctx.audit(&st.db, "data.export_started", json!({ "format": "full", "job": id })).await;
     Ok((StatusCode::ACCEPTED, Json(job_out(&st, &ctx, &job).await?)))
 }
 
@@ -538,7 +538,8 @@ async fn store_part(st: &AppState, job: Uuid, part: i32, path: &FsPath) -> AppRe
     Ok(size)
 }
 
-/// Streams one part; once it was sent completely its chunks are deleted.
+/// Streams one part; once it was sent completely its chunks are deleted. With the last part the backup is in
+/// someone's hands: only then the audit log says `data.exported` (what `setup::certification` looks for).
 async fn download(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -564,7 +565,7 @@ async fn download(
     // A download that stops earlier leaves the part for another try until the job expires.
     let db = st.db.clone();
     let stream = futures_util::stream::unfold(Some(0i64), move |seq| {
-        let db = db.clone();
+        let (db, ctx) = (db.clone(), ctx.clone());
         async move {
             let seq = seq?;
             let chunk: Result<Vec<u8>, sqlx::Error> =
@@ -586,15 +587,19 @@ async fn download(
                 .bind(n)
                 .execute(&db)
                 .await;
-            let _ = sqlx::query(
+            let complete: Result<bool, sqlx::Error> = sqlx::query_scalar(
                 "UPDATE backup_jobs SET info = jsonb_set(info, '{parts}', \
                  (SELECT jsonb_agg(CASE WHEN p->>'n' = $2::text THEN p || '{\"downloaded\": true}' ELSE p END) \
-                  FROM jsonb_array_elements(info->'parts') p)) WHERE id = $1",
+                  FROM jsonb_array_elements(info->'parts') p)) WHERE id = $1 \
+                 RETURNING NOT info->'parts' @> '[{\"downloaded\": false}]'",
             )
             .bind(id)
             .bind(n)
-            .execute(&db)
+            .fetch_one(&db)
             .await;
+            if complete.is_ok_and(|done| done) {
+                ctx.audit(&db, "data.exported", json!({ "format": "full", "job": id })).await;
+            }
             Some((Ok(Bytes::from(bytes)), None))
         }
     });
@@ -1008,8 +1013,8 @@ async fn apply_rows(
         }
     }
 
-    let mut old_excise_movements = false;
-    let mut old_excise_rounding = false;
+    // The excise cutoffs this backup is too old to carry: movements, rounding, laboratory evidence, duty paid.
+    let mut old_excise = [false; 4];
     // Restoring replaces the books and their filing locks. Exclude ordinary
     // postings before checking emptiness, just as when filing a return. A second restore into the same company
     // waits here (the company row, FOR UPDATE), then finds it no longer empty.
@@ -1168,8 +1173,9 @@ async fn apply_rows(
                     row.insert(c.to_string(), json!(format!("\\x{}", crypto::hex(&cipher))));
                 }
                 if table == "companies" {
-                    old_excise_movements = !row.contains_key("excise_movements_from");
-                    old_excise_rounding = !row.contains_key("excise_half_up_from");
+                    old_excise =
+                        ["excise_movements_from", "excise_half_up_from", "excise_evidence_from", "excise_paid_from"]
+                            .map(|c| !row.contains_key(c));
                     legacy_ledger = !row.contains_key("ledger_rules_from");
                     restore_company(&mut tx, ctx, row, &columns).await?;
                     continue;
@@ -1197,8 +1203,8 @@ async fn apply_rows(
     // Read the remapped receipts before committing. A supplied flag cannot
     // release their evidence and an ordinary file stays eligible for purge.
     crate::excise::index_declarations(&mut tx, ctx).await?;
-    if old_excise_movements || old_excise_rounding {
-        // Apply the original upgrade at restore time only to fields absent from
+    if old_excise.contains(&true) {
+        // Apply the original upgrades (migrations 0521, 0097, 0230 and 0190) at restore time only to fields absent from
         // the archive. An explicit NULL is already a decision for this company.
         sqlx::query(
             "WITH saved AS (
@@ -1209,12 +1215,30 @@ async fn apply_rows(
                  excise_movements_from = CASE WHEN $2 THEN greatest(books_closed_until,last_period)+1
                                               ELSE excise_movements_from END,
                  excise_half_up_from = CASE WHEN $3 THEN greatest(books_closed_until,last_excise)+1
-                                            ELSE excise_half_up_from END
+                                            ELSE excise_half_up_from END,
+                 excise_evidence_from = CASE WHEN $4 THEN greatest(books_closed_until,last_excise)+1
+                                             ELSE excise_evidence_from END,
+                 excise_paid_from = CASE WHEN $5 THEN greatest(books_closed_until,last_period)+1
+                                         ELSE excise_paid_from END
              FROM saved WHERE id=$1",
         )
         .bind(ctx.id)
-        .bind(old_excise_movements)
-        .bind(old_excise_rounding)
+        .bind(old_excise[0])
+        .bind(old_excise[1])
+        .bind(old_excise[2])
+        .bind(old_excise[3])
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !m.tables.contains_key("project_time_billings") {
+        // Migration 0582: the time each draft invoice holds, which an older backup knows by the entries' own link only.
+        sqlx::query(
+            "INSERT INTO project_time_billings (invoice_id, company_id, entry_id, entry_version) \
+             SELECT t.invoice_id, t.company_id, t.id, t.updated_at \
+             FROM time_entries t JOIN invoices i ON i.id = t.invoice_id AND i.company_id = t.company_id \
+             WHERE i.status = 'draft' AND t.company_id = $1",
+        )
+        .bind(ctx.id)
         .execute(&mut *tx)
         .await?;
     }
@@ -1232,8 +1256,12 @@ async fn apply_rows(
         .execute(&mut *tx)
         .await?;
     }
-    // Invalidate every prior period check, even when the close date is unchanged.
-    sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    // Invalidate every prior period check, even when the close date is unchanged. The company the backup came from may
+    // still be in use: this one sends and issues nothing on its own until told (`registry::automate`).
+    sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1, automation_paused = true WHERE id = $1")
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(done)
 }

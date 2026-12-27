@@ -426,7 +426,7 @@ pub(crate) async fn form_in_use(st: &AppState, ctx: &CompanyCtx, file: Uuid) -> 
 }
 
 /// Copies the form's id out of the sealed record of mandates recorded before it was kept beside it (migration 0316).
-async fn index_forms(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+pub(crate) async fn index_forms(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {MANDATE_COLUMNS} FROM dd_mandates WHERE company_id = $1 AND NOT form_indexed"
     )))

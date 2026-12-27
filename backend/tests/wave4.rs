@@ -1780,3 +1780,122 @@ async fn simultaneous_payments_share_one_aml_case() {
     let (status, err) = owner.call("PUT", &path, Some(json!({"status":"open"}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("case_open")));
 }
+
+/// Two companies of one server load lists under the same label, each screening its own contacts. The same list loaded
+/// again screens again and keeps a decision made on the same person. Without the list (a company restored elsewhere) a
+/// confirmed match still holds, and the screening page says the list is missing.
+#[tokio::test]
+async fn sanctions_lists_belong_to_the_company_and_hits_hold_without_them() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr3-{run}@books.test")).await;
+    let list = |people: &[&str]| {
+        let xml: String =
+            people.iter().map(|p| format!("<INDIVIDUAL><FIRST_NAME>{p}</FIRST_NAME></INDIVIDUAL>")).collect();
+        let file = data_url("application/xml", format!("<CONSOLIDATED_LIST>{xml}</CONSOLIDATED_LIST>").as_bytes());
+        json!({ "version": format!("2026-12-20 {run}"), "filename": "un.xml", "file": file })
+    };
+    let mut bases = Vec::new();
+    for name in ["First LLC", "Second LLC"] {
+        let base = format!("/api/companies/{}", company(&mut owner, name).await);
+        let state = owner.ok("GET", &format!("{base}/screening/lists"), None).await;
+        assert_eq!(state, json!({ "enabled": false, "version": null, "loaded": false }));
+        for contact in ["Ivan Petrov", "Omar Haddad"] {
+            let body = json!({ "kind": "individual", "name": contact,
+                               "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+            owner.ok("POST", &format!("{base}/customers"), Some(body)).await;
+        }
+        owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&["Ivan Petrov", "Omar Haddad"]))).await;
+        let state = owner.ok("GET", &format!("{base}/screening/lists"), None).await;
+        assert_eq!((state["enabled"].as_bool(), state["loaded"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(
+            owner.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len(),
+            2,
+            "{name}"
+        );
+        bases.push(base);
+    }
+    let base = &bases[0];
+    let hit = async |b: &mut Browser, name: &str| {
+        let hits = b.ok("GET", &format!("{base}/screening/hits"), None).await;
+        hits.as_array().unwrap().iter().find(|h| h["name"] == name).cloned().unwrap_or(Value::Null)
+    };
+    for (name, decision) in [("Ivan Petrov", "confirmed"), ("Omar Haddad", "false_positive")] {
+        let h = hit(&mut owner, name).await;
+        let body = json!({ "decision": decision, "reason": "Checked the documents" });
+        owner.ok("PUT", &format!("{base}/screening/hits/{}", h["id"].as_str().unwrap()), Some(body)).await;
+    }
+    // The same file again, as after an interrupted screening.
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&["Ivan Petrov", "Omar Haddad"]))).await;
+    assert_eq!(hit(&mut owner, "Ivan Petrov").await["status"], "confirmed");
+    assert_eq!(hit(&mut owner, "Omar Haddad").await["status"], "false_positive");
+
+    // As restored on another server: the settings and the hits, without the list.
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    sqlx::query(
+        "DELETE FROM sanctions_lists WHERE id = (SELECT list_id FROM screening_settings WHERE company_id = $1)",
+    )
+    .bind(cid)
+    .execute(&db)
+    .await
+    .unwrap();
+    let state = owner.ok("GET", &format!("{base}/screening/lists"), None).await;
+    assert_eq!((state["enabled"].as_bool(), state["loaded"].as_bool()), (Some(true), Some(false)));
+    let ivan = hit(&mut owner, "Ivan Petrov").await;
+    assert_eq!((ivan["status"].as_str(), ivan["listed_name"].as_str()), (Some("confirmed"), Some("Ivan Petrov")));
+    let draft = json!({ "kind": "invoice", "customer_id": ivan["contact_id"], "issue_date": fiscenvo::invoices::today().to_string(),
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] });
+    let draft = owner.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+    let issue = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+    let (status, held) = owner.call("POST", &issue, None).await;
+    assert_eq!((status, err(&held)), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    // Renamed meanwhile, the hold stays on a new list that still names the person, and goes with one that does not.
+    let path = format!("{base}/customers/{}", ivan["contact_id"].as_str().unwrap());
+    let mut customer = owner.ok("GET", &path, None).await;
+    customer["name"] = json!("Nobody Listed");
+    owner.ok("PUT", &path, Some(customer)).await;
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&["Ivan Petrov"]))).await;
+    assert_eq!(hit(&mut owner, "Nobody Listed").await["status"], "confirmed");
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&["Someone Else"]))).await;
+    assert!(hit(&mut owner, "Nobody Listed").await.is_null(), "delisted");
+    assert!(owner.call("POST", &issue, None).await.0.is_success());
+}
+
+/// Copying a template needs each part's area in both companies, and leaves out the folders closed to the member.
+#[tokio::test]
+async fn a_template_copies_only_what_its_copier_reaches() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("tpl-{run}@books.test")).await;
+    let from = company(&mut owner, "Template LLC").await;
+    let mail = format!("tpl-admin-{run}@books.test");
+    let mut omar = user(&app, "Omar", &mail).await;
+    invite(&mut owner, &from, &mail, "admin", &mut omar).await;
+    let to = company(&mut omar, "Omar LLC").await;
+    let folders = format!("/api/companies/{from}/files/folders");
+    let shut = owner.ok("POST", &folders, Some(json!({ "name": "Pay disputes", "area": "payroll" }))).await;
+    owner.ok("POST", &folders, Some(json!({ "name": "Evidence", "parent_id": shut["id"] }))).await;
+    owner.ok("POST", &folders, Some(json!({ "name": "Contracts" }))).await;
+    let omar_id = me(&mut omar).await;
+    let access = format!("/api/companies/{from}/members/{omar_id}/access");
+    let copy = |from: &str, to: &str, part: &str| json!({ "from": from, "to": to, "parts": ["fields", part] });
+
+    owner.ok("PUT", &access, Some(json!({ "access": { "files": "none", "accounting": "none" } }))).await;
+    for part in ["accounts", "folders", "packs"] {
+        for (a, b) in [(&from, &to), (&to, &from)] {
+            let (status, e) = omar.call("POST", "/api/practice/template-copy", Some(copy(a, b, part))).await;
+            assert_eq!((status, err(&e)), (StatusCode::FORBIDDEN, Some("area_restricted")), "{part}");
+        }
+    }
+    // Settings parts are still his to copy, and a view of accounting reads a chart but changes none.
+    omar.ok("POST", "/api/practice/template-copy", Some(copy(&from, &to, "rules"))).await;
+    owner.ok("PUT", &access, Some(json!({ "access": { "accounting": "view", "payroll": "none" } }))).await;
+    omar.ok("POST", "/api/practice/template-copy", Some(copy(&from, &to, "accounts"))).await;
+    let (status, _) = omar.call("POST", "/api/practice/template-copy", Some(copy(&to, &from, "accounts"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    omar.ok("POST", "/api/practice/template-copy", Some(copy(&from, &to, "folders"))).await;
+    let got = omar.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
+    let names: Vec<&str> = got.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Contracts"], "a folder of an area closed to him stays out, with what is below it");
+}

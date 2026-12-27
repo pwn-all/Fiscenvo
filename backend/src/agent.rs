@@ -1,6 +1,7 @@
 //! AI agent chat. A tool-using assistant on the company's AI provider (Claude, ChatGPT, Grok or Gemini) that
 //! reads company data and prepares work through the same functions as the API, so validation,
-//! permissions and audit are identical. It never issues, deletes, files or changes settings.
+//! permissions and audit are identical. Critical tools (issue, submit, delete, approve) follow the company's
+//! setting: not offered, confirmed by the member, or run at once. Settings, the team and filing have no tool.
 //! Chats are private to their author, encrypted with the company key and purged 90 days after the
 //! last message.
 

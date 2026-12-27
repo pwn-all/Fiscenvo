@@ -1894,21 +1894,20 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     f.data.links.iter().map(|l| LinkIn { kind: l.kind.clone(), id: Some(l.id) }).collect();
                 wanted.push(asked);
                 let links = resolve(st, ctx, &wanted, &f.data.links).await?;
-                let added = links.last().cloned();
-                let data = FileData { links, ..f.data.clone() };
-                let mut tx = ctx.begin(&st.db).await?;
-                sqlx::query("UPDATE files SET data = $2, updated_at = now() WHERE id = $1")
-                    .bind(file)
-                    .bind(seal_doc(&ctx.dek, "files", file, &data))
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
+                let asked = wanted.last().expect("just added");
+                let added = links.into_iter().find(|l| l.kind == asked.kind && Some(l.id) == asked.id);
+                // Added to the file as it is now, under its lock: a colleague's edit meanwhile is kept.
+                if let Some(link) = added.clone() {
+                    let mut tx = ctx.begin(&st.db).await?;
+                    add_link_in(&mut tx, ctx, file, link).await?;
+                    tx.commit().await?;
+                }
                 ctx.audit(&st.db, "file.updated", json!({ "file_id": file, "via": "assistant" })).await;
                 let label = added.map(|l| l.label).unwrap_or_default();
                 let card = ChatAction {
                     tool: name.into(),
                     ok: true,
-                    summary: format!("{} linked to {label}", data.name),
+                    summary: format!("{} linked to {label}", f.data.name),
                     link: Some(format!("/c/{}/files?file={file}", ctx.id)),
                 };
                 Ok((json!({ "ok": true, "file_id": file, "linked_to": label }), Some(card)))
