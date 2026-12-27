@@ -581,22 +581,33 @@ fn link(st: &AppState, ctx: &CompanyCtx) -> String {
 
 /// Emails the owner and admins (not the submitter) about a new request, in the background.
 pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, kind: &str, label: &str, amount_aed: Decimal) {
-    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+    notify_submitted_by(st, ctx, ctx.auth.user_id, kind, label, amount_aed).await
+}
+
+/// The same for a document `by` entered, whoever's action submits it.
+pub(crate) async fn notify_submitted_by(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    by: Uuid,
+    kind: &str,
+    label: &str,
+    amount_aed: Decimal,
+) {
+    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT u.email, s.name FROM memberships m JOIN users u ON u.id = m.user_id JOIN users s ON s.id = $2 \
          WHERE m.company_id = $1 \
          AND (m.valid_until IS NULL OR m.valid_until > now()) \
          AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
     )
     .bind(ctx.id)
-    .bind(ctx.auth.user_id)
+    .bind(by)
     .fetch_all(&st.db)
     .await;
-    let Ok(to) = rows else { return };
-    if to.is_empty() {
-        return;
-    }
+    let Ok(rows) = rows else { return };
+    let (to, names): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let Some(who) = names.first() else { return };
     let (en, ar) = kind_text(kind);
-    let (who, total, link) = (&ctx.auth.name, grouped(amount_aed), link(st, ctx));
+    let (total, link) = (grouped(amount_aed), link(st, ctx));
     let subject = format!("To approve: {en} · {label} · AED {total} / للموافقة");
     let body = format!(
         "{who} sent this for approval: {en} · {label} · AED {total}.\nReview it here:\n{link}\n\n\

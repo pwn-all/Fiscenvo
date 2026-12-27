@@ -572,6 +572,29 @@ impl ReceiptBill {
         let Some((through, of)) = self.billed.filter(|b| b.1 > Decimal::ZERO) else { return self.amount };
         round2(line * through / of) - round2(line * (through - self.quantity) / of)
     }
+
+    /// What `bill` charges for the units above or below the price they came in at on `received`, from the day both are
+    /// in the books.
+    fn price(&self, bill: &StoredExpense, received: Date) -> Option<(Date, Decimal)> {
+        self.billed.filter(|_| !bill.data.credit_note)?;
+        let difference = self.cost(bill) - self.amount;
+        (!difference.is_zero()).then_some((bill.data.tax_point()?.max(received), difference))
+    }
+
+    /// The cost of receipt `id` that `bill` clears.
+    fn linked(&self, bill: &StoredExpense, id: Uuid, date: Date, memo: String) -> Option<LinkedCost> {
+        let amount = self.cost(bill);
+        (amount > Decimal::ZERO).then_some(LinkedCost {
+            id,
+            bill: bill.id,
+            date,
+            amount,
+            part: self.part,
+            legacy: self.legacy_cash,
+            landed_number: None,
+            memo,
+        })
+    }
 }
 
 /// A stored movement (encrypted in `stock_movements.data`). Sales are derived from invoices.
@@ -614,6 +637,10 @@ pub struct MovementData {
     /// shared with units already sold short. A movement without it keeps the entries it was recorded with.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub excise_by_units: bool,
+    /// AED per unit a write-down reached, kept by the server: what comes in before it later changes the amount written
+    /// off, not what a unit is worth (IAS 2.9). A write-down without it keeps its amount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_to: Option<Decimal>,
 }
 
 impl MovementData {
@@ -773,6 +800,8 @@ pub struct Event {
     pub kind: EventKind,
     pub quantity: Decimal,
     pub unit_cost: Option<Decimal>,
+    /// The value per unit a write-down reached (`MovementData::written_to`).
+    pub written_to: Option<Decimal>,
     pub location: Uuid,
     pub source_id: Uuid,
     pub reference: String,
@@ -846,8 +875,8 @@ fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
 struct Trace {
     /// The receipt's units.
     units: Decimal,
-    /// The write-down those units took, in AED.
-    loss: Decimal,
+    /// They were here at a write-down. Units mix, so all of its loss is theirs to change.
+    written_down: bool,
 }
 
 type Traces = BTreeMap<Uuid, Trace>;
@@ -886,7 +915,7 @@ impl Pool {
             let new = traces.get(id).copied().unwrap_or_default();
             if self.qty > Decimal::ZERO {
                 t.units = (self.qty * t.units + quantity * new.units) / after;
-                t.loss = (self.qty * t.loss + quantity * new.loss) / after;
+                t.written_down |= new.written_down;
             } else if after >= Decimal::ZERO {
                 *t = new;
             }
@@ -921,14 +950,8 @@ impl Pool {
             self.val += share;
             return (share, Decimal::ZERO);
         }
-        let mut written_down = Decimal::ZERO;
-        if let Some(t) = self.traces.get_mut(&r) {
-            let loss = round2(t.loss * self.qty).min(self.written_down);
-            if loss > Decimal::ZERO {
-                written_down = share.max(-loss);
-                t.loss = (loss + written_down) / self.qty;
-            }
-        }
+        let here = self.written_down > Decimal::ZERO && self.traces.get(&r).is_some_and(|t| t.written_down);
+        let written_down = if here { share.max(-self.written_down) } else { Decimal::ZERO };
         self.written_down += written_down;
         // A cheaper bill never takes the stock below nothing.
         let change = (share - written_down).max(-self.val.max(Decimal::ZERO));
@@ -1123,19 +1146,18 @@ fn value_pools(
             // `item_postings`).
             EventKind::Value => {
                 let p = pools.get_mut(&key).expect("pool");
-                let amount = e.unit_cost.unwrap_or_default();
+                let amount = match e.written_to.filter(|_| p.qty > Decimal::ZERO) {
+                    Some(unit) => round2(unit * p.qty - p.val),
+                    None => e.unit_cost.unwrap_or_default(),
+                };
                 // IAS 2.33: only the loss on units still held is reversible.
                 let change = if p.qty > Decimal::ZERO {
                     let change = amount.max(-p.val.max(Decimal::ZERO)).min(p.written_down);
-                    for t in p.traces.values_mut() {
-                        if change < Decimal::ZERO {
-                            t.loss -= change * t.units / p.qty;
-                        } else if p.written_down > Decimal::ZERO {
-                            t.loss -= t.loss * change / p.written_down;
-                        }
-                    }
                     p.val += change;
                     p.written_down -= change;
+                    for t in p.traces.values_mut() {
+                        t.written_down = change < Decimal::ZERO || t.written_down && !p.written_down.is_zero();
+                    }
                     p.avg = p.val / p.qty;
                     change
                 } else {
@@ -1201,7 +1223,7 @@ fn value_pools(
                     && let Some((received, _)) = unpriced.get_mut(&e.source_id)
                 {
                     *received += e.quantity;
-                    traces.insert(e.source_id, Trace { units: Decimal::ONE, loss: Decimal::ZERO });
+                    traces.insert(e.source_id, Trace { units: Decimal::ONE, written_down: false });
                 }
                 variance = p.inflow(e.quantity, c, change, &traces);
                 (c, change)
@@ -1556,6 +1578,7 @@ async fn valuations_with(
             kind,
             quantity,
             unit_cost: if kind == EventKind::Value { m.data.value } else { m.data.unit_cost },
+            written_to: m.data.written_to,
             location,
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
@@ -1584,12 +1607,9 @@ async fn valuations_with(
     let bills = expenses::load_ids(st, ctx, &Vec::from_iter(ids)).await?;
     let bills: HashMap<Uuid, StoredExpense> = bills.into_iter().map(|b| (b.id, b)).collect();
     for (item, e, b) in priced {
-        let Some(bill) = bills.get(&b.expense_id).filter(|x| !x.data.credit_note) else { continue };
-        let Some(day) = bill.data.tax_point() else { continue };
-        let difference = b.cost(bill) - b.amount;
-        if !difference.is_zero() {
+        if let Some((date, difference)) = bills.get(&b.expense_id).and_then(|bill| b.price(bill, e.date)) {
             let receipt = Some(LandedReceipt { id: e.source_id, largest_remainder: true });
-            push(item, Event { date: day.max(e.date), unit_cost: Some(difference), receipt, ..e });
+            push(item, Event { date, unit_cost: Some(difference), receipt, ..e });
         }
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
@@ -1601,6 +1621,7 @@ async fn valuations_with(
             kind,
             quantity,
             unit_cost: None,
+            written_to: None,
             location: s.doc.input.location_id.unwrap_or(main),
             source_id: s.id,
             reference: s.number.clone().unwrap_or_default(),
@@ -1831,6 +1852,50 @@ pub(crate) async fn ensure_clearing_open(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
+/// What a purchase in the books does to a receipt it bills: the lines posted on a day, of a clearing entry on its basis or
+/// (no basis) of the receipt's price.
+type BillEffect = (Option<Basis>, Date, Uuid, Vec<PostLine>);
+
+pub(crate) async fn bill_effects(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    bill: &StoredExpense,
+) -> AppResult<Vec<BillEffect>> {
+    let (mut out, mut costs) = (Vec::new(), Vec::new());
+    if !bill.booked() {
+        return Ok(out);
+    }
+    for m in movements_on(db, ctx).await? {
+        let Some(date) = v::parse_date(&m.data.date) else { continue };
+        for b in m.data.shares().iter().filter(|b| b.expense_id == bill.id) {
+            if let Some((day, difference)) = b.price(bill, date) {
+                out.push((None, day, m.id, vec![ledger::signed(acct::INVENTORY, difference)]));
+            }
+            costs.extend(b.linked(bill, m.id, date, String::new()));
+        }
+    }
+    let entries = clearings(costs, &HashMap::from([(bill.id, bill.clone())]));
+    out.extend(entries.into_iter().map(|(basis, p)| (basis, p.date, p.source_id.unwrap_or_default(), p.lines)));
+    Ok(out)
+}
+
+/// `409 period_locked` when a change of a purchase (its `bill_effects` before and after) would move a closed period: a
+/// receipt's price changes every later cost of sales, a clearing entry only its own day.
+pub(crate) async fn ensure_effects_open(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    before: &[BillEffect],
+    after: &[BillEffect],
+) -> AppResult<()> {
+    let gone = before.iter().filter(|e| !after.contains(e));
+    let new = after.iter().filter(|e| !before.contains(e));
+    let (prices, entries): (Vec<_>, Vec<_>) = gone.chain(new).partition(|e| e.0.is_none());
+    if let Some(first) = prices.iter().map(|e| e.1).min() {
+        ensure_after_locked(st, ctx, first).await?;
+    }
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, entries.iter().map(|e| e.1)).await
+}
+
 /// Inventory postings for the ledger (see `registry::module_postings`).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let items = load_items(st, ctx).await?;
@@ -1864,20 +1929,9 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
             for a in v.history.iter().filter(|a| a.kind == EventKind::Receipt) {
                 let Some(shares) = links.get(&a.source_id) else { continue };
                 for share in shares {
-                    let Some(amount) = bills.get(&share.expense_id).map(|b| share.cost(b)) else { continue };
-                    if amount <= Decimal::ZERO {
-                        continue;
-                    }
-                    costs.push(LinkedCost {
-                        id: a.source_id,
-                        bill: share.expense_id,
-                        date: a.date,
-                        amount,
-                        part: share.part,
-                        legacy: share.legacy_cash,
-                        landed_number: None,
-                        memo: format!("Stock received, billed: {}", i.data.name),
-                    });
+                    let Some(bill) = bills.get(&share.expense_id) else { continue };
+                    let memo = format!("Stock received, billed: {}", i.data.name);
+                    costs.extend(share.linked(bill, a.source_id, a.date, memo));
                 }
             }
         }
@@ -1903,15 +1957,30 @@ pub fn on_hand_at(val: &Valuation, location: Option<Uuid>) -> Decimal {
     location.map_or(val.on_hand, |l| val.at(l))
 }
 
-pub fn is_low(item: &Item, val: &Valuation) -> bool {
-    rules(item).iter().any(|(loc, level, _)| on_hand_at(val, *loc) <= *level)
+/// Units per (item, location): reserved by orders, or still to arrive.
+pub type Units = HashMap<(Uuid, Uuid), Decimal>;
+
+/// Those of one item at `location` (`None`: at all).
+pub fn units_at(units: &Units, item: Uuid, location: Option<Uuid>) -> Decimal {
+    let here = |(i, l): &(Uuid, Uuid)| *i == item && location.is_none_or(|x| x == *l);
+    units.iter().filter(|(k, _)| here(k)).map(|(_, q)| *q).sum()
 }
 
-fn item_json(item: &Item, val: Option<&Valuation>) -> Value {
+/// At or below a reorder point with what confirmed orders leave (`orders::reserved`).
+pub fn is_low(item: &Item, val: &Valuation, reserved: &Units) -> bool {
+    rules(item).iter().any(|(loc, level, _)| on_hand_at(val, *loc) - units_at(reserved, item.id, *loc) <= *level)
+}
+
+/// `stock`: its valuation, and the units orders reserve.
+fn item_json(item: &Item, stock: Option<(&Valuation, &Units)>) -> Value {
     let mut out = serde_json::to_value(item).expect("item serialises");
-    out["stock"] = match val {
-        Some(v) => json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v),
-                           "locations": v.locations, "in_transit": v.in_transit(), "lots": lot_balances(v) }),
+    out["stock"] = match stock {
+        Some((v, reserved)) => {
+            let held = units_at(reserved, item.id, None);
+            json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v, reserved),
+                    "locations": v.locations, "in_transit": v.in_transit(), "lots": lot_balances(v),
+                    "reserved": held, "available": v.on_hand - held })
+        }
         None => Value::Null,
     };
     out
@@ -1940,15 +2009,20 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
             .await?;
         let id = Uuid::now_v7();
         let pending = StoredMovement { id, item_id: item.id, data: m.clone() };
-        let vals = valuations_with(st, ctx, std::slice::from_ref(item), None, Some(pending)).await?;
+        // Up to its day, whose last movement it is: the pool then holds what it reached.
+        let day = v::parse_date(&m.date);
+        let vals = valuations_with(st, ctx, std::slice::from_ref(item), day, Some(pending)).await?;
+        let val = &vals[&item.id];
         // This entry only: a sale dated back since can have cut what an earlier one restores.
-        for a in vals[&item.id].history.iter().filter(|a| a.source_id == id) {
+        for a in val.history.iter().filter(|a| a.source_id == id) {
             if a.unit_cost != a.value {
                 return Err(AppError::field(
                     "value",
                     if a.unit_cost > Decimal::ZERO { "exceeds_writedown" } else { "out_of_range" },
                 ));
             }
+            let pool = if val.per_location { a.location_id } else { Uuid::nil() };
+            m.written_to = val.pools.get(&pool).filter(|_| a.value < Decimal::ZERO).map(|p| p.avg);
         }
     } else {
         resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
@@ -1988,6 +2062,7 @@ pub async fn checked_movement(
 ) -> AppResult<MovementData> {
     ctx.require(Role::Accountant)?;
     m.receipt_bills.clear();
+    m.written_to = None;
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
@@ -2297,7 +2372,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
         items
             .iter()
             .filter(|i| i.data.archived == q.archived && matches(i, q.q.as_deref().unwrap_or("")))
-            .map(|i| crate::orders::with_reserved(item_json(i, vals.get(&i.id)), &reserved, i.id))
+            .map(|i| item_json(i, vals.get(&i.id).map(|v| (v, &reserved))))
             .collect(),
     ))
 }
@@ -2338,7 +2413,7 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let item = load_item(st, ctx, id).await?;
     let vals = valuations(st, ctx, std::slice::from_ref(&item)).await?;
     let reserved = crate::orders::reserved(st, ctx).await?;
-    let mut out = crate::orders::with_reserved(item_json(&item, vals.get(&id)), &reserved, id);
+    let mut out = item_json(&item, vals.get(&id).map(|v| (v, &reserved)));
     let history: Vec<&Applied> = vals.get(&id).map(|v| v.history.iter().rev().collect()).unwrap_or_default();
     out["movements"] = json!(history);
     Ok(out)
@@ -2520,14 +2595,14 @@ async fn stock_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let tracked: Vec<(&Item, &Valuation)> = items.iter().filter_map(|i| vals.get(&i.id).map(|v| (i, v))).collect();
     let reserved = crate::orders::reserved(st, ctx).await?;
     let summary = |(i, v): &(&Item, &Valuation)| {
-        let held = reserved.get(&i.id).copied().unwrap_or_default();
+        let held = units_at(&reserved, i.id, None);
         json!({ "id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code, "on_hand": v.on_hand,
-                "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v),
+                "average": v.average, "value": v.value, "reorder_level": i.data.reorder_level, "low": is_low(i, v, &reserved),
                 "locations": v.locations, "in_transit": v.in_transit(), "reserved": held, "available": v.on_hand - held })
     };
     Ok(json!({
         "items": tracked.iter().map(summary).collect::<Vec<_>>(),
-        "low_stock": tracked.iter().filter(|(i, v)| is_low(i, v)).map(summary).collect::<Vec<_>>(),
+        "low_stock": tracked.iter().filter(|(i, v)| is_low(i, v, &reserved)).map(summary).collect::<Vec<_>>(),
         "total_value": round2(tracked.iter().map(|(_, v)| v.value).sum()),
     }))
 }
@@ -2669,12 +2744,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "search_items" => {
                 let items = load_items(st, ctx).await?;
                 let vals = valuations(st, ctx, &items).await?;
+                let reserved = crate::orders::reserved(st, ctx).await?;
                 let all = input["include_archived"].as_str() == Some("true") || input["include_archived"] == true;
                 let found: Vec<Value> = items
                     .iter()
                     .filter(|i| (all || !i.data.archived) && matches(i, &s("query").unwrap_or_default()))
                     .take(30)
-                    .map(|i| item_json(i, vals.get(&i.id)))
+                    .map(|i| item_json(i, vals.get(&i.id).map(|v| (v, &reserved))))
                     .collect();
                 Ok((json!({ "items": found }), None))
             }
@@ -2766,6 +2842,7 @@ mod tests {
             kind,
             quantity: d(qty),
             unit_cost: cost.map(d),
+            written_to: None,
             location: Uuid::nil(),
             source_id: Uuid::now_v7(),
             reference: String::new(),
@@ -3053,7 +3130,17 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert!(is_low(&item, &v), "location b holds 3, at its reorder point");
+        assert!(is_low(&item, &v, &Units::new()), "location b holds 3, at its reorder point");
+        let reserved = |l: Uuid, q: &str| Units::from([((item.id, l), d(q))]);
+        let two = Item {
+            data: ItemData {
+                reorder: vec![ReorderRule { location_id: b, level: d("2"), quantity: None }],
+                ..item.data.clone()
+            },
+            ..item.clone()
+        };
+        assert!(!is_low(&two, &v, &reserved(a, "3")), "3 at b, the orders ship from a");
+        assert!(is_low(&two, &v, &reserved(b, "1")), "2 of the 3 at b are left");
         assert_eq!(rules(&item).len(), 1, "per-location points replace the overall one");
         assert!(item_postings(&item, &v).iter().all(|p| p.memo != "Stock adjustment: Paper"));
     }
@@ -3287,6 +3374,35 @@ mod tests {
         assert_eq!(v, aed(["70", "0", "80", "80"]));
         let v = end(down.iter().cloned().chain([later, priced(&r, "-50")]).collect());
         assert_eq!(v, aed(["120", "0", "30", "30"]));
+        // Units mix at one average: 100 at 10 worth 9 each, 10 of them billed at 5, cost 950. 5100 takes the 50.
+        let beside = |q: &str, loss: &str| {
+            let events = [ev(1, EventKind::Receipt, q, Some("10")), ev(2, EventKind::Value, "0", Some(loss))];
+            end([r.clone()].into_iter().chain(events).chain([priced(&r, "-50")]).collect())
+        };
+        assert_eq!(beside("90", "-100"), aed(["900", "0", "50", "50"]));
+        // 20 worth 8 each: cost 150 is below the 160, so nothing is written down any more.
+        assert_eq!(beside("10", "-40"), aed(["150", "0", "0", "0"]));
+
+        // The bill entered later but dated before, on or after the day of the write-down to 2 a unit: 20 in all six.
+        let worth = |unit: Option<&str>| Event { written_to: unit.map(d), ..down[1].clone() };
+        for day in [1, 2, 4] {
+            let billed = |aed: &str| {
+                end(vec![
+                    r.clone(),
+                    worth(Some("2")),
+                    Event { date: ev(day, EventKind::Price, "0", None).date, ..priced(&r, aed) },
+                ])
+            };
+            assert_eq!(billed("-50"), aed(["20", "0", "30", "30"]), "{day}");
+            assert_eq!(billed("20"), aed(["20", "0", "100", "100"]), "{day}");
+            assert_eq!(billed("-90"), aed(["10", "0", "0", "0"]), "{day}: cost 10, less than it is worth");
+        }
+        // 5 sold at 10 before it, entered later: the 5 left are worth 10.
+        let sale = ev(1, EventKind::Sale, "-5", None);
+        assert_eq!(end(vec![r.clone(), sale, worth(Some("2"))]), aed(["10", "50", "40", "40"]));
+        // One stored without the value it reached keeps its amount, as far as the cost goes.
+        let before = Event { date: r.date, ..priced(&r, "-50") };
+        assert_eq!(end(vec![r.clone(), worth(None), before]), aed(["0", "0", "50", "50"]));
     }
 
     #[test]

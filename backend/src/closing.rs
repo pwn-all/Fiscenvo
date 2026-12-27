@@ -214,6 +214,12 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     let left = balances.values().filter(|b| !b.is_zero()).count();
     let vals = crate::items::valuations_at(st, ctx, &items, Some(to)).await?;
     let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
+    // Recorded for the units and costs known then; what came in before them later left them another result.
+    let write_downs = vals
+        .values()
+        .flat_map(|v| &v.history)
+        .filter(|a| a.kind == crate::items::EventKind::Value && from <= a.date && a.unit_cost != a.value);
+    let write_downs = write_downs.count();
     let missing_rates = books.missing_closing_rates(to);
     let unfiled = crate::filings::unfiled_returns(st, ctx, from, to).await?;
     // Purchases of a company not registered for VAT that still claim input tax (Decree-Law Arts. 54, 55(1)).
@@ -233,6 +239,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
         item("clearing_balances", left, false, format!("{base}/accounting?tab=reports")),
         item("negative_stock", negative, false, format!("{base}/items")),
+        item("write_down_changed", write_downs, false, format!("{base}/items")),
         item("fx_not_revalued", missing_rates, false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled, false, format!("{base}/tax")),
         item("input_vat_not_registered", claimed, false, format!("{base}/expenses")),

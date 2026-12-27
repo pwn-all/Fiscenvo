@@ -950,6 +950,7 @@ mod tests {
             kind,
             quantity: d(qty),
             unit_cost: Some(d("10")),
+            written_to: None,
             location,
             source_id: Uuid::now_v7(),
             reference: String::new(),

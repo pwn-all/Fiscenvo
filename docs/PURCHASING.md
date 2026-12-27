@@ -91,7 +91,12 @@ the order is billed (turned into a purchase).
     AED 9.50 are worth AED 950. Editing the bill's price moves the difference with it. Bills linked to their receipts by
     earlier versions keep the order's price in stock and the difference in the bill's account; so does a bill whose
     lines are regrouped (`regrouped` on the order's bill), because they no longer say what each receipt cost, also for the
-    goods that arrive after it.
+    goods that arrive after it. Lines are regrouped when their number changes, a line takes another line's description, or
+    a line changes both its description and its net amount; another wording alone keeps the price.
+  - a filed or closed period never changes: a bill whose price differs from the order's is refused (`409 period_locked`)
+    when the later of its date of supply and the receipt's date is on or before the last closed day, also in an earlier
+    period still open, and any bill when it would clear a receipt on a closed day. This holds for a new, edited, approved,
+    reversed, replaced, deleted or restored bill: date the supplier's correction after the closed period.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name) and currency. An explicit order number
   (IBT-013, however its case, spaces and punctuation are written) takes precedence. A reference that names none of your
@@ -132,11 +137,12 @@ who recorded it approves it (Approvals → Documents, or `POST …/purchase-orde
 keeps it held (a disputed bill: the supplier sends a credit note) and it can still be approved later. The decision
 stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
 bank is a person's decision and is not held. A corrected copy of the bill is held from the member who entered the copy,
-also when another member's approval of the copy brings it to the order.
+also when another member's approval of the copy brings it to the order; the notice goes to the other approvers and names
+that member.
 
 Editing the supplier's bill recalculates the variance using its original order quantities, current
 amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
-requires a separate purchase (`409 linked_bill`). If the lines no longer correspond, the changed amounts are listed as
+requires a separate purchase (`409 linked_bill`). If the lines are regrouped, their amounts are listed as
 unordered for review. A prior exception or dispute needs a fresh decision after the bill's details
 change, even when the revised prices are now within tolerance. The latest request controls availability
 for batches. Notes and part-payments leave the match intact. Both decisions must include the request's

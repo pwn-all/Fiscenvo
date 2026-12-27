@@ -159,9 +159,25 @@ async fn quote_order_deliveries_invoices_and_deposit() {
         "draft orders are not delivered"
     );
 
+    // Low is what orders leave, wherever it shows: 100 on hand with a reorder level of 95, 10 of them ordered.
+    let low = async |b: &mut Browser| {
+        let (item, list) = (b.ok("GET", &item_url, None).await, b.ok("GET", &format!("{base}/items"), None).await);
+        let listed = list.as_array().unwrap().iter().find(|i| i["id"] == paper.as_str()).unwrap();
+        assert_eq!(listed["stock"]["low"], item["stock"]["low"]);
+        let stock = b.ok("GET", &format!("{base}/stock"), None).await;
+        let reorder = b.ok("GET", &format!("{base}/stock/reorder"), None).await;
+        let count = |v: &Value| v.as_array().unwrap().len();
+        (item["stock"]["low"].as_bool().unwrap(), count(&stock["low_stock"]), count(&reorder["suggestions"]))
+    };
+    let mut edit = b.ok("GET", &item_url, None).await;
+    edit["reorder_level"] = json!("95");
+    b.ok("PUT", &item_url, Some(edit)).await;
+    assert_eq!(low(&mut b).await, (false, 0, 0));
+
     // Confirmed: the ordered paper is reserved, not yet gone.
     b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
     assert_eq!(stock(&b.ok("GET", &item_url, None).await), (Decimal::from(100), Decimal::from(10), Decimal::from(90)));
+    assert_eq!(low(&mut b).await, (true, 1, 1));
     let pdf = b.call("GET", &format!("{o}/pdf"), None).await;
     assert!(pdf.0 == StatusCode::OK && pdf.1.as_str().unwrap().starts_with("%PDF"));
 

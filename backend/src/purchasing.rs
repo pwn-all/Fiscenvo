@@ -1405,7 +1405,7 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second
     // click waits for the first and finds the quantities billed.
     let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, req.allow_duplicate).await?;
-    let held = claim_bill(&mut tx, ctx, &mut po, &expense, lines, &[], &matching).await?;
+    let held = claim_bill(st, &mut tx, ctx, &mut po, &expense, lines, &[], &matching).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
     billed(st, ctx, &po, &expense, held).await;
@@ -1417,7 +1417,9 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
 /// purchase_order_changed`) rolls the expense back, so no quantity is billed twice. Only this bill's share of each received
 /// line is linked. A bill beyond the matching tolerances is held from payment batches until an admin
 /// approves it (an approval request of kind `bill`): returns whether it is held.
+#[allow(clippy::too_many_arguments)]
 pub async fn claim_bill(
+    st: &AppState,
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     po: &mut Po,
@@ -1447,6 +1449,9 @@ pub async fn claim_bill(
     po.expense_id = Some(expense.id);
     save_in(db, ctx, po).await?;
     link_stock(db, ctx, po, Some(expense.id)).await?;
+    // Also while it waits for approval: it could not be approved.
+    let booked = StoredExpense { approval: None, ..expense.clone() };
+    items::ensure_effects_open(st, ctx, &[], &items::bill_effects(db, ctx, &booked).await?).await?;
     if found.is_empty() {
         return Ok(false);
     }
@@ -1538,8 +1543,12 @@ pub(crate) async fn rematch(
 ) -> AppResult<Option<crate::approvals::Submitted>> {
     let copied = id != old.id;
     let (parts, before) = (data.parts(), old.data.parts());
-    let same_lines = parts.len() == before.len()
-        && (parts.len() == 1 || parts.iter().zip(&before).all(|(p, old)| p.description == old.description));
+    // A line reworded in its place still bills the same goods, unless it took another line's wording.
+    let same_line = |(p, old): (&ExpenseData, &ExpenseData)| {
+        p.description == old.description
+            || p.net_amount == old.net_amount && before.iter().all(|b| b.description != p.description)
+    };
+    let same_lines = parts.len() == before.len() && (parts.len() == 1 || parts.iter().zip(&before).all(same_line));
     if copied {
         // The purchase's row is locked by the caller and its order below: no new link can name the old bill.
         items::relink_bill(&mut *db, ctx, old.id, id, same_lines).await?;
@@ -2244,13 +2253,20 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
                 link_stock(&mut tx, ctx, &po, Some(id)).await?;
             }
         }
+        if original.is_none() {
+            let booked = StoredExpense { approval: None, ..e.clone() };
+            let effects = items::bill_effects(&mut tx, ctx, &booked).await?;
+            items::ensure_effects_open(st, ctx, &[], &effects).await?;
+        }
     }
     tx.commit().await?;
     if let Some(o) = &original {
         ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": o.id, "replaced_by": id })).await;
     }
     if let Some(doc) = held {
-        crate::approvals::notify_submitted(st, ctx, "bill", &doc.label, doc.amount_aed).await;
+        // Who entered the copy cannot release its hold; who approved it can.
+        let by = e.submitted_by.unwrap_or(ctx.auth.user_id);
+        crate::approvals::notify_submitted_by(st, ctx, by, "bill", &doc.label, doc.amount_aed).await;
     }
     e.updated_at = updated;
     ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;

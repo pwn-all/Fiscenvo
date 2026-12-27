@@ -736,6 +736,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                     transfer_order,
                     quantity: sign * l.quantity,
                     unit_cost: None,
+                    written_to: None,
                     location,
                     source_id: t.id,
                     reference: t.number.clone(),
@@ -1395,7 +1396,7 @@ pub struct Suggestion {
     /// The reorder point's location; `None`: the overall point on all stock.
     pub location_id: Option<Uuid>,
     pub on_hand: Decimal,
-    /// Of it, promised to customers on confirmed sales orders (`orders::reserved_at`).
+    /// Of it, promised to customers on confirmed sales orders (`orders::reserved`).
     pub reserved: Decimal,
     /// Still to arrive on open purchase orders (drafts included).
     pub on_order: Decimal,
@@ -1413,8 +1414,8 @@ pub struct Suggestion {
 pub fn suggestions(
     catalogue: &[Item],
     vals: &HashMap<Uuid, Valuation>,
-    on_order: &HashMap<(Uuid, Uuid), Decimal>,
-    reserved: &HashMap<(Uuid, Uuid), Decimal>,
+    on_order: &items::Units,
+    reserved: &items::Units,
 ) -> Vec<Suggestion> {
     let mut out = Vec::new();
     for item in catalogue {
@@ -1431,11 +1432,8 @@ pub fn suggestions(
         }
         for (location, level, quantity) in rules {
             let on_hand = items::on_hand_at(val, location);
-            let at = |list: &HashMap<(Uuid, Uuid), Decimal>| -> Decimal {
-                let here = |(i, l): &(Uuid, Uuid)| *i == item.id && location.is_none_or(|x| x == *l);
-                list.iter().filter(|(k, _)| here(k)).map(|(_, q)| *q).sum()
-            };
-            let (ordered, reserved) = (at(on_order), at(reserved));
+            let ordered = items::units_at(on_order, item.id, location);
+            let reserved = items::units_at(reserved, item.id, location);
             let available = on_hand - reserved;
             let short = level - available - ordered;
             let low = !forecast_only && available <= level;
@@ -1499,8 +1497,8 @@ pub fn suggestions(
 
 /// Units still to arrive per (item, location) on purchase orders that still take goods (drafts too; a partly billed
 /// or fully billed order still receives the rest), excluding closed and cancelled orders.
-async fn on_order(st: &AppState, ctx: &CompanyCtx, main: Uuid) -> AppResult<HashMap<(Uuid, Uuid), Decimal>> {
-    let mut out: HashMap<(Uuid, Uuid), Decimal> = HashMap::new();
+async fn on_order(st: &AppState, ctx: &CompanyCtx, main: Uuid) -> AppResult<items::Units> {
+    let mut out = items::Units::new();
     for po in purchasing::load_where(st, ctx, |po| po.status == "draft" || po.can_receive()).await? {
         let location = po.doc.input.location_id.unwrap_or(main);
         for l in &po.doc.input.lines {
@@ -1523,10 +1521,7 @@ pub async fn reorder_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Sugg
     }
     let vals = items::valuations(st, ctx, &catalogue).await?;
     let main = main_location(&load_locations(st, ctx).await?);
-    let mut reserved = HashMap::new();
-    for ((item, location), quantity) in crate::orders::reserved_at(st, ctx).await? {
-        *reserved.entry((item, location.unwrap_or(main))).or_default() += quantity;
-    }
+    let reserved = crate::orders::reserved(st, ctx).await?;
     Ok(suggestions(&catalogue, &vals, &on_order(st, ctx, main).await?, &reserved))
 }
 
@@ -2051,6 +2046,7 @@ mod tests {
             kind,
             quantity: d(quantity),
             unit_cost: None,
+            written_to: None,
             location,
             source_id: Uuid::now_v7(),
             reference: String::new(),
