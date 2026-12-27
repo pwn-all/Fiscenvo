@@ -757,7 +757,9 @@ sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.
 **Accounting → Reports** shows, besides the general ledger, exchange differences and the ageing, five statements built
 from the same derived postings (`backend/src/ledger/statements.rs`). They meet what Ministerial Decision
 114/2023 Art. 1 counts as financial statements (with the statement of changes in equity and of cash flows) under IFRS or
-IFRS for SMEs (Art. 4).
+IFRS for SMEs (Art. 4). For years beginning from 1 January 2027 the IFRS for SMEs label means
+the third edition. Section 23 uses a five-step revenue model. Prepare the reconciliation of financing liabilities
+in the notes separately. The finance and operating lease model continues.
 
 | Statement | What it shows |
 |---|---|

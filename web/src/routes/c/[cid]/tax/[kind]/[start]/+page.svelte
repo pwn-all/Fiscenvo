@@ -65,7 +65,7 @@
 	let adj = $state<Record<string, string>>({});
 	let adjErrors = $state<Record<string, string>>({});
 	let corrections = $state<VatCorrection[]>([]);
-	let ctErrors = $state<{ period: string; increase: string; description: string }[]>([]);
+	let ctErrors = $state<{ period: string; increase: string; revenue?: string; description: string }[]>([]);
 	let corrErrors = $state<Record<string, string>>({});
 	let notes = $state('');
 	let sbr = $state(false);
@@ -233,7 +233,7 @@
 	// and checked (its missing name, date or amount refused, not lost).
 	const typed = {
 		foreign: (x: ForeignSource) => !!(x.country || x.income?.trim() || x.tax_paid?.trim() || x.evidence?.trim()),
-		income: (x: ParticipationIncome) => !!(x.participation || x.kind || x.date || x.amount?.trim()),
+		income: (x: ParticipationIncome) => !!(x.participation || x.kind || x.date || x.amount?.trim() || x.issuer_deduction?.trim()),
 		ip: (x: IpAsset) => !!(x.name.trim() || x.overall_income?.trim() || x.qualifying_expenditure?.trim() || x.overall_expenditure?.trim() || x.records_kept)
 	};
 	/** Rows of `list` typed in but missing what every such row needs: `{ "ct.<name>.<i>.<field>": "required" }`. */
@@ -255,10 +255,11 @@
 			body.ct = {
 				...ctIn,
 				turnover: amount(ctIn.turnover),
+				mne_prior_revenue: amount(ctIn.mne_prior_revenue),
 				foreign_tax: (ctIn.foreign_tax ?? [])
 					.filter(typed.foreign)
 					.map((x) => ({ ...x, income: amount(x.income), tax_paid: amount(x.tax_paid) ?? '0', evidence: x.evidence?.trim() || null })),
-				participation_income: (ctIn.participation_income ?? []).filter(typed.income).map((x) => ({ ...x, amount: amount(x.amount) ?? '0' })),
+				participation_income: (ctIn.participation_income ?? []).filter(typed.income).map((x) => ({ ...x, issuer_deduction: amount(x.issuer_deduction), amount: amount(x.amount) ?? '0' })),
 				ip_assets: (ctIn.ip_assets ?? [])
 					.filter(typed.ip)
 					.map((x) => ({ ...x, overall_income: amount(x.overall_income) ?? '0', qualifying_expenditure: amount(x.qualifying_expenditure) ?? '0', overall_expenditure: amount(x.overall_expenditure) ?? '0' })),
@@ -268,7 +269,7 @@
 				auditor: ctIn.audited ? ctIn.auditor?.trim() || null : null,
 				rd: rdBody(ctIn.rd, decimalInput)
 			};
-			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: dec(x.increase), description: x.description.trim() }));
+			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: dec(x.increase), revenue: x.revenue?.trim() ? dec(x.revenue) : undefined, description: x.description.trim() }));
 		}
 		if (kind === 'excise') body.stockpile = stockpile.map((r) => ({ ...r, previous_duty: dec(r.previous_duty), excluded: dec(r.excluded) }));
 		if (kind === 'excise' || kind === 'vat') body.corrections = corrections.map((c) => ({ ...c, amount: dec(c.amount), vat: dec(c.vat), found_on: c.found_on || undefined }));
@@ -690,7 +691,7 @@
 				     before may only be reduced or removed. -->
 				{@const grouped = f.checks.some((c) => c.code === 'ct_tax_group_member')}
 				{#if (editable && !grouped) || ctErrors.length}
-					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} addable={!grouped} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
+					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} addable={!grouped} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string | null }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
 			{/if}
 

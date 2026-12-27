@@ -73,6 +73,7 @@
 		});
 	});
 
+	const scheduleName = (id: string) => schedule?.parties?.find((p) => p.id === id)?.name ?? partyName(id);
 	const partyName = (id: string) => parties?.find((p) => p.id === id)?.name ?? t('rp.unknown');
 	const editable = $derived(canWrite() && !!classificationVersion(docs, start));
 
@@ -314,7 +315,7 @@
 								{#each schedule.rows as r, i (i)}
 									{@const key = `${r.party}:${r.type}`}
 									<tr>
-										<td>{partyName(r.party)}</td>
+										<td>{scheduleName(r.party)}</td>
 										<td>{tc('tp.type', r.type)}</td>
 										<td class="num">{money(r.income)}</td>
 										<td class="num">{money(r.expenditure)}</td>
@@ -334,7 +335,7 @@
 									{#each schedule.connected as c (`${c.party}:${c.type ?? ''}`)}
 										{@const key = c.type ? `${c.party}:${c.type}:connected` : `${c.party}:connected`}
 										<tr>
-											<td>{partyName(c.party)}{#if Number(c.related ?? 0)}<span class="small muted block">{t('ctx.tp_with_related', { amount: money(c.related!) })}</span>{/if}</td>
+											<td>{scheduleName(c.party)}{#if Number(c.related ?? 0)}<span class="small muted block">{t('ctx.tp_with_related', { amount: money(c.related!) })}</span>{/if}</td>
 											<td>{c.type ? tc('tp.type', c.type) : t('tp.value')}</td>
 											<td class="num"></td>
 											<td class="num">{money(c.own_payment ?? c.value)}</td>
@@ -443,6 +444,7 @@
 		<div class="stack tight">
 			<label class="check"><input type="checkbox" bind:checked={draft.related_party} /><span>{t('rp.related_party')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.connected_person} /><span>{t('rp.connected_person')}</span></label>
+			{#if draft.connected_person}<p class="small muted">{t('ctx.officer_hint')}</p>{/if}
 			{#if errs.related_party}<span class="err" role="alert">{tc('v', errs.related_party)}</span>{/if}
 		</div>
 		<Field id="rp-basis" label={t('rp.basis')} bind:value={draft.basis} options={TP_BASES.map((b) => ({ value: b, label: tc('rp.basis', b) }))} error={errs.basis} />
@@ -461,6 +463,9 @@
 			<label class="check"><input type="checkbox" bind:checked={draft.exempt} /><span>{t('ctx.rp_exempt')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.sbr} /><span>{t('ctx.rp_sbr')}</span></label>
 			<label class="check"><input type="checkbox" bind:checked={draft.other_rate} /><span>{t('ctx.rp_other_rate')}</span></label>
+			{#if draft.country !== 'AE' || draft.same_rate_uae_pe}
+				<label class="check"><input type="checkbox" bind:checked={draft.same_rate_uae_pe} /><span>{t('ctx.rp_uae_pe')}</span></label>
+			{/if}
 			<label class="check"><input type="checkbox" bind:checked={draft.independent} /><span>{t('ctx.rp_independent')}</span></label>
 		</fieldset>
 		<div class="row end">

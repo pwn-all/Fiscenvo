@@ -48,6 +48,9 @@ pub struct Participation {
     /// Aggregated acquisition cost in AED (MD 116/2023 Art. 8(2)), when known.
     pub acquisition_cost: Option<Decimal>,
     pub acquired_on: String,
+    /// Art. 23(9) exchange, first transfer for a continuous Art. 27 series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_on: Option<String>,
     /// Bought to be held for 12 months or more (Art. 23(2)(a)).
     pub intends_12_months: bool,
     /// The headline (or demonstrated effective) rate of the tax on its profits, in percent (MD 116/2023 Art. 6).
@@ -74,6 +77,9 @@ pub struct Income {
     /// In AED, included in the accounting income: gains positive, losses negative.
     pub amount: Decimal,
     pub description: Option<String>,
+    /// Art. 23(6)(a), deductible by the issuer under its own tax law.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer_deduction: Option<Decimal>,
 }
 
 /// One income line and whether it is exempt, with the condition that failed or the article that exempts it.
@@ -85,6 +91,8 @@ pub struct Line {
     pub date: String,
     pub amount: Decimal,
     pub exempt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt_portion: Option<Decimal>,
     /// "art_22_1" (UAE dividend) or "art_23"; the failed condition otherwise.
     pub reason: String,
 }
@@ -95,7 +103,9 @@ fn held_on(p: &Participation, day: Date) -> bool {
 }
 
 fn held_for_year(p: &Participation, day: Date) -> bool {
-    v::parse_date(&p.acquired_on).and_then(|a| crate::sales::add_months(a, 12)).is_some_and(|full| day >= full)
+    v::parse_date(p.exchange_on.as_deref().unwrap_or(&p.acquired_on))
+        .and_then(|a| crate::sales::add_months(a, 12))
+        .is_some_and(|full| day >= full)
 }
 
 /// Why `p` does not exempt income of `kind` dated `day` (`None`: exempt), checked in the order of Art. 23(2).
@@ -105,6 +115,11 @@ fn failure(p: &Participation, kind: &str, day: Date, start: Date) -> Option<&'st
     }
     if p.country == "AE" && kind == "dividend" {
         return None; // Art. 22(1)
+    }
+    if let Some(exchange) = &p.exchange_on
+        && v::parse_date(exchange).and_then(|d| crate::sales::add_months(d, 24)).is_none_or(|until| day < until)
+    {
+        return Some("exchange_restricted");
     }
     let cost = p.acquisition_cost.is_some_and(|c| c >= Decimal::from(MIN_COST));
     if p.percent < Decimal::from(MIN_PERCENT) && !cost {
@@ -172,6 +187,9 @@ pub(crate) fn lines_with_holdings(
             let reason = match (fails, p) {
                 (Some(f), _) => f,
                 (None, Some(p)) if p.country == "AE" && i.kind == "dividend" => "art_22_1",
+                _ if i.kind == "dividend" && i.issuer_deduction.is_some_and(|v| v > Decimal::ZERO && v >= i.amount) => {
+                    "issuer_deduction"
+                }
                 _ => "art_23",
             };
             Line {
@@ -180,7 +198,11 @@ pub(crate) fn lines_with_holdings(
                 kind: i.kind.clone(),
                 date: i.date.clone(),
                 amount: round2(i.amount),
-                exempt: fails.is_none(),
+                exempt: fails.is_none() && reason != "issuer_deduction",
+                exempt_portion: i
+                    .issuer_deduction
+                    .filter(|v| reason == "art_23" && i.kind == "dividend" && *v > Decimal::ZERO)
+                    .map(|v| round2(i.amount - v)),
                 reason: reason.into(),
             }
         })
@@ -189,7 +211,7 @@ pub(crate) fn lines_with_holdings(
 
 /// What the exemption takes out of taxable income: exempt gains less exempt losses.
 pub fn exempt(lines: &[Line]) -> Decimal {
-    round2(lines.iter().filter(|l| l.exempt).map(|l| l.amount).sum())
+    round2(lines.iter().filter(|l| l.exempt).map(|l| l.exempt_portion.unwrap_or(l.amount)).sum())
 }
 
 /// Holdings meant to be kept 12 months but disposed of earlier: the income they exempted is taxed in the period of the
@@ -234,6 +256,14 @@ pub fn validate(list: &mut [Participation], e: &mut Errors) {
         if acquired.is_none() {
             e.add(f("acquired_on"), "invalid_date");
         }
+        p.exchange_on = p.exchange_on.take().filter(|d| !d.trim().is_empty());
+        if let Some(day) = &p.exchange_on {
+            match v::parse_date(day) {
+                None => e.add(f("exchange_on"), "invalid_date"),
+                Some(d) if acquired.is_some_and(|a| d > a) => e.add(f("exchange_on"), "out_of_range"),
+                _ => {}
+            }
+        }
         p.disposed_on = p.disposed_on.take().filter(|d| !d.trim().is_empty());
         match p.disposed_on.as_deref().map(v::parse_date) {
             Some(None) => e.add(f("disposed_on"), "invalid_date"),
@@ -265,6 +295,13 @@ pub fn validate_income(list: &[Income], register: &[Participation], start: Date,
             Some(_) => {}
         }
         e.decimal(&f("amount"), x.amount, -max, max, 2);
+        if let Some(value) = x.issuer_deduction {
+            if x.kind != "dividend" || holding.is_some_and(|p| p.country == "AE") {
+                e.add(f("issuer_deduction"), "invalid");
+            } else {
+                e.decimal(&f("issuer_deduction"), value, Decimal::ZERO, x.amount.min(max), 2);
+            }
+        }
         e.opt_text(&f("description"), &x.description, 200);
     }
 }
@@ -346,6 +383,19 @@ mod tests {
         let day = date!(2026 - 06 - 30);
         let ok = holding("5", "2025-05-15", "SA", "9");
         assert_eq!(failure(&ok, "dividend", day), None);
+        for (deduction, expected) in [("0", "100000"), ("40000", "60000"), ("100000", "0")] {
+            let item = Income {
+                participation: ok.id,
+                kind: "dividend".into(),
+                date: "2026-06-30".into(),
+                amount: d("100000"),
+                issuer_deduction: Some(d(deduction)),
+                ..Default::default()
+            };
+            let rows = lines(std::slice::from_ref(&ok), &[item], day, day);
+            assert_eq!(exempt(&rows), d(expected));
+            assert_eq!(rows[0].exempt, expected != "0");
+        }
         assert_eq!(failure(&holding("4.9999", "2025-05-15", "SA", "9"), "dividend", day), Some("ownership_below_5"));
         let young = holding("5", "2026-04-30", "SA", "9");
         assert_eq!(failure(&young, "dividend", day), Some("held_under_12_months"));
@@ -367,6 +417,16 @@ mod tests {
         let p = holding("10", "2025-03-15", "GB", "25");
         assert_eq!(failure(&p, "disposal", date!(2026 - 03 - 14)), Some("held_under_12_months"));
         assert_eq!(failure(&p, "disposal", date!(2026 - 03 - 15)), None);
+        let mut exchange =
+            Participation { exchange_on: Some("2025-01-01".into()), ..holding("10", "2025-01-01", "GB", "25") };
+        for day in [date!(2026 - 07 - 01), date!(2026 - 12 - 31)] {
+            assert_eq!(failure(&exchange, "disposal", day), Some("exchange_restricted"));
+        }
+        assert_eq!(failure(&exchange, "disposal", date!(2027 - 01 - 01)), None);
+        exchange.acquired_on = "2026-10-01".into();
+        assert_eq!(failure(&exchange, "disposal", date!(2027 - 01 - 01)), None);
+        exchange.country = "AE".into();
+        assert_eq!(failure(&exchange, "dividend", date!(2026 - 11 - 01)), None);
         let small =
             |cost: &str| Participation { acquisition_cost: Some(d(cost)), ..holding("1", "2024-01-01", "GB", "25") };
         assert_eq!(failure(&small("3999999.99"), "dividend", date!(2026 - 01 - 01)), Some("ownership_below_5"));
@@ -390,6 +450,7 @@ mod tests {
             date: "2026-06-30".into(),
             amount: d(amount),
             description: None,
+            issuer_deduction: None,
         };
         let ls = lines(
             &[p.clone(), gone.clone()],

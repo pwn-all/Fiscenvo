@@ -442,8 +442,9 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
     shared R&D staff once per cost contribution arrangement.
   - **Transfer pricing disclosure**: tag related parties and connected persons (a connected person tested with
     its related parties), aggregate their transactions by type and see whether the AED 40M / 4M / 500K schedules
-    are required; record the TP method and arm's length value per row (upward adjustments taxed, downward ones once
-    the FTA approved them); listed and regulated companies pay connected persons without the market value limit
+    are required. Record the TP method and arm’s length values, deduct and disclose every Art. 34(1) decrease,
+    and confirm evidence. From 2026, related-party market income feeds the revenue thresholds.
+    For the market value rule, listed and regulated companies pay connected persons without the market value limit
     (Art. 36(6)); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
     (5% / AED 5M; within it, the 9% tax, interest limits and tax loss relief apply to taxable operations), Qualifying IP by the nexus fraction, the

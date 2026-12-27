@@ -138,6 +138,7 @@ async fn export_backup(
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
             "ct_first_period_start": t.ct_first.map(|(a,_)| a.to_string()),
             "ct_first_period_end": t.ct_first.map(|(_,b)| b.to_string()),
+            "ct_uae_formation": t.ct_uae_formation,
             "ct_transitions": t.ct_transitions,
         })) },
         "customers": customers, "invoices": invoices, "expenses": expenses,
@@ -1600,7 +1601,7 @@ async fn import_backup(
                 && ct_start.is_some() == ct_end.is_some()
                 && filings::valid_ct_calendar(c as i32, ct_start.zip(ct_end), &changes, natural)
             {
-                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9 WHERE id=$1 AND vat_period_months IS NULL")
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9, ct_uae_formation=$10 WHERE id=$1 AND vat_period_months IS NULL")
                     .bind(ctx.id)
                     .bind(m as i32)
                     .bind(a)
@@ -1610,6 +1611,7 @@ async fn import_backup(
                     .bind(ct_start)
                     .bind(ct_end)
                     .bind(sqlx::types::Json(changes))
+                    .bind(t["ct_uae_formation"].as_bool().unwrap_or(false))
                     .execute(&mut *tx)
                     .await?;
             }

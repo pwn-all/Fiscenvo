@@ -109,6 +109,7 @@
 		<div class="grid c2">
 			<Field id="pt-pct" label={t('ctx.part_percent')} bind:value={draft.percent} inputmode="decimal" dir="ltr" error={errs.percent} />
 			<Field id="pt-cost" label={t('ctx.part_cost')} hint={t('ctx.part_cost_hint')} bind:value={draft.acquisition_cost as string} optional inputmode="decimal" dir="ltr" error={errs.acquisition_cost} />
+			<Field id="pt-exchange" label={t('ctx.part_exchange')} type="date" optional bind:value={draft.exchange_on} error={errs.exchange_on} />
 			<Field id="pt-acq" label={t('ctx.part_acquired')} type="date" bind:value={draft.acquired_on} error={errs.acquired_on} />
 			<Field id="pt-disp" label={t('ctx.part_disposed_on')} type="date" bind:value={draft.disposed_on as string} optional error={errs.disposed_on} />
 			<Field id="pt-rate" label={t('ctx.part_rate')} hint={t('ctx.part_rate_hint')} bind:value={draft.tax_rate as string} optional inputmode="decimal" dir="ltr" error={errs.tax_rate} />

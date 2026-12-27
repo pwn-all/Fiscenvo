@@ -645,6 +645,14 @@ async fn foreign_credit_participations_and_realisation() {
         (r["foreign_credits"][0]["country"].as_str(), r["foreign_credits"][1]["credit"].as_str()),
         (Some("GB"), Some("0.00"))
     );
+    let capped = ceo
+        .ok("PUT", &ct, Some(json!({"ct":{"foreign_tax":[src("GB","575000","20000"),src("IN","575000","20000")]}})))
+        .await;
+    assert_eq!(capped["ct"]["foreign_tax_credit"], "18000.00");
+    for i in 0..2 {
+        assert_eq!(capped["ct"]["foreign_credits"][i]["credit"], "9000.00");
+        assert_eq!(capped["ct"]["foreign_credits"][i]["unused"], "11000.00");
+    }
     let (status, err) = ceo.call("PUT", &ct, Some(json!({ "ct": { "foreign_tax": [src("ZZ", "1", "1")] } }))).await;
     assert_eq!((status.as_u16(), err["fields"]["ct.foreign_tax.0.country"].as_str()), (422, Some("invalid")));
     // Every new claim must give its source income.
@@ -1023,6 +1031,16 @@ async fn rd_tax_credit_from_projects_to_the_return() {
         (Some("720000.00"), Some("96750.00"))
     );
     assert!(has_check(&f, "ct_rd_claim_documents") && has_check(&f, "ct_rd_audit_required"));
+    assert_eq!(f["ct"]["accounting_schedule"]["audit"]["required"], json!(["rd_claim"]));
+    let mut unaudited = claim(json!([spend(&pid, "400000", "200000")]), late26);
+    unaudited["ct"]["audited"] = json!(false);
+    ceo.ok("PUT", &ct26, Some(unaudited)).await;
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ct26}/confirm"), Some(json!({"item":item}))).await;
+    }
+    let (status, error) = ceo.call("POST", &format!("{ct26}/approve"), None).await;
+    assert_eq!(status.as_u16(), 409);
+    assert_eq!(error["error"], "ct_rd_audit_required");
     // Only the company's pre-approved projects, each once, and no negative amounts.
     let wid = website["id"].as_str().unwrap();
     let (status, err) = ceo.call("PUT", &ct26, Some(claim(json!([spend(wid, "0", "600000")]), late26))).await;
@@ -1944,6 +1962,27 @@ async fn disclosure_retests_relief_on_corrected_revenue() {
     assert_eq!(b.ok("PUT", &ct, Some(elect.clone())).await["ct"]["sbr_elected"], true);
     file(&mut b, &ct, "2026-03-01").await;
     assert_eq!(b.ok("PUT", &next, Some(elect)).await["ct"]["sbr_elected"], true);
+    for (revenue, impact, blocked) in
+        [("100000", "0.00", false), ("100000.01", "245250.00", true), ("200000", "245250.00", true)]
+    {
+        let f = b
+            .ok(
+                "PUT",
+                &next,
+                Some(json!({"ct_errors":[{"period":"2025-01-01","increase":"200000",
+            "revenue":revenue,"description":"Sales and costs corrected"}]})),
+            )
+            .await;
+        assert_eq!(f["ct"]["prior_period_errors"]["periods"][0]["tax_impact"], impact);
+        assert_eq!(has_check(&f, "ct_correction_needs_voluntary_disclosure"), blocked);
+        assert_eq!(f["ct"]["sbr_eligible"], !blocked);
+    }
+    let missing = b
+        .ok("PUT", &next, Some(json!({"ct_errors":[{"period":"2025-01-01","increase":"200000","description":"Sale"}]})))
+        .await;
+    assert!(has_check(&missing, "ct_error_revenue_required"));
+    assert!(missing["ct"]["prior_period_errors"]["periods"][0]["tax_impact"].is_null());
+    b.ok("PUT", &next, Some(json!({"ct_errors":[],"sbr_elected":true}))).await;
     let body = json!({"rows":[{"box":"taxable_income","amount":"200000"},{"box":"revenue","amount":"200000"}],
         "reason":"Sales omitted","aware_on":"2026-04-01"});
     let vd = b.ok("POST", &format!("{ct}/disclosures"), Some(body)).await;
@@ -2106,6 +2145,17 @@ async fn migrated_loss_enters_only_after_its_origin_period() {
     let Some(mut b) = owner("ct-origin").await else { return };
     let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2024-01-01", "ct_year_end_month":12});
     let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    for day in ["2022-12-31", "2023-11-29"] {
+        let (status, error) = b
+            .call(
+                "PUT",
+                &format!("{base}/ct-profile"),
+                Some(json!({"resident":true,"opening_losses":[{"origin_end":day,"amount":"800000"}]})),
+            )
+            .await;
+        assert_eq!(status.as_u16(), 422);
+        assert_eq!(error["fields"]["opening_losses.0.origin_end"], "out_of_range");
+    }
     b.ok(
         "PUT",
         &format!("{base}/ct-profile"),
@@ -2195,6 +2245,24 @@ async fn exemption_includes_dividends_booked_as_revenue() {
     assert_eq!(f["ct"]["tax_due"], "47250.00");
     let f = b.ok("PUT", &ct, Some(exemption("1000000.01"))).await;
     assert_eq!(f["ct"]["exempt_income"], "1000000.00");
+    let register = b
+        .ok(
+            "PUT",
+            &format!("{base}/ct-profile/participations"),
+            Some(json!({"participations":[
+                {"name":"Local LLC","country":"AE","percent":"1","acquired_on":"2025-01-01"}
+            ]})),
+        )
+        .await;
+    let f = b.ok("PUT",&ct,Some(json!({"adjustments":{"exempt_income":"0"},"ct":{"participation_income":[
+        {"participation":register["participations"][0]["id"],"kind":"dividend","date":"2025-04-02","amount":"100000"}
+    ]}}))).await;
+    assert_eq!(f["ct"]["tax_summary"][7]["amount"], "-100000.00");
+    assert_eq!(
+        f["ct"]["tax_summary"][8]["amount"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::ZERO
+    );
+    assert_eq!(f["ct"]["tax_due"], "47250.00");
 }
 
 #[tokio::test]
@@ -2407,4 +2475,103 @@ async fn recovered_vat_follows_the_recoverable_expense_line() {
     assert_eq!(after["ct"]["losses"]["created"], "125250.00");
     let check = b.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
     assert_eq!((&check["purchases"]["ok"], &check["vat_accounts"]["ok"]), (&json!(true), &json!(true)));
+}
+
+#[tokio::test]
+async fn natural_turnover_before_loss_relief() {
+    let Some(mut b) = owner("ct-turnover-loss").await else { return };
+    let base = company(
+        &mut b,
+        "Falcon Trading",
+        json!({"vat_period_months":3,"vat_first_period_start":"2025-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({"entity":"natural_person","resident":true}))).await;
+    for (day, debit, credit, amount) in [
+        ("2025-06-01", "1010", "4000", "1000000"),
+        ("2025-07-01", "6300", "1010", "1200000"),
+        ("2026-06-01", "1010", "4000", "1000000.01"),
+        ("2026-07-01", "6300", "1010", "400000.01"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(day, debit, credit, amount))).await;
+    }
+    let next = format!("{base}/filings/ct/2026-01-01");
+    let r = b.ok("PUT", &next, Some(json!({"ct":{"turnover":"1000000.01"}}))).await;
+    let overview = b.ok("GET", &format!("{base}/filings"), None).await;
+    let notice =
+        overview["notices"].as_array().unwrap().iter().find(|n| n["code"] == "ct_registration_required").unwrap();
+    assert_eq!(notice["date"], "2027-03-31");
+    assert!(has_check(&r, "ct_prior_turnover_missing"));
+    assert_eq!(r["ct"]["tax_due"], "20250.00");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{next}/confirm"), Some(json!({"item":item}))).await;
+    }
+    assert_eq!(b.call("POST", &format!("{next}/approve"), None).await.1["error"], "ct_turnover_required");
+    for (turnover, tax) in [("999999.99", "20250.00"), ("1000000", "20250.00"), ("1000000.01", "2250.00")] {
+        b.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({"ct":{"turnover":turnover}}))).await;
+        let r = b.ok("GET", &next, None).await;
+        assert!(!has_check(&r, "ct_prior_turnover_missing"));
+        assert_eq!(r["ct"]["tax_due"], tax);
+    }
+}
+
+#[tokio::test]
+async fn reverse_prior_sales_breach() {
+    let Some(mut b) = owner("ct-sbr-reverse").await else { return };
+    let base = company(
+        &mut b,
+        "Falcon LLC",
+        json!({"vat_period_months":3,"vat_first_period_start":"2024-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let ct = |y| format!("{base}/filings/ct/{y}-01-01");
+    for (year, amount, day) in [(2024, "2900000", "2025-03-01"), (2025, "1000000", "2026-03-01")] {
+        b.ok(
+            "POST",
+            &format!("{base}/ledger/journals"),
+            Some(journal(&format!("{year}-02-01"), "1010", "4000", amount)),
+        )
+        .await;
+        b.ok("PUT", &ct(year), Some(json!({"sbr_elected":true}))).await;
+        file(&mut b, &ct(year), day).await;
+    }
+    for (delta, day, other, next, tax) in [
+        ("200000", "2026-04-01", "1000", "2026-04-02", "56340.00"),
+        ("-200000", "2026-04-03", "-1000", "2026-04-04", "0.00"),
+    ] {
+        let vd = b
+            .ok(
+                "POST",
+                &format!("{}/disclosures", ct(2024)),
+                Some(json!({"rows":[{"box":"taxable_income","amount":delta},
+            {"box":"revenue","amount":delta}],"reason":"Sales correction","aware_on":day})),
+            )
+            .await;
+        let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+        b.ok("POST", &format!("{path}/approve"), None).await;
+        b.ok("POST", &format!("{path}/submit"), Some(json!({"reference":format!("VD-{day}"),"submitted_on":day})))
+            .await;
+        let revised = disclose(&mut b, &base, &ct(2025), other, next).await;
+        assert_eq!(revised["after"]["tax_due"], tax);
+    }
+}
+
+#[tokio::test]
+async fn first_uae_deadline() {
+    let Some(mut b) = owner("ct-postpone").await else { return };
+    let calendar = json!({"vat_period_months":3, "vat_first_period_start":"2023-07-01","ct_year_end_month":12,
+        "ct_first_period_start":"2023-07-01","ct_first_period_end":"2023-12-31","ct_uae_formation":true});
+    let base = company(&mut b, "Falcon LLC", calendar.clone()).await;
+    let path = format!("{base}/filings/ct/2023-07-01");
+    let f = b.ok("GET", &path, None).await;
+    assert_eq!(f["due_date"], "2024-12-31");
+    assert_eq!(f["ct"]["registration_waiver_by"], "2024-07-31");
+    let mut unconfirmed = calendar.clone();
+    unconfirmed["ct_uae_formation"] = json!(false);
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(unconfirmed)).await;
+    file(&mut b, &path, "2024-09-10").await;
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let saved = b.ok("GET", &path, None).await;
+    assert_eq!(saved["due_date"], "2024-09-30");
+    assert!(has_check(&saved, "ct_first_deadline_review"));
 }

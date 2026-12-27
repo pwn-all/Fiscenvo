@@ -357,6 +357,7 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
         ct_year_end_month: end_month,
         reminders: false,
         ct_first: first,
+        ct_uae_formation: false,
         ct_transitions: vec![],
         tourist_refunds: false,
         rc_declarations: String::new(),

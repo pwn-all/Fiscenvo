@@ -2600,10 +2600,24 @@ Fiscenvo prepares a Corporate Tax computation for each financial year from the l
 starting point for your tax adviser, not a filed return and not tax advice. The rules and their legal
 sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
 
-To prepare it:
+Confirm audited financial statements before approving or filing a positive R&D claim. In a Tax Group, confirm this for each claimant.
 
+Enter only Corporate Tax losses from taxable periods in opening balances. Check dates flagged in the profile.
+
+For Free Zone de minimis, classify asset sales on the invoice at their full proceeds excluding VAT.
+
+For each error of an earlier period, enter its gross revenue increase separately from the taxable income increase. Enter zero for unchanged revenue. Check the relief decision and remove errors requiring voluntary disclosure before submitting that disclosure.
+
+For years beginning from 2027, IFRS for SMEs means the third edition. Review revenue under the five steps
+in Section 23 and prepare the financing liability reconciliation separately in the notes. The lease model continues.
+
+From 2026 enter turnover at arm’s length. Record market income on related-party rows for the revenue thresholds.
 Set the first Corporate Tax period in **Settings → Tax & filing** if it differs from a regular year.
-Natural persons use January to December from 2024. If you change the year end after saving a return,
+For a period ending by 29 February 2024, confirm UAE formation on or after 1 June 2023 if applicable.
+Check any earlier date on a filed return against the postponed filing and payment deadline of 31 December 2024.
+Natural persons use January to December from 2024. Residents exceeding AED 1 million in annual business
+turnover apply for registration by 31 March of the next year. Check any reminder against actual business
+turnover and record your CT TRN. UAE companies formed from 1 March 2024 apply within three months of formation. Save business turnover even for an earlier year below the threshold when its result affects loss relief. If you change the year end after saving a return,
 keep the first period and enter the FTA-approved transition dates. For a change from December to June
 after filing 2025, an approved short period would run from 1 January to 30 June 2026.
 
@@ -2621,7 +2635,7 @@ after filing 2025, an approved short period would run from 1 January to 30 June 
    non-qualifying donations, private use) and enter other adjustments.
 5. Decide on **Small Business Relief**. Fiscenvo offers it when revenue is AED 3 million or less in this
    and every earlier Tax Period, and the period ends by 31 December 2029. It is not available to
-   Qualifying Free Zone Persons or members of multinational groups. The return shows the tax with and
+   Qualifying Free Zone Persons or constituent companies of multinational groups meeting the AED 3.15 billion threshold. Multinational members enter the preceding fiscal year’s consolidated revenue in the return to check eligibility. The return shows the tax with and
    without the relief.
 6. Follow the same review flow as the VAT return (6.5): request review, confirm the checklist (revenue
    complete, expenses complete, adjustments reviewed, Small Business Relief decision, financial
@@ -2668,7 +2682,7 @@ What the computation includes:
   interest on related-party loans (Art. 31), and, when net interest with what was carried forward is above AED 12
   million (in proportion for a shorter or longer year), the limitation: deductible up to the higher of AED 12
   million and 30% of adjusted EBITDA, the rest carried forward ten years, the oldest used first (Schedule 19);
-- **foreign tax credit**. For each source, enter the net foreign income and tax paid. The credit is capped
+- **foreign tax credit**. The schedule shows applied and unused tax per source, sharing the overall limit proportionately. For each source, enter the net foreign income and tax paid. The credit is capped
   at the UAE tax on that income. If an old draft shows a single amount, enter the details before saving.
 - **R&D tax credit** (Tax Periods from 1 January 2026; Cabinet Decision 215/2025, Ministerial Decision 24/2026): mark
   each project the Emirates Research and Development Council pre-approved (**Projects → Edit → Pre-approved by the
@@ -2693,11 +2707,16 @@ What the computation includes:
   unpaid invoices and unpaid bills. When moving voluntarily from cash to accrual, confirm that the FTA
   approved the switch. The adjustment enters the first return on the new basis once.
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
+  conditions of Art. 23. For a restricted exchange under Art. 23(9), enter the exchange date,
+  using the first transfer for a qualifying continuous series. Leave blank for an ordinary purchase.
   Enter the same issuer registration reference and country in each member's register for interests in the
   same entity. This lets the Tax Group combine ownership and cost without matching names.
-  conditions of Art. 23. For periods starting from 2025, the AED 4 million cost test also covers profit
+  For periods starting from 2025, the AED 4 million cost test also covers profit
   and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain
-  within both the holding and the return. Enter the costs as **Costs of earning exempt income**.
+  within both the holding and the return. Registered UAE dividends go to line 8. Enter them only once. On a foreign dividend enter any amount deductible by its issuer. Enter the costs as **Costs of earning exempt income**.
+- **Fair-value investment buildings**. Check MD 173/2025 before your first applicable return from 2025,
+  or the first return after Small Business Relief. A missed election is lost. Elect on EmaraTax and calculate
+  depreciation separately. Enter the qualifying amount in **Other deductions**.
 - **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
   when realised. Choose in your first period on the accrual basis. Banks and insurers can elect only
   for capital items. Even a decision to make no election needs exceptional FTA approval to change.
@@ -2707,11 +2726,15 @@ What the computation includes:
   required. After a period change, wait for the documents to load before editing. If loading fails, use
   **Try again**. If someone changed the return, check the refreshed list before saving.
   Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
-  increase is added to taxable income, a decrease only once you tick that the FTA approved it. Export the schedule,
+  increase raises taxable income. Disclose every decrease and confirm the supporting evidence.
+  Corresponding adjustments under Art. 34(10)–(11) go through the FTA. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
-  value is added back once. Use each recipient's own market value, even when linked payments count together
-  for the disclosure threshold. Check this amount in open returns with linked recipients.
+  value is added back once. Approval saves the counterparties for both exports. If the file identifies
+  current register details, check against your archive. A missing historical party requires the archived file. Use each recipient's own market value, even when linked payments count together
+  for the disclosure threshold. Tag a same-rate UAE permanent establishment separately from its foreign
+  head office and select the permanent establishment box to exclude its transactions from the local file.
+  Check this amount in open returns with linked recipients.
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
@@ -2757,11 +2780,12 @@ What the computation includes:
   The group starts from that amount, not from what its earlier membership left, and so does a voluntary disclosure of
   a return of its new stay.
 
-  **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
-  common ownership, both returns open, at most what the first has left after its own use): both returns show it,
-  and the receiver uses it after its own losses within 75% of its taxable income.
+  Under **Losses moved between companies**, name the one person owning at least 75% of both companies or
+  the company owning at least 75% of the other. Never combine holdings. Enter the date the test was first met
+  continuously. Set a new transferor’s first period from incorporation. Each loss must qualify from its period
+  start. Both returns must be open. The receiver uses its own losses first within the 75% income cap.
 
-The Corporate Tax return is due nine months after the financial year ends. Marking a Corporate Tax
+The Corporate Tax return is normally due nine months after the financial year ends. Marking a Corporate Tax
 return as filed does not lock any period.
 
 ### 7.1 Registers of shareholders and beneficial owners
