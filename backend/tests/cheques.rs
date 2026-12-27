@@ -973,7 +973,7 @@ async fn cheques_take_the_place_of_recurring_documents_in_the_forecast() {
                        "currency": "AED", "net_amount": "10000", "vat_amount": "0", "treatment": "exempt" });
     let bill = json!({ "frequency": "monthly", "start_date": day(10), "bill": bill });
     u.post(&p("recurring-bills"), bill).await;
-    let tenant = json!({ "kind": "business", "name": "Tenant", "legal_name": "Tenant LLC", "trn": "100765432100003",
+    let tenant = json!({ "kind": "business", "name": "Tenant", "legal_name": "Tenant LLC", "trn": "100222333400003",
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let tenant = id(&u.post(&p("customers"), tenant).await);
     let template = json!({ "kind": "invoice", "customer_id": tenant, "issue_date": day(10), "currency": "AED",

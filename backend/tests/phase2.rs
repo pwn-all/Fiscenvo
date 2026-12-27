@@ -434,10 +434,11 @@ async fn expenses_filings_email_and_ai() {
         ceo.call("GET", &format!("{base}/expenses/{}/attachment", no_trn["id"].as_str().unwrap()), None).await;
     assert_eq!(status, StatusCode::OK);
 
-    // Guard: every company-key-encrypted column must be covered by key rotation (team::rotate).
+    // Guard: every company-key-encrypted column must be covered by key rotation (team::rotate). Users, sessions and
+    // webhook addresses (WEBHOOK_KEY) are not encrypted with the company key.
     let mut encrypted: Vec<String> = sqlx::query_scalar(
         "SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'public' \
-         AND data_type = 'bytea' AND (column_name = 'data' OR column_name LIKE '%\\_enc') AND table_name NOT IN ('users', 'sessions')",
+         AND data_type = 'bytea' AND (column_name = 'data' OR column_name LIKE '%\\_enc') AND table_name NOT IN ('users', 'sessions', 'webhook_endpoints')",
     )
     .fetch_all(&db)
     .await

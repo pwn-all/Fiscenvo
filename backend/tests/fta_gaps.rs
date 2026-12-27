@@ -2133,7 +2133,7 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
 
     // One reminder by email, once.
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
-    let (smtp, inbox) = common::fake_smtp().await;
+    let (smtp, inbox) = reminder_server();
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
     let mailing = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg);
@@ -2265,15 +2265,21 @@ async fn the_fta_account_is_sealed_and_entries_made_before_with_it() {
         .unwrap();
     }
     assert_eq!(b.ok("GET", &acc, None).await, before, "read as they are");
-    let (smtp, inbox) = common::fake_smtp().await;
+    let (smtp, inbox) = reminder_server();
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
     let mailing = AppState::new(db.clone(), cfg);
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("To: owner-{run}@falcon.ae");
-    let mails: Vec<String> =
-        inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).map(|m| common::decode_mail(m)).collect();
     let days = (until.unwrap() - today).whole_days();
+    let mut mails: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        mails = inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).map(|m| common::decode_mail(m)).collect();
+        if mails.len() > usize::from(days <= 90) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(mails.iter().any(|m| m.contains("is not paid in full")), "{mails:?}");
     assert_eq!(mails.iter().any(|m| m.contains("can be claimed for refund until")), days <= 90, "{mails:?}");
     assert!(mails.iter().all(|m| !m.contains("71234567") && !m.contains("1000.00")), "{mails:?}");
@@ -2449,7 +2455,7 @@ async fn fta_refunds_by_bank_line_and_their_guards() {
         (Some("danger"), Some(origin.to_string().as_str()))
     );
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
-    let (smtp, inbox) = common::fake_smtp().await;
+    let (smtp, inbox) = reminder_server();
     let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
     let mailing = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg);
@@ -3048,6 +3054,19 @@ async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
     let faf = b.ok("GET", &format!("{base}/faf/excise?from={month}&to={today}"), None).await;
     assert!(faf["content"].as_str().unwrap().contains("Voluntary disclosure EX-VD-1"), "{}", faf["summary"]);
     assert_eq!(faf["summary"]["purchases"]["ok"], true, "{}", faf["summary"]);
+}
+
+/// One mail server for every test that sends the FTA account's reminders: they go to all companies of the shared
+/// database, so a test may send another one's letter.
+fn reminder_server() -> (String, common::Inbox) {
+    static SERVER: std::sync::OnceLock<(String, common::Inbox)> = std::sync::OnceLock::new();
+    let start = || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let server = runtime.block_on(common::fake_smtp());
+        std::mem::forget(runtime); // it outlives the test that came first
+        server
+    };
+    SERVER.get_or_init(|| std::thread::spawn(start).join().unwrap()).clone()
 }
 
 /// The first email to `to` (its body, decoded), waiting for it.

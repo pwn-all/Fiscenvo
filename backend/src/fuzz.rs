@@ -470,7 +470,8 @@ mod bank {
         }
         assert_eq!(statement::parse(&format!("\u{feff}{CSV2}"), "csv", None).unwrap().lines.len(), 3);
         let utf16: Vec<u8> = b"\xFF\xFE".iter().copied().chain(CSV2.bytes().flat_map(|c| [c, 0])).collect();
-        let _ = statement::parse(&lossy(&utf16), "csv", None).unwrap();
+        // The app sends UTF-16 as text; read as UTF-8 it is full of NUL and refused, not turned into lines.
+        assert_eq!(statement::parse(&lossy(&utf16), "csv", None).unwrap_err(), "not_a_statement");
     }
 }
 

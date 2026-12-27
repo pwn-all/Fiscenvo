@@ -1250,7 +1250,7 @@ async fn a_release_dated_later_is_not_asked_for_yet() {
     let (status, err) = ceo.call("POST", &payments, Some(pay(149, "5000"))).await;
     assert_eq!(
         (status, err["fields"]["amount"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("amount_exceeds_due")),
         "{err}"
     );
     let ahead = ceo.ok("POST", &payments, Some(pay(150, "5000"))).await;

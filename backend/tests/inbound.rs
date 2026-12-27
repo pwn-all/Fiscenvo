@@ -38,6 +38,7 @@ async fn seller_invoice(b: &mut Browser, seller: &str, number_hint: &str) -> Str
             &format!("{seller}/customers"),
             Some(json!({
                 "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                "allow_duplicate": true,
                 "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" }
             })),
         )
