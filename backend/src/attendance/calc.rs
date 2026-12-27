@@ -137,6 +137,7 @@ pub struct DayPlan {
     pub start: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub end: Option<OffsetDateTime>,
+    /// The break taken off a long day without a clocked one, also on a rest day or a holiday somebody works.
     pub break_minutes: u32,
     /// Normal working minutes: beyond them is overtime.
     pub normal: u32,
@@ -154,12 +155,19 @@ pub struct DayPlan {
 pub fn plan(schedule: Option<&Schedule>, exceptions: &[Exception], employee: Uuid, date: Date) -> DayPlan {
     let hours = schedule.and_then(|s| s.hours(date)).filter(|h| h.normal() > 0);
     let span = hours.and_then(|h| h.span(date));
+    // A day without hours has the schedule's usual break, should somebody work it: the middle one of its days.
+    let usual = || {
+        let days = schedule.iter().flat_map(|s| s.days.iter().flatten()).filter(|h| h.normal() > 0);
+        let mut breaks: Vec<u32> = days.map(|h| h.break_minutes).collect();
+        breaks.sort_unstable();
+        breaks.get(breaks.len().saturating_sub(1) / 2).copied().unwrap_or(0)
+    };
     let mut p = DayPlan {
         date,
         kind: if hours.is_some() { "work" } else { "rest" },
         start: span.map(|s| s.0),
         end: span.map(|s| s.1),
-        break_minutes: hours.map_or(0, |h| h.break_minutes),
+        break_minutes: hours.map_or_else(usual, |h| h.break_minutes),
         normal: hours.map_or(0, Hours::normal),
         required: 0,
         label: None,
@@ -170,7 +178,7 @@ pub fn plan(schedule: Option<&Schedule>, exceptions: &[Exception], employee: Uui
     let first = |kind: &str| here.iter().find(|x| x.kind == kind);
     if let Some(x) = first("holiday").or_else(|| first("day_off")) {
         p.kind = if x.kind == "holiday" { "holiday" } else { "day_off" };
-        (p.start, p.end, p.normal, p.break_minutes, p.label) = (None, None, 0, 0, Some(x.name.clone()));
+        (p.start, p.end, p.normal, p.label) = (None, None, 0, Some(x.name.clone()));
     } else if p.kind == "work" {
         let normal = p.normal;
         let reduced = here
@@ -590,27 +598,32 @@ fn months_between(from: Date, to: Date) -> i32 {
 }
 
 /// Annual leave accrued from `joining` to `as_of` (Decree-Law Art. 29(1)): nothing in the first six months,
-/// two days for each month of service from six months to a year, then 30 days a year, the last part-year pro
-/// rata. Unpaid leave is not service (Art. 33(2)); unpaid absence is treated alike (as Art. 51(4) does for the
+/// then what was earned since joining (`annual_earned`).
+pub fn annual_accrued(joining: Date, as_of: Date, unpaid_days: u32, ratio: Option<Decimal>) -> Decimal {
+    let (months, _) = leave_service(joining, as_of, unpaid_days);
+    if months < 6 { Decimal::ZERO } else { annual_earned(joining, as_of, unpaid_days, ratio) }
+}
+
+/// Completed months and days from `joining` to `as_of`, less the unpaid days.
+fn leave_service(joining: Date, as_of: Date, unpaid_days: u32) -> (i32, i64) {
+    let end = as_of - Duration::days(i64::from(unpaid_days));
+    if end < joining {
+        return (0, 0);
+    }
+    (months_between(joining, end.next_day().expect("a day")), (end - joining).whole_days() + 1)
+}
+
+/// Annual leave earned from `joining` to `as_of`: two days for each month of service in the first year (Decree-Law
+/// Art. 29(1)(b)), then 30 days a year, the last part-year pro rata. The days of the first six months are owed before
+/// they can be taken, which the provision counts (IAS 19.13(a), 19.15). Unpaid leave is not service (Art. 33(2)); unpaid absence is treated alike (as Art. 51(4) does for the
 /// gratuity: the law has no express rule for leave). `ratio`: a part-time worker's hours as a share of full time
 /// (`payroll::provisions::ratio`), whose leave is that share of the full-time days (`part_time_days`).
-pub fn annual_accrued(joining: Date, as_of: Date, unpaid_days: u32, ratio: Option<Decimal>) -> Decimal {
-    if as_of < joining {
-        return Decimal::ZERO;
-    }
-    let service_end = as_of - Duration::days(i64::from(unpaid_days));
-    if service_end < joining {
-        return Decimal::ZERO;
-    }
-    let months = months_between(joining, service_end.next_day().expect("a day"));
+pub fn annual_earned(joining: Date, as_of: Date, unpaid_days: u32, ratio: Option<Decimal>) -> Decimal {
+    let (months, days) = leave_service(joining, as_of, unpaid_days);
     let share = ratio.map_or(Decimal::ONE, |r| part_time_days(r) / Decimal::from(30));
-    if months < 6 {
-        return Decimal::ZERO;
-    }
     if months < 12 {
         return round2(Decimal::from(2 * months) * share);
     }
-    let days = (service_end - joining).whole_days() + 1;
     round2(Decimal::from(30) * share * Decimal::from(days) / Decimal::from(365))
 }
 
@@ -792,6 +805,27 @@ mod tests {
         assert!(!day(&pl, &[], None, &rules(), datetime!(2027-03-01 09:00 +4)).absent);
     }
 
+    /// 08:00 to 17:00 without a clocked break are 8 hours of work on any day: the hour's break is no working time (Art. 18).
+    #[test]
+    fn a_break_nobody_clocked_comes_off_every_kind_of_day() {
+        let who = Uuid::now_v7();
+        // Friday is a short day without a break: a rest day takes the usual hour, not Friday's.
+        let mut s = office();
+        s.days[4] = Some(Hours { start: "08:00".into(), end: "12:00".into(), break_minutes: 0 });
+        let calendar = [exc("holiday", "2026-01-01", "2026-01-01"), exc("day_off", "2026-01-05", "2026-01-05")];
+        let worked = |s: Option<&Schedule>, date: Date| {
+            let at = |hour| date.with_hms(hour, 0, 0).unwrap().assume_offset(UAE);
+            let punches = [p(PunchKind::In, at(8)), p(PunchKind::Out, at(17))];
+            let shift = ShiftIn { punches: &punches, forgotten: false, pending: false };
+            day(&plan(s, &calendar, who, date), &[shift], None, &rules(), at(18))
+        };
+        assert_eq!(worked(Some(&s), date!(2026 - 01 - 08)).worked, 480, "Thursday");
+        assert_eq!(worked(Some(&s), date!(2026 - 01 - 10)).rest_day, 480, "Saturday");
+        assert_eq!(worked(Some(&s), date!(2026 - 01 - 01)).holiday, 480, "a public holiday, a Thursday");
+        assert_eq!(worked(Some(&s), date!(2026 - 01 - 05)).overtime, 480, "a day off, a Monday");
+        assert_eq!(worked(None, date!(2026 - 01 - 10)).rest_day, 540, "no schedule, no break to take off");
+    }
+
     #[test]
     fn overlapping_shifts_count_once_and_a_forgotten_night_shift_is_not_stretched() {
         let who = Uuid::now_v7();
@@ -862,6 +896,13 @@ mod tests {
             "the last part-year pro rata: 30 × 455 / 365"
         );
         assert_eq!(annual_accrued(join, date!(2027 - 01 - 14), 10, None), d("22"), "unpaid days are not service");
+        // Joined 1 July: two days for each completed month are earned from the start, taken from six months on.
+        let july = date!(2026 - 07 - 01);
+        let both = |to| (annual_earned(july, to, 0, None), annual_accrued(july, to, 0, None));
+        assert_eq!(both(date!(2026 - 07 - 30)), (d("0"), d("0")));
+        assert_eq!(both(date!(2026 - 11 - 30)), (d("10"), d("0")));
+        assert_eq!(both(date!(2026 - 12 - 31)), (d("12"), d("12")));
+        assert_eq!(annual_earned(july, date!(2026 - 11 - 30), 0, Some(d("0.5"))), d("5.00"));
         assert_eq!(service_year(join, date!(2027 - 01 - 13)), 0);
         assert_eq!(service_year(join, date!(2027 - 01 - 14)), 0);
         assert_eq!(service_year(join, date!(2027 - 01 - 15)), 1);

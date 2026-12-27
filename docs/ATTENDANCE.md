@@ -119,7 +119,9 @@ warns instead of refusing in these cases:
   - This follows the data-minimisation principle of the UAE Personal Data Protection Law (Federal
     Decree-Law No. 45 of 2021).
 - **Breaks.** Breaks are not working time (Art. 18). When the employee clocked no break on a day of more
-  than 5 hours worked, the schedule's break is taken off.
+  than 5 hours worked, the schedule's break is taken off: on a public holiday or a day off the weekday's own, on a rest
+  day the schedule's usual one (the middle one of its working days). 08:00 to 17:00 with a one-hour break is 8 hours on
+  any day. Without a schedule nothing is taken off.
 - **Forgotten clock-outs.**
   - **Forgotten.** A shift still open 16 hours after its clock-in is treated as forgotten. No legal day
     is longer: 8 normal hours, at most 2 of overtime, and the breaks.
@@ -170,7 +172,9 @@ warns instead of refusing in these cases:
 - **Refusals.** Overlapping leave is refused (`422 from: overlap`, checked under a lock on the employee,
   so two requests sent at once never both pass), and so is leave in a month with an approved timesheet.
 - **On the calendar.** Approved leave fills the attendance calendar and is never counted as absence.
-  A public holiday inside a leave stays a holiday.
+  A public holiday inside a paid leave stays a holiday. Inside unpaid leave, or the unpaid part of maternity leave, it is
+  an unpaid day: such leave is neither service nor contribution time (Arts. 30(2), 33(2)), so a month wholly inside it
+  owes no pension contribution.
 - **Annual leave balance** (Art. 29(1)), as of today:
   - nothing in the first six months;
   - 2 days for each month of service from six months to a year;
@@ -178,11 +182,14 @@ warns instead of refusing in these cases:
 - **What reduces it.**
   - Unpaid leave is excluded from service (Art. 33(2)). Unpaid days and approved absences count
     only from joining through the balance date or last service day, whichever is earlier.
+  - Unpaid days typed on an approved pay run count too, by month, less those a leave or an approved timesheet already
+    dates in it: typed on the run or recorded here, the same days give the same balance.
   - Unpaid absence (absent days of approved timesheets) is treated the same way. The law has no express
     rule for leave; Art. 51(4) excludes it for the gratuity.
 - **Part-time workers** (Payroll: contracted hours a week against the full-time week) earn their hours' share of the
   30 days, part of a day counted as a day and never below five days a year (Executive Regulation, Cabinet Resolution
-  No. 1 of 2022, Art. 18): 15 days a year at 20 of 40 hours.
+  No. 1 of 2022, Art. 18): 15 days a year at 20 of 40 hours, days of up to 8 hours
+  ([what one is worth](PAYROLL.md#part-time-and-temporary-work)).
 - **Balance** = earned + adjustment − approved annual leave − days encashed by approved payroll runs (`encashed`:
   leave paid in cash by agreement, Executive Regulation Art. 19(1); [PAYROLL.md](PAYROLL.md#leave-salary-and-air-tickets)).
   Approved leave counts as soon as it is approved; `ahead` gives its days after the date, still unused on it (the
@@ -440,7 +447,6 @@ Resolution No. 1 of 2022).
 ## Limits
 
 - **Not modelled:**
-  - part-time pro-rata leave (Executive Regulation Art. 18);
   - juveniles' hours (Art. 5);
   - the midday outdoor work ban;
   - the 3-week cap of 144 total hours;

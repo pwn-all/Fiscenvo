@@ -3031,6 +3031,155 @@ async fn a_month_of_unpaid_leave_owes_no_pension() {
     assert_eq!(t.get("2310").copied().unwrap_or_default(), Decimal::ZERO);
 }
 
+/// New Year's Day inside three months of unpaid leave is unpaid leave too: January has 31 unpaid days, no pay and no
+/// contribution (Decree-Law 33/2021 Art. 33(2)).
+#[tokio::test]
+async fn a_public_holiday_inside_unpaid_leave_owes_no_pension() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let calendar = json!({ "version": null, "policy": { "annual_leave_days": "calendar" }, "schedules": [],
+        "exceptions": [{ "kind": "holiday", "name": "New Year", "from": "2026-01-01", "to": "2026-01-01" }] });
+    w.ceo.ok("PUT", &p("attendance/settings"), Some(calendar)).await;
+    let new = person("Mariam", "354", "AE", "2024-03-01", "10000", "0", gpssa("2024-03-01"));
+    let mariam = w.ceo.ok("POST", &p("employees"), Some(new)).await;
+    timesheet(&mut w.ceo, &base, &mariam, "2026-01", &[], ("2025-12-01", "2026-02-28")).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-01" }))).await;
+    let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let added = w.ceo.ok("POST", &format!("{run}/attendance"), Some(json!({ "employee_ids": [mariam["id"]] }))).await;
+    let l = &added["lines"][0];
+    assert_eq!((l["leave_days"].as_u64(), dec(&l["gross"]), dec(&l["net"])), (Some(31), d("0"), d("0")), "{l}");
+    assert!(l.get("pension").is_none() && l.get("pension_carried").is_none(), "{l}");
+    w.ceo.approve_payroll(&run).await;
+    let t = tb_of(&mut w.ceo, &base, "2026-01-31", "accrual").await;
+    let held = |code: &str| t.get(code).copied().unwrap_or_default();
+    assert_eq!((held("2310"), held("1460")), (Decimal::ZERO, Decimal::ZERO));
+}
+
+/// The one-year minimum looks at the whole service, the amount at the days before the scheme or the pension: 245, 334
+/// and 273 days at 7,000 a year. 364 days in all, scheme included, earn nothing.
+#[tokio::test]
+async fn less_than_a_year_before_a_scheme_earns_its_gratuity() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let insured = json!({ "scheme": "gcc", "country": "SA", "registered_on": "2025-03-01", "employee_rate": "9.75",
+                          "employer_rate": "11.75" });
+    let savings = |from: &str| json!({ "scheme": "savings", "from": from, "basic": "10000" });
+    let mut staff = Vec::new();
+    for (number, country, joined, eos, pension, owed) in [
+        ("451", "IN", "2019-06-01", json!({ "scheme": "dews", "from": "2020-02-01" }), None, "4698.63"),
+        ("452", "IN", "2025-02-01", savings("2026-01-01"), None, "6405.48"),
+        ("453", "SA", "2024-06-01", Value::Null, Some(insured), "5235.62"),
+        ("454", "IN", "2025-12-02", savings("2026-07-01"), None, "0"),
+    ] {
+        let mut e = person(&format!("Worker {number}"), number, country, joined, "10000", "0", pension);
+        e["eos"] = eos;
+        staff.push((w.ceo.ok("POST", &p("employees"), Some(e)).await, owed));
+    }
+    let g = w.ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
+    for (e, owed) in &staff {
+        let row = g["employees"].as_array().unwrap().iter().find(|x| x["employee_id"] == e["id"]).unwrap();
+        assert_eq!(dec(&row["entitlement"]), d(owed), "{row}");
+        let leaving = json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation",
+                              "leave_days": "0" });
+        let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+        assert_eq!(dec(&s["settlement"]["gratuity"]), d(owed), "{s}");
+    }
+}
+
+/// Half the hours for half the pay, 1,095 days: provision, entitlement, settlement and a year's leave are half of the
+/// full-timer's 16,800 and 8,000 (Executive Regulation Arts. 18, 30(1)).
+#[tokio::test]
+async fn a_part_timer_earns_half_of_a_full_timers_gratuity_and_leave() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let wps = json!({ "employer_id": "330894", "routing_code": "203526101", "full_time_hours": "40" });
+    w.ceo.ok("PUT", &p("payroll/settings"), Some(wps)).await;
+    let full = person("Full", "461", "IN", "2023-12-02", "8000", "0", None);
+    let mut part = person("Part", "462", "IN", "2023-12-02", "4000", "0", None);
+    part["hours_per_week"] = json!("20");
+    let staff = [
+        (w.ceo.ok("POST", &p("employees"), Some(full)).await, "16800", "30", "8000"),
+        (w.ceo.ok("POST", &p("employees"), Some(part)).await, "8400", "15", "4000"),
+    ];
+    approved_run(&mut w.ceo, &base, "2026-11").await;
+    let g = w.ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
+    for (e, gratuity, days, leave) in &staff {
+        let row = g["employees"].as_array().unwrap().iter().find(|x| x["employee_id"] == e["id"]).unwrap();
+        assert_eq!((dec(&row["entitlement"]), dec(&row["provision"])), (d(gratuity), d(gratuity)), "{row}");
+        let leaving = json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation",
+                              "leave_days": days });
+        let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await["settlement"].clone();
+        assert_eq!((dec(&s["gratuity"]), dec(&s["leave_pay"])), (d(gratuity), d(leave)), "{s}");
+    }
+    assert_eq!(tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await["2300"], d("-25200"));
+}
+
+/// Leave is provided for from the first month: joined 1 July on 10,000, 10 days are owed at 30 November, 3,333.33, though
+/// none can be taken yet. September to November unpaid (91 days) leave 1,096 − 91 = 1,005 days of service at 31 December,
+/// 30 × 1,005 / 365 = 82.60 days of leave, whether typed on the runs or recorded in Time. A timesheet's five days and
+/// three typed beyond them leave 1,065 − 8 at 30 November: 86.88.
+#[tokio::test]
+async fn unpaid_days_typed_on_a_run_earn_no_annual_leave() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let time =
+        json!({ "version": null, "policy": { "annual_leave_days": "calendar" }, "schedules": [], "exceptions": [] });
+    w.ceo.ok("PUT", &p("attendance/settings"), Some(time)).await;
+    let mut staff = Vec::new();
+    for (name, number, joined) in [
+        ("New", "471", "2026-07-01"),
+        ("Typed", "472", "2024-01-01"),
+        ("Recorded", "473", "2024-01-01"),
+        ("Sheet", "474", "2024-01-01"),
+    ] {
+        let e = person(name, number, "IN", joined, "10000", "0", None);
+        staff.push(w.ceo.ok("POST", &p("employees"), Some(e)).await);
+    }
+    let [new, typed, recorded, sheet] = &staff[..] else { unreachable!() };
+    let unpaid = json!({ "employee_id": recorded["id"], "kind": "unpaid", "from": "2026-09-01", "to": "2026-11-30" });
+    w.ceo.ok("POST", &p("attendance/leave"), Some(unpaid)).await;
+    timesheet(&mut w.ceo, &base, sheet, "2026-11", &[], ("2026-11-09", "2026-11-13")).await;
+    let mut provided = Vec::new();
+    for (month, days) in [("2026-09", 30), ("2026-10", 31), ("2026-11", 30), ("2026-12", 0)] {
+        let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": month }))).await;
+        let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+        let mut lines = vec![
+            json!({ "employee_id": typed["id"], "leave_days": days }),
+            json!({ "employee_id": recorded["id"], "leave_days": days }),
+        ];
+        if month == "2026-11" {
+            w.ceo.ok("POST", &format!("{run}/attendance"), Some(json!({ "employee_ids": [sheet["id"]] }))).await;
+            lines.push(json!({ "employee_id": sheet["id"], "leave_days": 8 }));
+        }
+        w.ceo.ok("PUT", &run, Some(json!({ "lines": lines }))).await;
+        let run = w.ceo.approve_payroll(&run).await;
+        let of = |e: &Value| {
+            let l = line_of(&run, e).1;
+            (dec(&l["provision"]["leave_days"]), dec(&l["provision"]["leave"]))
+        };
+        assert_eq!(of(typed), of(recorded), "{month}");
+        provided.push((of(new), of(typed), of(sheet).0));
+    }
+    let new: Vec<_> = provided.iter().map(|x| x.0).collect();
+    assert_eq!(
+        new,
+        [(d("6"), d("2000")), (d("8"), d("2666.67")), (d("10"), d("3333.33")), (d("12"), d("4000"))],
+        "two days a month"
+    );
+    assert_eq!(provided[0].1, (d("80.05"), d("26683.33")), "1,004 − 30 days of service at 30 September");
+    assert_eq!((provided[2].2, provided[3].1), (d("86.88"), (d("82.60"), d("27533.33"))));
+    for e in [typed, recorded] {
+        let leaving = json!({ "employee_id": e["id"], "last_day": "2026-12-31", "reason": "resignation" });
+        let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await["settlement"].clone();
+        let figures = [&s["gratuity"], &s["leave_days"], &s["leave_pay"]].map(dec);
+        assert_eq!(figures, [d("19273.97"), d("82.60"), d("27533.33")], "{s}");
+    }
+}
+
 /// GPSSA counts January's pay for the whole calendar year (Decree-Law 57/2023 Art. 10(2)): a raise from 15,000 to 17,000
 /// leaves July's share at 1,650 (11%), and January 2027 counts 1,870.
 #[tokio::test]
@@ -3413,7 +3562,7 @@ async fn a_fully_unpaid_month_leaves_the_service_once() {
 }
 
 /// A savings scheme from 1 January 2026 freezes the gratuity of 2025: 365 days on 10,000 are 7,000. An unpaid day of
-/// December leaves 364, below the one-year minimum, also when January takes its timesheet; one of January changes nothing.
+/// December leaves 364 of them, 6,980.82, also when January takes its timesheet; one of January changes nothing.
 #[tokio::test]
 async fn unpaid_days_count_on_their_own_side_of_a_savings_scheme() {
     let Some(mut w) = Wps::new().await else { return };
@@ -3447,9 +3596,9 @@ async fn unpaid_days_count_on_their_own_side_of_a_savings_scheme() {
     };
     // Taken by January's run: the provision is 7,000 × 364 / 365.
     run(&mut w.ceo, "2026-01", &staff[0]).await;
-    assert_eq!(gratuity(&mut w.ceo, "2026-01-31", &staff[0]).await, (Decimal::ZERO, d("6980.82")));
+    assert_eq!(gratuity(&mut w.ceo, "2026-01-31", &staff[0]).await, (d("6980.82"), d("6980.82")));
     // Taken by a settlement in January.
-    for (k, owed) in [(1, "0"), (2, "7000")] {
+    for (k, owed) in [(1, "6980.82"), (2, "7000")] {
         let leaving = json!({ "employee_id": staff[k]["id"], "last_day": "2026-01-31", "reason": "resignation",
                               "leave_days": "0" });
         let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;

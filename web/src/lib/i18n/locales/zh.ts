@@ -9830,7 +9830,7 @@ export const zh: Record<string, string> = {
   "hx.scheme_csv": "储蓄计划供款（CSV）",
   "hx.section_terms": "雇佣条款",
   "hx.hours": "每周合同工时（兼职）",
-  "hx.hours_hint": "全职请留空。离职补偿金和年假按占全职工作周的比例计算（《执行条例》第 18 条和第 30 条）。",
+  "hx.hours_hint": "全职请留空。基本工资和津贴请按这些工时实际支付的金额填写：据此计算的离职补偿金即为该员工按比例应得的全职补偿金；年假天数按同一比例计算，折现时每天按一个全职工作日支付（《执行条例》第 18 条和第 30 条）。",
   "hx.scheme": "离职福利方案",
   "hx.scheme_none": "《劳动法》规定的离职补偿金",
   "hx.scheme_dews": "DIFC DEWS",

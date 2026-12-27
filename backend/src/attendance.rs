@@ -665,8 +665,9 @@ fn lines(
         .filter(|d| employed(e, *d))
         .map(|d| {
             let plan = calc::plan(schedule, &s.exceptions, e.id, d);
-            // A public holiday inside a leave stays a holiday.
-            let leave = leave.get(&d).filter(|_| plan.kind != "holiday");
+            // A public holiday inside a leave stays a holiday, paid (Art. 28(1)), but not inside unpaid leave, which is
+            // neither service nor contribution time (Arts. 30(2), 33(2)).
+            let leave = leave.get(&d).filter(|l| plan.kind != "holiday" || l.pay == Pay::Unpaid && l.kind != "sick");
             let day: Vec<calc::ShiftIn> = shifts
                 .iter()
                 .filter(|x| x.day == d && x.employee_id == e.id)
@@ -709,10 +710,8 @@ struct Book {
     sheets: Vec<Sheet>,
     /// Absent days of every approved month, per employee: only for balances (`with_absences`).
     absences: HashMap<Uuid, Vec<Date>>,
-    /// Payroll's facts the balances need (`with_absences`): days encashed by approved runs per employee, and the
-    /// full-time week part-time leave is a share of.
-    encashed: crate::payroll::Encashments,
-    full_time: Decimal,
+    /// Payroll's facts the balances need (`with_absences`).
+    payroll: crate::payroll::LeaveFacts,
     now: OffsetDateTime,
 }
 
@@ -728,22 +727,31 @@ impl Book {
             leaves: load_leave(st, ctx, employee).await?,
             sheets: load_sheets(st, ctx, employee, Some(from)).await?,
             absences: HashMap::new(),
-            encashed: HashMap::new(),
-            full_time: Decimal::from(48),
+            payroll: crate::payroll::LeaveFacts {
+                full_time: Decimal::from(48),
+                encashed: HashMap::new(),
+                unpaid: HashMap::new(),
+            },
             now: now(),
         })
     }
 
-    /// Adds the absent days of every approved month and payroll's encashed days and full-time week, which annual
-    /// leave balances need.
-    async fn with_absences(mut self, st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Self> {
+    /// Adds the absent days of every approved month and payroll's facts, which annual leave balances need.
+    /// `approving`: a run about to be approved (`payroll::leave_facts`).
+    async fn with_absences(
+        mut self,
+        st: &AppState,
+        ctx: &CompanyCtx,
+        employee: Option<Uuid>,
+        approving: Option<Uuid>,
+    ) -> AppResult<Self> {
         for x in load_sheets(st, ctx, employee, None).await? {
             self.absences
                 .entry(x.employee_id)
                 .or_default()
                 .extend(x.data.days.iter().filter(|day| day.absent).filter_map(|day| v::parse_date(&day.date)));
         }
-        (self.full_time, self.encashed) = crate::payroll::leave_facts(st, ctx).await?;
+        self.payroll = crate::payroll::leave_facts(st, ctx, approving).await?;
         Ok(self)
     }
 
@@ -783,12 +791,22 @@ impl Book {
         let service = joining..=until;
         let unpaid = leave.iter().filter(|(d, l)| service.contains(d) && l.without_pay()).count();
         let absent = self.absences.get(&e.id).into_iter().flatten().filter(|d| service.contains(d)).count();
-        let unpaid = (unpaid + absent) as u32;
+        // Unpaid days typed on a run are no service either. They have no dates: of a month's, those leave or an approved
+        // absence dates are counted above (sick days past the paid ones stay service).
+        let known = |month: Date| {
+            let (first, last) = month_bounds(month);
+            let days = leave.range(first..=last).filter(|(_, l)| l.pay == Pay::Unpaid).count();
+            let absences = self.absences.get(&e.id).into_iter().flatten();
+            (days + absences.filter(|d| (first..=last).contains(*d)).count()) as u32
+        };
+        let runs = self.payroll.unpaid.get(&e.id).into_iter().flatten().filter(|(month, ..)| *month <= until);
+        let typed: u32 = runs.map(|(month, days, brought)| days.saturating_sub(known(*month).max(*brought))).sum();
+        let unpaid = (unpaid + absent) as u32 + typed;
         // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
-        let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.full_time);
+        let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.payroll.full_time);
         let accrued = calc::annual_accrued(joining, until, unpaid, ratio);
         // Days paid in cash instead (Executive Regulation Art. 19(1)), by approved payroll runs.
-        let payouts = self.encashed.get(&e.id).into_iter().flatten();
+        let payouts = self.payroll.encashed.get(&e.id).into_iter().flatten();
         let encashed: Decimal = payouts.clone().map(|(_, days)| days).sum();
         let later: Decimal = payouts.filter(|(on, _)| *on > as_of).map(|(_, days)| days).sum();
         let taken = Decimal::from(sum("annual", "approved"));
@@ -809,7 +827,9 @@ impl Book {
         };
         let available = round2(accrued + person.annual_adjustment - taken - encashed);
         let settlement = available + Decimal::from(ahead);
-        let annual = AnnualBalance { available, settlement, unused: settlement + later };
+        // What is earned in the first six months cannot be taken yet, but is owed all the same.
+        let earned = calc::annual_earned(joining, until, unpaid, ratio);
+        let annual = AnnualBalance { available, settlement, unused: settlement + later + earned - accrued };
         let report = json!({
             "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,
                         "pending": sum("annual", "pending"), "ahead": ahead,
@@ -839,16 +859,19 @@ pub(crate) async fn annual_balance(
     e: &Employee,
     as_of: Date,
 ) -> AppResult<Option<Decimal>> {
-    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.settlement)))
+    let balances = annual_balances(st, ctx, std::slice::from_ref(e), as_of, None).await?;
+    Ok(balances.and_then(|b| b.get(&e.id).map(|x| x.settlement)))
 }
 
 /// The same for several employees, with the days still unused on `as_of` (the balance and the approved leave after
-/// it): leave encashment and the leave-salary provision (`payroll::approve_run`).
+/// it and what the first six months earned): leave encashment and the leave-salary provision (`payroll::approve_run`,
+/// whose run is `approving`).
 pub(crate) async fn annual_balances(
     st: &AppState,
     ctx: &CompanyCtx,
     employees: &[Employee],
     as_of: Date,
+    approving: Option<Uuid>,
 ) -> AppResult<Option<HashMap<Uuid, AnnualBalance>>> {
     let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance_settings WHERE company_id = $1)")
         .bind(ctx.id)
@@ -859,7 +882,7 @@ pub(crate) async fn annual_balances(
     }
     let first = as_of.replace_day(1).expect("day 1");
     let one = (employees.len() == 1).then(|| employees[0].id);
-    let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one).await?;
+    let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one, approving).await?;
     Ok(Some(employees.iter().map(|e| (e.id, book.leave_balances(e, as_of).1)).collect()))
 }
 
@@ -996,7 +1019,7 @@ struct MonthQuery {
 }
 
 async fn me_json(st: &AppState, ctx: &CompanyCtx, e: &Employee, first: Date) -> AppResult<Value> {
-    let book = Book::load(st, ctx, Some(e.id), first).await?.with_absences(st, ctx, Some(e.id)).await?;
+    let book = Book::load(st, ctx, Some(e.id), first).await?.with_absences(st, ctx, Some(e.id), None).await?;
     let now = book.now;
     let today = now.date();
     let s = &book.settings;
@@ -1715,8 +1738,10 @@ async fn reject_request(
 async fn get_leave(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     manage(&ctx, false)?;
     let today = now().date();
-    let book =
-        Book::load(&st, &ctx, None, today.replace_day(1).expect("day 1")).await?.with_absences(&st, &ctx, None).await?;
+    let book = Book::load(&st, &ctx, None, today.replace_day(1).expect("day 1"))
+        .await?
+        .with_absences(&st, &ctx, None, None)
+        .await?;
     let staff = employees(&st, &ctx).await?;
     let names: HashMap<Uuid, &str> = staff.iter().map(|e| (e.id, e.data.name.as_str())).collect();
     let requests: Vec<Value> = book
@@ -1884,7 +1909,7 @@ async fn get_timesheet(
     manage(&ctx, false)?;
     let first = month_of(q.month.as_deref())?;
     let e = crate::payroll::load_employee(&st, &ctx, id).await?;
-    let book = Book::load(&st, &ctx, Some(id), first).await?.with_absences(&st, &ctx, Some(id)).await?;
+    let book = Book::load(&st, &ctx, Some(id), first).await?.with_absences(&st, &ctx, Some(id), None).await?;
     let (from, to) = month_bounds(first);
     let leave: Vec<Value> = book
         .leaves
