@@ -1,4 +1,4 @@
-<!-- Source of the user and auditor manual. Render to PDF with scripts/manual-pdf.mjs. The Arabic version (docs/manual/ar.md) is produced from this file with DeepL; keep the headings and structure in step. -->
+<!-- Source of the user and auditor manual. Render to PDF with scripts/manual-pdf.mjs. The Arabic manual (docs/manual/ar.md) follows it section by section: change both together. -->
 
 # Fiscenvo user and auditor manual
 
@@ -820,7 +820,7 @@ e-invoices: Fiscenvo marks them when you issue them (or choose the reason under 
 and does not send them. The customer gets the PDF without an XML file. You can still choose **Send voluntarily** on the
 invoice; if your TIN was missing when you issued it, enter it in the company profile first. If your company is a member of
 a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
-your TIN comes from it, not from the group's TRN. Until the group is set up under **Consolidation**, a sale to a
+your TIN comes from it, not from the group's TRN. Until the group is set up under **Group reports**, a sale to a
 customer with the group's TRN is then issued out of scope as a sale inside the group. Resolve mismatched
 TRNs before issue. If a rejected invoice's group treatment changes, credit and reissue it. Correcting a
 reverse-charge buyer requires the declarations and verification for that buyer. Voluntary sending puts
@@ -1090,7 +1090,8 @@ note's, quote's and order's total in English and Arabic below its totals ("… D
    **Mark as cleared**.
 5. If it bounces (also after you marked it cleared by hand), choose **Bounced** with the bank's reason: the invoice is
    owed again from that day, the cheque keeps its history, and **Replace** records the new cheque. If the bank paid
-   only part, choose **Record collection**. After it clears, open the cheque in **All** and record further collections up to the unpaid amount.
+   only part, choose **Record collection**. After it clears, tick **Show cleared and closed cheques too**, open the
+   cheque and record further collections up to the unpaid amount.
    To correct an additional collection, reset its bank line and choose **Undo latest collection**. Work backwards.
 
 The bell reminds you of cheques to deposit or to fund within a week, stale cheques (more than six months after their
@@ -1351,7 +1352,7 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
 The credit check uses what the customer owes today in the UAE. A payment with a future date frees credit on
 that day. When you reopen an order, its unbilled balance counts against the limit again.
 
-### 4.12 AML and sanctions screening (optional)
+### 4.13 AML and sanctions screening (optional)
 
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
 profile on under **Compliance → AML**. From then on a sale paid in cash (or by cheque) of AED 55,000 or
@@ -1377,7 +1378,7 @@ interrupted finishes on its own at your next visit. A company restored from a
 backup keeps its matches, but asks you to load the list again before it screens anyone new. A new name or date of birth on a cleared contact asks the admin again; editing a
 contact never lifts a hold.
 
-### 4.13 Point of sale: loyalty points and card refunds
+### 4.14 Point of sale: loyalty points and card refunds
 
 - **Loyalty points.** In **POS settings → Loyalty points**, set the points a customer earns per AED, the value of a
   point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
@@ -1399,7 +1400,7 @@ contact never lifts a hold.
 
 Details: [POS.md](../POS.md#loyalty-points).
 
-### 4.14 Marketplace settlements
+### 4.15 Marketplace settlements
 
 Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
 before booking. Select the original fee expense for a partial credit or when more than one matches. In orders
@@ -1409,7 +1410,7 @@ preview warns you. After a retry, check the amount
 still to book before reconciling the payout. After deregistering for VAT, keep **VAT registered** ticked in the company
 profile until the reports of the final VAT period are booked. See [Marketplace settlements](../MARKETPLACES.md).
 
-### 4.15 Projects and time
+### 4.16 Projects and time
 
 Time keeps the rates recorded when you entered it. Choose **Use current billing and cost rates** to reprice
 an entry. Supply any missing rates before invoicing. Review the selected minutes and billable purchase lines
@@ -1417,7 +1418,7 @@ for each project. If someone edits a selection, reload and check it again. A dra
 must still have the same work available. If you corrected a purchase line while the draft was
 in the trash, create a fresh draft for that project. See [Projects and time tracking](../PROJECTS.md).
 
-### 4.16 Moving CRM records
+### 4.17 Moving CRM records
 
 Identify the **Source account** for file imports and reuse that name for files from the same organisation.
 Use a different name for each separate account. Link earlier unassigned imports only if they all came from
@@ -1480,7 +1481,7 @@ checks** downloads every check with its evidence and the policy, sealed, for an 
 Owners and admins can open the supplier from the bell during the last 30 days of the check its purchases need
 (above AED 375,000 the one with the bank's confirmation, even when a newer standard check runs longer). Automation
 also emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
-open the billed purchase order and select **Receive** as each delivery arrives.
+open the billed purchase order and select **Receive goods** as each delivery arrives.
 
 When reviewing sales, filter invoice reports by **Written off**. Approving an invoice whose customer is past its
 credit limit or on hold asks the approver why it goes ahead; the reason is kept on the invoice. For reverse-charge
@@ -1647,8 +1648,8 @@ total before approving. If a claim changes, reopen it to check the resubmission.
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
 3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
-   **Receive** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad, choose
-   whether you import them (you owe the excise) or their excise is already paid.
+   **Receive goods** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad,
+   choose whether you import them (you owe the excise) or their excise is already paid.
 4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
    Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
    customs treatment, enter the permit and clearance date and check the import value (5.7). On a standard-rated
@@ -1660,7 +1661,7 @@ When recording a partial delivery or bill, check the remaining quantities. The f
 The supplier portal shows the original bill total and the balance still owed. Payment vouchers document money
 paid. Withholding retention or applying an earlier advance creates no new payment voucher.
 
-**Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
+**Several bills.** A supplier may bill an order in parts. **Create purchase** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
 does not cover it). If 100 units arrive and the first bill covers 40, the other 60 remain owed as unbilled stock.
 The order is **Partly billed** until every line is billed, and still takes deliveries. When the
@@ -2308,8 +2309,9 @@ filing before the period locks. When it reports the return rejected, reopen the 
   page and you get one reminder email.
 - A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
   and the audit trail are kept in **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the
-  audit trail). Look for the **Managed** label in Files. The archive keeps each file for at least five
-  years after the UAE calendar year of its latest version. You can extend that period in folder settings.
+  audit trail). Look for the **Managed** label in Files. The archive keeps each file for at least seven
+  years after the UAE calendar year of its latest version, and never less than seven years after the end of the
+  Corporate Tax period that version falls in. You can extend that period in folder settings.
   For a large audit trail, download the first CSV and all its numbered parts. You can check the seal on each
   file separately. If you close more than five years at once, the folder holds consecutive FTA Audit Files and
   their seals covering all the newly closed days. After an upgrade, check the access and retention of any older
@@ -2366,8 +2368,6 @@ step **Tax years**, add an actual use: the last day of the tax year, the method 
 outputs, leave the percentage empty and Fiscenvo divides the year's taxable supplies by all supplies). When the two
 differ by more than AED 250,000 (less for a shorter year), Fiscenvo adds the difference to box 9's adjustment with
 the yearly correction, and the **Partial exemption** card shows both.
-
-For a VAT group joining date inside a period, the separate return through the day before joining is due 28 days after that day, adjusted for weekends and holidays. Check any specific deadline given by the FTA.
 
 **Capital assets scheme.** A business asset that costs AED 5,000,000 or more without VAT and lasts 5 years or more
 (10 for a building) is a capital asset: its VAT recovery is corrected each tax year for 5 years (10 for a building)
@@ -2552,8 +2552,8 @@ the return in which the purchase is released claims it.
 
 **A VAT group** files one VAT return for all its member companies, through the representative member.
 
-1. Open **Consolidation** and pick (or create) a group that holds exactly the companies of the VAT group. You must be
-   an owner of every one of them.
+1. Open **Group reports** in the account menu and pick (or create) a group that holds exactly the companies of the
+   VAT group. You must be an owner of every one of them.
 2. Open **VAT group**, choose the representative member and enter the group TRN from the certificate.
 3. For each member enter its first day in the group (and, when it leaves, its last day), as the FTA approved them.
    Each member needs its tax calendar and its own TIN in its company profile. A company added later joins after the
@@ -2581,6 +2581,9 @@ A member that joins or leaves on a day the FTA set within a VAT period files its
 that period: its tax calendar, the return and its export show those days. Input VAT deferred until the supplier is
 verified is released by whichever part of the next period is still open when the checks are done, whether the
 group's or the member's own return is filed first.
+
+For a VAT group joining date inside a period, the separate return through the day before joining is due 28 days after
+that day, adjusted for weekends and holidays. Check any specific deadline given by the FTA.
 
 A member's backup restored into a new company keeps its books as they were: what the group's approved returns gave it,
 what the group's filed returns deferred until the supplier is verified, and the periods they closed. The restored company is not
@@ -2677,8 +2680,8 @@ What the computation includes:
   0%/9% tax) to find what it carries forward. When you keep the **Registers** (below), the return reads the test from
   them: the same persons, looked through any companies that hold shares, must have held at least 50% from
   the start of the year each loss was made (or each R&D credit arose) to the end of this year. Losses and credits of
-  the years since which more than half changed hands are lost, newer ones are kept, and so is one a disclosure of such
-  a year gives back later. If more than 50% changed hands but
+  the years since which more than half changed hands are lost, newer ones are kept; one a disclosure of such a year
+  gives back later is lost too. If more than 50% changed hands but
   the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins. A company
   whose shares are listed on a recognised stock exchange ticks **Shares listed on a Recognised Stock Exchange** in the
   Corporate Tax profile: its losses and R&D credits carry forward whoever owns it, and the question is not asked
@@ -2744,7 +2747,7 @@ What the computation includes:
   within both the holding and the return. Registered UAE dividends go to line 8. Enter them only once. On a foreign dividend enter any amount deductible by its issuer. Enter the costs as **Costs of earning exempt income**.
 - **Fair-value investment buildings**. Check MD 173/2025 before your first applicable return from 2025,
   or the first return after Small Business Relief. A missed election is lost. Elect on EmaraTax and calculate
-  depreciation separately. Enter the qualifying amount in **Other deductions**.
+  depreciation separately. Enter the qualifying amount in **Less: other deductions**.
 - **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
   when realised. Choose in your first period on the accrual basis. Banks and insurers can elect only
   for capital items. Even a decision to make no election needs exceptional FTA approval to change.
@@ -2758,11 +2761,12 @@ What the computation includes:
   Corresponding adjustments under Art. 34(10)–(11) go through the FTA. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
-  value is added back once. Approval saves the counterparties for both exports. If the file identifies
-  current register details, check against your archive. A missing historical party requires the archived file. Use each recipient's own market value, even when linked payments count together
-  for the disclosure threshold. Tag a same-rate UAE permanent establishment separately from its foreign
-  head office and select the permanent establishment box to exclude its transactions from the local file.
-  Check this amount in open returns with linked recipients.
+  value is added back once. Use each recipient's own market value, even when linked payments count together
+  for the disclosure threshold. Check the amount added back in open returns with linked recipients.
+  Approval saves the counterparties for both exports. If the file identifies current register details, check
+  against your archive. A missing historical party requires the archived file. Tag a same-rate UAE permanent
+  establishment separately from its foreign head office and select the permanent establishment box to exclude its
+  transactions from the local file.
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
   computed as one return, with trade between members removed and the transfer pricing values recorded in each
   member's return on its dealings outside the group added. Defining a group needs the owner role in
