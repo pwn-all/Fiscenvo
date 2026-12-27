@@ -8429,7 +8429,7 @@ export const es: Record<string, string> = {
   "cl.checks": "Comprobaciones",
   "cl.task": "Tarea",
   "cl.close": "Cerrar los libros",
-  "lg.tab.close": "Cerrar",
+  "lg.tab.close": "Cierre del período",
   "aud.member": "Miembro",
   "aud.action": "Acción",
   "aud.record": "ID de registro",

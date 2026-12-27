@@ -8346,7 +8346,7 @@ export const ru: Record<string, string> = {
   "cl.checks": "Проверки",
   "cl.task": "Задача",
   "cl.close": "Закрыть период",
-  "lg.tab.close": "Закрыть",
+  "lg.tab.close": "Закрытие периода",
   "aud.member": "Участник",
   "aud.action": "Действие",
   "aud.record": "Идентификатор записи",

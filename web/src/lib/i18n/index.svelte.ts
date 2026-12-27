@@ -41,7 +41,12 @@ export function applyLocale(l: Locale = i18n.locale) {
 
 export function t(key: Key, params?: Record<string, string | number>): string {
 	let s = dicts[i18n.locale]?.[key] ?? en[key] ?? key;
-	if (params) for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v));
+	for (const [k, v] of Object.entries(params ?? {})) {
+		const text = String(v);
+		// "31 дек. 2026 г." and "80,000.00 د.إ." bring the full stop of their sentence along.
+		if (/\.[\u200e\u200f\u2069]*$/.test(text)) s = s.replaceAll(`{${k}}.`, text);
+		s = s.replaceAll(`{${k}}`, text);
+	}
 	return s;
 }
 

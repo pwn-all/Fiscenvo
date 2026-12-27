@@ -8130,7 +8130,7 @@ export const hi: Record<string, string> = {
   "cl.checks": "जाँच",
   "cl.task": "कार्य",
   "cl.close": "बहीखाता बंद करें",
-  "lg.tab.close": "बंद करें",
+  "lg.tab.close": "बही बंद करना",
   "aud.member": "सदस्य",
   "aud.action": "कार्रवाई",
   "aud.record": "रिकॉर्ड आईडी",
