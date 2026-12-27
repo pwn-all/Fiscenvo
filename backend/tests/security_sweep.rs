@@ -2556,7 +2556,7 @@ async fn public_endpoints() {
             .ok(
                 "POST",
                 &format!("{base}/customers"),
-                Some(json!({ "kind": "business", "name": "Portal Buyer", "legal_name": "Portal Buyer LLC", "trn": "100765432100003",
+                Some(json!({ "kind": "business", "name": "Portal Buyer", "legal_name": "Portal Buyer LLC", "trn": "100765432100003", "allow_duplicate": true,
                              "email": "buyer@portal.ae", "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
             )
             .await,
@@ -2719,7 +2719,7 @@ async fn email_header_injection() {
             "POST",
             &format!("{base}/customers"),
             Some(json!({ "kind": "business", "name": format!("Buyer {evil}"), "legal_name": format!("Buyer {evil}"),
-                         "trn": "100765432100003", "email": format!("buyer-{}@oasis.ae", w.run),
+                         "trn": "100765432100003", "allow_duplicate": true, "email": format!("buyer-{}@oasis.ae", w.run),
                          "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
         )
         .await;

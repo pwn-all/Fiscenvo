@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { today } from '#lib/format.ts';
 	import { get, post, put } from '#lib/api.ts';
+	import { askDuplicate } from '#lib/duplicate.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -165,10 +166,14 @@
 		busy = true;
 		error = '';
 		try {
-			const saved = customer
-				? await put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, { ...body, updated_at: version })
-				: await post<Customer>(`/api/companies/${cid}/customers`, body);
-			onsaved(saved);
+			const saved = await askDuplicate(
+				(allow_duplicate) =>
+					customer
+						? put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, { ...body, allow_duplicate, updated_at: version })
+						: post<Customer>(`/api/companies/${cid}/customers`, { ...body, allow_duplicate }),
+				t('cust.duplicate')
+			);
+			if (saved) onsaved(saved);
 		} catch (err) {
 			error = errorText(err);
 			errors = fieldErrors(err);

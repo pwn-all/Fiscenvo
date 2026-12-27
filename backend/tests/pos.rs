@@ -1280,7 +1280,7 @@ async fn price_lists_price_customers_documents_and_the_till() {
         .await);
     let customer = |name: &str, list: Option<&str>| {
         json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
-                "tin": "1007654321",
+                "tin": "1007654321", "allow_duplicate": true,
                 "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
                 "price_list_id": list })
     };

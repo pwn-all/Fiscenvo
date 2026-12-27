@@ -1375,3 +1375,43 @@ async fn a_cheque_for_retention_released_later_waits_for_its_release() {
     u.post(&action, allocate(&on)).await;
     assert_eq!(u.get(&path).await["due_later"][&on], "0.00");
 }
+
+/// One paper cheque is expected money once: typed again while it is open it is questioned, also within a schedule.
+#[tokio::test]
+async fn a_cheque_typed_again_is_questioned() {
+    let Some((mut co, account, customer, _)) = start("Oasis Repeats Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let cheque = |number: &str, bank: &str, amount: &str| {
+        json!({ "direction": "in", "number": number, "bank": bank, "contact_id": customer, "amount": amount,
+                "date": "2026-06-05", "cheque_date": "2026-07-01" })
+    };
+    let first = id(&u.post(&p("cheques"), cheque("000777", "ADCB", "500")).await);
+    let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques"), Some(cheque(" 000777 ", "adcb", "500.00"))).await;
+    assert_eq!(err["error"], "duplicate", "{err}");
+    for (number, bank, amount) in [("000778", "ADCB", "500"), ("000777", "FAB", "500"), ("000777", "ADCB", "501")] {
+        u.post(&p("cheques"), cheque(number, bank, amount)).await;
+    }
+    let mut months = cheque("000776", "ADCB", "500");
+    (months["count"], months["every_months"]) = (json!(2), json!(1)); // 000776 and 000777
+    let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques/schedule"), Some(months.clone())).await;
+    assert_eq!(err["error"], "duplicate", "{err}");
+    let mut confirmed = cheque("000777", "ADCB", "500");
+    confirmed["allow_duplicate"] = json!(true);
+    let second = id(&u.post(&p("cheques"), confirmed).await);
+    assert_eq!(u.get(&p("cheques")).await["items"].as_array().unwrap().len(), 5, "none of the schedule");
+
+    // An issued one of our account the same way.
+    let issued = json!({ "direction": "out", "number": "000900", "party": "Delta Supplies", "amount": "300",
+                         "date": "2026-06-05", "cheque_date": "2026-07-01", "account_id": account });
+    u.post(&p("cheques"), issued.clone()).await;
+    let err = u.fails(StatusCode::CONFLICT, "POST", &p("cheques"), Some(issued)).await;
+    assert_eq!(err["error"], "duplicate", "{err}");
+
+    // Given back, it is no longer open: the drawer may bring it again.
+    for c in [first, second] {
+        u.post(&p(&format!("cheques/{c}/return")), json!({ "date": "2026-06-10", "reason": "Wrong date" })).await;
+    }
+    u.post(&p("cheques"), cheque("000777", "ADCB", "500")).await;
+}

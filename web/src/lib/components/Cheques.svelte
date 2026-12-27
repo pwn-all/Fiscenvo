@@ -3,6 +3,7 @@
 	// due, and each cheque's life: deposited, cleared, bounced, partly paid, returned, replaced, cancelled. A cheque
 	// settles its invoices or bills while it is held; the bank gets the money when it clears, never before its date.
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { askDuplicate } from '#lib/duplicate.ts';
 	import { untrack } from 'svelte';
 	import { downloadBlob, get, post, postBlob, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -144,8 +145,14 @@
 		};
 		busy = true;
 		try {
-			if (form.several) await post(`${base}/cheques/schedule`, { ...body, count: Number(form.count), every_months: Number(form.every) });
-			else await post(`${base}/cheques`, body);
+			const saved = await askDuplicate(
+				(allow_duplicate) =>
+					form.several
+						? post<Cheque | Cheque[]>(`${base}/cheques/schedule`, { ...body, allow_duplicate, count: Number(form.count), every_months: Number(form.every) })
+						: post<Cheque | Cheque[]>(`${base}/cheques`, { ...body, allow_duplicate }),
+				t('chq.duplicate')
+			);
+			if (!saved) return;
 			toast(t('chq.recorded'));
 			recordOpen = false;
 			await load();

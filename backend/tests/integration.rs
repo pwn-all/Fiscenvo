@@ -907,3 +907,180 @@ async fn invoice_drafts_are_checked_and_credit_only_their_own_invoices() {
     assert_eq!(field_err(&r, "credit_note.references.0.invoice_id").as_deref(), Some("invalid"), "{}", r.1);
     assert_eq!(ceo.ok("GET", &cn_url, None).await["status"], "draft", "nothing was issued");
 }
+
+/// A payment entered by two people is questioned: AED 1,260 less 400 is 860 due, not 460. One beyond what is due says so.
+#[tokio::test]
+async fn a_repeated_payment_is_questioned() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let cust = customer(&mut ceo, &base).await;
+    let line = json!({ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1200", "tax_category": "S" });
+    let draft = json!({ "kind": "invoice", "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                        "transaction_flags": "00000000", "lines": [line] });
+    let inv = id(&ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await);
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let bill = json!({ "date": day(0), "supplier_name": "Gulf Paper", "description": "Paper", "category": "office",
+                       "currency": "AED", "net_amount": "1200", "vat_amount": "60", "treatment": "standard", "due_date": day(30) });
+    let bill = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await);
+    for (path, method, left) in [
+        (format!("{base}/invoices/{inv}"), "30", "/totals/due"),
+        (format!("{base}/expenses/{bill}"), "bank_transfer", "/open_balance"),
+    ] {
+        let pay = format!("{path}/payments");
+        let body = |reference: Value, amount: &str| json!({ "date": day(0), "amount": amount, "method": method, "reference": reference });
+        ceo.ok("POST", &pay, Some(body(json!("FT2612281"), "400"))).await;
+        let (status, err) = ceo.call("POST", &pay, Some(body(json!(" ft2612281 "), "400.00"))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{err}");
+        assert_eq!(d(ceo.ok("GET", &path, None).await.pointer(left).unwrap()), Decimal::from(860), "{path}");
+        // Another reference is another payment; so is the same one once confirmed, and one without a reference.
+        ceo.ok("POST", &pay, Some(body(json!("FT2612282"), "400"))).await;
+        let mut confirmed = body(json!("FT2612281"), "400");
+        confirmed["allow_duplicate"] = json!(true);
+        ceo.ok("POST", &pay, Some(confirmed)).await;
+        for _ in 0..2 {
+            ceo.ok("POST", &pay, Some(body(Value::Null, "10"))).await;
+        }
+        assert_eq!(d(ceo.ok("GET", &path, None).await.pointer(left).unwrap()), Decimal::from(40), "{path}");
+        // Paid by a colleague meanwhile: more than is due, even when it also repeats a payment.
+        let r = ceo.call("POST", &pay, Some(body(json!("FT2612281"), "400"))).await;
+        assert_eq!(field_err(&r, "amount").as_deref(), Some("amount_exceeds_due"), "{}", r.1);
+    }
+}
+
+/// One TRN is one customer unless the user says otherwise: created, edited, restored or imported twice at once.
+#[tokio::test]
+async fn a_customer_with_a_known_trn_is_questioned() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let url = format!("{base}/customers");
+    let body = |name: &str, trn: &str| {
+        json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": trn,
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })
+    };
+    let duplicate = |r: &(StatusCode, Value)| {
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{}", r.1);
+    };
+    let mut tab = ceo.clone();
+    let new = body("Oasis", "100222333400003");
+    let (a, b) = tokio::join!(ceo.call("POST", &url, Some(new.clone())), tab.call("POST", &url, Some(new.clone())));
+    let (saved, refused) = if a.0 == StatusCode::CREATED { (a, b) } else { (b, a) };
+    assert_eq!(saved.0, StatusCode::CREATED, "{}", saved.1);
+    duplicate(&refused);
+    assert!(refused.1["message"].as_str().unwrap().contains("Oasis"), "names the other one: {}", refused.1);
+    let mut branch = body("Oasis Dubai", "100222333400003");
+    branch["allow_duplicate"] = json!(true);
+    let branch = ceo.ok("POST", &url, Some(branch)).await;
+    assert!(branch.get("allow_duplicate").is_none(), "not stored");
+    // Members of a VAT group share its TRN and have a TIN each.
+    let mut member = body("Oasis East", "100222333400003");
+    member["tin"] = json!("1005555555");
+    ceo.ok("POST", &url, Some(member)).await;
+
+    let mut mirage = ceo.ok("POST", &url, Some(body("Mirage", "100333444500003"))).await;
+    let path = format!("{url}/{}", id(&mirage));
+    mirage["phone"] = json!("+971501234567");
+    mirage = ceo.ok("PUT", &path, Some(mirage)).await;
+    let mut taken = mirage.clone();
+    (taken["trn"], taken["tin"]) = (json!("100222333400003"), Value::Null);
+    duplicate(&ceo.call("PUT", &path, Some(taken)).await);
+
+    // Deleted, entered again, then restored.
+    ceo.ok("DELETE", &path, None).await;
+    ceo.ok("POST", &url, Some(body("Mirage again", "100333444500003"))).await;
+    let restore = format!("{base}/trash/customer/{}/restore", id(&mirage));
+    duplicate(&ceo.call("POST", &restore, None).await);
+    ceo.ok("POST", &restore, Some(json!({ "allow_duplicate": true }))).await;
+
+    // The same file imported by two people at once.
+    let rows = json!({ "rows": [body("Par A", "100444555600003"), body("Par B", "100555666700003")] });
+    let import = format!("{base}/import/customers");
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &import, Some(rows.clone())), tab.call("POST", &import, Some(rows.clone())));
+    let mut made = [&a, &b].map(|r| (r.1["created"]["customers"].as_u64(), r.1["skipped"].as_u64()));
+    made.sort();
+    assert_eq!(made, [(Some(0), Some(2)), (Some(2), Some(0))], "{} {}", a.1, b.1);
+    let all = ceo.ok("GET", &url, None).await;
+    assert_eq!(all.as_array().unwrap().iter().filter(|c| c["name"] == "Par A").count(), 1);
+}
+
+/// A deleted customer: the question before deleting counts what still uses it, and issuing, converting and invoicing say
+/// that it is in the trash.
+#[tokio::test]
+async fn a_document_of_a_deleted_customer_says_so() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let cust = customer(&mut ceo, &base).await;
+    let line = json!({ "description": "Advice", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" });
+    let doc = |kind: &str| {
+        json!({ "kind": kind, "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [line] })
+    };
+    let inv = id(&ceo.ok("POST", &format!("{base}/invoices"), Some(doc("invoice"))).await);
+    let quote = id(&ceo.ok("POST", &format!("{base}/quotes"), Some(doc("quote"))).await);
+    let order = id(&ceo.ok("POST", &format!("{base}/sales-orders"), Some(doc("invoice"))).await);
+    ceo.ok("POST", &format!("{base}/sales-orders/{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let path = format!("{base}/customers/{cust}");
+    assert_eq!(ceo.ok("GET", &path, None).await["open_documents"], 3);
+    ceo.ok("DELETE", &path, None).await;
+    let stopped = [
+        format!("{base}/invoices/{inv}/issue"),
+        format!("{base}/quotes/{quote}/convert"),
+        format!("{base}/sales-orders/{order}/invoice"),
+    ];
+    for action in &stopped {
+        let r = ceo.call("POST", action, None).await;
+        assert_eq!(field_err(&r, "customer_id").as_deref(), Some("in_trash"), "{action}: {}", r.1);
+    }
+    let mut unknown = doc("invoice");
+    unknown["customer_id"] = json!(uuid::Uuid::now_v7());
+    let r = ceo.call("POST", &format!("{base}/invoices"), Some(unknown)).await;
+    assert_eq!(field_err(&r, "customer_id").as_deref(), Some("invalid"), "{}", r.1);
+    ceo.ok("POST", &format!("{base}/trash/customer/{cust}/restore"), None).await;
+    for action in &stopped {
+        ceo.ok("POST", action, None).await;
+    }
+}
+
+/// UAE VAT applies from 1 January 2018 (Federal Decree-Law 8/2017 Art. 85): a tax invoice for an earlier supply is a
+/// mistyped year. A purchase dated after today, in no return for years, is listed by the VAT return.
+#[tokio::test]
+async fn a_mistyped_year_is_refused_or_listed() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let cust = customer(&mut ceo, &base).await;
+    let line = json!({ "description": "Advice", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" });
+    for (issue, supply, field) in [
+        ("2016-12-27", None, Some("issue_date")),
+        ("2017-12-31", None, Some("issue_date")),
+        ("2018-01-10", Some("2017-12-31"), Some("supply_date")),
+        ("2018-01-01", None, None),
+    ] {
+        let doc = json!({ "kind": "invoice", "customer_id": cust, "issue_date": issue, "supply_date": supply, "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
+        let inv = id(&ceo.ok("POST", &format!("{base}/invoices"), Some(doc)).await);
+        let r = ceo.call("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+        match field {
+            Some(f) => assert_eq!(field_err(&r, f).as_deref(), Some("before_vat"), "{issue}: {}", r.1),
+            None => assert!(r.0.is_success(), "{issue}: {}", r.1),
+        }
+    }
+
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let bill = |date: &str| {
+        json!({ "date": date, "supplier_name": "Gulf Paper", "supplier_trn": "100222333444003", "description": "Paper",
+                "category": "office", "currency": "AED", "net_amount": "20000", "vat_amount": "1000", "treatment": "standard" })
+    };
+    ceo.ok("POST", &format!("{base}/expenses"), Some(bill(&day(0)))).await;
+    let ret = format!("{base}/filings/vat/2026-01-01");
+    let ahead = async |b: &mut Browser| {
+        let r = b.ok("GET", &ret, None).await;
+        r["checks"].as_array().unwrap().iter().find(|c| c["code"] == "expense_dated_ahead").cloned()
+    };
+    assert_eq!(ahead(&mut ceo).await, None, "today is not ahead");
+    let wrong = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill("2062-12-20"))).await);
+    let check = ahead(&mut ceo).await.expect("listed");
+    assert_eq!((check["severity"].as_str(), &check["refs"]), (Some("warning"), &json!([wrong])), "{check}");
+    ceo.ok("DELETE", &format!("{base}/expenses/{wrong}"), None).await;
+    assert_eq!(ahead(&mut ceo).await, None);
+}

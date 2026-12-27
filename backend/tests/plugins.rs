@@ -317,7 +317,7 @@ impl World {
                 "POST",
                 &format!("{}/customers", self.base),
                 Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
-                             "email": "accounts@oasis.example",
+                             "allow_duplicate": true, "email": "accounts@oasis.example",
                              "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
             )
             .await;

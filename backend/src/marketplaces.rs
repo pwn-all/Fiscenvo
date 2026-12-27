@@ -1083,7 +1083,7 @@ async fn customer_for(st: &AppState, ctx: &CompanyCtx, marketplace: &str, profil
         )),
         ..Default::default()
     };
-    let c = customers::insert(st, ctx, data).await?;
+    let c = customers::insert(st, ctx, data, true).await?;
     profile.customer_id = Some(c.id);
     Ok(c.id)
 }
@@ -1258,6 +1258,7 @@ async fn run(
                         amount: due,
                         method: METHOD.into(),
                         reference: Some(reference.clone()),
+                        allow_duplicate: true, // `ours` recognises a payment this settlement recorded already
                         ..Default::default()
                     };
                     invoices::record_payment(st, ctx, doc, pay).await?;

@@ -602,6 +602,8 @@ pub struct ChequeIn {
     /// Issued by this payment batch (its bills are the batch's own).
     #[serde(skip)]
     pub batch: Option<Uuid>,
+    /// The user confirmed that a cheque like one still open is another one.
+    pub allow_duplicate: bool,
 }
 
 fn clean(s: &Option<String>) -> Option<String> {
@@ -806,11 +808,50 @@ async fn record(
     pay_all(st, tx, ctx, c, date, Some(amounts), touched).await
 }
 
+/// `409 duplicate` when a cheque typed again is still open: the same number, bank (or our account), party, currency and
+/// amount. One paper is expected money, and settles its documents, once.
+async fn refuse_repeated(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, new: &[&Cheque]) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("cheque_identity:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM cheques WHERE company_id = $1 \
+         AND status IN ('held', 'in_hand', 'issued', 'deposited', 'bounced', 'partly_paid')"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let open = rows.iter().map(|r| decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    let text = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    let same = |a: &Cheque, b: &Cheque| {
+        let (x, y) = (&a.data, &b.data);
+        let party = x.contact_id.is_some() && x.contact_id == y.contact_id || text(&x.party, &y.party);
+        // Taken from a cheque book, a leaf has no number yet (`record`) and is never one used before.
+        !x.number.is_empty()
+            && (&a.direction, x.amount, &x.currency) == (&b.direction, y.amount, &y.currency)
+            && (a.incoming() || x.account_id == y.account_id)
+            && text(&x.number, &y.number)
+            && text(&x.bank, &y.bank)
+            && party
+    };
+    if new.iter().any(|n| open.iter().any(|c| same(n, c))) {
+        return Err(AppError::conflict(
+            "duplicate",
+            "A cheque with this number, bank, party and amount is already open",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create_cheque(st: &AppState, ctx: &CompanyCtx, req: ChequeIn) -> AppResult<Cheque> {
     ctx.require(Role::Accountant)?;
     let (mut c, amounts) = prepare(st, ctx, &req).await?;
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
+    if !req.allow_duplicate {
+        refuse_repeated(&mut tx, ctx, &[&c]).await?;
+    }
     record(st, &mut tx, ctx, &mut c, &amounts, &mut touched).await?;
     tx.commit().await?;
     touched.finish(st, ctx).await;
@@ -889,6 +930,9 @@ async fn schedule(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input
     }
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
+    if !req.cheque.allow_duplicate {
+        refuse_repeated(&mut tx, &ctx, &prepared.iter().map(|(c, _)| c).collect::<Vec<_>>()).await?;
+    }
     for (c, amounts) in &mut prepared {
         record(&st, &mut tx, &ctx, c, amounts, &mut touched).await?;
     }
@@ -1276,7 +1320,7 @@ async fn replace(
         account_id: old.data.account_id,
         book_id: req.book_id,
         payee_only: Some(old.data.payee_only),
-        batch: None,
+        ..Default::default()
     };
     let (mut c, amounts) = prepare(&st, &ctx, &probe).await?;
     c.data.replaces = Some(old.id);
@@ -2125,6 +2169,7 @@ pub const TOOLS: &[Tool] = &[
                     "cheque_date": { "type": "string", "description": "the date written on the cheque, YYYY-MM-DD" },
                     "security": { "type": "boolean" },
                     "account_id": { "type": "string", "description": "issued cheques: the bank account drawn on" },
+                    "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that this is another cheque than the open one it repeats (error duplicate)" },
                     "links": { "type": "array", "items": { "type": "object", "properties": {
                         "id": { "type": "string" }, "amount": { "type": "string" } }, "required": ["id"] } }
                 }),
@@ -2179,6 +2224,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     cheque_date: str_arg(input, "cheque_date").unwrap_or_default(),
                     security: input["security"].as_bool().unwrap_or(false),
                     account_id: uuid(&input["account_id"]),
+                    allow_duplicate: input["allow_duplicate"] == json!(true),
                     links: input["links"]
                         .as_array()
                         .into_iter()

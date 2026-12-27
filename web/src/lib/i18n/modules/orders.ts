@@ -188,7 +188,8 @@ export const en = {
 
 	// Notices (bell)
 	'notice.to_invoice': '{n} deliveries have goods not invoiced yet.',
-	'notice.to_invoice_late': '{n} deliveries are past the 14-day deadline for their tax invoice (Decree-Law Art. 67(1)).'
+	'notice.to_invoice_late': '{n} deliveries are past the 14-day deadline for their tax invoice (Decree-Law Art. 67(1)).',
+	'v.exceeds_order': 'More than the order has left for advances (its other advances count, drafts too)',
 } as const;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -374,5 +375,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'rb.v.delivery': 'تسليم',
 
 	'notice.to_invoice': 'توجد بضائع لم تُفوتر بعد في {n} من عمليات التسليم.',
-	'notice.to_invoice_late': '{n} تتجاوز عمليات التسليم الموعد النهائي البالغ 14 يومًا لإصدار فاتورة ضريبية (المادة 67(1) من المرسوم القانوني).'
+	'notice.to_invoice_late': '{n} تتجاوز عمليات التسليم الموعد النهائي البالغ 14 يومًا لإصدار فاتورة ضريبية (المادة 67(1) من المرسوم القانوني).',
+	'v.exceeds_order': 'أكثر من المتبقي في الطلب للدفعات المقدمة (تُحتسب دفعاته المقدمة الأخرى، ومنها المسودات)',
 };

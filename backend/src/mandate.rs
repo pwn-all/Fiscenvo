@@ -631,10 +631,7 @@ pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Sto
         if pint_ae::check(&s.doc).is_err()
             && let Some(customer) = s.doc.customer.as_mut()
         {
-            let mut current = crate::customers::load(&st.db, ctx, customer.id)
-                .await
-                .map_err(|_| AppError::field("customer_id", "invalid"))?
-                .data;
+            let mut current = crate::customers::of_document(&st.db, ctx, customer.id).await?.data;
             current.discard_predefined();
             let buyer = &mut customer.data;
             if buyer.tin.is_none() {

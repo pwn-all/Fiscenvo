@@ -702,6 +702,8 @@ struct Inputs {
     liabilities: Vec<StoredExpense>,
     /// Expenses dated in the period that still wait for approval (not counted).
     pending: Vec<Uuid>,
+    /// VAT returns: purchases dated after today, whatever the period: a mistyped year leaves them out of every return.
+    ahead: Vec<Uuid>,
     /// Issued invoices of other periods (the wash-up of a tax year reads them).
     others: Vec<Stored>,
     /// One apportionment per VAT period, also for a report spanning several returns.
@@ -824,6 +826,7 @@ impl Inputs {
             expenses: Vec::new(),
             liabilities: Vec::new(),
             pending: Vec::new(),
+            ahead: Vec::new(),
             others: Vec::new(),
             recovery: Vec::new(),
             residual: Default::default(),
@@ -1173,6 +1176,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
+    inp.ahead = expenses::dated_after(st, ctx, today()).await?;
     // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
     // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
@@ -1925,6 +1929,7 @@ fn vat_figures(
     check(&mut checks, "bank_income_zero_rated", "warning", inp.zero_missing.clone());
     correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
+    check(&mut checks, "expense_dated_ahead", "warning", inp.ahead.iter().map(Uuid::to_string).collect());
     // Purchases one of whose lines matches.
     let lines = |f: &dyn Fn(&expenses::ExpenseData) -> bool| -> Vec<String> {
         inp.expenses.iter().filter(|e| e.data.parts().iter().any(f)).map(|e| e.id.to_string()).collect()
@@ -4348,13 +4353,20 @@ async fn group_inputs(
             .chain(x.income.iter().map(|i| i.id))
             .chain(x.bad_debts.iter().map(|r| r.invoice))
             .chain(
-                x.pending.iter().chain(&x.income_journals).chain(&x.unreadable).chain(&x.bad_debt_candidates).copied(),
+                x.pending
+                    .iter()
+                    .chain(&x.ahead)
+                    .chain(&x.income_journals)
+                    .chain(&x.unreadable)
+                    .chain(&x.bad_debt_candidates)
+                    .copied(),
             );
         all.ref_companies.extend(ids.map(|id| (id, c.id)));
         all.invoices.extend(x.invoices);
         all.expenses.extend(x.expenses);
         all.liabilities.extend(x.liabilities);
         all.pending.extend(x.pending);
+        all.ahead.extend(x.ahead);
         all.drafts.extend(x.drafts);
         all.income.extend(x.income);
         all.income_journals.extend(x.income_journals);

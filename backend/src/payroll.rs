@@ -276,6 +276,18 @@ impl EmployeeData {
         }
     }
 
+    /// The field that says `other` is the same person, employed at the same time: the labour card number or the
+    /// Emirates ID. Someone hired again after leaving is a new employment, not a second record.
+    fn same_person(&self, other: &Self) -> Option<&'static str> {
+        let end = other.end_date.as_deref().and_then(v::parse_date).unwrap_or(Date::MAX);
+        self.active_in(v::parse_date(&other.joining_date)?, end)?;
+        let card = self.person_id.trim_start_matches('0');
+        if !card.is_empty() && card == other.person_id.trim_start_matches('0') {
+            return Some("person_id");
+        }
+        (self.emirates_id.is_some() && self.emirates_id == other.emirates_id).then_some("emirates_id")
+    }
+
     pub(crate) fn active_in(&self, start: Date, end: Date) -> Option<(Date, Date)> {
         let join = v::parse_date(&self.joining_date)?;
         let leave = self.end_date.as_deref().and_then(v::parse_date);
@@ -1017,9 +1029,52 @@ pub fn iloe_category(basic: Decimal) -> (&'static str, Decimal) {
 }
 
 pub(crate) async fn load_employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
+    load_employees_in(&st.db, ctx).await
+}
+
+/// The employees, in a transaction that keeps every other writer of an employee's identity waiting
+/// (`ensure_one_person`). Taken before any employee row is locked.
+pub(crate) async fn lock_people(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("employee_identity:{}", ctx.id))
+        .execute(&mut *conn)
+        .await?;
+    load_employees_in(conn, ctx).await
+}
+
+/// Refuses an employee whose labour card number or Emirates ID another current employee has (`taken`): the same person
+/// entered twice is paid twice. An edit of two records that are already double passes, so that one can be ended.
+pub(crate) fn ensure_one_person(all: &[Employee], id: Option<Uuid>, data: &EmployeeData) -> AppResult<()> {
+    let before = all.iter().find(|e| Some(e.id) == id);
+    for other in all.iter().filter(|e| Some(e.id) != id) {
+        let Some(field) = data.same_person(&other.data) else { continue };
+        if before.is_none_or(|b| b.data.same_person(&other.data).is_none()) {
+            return Err(AppError::field(field, "taken"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two lines pay one person (labour card number or Emirates ID) for the same days.
+fn pays_twice(lines: &[RunLine], employees: &[Employee]) -> bool {
+    let mut days: Vec<(bool, &str, Date, Date)> = Vec::new();
+    for l in lines {
+        let (from, to) = l.period();
+        let eid = employees.iter().find(|e| e.id == l.employee_id).and_then(|e| e.data.emirates_id.as_deref());
+        for (card, id) in [(true, l.person_id.trim_start_matches('0')), (false, eid.unwrap_or_default())] {
+            if !id.is_empty() {
+                days.push((card, id, from, to));
+            }
+        }
+    }
+    days.sort_unstable();
+    days.windows(2).any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1) && w[1].2 <= w[0].3)
+}
+
+async fn load_employees_in(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
     let rows = sqlx::query("SELECT id, data FROM employees WHERE company_id = $1 ORDER BY created_at")
         .bind(ctx.id)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
     let mut all = rows
         .iter()
@@ -1726,6 +1781,12 @@ async fn approve_run(
             ));
         }
         settlement::check_unchanged(st, ctx, s, &run.data.lines[0], employee, &runs).await?;
+    }
+    if run.kind == "regular" && pays_twice(&run.data.lines, &employees) {
+        return Err(AppError::conflict(
+            "same_person",
+            "Two employees on this pay run have the same labour card number or Emirates ID",
+        ));
     }
     if run.kind == "regular" && !stale_attendance(st, ctx, &run, &runs).await?.is_empty() {
         return Err(AppError::conflict(
@@ -2553,6 +2614,7 @@ async fn create_employee(
     crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    ensure_one_person(&lock_people(&mut tx, &ctx).await?, None, &data)?;
     sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(ctx.id)
@@ -2577,6 +2639,7 @@ async fn update_employee(
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    ensure_one_person(&lock_people(&mut tx, &ctx).await?, Some(id), &data)?;
     let mut previous = lock_employee(&mut tx, &ctx, id).await?;
     previous.preserve_service();
     data.legacy_service = previous.legacy_service;
@@ -3776,6 +3839,58 @@ mod tests {
             end: end.into(),
             ..Default::default()
         }
+    }
+
+    /// Records doubled before the check existed: the run is refused while both are paid for the same days, and either one
+    /// can still be edited (to end it), but no new double is made.
+    #[test]
+    fn one_person_is_paid_once() {
+        let new = |id: u128, card: &str, eid: Option<&str>, joined: &str, end: Option<&str>| Employee {
+            id: Uuid::from_u128(id),
+            data: EmployeeData {
+                person_id: card.into(),
+                emirates_id: eid.map(Into::into),
+                joining_date: joined.into(),
+                end_date: end.map(Into::into),
+                ..Default::default()
+            },
+        };
+        let line = |id: u128, card: &str, start: &str, end: &str| RunLine {
+            employee_id: Uuid::from_u128(id),
+            person_id: card.into(),
+            ..line("13500", "0", "0", 0, start, end)
+        };
+        let staff = [
+            new(1, "10000011", Some("784199012345671"), "2024-01-01", None),
+            new(2, "0010000011", None, "2025-01-01", None),
+            new(3, "10000012", Some("784199012345671"), "2025-01-01", None),
+        ];
+        let month = |id, card| line(id, card, "2026-12-01", "2026-12-31");
+        assert!(pays_twice(&[month(1, "10000011"), month(2, "0010000011")], &staff), "one labour card number");
+        assert!(pays_twice(&[month(1, "10000011"), month(3, "10000012")], &staff), "one Emirates ID");
+        assert!(!pays_twice(&[month(2, "0010000011"), month(3, "10000012")], &staff));
+        // Left and hired again within the month: two employments, each day paid once.
+        let again = [line(1, "10000011", "2026-12-01", "2026-12-10"), line(2, "10000011", "2026-12-11", "2026-12-31")];
+        assert!(!pays_twice(&again, &staff));
+
+        let field = |r: AppResult<()>| match r {
+            Err(AppError::Validation(f)) => Some((f[0].0.clone(), f[0].1)),
+            _ => None,
+        };
+        let taken = |f: &str| Some((f.to_string(), "taken"));
+        let check = |id: Option<u128>, e: &Employee| field(ensure_one_person(&staff, id.map(Uuid::from_u128), &e.data));
+        assert_eq!(check(None, &new(9, "10000011", None, "2026-01-01", None)), taken("person_id"));
+        assert_eq!(check(None, &new(9, "10000019", Some("784199012345671"), "2026-01-01", None)), taken("emirates_id"));
+        assert_eq!(check(None, &new(9, "10000019", None, "2026-01-01", None)), None);
+        assert_eq!(
+            check(None, &new(9, "10000011", None, "2020-01-01", Some("2023-12-31"))),
+            None,
+            "an earlier employment"
+        );
+        assert_eq!(check(Some(2), &new(2, "0010000011", None, "2025-01-01", Some("2026-11-30"))), None, "ended");
+        assert_eq!(check(Some(2), &new(2, "0010000011", None, "2025-01-01", None)), None, "already double");
+        let more = new(2, "0010000011", Some("784199012345671"), "2025-01-01", None);
+        assert_eq!(check(Some(2), &more), taken("emirates_id"), "a double with a third record");
     }
 
     #[test]

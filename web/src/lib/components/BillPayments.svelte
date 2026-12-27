@@ -4,6 +4,7 @@
 	// Payments a bank line or a payment batch recorded are undone where they were made.
 	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { askDuplicate } from '#lib/duplicate.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -67,14 +68,16 @@
 		if (!(await dateIsRight(form.date))) return;
 		busy = 'record';
 		try {
-			const saved = await post<Expense>(`${base}/payments`, {
+			const body = {
 				date: form.date,
 				amount,
 				method: form.method,
 				reference: form.reference.trim() || undefined,
 				// What the payment was worth in AED (docs/FX-RATES.md "Exchange differences"): unsaid, the day's rate.
 				rate: expense.currency !== 'AED' && form.rate ? decimalInput(form.rate).trim() : undefined
-			});
+			};
+			const saved = await askDuplicate((allow_duplicate) => post<Expense>(`${base}/payments`, { ...body, allow_duplicate }), t('pay.duplicate'));
+			if (!saved) return;
 			toast(t('pay.saved'));
 			form = { date: today(), amount: saved.open_balance ?? '', method: form.method, reference: '', rate: '' };
 			onchange(saved);

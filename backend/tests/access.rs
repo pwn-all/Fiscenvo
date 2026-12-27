@@ -294,7 +294,7 @@ async fn access_per_area() {
         .ok(
             "POST",
             &format!("{base}/customers"),
-            Some(json!({ "kind": "business", "name": "Copper", "legal_name": "Copper LLC", "trn": "100765432100003",
+            Some(json!({ "kind": "business", "name": "Copper", "legal_name": "Copper LLC", "trn": "100765432100003", "allow_duplicate": true,
                          "self_billing_agreed": "2026-01-01",
                          "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
         )

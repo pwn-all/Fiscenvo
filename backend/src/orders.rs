@@ -303,6 +303,12 @@ async fn load_orders(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Order>> {
     rows.iter().map(|r| decode_order(ctx, r)).collect()
 }
 
+/// How many draft or confirmed orders name this customer.
+pub(crate) async fn open_with(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<usize> {
+    let open = |o: &&Order| ["draft", "confirmed"].contains(&o.status.as_str());
+    Ok(load_orders(st, ctx).await?.iter().filter(open).filter(|o| o.doc.input.customer_id == Some(customer)).count())
+}
+
 async fn load_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Order> {
     let sql = format!("SELECT {ORDER_COLS} FROM sales_orders WHERE id = $1 AND company_id = $2");
     let r = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -668,6 +674,28 @@ fn deposits_left(docs: &[Stored], skip: Option<Uuid>) -> HashMap<Uuid, BTreeMap<
     out
 }
 
+/// The advances asked on an order so far (excl. VAT, in its currency): its deposit invoices, drafts too when `drafts`,
+/// less their issued credit notes. `skip`: an invoice left out.
+fn advanced(docs: &[Stored], o: &Order, drafts: bool, skip: Option<Uuid>) -> Decimal {
+    let net = |s: &Stored| s.doc.totals().breakdown.iter().map(|b| b.taxable).sum::<Decimal>();
+    let deposits: Vec<&Stored> = docs
+        .iter()
+        .filter(|s| {
+            s.kind == "invoice"
+                && s.doc.input.deposit
+                && s.doc.input.sales_order_id == Some(o.id)
+                && s.doc.input.currency == o.doc.input.currency
+                && (drafts || s.issued())
+                && Some(s.id) != skip
+        })
+        .collect();
+    let credited = docs.iter().filter(|s| {
+        let original = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
+        s.kind == "credit_note" && s.issued() && deposits.iter().any(|d| Some(d.id) == original)
+    });
+    deposits.iter().map(|s| net(s)).sum::<Decimal>() - credited.map(net).sum::<Decimal>()
+}
+
 /// The deduction line for what is left of a deposit in one tax category.
 fn deduction(dep: &Stored, category: &str, amount: Decimal) -> Line {
     let source = dep.doc.input.lines.iter().find(|l| l.tax_category == category);
@@ -756,8 +784,19 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
     };
     e.finish()?;
     let parts: Vec<&calc::Breakdown> = t.breakdown.iter().filter(|b| b.taxable > Decimal::ZERO).collect();
+    // All the advances of an order together come to its value at most.
+    let room = net - advanced(&invoices::load_all(st, ctx).await?, &o, true, None);
+    let mut amounts = deposit_amounts(&parts, share, req.amount);
+    let over = amounts.iter().sum::<Decimal>() - room;
+    if over > Decimal::ZERO {
+        // Percentages that make up the whole may round a fils over in each category: the last one takes what is left.
+        if req.percent.is_none() || room <= Decimal::ZERO || over > Decimal::new(parts.len() as i64, 2) {
+            return Err(AppError::field(if req.percent.is_some() { "percent" } else { "amount" }, "exceeds_order"));
+        }
+        amounts = deposit_amounts(&parts, share, Some(room));
+    }
     let mut lines = Vec::new();
-    for (b, amount) in parts.iter().zip(deposit_amounts(&parts, share, req.amount)) {
+    for (b, amount) in parts.iter().zip(amounts) {
         let source = i.lines.iter().find(|l| l.tax_category == b.category);
         lines.push(Line {
             description: format!("Advance payment for sales order {}", o.number),
@@ -918,6 +957,17 @@ pub async fn check_invoice(
 ) -> AppResult<()> {
     if s.kind == "credit_note" {
         return check_credit(st, ctx, tx, s).await;
+    }
+    if let Some(id) = s.doc.input.sales_order_id.filter(|_| s.kind == "invoice" && s.doc.input.deposit) {
+        lock(tx, ctx, &[id]).await?;
+        let orders = load_orders(st, ctx).await?;
+        if let Some(o) = orders.iter().find(|o| o.id == id && o.doc.input.currency == s.doc.input.currency) {
+            let net = |t: &Totals| t.breakdown.iter().map(|b| b.taxable).sum::<Decimal>();
+            let others = advanced(&invoices::load_all(st, ctx).await?, o, false, Some(s.id));
+            if others + net(&s.doc.totals()) > net(&o.totals()) {
+                return Err(AppError::field("lines.0.unit_price", "exceeds_order"));
+            }
+        }
     }
     let lines = &s.doc.input.lines;
     if s.kind != "invoice" || !lines.iter().any(|l| l.order_line.is_some() || l.deposit_id.is_some()) {
@@ -1485,9 +1535,7 @@ async fn checked_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput)
     invoices::normalize(&mut input);
     input.lines.retain(|l| !l.retention); // an order holds retention terms; its invoices withhold (B151)
     invoices::validate(&input)?;
-    customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
-        .await
-        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    customers::of_document(&st.db, ctx, input.customer_id.unwrap_or_default()).await?;
     if let Some(loc) = input.location_id {
         inventory::location_for(st, ctx, Some(loc)).await?;
     }
@@ -2127,8 +2175,9 @@ async fn checked_note(
     };
     match customer_id {
         None => e.add("customer_id", "required"),
-        Some(c) if customers::load(&st.db, ctx, c).await.is_err() => e.add("customer_id", "invalid"),
-        _ => {}
+        Some(c) => {
+            customers::of_document(&st.db, ctx, c).await?;
+        }
     }
     e.finish()?;
     if let Some(loc) = req.location_id {

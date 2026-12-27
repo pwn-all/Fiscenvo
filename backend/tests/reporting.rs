@@ -34,7 +34,7 @@ async fn sell(b: &mut Browser, cid: &str, name: &str, trn: &str, date: &str, net
         .ok(
             "POST",
             &format!("{base}/customers"),
-            Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": trn,
+            Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": trn, "allow_duplicate": true,
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
         )
         .await;

@@ -899,12 +899,20 @@ fn expense_key(d: &ExpenseData) -> ExpenseKey {
     )
 }
 
+/// Inserts the customers an import found missing. One that is here by now (another import, or entered by hand since the
+/// rows were matched) would be doubled: `409 conflict`, and importing again finds it.
 pub(crate) async fn insert_customers(
     st: &AppState,
     ctx: &CompanyCtx,
     rows: &[(Uuid, CustomerData)],
     tx: &mut sqlx::PgConnection,
 ) -> AppResult<()> {
+    if !rows.is_empty() {
+        let here = CustomerIndex::new(&customers::lock_all(&mut *tx, ctx).await?);
+        if rows.iter().any(|(_, d)| here.find(d).is_some()) {
+            return Err(AppError::conflict("conflict", "Customers were added meanwhile: check the import again"));
+        }
+    }
     for (id, d) in rows {
         sqlx::query("INSERT INTO customers (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(id)
@@ -968,10 +976,9 @@ async fn import_customers(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     too_many(req.rows.len())?;
-    let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
     let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
-    let mut valid = Vec::new();
+    let mut rows = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
         let parsed = match customer_row(row) {
             Ok(mut d) => import_fields(&st, &ctx, &defs, "customer", &mut d.custom_fields).await.map(|_| d),
@@ -979,16 +986,23 @@ async fn import_customers(
         };
         match parsed {
             Err(e) => report.error("customers", i, e),
-            Ok(d) if index.find(&d).is_some() => report.skipped += 1,
-            Ok(d) => {
-                let id = Uuid::now_v7();
-                index.add(&d, id);
-                valid.push((id, d));
-            }
+            Ok(d) => rows.push(d),
         }
     }
-    if !req.dry_run && !valid.is_empty() {
-        let mut tx = ctx.begin(&st.db).await?;
+    // A concurrent import of the same file waits, then finds the customers of the first one.
+    let write = if req.dry_run { None } else { Some(ctx.begin_exclusive(&st.db).await?) };
+    let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
+    let mut valid = Vec::new();
+    for d in rows {
+        if index.find(&d).is_some() {
+            report.skipped += 1;
+            continue;
+        }
+        let id = Uuid::now_v7();
+        index.add(&d, id);
+        valid.push((id, d));
+    }
+    if let Some(mut tx) = write.filter(|_| !valid.is_empty()) {
         insert_customers(&st, &ctx, &valid, &mut tx).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "data.imported", json!({ "customers": valid.len() })).await;

@@ -299,7 +299,7 @@ async fn walk_in(st: &AppState, ctx: &CompanyCtx, settings: &mut PosSettings) ->
         address: ctx.profile(&st.db).await?.address,
         ..Default::default()
     };
-    let id = customers::insert(st, &engine(ctx), data).await?.id;
+    let id = customers::insert(st, &engine(ctx), data, true).await?.id;
     settings.walk_in_customer_id = Some(id);
     store_settings(st, ctx, settings).await?;
     Ok(id)

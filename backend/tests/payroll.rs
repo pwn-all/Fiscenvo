@@ -3892,3 +3892,52 @@ async fn a_settlement_waits_for_the_unpaid_days_of_a_draft_run() {
     assert_eq!((dec(&s["settlement"]["gratuity"]), dec(&s["totals"]["net"])), (Decimal::ZERO, Decimal::ZERO), "{s}");
     w.ceo.approve_payroll(&path(&s)).await;
 }
+
+/// One MOHRE person number is one person: Priya Nair entered twice would be paid AED 27,000.00 instead of 13,500.00, and
+/// the WPS file would carry both salaries. Someone hired again after leaving is a new employment.
+#[tokio::test]
+async fn one_person_is_employed_once() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let settings = json!({ "employer_id": "1234567890123", "routing_code": "803320101" });
+    w.ceo.ok("PUT", &p("payroll/settings"), Some(settings)).await;
+    let mut priya = person("Priya Nair", "10000011", "IN", "2024-01-01", "10000", "3500", None);
+    priya["emirates_id"] = json!("784-1990-1234567-1");
+    // Two people save her at the same moment.
+    let (path, mut tab) = (p("employees"), w.ceo.clone());
+    let (a, b) =
+        tokio::join!(w.ceo.call("POST", &path, Some(priya.clone())), tab.call("POST", &path, Some(priya.clone())));
+    let (saved, refused) = if a.0 == StatusCode::CREATED { (a, b) } else { (b, a) };
+    let taken = |r: &(StatusCode, Value), field: &str| {
+        assert_eq!((r.0, r.1["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")), "{}", r.1);
+    };
+    assert_eq!(saved.0, StatusCode::CREATED, "{}", saved.1);
+    taken(&refused, "person_id");
+    let zeros = person("P. Nair", "00000010000011", "IN", "2025-01-01", "10000", "3500", None);
+    taken(&w.ceo.call("POST", &path, Some(zeros)).await, "person_id");
+    let mut other_card = person("Priya N", "10000012", "IN", "2025-01-01", "10000", "3500", None);
+    other_card["emirates_id"] = json!("784199012345671");
+    taken(&w.ceo.call("POST", &path, Some(other_card)).await, "emirates_id");
+    let hr =
+        json!({ "name": "Priya Nair", "nationality": "IN", "joining_date": "2025-01-01", "person_id": "10000011" });
+    taken(&w.ceo.call("POST", &p("people"), Some(hr)).await, "person_id");
+
+    // An edit cannot take her number either.
+    let omar = person("Omar Haddad", "10000013", "JO", "2024-01-01", "8000", "0", None);
+    let mut omar = w.ceo.ok("POST", &path, Some(omar)).await;
+    let omar_path = p(&format!("employees/{}", omar["id"].as_str().unwrap()));
+    let mut edit = omar.clone();
+    edit["person_id"] = json!("10000011");
+    taken(&w.ceo.call("PUT", &omar_path, Some(edit)).await, "person_id");
+    // He leaves in June and is hired again in September under his number.
+    omar["end_date"] = json!("2026-06-30");
+    w.ceo.ok("PUT", &omar_path, Some(omar)).await;
+    let back = person("Omar Haddad", "10000013", "JO", "2026-09-01", "9000", "0", None);
+    w.ceo.ok("POST", &path, Some(back)).await;
+
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-10" }))).await;
+    assert_eq!(run["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(dec(&run["totals"]["net"]), d("22500"), "13,500 and 9,000");
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()))).await;
+}

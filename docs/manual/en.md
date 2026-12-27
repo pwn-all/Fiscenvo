@@ -510,7 +510,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    fund (GPSSA, Abu Dhabi Pension Fund or the home GCC scheme) with the day first insured. Contributions are worked
    out on each run: the employee's share is deducted, the employer's booked, the government's shown. For GPSSA the pay of
    January counts all year. A share above half the pay is paid by the company and taken back in the next runs. HR details
-   stay in **People**. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
+   stay in **People**. One labour card number or Emirates ID is one current employee: a second record with it is refused, so
+   nobody is paid twice; someone hired again after leaving is entered anew. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
    chosen month would leave out because their pay or bank details are missing; complete them first.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
    the instalments; remove one from a run to skip a month.
@@ -596,7 +597,11 @@ if they withdraw it. The PDF link expires after seven days.
 
 1. Open **Sales → Customers** and choose **New customer**.
 2. Choose the **Customer type**: **Business**, **Government** or **Individual**.
-3. Enter the legal name (also in Arabic if you have it), the TRN, the address and contact details.
+3. Enter the legal name (also in Arabic if you have it), the TRN, the address and contact details. If another customer
+   already has the TRN, Fiscenvo asks: save a second one only for a branch that shares it.
+
+Before you move a customer to the trash, the question says how many drafts, open quotes and orders and recurring invoices
+use it. Until you restore it or choose another customer, they cannot be issued or invoiced.
 
 Fiscenvo checks every identifier when you save, for example the TRN format, email and phone. A customer of type
 **Individual** with no TRN, TIN or Peppol address is a **consumer**. (With 9900000098 as the Peppol
@@ -651,7 +656,8 @@ To create and issue an invoice:
 
 1. Open **Sales → Invoices** and choose **New invoice**.
 2. Choose the customer, the issue date and, if different, the **date of supply**. The date of supply
-   (or the issue date when there is none) decides the VAT period.
+   (or the issue date when there is none) decides the VAT period. An invoice with VAT for a date before 1 January 2018,
+   when UAE VAT began, cannot be issued.
 3. Add lines: description, goods or services, quantity, unit, unit price, discount and VAT category:
 
    | Category | Meaning |
@@ -1044,7 +1050,9 @@ provider reports an earlier charge, the invoice shows the reason it could not be
 charge date with the provider before recording the advance.
 
 1. Open an issued invoice and choose **Record payment**.
-2. Enter the date, amount, method and reference. The amount cannot be more than what is due.
+2. Enter the date, amount, method and reference. The amount cannot be more than what is due: if a colleague has just
+   recorded a payment, the form says what is left. A payment with the date, amount and reference of one already recorded is
+   asked about first, here and on a bill.
 3. Optionally choose **Received into**: a bank account, cash, or **Undeposited funds** for a cheque you have not
    taken to the bank yet. When the deposit appears on the bank statement, the reconciliation suggests the cheques
    together and moves them to the bank on the statement's date; nothing is recorded twice.
@@ -1096,6 +1104,7 @@ note's, quote's and order's total in English and Arabic below its totals ("… D
 2. Tick the invoices (or bills) it pays and how much of each. The invoice is settled at once; the money reaches the bank
    only when the cheque clears. For rent or instalments, tick **Several cheques**: give the first number, the first date
    and every how many months they fall; each cheque settles its share of the invoice.
+   A cheque like one still open (the same number, bank, party and amount) is asked about first.
 3. A **security cheque** (a guarantee) settles and posts nothing; **Return** it at the end.
 4. On or after its date, **Deposit** it. When the bank statement shows it, the reconciliation suggests the cheque by
    its number (a deposit with the number and exact amount is matched on import by itself). Without bank statements,
@@ -1213,7 +1222,7 @@ read-only REST API key and the customer to bill in the plugin's settings
    inventory show them as *reserved* next to *available*.
 2. **Request deposit** asks for an advance (a percentage, or an amount excluding VAT). Fiscenvo drafts a
    **tax invoice for the advance**: issuing it makes the VAT on the advance due in that period (Federal
-   Decree-Law No. 8 of 2017, Art. 25(7)). Its amount is held as a customer advance (account 2400) until it is
+   Decree-Law No. 8 of 2017, Art. 25(7)). All the advances of an order together cannot exceed it. The amount is held as a customer advance (account 2400) until it is
    deducted.
 3. **Deliver** makes a delivery note (`DN-00001`) with what is still to deliver; adjust the quantities, name
    the batches, serial numbers or bins to take if you want (serial-numbered goods must name each unit;
@@ -1861,6 +1870,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 - Search all pages of the selected account and status by reference, amount, description or counterparty.
   Import OFX and MT940 separately for each account and currency. OFX uses the transaction ID to detect repeats.
+- The date order and the decimal sign (`1,234.50` or `1.234,50`) are read from the file when it proves them. Rows that
+  cannot be read are left out and counted in the preview. A PDF, an Excel file or a picture is refused: download the
+  statement as CSV, MT940, CAMT.053, OFX or QIF. Keep to one format for an account.
 - After changing a CSV column, date format or decimal separator, choose **Update preview** and check the amounts.
   The app reuses your mapping only for the same headers in the same order. Map each column to one role.
   A debit column alone is sufficient for withdrawals. Correct rows with conflicting signs in the source file.
@@ -2184,6 +2196,7 @@ Fiscenvo checks the period's data and lists what it finds:
 | Issued invoices not yet sent as e-invoices | Send them to your ASP (from 1 January 2027). |
 | Foreign-currency documents without an exchange rate | Add the rate. |
 | Expenses pending approval in the period | Approve or reject them. |
+| Purchases dated after today | Correct the date: a mistyped year leaves them out of every return. |
 | Domestic reverse-charge supplies made | Nothing: they go in no box, the buyer accounts for the VAT (6.10). |
 | Reverse-charge supplies without the buyer's declarations | They are standard rated: charge 5% with a debit note, or record the evidence if you have it (6.10). |
 | Invoices unpaid more than six months after their supply | You can write them off and claim their VAT back (6.9). |

@@ -517,7 +517,7 @@ async fn register(
         return Err(off());
     }
     let customer = req.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
-    crate::customers::load(&st.db, &ctx, customer).await.map_err(|_| AppError::field("customer_id", "invalid"))?;
+    crate::customers::of_document(&st.db, &ctx, customer).await?;
     let route = route(&st, &ctx, &s).await?.ok_or_else(no_route)?;
     let currency = crate::bank::account_names(&st, &ctx)
         .await?

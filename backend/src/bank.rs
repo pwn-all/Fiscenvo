@@ -2019,9 +2019,15 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         Some(f @ ("csv" | "mt940" | "camt053" | "ofx" | "qif")) => f,
         _ => statement::detect(&req.content),
     };
-    let mapping = req.mapping.clone().or_else(|| (format == "csv").then(|| a.csv.clone()).flatten());
+    let kept = || a.csv.clone().filter(|_| format == "csv").map(|m| statement::remembered(&req.content, m));
+    let mapping = req.mapping.clone().or_else(kept);
     let mut parsed = statement::parse(&req.content, format, mapping).map_err(|e| {
-        AppError::field("content", if e == "mixed_statement" { "mixed_statement" } else { "unreadable" })
+        let code = match e.as_str() {
+            "mixed_statement" => "mixed_statement",
+            "not_a_statement" => "not_a_statement",
+            _ => "unreadable",
+        };
+        AppError::field("content", code)
     })?;
     // A remembered mapping that no longer fits (a different layout) falls back to detection.
     if format == "csv"
@@ -2032,6 +2038,13 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
         parsed = statement::parse(&req.content, format, None).map_err(|_| AppError::field("content", "unreadable"))?;
     }
     let mut keys = dedupe_keys(&a.salt, &parsed.lines);
+    // An OFX line without a reference shows its id as one, which the bank's CSV of the same movement does not have.
+    let plain: Vec<Line> = parsed
+        .lines
+        .iter()
+        .map(|l| Line { reference: l.reference.clone().filter(|r| l.fitid.as_ref() != Some(r)), ..l.clone() })
+        .collect();
+    let plain = dedupe_keys(&a.salt, &plain);
     let existing: HashSet<Vec<u8>> =
         sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
             .bind(id)
@@ -2044,8 +2057,9 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
     let duplicate = keys
         .iter_mut()
         .zip(&parsed.lines)
-        .map(|(key, line)| {
-            let legacy = existing.contains(key);
+        .zip(&plain)
+        .map(|((key, line), plain)| {
+            let legacy = existing.contains(key) || existing.contains(plain);
             if let Some(id) = &line.fitid {
                 *key = crypto::sha256(format!("{}|ofx|{id}", a.salt).as_bytes()).to_vec();
             }
@@ -4430,6 +4444,7 @@ async fn record_links(
             account: Some(ledger_code.into()),
             rate: l.rate,
             reconciled: true,
+            ..Default::default()
         };
         let (saved, link) = invoices::record_payment_replacing(st, ctx, s, payment, *old).await?;
         retired.extend(link);

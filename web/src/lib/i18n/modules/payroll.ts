@@ -295,7 +295,8 @@ export const en = {
 	'v.not_due': 'Not due for this period or type of settlement',
 	'v.run_not_payable': 'This pay run cannot be matched to this payment',
 	'v.run_not_paid': 'First mark the pay run as paid',
-	'v.payroll_only': 'A payroll payment is matched on its own'
+	'v.payroll_only': 'A payroll payment is matched on its own',
+	'err.same_person': 'Two employees on this pay run have the same labour card number or Emirates ID for the same days: one person would be paid twice. Set an end date on the extra record or delete it, then create the run again.',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -594,5 +595,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.not_due': 'غير مستحق لهذه الفترة أو لهذا النوع من التسوية',
 	'v.run_not_payable': 'لا يمكن مطابقة عملية دفع الرواتب هذه مع هذا الدفع',
 	'v.run_not_paid': 'قم أولاً بوضع علامة «مدفوع» على دورة الرواتب',
-	'v.payroll_only': 'تُطابق دفعة الرواتب وحدها'
+	'v.payroll_only': 'تُطابق دفعة الرواتب وحدها',
+	'err.same_person': 'في دورة الرواتب هذه موظفان برقم بطاقة العمل أو الهوية الإماراتية نفسه وعن الأيام نفسها، فيُدفع لشخص واحد مرتين. حدّد تاريخ انتهاء للسجل الزائد أو احذفه، ثم أنشئ الدورة من جديد.',
 };

@@ -196,6 +196,11 @@ export const en = {
 	'crm.ev.sent_whatsapp': 'Sent on WhatsApp',
 	'rl.ev.credit_exceeded': 'goes over its credit limit',
 	'mp.std.aged_payables': 'Aged payables',
+	'pay.duplicate': 'A payment with this date, amount and reference is already recorded on this document. Record it again only if it is another payment.',
+	'pay.still_due': 'Still due: {amount}',
+	'cust.duplicate': 'Another customer already has this TRN. Two customers for one registration split its invoices, balance and credit limit. Save it only for a branch that shares the TRN.',
+	'cust.delete_open': 'Documents that use this customer (drafts, open quotes and orders, recurring invoices): {n}. They cannot go on until you restore it or choose another.',
+	'v.in_trash': 'In the trash: restore it or choose another',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -394,4 +399,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'crm.ev.sent_whatsapp': 'تم إرسالها عبر WhatsApp',
 	'rl.ev.credit_exceeded': 'تتجاوز حدها الائتماني',
 	'mp.std.aged_payables': 'أعمار الذمم الدائنة',
+	'pay.duplicate': 'سُجّلت من قبل على هذا المستند دفعة بالتاريخ والمبلغ والمرجع نفسها. لا تسجّلها مرة أخرى إلا إذا كانت دفعة أخرى.',
+	'pay.still_due': 'المتبقي المستحق: {amount}',
+	'cust.duplicate': 'يوجد عميل آخر برقم التسجيل الضريبي هذا. تسجيل عميلين لرقم واحد يقسّم فواتيره ورصيده وحدّ ائتمانه. احفظه فقط إذا كان فرعًا يشترك في الرقم نفسه.',
+	'cust.delete_open': 'المستندات التي تستخدم هذا العميل (مسودات وعروض أسعار وطلبات مفتوحة وفواتير متكررة): {n}. لا يمكن إكمالها حتى تستعيده أو تختار عميلًا آخر.',
+	'v.in_trash': 'في سلة المحذوفات: استعده أو اختر غيره',
 };

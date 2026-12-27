@@ -1292,3 +1292,64 @@ async fn each_delivery_keeps_its_supply_date_when_billed_later() {
         b.ok("POST", &format!("{url}/issue"), None).await;
     }
 }
+
+/// The advances asked on an order (AED 750 excluding VAT) come to its value at most, drafts included: 60% twice would be
+/// tax invoices of 945 on an order of 787.50. What a credit note gave back can be asked again.
+#[tokio::test]
+async fn advances_of_an_order_stay_within_its_value() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(order_body(&oasis, &paper))).await);
+    let deposit = format!("{base}/sales-orders/{so}/deposit");
+    b.ok("POST", &format!("{base}/sales-orders/{so}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let refused = |r: &(StatusCode, Value), field: &str| {
+        let got = (r.0, r.1["fields"][field].as_str());
+        assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_order")), "{}", r.1);
+    };
+    let percent = |p: &str| Some(json!({ "percent": p }));
+    // Pressed by two people at once: one draft of 450.
+    let mut tab = b.clone();
+    let (x, y) = tokio::join!(b.call("POST", &deposit, percent("60")), tab.call("POST", &deposit, percent("60")));
+    let (first, lost) = if x.0 == StatusCode::CREATED { (x, y) } else { (y, x) };
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+    refused(&lost, "percent");
+    refused(&b.call("POST", &deposit, Some(json!({ "amount": "300.01" }))).await, "amount");
+    let rest = id(&b.ok("POST", &deposit, percent("40")).await);
+    refused(&b.call("POST", &deposit, percent("1")).await, "percent");
+
+    // Raised by hand on the draft: checked again on issue, against the issued ones.
+    let first = id(&first.1);
+    b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    let rest_path = format!("{base}/invoices/{rest}");
+    let mut draft = b.ok("GET", &rest_path, None).await;
+    draft["lines"][0]["unit_price"] = json!("300.01");
+    draft = b.ok("PUT", &rest_path, Some(draft)).await;
+    refused(&b.call("POST", &format!("{rest_path}/issue"), None).await, "lines.0.unit_price");
+    draft["lines"][0]["unit_price"] = json!("300");
+    b.ok("PUT", &rest_path, Some(draft)).await;
+    let issued = b.ok("POST", &format!("{rest_path}/issue"), None).await;
+    assert_eq!((dec(&issued["totals"]["tax_exclusive"]), dec(&issued["totals"]["tax_total"])), (d("300"), d("15")));
+
+    // Credited, the first one's 60% is free again, and no more.
+    let cn = id(&b.ok("POST", &format!("{base}/invoices/{first}/credit-note"), None).await);
+    b.ok("POST", &format!("{base}/invoices/{cn}/issue"), None).await;
+    refused(&b.call("POST", &deposit, percent("61")).await, "percent");
+    b.ok("POST", &deposit, percent("60")).await;
+
+    // Two halves of 100.01 are 50.01 and 50.00, not a fils over the order.
+    let odd = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Installation", "item_type": "S", "quantity": "1",
+        "unit_code": "C62", "unit_price": "100.01", "tax_category": "S" }] });
+    let odd = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(odd)).await);
+    let mut nets = Vec::new();
+    for _ in 0..2 {
+        let half = id(&b.ok("POST", &format!("{base}/sales-orders/{odd}/deposit"), percent("50")).await);
+        nets.push(dec(&b.ok("GET", &format!("{base}/invoices/{half}"), None).await["totals"]["tax_exclusive"]));
+    }
+    assert_eq!(nets, [d("50.01"), d("50.00")]);
+}

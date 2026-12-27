@@ -126,6 +126,9 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
   out-of-scope lines). It is numbered in the invoice series, is an e-invoice like any other, and its VAT goes in the
   return of the period it is issued in. Issuing it is the date of supply: if the money arrived first, set
   the day it arrived as its date of supply and issue it within 14 days.
+- **Within the order.** The advances of an order, drafts included and issued credit notes taken off, come to its net at
+  most (`422 percent` or `amount: exceeds_order`), also when two people ask at once. Issuing one checks it again against the
+  issued ones (`422 lines.0.unit_price: exceeds_order`).
 - **Ledger (accrual basis).** Its net is not revenue: Dr 1100 Receivables / Cr **2400 Deferred revenue and
   customer advances** / Cr 2100 VAT (a contract liability, IFRS 15.106). The payment clears 1100 as usual.
 - **Final invoice.** *Invoice delivered* adds a deduction line per deposit and category: quantity −1, the

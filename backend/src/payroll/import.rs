@@ -421,7 +421,10 @@ pub async fn import_register(
     for other in runs.iter().filter(|r| r.month > start) {
         super::check_attendance(&other.data.lines, &covered)?;
     }
+    // Someone entered the same person since the rows were matched: the register is matched again.
+    let current = super::lock_people(&mut tx, &ctx).await?;
     for x in new_employees {
+        super::ensure_one_person(&current, None, &x.data).map_err(|_| changed())?;
         sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(x.id)
             .bind(ctx.id)
