@@ -749,6 +749,33 @@ async fn attendance_integrity() {
     let nov = ceo.ok("GET", &format!("{att}/timesheets/{e_lina}?month=2026-11"), None).await["sheet"]["totals"].clone();
     assert_eq!(oct["unpaid_leave_days"], 5, "{oct}");
     assert_eq!((nov["paid_leave_days"].as_u64(), nov["half_pay_days"].as_u64()), (Some(15), Some(0)), "{nov}");
+    // Probation set on the People profile only counts too; an end set here goes first.
+    let rana =
+        id(&ceo.ok("POST", &format!("{base}/employees"), Some(employee("Rana", "2006", "2026-06-01", None))).await);
+    let mut hr = ceo.ok("GET", &format!("{base}/people/{rana}"), None).await;
+    hr["probation_end"] = json!("2026-11-10");
+    ceo.ok("PUT", &format!("{base}/people/{rana}"), Some(hr)).await;
+    ceo.ok("POST", &format!("{att}/leave"), Some(leave(&rana, "sick", "2026-11-10", "2026-11-11"))).await;
+    let sheet = format!("{att}/timesheets/{rana}?month=2026-11");
+    let nov = ceo.ok("GET", &sheet, None).await["sheet"]["totals"].clone();
+    assert_eq!((nov["unpaid_leave_days"].as_u64(), nov["paid_leave_days"].as_u64()), (Some(1), Some(1)), "{nov}");
+    let shown = ceo.ok("GET", &format!("{att}/settings"), None).await["people"].clone();
+    let shown = shown.as_array().unwrap().iter().find(|p| p["employee_id"] == rana.as_str()).unwrap().clone();
+    assert_eq!((&shown["people_probation_end"], &shown["probation_end"]), (&json!("2026-11-10"), &Value::Null));
+    let earlier = person(Value::Null, json!({ "probation_end": "2026-11-09" }));
+    ceo.ok("PUT", &format!("{att}/people/{rana}"), Some(earlier)).await;
+    assert_eq!(ceo.ok("GET", &sheet, None).await["sheet"]["totals"]["paid_leave_days"], 2);
+
+    // Leave without pay is no service (Art. 33(2)), whatever it is called: 30 of 699 days, 30 × 669 / 365.
+    for (person, kind) in [("2007", "unpaid"), ("2008", "other")] {
+        let e = employee(kind, person, "2025-01-01", None);
+        let e = id(&ceo.ok("POST", &format!("{base}/employees"), Some(e)).await);
+        let mut hajj = leave(&e, kind, "2026-05-01", "2026-05-30");
+        hajj["paid"] = json!(false);
+        ceo.ok("POST", &format!("{att}/leave"), Some(hajj)).await;
+        let sheet = ceo.ok("GET", &format!("{att}/timesheets/{e}?month=2026-11"), None).await;
+        assert_eq!(sheet["balances"]["annual"]["accrued"], "54.99", "{kind}");
+    }
 
     // --- Approving a month while a shift in it is added: the approval holds the shift or refuses it -------
     let (approve_path, shifts_path) = (format!("{att}/timesheets/{e_karim}/approve"), format!("{att}/shifts"));

@@ -53,7 +53,11 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
         r.push((bi("Job title", "المسمى الوظيفي"), title));
     }
     r.push((bi("Pay period", "فترة الدفع"), format!("{} – {}", l.start, l.end)));
-    r.push((bi("Days paid", "الأيام المدفوعة"), l.days().saturating_sub(l.leave_days).to_string()));
+    // A settlement pays only the days its salary covers: the month's own run paid the others.
+    let paid_days = run.data.settlement.as_ref().map_or(l.days().saturating_sub(l.leave_days), |s| s.salary_days);
+    if paid_days > 0 || run.data.settlement.is_none() {
+        r.push((bi("Days paid", "الأيام المدفوعة"), paid_days.to_string()));
+    }
     if l.leave_days > 0 {
         r.push((bi("Unpaid leave days", "أيام الإجازة غير المدفوعة الأجر"), l.leave_days.to_string()));
     }
@@ -120,8 +124,16 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
         counted += d.amount;
     }
     if let Some(p) = &l.pension {
-        r.push((format!("{} ({})", bi("Pension contribution", "مساهمات التقاعد"), p.scheme), less(p.employee)));
-        counted += p.employee;
+        let taken = p.employee - l.pension_carried.max(Decimal::ZERO);
+        r.push((format!("{} ({})", bi("Pension contribution", "مساهمات التقاعد"), p.scheme), less(taken)));
+        counted += taken;
+    }
+    if l.pension_carried < Decimal::ZERO {
+        r.push((
+            bi("Earlier pension contributions paid by the employer", "مساهمات تقاعد سابقة دفعها صاحب العمل"),
+            less(-l.pension_carried),
+        ));
+        counted -= l.pension_carried;
     }
     if let Some(a) = l.attendance.as_ref().filter(|a| !a.deductions.is_zero()) {
         r.push((
@@ -130,12 +142,28 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
         ));
         counted += a.deductions;
     }
+    if let Some(a) = l.attendance.as_ref().filter(|a| !a.overpaid.is_zero()) {
+        r.push((
+            bi("Unpaid and half-pay days of earlier months", "أيام غير مدفوعة وأيام بنصف الأجر من أشهر سابقة"),
+            less(a.overpaid),
+        ));
+        counted += a.overpaid;
+    }
     // Lines from before typed deductions hold only their total.
     if l.deductions != counted {
         r.push((deduction_label("other"), less(l.deductions - counted)));
     }
     r.push((bi("Total deductions", "إجمالي الخصومات"), less(l.deductions)));
     r.push((bi("Net pay", "الراتب الصافي"), aed(l.net())));
+    if l.pension_carried > Decimal::ZERO {
+        r.push((
+            bi(
+                "Pension contribution the employer paid for you, to give back",
+                "مساهمة تقاعد دفعها صاحب العمل عنك، مستحقة الرد",
+            ),
+            aed(l.pension_carried),
+        ));
+    }
     r.push(gap());
     match &run.data.paid_on {
         Some(on) => r.push((bi("Paid on", "تم الدفع في"), on.clone())),
@@ -359,6 +387,38 @@ mod tests {
         let raised = EmployeeData { housing: d("2500"), ..e };
         let rows = super::rows("Falcon Trading LLC", &run, l, Some(&raised));
         assert!(rows.iter().any(|(k, v)| k.starts_with("Fixed allowances") && v == "AED 2,416.67"), "{rows:?}");
+    }
+
+    /// A settlement states the days its own salary covers: none when the month's run paid them.
+    #[test]
+    fn a_settlements_payslip_counts_its_salary_days() {
+        let (mut run, e) = sample();
+        let days = |run: &Run| {
+            let rows = rows("Falcon Trading LLC", run, &run.data.lines[0], Some(&e));
+            rows.into_iter().find(|(k, _)| k.starts_with("Days paid")).map(|r| r.1)
+        };
+        assert_eq!(days(&run).as_deref(), Some("29"));
+        let settlement = |salary_days| crate::payroll::settlement::Settlement { salary_days, ..Default::default() };
+        run.data.settlement = Some(settlement(0));
+        assert_eq!(days(&run), None);
+        run.data.settlement = Some(settlement(15));
+        assert_eq!(days(&run).as_deref(), Some("15"));
+    }
+
+    /// The pension share the pay could not carry, and one given back, keep the slip's deductions adding up.
+    #[test]
+    fn a_payslip_shows_carried_pension_shares() {
+        let (mut run, e) = sample();
+        for carried in ["454.84", "-100"] {
+            let l = &mut run.data.lines[0];
+            l.pension_carried = d(carried);
+            l.recompute();
+            let l = &run.data.lines[0];
+            let rows = rows("Falcon Trading LLC", &run, l, Some(&e));
+            assert!(!rows.iter().any(|(k, _)| k.starts_with("Other deduction")), "{rows:?}");
+            let owed = rows.iter().find(|(k, _)| k.contains("to give back")).map(|r| r.1.as_str());
+            assert_eq!(owed, (carried == "454.84").then_some("AED 454.84"));
+        }
     }
 
     #[test]

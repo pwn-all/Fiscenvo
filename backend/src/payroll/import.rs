@@ -366,7 +366,8 @@ pub async fn import_register(
                 iban: x.data.iban.clone(),
                 // Gratuity accrues on the contractual basic, not on a month's pro-rata share.
                 basic: if x.data.basic.is_zero() { r.basic } else { x.data.basic },
-                fixed,
+                // The contract's monthly pay too: encashed leave and the minimum wage follow it, not the month's share.
+                fixed: if x.data.fixed().is_zero() { fixed } else { x.data.fixed() },
                 paid_fixed: Some(fixed),
                 variable: r.overtime,
                 deductions: r.deductions,

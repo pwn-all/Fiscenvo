@@ -127,7 +127,7 @@ async fn summary(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Value> {
         "tax_configured": tax["configured"], "vat": next_due(&tax["vat"]), "ct": next_due(&tax["ct"]),
         "excise": next_due(&tax["excise"]),
         "wps": json!({ "due_date": next_wps(invoices::today()).to_string() }),
-        // The 15th is the pension fund's usual employer payment date. It is not a date in MR 340/2026.
+        // Pension contributions are payable by the 15th of the month after (Decree-Law 57/2023 Art. 12).
         "gpssa": json!({ "due_date": next_gpssa(invoices::today()).to_string() }),
         "notices": tax["notices"],
         "approvals": approvals,

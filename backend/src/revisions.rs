@@ -184,6 +184,34 @@ pub async fn track<A: Serialize>(
     record(db, ctx, kind, id, before.as_ref(), after).await
 }
 
+/// The versions of `kind:id` its changes replaced, oldest first, each with when it was replaced.
+pub(crate) async fn versions<T: serde::de::DeserializeOwned>(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    id: Uuid,
+) -> AppResult<Vec<(time::OffsetDateTime, T)>> {
+    let rows = sqlx::query(
+        "SELECT id, created_at, data FROM revisions WHERE company_id = $1 AND kind = $2 AND record_id = $3 \
+         ORDER BY created_at, id",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    for r in &rows {
+        let rid: Uuid = r.get("id");
+        let mut doc: Value = open_doc(&ctx.dek, "revisions", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
+        if !doc["before"].is_null() {
+            let before = serde_json::from_value(doc["before"].take()).map_err(|e| AppError::internal(e.to_string()))?;
+            out.push((r.get("created_at"), before));
+        }
+    }
+    Ok(out)
+}
+
 /// Revisions go with their record when it is deleted for good (trash purge).
 pub async fn forget(db: &sqlx::PgPool, ids: &[Uuid]) -> AppResult<()> {
     if !ids.is_empty() {

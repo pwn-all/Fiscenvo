@@ -83,10 +83,13 @@ warns instead of refusing in these cases:
     Birthday and National Day. Ramadan is suggested too.
   - Islamic holidays follow the moon sighting. Their expected dates come from the Umm al-Qura calendar (the Hijri
     calendar Saudi Arabia publishes, as the ICU library ships it), built in for 1440–1500 AH, so for any year from 2019
-    to 2076: 1–3 Shawwal (Eid Al Fitr), 9 Dhu al-Hijjah (Arafah Day), 10–12 Dhu al-Hijjah (Eid Al Adha), 1 Muharram
+    to 2076: 1–3 Shawwal and, when Ramadan has 30 days, 30 Ramadan (Eid Al Fitr), 9 Dhu al-Hijjah (Arafah Day), 10–12 Dhu al-Hijjah (Eid Al Adha), 1 Muharram
     (Hijri New Year), 12 Rabi al-Awwal (the Prophet's Birthday) and Ramadan, every one that touches the year (some
     years see two). They are marked **Moon sighting** and show the Hijri date beside them; the Cabinet may still move
     a holiday or add days (FAHR's announcements).
+  - In 2027 the calendar gives Ramadan 29 days (Eid Al Fitr 9–11 March); if the sighting makes it 30, the holiday is
+    9–12 March.
+  - A holiday that falls on a weekend or on another holiday gives no substitute day (Cabinet Resolution 27/2024, Art. 3).
   - Nothing is added until an admin confirms the list, with any dates changed.
   - Fixed holidays are suggested for any year.
   - People shows an employee's document expiry dates in the Hijri calendar too (Umm al-Qura, from the browser).
@@ -198,7 +201,8 @@ warns instead of refusing in these cases:
   - Sick leave counts per service year. The new allowance starts on the joining anniversary itself
     (1 March in a non-leap year for a 29 February start). The law says "per year" and does
     not define it.
-  - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)) and do not
+  - The probation end is the one on the employee's profile in People, unless **Time → Setup → People** sets another for
+    attendance. Sick days on or before it are unpaid (Art. 31(2)) and do not
     use up the paid days: the 15 full and 30 half days count from the end of probation (Art. 31(3)).
 - **Maternity leave** (Art. 30(1)) is per birth: its 45 full and 15 half days count through one
   unbroken leave (adjacent requests continue it), whatever the joining anniversary.
@@ -279,6 +283,14 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
 
 - **Nothing is added silently.** An admin clicks **Add to the run** per employee, or **Add all**
   (`POST /payroll/runs/:id/attendance`).
+- **Each month counts at its own pay.** A timesheet of an earlier month (the normal case when a run is paid before the
+  month ends) is priced at the pay of that month's approved run, or the line's where no run paid it here. Its unpaid days
+  and half-pay days were already paid in full then, so they come back as an amount (`overpaid`: the month's fixed pay ×
+  days / that month's days, less the days its run already left unpaid), not as unpaid days of the run's own month; they are
+  still no gratuity service. Overpaid wages come back within 20% of the wage (Art. 25(1)(b)): `unrecovered` shows the rest,
+  to be deducted as overpaid wages in later runs. May's 5 unpaid days on 10,000, added to June after a raise to 12,000:
+  10,000 × 5 / 31 = 1,612.90.
+- **A leaver's timesheets** no run took are taken by the [final settlement](PAYROLL.md#final-settlement).
 - **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again
   replaces them instead of adding twice, and **Take out** reverses them exactly.
 - **Each timesheet goes into one run only.** Earlier months not yet paid are offered too, for companies
@@ -395,7 +407,10 @@ Resolution No. 1 of 2022).
 - **The Arabic text prevails** (Art. 66); it was not compared.
 - **Holidays:** Cabinet Resolution No. 27 of 2024. Islamic dates are the Umm al-Qura calendar's expected dates (the
   2027 ones match what the press reported in December 2026), to be confirmed at the moon sighting.
-- **Amendments:** none were found from 2025 or 2026 for these articles, up to about October 2026.
+- **Amendments:** an amending Federal Decree-Law was announced on 17 December 2026 (number, commencement and the Cabinet
+  resolution on maternity leave pending; read through summaries of the official announcement). Until that resolution,
+  maternity leave stays 45 days in full and 15 at half pay. An absence caused by forced labour is not unauthorised and
+  stays paid: record it as paid `other` leave.
 
 | Rule | Article |
 | ---- | ------- |

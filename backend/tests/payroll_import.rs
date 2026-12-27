@@ -271,3 +271,39 @@ async fn an_imported_register_provides_for_part_time_and_temporary_staff() {
         .await;
     assert_eq!(account(&tb, "2300").1, "6127.40", "{tb}");
 }
+
+/// The register paid 6,000 for a month with 15 unpaid days of 30; the contract is 12,000. Ten days of leave encashed on
+/// the draft follow the contract (Executive Regulation Art. 19(1)): 12,000 × 10 / 30 = 4,000.
+#[tokio::test]
+async fn an_imported_line_keeps_the_contracts_wage() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pimp-wage-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let mut omar = employee("Omar Khan", "12345678901234", "AE070331234567890123456");
+    (omar["joining_date"], omar["basic"], omar["housing"], omar["transport"]) =
+        (json!("2024-01-01"), json!("8000"), json!("4000"), json!("0"));
+    let omar = ceo.ok("POST", &format!("{base}/employees"), Some(omar)).await;
+    let rows = json!([{ "person_id": "12345678901234", "basic": "4000", "housing": "2000", "leave_days": 15 }]);
+    let imported =
+        ceo.ok("POST", &format!("{base}/payroll/import"), Some(json!({ "month": "2026-11", "rows": rows }))).await;
+    let path = format!("{base}/payroll/runs/{}", imported["run"]["id"].as_str().unwrap());
+    let edit = json!({ "lines": [{ "employee_id": omar["id"], "leave_days": 15, "leave_encashment_days": "10" }] });
+    let line = ceo.ok("PUT", &path, Some(edit)).await["lines"][0].clone();
+    let whole = |k: &str| line[k].as_str().unwrap().split('.').next().unwrap().to_string();
+    assert_eq!((whole("fixed"), whole("fixed_paid")), ("12000".into(), "6000".into()), "{line}");
+    assert_eq!(line["leave_encashment"]["amount"], "4000.00");
+}

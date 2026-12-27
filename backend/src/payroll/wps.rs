@@ -138,12 +138,11 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
         let late = run.and_then(|r| r.data.paid_on.as_ref().map(|_| r.late_days()));
         let open = regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
         let overdue = open && today > due;
-        let (under, lawful) = run.map(Run::under_85).unwrap_or_default();
         months.push(json!({
             "month": month_key(month), "due_on": due.to_string(), "employees": employed, "run_id": run.map(|r| r.id),
             "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
             "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
-            "under_85": under, "under_85_lawful": lawful,
+            "under_85": run.map(Run::under_85).unwrap_or_default(), "wps_ratio": run.and_then(Run::wps_ratio),
             "ministry": ministry.as_ref().and_then(|m| m.get(&month_key(month))),
         }));
     }

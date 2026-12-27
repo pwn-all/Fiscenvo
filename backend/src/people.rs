@@ -732,6 +732,19 @@ fn under_a_year(joining: Date, end: Date) -> bool {
     crate::sales::add_months(joining, 12).is_some_and(|y| end.next_day().is_some_and(|n| n < y))
 }
 
+/// The probation ends set on the profiles, of one employee or all: Attendance pays no sick leave until then.
+pub(crate) async fn probation_ends(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    employee: Option<Uuid>,
+) -> AppResult<HashMap<Uuid, String>> {
+    let people = match employee {
+        Some(id) => vec![load_one(st, ctx, id).await?],
+        None => load_all(st, ctx).await?,
+    };
+    Ok(people.into_iter().filter_map(|p| Some((p.id, p.hr.probation_end?))).collect())
+}
+
 /// Where an employee receives their own documents (payslips): their work email, else their personal one, else
 /// their login's.
 pub(crate) async fn emails(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {

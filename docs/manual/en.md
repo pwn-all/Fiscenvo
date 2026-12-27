@@ -455,7 +455,8 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
 4. After the month ends, approve each employee's month in **Time → Timesheets**. The approved month is
    locked. Export it to CSV or Excel.
 5. In the payroll run, choose **Add to the run** under "From approved timesheets" to add overtime, unpaid
-   days and half-pay sick days to the run.
+   days and half-pay sick days to the run. A month already paid counts at its own pay: overtime is added and unpaid days
+   are taken back as an amount.
 
 Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
 
@@ -498,7 +499,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 
 1. **Employees**: **New employee** asks for the pay, bank details and, for UAE and GCC nationals, the **Pension**
    fund (GPSSA, Abu Dhabi Pension Fund or the home GCC scheme) with the day first insured. Contributions are worked
-   out on each run: the employee's share is deducted, the employer's booked, the government's shown. HR details
+   out on each run: the employee's share is deducted, the employer's booked, the government's shown. For GPSSA the pay of
+   January counts all year. A share above half the pay is paid by the company and taken back in the next runs. HR details
    stay in **People**. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
    chosen month would leave out because their pay or bank details are missing; complete them first.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
@@ -516,7 +518,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the employee’s expense claims. Use **Mark as paid** on a run with reimbursements only when you paid those too.
    Record salary returns and replacement payments in date order, including a replacement returned by the bank.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
-   notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
+   notice pay, the ticket home, overtime of approved timesheets no run took and outstanding loans are worked out; approve and pay it
+   within 14 days. What the leaver owes beyond the settlement is shown as still owed. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
    the days left after the settlement. If the month's run already paid days after the last working day, the
@@ -524,8 +527,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the last day count before it (the deduction's note says how many). Unpaid days the run cannot date are never
    deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
    fallen after the last day. The settlement shows what more was overpaid if they fell before it; add it as a
-   deduction in the draft when they did. If unused leave changed since you drafted the
-   settlement, recreate it.
+   deduction in the draft when they did. If unused leave, the pay, unpaid days or timesheets changed since you drafted
+   the settlement, recreate it. Approve the last month's timesheet before you create the settlement.
    Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you

@@ -813,6 +813,16 @@ test('time durations: decimal hours, h:mm and minutes', () => {
 	assert.equal(formatDuration(5), '0:05');
 });
 
+test('payroll: what a line deducts besides its typed deductions', () => {
+	const pension = { scheme: 'gpssa_2023', salary: '10000', employee: '1100', employer: '1250', government: '250' };
+	const attendance = { timesheets: [], months: [], overtime: '0', deductions: '50.10', unpaid_days: 0, overtime_minutes: 0, half_pay_days: 1, overpaid: '0.20' };
+	assert.equal(fixedDeductions({}), '0.00');
+	assert.equal(fixedDeductions({ pension, attendance }), '1150.30');
+	// A share the pay could not carry, and one given back later.
+	assert.equal(fixedDeductions({ pension, pension_carried: '454.84' }), '645.16');
+	assert.equal(fixedDeductions({ pension, pension_carried: '-454.84' }), '1554.84');
+});
+
 test('payroll register: auto-mapping and row mapping', () => {
 	const csv = parseCsv(
 		'Employee Name,Labour Card No,IBAN,Basic Salary,Housing Allowance,Overtime,Deductions,Net Pay,Date of Joining\n' +
@@ -1750,7 +1760,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 });
 
 import { blankPay, payBody } from './people.ts';
-import { needsPay, type Employee } from './payroll.ts';
+import { fixedDeductions, needsPay, type Employee } from './payroll.ts';
 
 test('a new employee\'s pay terms and who a pay run would refuse', () => {
 	const pay = { ...blankPay(), basic: '12,500.50', housing: '٣٠٠٠', iban: ' AE07 0331 ' };
