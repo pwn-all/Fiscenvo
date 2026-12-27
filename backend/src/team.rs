@@ -37,6 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/members", get(list))
         .route("/api/companies/{cid}/members/{uid}", delete(revoke))
         .route("/api/companies/{cid}/members/{uid}/role", axum::routing::put(change_role))
+        .route("/api/companies/{cid}/members/{uid}/until", axum::routing::put(set_until))
         .route("/api/companies/{cid}/members/{uid}/regrant", post(regrant))
         .route("/api/companies/{cid}/members/{uid}/require-password-change", post(require_password_change))
         .route("/api/companies/{cid}/invitations", post(invite))
@@ -120,6 +121,23 @@ fn end_of_day(last: time::Date) -> OffsetDateTime {
     last.next_day().unwrap_or(last).midnight().assume_offset(time::macros::offset!(+4)).to_offset(time::UtcOffset::UTC)
 }
 
+/// When a membership with this last day ends; none: when it is revoked.
+fn ends(last: Option<&str>, auditor: bool, e: &mut Errors) -> Option<OffsetDateTime> {
+    let today = crate::invoices::today();
+    let Some(last) = last.map(str::trim).filter(|d| !d.is_empty()) else {
+        if auditor {
+            e.add("valid_until", "required"); // an auditor's access is always for a time
+        }
+        return None;
+    };
+    match crate::validate::parse_date(last) {
+        None => e.add("valid_until", "invalid_date"),
+        Some(d) if d < today || d > today + Duration::days(MEMBERSHIP_MAX_DAYS) => e.add("valid_until", "out_of_range"),
+        Some(d) => return Some(end_of_day(d)),
+    }
+    None
+}
+
 /// The company key is encrypted with a key derived from a random token. Only the token's hash is
 /// stored; the token itself travels in the invite link's URL fragment.
 async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<InviteIn>) -> AppResult<Response> {
@@ -133,25 +151,7 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     if role.is_none() || (req.auditor && role != Some(Role::Accountant)) {
         e.add("role", "invalid"); // an auditor is an accountant that only reads
     }
-    let today = crate::invoices::today();
-    let valid_until = match req.valid_until.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        None if req.auditor => {
-            e.add("valid_until", "required"); // an auditor's access is always for a time
-            None
-        }
-        None => None,
-        Some(d) => match crate::validate::parse_date(d) {
-            None => {
-                e.add("valid_until", "invalid_date");
-                None
-            }
-            Some(d) if d < today || d > today + Duration::days(MEMBERSHIP_MAX_DAYS) => {
-                e.add("valid_until", "out_of_range");
-                None
-            }
-            Some(d) => Some(end_of_day(d)),
-        },
-    };
+    let valid_until = ends(req.valid_until.as_deref(), req.auditor, &mut e);
     e.finish()?;
     let role = role.unwrap();
     if !can_manage(ctx.role, role) {
@@ -435,6 +435,51 @@ async fn change_role(
         ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "owner_left", "user_id": uid })).await;
     }
     Ok(Json(json!({ "user_id": uid, "role": new.as_str() })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UntilIn {
+    /// As in `InviteIn`.
+    valid_until: Option<String>,
+}
+
+/// Moves the day a member's access ends, or lifts it (B161): by whoever could invite them, never for oneself or an owner.
+async fn set_until(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+    Input(req): Input<UntilIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Admin)?;
+    let mut tx = st.db.begin().await?;
+    // A membership past its end is no longer one (`expire`): it is invited again.
+    let member: Option<(String, bool)> = sqlx::query_as(
+        "SELECT role, auditor FROM memberships WHERE company_id = $1 AND user_id = $2 \
+         AND (valid_until IS NULL OR valid_until > now()) FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(uid)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (role, auditor) = member.ok_or_else(AppError::not_found)?;
+    let role = Role::parse(&role).ok_or_else(AppError::not_found)?;
+    if uid == ctx.auth.user_id || role == Role::Owner || !can_manage(ctx.role, role) {
+        return Err(AppError::forbidden());
+    }
+    let mut e = Errors::default();
+    let until = ends(req.valid_until.as_deref(), auditor, &mut e);
+    e.finish()?;
+    sqlx::query("UPDATE memberships SET valid_until = $3 WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(uid)
+        .bind(until)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let out = json!({ "user_id": uid, "valid_until": until.map(rfc3339) });
+    ctx.audit(&st.db, "member.until_changed", out.clone()).await;
+    Ok(Json(out))
 }
 
 async fn revoke(

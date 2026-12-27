@@ -706,6 +706,30 @@ async fn auditors_read_only_until_their_end_date() {
     assert_eq!((me["auditor"].as_bool(), me["valid_until"].is_string()), (Some(true), true));
     let uid = me["user_id"].as_str().unwrap().to_string();
 
+    // The audit takes longer: the last day moves, for a member the same way; an auditor's cannot be lifted.
+    let until = format!("{base}/members/{uid}/until");
+    let moved = ceo.ok("PUT", &until, Some(json!({ "valid_until": day(20) }))).await;
+    let ends = (today + time::Duration::days(21)).midnight().assume_offset(time::macros::offset!(+4));
+    let parse = |v: &Value| {
+        time::OffsetDateTime::parse(v.as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap()
+    };
+    assert_eq!(parse(&moved["valid_until"]), ends);
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let list = members["members"].as_array().unwrap();
+    assert_eq!(parse(&list.iter().find(|m| m["user_id"] == uid.as_str()).unwrap()["valid_until"]), ends);
+    for (body, code) in [
+        (json!({}), "required"),
+        (json!({ "valid_until": day(-1) }), "out_of_range"),
+        (json!({ "valid_until": "soon" }), "invalid_date"),
+    ] {
+        let (status, err) = ceo.call("PUT", &until, Some(body)).await;
+        assert_eq!((status, &err["fields"]["valid_until"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!(code)), "{err}");
+    }
+    let owner = list.iter().find(|m| m["role"] == "owner").unwrap()["user_id"].as_str().unwrap();
+    let own = format!("{base}/members/{owner}/until");
+    assert_eq!(ceo.call("PUT", &own, Some(json!({ "valid_until": day(5) }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(auditor.call("PUT", &until, Some(json!({ "valid_until": day(30) }))).await.0, StatusCode::FORBIDDEN);
+
     // Reads: the books, the FAF, the returns, the audit log, its export, the amendments, the integrity check.
     let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
@@ -833,6 +857,11 @@ async fn auditors_read_only_until_their_end_date() {
     temp.register("Temp", &mate, pw).await;
     temp.ok("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
     assert_eq!(temp.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK, "until tomorrow's end");
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let uid = members["members"].as_array().unwrap().iter().find(|m| m["name"] == "Temp").unwrap()["user_id"].clone();
+    let until = format!("{base}/members/{}/until", uid.as_str().unwrap());
+    assert_eq!(ceo.ok("PUT", &until, Some(json!({}))).await["valid_until"], Value::Null, "until revoked");
+    ceo.ok("PUT", &until, Some(json!({ "valid_until": day(1) }))).await;
     sqlx::query("UPDATE memberships SET valid_until = now() - interval '1 second' WHERE company_id = $1::uuid AND valid_until IS NOT NULL")
         .bind(&cid)
         .execute(&db)
@@ -840,6 +869,7 @@ async fn auditors_read_only_until_their_end_date() {
         .unwrap();
     assert!(fiscenvo::team::expire(&db, None).await.unwrap() >= 1);
     assert_eq!(temp.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ceo.call("PUT", &until, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "ended: invited again");
     // An invitation whose access ended before anyone accepted it opens nothing.
     let late = format!("late-{run}@audit.ae");
     let (path, body) = invite(json!({ "email": late, "role": "viewer", "valid_until": day(0) }));

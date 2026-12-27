@@ -102,7 +102,9 @@ Any member linked to an employee record (any role) clocks in and out and sees on
 
 **Members for a time, and auditors** (FTA Requirements Document 3.1: auditors retrieve the records; 3.2.1 and
 3.2.3: documentation and audit trails for internal and government auditors). An invitation may carry an end date
-(`valid_until`, the last UAE day; up to five years ahead), copied to the membership. The first request after it
+(`valid_until`, the last UAE day; up to five years ahead), copied to the membership; an owner or admin moves or lifts it
+for a member they manage while it lasts (`PUT /members/:uid/until`, audited `member.until_changed` and emailed to the
+owners and admins; an auditor's is never lifted). The first request after it
 finds the membership ended (`403 membership_expired`) and ends it as a revocation does: the membership row, the
 member's tokens' grants to the company and their employee link go, and hourly housekeeping does the same for
 memberships no request touched (`team::expire`, audited as `member.expired`). The server holds no company key, so

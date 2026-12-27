@@ -191,7 +191,9 @@ their account from the invitation link (open the link, then **Create account**).
 invitation is needed.
 
 **Access until a date.** Fill in **Access until** to give someone access for a time only, for example temporary
-staff: their access ends after that day (UAE time). Leave it empty to keep it until you revoke it.
+staff: their access ends after that day (UAE time). Leave it empty to keep it until you revoke it. Until that day has
+passed, **Access until** beside the member in **Team** moves it, or lifts it when you empty the date; an auditor's can be
+moved, not lifted.
 
 **An auditor.** For your external auditor, or an FTA auditor, tick **Auditor (read-only)** and choose the last day
 of their access. An auditor reads every area an accountant reads, the **Audit trail** with its exports and the
@@ -2876,7 +2878,7 @@ Some of the recorded actions:
 | Area | Actions |
 | ---- | ------- |
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
-| Team and keys | `member.invited`, `member.revoked`, `member.expired`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported`, `integrity.checked`, `auditor.read` |
+| Team and keys | `member.invited`, `member.role_changed`, `member.until_changed`, `member.revoked`, `member.expired`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported`, `integrity.checked`, `auditor.read` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `einvoice.voluntary`, `customer.updated` |
 | Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported`, `inbound.fetched`, `inbound.converted` (with the checks overridden) |
 | E-invoicing | `einvoicing.settings_updated`, `einvoicing.profile_updated` (also the PINT AE version), `einvoicing.data_change_updated` |
