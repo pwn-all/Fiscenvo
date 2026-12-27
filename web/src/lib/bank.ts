@@ -246,3 +246,11 @@ export type AiBankSuggestion = {
 	notes?: string | null;
 	expense?: Record<string, string>;
 };
+
+export function bankPage(account: string, status: BankStatus | 'all', search: string, page: number, size: number) {
+	const params = new URLSearchParams({ offset: String((page - 1) * size), limit: String(size) });
+	if (account) params.set('account_id', account);
+	if (status !== 'all') params.set('status', status);
+	if (search.trim()) params.set('q', search.trim());
+	return params;
+}

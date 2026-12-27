@@ -107,6 +107,9 @@ pub struct Clearing {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct ChequeData {
+    /// Earlier collections of this instrument. The last collection remains independently matchable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior: Vec<Collection>,
     pub number: String,
     /// The bank the cheque is drawn on.
     pub bank: String,
@@ -137,6 +140,22 @@ pub struct ChequeData {
     pub history: Vec<Event>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Collection {
+    pub clearing: Clearing,
+    pub payments: Vec<Uuid>,
+    pub account_id: Option<Uuid>,
+}
+
+impl ChequeData {
+    pub(crate) fn collected(&self, id: Uuid) -> bool {
+        self.prior.iter().any(|a| a.payments.contains(&id))
+    }
+    fn previous(&self) -> Decimal {
+        self.prior.iter().map(|a| a.clearing.amount).sum()
+    }
+}
+
 pub struct Cheque {
     pub id: Uuid,
     pub direction: String,
@@ -155,14 +174,20 @@ impl Cheque {
     /// A later allocation, re-presentation or partial payment starts a new holding. A bank
     /// clearance or return before that point would reverse money before it entered the register.
     fn held_from(&self) -> Date {
-        self.data
-            .history
-            .iter()
-            .filter(|e| matches!(e.status.as_str(), "allocated" | "deposited" | "bounced" | "partly_paid"))
-            .filter_map(|e| v::parse_date(&e.date))
-            .chain(v::parse_date(&self.data.date))
-            .max()
-            .unwrap_or(Date::MIN)
+        let mut start = v::parse_date(&self.data.date).unwrap_or(Date::MIN);
+        let mut partials = Vec::new();
+        for e in &self.data.history {
+            let Some(day) = v::parse_date(&e.date) else { continue };
+            match e.status.as_str() {
+                "allocated" | "deposited" | "bounced" => start = start.max(day),
+                "partly_paid" => partials.push(day),
+                "undo_partial" => {
+                    partials.pop();
+                }
+                _ => {}
+            }
+        }
+        partials.last().copied().unwrap_or(start).max(start)
     }
 
     /// The area whose documents it settles.
@@ -172,8 +197,7 @@ impl Cheque {
 
     /// Past its presentment period and still held or outstanding (Art. 649).
     fn stale(&self, today: Date) -> bool {
-        ["in_hand", "issued", "deposited"].contains(&self.status.as_str())
-            && expenses::add_months(self.cheque_date, STALE_MONTHS) < today
+        ["in_hand", "issued", "deposited"].contains(&self.status.as_str()) && stale_on(self.cheque_date) < today
     }
 
     fn to_json(&self, today: Date) -> Value {
@@ -186,6 +210,9 @@ impl Cheque {
         o.insert("book_id".into(), json!(self.book_id));
         o.insert("days".into(), json!((self.cheque_date - today).whole_days()));
         o.insert("stale".into(), json!(self.stale(today)));
+        if let Some(paid) = self.data.paid {
+            o.insert("residual".into(), json!(self.data.amount - self.data.previous() - paid));
+        }
         o.insert("printed".into(), json!(self.data.history.iter().filter(|e| e.status == "printed").count()));
         out
     }
@@ -328,7 +355,9 @@ enum Op<'a> {
     /// Records a payment of `amount` (negative: a return of what it holds there) on `date`, into the role account
     /// `code`.
     Pay { amount: Decimal, date: Date, reference: &'a str, code: &'a str },
-    /// Marks what it holds there as cleared into a bank account (`None`: undoes the clearing of that line).
+    /// Removes only the latest unconfirmed collection when it was recorded in error.
+    Withdraw,
+    /// Marks what it holds there as cleared into a bank account (`None` undoes the clearing of that line).
     Clear(Option<&'a Deposit>, Option<Uuid>),
 }
 
@@ -353,7 +382,8 @@ async fn on_document(
         if !s.issued() || s.kind != "invoice" || s.doc.input.currency != c.data.currency {
             return Err(invalid("invoice_not_payable"));
         }
-        let (held, ids) = live(s.doc.payments.iter().map(|p| (p.id, p.amount, p.cheque)), c.id);
+        let (held, ids) =
+            live(s.doc.payments.iter().filter(|p| !c.data.collected(p.id)).map(|p| (p.id, p.amount, p.cheque)), c.id);
         let mut receipt = None;
         match op {
             Op::Pay { amount, date, reference, code } => {
@@ -388,6 +418,12 @@ async fn on_document(
                     return Err(AppError::field("date", "before_write_off"));
                 }
             }
+            Op::Withdraw => {
+                s.doc.payments.retain(|p| !ids.contains(&p.id));
+                if !s.doc.bad_debts().consistent {
+                    return Err(AppError::field("date", "before_write_off"));
+                }
+            }
             Op::Clear(to, line) => {
                 for p in s.doc.payments.iter_mut().filter(|p| ids.contains(&p.id)) {
                     match to {
@@ -412,7 +448,7 @@ async fn on_document(
         if b.data.currency != currency {
             return Err(invalid("bill_amount_mismatch"));
         }
-        let (held, ids) = live(list.iter().map(|p| (p.id, p.amount, p.cheque)), id);
+        let (held, ids) = live(list.iter().filter(|p| !c.data.collected(p.id)).map(|p| (p.id, p.amount, p.cheque)), id);
         match op {
             Op::Pay { amount, date, reference, code } => {
                 let amount = if *amount < Decimal::ZERO { -held } else { *amount };
@@ -442,6 +478,7 @@ async fn on_document(
                     ..Default::default()
                 });
             }
+            Op::Withdraw => list.retain(|p| !ids.contains(&p.id)),
             Op::Clear(to, line) => {
                 for p in list.iter_mut().filter(|p| ids.contains(&p.id)) {
                     match to {
@@ -460,18 +497,21 @@ async fn on_document(
 
 /// What the cheque holds on its documents now, in total (after returns, re-presentations and partial payments), read
 /// inside `tx`.
-async fn held(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> AppResult<Decimal> {
+async fn held(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> AppResult<(Decimal, Vec<Uuid>)> {
+    let mut ids = Vec::new();
     let mut total = Decimal::ZERO;
     for l in &c.data.links {
-        total += if l.kind == "invoice" {
+        let (amount, mut active) = if l.kind == "invoice" {
             let s = invoices::load_in(tx, ctx, l.id).await?;
-            live(s.doc.payments.iter().map(|p| (p.id, p.amount, p.cheque)), c.id).0
+            live(s.doc.payments.iter().filter(|p| !c.data.collected(p.id)).map(|p| (p.id, p.amount, p.cheque)), c.id)
         } else {
             let e = expenses::load_locked(tx, ctx, l.id, true).await?;
-            live(e.data.paid().iter().map(|p| (p.id, p.amount, p.cheque)), c.id).0
+            live(e.data.paid().iter().filter(|p| !c.data.collected(p.id)).map(|p| (p.id, p.amount, p.cheque)), c.id)
         };
+        total += amount;
+        ids.append(&mut active);
     }
-    Ok(total)
+    Ok((total, ids))
 }
 
 /// Records payments of `amounts` (one per link, positive: received or handed over again) or returns what the cheque
@@ -604,8 +644,7 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
     let cheque_date = v::parse_date(&req.cheque_date);
     match (cheque_date, day) {
         (None, _) => e.add("cheque_date", if req.cheque_date.is_empty() { "required" } else { "invalid_date" }),
-        // A cheque already past its presentment period when received cannot be presented any more (Art. 649).
-        (Some(c), Some(d)) if incoming && stale_on(c) < d => e.add("cheque_date", "stale"),
+        // The drawee can still pay after the six-month period (Art. 651(1)).
         (Some(c), Some(d)) if (c - d).whole_days() > 3 * 366 => e.add("cheque_date", "out_of_range"),
         _ => {}
     }
@@ -882,6 +921,7 @@ fn allowed_from(action: &str, incoming: bool) -> &'static [&'static str] {
         ("clear", false) => &["issued", "partly_paid"],
         ("bounce", true) => &["in_hand", "deposited"],
         ("bounce", false) => &["issued"],
+        ("undo_partial", _) => &["partly_paid"],
         ("partial", true) => &["in_hand", "deposited"],
         ("partial", false) => &["issued"],
         ("return", true) => &["held", "in_hand", "deposited", "bounced"],
@@ -936,7 +976,9 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
     // Marked cleared by hand, no bank line shows it: the bank may still return it (the bounce takes the marking back).
     let by_hand =
         action == "bounce" && c.status == "cleared" && c.data.cleared.as_ref().is_some_and(|x| x.line.is_none());
-    if !from.contains(&c.status.as_str()) && !by_hand {
+    let more = action == "partial" && c.status == "cleared" && c.data.paid.is_some() && c.data.cleared.is_some();
+    let withdraw = !c.data.prior.is_empty() && ((action == "undo_partial" && c.status == "partly_paid") || by_hand);
+    if (action == "undo_partial" && !withdraw) || (!from.contains(&c.status.as_str()) && !by_hand && !more) {
         return Err(wrong_status(&c.status));
     }
     // Nothing happens to a cheque before it was received or handed over; it is presented, paid, bounced or partly
@@ -992,7 +1034,7 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
                 return Err(AppError::field("account_id", "invalid"));
             }
             crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
-            let held = held(&mut tx, ctx, &c).await?;
+            let (held, _) = held(&mut tx, ctx, &c).await?;
             let to = Deposit { line: Uuid::nil(), account: p.code.clone(), date: date.to_string() };
             clear_all(st, &mut tx, ctx, &c, Some(&to), None, &mut touched).await?;
             c.data.account_id = Some(a);
@@ -1000,30 +1042,55 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
                 Some(Clearing { date: date.to_string(), account: p.code, line: None, amount: held, by_hand: None });
             amount = Some(held);
         }
-        "bounce" | "return" | "cancel" => {
+        "bounce" | "return" | "cancel" | "undo_partial" => {
             if by_hand {
                 // Its clearing entry leaves the day it was marked on.
                 let day = c.data.cleared.take().and_then(|x| v::parse_date(&x.date));
                 crate::filings::ensure_unlocked_all(&st.db, ctx.id, day).await?;
                 clear_all(st, &mut tx, ctx, &c, None, Some(Uuid::nil()), &mut touched).await?;
             }
-            pay_all(st, &mut tx, ctx, &c, date, None, &mut touched).await?;
+            if withdraw {
+                // Undo only the latest, unmatched collection, never a closed receipt.
+                crate::filings::ensure_unlocked(&st.db, ctx.id, c.held_from()).await?;
+                for l in &c.data.links {
+                    on_document(st, &mut tx, ctx, &c, l, &Op::Withdraw, &mut touched).await?;
+                }
+                let last = c.data.prior.pop().expect("prior collection");
+                c.data.account_id = last.account_id;
+                c.data.paid = Some(last.clearing.amount);
+                c.data.cleared = Some(last.clearing);
+                status = "cleared".into();
+            } else {
+                pay_all(st, &mut tx, ctx, &c, date, None, &mut touched).await?;
+            }
         }
         "partial" => {
             let paid = round2(req.amount.unwrap_or_default());
-            let held = held(&mut tx, ctx, &c).await?;
-            if paid <= Decimal::ZERO || paid >= held {
+            let (held, payments) = held(&mut tx, ctx, &c).await?;
+            if more {
+                let clearing = c.data.cleared.take().expect("cleared");
+                if v::parse_date(&clearing.date).is_some_and(|d| d > date) {
+                    return Err(AppError::field("date", "before_allocation"));
+                }
+                c.data.prior.push(Collection { clearing, payments, account_id: c.data.account_id });
+            }
+            let mut skip = c.data.previous();
+            if paid <= Decimal::ZERO || (!more && paid >= held) || paid > c.data.amount - skip {
                 return Err(AppError::field("amount", "out_of_range"));
             }
-            // What the drawee did not pay goes back to the documents; what it paid waits for its bank line.
-            pay_all(st, &mut tx, ctx, &c, date, None, &mut touched).await?;
+            if !more {
+                // Return the unpaid balance once. Subsequent collections only settle the residual face.
+                pay_all(st, &mut tx, ctx, &c, date, None, &mut touched).await?;
+            }
             let mut rest = paid;
             let amounts: Vec<Decimal> = c
                 .data
                 .links
                 .iter()
                 .map(|l| {
-                    let x = l.amount.min(rest);
+                    let used = skip.min(l.amount);
+                    skip -= used;
+                    let x = (l.amount - used).min(rest);
                     rest -= x;
                     x
                 })
@@ -1064,19 +1131,31 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
         }
         _ => return Err(AppError::not_found()),
     }
-    c.data.history.push(event(ctx, if action == "allocate" { "allocated" } else { &status }, date, reason, amount));
+    c.data.history.push(event(
+        ctx,
+        if withdraw {
+            "undo_partial"
+        } else if action == "allocate" {
+            "allocated"
+        } else {
+            &status
+        },
+        date,
+        reason,
+        amount,
+    ));
     c.status = status;
     update(&mut tx, ctx, &c).await?;
     tx.commit().await?;
     touched.finish(st, ctx).await;
     ctx.audit(&st.db, &format!("cheque.{action}"), json!({ "cheque_id": c.id })).await;
     if !c.incoming()
-        && matches!(action, "bounce" | "cancel" | "return" | "partial")
+        && matches!(action, "bounce" | "cancel" | "return" | "partial" | "undo_partial")
         && let Some(supplier) = c.data.contact_id
     {
         crate::supplier_portal::touch(st, ctx, supplier).await;
     }
-    if action == "bounce" {
+    if action == "bounce" && !withdraw {
         let data = json!({ "id": c.id, "direction": c.direction, "status": c.status });
         crate::webhooks::emit(st, ctx.id, "cheque.bounced", data).await;
         crate::rules::emit(st, ctx.id, "cheque", c.id, "bounced", &[], &[]).await;
@@ -1130,10 +1209,8 @@ async fn edit(
         e.opt_text("memo", &c.data.memo, 500);
     }
     if let Some(d) = req.cheque_date.as_deref() {
-        let received = v::parse_date(&c.data.date).unwrap_or(Date::MIN);
         match v::parse_date(d) {
             None => e.add("cheque_date", "invalid_date"),
-            Some(d) if c.incoming() && stale_on(d) < received => e.add("cheque_date", "stale"),
             Some(d) if c.data.deposited_on.as_deref().and_then(v::parse_date).is_some_and(|x| x < d) => {
                 e.add("cheque_date", "after_deposit")
             }
@@ -1235,11 +1312,19 @@ pub struct Open {
 }
 
 pub async fn open_for_bank(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Open>> {
+    open_cheques(st, ctx, false).await
+}
+
+pub(crate) async fn open_for_forecast(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Open>> {
+    open_cheques(st, ctx, true).await
+}
+
+async fn open_cheques(st: &AppState, ctx: &CompanyCtx, forecast: bool) -> AppResult<Vec<Open>> {
     let mut out = Vec::new();
     for c in load_all(st, ctx).await? {
         let by_hand = c.status == "cleared" && c.data.cleared.as_ref().is_some_and(|x| x.line.is_none());
         let waiting = ["in_hand", "deposited", "partly_paid", "issued"].contains(&c.status.as_str());
-        if (!waiting && !by_hand) || c.data.links.is_empty() {
+        if (!waiting && !by_hand) || (!forecast && c.data.links.is_empty()) || c.data.security {
             continue;
         }
         let amount = match &c.data.cleared {
@@ -1298,7 +1383,7 @@ pub(crate) async fn clear_by_line(
     if date < c.held_from() {
         return Err(invalid("before_allocation"));
     }
-    let held = held(tx, ctx, &c).await?;
+    let (held, _) = held(tx, ctx, &c).await?;
     if held != amount.abs() {
         return Err(invalid("allocations_must_equal_amount"));
     }
@@ -1335,6 +1420,9 @@ pub async fn unclear(st: &AppState, ctx: &CompanyCtx, id: Uuid, line: Uuid) -> A
     };
     // The undo writes the cheque's invoices or bills: their area, as the match needed (`clear_by_line`).
     ctx.need(c.area(), true)?;
+    if c.data.prior.iter().any(|p| p.clearing.line == Some(line)) {
+        return Err(AppError::conflict("cheque_status", "Undo later cheque collections first"));
+    }
     let Some(cl) = c.data.cleared.clone().filter(|x| x.line == Some(line)) else { return Ok(()) };
     clear_all(st, &mut tx, ctx, &c, None, Some(line), &mut touched).await?;
     match cl.by_hand {
@@ -1416,36 +1504,53 @@ fn summary(all: &[Cheque], today: Date) -> Value {
                 c.direction == dir && ["in_hand", "deposited", "partly_paid", "issued"].contains(&c.status.as_str())
             })
             .collect();
-        let mut by_bank: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
-        let mut by_month: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
-        let mut buckets: BTreeMap<&str, Decimal> = BTreeMap::new();
+        let mut groups = BTreeMap::<&str, Vec<&Cheque>>::new();
         for c in &open {
-            let amount = c.data.paid.unwrap_or(c.data.amount);
-            let b = by_bank.entry(c.data.bank.clone()).or_default();
-            (b.0, b.1) = (b.0 + 1, b.1 + amount);
-            let m = by_month.entry(c.cheque_date.to_string()[..7].to_string()).or_default();
-            (m.0, m.1) = (m.0 + 1, m.1 + amount);
-            let days = (c.cheque_date - today).whole_days();
-            let bucket = match days {
-                ..0 => "due",
-                0..=7 => "week",
-                8..=30 => "month",
-                _ => "later",
-            };
-            *buckets.entry(bucket).or_default() += amount;
+            groups.entry(&c.data.currency).or_default().push(c);
         }
-        let list = |m: BTreeMap<String, (usize, Decimal)>| {
-            m.into_iter().map(|(k, (n, a))| json!({ "key": k, "count": n, "amount": a })).collect::<Vec<_>>()
+        let mut currencies = Vec::new();
+        for (currency, open) in groups {
+            let mut by_bank: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
+            let mut by_month: BTreeMap<String, (usize, Decimal)> = BTreeMap::new();
+            let mut buckets: BTreeMap<&str, Decimal> = BTreeMap::new();
+            for c in &open {
+                let amount = c.data.paid.unwrap_or(c.data.amount);
+                let b = by_bank.entry(c.data.bank.clone()).or_default();
+                (b.0, b.1) = (b.0 + 1, b.1 + amount);
+                let m = by_month.entry(c.cheque_date.to_string()[..7].to_string()).or_default();
+                (m.0, m.1) = (m.0 + 1, m.1 + amount);
+                let days = (c.cheque_date - today).whole_days();
+                let bucket = match days {
+                    ..0 => "due",
+                    0..=7 => "week",
+                    8..=30 => "month",
+                    _ => "later",
+                };
+                *buckets.entry(bucket).or_default() += amount;
+            }
+            let list = |m: BTreeMap<String, (usize, Decimal)>| {
+                m.into_iter().map(|(k, (n, a))| json!({ "key": k, "count": n, "amount": a })).collect::<Vec<_>>()
+            };
+            currencies.push(json!({
+                "currency": currency,
+                "count": open.len(),
+                "amount": open.iter().map(|c| c.data.paid.unwrap_or(c.data.amount)).sum::<Decimal>(),
+                "by_bank": list(by_bank),
+                "by_month": list(by_month),
+                "buckets": buckets,
+            }));
+        }
+        // Keep the single-currency response for callers that read one amount.
+        let mut side = match currencies.as_slice() {
+            [one] => one.clone(),
+            [] => json!({"amount":"0.00","by_bank":[],"by_month":[],"buckets":{}}),
+            _ => json!({}),
         };
-        out[key] = json!({
-            "count": open.len(),
-            "amount": open.iter().map(|c| c.data.paid.unwrap_or(c.data.amount)).sum::<Decimal>(),
-            "by_bank": list(by_bank),
-            "by_month": list(by_month),
-            "buckets": buckets,
-            "stale": all.iter().filter(|c| c.direction == dir && c.stale(today)).count(),
-            "bounced": all.iter().filter(|c| c.direction == dir && c.status == "bounced").count(),
-        });
+        side["count"] = json!(open.len());
+        side["currencies"] = json!(currencies);
+        side["stale"] = json!(all.iter().filter(|c| c.direction == dir && c.stale(today)).count());
+        side["bounced"] = json!(all.iter().filter(|c| c.direction == dir && c.status == "bounced").count());
+        out[key] = side;
     }
     out
 }

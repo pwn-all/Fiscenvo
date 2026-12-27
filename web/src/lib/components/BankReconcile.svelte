@@ -195,7 +195,10 @@
 		} catch (err) {
 			// Zero-rated income after the go-live: say why there is no e-invoice, or issue one from the line.
 			if (err instanceof ApiError && err.fields?.vat === 'needs_einvoice') needsEinvoice = true;
-			else {
+			else if (err instanceof ApiError && err.fields?.account === 'confirm_transfer') {
+				await loadSuggestions();
+				toast(t('v.confirm_transfer'));
+			} else {
 				dimErrs = fieldErrors(err);
 				toastError(err);
 			}

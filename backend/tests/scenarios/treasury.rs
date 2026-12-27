@@ -489,3 +489,45 @@ async fn forecast_includes_recorded_future_cash_once_on_its_payment_date() {
     assert_eq!(flows, [(day(1), dec("430.50")), (day(8), dec("-70")), (day(14), dec("-30"))]);
     assert_eq!(d(&f["periods"][2]["closing"]), dec("330.50"));
 }
+
+#[tokio::test]
+async fn card_credit_sign() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":1,"vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let a = u
+        .post(&p("bank/accounts"), json!({"name":"Euro card","kind":"card","currency":"EUR","exchange_rate":"3.9"}))
+        .await;
+    let card = a["ledger_code"].as_str().unwrap();
+    let buy = |amount: &str, credit: bool| {
+        json!({"date":"2026-11-02","supplier_name":"Hotel","description":"Paris stay",
+        "category":"travel","currency":"EUR","exchange_rate":"4","net_amount":amount,"vat_amount":"0","treatment":"out_of_scope","credit_note":credit})
+    };
+    let purchase = u.post(&p("expenses"), buy("1000", false)).await;
+    let credit = u.post(&p("expenses"), buy("100", true)).await;
+    u.post(
+        &p(&format!("bank/accounts/{}/import", id(&a))),
+        json!({"content":"Date,Description,Amount\n2026-11-03,Hotel,-900\n"}),
+    )
+    .await;
+    let list = u.get(&p(&format!("bank/transactions?account_id={}", id(&a)))).await;
+    u.post(
+        &p(&format!("bank/transactions/{}/match", id(&list["items"][0]))),
+        json!({"links":[{"kind":"expense","id":id(&purchase)},{"kind":"expense","id":id(&credit)}]}),
+    )
+    .await;
+    let run = u.post(&p("ledger/fx-revaluations"), json!({"date":"2026-11-30","rates":{"EUR":"4.1"}})).await;
+    assert_eq!(d(&run["effect"]["EUR"]), dec("-90"));
+    let closed = check_books(u, &base, "2026-11-30", "net card credit", Expect::default()).await;
+    assert_eq!(closed.get(card), dec("-3690"));
+}

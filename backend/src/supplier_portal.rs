@@ -159,7 +159,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
         .collect();
     let mut remittances = Vec::new();
     for batch in b.batches.iter().filter(|x| matches!(x.status.as_str(), "sent" | "paid")) {
-        for t in supplier_payments::transfers(&batch.data.items) {
+        for t in supplier_payments::remittances(&batch.data.items) {
             let first = t.items[0];
             if first.supplier_id != Some(p.id) {
                 continue;

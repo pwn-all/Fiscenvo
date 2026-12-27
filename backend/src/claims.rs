@@ -1255,6 +1255,27 @@ pub(crate) async fn ensure_owed_kept(
     }
 }
 
+/// Split the posted claim difference by receipt currency, using the expenses booked on approval.
+pub(crate) async fn fx_parts(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    books: &crate::ledger::Books,
+) -> AppResult<HashMap<Uuid, Vec<(crate::ledger::Fcy, Decimal)>>> {
+    let expenses: HashMap<_, _> = books.expenses().iter().map(|e| (e.id, e)).collect();
+    let mut out: HashMap<Uuid, Vec<_>> = HashMap::new();
+    for row in sqlx::query("SELECT id,claim_id,expense_id,data FROM expense_claim_receipts WHERE company_id=$1 AND expense_id IS NOT NULL ORDER BY id")
+        .bind(ctx.id).fetch_all(&st.db).await? {
+        let Some(e)=expenses.get(&row.get::<Uuid,_>("expense_id")) else {continue};
+        if e.data.currency=="AED" {continue;}
+        let receipt:Receipt=open_doc(&ctx.dek,"expense_claim_receipts",row.get("id"),&row.get::<Vec<u8>,_>("data"))?;
+        let gain=e.data.totals().total_aed-receipt.total_aed();
+        if !gain.is_zero() {
+            out.entry(row.get("claim_id")).or_default().push((crate::ledger::Fcy{currency:receipt.currency,amount:receipt.amount},gain));
+        }
+    }
+    Ok(out)
+}
+
 /// Reimbursements clear what the claims' expenses left owed to the employees (2210), on both bases;
 /// a claim's exchange difference is owed from its approval (accrual) or paid with it (cash).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {

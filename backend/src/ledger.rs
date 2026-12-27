@@ -323,6 +323,9 @@ pub struct PostLine {
     /// Keep the posting's source document intact for reports and exports.
     #[serde(skip)]
     pub(crate) bank_line: Option<Uuid>,
+    /// Native leg behind a realised transfer spread. The posting itself is entirely in AED.
+    #[serde(skip)]
+    pub(crate) transfer: Option<Fcy>,
     pub account: String,
     pub debit: Decimal,
     pub credit: Decimal,
@@ -350,6 +353,7 @@ impl PostLine {
     pub fn debit(account: &str, amount: Decimal) -> Self {
         Self {
             bank_line: None,
+            transfer: None,
             account: account.into(),
             debit: amount,
             credit: Decimal::ZERO,
@@ -361,6 +365,7 @@ impl PostLine {
     pub fn credit(account: &str, amount: Decimal) -> Self {
         Self {
             bank_line: None,
+            transfer: None,
             account: account.into(),
             debit: Decimal::ZERO,
             credit: amount,
@@ -2881,6 +2886,7 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
             .iter()
             .map(|l| PostLine {
                 bank_line: None,
+                transfer: None,
                 account: l.account.clone(),
                 debit: l.debit,
                 credit: l.credit,
@@ -3364,12 +3370,16 @@ fn invoice_carried(s: &Stored, day: Date, rules_from: Option<Date>) -> (Decimal,
     (receivable, held)
 }
 
-/// What a revaluation run on `day` restates (B063): what invoices and credit notes leave open
+/// Payment ID, currency, posting date, signed native amount and signed AED carrying amount.
+pub(crate) type BankReceipt = (Uuid, String, Date, Decimal, Decimal);
+
 /// Bank movements at the exact AED amounts used in the journal, including the last payment's rounding.
 /// A document can have several payments on the same day. Ordinary purchases are keyed by document alone.
 #[derive(Default)]
 pub(crate) struct BankAmounts {
     pub payments: HashMap<(Uuid, Option<Uuid>), Decimal>,
+    pub legacy_credits: HashMap<Uuid, Decimal>,
+    pub receipts: HashMap<String, Vec<BankReceipt>>,
     pub cheques: HashMap<Uuid, Decimal>,
 }
 
@@ -3383,6 +3393,22 @@ impl Sources {
             for m in payments_aed(s, &invoice_values(s, self.rules_from)) {
                 let money = if s.kind == "invoice" { m.money } else { -m.money };
                 out.payments.insert((s.id, Some(m.id)), money);
+                if s.doc.input.currency != "AED"
+                    && !s.doc.deemed
+                    && !m.cheque
+                    && m.deposit.is_none()
+                    && s.imported.is_none_or(|cut| m.date > cut)
+                    && s.doc.payments.iter().any(|p| p.id == m.id && p.account.is_some())
+                {
+                    let amount = if s.kind == "invoice" { m.amount } else { -m.amount };
+                    out.receipts.entry(m.account.to_owned()).or_default().push((
+                        m.id,
+                        s.doc.input.currency.clone(),
+                        m.date,
+                        amount,
+                        money,
+                    ));
+                }
                 if m.cheque
                     && let Some(d) = m.deposit
                 {
@@ -3404,7 +3430,11 @@ impl Sources {
                     }
                 }
             } else {
-                out.payments.insert((e.id, None), sign * t.total_aed);
+                // Immediate credits already carry a negative document total.
+                out.payments.insert((e.id, None), -t.total_aed);
+                if e.data.credit_note {
+                    out.legacy_credits.insert(e.id, t.total_aed);
+                }
             }
         }
         out
@@ -3417,7 +3447,7 @@ impl Sources {
 /// supplier retention still owed (2010), and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::at`). Deemed supplies hold no receivable.
-fn open_foreign(src: &Sources, day: Date, posted_bank: bool) -> Vec<Open> {
+fn open_foreign(src: &Sources, day: Date, posted_bank: bool, complete_bank: bool) -> Vec<Open> {
     let current = src.rules_from.is_none_or(|from| day >= from);
     let mut out = Vec::new();
     for s in src.invoices.iter().filter(|s| s.doc.input.currency != "AED" && !s.doc.deemed) {
@@ -3477,7 +3507,7 @@ fn open_foreign(src: &Sources, day: Date, posted_bank: bool) -> Vec<Open> {
         }
     }
     for a in &src.fx_accounts {
-        let (fcy, carried) = a.at(day, posted_bank);
+        let (fcy, carried) = a.at(day, posted_bank, complete_bank);
         out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
     // A bank account spent to nil at other rates than it was filled at still carries dirhams: restated to nil too.
@@ -3493,7 +3523,7 @@ fn revaluation_postings(src: &Sources) -> Vec<Posting> {
     let mut out = Vec::new();
     for run in &src.runs {
         let mut by: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-        for o in open_foreign(src, run.date, run.data.posted_bank) {
+        for o in open_foreign(src, run.date, run.data.posted_bank, run.data.complete_bank) {
             if let Some(rate) = run.data.rates.get(&o.currency) {
                 *by.entry((o.currency, o.account)).or_default() += round2(o.fcy * rate) - o.carried;
             }
@@ -3842,7 +3872,7 @@ impl Books {
     }
     /// The currencies of the balances a revaluation run on `day` restates (B063).
     pub fn foreign_currencies(&self, day: Date) -> Vec<String> {
-        let mut all: Vec<String> = open_foreign(&self.src, day, true).into_iter().map(|o| o.currency).collect();
+        let mut all: Vec<String> = open_foreign(&self.src, day, true, true).into_iter().map(|o| o.currency).collect();
         all.sort();
         all.dedup();
         all
@@ -3865,13 +3895,52 @@ impl Books {
     /// Exchange differences of `[from, to]` per currency (docs/FX-RATES.md "Exchange differences"): realised on
     /// payments, refunds, bill payments and credit applied (7300), unrealised of revaluation runs and their reversals
     /// (7310), each with what makes it up. Gains are positive.
-    pub fn fx_report(&self, from: Date, to: Date) -> Value {
+    pub(crate) fn fx_report(
+        &self,
+        from: Date,
+        to: Date,
+        basis: Basis,
+        claims: &HashMap<Uuid, Vec<(Fcy, Decimal)>>,
+    ) -> Value {
         let mut items: Vec<FxItem> = realised_fx(&self.src).into_iter().filter(|x| from <= x.0 && x.0 <= to).collect();
-        for p in revaluation_postings(&self.src).into_iter().filter(|p| from <= p.date && p.date <= to) {
-            let gain: Decimal = p.lines.iter().filter(|l| l.account.starts_with('7')).map(|l| l.credit - l.debit).sum();
-            let kind = if p.memo.starts_with("Reversal") { "reversal" } else { "revaluation" };
-            let id = p.source_id.unwrap_or_default();
-            items.push((p.date, p.reference.clone(), kind, id, p.memo.clone(), Decimal::ZERO, gain));
+        for (only, p) in &self.src.module {
+            if only.is_some_and(|b| b != basis) || !(from..=to).contains(&p.date) {
+                continue;
+            }
+            let Some(id) = p.source_id else { continue };
+            for line in p.lines.iter().filter(|l| l.account == acct::FX_DIFFERENCES) {
+                let gain = line.credit - line.debit;
+                if let Some(leg) = &line.transfer {
+                    items.push((p.date, leg.currency.clone(), "transfer", id, p.reference.clone(), leg.amount, gain));
+                } else if p.source == "expense_claim" {
+                    // The posting fixes the total even if older receipt detail is unavailable.
+                    let parts = claims.get(&id).map(Vec::as_slice).unwrap_or_default();
+                    if parts.iter().map(|(_, x)| *x).sum::<Decimal>() == gain {
+                        for (leg, part) in parts {
+                            items.push((
+                                p.date,
+                                leg.currency.clone(),
+                                "claim",
+                                id,
+                                p.reference.clone(),
+                                leg.amount,
+                                *part,
+                            ));
+                        }
+                    } else {
+                        items.push((p.date, "AED".into(), "claim", id, p.reference.clone(), Decimal::ZERO, gain));
+                    }
+                }
+            }
+        }
+        if basis == Basis::Accrual {
+            for p in revaluation_postings(&self.src).into_iter().filter(|p| from <= p.date && p.date <= to) {
+                let gain: Decimal =
+                    p.lines.iter().filter(|l| l.account.starts_with('7')).map(|l| l.credit - l.debit).sum();
+                let kind = if p.memo.starts_with("Reversal") { "reversal" } else { "revaluation" };
+                let id = p.source_id.unwrap_or_default();
+                items.push((p.date, p.reference.clone(), kind, id, p.memo.clone(), Decimal::ZERO, gain));
+            }
         }
         items.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
         let unrealised = |k: &str| ["revaluation", "reversal"].contains(&k);
@@ -6971,7 +7040,7 @@ mod tests {
         assert!(derive(&src, Basis::Cash).iter().all(|p| p.source != "fx_revaluation"));
         let books = Books { src, chart: chart0() };
         assert_eq!(books.revaluation_effect(Uuid::nil(), day("2026-12-31"))["USD"], d("11.25"));
-        let report = books.fx_report(day("2026-12-01"), day("2027-01-31"));
+        let report = books.fx_report(day("2026-12-01"), day("2027-01-31"), Basis::Accrual, &HashMap::new());
         assert_eq!(report["currencies"][0]["realised"], json!(d("17.50")), "{report}");
         assert_eq!(report["currencies"][0]["unrealised"], json!(Decimal::ZERO), "run and reversal: {report}");
     }

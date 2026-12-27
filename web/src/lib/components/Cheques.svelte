@@ -2,15 +2,17 @@
 	// The cheque register (docs/BANK.md "Cheques"): cheques received and issued, post-dated ones by the month they fall
 	// due, and each cheque's life: deposited, cleared, bounced, partly paid, returned, replaced, cancelled. A cheque
 	// settles its invoices or bills while it is held; the bank gets the money when it clears, never before its date.
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { untrack } from 'svelte';
 	import { downloadBlob, get, post, postBlob, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { addMonths } from '#lib/notices.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { CURRENCIES, type Customer, type Expense, type InvoiceSummary } from '#lib/types.ts';
 	import type { BankAccount } from '#lib/bank.ts';
-	import { actions, type Cheque, type ChequeBook, type ChequeList } from '#lib/cheques.ts';
+	import { actions, chequeTotals, type Cheque, type ChequeBook, type ChequeList } from '#lib/cheques.ts';
 	import type { Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -119,6 +121,7 @@
 	async function record(e: SubmitEvent) {
 		e.preventDefault();
 		errors = {};
+		if (direction === 'in' && form.cheque_date && addMonths(form.cheque_date, 6) < form.date && !(await ask({ title: t('chq.stale'), body: t('chq.late') }))) return;
 		const amount = decimalInput(form.amount).trim();
 		const party = form.party.trim() || contacts.find((c) => c.value === form.contact)?.label || '';
 		const body = {
@@ -199,6 +202,7 @@
 		e.preventDefault();
 		const c = current!;
 		actErrors = {};
+		if (action === 'edit' && c.direction === 'in' && act.cheque_date && addMonths(act.cheque_date, 6) < c.date && !(await ask({ title: t('chq.stale'), body: t('chq.late') }))) return;
 		busy = true;
 		try {
 			let saved: Cheque;
@@ -267,17 +271,17 @@
 			<div class="grid c4 summary">
 				<div class="card tight stack">
 					<span class="small muted">{direction === 'in' ? t('chq.in_hand') : t('chq.outstanding')}</span>
-					<span class="strong"><Amount value={side.amount} /></span>
+					{#each side.currencies as group (group.currency)}<span class="strong"><Amount currency={group.currency} value={group.amount} /></span>{:else}—{/each}
 					<span class="small muted">{t('chq.count', { n: side.count })}</span>
 				</div>
 				<div class="card tight stack">
 					<span class="small muted">{t('chq.due_week')}</span>
-					<span class="strong"><Amount value={String(Number(side.buckets.due ?? 0) + Number(side.buckets.week ?? 0))} /></span>
+					{#each side.currencies as group (group.currency)}<span class="strong"><Amount currency={group.currency} value={sumAmounts([group.buckets.due, group.buckets.week])} /></span>{:else}—{/each}
 					<span class="small muted">{direction === 'in' ? t('chq.to_deposit') : t('chq.to_fund')}</span>
 				</div>
 				<div class="card tight stack">
 					<span class="small muted">{t('chq.later')}</span>
-					<span class="strong"><Amount value={String(Number(side.buckets.month ?? 0) + Number(side.buckets.later ?? 0))} /></span>
+					{#each side.currencies as group (group.currency)}<span class="strong"><Amount currency={group.currency} value={sumAmounts([group.buckets.month, group.buckets.later])} /></span>{:else}—{/each}
 					<span class="small muted">{t('chq.later_hint')}</span>
 				</div>
 				<div class="card tight stack">
@@ -288,8 +292,8 @@
 					</span>
 				</div>
 			</div>
-			{#if side.by_bank.length && direction === 'in'}
-				<p class="small muted">{t('chq.by_bank')}: {side.by_bank.map((b) => `${b.key || '—'} ${money(b.amount)} (${b.count})`).join(' · ')}</p>
+			{#if side.currencies.length && direction === 'in'}
+				<p class="small muted">{t('chq.by_bank')}: {side.currencies.flatMap((group) => group.by_bank.map((b) => `${b.key || '—'} ${money(b.amount, group.currency)} (${b.count})`)).join(' · ')}</p>
 			{/if}
 		{/if}
 
@@ -303,7 +307,7 @@
 				{#each months as [month, items] (month)}
 					<div class="month row between">
 						<span class="strong">{monthOf(month)}</span>
-						<span class="small muted">{money(String(items.reduce((n, c) => n + Number(c.paid ?? c.amount), 0)))}</span>
+						<span class="small muted">{chequeTotals(items).map((g) => money(g.amount, g.currency)).join(' · ')}</span>
 					</div>
 					<ul class="list">
 						{#each items as c (c.id)}
@@ -397,6 +401,7 @@
 			<dl class="facts">
 				<dt>{t('chq.cheque_date')}</dt><dd>{date(c.cheque_date)}{#if DATED.includes(c.status)}{' · '}{c.stale ? t('chq.stale') : when(c)}{/if}</dd>
 				{#if c.paid}<dt>{t('chq.paid_by_drawee')}</dt><dd>{money(c.paid, c.currency)}</dd>{/if}
+				{#if c.residual}<dt>{t('chq.residual')}</dt><dd>{money(c.residual, c.currency)}</dd>{/if}
 				{#if c.deposited_on}<dt>{t('chq.deposited_on')}</dt><dd>{date(c.deposited_on)}</dd>{/if}
 				{#if c.cleared}<dt>{t('chq.cleared_on')}</dt><dd>{date(c.cleared.date)} · {c.cleared.line ? t('chq.by_line') : t('chq.by_hand')}</dd>{/if}
 				{#if c.memo}<dt>{t('chq.memo')}</dt><dd>{c.memo}</dd>{/if}

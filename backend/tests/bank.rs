@@ -1346,6 +1346,28 @@ async fn statement(b: &mut Browser, base: &str, acc: &str, csv: &str) -> std::co
     lines_by_ref(&b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}&limit=500"), None).await)
 }
 
+#[tokio::test]
+async fn transaction_pages() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("pages").await else { return };
+    let mut csv = String::from("Date,Description,Reference,Amount\n01/01/2026,Start,FirstOnly,-1\n");
+    for i in 0..1000 {
+        csv.push_str(&format!("02/01/2026,Shop,R{i},-2\n"));
+    }
+    b.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({"content":csv}))).await;
+    let url = format!("{base}/bank/transactions?account_id={acc}");
+    let page = b.ok("GET", &format!("{url}&offset=1000&limit=10"), None).await;
+    assert_eq!(page["total"], 1001);
+    let past = b.ok("GET", &format!("{url}&offset=1001&limit=10"), None).await;
+    assert_eq!(past, json!({"items":[],"total":1001}));
+    let first = &page["items"][0];
+    assert_eq!(first["reference"], "FirstOnly");
+    for filter in ["q=firstonly".to_string(), format!("line={}", first["id"].as_str().unwrap())] {
+        let r = b.ok("GET", &format!("{url}&{filter}"), None).await;
+        assert_eq!(r["total"], 1);
+        assert_eq!(&r["items"][0], first);
+    }
+}
+
 /// B077: several documents for one line with what they leave written off (no VAT moves), a line split across accounts,
 /// money back on a supplier credit note suggested and settling it, the search over open documents; B079: a rule with
 /// conditions and a split, tried on past lines and applied.
@@ -1927,9 +1949,38 @@ async fn foreign_bank_income_converts_at_the_central_bank_rate_of_its_date() {
 }
 
 #[tokio::test]
+async fn ofx_ids() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("ofx-ids").await else { return };
+    for (id, count) in [("X1", 1), ("X2", 1), ("X1", 0)] {
+        let content = format!(
+            "<OFX><STMTRS><CURDEF>AED<STMTTRN><DTPOSTED>20261205<TRNAMT>-50<FITID>{id}<REFNUM>R<NAME>Shop</STMTTRN>"
+        );
+        let r = b.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({"content":content}))).await;
+        assert_eq!(r["imported"], count);
+    }
+    let rows = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+    assert_eq!(rows["total"], 2);
+    assert_eq!(rows["items"][0]["reference"], "R");
+}
+
+#[tokio::test]
 async fn camt_cannot_mix_accounts_or_currencies() {
     let Some((_, mut b, base, _, acc)) = bank_fixture("camt-mixed").await else { return };
     let path = format!("{base}/bank/accounts/{acc}");
+    for text in [
+        "<OFX><STMTRS><ACCTID>A<STMTRS><ACCTID>B",
+        "<OFX><STMTRS><CURDEF>AED<CCSTMTRS><CURDEF>USD",
+        ":20:X\n:25:B\n:61:261203C5,00NTRF\n:25:A",
+        ":60F:C261201USD0,\n:61:261203C5,00NTRF\n:60M:C261201AED0,",
+    ] {
+        for op in ["preview", "import"] {
+            let (s, err) = b.call("POST", &format!("{path}/{op}"), Some(json!({"content":text}))).await;
+            assert_eq!(
+                (s, err["fields"]["content"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("mixed_statement"))
+            );
+        }
+    }
     let stmt = CAMT.split_once("<Stmt>").unwrap().1.split_once("</Stmt>").unwrap().0;
     for other in [stmt.replace("AED", "USD"), stmt.replace("AE460260001015333439601", "AE070331234567890123456")] {
         let xml = CAMT.replace("<Stmt>", &format!("<Stmt>{other}</Stmt><Stmt>"));
@@ -1983,6 +2034,8 @@ async fn camt_batch_is_left_for_manual_allocation() {
 async fn hidden_invoice_number_still_blocks_automatic_matching() {
     let Some((_, mut b, base, customer, acc)) = bank_fixture("named-candidates").await else { return };
     let first = issue(&mut b, &base, &customer).await;
+    let longer = format!("05/12/2026;REF {}0;LONG;;1050.00\n", first["number"].as_str().unwrap());
+    assert_eq!(statement(&mut b, &base, &acc, &longer).await["LONG"]["status"], "unmatched");
     let part = issue(&mut b, &base, &customer).await;
     b.ok(
         "POST",
@@ -2061,8 +2114,13 @@ async fn a_matched_receipt_is_revalued_from_its_posted_bank_amount() {
     let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
     let inv = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
     b.ok("POST", &format!("{inv}/issue"), None).await;
-    let pay = json!({"date":"2026-11-20","amount":"1050","method":"30","rate":"4"});
+    let pay = json!({"date":"2026-11-20","amount":"1050","method":"30","rate":"4","account":code});
     let paid = b.ok("POST", &format!("{inv}/payments"), Some(pay)).await;
+    let early = b
+        .ok("POST", &format!("{base}/ledger/fx-revaluations"), Some(json!({"date":"2026-11-29","rates":{"EUR":"4.1"}})))
+        .await;
+    assert_eq!(early["effect"]["EUR"], "105.00");
+    assert_eq!(balance(&mut b, &base, "2026-11-29", code).await, dec("4305"));
     let lines = statement(&mut b, &base, account, "20/11/2026;Wire;F;;1050;\n").await;
     let path = format!("{base}/bank/transactions/{}/match", lines["F"]["id"].as_str().unwrap());
     let links = json!({"links":[{"kind":"payment","id":draft["id"],"payment_id":paid["payments"][0]["id"]}]});
@@ -2438,6 +2496,10 @@ async fn matched_transfer_keeps_its_pair_and_books_the_frozen_spread() {
     assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4100"));
     assert_eq!(balance(&mut b, &base, as_of, code).await, dec("-4000"));
     assert_eq!(balance(&mut b, &base, as_of, "7300").await, dec("-100"));
+    let fx = b.ok("GET", &format!("{base}/ledger/reports/fx?from=2026-12-01&to={as_of}"), None).await;
+    assert_eq!(dec(fx["total"].as_str().unwrap()), dec("100"));
+    assert_eq!(fx["currencies"][0]["currency"], "EUR");
+    assert_eq!(fx["currencies"][0]["items"][0]["source_id"], received["R"]["id"]);
     let other_line = format!("{}/match", line(&received["X"]));
     let (status, _) = b.call("POST", &other_line, Some(pair.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT, "one counterpart per transfer");
@@ -2445,6 +2507,45 @@ async fn matched_transfer_keeps_its_pair_and_books_the_frozen_spread() {
     assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4000"));
     b.ok("POST", &other_line, Some(pair)).await;
     assert_eq!(balance(&mut b, &base, as_of, "1010").await, dec("4100"));
+}
+
+#[tokio::test]
+async fn confirmed_spread() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-wide").await else { return };
+    let bank = format!("{base}/bank");
+    let other = b
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"USD","currency":"USD","exchange_rate":"3.6725"})))
+        .await;
+    let code = other["ledger_code"].as_str().unwrap();
+    let r = statement(&mut b, &base, other["id"].as_str().unwrap(), "31/01/2026;Receipt;R;;1000\n").await;
+    let s = statement(&mut b, &base, &acc, "31/01/2026;Sent;S;3750;\n").await;
+    let path = |x: &Value| format!("{bank}/transactions/{}", x["id"].as_str().unwrap());
+    b.ok("POST", &format!("{}/categorise", path(&s["S"])), Some(json!({"account":code}))).await;
+    let p = path(&r["R"]);
+    let (_, err) = b.call("POST", &format!("{p}/categorise"), Some(json!({"account":"1010"}))).await;
+    assert_eq!(err["fields"]["account"], "confirm_transfer");
+    let suggestions = b.ok("GET", &format!("{p}/suggestions"), None).await;
+    assert!(suggestions[0]["detail"].as_str().unwrap().contains("-77.50"));
+    b.ok("POST", &format!("{p}/match"), Some(json!({"links":[{"kind":"transfer","id":s["S"]["id"]}]}))).await;
+    for (account, want) in [("1010", "-3750"), (code, "3672.50"), ("7300", "77.50")] {
+        assert_eq!(balance(&mut b, &base, "2026-01-31", account).await, dec(want));
+    }
+}
+
+#[tokio::test]
+async fn locked_transfer() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-locked").await else { return };
+    let bank = format!("{base}/bank");
+    let other = b.ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"Savings"}))).await;
+    let code = other["ledger_code"].as_str().unwrap();
+    let r = statement(&mut b, &base, other["id"].as_str().unwrap(), "31/01/2026;Receipt;R;;10000\n").await;
+    let s = statement(&mut b, &base, &acc, "01/02/2026;Sent;S;10000;\n").await;
+    let path = |x: &Value| format!("{bank}/transactions/{}/categorise", x["id"].as_str().unwrap());
+    b.ok("POST", &path(&r["R"]), Some(json!({"account":"1010"}))).await;
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    let (status, err) = b.call("POST", &path(&s["S"]), Some(json!({"account":code}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(balance(&mut b, &base, "2026-01-31", code).await, dec("10000"));
 }
 
 #[tokio::test]
@@ -2466,6 +2567,29 @@ async fn one_bank_credit_clears_only_one_of_two_equal_transfers() {
     let r = b.ok("GET", &path, None).await;
     assert_eq!(r["outstanding"].as_array().unwrap().len(), 1);
     assert_eq!(r["outstanding"][0]["amount"], "10000.00");
+    assert_eq!(r["difference"], "0.00");
+}
+
+#[tokio::test]
+async fn exact_transfer() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("transfer-exact").await else { return };
+    let bank = format!("{base}/bank");
+    let other =
+        b.ok("POST", &format!("{bank}/accounts"), Some(json!({"name":"Savings","opening_date":"2026-01-01"}))).await;
+    let target = other["id"].as_str().unwrap();
+    let sent = statement(&mut b, &base, &acc, "30/01/2026;Sent;A;10000;\n31/01/2026;Sent;B;10050;\n").await;
+    let received = statement(&mut b, &base, target, "31/01/2026;Received;C;;10000\n").await;
+    for (line, account) in
+        [(&sent["A"], &other["ledger_code"]), (&sent["B"], &other["ledger_code"]), (&received["C"], &json!("1010"))]
+    {
+        let path = format!("{bank}/transactions/{}/categorise", line["id"].as_str().unwrap());
+        b.ok("POST", &path, Some(json!({"account":account}))).await;
+    }
+    let path = format!("{bank}/accounts/{target}/reconciliation?date=2026-01-31&statement_balance=10000");
+    let r = b.ok("GET", &path, None).await;
+    assert_eq!(r["outstanding"].as_array().unwrap().len(), 1);
+    assert_eq!(r["outstanding"][0]["amount"], "10050.00");
+    assert_eq!(balance(&mut b, &base, "2026-01-31", "7300").await, dec("0"));
     assert_eq!(r["difference"], "0.00");
 }
 

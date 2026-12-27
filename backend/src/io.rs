@@ -1123,6 +1123,9 @@ pub(crate) fn restored_payments(
                 return Err(invalid());
             }
             if let Some(id) = p.cheque
+                && !register.is_some_and(|(_, cheques)| {
+                    cheques.get(&id).is_some_and(|c| c.collected(p.id)) && p.deposit.is_some()
+                })
                 && held.insert(id, p).is_some()
             {
                 return Err(invalid());

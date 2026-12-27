@@ -7,6 +7,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
+	import { bankPage } from '#lib/bank.ts';
 	import { paginate } from '#lib/paging.ts';
 	import { CURRENCIES, type AiSettings } from '#lib/types.ts';
 	import type { BankAccount, BankImport, BankOverview, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
@@ -82,7 +83,6 @@
 		const id = cid;
 		untrack(() => {
 			loadOverview();
-			loadTxs();
 			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
 	});
@@ -104,43 +104,49 @@
 		}
 	}
 
-	let seq = 0; // the account or tab chosen last wins, whichever answer comes last
-	async function loadTxs() {
-		const n = ++seq;
-		const qs = new URLSearchParams();
-		if (selected) qs.set('account_id', selected);
-		if (status !== 'all') qs.set('status', status);
+	let total = $state(0);
+	let request = 0;
+	type Results = { total: number; items: BankTx[] };
+
+	$effect(() => {
+		const line = page.url.searchParams.get('line');
+		if (!line) return;
+		let active = true;
+		get<Results>(`${api}/transactions?line=${encodeURIComponent(line)}`).then((r) => {
+			if (active && r.items[0]) open(r.items[0]);
+		}).catch((e) => { if (active) error = errorText(e); });
+		return () => { active = false; };
+	});
+
+	$effect(() => {
+		const url = api;
+		const params = bankPage(selected, status, q, pageNo, size);
+		const timer = setTimeout(() => loadTxs(url, params), q ? 180 : 0);
+		return () => { clearTimeout(timer); request++; };
+	});
+
+	async function loadTxs(url = api, params = bankPage(selected, status, q, pageNo, size)) {
+		const seq = ++request;
 		try {
-			const { items } = await get<{ items: BankTx[] }>(`${api}/transactions?${qs}`);
-			if (n !== seq) return;
-			txs = items;
-			// A file's link to a line opens it (`?line=`).
-			const line = page.url.searchParams.get('line');
-			if (line && !current) {
-				const x = txs.find((y) => y.id === line);
-				if (x) open(x);
-				else if (status !== 'all') filter(selected, 'all');
-			}
+			const result = await get<Results>(`${url}/transactions?${params}`);
+			if (seq !== request) return;
+			total = result.total;
+			const last = paginate(total, pageNo, size).page;
+			if (last !== pageNo) pageNo = last;
+			else txs = result.items;
 		} catch (e) {
-			if (n === seq) error = errorText(e);
+			if (seq === request) error = errorText(e);
 		}
 	}
 
 	function filter(account: string, s: BankStatus | 'all') {
+		if (selected === account && status === s && pageNo === 1) loadTxs();
 		selected = account;
 		status = s;
 		pageNo = 1;
-		loadTxs();
 	}
 
 	const accountsById = $derived(new Map((overview?.accounts ?? []).map((a) => [a.id, a])));
-	const shown = $derived(
-		(txs ?? []).filter((x) => !q.trim() || `${x.description} ${x.counterparty ?? ''} ${x.reference ?? ''} ${x.amount}`.toLowerCase().includes(q.trim().toLowerCase()))
-	);
-	const slice = $derived.by(() => {
-		const { start, end } = paginate(shown.length, pageNo, size);
-		return shown.slice(start, end);
-	});
 	// Archived accounts stay listed (their lines and history) but leave imports, matching and the totals.
 	const active = $derived((overview?.accounts ?? []).filter((a) => !a.archived));
 	const unmatchedTotal = $derived(active.reduce((n, a) => n + a.counts.unmatched, 0));
@@ -301,15 +307,27 @@
 		current = x;
 		loadOverview();
 		if (x.status !== 'unmatched') next();
+		loadTxs();
 	}
 
 	/** The next line still to reconcile after the current one (in list order). */
-	function next() {
-		const list = shown;
+	async function next() {
+		const list = txs ?? [];
 		const i = list.findIndex((y) => y.id === current?.id);
 		const after = [...list.slice(i + 1), ...list.slice(0, Math.max(i, 0))].find((y) => y.status === 'unmatched');
 		if (after) current = after;
-		else reconcileOpen = false;
+		else if (status === 'all' || status === 'unmatched') {
+			const id = current?.id;
+			try {
+				const r = await get<Results>(`${api}/transactions?${bankPage(selected, 'unmatched', q, 1, 2)}`);
+				if (!reconcileOpen || current?.id !== id) return;
+				const other = r.items.find((y) => y.id !== id);
+				if (other) current = other;
+				else reconcileOpen = false;
+			} catch (e) {
+				toastError(e);
+			}
+		} else reconcileOpen = false;
 	}
 
 	const STATUSES: (BankStatus | 'all')[] = ['unmatched', 'matched', 'categorised', 'ignored', 'all'];
@@ -424,11 +442,11 @@
 		<section class="card flush" aria-live="polite">
 			{#if !txs}
 				<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
-			{:else if !shown.length}
+			{:else if !txs.length}
 				<div class="empty"><h3>{t('bank.empty')}</h3><p>{chosen?.kind === 'cash' ? t('tr.float_empty') : t('bank.empty_sub')}</p></div>
 			{:else}
 				<ul class="list">
-					{#each slice as x (x.id)}
+					{#each txs as x (x.id)}
 						{@const a = accountsById.get(x.account_id)}
 						<li>
 							<button type="button" class="list-item line" onclick={() => open(x)}>
@@ -447,7 +465,7 @@
 						</li>
 					{/each}
 				</ul>
-				<Pager total={shown.length} bind:page={pageNo} bind:size storageKey={SIZE_KEY} />
+				<Pager {total} bind:page={pageNo} bind:size storageKey={SIZE_KEY} />
 			{/if}
 		</section>
 

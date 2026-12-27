@@ -241,12 +241,12 @@ due date, customer delay or promised date. Nothing is posted.
 | Source | Expected |
 | --- | --- |
 | `receivable` | open invoices (less open credit notes) on their due date, in AED at their rate; with *Paid as late as usual* (`delay`) moved by the customer's average days late on invoices it paid in full |
-| `payable` | open bills on their due date |
+| `payable` | open bills on their due date. With bank access, sent transfers use their execution date, frozen rate and remaining net amount after supplier credits |
 | `recurring` | the next runs of recurring invoices and bills, with the company's payment terms |
 | `payroll` | approved runs on their pay day, and the months after the latest run at its net, on the 1st of the next month |
 | `tax` | Unpaid assessed VAT, excise and Corporate Tax, plus VAT due within the horizon at the approved amount or current filing preview, including saved adjustments. The representative pays group VAT and members pay only for their own days outside the group (VAT Executive Regulation Arts. 12 and 64). |
 | `loan` | facility instalments ([FACILITIES.md](FACILITIES.md)) |
-| `cheque` | cheques waiting to clear, on their date (AED cheques) |
+| `cheque` | cheques waiting to clear, on their date (AED, including unallocated ordinary cheques, excluding security cheques) |
 | `manual` | what-if items (`POST /ledger/forecast-items { date, amount, description, scenario? }`, sealed): positive in, negative out; with a `scenario`, only when that scenario is chosen. An item with `document_id` (no amount) moves an open invoice's or bill's expected date instead (the last move wins) |
 
 What is overdue is expected today. A member sees only the sources of the areas they reach (sales, purchases,

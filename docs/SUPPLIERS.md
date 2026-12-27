@@ -328,10 +328,10 @@ and make a new one). Each transfer pays a supplier's bills less its credit notes
 
 - **ISO 20022 `pain.001.001.03`** (customer credit transfer initiation), the version UAE banks' file upload
   and host-to-host channels commonly take: one payment information block with **batch booking** (one debit on
-  the statement for the batch), one transfer per supplier account (bills of one supplier are paid together,
+  the statement for the batch), one transfer per supplier and IBAN, even for a shared collection account (bills of one supplier are paid together,
   less its credit notes), the supplier's invoice and credit note numbers as unstructured remittance information
   (140 characters), `ChrgBr SHAR`, the
-  debtor agent's BIC or `NOTPROVIDED`, the creditor agent only where the supplier's BIC is known. Names and
+  debtor agent's BIC or `NOTPROVIDED`, the creditor agent only where the supplier's BIC is known. The structured address requirement applies from November 2027. The file writes the company and supplier towns saved in the batch, when known, as `TwnNm` (35 characters) before `Ctry`. Names and
   references are cut to the schema's lengths and XML-escaped. The generator is tested against the official
   ISO 20022 schema (`PAIN001_XSD=…/pain.001.001.03.xsd cargo test pain001`, with `xmllint`) and, without it,
   by its structure.
