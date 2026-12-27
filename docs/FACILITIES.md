@@ -191,7 +191,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   categorising it by hand. Undoing a trust receipt removes the bill payment and loan in the same transaction,
   after checking the loan's own events, bank lines and closed interest periods.
 - **Current and non-current** (IAS 1.69): `current` is the principal the schedule repays within 12 months, after what
-  was repaid ahead; `non_current` the rest. The commitments report shows both.
+  was repaid ahead; `non_current` the rest. The commitments report shows both, and the balance sheet splits 2610 by them at
+  each of its dates ([LEDGER.md](LEDGER.md#financial-statements)).
 - **Corporate Tax**: interest on 7150 (the company's code of the role) is the interest expenditure Corporate Tax reads
   for net interest (Decree-Law 47/2022 Art. 30, [CORPORATE-TAX.md](CORPORATE-TAX.md#interest)).
 

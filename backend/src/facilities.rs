@@ -572,15 +572,59 @@ impl Roles {
     }
 }
 
+/// The company's loans and the bank lines that moved them, to read their principal on any day (`ledger::Books`).
+#[derive(Default)]
+pub(crate) struct Loans {
+    loans: Vec<Stored>,
+    lines: Vec<BankLine>,
+    roles: Option<Roles>,
+}
+
+impl Loans {
+    pub(crate) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        let mut loans = load_all(st, ctx).await?;
+        loans.retain(|f| f.kind == "loan");
+        if loans.is_empty() {
+            return Ok(Self::default());
+        }
+        let roles = Roles::of(&ledger::settings(st, ctx).await?.accounts).ok();
+        Ok(Self { loans, lines: crate::bank::facility_lines(st, ctx).await?, roles })
+    }
+
+    /// The principal outstanding on `on`: due within twelve months, and later (IAS 1.69).
+    pub(crate) fn principal(&self, expenses: &[crate::expenses::StoredExpense], on: Date) -> (Decimal, Decimal) {
+        if self.loans.is_empty() {
+            return Default::default();
+        }
+        let moved = moved_of(&self.lines, expenses, self.roles.as_ref(), Some(on));
+        let figures = self.loans.iter().filter_map(|f| Some(loan_figures(&f.data, moved.get(&f.id)?, on)));
+        figures.fold(Default::default(), |(short, long), (all, current, _)| (short + current, long + all - current))
+    }
+}
+
+/// `bank::facility_lines`: the facility and part a bank line is matched to, its day, when it was matched, its AED and its
+/// split.
+type BankLine = (Ref, Date, time::OffsetDateTime, Decimal, Vec<Split>);
+
 async fn moved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Moved>> {
     moved_through(st, ctx, None).await
 }
 
 async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -> AppResult<HashMap<Uuid, Moved>> {
-    let custom = ledger::settings(st, ctx).await?.accounts;
-    let roles = Roles::of(&custom).ok();
+    let roles = Roles::of(&ledger::settings(st, ctx).await?.accounts).ok();
+    let lines = crate::bank::facility_lines(st, ctx).await?;
+    Ok(moved_of(&lines, &crate::expenses::load_range(st, ctx, None, None).await?, roles.as_ref(), through))
+}
+
+fn moved_of(
+    lines: &[BankLine],
+    expenses: &[crate::expenses::StoredExpense],
+    roles: Option<&Roles>,
+    through: Option<Date>,
+) -> HashMap<Uuid, Moved> {
     let mut out: HashMap<Uuid, Moved> = HashMap::new();
-    for (r, date, matched, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
+    for (r, date, matched, aed, splits) in lines {
+        let (date, matched, aed) = (*date, *matched, *aed);
         if through.is_some_and(|on| date > on) {
             continue;
         }
@@ -595,10 +639,10 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
                 if r.payoff {
                     m.payoff = Some(date);
                 }
-                m.repaid += on(roles.as_ref().map(|x| x.borrowings.as_str()));
-                let interest = on(roles.as_ref().map(|x| x.accrued.as_str()));
+                m.repaid += on(roles.map(|x| x.borrowings.as_str()));
+                let interest = on(roles.map(|x| x.accrued.as_str()));
                 m.interest += interest;
-                m.interest_paid += usize::from(!(interest + on(roles.as_ref().map(|x| x.interest.as_str()))).is_zero());
+                m.interest_paid += usize::from(!(interest + on(roles.map(|x| x.interest.as_str()))).is_zero());
                 m.last_repaid = m.last_repaid.max(Some((date, matched)));
             }
             "margin" => m.margin -= aed,
@@ -608,7 +652,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
         }
     }
     // Bills a loan paid (a trust receipt): drawn by paying the supplier.
-    for e in crate::expenses::load_range(st, ctx, None, None).await? {
+    for e in expenses {
         for p in e.data.paid().iter().filter(|p| p.method == "loan") {
             if through.is_some_and(|on| day(&p.date).is_none_or(|d| d > on)) {
                 continue;
@@ -619,7 +663,7 @@ async fn moved_through(st: &AppState, ctx: &CompanyCtx, through: Option<Date>) -
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn check_draw_undo(m: &Moved) -> AppResult<()> {

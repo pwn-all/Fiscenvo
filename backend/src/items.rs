@@ -553,6 +553,9 @@ pub struct ReceiptBill {
     /// them (IAS 2.10-11). Links saved without it keep the receipt's price, the difference stays in the bill's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billed: Option<(Decimal, Decimal)>,
+    /// The receipt's `MovementData::exchange_rate`. Links saved without it take the bill's whole difference as price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Decimal>,
     #[serde(skip)]
     pub legacy_cash: bool,
 }
@@ -574,11 +577,23 @@ impl ReceiptBill {
     }
 
     /// What `bill` charges for the units above or below the price they came in at on `received`, from the day both are
-    /// in the books.
+    /// in the books, less its `exchange` part.
     fn price(&self, bill: &StoredExpense, received: Date) -> Option<(Date, Decimal)> {
         self.billed.filter(|_| !bill.data.credit_note)?;
-        let difference = self.cost(bill) - self.amount;
+        let exchange = self.exchange(bill, received).map_or(Decimal::ZERO, |x| x.1);
+        let difference = self.cost(bill) - self.amount - exchange;
         (!difference.is_zero()).then_some((bill.data.tax_point()?.max(received), difference))
+    }
+
+    /// Goods cost what they are worth at the rate of the day they come in; until their bill is entered they are owed in
+    /// its currency, and what the rate moved by then is an exchange difference of that day (IAS 21.21-22, 28). Billed
+    /// first, they cost what the bill booked.
+    pub(crate) fn exchange(&self, bill: &StoredExpense, received: Date) -> Option<(Date, Decimal)> {
+        self.billed.filter(|_| !bill.data.credit_note && bill.data.currency != "AED")?;
+        let (rate, day) = (self.rate?, bill.data.tax_point().filter(|d| *d > received)?);
+        let cost = self.cost(bill);
+        let exchange = cost - round2((cost * rate).checked_div(bill.data.fx())?);
+        (!exchange.is_zero()).then_some((day, exchange))
     }
 
     /// The cost of receipt `id` that `bill` clears.
@@ -641,6 +656,10 @@ pub struct MovementData {
     /// off, not what a unit is worth (IAS 2.9). A write-down without it keeps its amount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written_to: Option<Decimal>,
+    /// AED per unit of its order's currency on the day of a receipt, which `unit_cost` was worked out at; kept by the
+    /// server (`purchasing::receive_po`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange_rate: Option<Decimal>,
 }
 
 impl MovementData {
@@ -653,6 +672,7 @@ impl MovementData {
                 amount: round2(self.quantity * self.unit_cost.unwrap_or_default()),
                 part: 0,
                 billed: None,
+                rate: None,
                 legacy_cash: true,
             }];
         }
@@ -1790,7 +1810,13 @@ pub(crate) struct LinkedCost {
 /// Clear each cost against the account that booked it, never before the
 /// goods arrived. Earlier dates take their shares first, so adding a later
 /// receipt cannot move an earlier period's rounding.
-fn clearings(mut costs: Vec<LinkedCost>, bills: &HashMap<Uuid, StoredExpense>) -> Vec<(Option<Basis>, Posting)> {
+/// `rules_from`: `ledger::Credits`.
+fn clearings(
+    mut costs: Vec<LinkedCost>,
+    bills: &HashMap<Uuid, StoredExpense>,
+    rules_from: Option<Date>,
+) -> Vec<(Option<Basis>, Posting)> {
+    let credits = ledger::Credits { from: rules_from, purchase: &|id| bills.get(&id) };
     costs.sort_by_key(|c| (c.date, c.id));
     let mut out = Vec::new();
     let mut cash = HashMap::new();
@@ -1825,7 +1851,7 @@ fn clearings(mut costs: Vec<LinkedCost>, bills: &HashMap<Uuid, StoredExpense>) -
             {
                 let plan = cash
                     .entry((e.id, account.clone(), dims.clone()))
-                    .or_insert_with(|| ledger::CashStock::new(e, &account, &dims));
+                    .or_insert_with(|| ledger::CashStock::new(e, &account, &dims, &credits));
                 for (day, amount) in plan.take(e, c.amount) {
                     post(basis, day, amount);
                 }
@@ -1871,10 +1897,13 @@ pub(crate) async fn bill_effects(
             if let Some((day, difference)) = b.price(bill, date) {
                 out.push((None, day, m.id, vec![ledger::signed(acct::INVENTORY, difference)]));
             }
+            if let Some((day, exchange)) = b.exchange(bill, date) {
+                out.push((Some(Basis::Accrual), day, m.id, vec![ledger::signed(acct::FX_DIFFERENCES, exchange)]));
+            }
             costs.extend(b.linked(bill, m.id, date, String::new()));
         }
     }
-    let entries = clearings(costs, &HashMap::from([(bill.id, bill.clone())]));
+    let entries = clearings(costs, &HashMap::from([(bill.id, bill.clone())]), None);
     out.extend(entries.into_iter().map(|(basis, p)| (basis, p.date, p.source_id.unwrap_or_default(), p.lines)));
     Ok(out)
 }
@@ -1930,13 +1959,27 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
                 let Some(shares) = links.get(&a.source_id) else { continue };
                 for share in shares {
                     let Some(bill) = bills.get(&share.expense_id) else { continue };
+                    if let Some((date, exchange)) = share.exchange(bill, a.date) {
+                        let mut loss = ledger::signed(acct::FX_DIFFERENCES, exchange);
+                        let amount = round2(exchange.abs() / bill.data.fx());
+                        loss.transfer = Some(ledger::Fcy { currency: bill.data.currency.clone(), amount });
+                        let posting = Posting {
+                            date,
+                            source: "stock",
+                            source_id: Some(a.source_id),
+                            reference: a.reference.clone(),
+                            memo: format!("Exchange difference on goods received: {}", i.data.name),
+                            lines: vec![loss, ledger::signed(acct::PAYABLES, -exchange)],
+                        };
+                        out.push((None, posting));
+                    }
                     let memo = format!("Stock received, billed: {}", i.data.name);
                     costs.extend(share.linked(bill, a.source_id, a.date, memo));
                 }
             }
         }
     }
-    out.extend(clearings(costs, &bills));
+    out.extend(clearings(costs, &bills, ledger::rules_from(st, ctx).await?));
     Ok(out)
 }
 
@@ -2063,6 +2106,7 @@ pub async fn checked_movement(
     ctx.require(Role::Accountant)?;
     m.receipt_bills.clear();
     m.written_to = None;
+    m.exchange_rate = None;
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }

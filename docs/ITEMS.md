@@ -219,6 +219,7 @@ formula; the Inventory account always equals the valuation):
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
 | Receipt of goods produced (excise event `production`): owed to nobody | 1200 Inventory | 5180 Production costs absorbed |
 | Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
+| Goods of an order in another currency billed after they came in: what the rate rose by between the two days (the other way round when it fell), on the bill's posting date ([PURCHASING.md](PURCHASING.md)) | 7300 Exchange differences | 2000 Payables |
 | The bill charges more than the price the goods came in at (`price`, on the later of the receipt and the bill's posting date): the share still in the average cost of the stock / the rest | 1200 Inventory / 5000 Cost of sales | 2000 Payables |
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | The bill changes the price of units written down: the share still in stock, up to their loss when it charges less | 5100 Stock adjustments / 2000 | 2000 Payables / 5100 |
@@ -256,7 +257,8 @@ Earlier stock dates take their shares first. For two equal receipts, a payment o
 AED 0.51 on the first and AED 0.50 on the second. A later receipt cannot change an earlier period's split.
 A cheque counts on bank clearance and undoing a payment removes its share. Existing links already cleared
 in full under the earlier cash method keep that posting. See [Ministerial Decision 114/2023 Arts. 1–2](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-114-of-2023-on-the-Accounting-Standards-and-Methods-for-Corporate-Tax-Purposes.pdf#page=1) on
-cash accounting and eligibility.
+cash accounting and eligibility. A supplier credit note applied to the bill settles its part of the goods: once nothing is
+left to pay, the whole receipt is cleared.
 
 A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
 in the first purchase line's account and dimensions. The server checks availability under a purchase lock.

@@ -324,7 +324,8 @@ pub async fn check_books(u: &mut User, base: &str, as_of: &str, phase: &str, x: 
 
 /// The financial statements of the financial year to `as_of` on both bases (B114; docs/LEDGER.md "Financial
 /// statements"): the cash flows' sections add up to the change in cash, which the trial balance's cash and bank
-/// accounts show at both ends; the balance sheet balances; the statement of changes in equity ends at its equity.
+/// accounts show at both ends, and each working-capital line is the change of its account; the balance sheet balances; the
+/// statement of changes in equity ends at its equity.
 pub async fn check_statements(u: &mut User, base: &str, as_of: &str, phase: &str) {
     let row = |s: &Value, key: &str| -> Decimal {
         let r = s["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading");
@@ -347,11 +348,82 @@ pub async fn check_statements(u: &mut User, base: &str, as_of: &str, phase: &str
             "{phase} ({basis}): cash at both ends: {cf}"
         );
         assert_eq!(row(&cf, "net_change") + row(&cf, "fx_effect"), cash(&close) - cash(&open), "{phase} ({basis})");
+        check_working_capital(u, base, basis, &cf, (&open, &close), phase).await;
         let bs = u.get(&st("balance_sheet")).await;
         assert_eq!(row(&bs, "total_assets"), row(&bs, "total_equity_and_liabilities"), "{phase} ({basis}): {bs}");
         let soce = u.get(&format!("{}&from={from}", st("changes_in_equity"))).await;
         let closing = soce["rows"].as_array().unwrap().iter().find(|r| r["key"] == "closing").unwrap();
         assert_eq!(d(&closing["amounts"][3]), row(&bs, "equity"), "{phase} ({basis}): {soce}");
+    }
+}
+
+/// IAS 7.20(a): each working-capital line of cash flow statement `cf` equals the change of its account between the two trial
+/// balances, but for what entries of investing and financing moved on it: those without money, income or costs that touch
+/// a non-current asset, equity, borrowings or income tax (IAS 7.43), and a fixed asset's purchase with its VAT (7.16(a)).
+/// Companies with leases, assets sold on invoices or IFRS 18 show parts of those accounts elsewhere: not checked.
+async fn check_working_capital(
+    u: &mut User,
+    base: &str,
+    basis: &str,
+    cf: &Value,
+    (open, close): (&Tb, &Tb),
+    phase: &str,
+) {
+    let rows = cf["rows"].as_array().unwrap();
+    let from = cf["columns"][0]["from"].as_str().unwrap();
+    let posted = u.get(&format!("{base}/ledger/postings?from={from}&to={}&basis={basis}", close.as_of)).await;
+    let posted = posted.as_array().unwrap();
+    let assets = u.get(&format!("{base}/ledger/fixed-assets")).await;
+    if rows[1]["key"] == "operating_profit"
+        || posted.iter().any(|p| p["source"] == "lease")
+        || assets.as_array().unwrap().iter().any(|a| !a["sale"].is_null())
+    {
+        return;
+    }
+    let chart = u.get(&format!("{base}/ledger/accounts")).await;
+    let account = |code: &str| {
+        let a =
+            chart.as_array().unwrap().iter().find(|a| a["code"] == code).unwrap_or_else(|| panic!("{code}: {chart}"));
+        (a["type"].as_str().unwrap().to_string(), a["subtype"].as_str().unwrap().to_string())
+    };
+    let working = |code: &str| match (account(code).0.as_str(), account(code).1.as_str()) {
+        ("asset", subtype) => subtype == "current",
+        ("liability", subtype) => !subtype.starts_with("borrowings") && code != "2600",
+        _ => false,
+    };
+    let bought = u.get(&format!("{base}/expenses")).await;
+    let capital: Vec<&Value> =
+        bought.as_array().unwrap().iter().filter(|e| e["capitalize"] == true).map(|e| &e["id"]).collect();
+    let mut elsewhere = BTreeMap::<String, Decimal>::new();
+    for p in posted {
+        let lines = p["lines"].as_array().unwrap();
+        let any = |f: &dyn Fn(&str, &str, &str) -> bool| {
+            lines.iter().map(|l| l["account"].as_str().unwrap()).any(|c| f(c, &account(c).0, &account(c).1))
+        };
+        let moves = any(&|_, kind, subtype| subtype == "cash" || matches!(kind, "income" | "expense"));
+        let outside =
+            any(&|code, kind, _| kind == "equity" || (!working(code) && matches!(kind, "asset" | "liability")));
+        let asset = basis == "accrual"
+            && ["expense", "expense_payment", "input_vat"].iter().any(|s| p["source"] == *s)
+            && capital.contains(&&p["source_id"]);
+        if asset || (!moves && outside) {
+            for l in lines {
+                *elsewhere.entry(l["account"].as_str().unwrap().into()).or_default() +=
+                    d(&l["debit"]) - d(&l["credit"]);
+            }
+        }
+    }
+    let first = rows.iter().position(|r| r["key"] == "working_capital").map_or(rows.len(), |i| i + 1);
+    let shown: BTreeMap<&str, Decimal> = rows[first..]
+        .iter()
+        .take_while(|r| r["kind"] == "account")
+        .map(|r| (r["key"].as_str().unwrap(), d(&r["amounts"][0])))
+        .collect();
+    let codes = open.bal.keys().chain(close.bal.keys()).map(String::as_str).chain(shown.keys().copied());
+    for code in codes.filter(|c| working(c)) {
+        let change = close.get(code) - open.get(code) - elsewhere.get(code).copied().unwrap_or_default();
+        let line = shown.get(code).copied().unwrap_or_default();
+        assert_eq!(line, -change, "{phase} ({basis}): {code} moved as its account did: {cf}");
     }
 }
 

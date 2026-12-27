@@ -65,7 +65,7 @@ accounting basis**:
   Period, with no application. Otherwise only with FTA approval in exceptional circumstances (MD114
   Art. 2; CTGACS1 §4.2).
   - Income counts when received and expenses when paid, so the December prepayment is deducted in
-    2026.
+    2026, and so is an advance paid to a supplier before its bill ([PURCHASING.md](PURCHASING.md#supplier-advances)).
   - "Paid" means:
     - bank transfer or debit card: on the day of payment;
     - credit card: when the card bill is settled;

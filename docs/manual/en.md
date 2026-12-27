@@ -1559,7 +1559,8 @@ there.
 
 **Advances to suppliers.** Money paid to a supplier before its bill is recorded with the category **Advance to
 a supplier**: it is held as an asset (no VAT, no cost) and applied to the supplier's bill when it comes, from the
-bill's **Payments**.
+bill's **Payments**. If you report on the cash basis, it is a cost of the day you pay it, under Other expenses; when you
+apply it, it moves to the accounts and VAT of the bill.
 
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
@@ -1668,6 +1669,8 @@ total before approving. If a claim changes, reopen it to check the resubmission.
    service of AED 1,000 from a foreign supplier, the order and amount owed are AED 1,000. You account for AED 50
    VAT on the purchase.
 
+Goods of an order in another currency enter stock at the Central Bank's rate of the day you receive them. If the rate has
+moved when the bill comes, the difference is booked as an exchange difference, not as a price of the goods.
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
 The supplier portal shows the original bill total and the balance still owed. Payment vouchers document money
@@ -2869,7 +2872,9 @@ The profit and loss follows IFRS for SMEs, with finance costs on their own line.
 investments, profit before financing and income taxes, then finance costs. Where an account appears (current or not,
 cash, finance costs, interest income, salaries and the other lines of the Corporate Tax return) is its classification
 under **Accounting → Accounts**, column **In the statements**: the app sets it from the account's code; check the
-accounts you added yourself, and a loan repaid over more than a year (non-current borrowings).
+accounts you added yourself. Bank borrowings appear twice on the balance sheet when a loan runs for more than a year: what
+its schedule under **Bank → Bank facilities** repays within twelve months is current, the rest non-current. For a loan booked by
+journals only, choose the classification of its account.
 
 For years beginning on or after 1 January 2027 the SME label means the third edition of IFRS for SMEs.
 Choose whether to apply Section 23 retrospectively or only to contracts starting after initial application
@@ -2877,7 +2882,7 @@ Choose whether to apply Section 23 retrospectively or only to contracts starting
 on financing liabilities, supplier finance, ageing and impairment of financial assets and liability maturities
 (7.19A–C and 11.43–43B). See [financial statements](../LEDGER.md#financial-statements) for full IFRS notes.
 
-On the cash-flow statement, receipts on a mixed sale include the asset share of actual cash under investing.
+On the cash-flow statement, the money paid for a fixed asset is investing, its VAT included. Receipts on a mixed sale include the asset share of actual cash under investing.
 Lease principal goes to financing when paid, including instalments on linked rent bills. Only settled interest
 counts as paid. Ageing uses posted AED settlement amounts. In the general ledger, foreign settlements of
 imported open documents show their original currency. In group reports use the seller's invoice number on

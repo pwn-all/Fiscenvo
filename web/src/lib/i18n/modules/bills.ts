@@ -50,7 +50,7 @@ export const en = {
 	'bill.account_default': "The category's account",
 	'bill.badge_due': 'Due {date}',
 	'bill.badge_open': 'To pay {amount}',
-	'bill.advance_hint': 'Money paid to a supplier before its bill, held as an asset and applied to the bill when it comes. No VAT: an advance the supplier invoiced is a purchase of its own.',
+	'bill.advance_hint': 'Money paid to a supplier before its bill, held as an asset and applied to the bill when it comes; on the cash basis it is a cost of the day it is paid. No VAT: an advance the supplier invoiced is a purchase of its own.',
 
 	'ben.title': 'Employee benefit',
 	'ben.intro': 'Input VAT on what staff use for their own benefit is blocked unless an exception applies (Executive Regulation Art. 53(1)(c)).',
@@ -169,7 +169,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bill.account_default': 'حساب الفئة',
 	'bill.badge_due': 'المستحق {date}',
 	'bill.badge_open': 'للدفع {amount}',
-	'bill.advance_hint': 'المبلغ المدفوع للمورد قبل استلام فاتورته، ويُحتفظ به كأصل ويُخصم من الفاتورة عند استلامها. في حالة عدم وجود ضريبة القيمة المضافة: يُعتبر المبلغ المدفوع للمورد الذي أصدر فاتورة بمثابة عملية شراء بحد ذاتها.',
+	'bill.advance_hint': 'المبلغ المدفوع للمورد قبل استلام فاتورته، ويُحتفظ به كأصل ويُخصم من الفاتورة عند استلامها؛ وعلى الأساس النقدي يُعد تكلفة في يوم سداده. في حالة عدم وجود ضريبة القيمة المضافة: يُعتبر المبلغ المدفوع للمورد الذي أصدر فاتورة بمثابة عملية شراء بحد ذاتها.',
 
 	'ben.title': 'مزايا الموظفين',
 	'ben.intro': 'يتم حظر ضريبة المدخلات على ما يستخدمه الموظفون لمصلحتهم الشخصية ما لم ينطبق استثناء (المادة 53(1)(ج) من اللائحة التنفيذية).',

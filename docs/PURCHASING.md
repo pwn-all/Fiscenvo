@@ -84,7 +84,13 @@ the order is billed (turned into a purchase).
     followed by goods of AED 1,000, receiving and billing all the goods leaves AED 100 in service expense.
     A bill received ahead of the goods reserves their cost until delivery. Closing a short delivery
     releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
-  - stock costs what the supplier charges (IAS 2.10-11). When the bill's price, its exchange rate or VAT that cannot be
+  - goods of an order in another currency come in at the order's price and the Central Bank's rate of the day they are
+    received (IAS 21.21-22; the order's rate on its own day, and when none can be had), kept on the receipt
+    (`exchange_rate`). When their bill comes later, what the rate moved in between is an exchange difference on 7300 on the
+    bill's day (IAS 21.28), never a price of the goods: EUR 1,000 received at 4.00 and billed at 4.108401 stays 4,000.00 in
+    stock and books 108.40 to 7300. Goods billed before they arrive cost what the bill booked. Receipts recorded without a
+    rate keep the bill's whole difference as price;
+  - stock costs what the supplier charges (IAS 2.10-11). When the bill's price or VAT that cannot be
     recovered makes the goods cost more or less than the order's price they came in at, the difference moves to the goods
     on the day both the receipt and the bill are in the books: the share still in the average cost of the stock goes to
     Inventory, the rest to Cost of sales ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). 100 units received at AED 10 and billed at
@@ -360,7 +366,8 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   batches, by hand (`POST /expenses/:id/payments`: a cheque, cash) or by credit applied. Accrual: Dr 2000 / Cr
   the account (a bank account's code, 1000 cash), per payment. Cash basis: each payment recognises the same
   share of every line's cost, of its input VAT and of its self-assessed VAT, rounded on the running total so the
-  shares add up and the last payment takes the rest (MD 114/2023 cash basis).
+  shares add up and the last payment takes the rest (MD 114/2023 cash basis); a credit note applied takes its own lines
+  and VAT off first ([LEDGER.md](LEDGER.md#credit-applied-on-the-cash-basis)).
 - **Open balance** (`open_balance`): what is left; a part-paid bill stays in the payables lists for the rest.
 - **Applying credit:** `POST /expenses/:id/apply-credit { credit_note_id, amount? }` applies an open supplier
   credit note (one entered to pay later) or an advance of the same supplier and currency to the bill, today: the
@@ -392,7 +399,12 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
 Category `supplier_advance`: money paid to a supplier before its bill and before any tax invoice (a deposit on
 imported goods, an advance the supplier has not invoiced yet). It posts Dr 1450 Advances to suppliers / Cr the
 bank, carries no VAT (treatment out of scope) and no cost, and is applied to the supplier's later bills
-(`apply-credit`); `open_balance` is what is left to apply. An advance that is itself a supply (the supplier's
+(`apply-credit`); `open_balance` is what is left to apply. On the cash basis it is a cost of the day it is paid (Ministerial
+Decision 114/2023 Art. 1), like a prepaid rent: Dr 7900 Other expenses / Cr the bank. Applied to a bill, that cost comes back
+(Dr 1450 / Cr 7900) and the bill's own accounts and input VAT take its share (Cr 1450), so 40,000 paid in December is a cost
+of that year and the January bill of 50,000 adds 10,000. A bank line booked straight to 1450 is a cost, and money a
+supplier gives back less cost, the same way; a journal posts as written. An advance paid before `ledger_rules_from` stays in
+1450 until it is applied. An advance that is itself a supply (the supplier's
 tax invoice for it, imported services paid ahead) is entered as a purchase, and the final bill deducts it on a
 negative line.
 

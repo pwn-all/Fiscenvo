@@ -1921,15 +1921,32 @@ async fn bills_stay_open_until_paid() {
         assert_eq!(ceo.ok("GET", &format!("{exp}/{g}"), None).await["open_balance"].as_str(), Some("0.00"));
     }
 
-    // (4) An advance of AED 5,000 (held in 1450) applied to a later bill of AED 8,000: 1450 back to 0, 3,000 left.
+    // (4) An advance of AED 5,000 (held in 1450; on the cash basis a cost in 7900, MD 114/2023 Art. 1) applied to a later
+    // bill of AED 8,000: 1450 and 7900 back to 0, 3,000 left; the cash basis has 5,000 of the bill's cost.
     let advance = json!({ "date": day(-20), "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100222333444003",
                           "description": "Advance for the March order", "category": "supplier_advance", "currency": "AED",
                           "net_amount": "5000", "vat_amount": "0", "treatment": "out_of_scope", "payment_method": "bank_transfer" });
     let advance = id(&ceo.ok("POST", &exp, Some(advance)).await);
     assert_eq!(bal(&mut ceo, "1450").await, dec(&json!("5000")));
+    let cash = async |ceo: &mut Browser, code: &str, on: &str| balance_of(ceo, &base, code, on, "cash").await;
+    let costs = async |ceo: &mut Browser, on: &str| -> Decimal {
+        let pl = format!("{base}/ledger/reports/profit-and-loss?from=2026-01-01&to={on}&basis=cash");
+        let pl = ceo.ok("GET", &pl, None).await;
+        dec(&pl["cost_of_sales"]) + dec(&pl["operating_expenses"])
+    };
+    let before = (costs(&mut ceo, &day(-21)).await, costs(&mut ceo, &day(-20)).await);
+    assert_eq!(
+        (cash(&mut ceo, "7900", &day(-20)).await, before.1 - before.0),
+        (dec(&json!("5000")), dec(&json!("5000")))
+    );
+    assert_eq!(cash(&mut ceo, "1450", &day(-20)).await, Decimal::ZERO);
+    let spent = costs(&mut ceo, &day(0)).await;
     let order = id(&ceo.ok("POST", &exp, Some(bill("GS-8", -2, "8000", "0", json!({ "pay_later": true })))).await);
     let left = ceo.ok("POST", &format!("{exp}/{order}/apply-credit"), Some(json!({ "credit_note_id": advance }))).await;
     assert_eq!(left["open_balance"].as_str(), Some("3000.00"));
+    assert_eq!(costs(&mut ceo, &day(0)).await, spent, "a cost once: the bill took it over");
+    assert_eq!(cash(&mut ceo, "7900", &day(0)).await, Decimal::ZERO);
+    assert_eq!(cash(&mut ceo, "1450", &day(0)).await, Decimal::ZERO);
     assert_eq!(bal(&mut ceo, "1450").await, Decimal::ZERO);
     let a = ceo.ok("GET", &format!("{exp}/{advance}"), None).await;
     assert_eq!(a["open_balance"].as_str(), Some("0.00"), "the advance is used up");

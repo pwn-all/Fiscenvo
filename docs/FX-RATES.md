@@ -147,6 +147,7 @@ uses a new rate. The realised differences report includes the release and its co
 | Invoice, debit note, self-billed invoice, quote, recurring template, won deal → document | CBUAE, date of supply (supply date, else issue date) | `fx_source` on the invoice |
 | Expense (purchase) | CBUAE, supply date or else the expense date | `fx_source` on the expense |
 | Purchase order | CBUAE, its date. The bill uses its own date | `fx_source` on the bill |
+| Goods received on a purchase order | CBUAE, the day they are received; the order's rate when none can be had | `exchange_rate` on the receipt |
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
 | Bank account in another currency | the company's provider, the opening date | – |
@@ -195,13 +196,15 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 
 The exchange differences report (`GET /ledger/reports/fx?from&to&basis`) includes realised transfer spreads
 on arrival, under the outgoing currency or the incoming currency when sending AED. Employee card differences
-are grouped by receipt currency on approval (accrual) or reimbursement (cash). The default basis is the company setting.
+are grouped by receipt currency on approval (accrual) or reimbursement (cash). `receipt` is what the rate moved between
+goods received on an order and their bill. The default basis is the company setting.
 
 ## Revaluation
 
 At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
 revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
-notes (what is written off as a bad debt is no longer open). Customer retention withheld upfront is restated
+notes (what is written off as a bad debt is no longer open), and purchases paid on a later day than bought (a credit card
+settled since). Customer retention withheld upfront is restated
 in 1105 and amounts held back from suppliers in 2010 until release. The run also covers
 foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
 lines matched or posted, each carried at the rate it was posted at, including signed immediate supplier

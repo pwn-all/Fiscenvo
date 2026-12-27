@@ -1427,7 +1427,7 @@ type ExpenseTreatment =
 type ExpenseCategory = "cost_of_sales" | "rent" | "utilities" | "salaries" | "travel" | "entertainment" |
   "vehicles" | "professional_fees" | "software" | "marketing" | "office" | "bank_charges" | "other" |
   "employee_benefits" |  // 6320; input VAT blocked unless `employee_benefit` holds (PURCHASING.md "Employee benefits")
-  "supplier_advance";    // 1450 Advances to suppliers: out of scope, one amount, applied to later bills
+  "supplier_advance";    // 1450 Advances to suppliers (cash basis: 7900 when paid): out of scope, one amount, applied to later bills
 type PurchaseLine = {           // a document's line (PURCHASING.md "Lines"); may be negative (a deduction)
   description: string; category: ExpenseCategory; account?: string; // an expense account of the chart
   net_amount: string; vat_amount: string; treatment: ExpenseTreatment; customs?: string;
@@ -2122,7 +2122,8 @@ type Disclosure = {
 
 ## Ledger report details
 
-On the exchange differences report `retention_release` identifies realised amounts on a retention invoice or
+On the exchange differences report `receipt` is the difference on goods received on an order and billed later
+(`source_id`: the stock movement), and `retention_release` identifies realised amounts on a retention invoice or
 its credit note, on accrual only. With `basis=cash` a cheque's difference is dated when it clears and
 `credit_applied` appears only for imported documents. General ledger `lines[].fcy` includes foreign payments on
 opening documents under the current ledger rules. Ageing `items[].aed` uses the rounded AED settlements posted before revaluation.

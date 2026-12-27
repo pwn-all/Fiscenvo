@@ -8536,7 +8536,7 @@ export const zh: Record<string, string> = {
   "bill.account_default": "该类别的科目",
   "bill.badge_due": "{date} 到期",
   "bill.badge_open": "待付 {amount}",
-  "bill.advance_hint": "在供应商开具账单前预付的款项，作为资产暂存，并在账单生成时抵扣。不涉及增值税：供应商开具发票的预付款属于其自身的采购行为。",
+  "bill.advance_hint": "在供应商开具账单前预付的款项，作为资产暂存，并在账单生成时抵扣；在收付实现制下，于付款当日计为费用。不涉及增值税：供应商开具发票的预付款属于其自身的采购行为。",
   "ben.title": "员工福利",
   "ben.intro": "除非适用例外情况（《执行条例》第53条第1款第(c)项），否则员工为个人利益使用的商品所产生的进项税额将被阻止抵扣。",
   "ben.exception": "例外情况",
@@ -12323,4 +12323,5 @@ export const zh: Record<string, string> = {
   "auth.again_title": "请登录以继续",
   "auth.again_sub": "此页面及您输入的内容会保持不变。请以 {email} 登录，然后保存。",
   "auth.again_leave": "离开此页面",
+  "mny.fx_kind.receipt": "先于账单收到的货物",
 };

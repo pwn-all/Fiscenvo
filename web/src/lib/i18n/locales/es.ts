@@ -9143,7 +9143,7 @@ export const es: Record<string, string> = {
   "bill.account_default": "La cuenta de la categoría",
   "bill.badge_due": "Vencimiento {date}",
   "bill.badge_open": "Por pagar: {amount}",
-  "bill.advance_hint": "Importe abonado a un proveedor antes de recibir su factura, que se contabiliza como activo y se aplica a la factura cuando esta se emite. Sin IVA: un anticipo facturado por el proveedor se considera una compra en sí misma.",
+  "bill.advance_hint": "Importe abonado a un proveedor antes de recibir su factura, que se contabiliza como activo y se aplica a la factura cuando esta se emite; con el criterio de caja es un gasto del día en que se paga. Sin IVA: un anticipo facturado por el proveedor se considera una compra en sí misma.",
   "ben.title": "Beneficio para el empleado",
   "ben.intro": "Se bloquea el IVA soportado sobre lo que el personal utiliza para su propio beneficio, salvo que se aplique una excepción (Reglamento de Ejecución, art. 53, apartado 1, letra c)).",
   "ben.exception": "Excepción",
@@ -12896,4 +12896,5 @@ export const es: Record<string, string> = {
   "auth.again_title": "Inicie sesión para continuar",
   "auth.again_sub": "Esta página y lo que ha escrito en ella se conservan. Inicie sesión como {email} y después guarde.",
   "auth.again_leave": "Salir de esta página",
+  "mny.fx_kind.receipt": "Mercancías recibidas antes de su factura",
 };

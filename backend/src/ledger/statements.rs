@@ -366,9 +366,23 @@ fn balances(chart: &Chart, postings: &[Posting], dates: &[Date]) -> Vec<BTreeMap
         .collect()
 }
 
+/// Of 2610's `balance`, what is non-current: `principal` is the facilities' due within twelve months and later (IAS 1.69;
+/// `facilities::Loans`). What no facility explains follows the account's sub-type.
+fn non_current_loans(balance: Decimal, subtype: &str, (current, later): (Decimal, Decimal)) -> Decimal {
+    let most = balance.max(Decimal::ZERO);
+    if subtype.ends_with("non_current") { balance - current.min(most) } else { later.min(most) }
+}
+
 /// The statement of financial position classified current and non-current (IAS 1.60; IFRS for SMEs 4.4) at each date,
-/// with the earnings of earlier years and of the year not yet closed to retained earnings.
-fn financial_position(chart: &Chart, postings: &[Posting], dates: &[Date], end_month: u8) -> Vec<Row> {
+/// with the earnings of earlier years and of the year not yet closed to retained earnings. `loans`: the facilities'
+/// principal at each date, splitting 2610 (`non_current_loans`).
+fn financial_position(
+    chart: &Chart,
+    postings: &[Posting],
+    dates: &[Date],
+    end_month: u8,
+    loans: &[(Decimal, Decimal)],
+) -> Vec<Row> {
     let per = balances(chart, postings, dates);
     let is = |a: &Account, kind: AccountType, of: &[&str]| a.kind == kind && of.contains(&a.subtype);
     let mut rows = Vec::new();
@@ -385,10 +399,24 @@ fn financial_position(chart: &Chart, postings: &[Posting], dates: &[Date], end_m
     rows.push(row("line", "current_year_earnings", &this_year));
     let equity = plus(&own, &all);
     rows.push(row("subtotal", "equity", &equity));
+    let borrowed = |a: &Account| a.role == Some(acct::BORROWINGS);
+    let (mut later, mut soon) = (per.clone(), per);
+    for a in chart.0.values().filter(|a| borrowed(a)) {
+        for (i, (later, soon)) in later.iter_mut().zip(&mut soon).enumerate() {
+            let Some(balance) = soon.get_mut(&a.code) else { continue };
+            let part = non_current_loans(*balance, a.subtype, loans.get(i).copied().unwrap_or_default());
+            *balance -= part;
+            later.insert(a.code.clone(), part);
+        }
+    }
     let long = ["non_current", "borrowings_non_current"];
-    let long = section(&mut rows, chart, &per, "non_current_liabilities", |a| is(a, AccountType::Liability, &long));
+    let long = section(&mut rows, chart, &later, "non_current_liabilities", |a| {
+        is(a, AccountType::Liability, &long) || borrowed(a)
+    });
     let short = ["current", "borrowings"];
-    let short = section(&mut rows, chart, &per, "current_liabilities", |a| is(a, AccountType::Liability, &short));
+    let short = section(&mut rows, chart, &soon, "current_liabilities", |a| {
+        is(a, AccountType::Liability, &short) || borrowed(a)
+    });
     let liabilities = plus(&long, &short);
     rows.push(row("total", "total_liabilities", &liabilities));
     rows.push(row("total", "total_equity_and_liabilities", &plus(&equity, &liabilities)));
@@ -416,6 +444,7 @@ fn trial_balance_rows(chart: &Chart, postings: &[Posting], at: Date) -> Vec<Row>
 /// Preserve the nature of the underlying transaction when cash clears a trade account.
 #[derive(Default)]
 pub(crate) struct CashDocuments {
+    /// Purchases of fixed assets (accrual basis; on the cash basis they are costs).
     pub purchases: HashSet<Uuid>,
     // A correcting journal has a new id. Reversed purchases keep theirs.
     reverses: HashMap<Uuid, Uuid>,
@@ -438,14 +467,17 @@ fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal)
 
 /// One period's cash flows (IAS 7; IFRS for SMEs 7.7-7.20), every non-cash line of every posting with money or with
 /// income and costs in exactly one place, so the sections add up to the change in cash to the fils:
-/// - a posting with neither money nor income or costs (an asset or a lease taken on credit, a reclassification) is
-///   no cash flow (IAS 7.43);
+/// - a posting with neither money nor income or costs that touches a non-current asset, equity, borrowings or income tax
+///   (an asset or a lease taken on credit) is no cash flow (IAS 7.43); one between working-capital accounts (an invoice
+///   for a later period) moves each of their lines, which add up to nothing;
 /// - operating: profit before tax, then what a posting without money moved on non-current assets against income or
-///   costs (depreciation, amortisation, impairment, an asset sold on credit at its carrying amount), the gains and
+///   costs (depreciation, amortisation, impairment, an asset sold on credit at its carrying amount) or on equity and
+///   borrowings (interest added to a loan, a cost the owner paid), the gains and
 ///   losses of disposals for money (moved to investing), the unrealised exchange differences on cash (shown apart,
 ///   IAS 7.28), the changes of each working-capital account (current assets, liabilities but borrowings and lease
 ///   liabilities, provisions included) and income tax paid (Corporate Tax 8xxx and 2600);
-/// - investing: money for non-current assets, a capitalised purchase's bill paid, and receipts attributable to fixed assets;
+/// - investing: money for non-current assets, all the money paid for a capitalised purchase (its VAT and realised exchange
+///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets;
 /// - financing: equity, borrowings and lease liabilities, per account.
 ///
 /// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
@@ -649,7 +681,11 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             continue;
         }
         f.closing += money;
-        if !has_cash && !accounts.iter().any(pnl) {
+        // Entries of a fixed asset's purchase, but those of its register (`CashDocuments::purchases`).
+        let capital = matches!(p.source, "expense" | "expense_payment" | INPUT_VAT)
+            && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
+        let outside = |a: &Account| invested(a) || financed(a) || tax(a) || accrued_interest(a);
+        if !has_cash && !accounts.iter().any(pnl) && (capital || accounts.iter().any(outside)) {
             continue;
         }
         // Unrealised differences on cash (IAS 7.28): out of operating, shown beside the sections.
@@ -667,7 +703,11 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             *f.working.entry(contra.to_string()).or_default() -= rent;
         }
         let disposal = has_cash && p.source == "disposal";
-        let paid_asset = has_cash && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
+        if capital {
+            f.purchases += money;
+        }
+        // Interest or a dividend set against anything but an asset: no money either.
+        f.non_cash += interest;
         // IAS 7.16(b),25: the asset share of actual cash, including its realised FX.
         // Remove the balance-sheet component from working capital and the rest from profit.
         if !proceeds.is_zero()
@@ -693,6 +733,11 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             let v = l.credit - l.debit + accrual[i];
             if cash(a) || (v.is_zero() && !accrual[i].is_zero()) {
                 continue;
+            } else if capital {
+                // The money paid is investing: its VAT is no working capital and its exchange difference no operating flow.
+                if pnl(a) {
+                    (f.before_tax, f.non_cash) = (f.before_tax + v, f.non_cash - v);
+                }
             } else if p.source == "lease" && lease_debt(a) {
                 continue;
             } else if p.source == "lease" && a.role == Some("7160") {
@@ -712,7 +757,8 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 if disposal {
                     (f.disposal_gains, f.disposals) = (f.disposal_gains - v, f.disposals + v);
                 } else if interest_paid(a) {
-                    (f.moved, f.paid_interest) = (f.moved - v, f.paid_interest + v);
+                    f.moved -= v;
+                    *(if has_cash { &mut f.paid_interest } else { &mut f.non_cash }) += v;
                 } else if interest_received(a) {
                     f.moved -= v;
                     if has_cash {
@@ -720,7 +766,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                     }
                 }
             } else if accrued_interest(a) {
-                f.paid_interest += v;
+                *(if has_cash { &mut f.paid_interest } else { &mut f.non_cash }) += v;
             } else if invested(a) {
                 match (has_cash, disposal) {
                     (false, _) => f.non_cash += v,
@@ -729,10 +775,10 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 }
             } else if !has_cash && lease.is_some_and(|(_, code, _, _)| code == &a.code) {
                 *f.working.entry(acct::PAYABLES.into()).or_default() += v;
+            } else if financed(a) && !has_cash {
+                f.non_cash += v;
             } else if financed(a) {
                 *f.financing.entry(a.code.clone()).or_default() += v;
-            } else if paid_asset && a.kind == AccountType::Liability {
-                f.purchases += v;
             } else {
                 *f.working.entry(a.code.clone()).or_default() += v;
             }
@@ -885,7 +931,13 @@ pub(crate) struct Spec {
     pub end_month: u8,
 }
 
-fn build_from(chart: &Chart, postings: &[Posting], docs: &CashDocuments, spec: &Spec) -> Statement {
+fn build_from(
+    chart: &Chart,
+    postings: &[Posting],
+    docs: &CashDocuments,
+    loans: &[(Decimal, Decimal)],
+    spec: &Spec,
+) -> Statement {
     let period = |(from, to): &(Date, Date)| Column { key: "period", from: Some(*from), to: Some(*to) };
     let at = |(_, to): &(Date, Date)| Column { key: "period", from: None, to: Some(*to) };
     let dates: Vec<Date> = spec.periods.iter().map(|p| p.1).collect();
@@ -893,7 +945,7 @@ fn build_from(chart: &Chart, postings: &[Posting], docs: &CashDocuments, spec: &
     let (mut columns, rows, layout): (Vec<Column>, Vec<Row>, &'static str) = match spec.kind {
         "balance_sheet" => (
             spec.periods.iter().map(at).collect(),
-            financial_position(chart, postings, &dates, spec.end_month),
+            financial_position(chart, postings, &dates, spec.end_month, loans),
             "classified",
         ),
         "trial_balance" => (
@@ -941,7 +993,11 @@ impl Books {
     /// A statement from postings already derived on `spec.basis` (B113, B114).
     pub(crate) fn statement(&self, postings: &[Posting], spec: &Spec) -> Statement {
         let docs = if spec.kind == "cash_flow" { self.cash_documents(spec.basis) } else { CashDocuments::default() };
-        build_from(&self.chart, postings, &docs, spec)
+        let loans: Vec<_> = match spec.kind {
+            "balance_sheet" => spec.periods.iter().map(|p| self.src.loans.principal(&self.src.expenses, p.1)).collect(),
+            _ => Vec::new(),
+        };
+        build_from(&self.chart, postings, &docs, &loans, spec)
     }
 
     fn cash_documents(&self, basis: Basis) -> CashDocuments {
@@ -959,7 +1015,13 @@ impl Books {
                     Some((e.id, (lease, e.data.account.clone()?, t.net_aed, t.total_aed)))
                 })
                 .collect(),
-            purchases: self.src.expenses.iter().filter(|e| e.data.capitalize).map(|e| e.id).collect(),
+            purchases: self
+                .src
+                .expenses
+                .iter()
+                .filter(|e| basis == Basis::Accrual && e.data.capitalize)
+                .map(|e| e.id)
+                .collect(),
             sales: self
                 .src
                 .invoices
@@ -1067,7 +1129,8 @@ impl Books {
     }
 
     /// Balances at `at` by sub-type (assets debit; liabilities and equity credit), the earnings not closed to an equity
-    /// account in `retained_earnings`; lines `skip` leaves out aside, what they leave unbalanced in `difference`.
+    /// account in `retained_earnings`; lines `skip` leaves out aside, what they leave unbalanced in `difference`. Loans
+    /// split as on the balance sheet (`non_current_loans`).
     pub fn by_subtype(
         &self,
         postings: &[Posting],
@@ -1075,6 +1138,7 @@ impl Books {
         skip: impl Fn(&Posting, &PostLine) -> bool,
     ) -> BTreeMap<&'static str, Decimal> {
         let mut out: BTreeMap<&'static str, Decimal> = BTreeMap::new();
+        let mut loans: Option<(Decimal, &'static str)> = None;
         for p in postings.iter().filter(|p| p.date <= at) {
             for l in p.lines.iter().filter(|l| !skip(p, l)) {
                 let a = self.chart.get(&l.account);
@@ -1090,9 +1154,19 @@ impl Books {
                     (AccountType::Liability, _) => "non_current_liabilities",
                     _ => key,
                 };
-                *out.entry(key).or_default() += amount;
                 *out.entry("difference").or_default() += b;
+                if a.role == Some(acct::BORROWINGS) {
+                    let (balance, _) = loans.get_or_insert((Decimal::ZERO, a.subtype));
+                    *balance += amount;
+                    continue;
+                }
+                *out.entry(key).or_default() += amount;
             }
+        }
+        if let Some((balance, subtype)) = loans {
+            let part = non_current_loans(balance, subtype, self.src.loans.principal(&self.src.expenses, at));
+            *out.entry("current_liabilities").or_default() += balance - part;
+            *out.entry("non_current_liabilities").or_default() += part;
         }
         out
     }
@@ -1582,7 +1656,7 @@ mod tests {
             assert_eq!(amount(&by_month, key, 3), amount(&cf, key, 0), "{key}");
         }
 
-        let bs = financial_position(&c, &postings, &[day("2027-03-31")], 12);
+        let bs = financial_position(&c, &postings, &[day("2027-03-31")], 12, &[]);
         assert_eq!(amount(&bs, "total_assets", 0), amount(&bs, "total_equity_and_liabilities", 0));
         assert_eq!(amount(&bs, "non_current_liabilities", 0), d("3000"), "the lease liability");
         assert_eq!(amount(&bs, "current_liabilities", 0), d("19000") + d("1000") + d("250") + d("40"));
@@ -1742,6 +1816,52 @@ mod tests {
         assert_eq!(amount(&jan, "financing_activities", 0), d("-13200"));
     }
 
+    /// IAS 7.43: interest the bank added to the loan and a cost the owner paid move no money: no operating and no financing
+    /// flow, also with interest in financing (IFRS 18). So is interest billed by a supplier and not paid.
+    #[test]
+    fn financing_without_money_is_no_cash_flow() {
+        let c = fixture();
+        let postings = vec![
+            post("2027-03-01", "journal", &[("7150", "5000"), ("2610", "-5000")]),
+            post("2027-03-02", "journal", &[("7000", "1234"), ("3000", "-1234")]),
+            post("2027-03-03", "expense", &[("7150", "60"), ("2000", "-60")]),
+            // Interest income set against what is owed to the bank.
+            post("2027-03-04", "journal", &[("2610", "10"), ("4150", "-10")]),
+        ];
+        for ifrs18 in [false, true] {
+            let q1 = [(day("2027-01-01"), day("2027-03-31"))];
+            let rows = cash_flow(&c, &postings, &q1, &CashDocuments::default(), ifrs18);
+            for key in ["operating_activities", "investing_activities", "financing_activities", "net_change", "2610"] {
+                assert_eq!(amount(&rows, key, 0), Decimal::ZERO, "{key} {ifrs18}: {rows:?}");
+            }
+            assert_eq!(amount(&rows, "2000", 0), d("60"), "{ifrs18}");
+        }
+    }
+
+    /// A 600,000 loan on 2610, 120,000 of it due within twelve months (IAS 1.69), and 1,000 the facilities do not know: the
+    /// rest follows the account's sub-type; an overdraft of the account splits nothing.
+    #[test]
+    fn loans_are_split_by_when_they_fall_due() {
+        let c = fixture();
+        let postings = vec![post("2026-12-01", "bank", &[("1010", "601000"), ("2610", "-601000")])];
+        let dates = [day("2026-11-30"), day("2026-12-31")];
+        let loans = [Default::default(), (d("120000"), d("480000"))];
+        let rows = financial_position(&c, &postings, &dates, 12, &loans);
+        let of = |key: &str| (amount(&rows, key, 0), amount(&rows, key, 1));
+        assert_eq!(of("non_current_liabilities"), (d("0"), d("480000")));
+        assert_eq!(of("current_liabilities"), (d("0"), d("121000")));
+        assert_eq!(of("total_liabilities"), (d("0"), d("601000")));
+        let both: Vec<_> = rows.iter().filter(|r| r.key == "2610").map(|r| r.amounts[1]).collect();
+        assert_eq!(both, [Some(d("480000")), Some(d("121000"))]);
+        let loan = (d("120000"), d("480000"));
+        assert_eq!(non_current_loans(d("601000"), "borrowings_non_current", loan), d("481000"));
+        assert_eq!(non_current_loans(d("300000"), "borrowings", loan), d("300000"));
+        assert_eq!(non_current_loans(d("-50"), "borrowings", loan), d("0"));
+        // Without facilities the account's sub-type decides alone.
+        let rows = financial_position(&c, &postings, &dates[1..], 12, &[]);
+        assert_eq!((amount(&rows, "non_current_liabilities", 0), amount(&rows, "2610", 0)), (d("0"), d("601000")));
+    }
+
     /// The Corporate Tax return's profit or loss reads each posting line once, so its lines add up to the statement's
     /// profit before tax: a disposal's gain and a partial retirement's loss are disposals, Corporate Tax stays aside;
     /// its statement of financial position balances.
@@ -1763,6 +1883,7 @@ mod tests {
             recovery: None,
             runs: vec![],
             fx_accounts: vec![],
+            loans: Default::default(),
         };
         let books = Books { chart: fixture(), src };
         let postings = vec![

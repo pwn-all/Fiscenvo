@@ -1566,6 +1566,13 @@ pub(crate) fn postings_net_of_assets(
     // (MD 114/2023 Art. 1), so each cost can move out of 1300 no earlier than its payment.
     let cash = |day: Date| matches!(basis, PostingBasis::Cash(from) if day >= from);
     let purchases: BTreeMap<_, _> = docs.expenses.iter().map(|e| (e.id, e)).collect();
+    let credits = crate::ledger::Credits {
+        from: match basis {
+            PostingBasis::Cash(from) => Some(from),
+            PostingBasis::Accrual(_) => None,
+        },
+        purchase: &|id| purchases.get(&id).copied(),
+    };
     let mut timed = BTreeMap::<(Date, String), Decimal>::new();
     let mut allocate = |id: Uuid, on: Date, memo: &str, amount: Decimal| {
         if amount.is_zero() {
@@ -1574,7 +1581,7 @@ pub(crate) fn postings_net_of_assets(
         if cash(on)
             && let Some(e) = purchases.get(&id)
         {
-            for (day, part) in crate::ledger::cash_vat_shares(e, amount) {
+            for (day, part) in crate::ledger::cash_vat_shares(e, amount, &credits) {
                 *timed.entry((day.max(on), memo.to_owned())).or_default() += part;
             }
         } else {

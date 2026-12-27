@@ -993,8 +993,8 @@ async fn bank_payments_post_to_the_line_account() {
 }
 
 /// A capitalised bill paid later by matching its bank line: the payment is a purchase of property, plant and equipment
-/// (investing, IAS 7.16(a)), not operating; its input VAT is a working-capital receivable, as when such a purchase is
-/// paid on its day; the booking itself moved no cash.
+/// (investing, IAS 7.16(a)), its VAT included, not operating, as when such a purchase is paid on its day; the booking
+/// itself moved no cash.
 #[tokio::test]
 async fn bank_payment_of_a_capitalised_bill_is_investing() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -1022,7 +1022,7 @@ async fn bank_payment_of_a_capitalised_bill_is_investing() {
     };
     assert_eq!(
         (row("purchases"), row("investing_activities"), row("operating_activities")),
-        (dec("-1000"), dec("-1000"), dec("-50")),
+        (dec("-1050"), dec("-1050"), dec("0")),
         "{cf}"
     );
 }
