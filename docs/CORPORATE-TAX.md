@@ -903,7 +903,9 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    Stock acquired before the Tax Group formed keeps its purchase cost. A pre-grouping sale generated
    no deferred group margin to release on resale.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
-   The interest limitation uses only external interest. Banks' and insurers' entire post-elimination profit,
+   The interest limitation uses only external interest. EBITDA adds back the depreciation left in the group's costs:
+   for an asset transferred between members, the depreciation on the seller's carrying amount. Private-use add-backs
+   follow the same amount. Banks' and insurers' entire post-elimination profit,
    depreciation and net interest are outside this calculation (MD126 Art. 12(5)). Their profit still counts
    for group tax. If the limitation restricts deductions, divide deductible net interest among members in
    proportion to their positive current net interest before carry-forward. A net interest recipient has no

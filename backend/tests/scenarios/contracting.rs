@@ -159,6 +159,11 @@ async fn retention_release_fx() {
     assert_eq!(d(&r["currencies"][0]["realised"]), dec("200"));
     assert_eq!(r["currencies"][0]["items"][0]["kind"], "retention_release");
     assert_eq!(tb(u, &co.base, &today().to_string()).await.get("7300"), dec("-200"));
+    assert_eq!(tb_basis(u, &co.base, &today().to_string(), "cash").await.get("7300"), Decimal::ZERO);
+    assert_eq!(d(&u.get(&format!("{report}?basis=cash")).await["total"]), Decimal::ZERO);
+    u.put(&format!("{}/ledger/settings", co.base), json!({"basis":"cash"})).await;
+    assert_eq!(u.get(&report).await["currencies"], json!([]));
+    let report = format!("{report}?basis=accrual");
     let note = u.post(&format!("{path}/credit-note"), json!({})).await;
     u.post(&format!("{inv}/{}/issue", id(&note)), json!({})).await;
     assert_eq!(d(&u.get(&report).await["total"]), Decimal::ZERO);

@@ -1955,7 +1955,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 Details: [BANK.md](../BANK.md), [FACILITIES.md](../FACILITIES.md).
 
 The exchange differences report includes bank transfer spreads on arrival and employee card differences on
-approval under accrual accounting or reimbursement under cash accounting.
+approval under accrual accounting or reimbursement under cash accounting. Under cash accounting it leaves out
+retention releases and credit applied between your own documents, and counts a cheque when it clears.
 
 ### 5.9.2 Cash-flow forecast
 
@@ -2844,7 +2845,8 @@ On the cash-flow statement, receipts on a mixed sale include the asset share of 
 Lease principal goes to financing when paid, including instalments on linked rent bills. Only settled interest
 counts as paid. Ageing uses posted AED settlement amounts. In the general ledger, foreign settlements of
 imported open documents show their original currency. In group reports use the seller's invoice number on
-the capital bill to match an internal asset sale and carry the group's cost forward.
+the capital bill to match an internal asset sale and carry the group's cost forward. Without a match the buyer's
+depreciation still counts, on the price it paid.
 
 ### 7.3 The return as EmaraTax shows it
 

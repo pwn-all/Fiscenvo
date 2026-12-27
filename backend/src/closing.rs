@@ -271,7 +271,14 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
             let bs = books.balance_sheet(&postings, to, start, ledger::Basis::Accrual);
             let equity = |code: &str| bs.equity.iter().find(|l| l.code == code).map(|l| l.amount).unwrap_or_default();
             let capital = equity(acct::SHARE_CAPITAL);
-            let loss = -(bs.prior_years_earnings + bs.current_year_earnings + equity(acct::RETAINED_EARNINGS));
+            // The retained earnings column includes distributions (3200 by default).
+            let retained: Decimal = bs
+                .equity
+                .iter()
+                .filter(|l| books.account(&l.code).subtype == "retained_earnings")
+                .map(|l| l.amount)
+                .sum();
+            let loss = -(bs.prior_years_earnings + bs.current_year_earnings + retained);
             if capital > Decimal::ZERO && loss * Decimal::TWO >= capital {
                 let key = if form == "llc" { "loss_llc" } else { "loss_jsc" };
                 let mut check = item(key, 1, false, reports);

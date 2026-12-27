@@ -417,6 +417,8 @@ fn trial_balance_rows(chart: &Chart, postings: &[Posting], at: Date) -> Vec<Row>
 #[derive(Default)]
 pub(crate) struct CashDocuments {
     pub purchases: HashSet<Uuid>,
+    // A correcting journal has a new id. Reversed purchases keep theirs.
+    reverses: HashMap<Uuid, Uuid>,
     // Asset consideration including its VAT, invoice total and asset VAT share.
     sales: HashMap<Uuid, (Decimal, Decimal, Decimal)>,
     // Expense id to lease, liability account, net and gross.
@@ -507,7 +509,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
     let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
     // Month-end interest is accrued before any settlement on the same day.
     ordered.sort_by_key(|p| (p.date, p.source != "lease"));
-    let mut unpaid = std::collections::VecDeque::<(Option<Uuid>, Decimal)>::new();
+    let mut unpaid = Vec::<(Option<Uuid>, Decimal)>::new();
+    // Keep the charge indices so a reversal restores the original lease and payment order.
+    let mut paid = HashMap::<_, Vec<(usize, Decimal)>>::new();
     for p in ordered {
         let accounts: Vec<Account> = p.lines.iter().map(|l| chart.get(&l.account)).collect();
         let money: Decimal =
@@ -581,7 +585,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 .map(|(l, _)| l.debit - l.credit)
                 .sum();
             if charge > Decimal::ZERO {
-                unpaid.push_back((p.source_id, charge));
+                unpaid.push((p.source_id, charge));
             }
         }
         // Linked bills settle their own lease. A direct bank entry identifies
@@ -600,23 +604,36 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 payments.push((code, -rent));
             }
             for (code, mut amount) in payments {
-                if amount <= Decimal::ZERO || unpaid.is_empty() {
-                    continue;
-                }
                 let mut interest = Decimal::ZERO;
-                for (id, open) in &mut unpaid {
-                    if lease.is_some_and(|(key, _, _, _)| Some(*key) != *id) {
-                        continue;
+                if amount < Decimal::ZERO {
+                    let original = p.source_id.map(|id| docs.reverses.get(&id).copied().unwrap_or(id));
+                    if let Some(parts) = paid.get_mut(&(original, code.clone())) {
+                        for (i, settled) in parts.iter_mut().rev() {
+                            let back = (-amount).min(*settled);
+                            unpaid[*i].1 += back;
+                            *settled -= back;
+                            interest -= back;
+                            amount += back;
+                            if amount.is_zero() {
+                                break;
+                            }
+                        }
                     }
-                    let part = amount.min(*open);
-                    interest += part;
-                    *open -= part;
-                    amount -= part;
-                    if amount.is_zero() {
-                        break;
+                } else if amount > Decimal::ZERO {
+                    for (i, (id, open)) in unpaid.iter_mut().enumerate() {
+                        if open.is_zero() || lease.is_some_and(|(key, _, _, _)| Some(*key) != *id) {
+                            continue;
+                        }
+                        let part = amount.min(*open);
+                        paid.entry((p.source_id, code.clone())).or_default().push((i, part));
+                        interest += part;
+                        *open -= part;
+                        amount -= part;
+                        if amount.is_zero() {
+                            break;
+                        }
                     }
                 }
-                unpaid.retain(|(_, x)| !x.is_zero());
                 if p.date >= from && !interest.is_zero() {
                     *f.financing.entry(code.clone()).or_default() += interest;
                     if ifrs18 {
@@ -929,6 +946,7 @@ impl Books {
 
     fn cash_documents(&self, basis: Basis) -> CashDocuments {
         CashDocuments {
+            reverses: self.src.journals.iter().filter_map(|j| Some((j.id, j.data.reverses?))).collect(),
             leases: self
                 .src
                 .expenses
@@ -1697,6 +1715,31 @@ mod tests {
         assert_eq!((amount(&full, "interest_paid", 0), amount(&full, "2640", 0)), (d("-72"), d("-728")));
         assert_eq!(amount(&full, "financing_activities", 0), d("-800"));
         assert_eq!(amount(&full, "net_change", 0), d("-800"));
+    }
+
+    #[test]
+    fn lease_interest_reversal() {
+        let c = fixture();
+        let lease = Uuid::now_v7();
+        let rent = Uuid::now_v7();
+        let mut docs = CashDocuments::default();
+        docs.leases.insert(rent, (lease, "2630".into(), d("13200"), d("13200")));
+        let mut charge = post("2026-12-31", "lease", &[("7160", "1200"), ("2630", "-1200")]);
+        charge.source_id = Some(lease);
+        let mut payment = post("2026-12-31", "expense", &[("2630", "13200"), ("1010", "-13200")]);
+        payment.source_id = Some(rent);
+        let mut postings = vec![charge];
+        postings.extend(with_reversal(vec![payment]));
+        postings.push(post("2027-01-05", "bank", &[("2630", "13200"), ("1010", "-13200")]));
+        let dec = cash_flow(&c, &postings, &[(day("2026-12-01"), day("2026-12-31"))], &docs, false);
+        for key in ["operating_activities", "financing_activities", "net_change"] {
+            assert_eq!(amount(&dec, key, 0), d("0"), "{key}");
+        }
+        let jan = cash_flow(&c, &postings, &[(day("2027-01-01"), day("2027-01-31"))], &docs, true);
+        assert_eq!(amount(&jan, "operating_activities", 0), d("0"));
+        assert_eq!(amount(&jan, "interest_paid", 0), d("-1200"));
+        assert_eq!(amount(&jan, "2630", 0), d("-12000"));
+        assert_eq!(amount(&jan, "financing_activities", 0), d("-13200"));
     }
 
     /// The Corporate Tax return's profit or loss reads each posting line once, so its lines add up to the statement's

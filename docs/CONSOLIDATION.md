@@ -80,6 +80,8 @@ removed.
 - VAT, which is owed to or reclaimed from the FTA, not between members.
 - Cash and bank movements.
 - The group's cost of fixed assets and stock bought from another member without a linked receipt (below).
+- Depreciation, impairment and disposal of an asset bought from another member, whether or not its bill is matched
+  to the sale and also when it was bought before both were in the group. They are the asset's use, not the purchase.
 
 **Transfers of registered assets (accrual basis).** Eliminate the disposal result with the internal invoice.
 A unique capital bill between those members with the same document number and net equal to the asset proceeds

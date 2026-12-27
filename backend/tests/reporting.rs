@@ -94,6 +94,49 @@ async fn trading_pair() -> Option<(Browser, String, String, String, Value)> {
 }
 
 #[tokio::test]
+async fn unmatched_capital_bill() {
+    let Some((mut u, _, b, g, _)) = trading_pair().await else { return };
+    let bill = u
+        .ok(
+            "POST",
+            &format!("{b}/expenses"),
+            Some(json!({"date":"2025-12-31","supplier_name":"Falcon Trading LLC",
+        "supplier_trn":"100123456700003","supplier_country":"AE","document_number":"OTHER","description":"Machine",
+        "category":"office","currency":"AED","net_amount":"600000","vat_amount":"30000","treatment":"standard",
+        "recoverable_percent":"100","capitalize":true,"useful_life_months":60})),
+        )
+        .await;
+    let asset = format!("{b}/ledger/fixed-assets/{}", bill["id"].as_str().unwrap());
+    u.ok("PUT", &asset, Some(json!({"in_use_from":"2026-01-01"}))).await;
+    let client = u
+        .ok(
+            "POST",
+            &format!("{b}/customers"),
+            Some(json!({"kind":"business","name":"Oasis LLC","legal_name":"Oasis LLC",
+        "trn":"100999888700003","address":{"street":"Khalifa St","city":"Abu Dhabi","emirate":"AUH","country":"AE"}})),
+        )
+        .await;
+    let sale=u.ok("POST",&format!("{b}/invoices"),Some(json!({"kind":"invoice","customer_id":client["id"],
+        "issue_date":"2026-02-01","currency":"AED","payment_means":"30","lines":[{"asset_id":bill["id"],"description":"Machine",
+        "item_type":"G","hs_code":"870421","unit_code":"H87","quantity":"1","unit_price":"580000","tax_category":"S"}]}))).await;
+    let invoice = format!("{b}/invoices/{}", sale["id"].as_str().unwrap());
+    u.ok("POST", &format!("{invoice}/issue"), None).await;
+    u.ok("POST", &format!("{invoice}/payments"), Some(json!({"date":"2026-02-01","amount":"609000","method":"30"})))
+        .await;
+    // January depreciation 10,000. Sale for 580,000 against a carrying value of 590,000.
+    for (to, profit) in [("2026-01-31", "-10000.00"), ("2026-02-28", "-20000.00")] {
+        let r = u.ok("GET", &format!("{g}/report?kind=pl&from=2026-01-01&to={to}"), None).await;
+        assert_eq!(total(&r, "net_profit")["total"], profit, "{r}");
+        assert_eq!(r["mismatches"], json!([]));
+    }
+    let cash = u.ok("GET", &format!("{g}/report?kind=pl&basis=cash&from=2026-01-01&to=2026-02-28"), None).await;
+    assert_eq!(
+        total(&cash, "net_profit")["total"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::from(580000)
+    );
+}
+
+#[tokio::test]
 async fn group_supply_date() {
     let Some((mut u, a, b, g, client)) = trading_pair().await else { return };
     let invoice=u.ok("POST",&format!("{a}/invoices"),Some(json!({"kind":"invoice","customer_id":client,"issue_date":"2026-01-05","supply_date":"2025-12-28","currency":"AED","payment_means":"30",

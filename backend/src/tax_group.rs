@@ -3465,21 +3465,35 @@ impl<'a> OpenEnv<'a> {
             // two sides is insufficient when allocating a cap or excluding a bank.
             let internal: Vec<_> = self.postings[i]
                 .iter()
-                .filter(|x| {
-                    x.date >= p.start && x.date <= p.end && x.source_id.is_some_and(|id| ic[i].contains_key(&id))
-                })
+                .filter(|x| (p.start..=p.end).contains(&x.date) && sides[i].link(x).is_some())
                 .cloned()
                 .collect();
+            let codes = self.books[i].depreciation_codes();
             if !internal.is_empty() {
                 let pl = self.books[i].pl(&internal, p.start, p.end, Basis::Accrual);
                 let (expense, income) = corporate_tax::interest(&self.books[i], &pl, &m.profile.interest_accounts);
                 input.accrual.interest_expense -= expense;
                 input.accrual.interest_income -= income;
                 input.accrual.net_interest -= expense - income;
-                let codes = self.books[i].depreciation_codes();
                 input.accrual.depreciation -=
                     pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
             }
+            // The buyer depreciates the transfer price. EBITDA and tax tags follow
+            // the same change to group cost as profit, including in later years.
+            input.accrual.depreciation += group.adjustments[i]
+                .iter()
+                .filter(|x| (p.start..=p.end).contains(&x.date))
+                .flat_map(|x| &x.lines)
+                .filter(|l| codes.contains(&l.account))
+                .map(|l| l.debit - l.credit)
+                .sum::<Decimal>();
+            let tagged = |postings: &[Posting]| {
+                corporate_tax::add_backs(
+                    &self.books[i].tax_summary(postings, p.start, p.end, |_| true),
+                    &BTreeMap::new(),
+                )
+                .unrounded()
+            };
             if let Some(claim) = &mut input.rd {
                 claim.projects.retain(|x| self.rd_projects[i].contains(&x.project_id));
             }
@@ -3519,11 +3533,7 @@ impl<'a> OpenEnv<'a> {
                     - group.pl_adjustment(i, p.start, p.end, crate::ledger::AccountType::Income),
                 eliminated_costs: elim[i].1
                     + group.pl_adjustment(i, p.start, p.end, crate::ledger::AccountType::Expense),
-                eliminated_add_backs: corporate_tax::add_backs(
-                    &self.books[i].tax_summary(&self.postings[i], p.start, p.end, |id| ic[i].contains_key(id)),
-                    &BTreeMap::new(),
-                )
-                .unrounded(),
+                eliminated_add_backs: tagged(&internal) - tagged(&group.adjustments[i]),
                 foreign_tax: input.foreign_tax,
                 pre_grouping,
                 pre_grouping_continuity,

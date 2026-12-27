@@ -3549,6 +3549,11 @@ async fn capital_at_close() {
         assert_eq!((reserve["amount"].as_str(), reserve["remaining"].as_str()), (Some("50.00"), Some(left)));
         assert_eq!((reserve["half_capital"].as_str(), reserve["ok"].as_bool()), (Some("500.00"), Some(left == "0.00")));
     }
+    // Distribute the 1,500 of prior profit left after the 500 moved to the reserve.
+    journal(&mut b, "2026-01-01", "3200", "1010", "1500").await;
+    assert!(check(at(&mut b, "2026-01-31").await, "loss_llc").is_none());
+    journal(&mut b, "2026-02-01", "6950", "1010", "600").await;
+    assert_eq!(check(at(&mut b, "2026-02-28").await, "loss_llc").unwrap()["amount"], "600.00");
 }
 
 /// Goods that leave in December on an invoice of January move stock in December.
