@@ -12849,4 +12849,5 @@ export const es: Record<string, string> = {
   "chk.ct_tp_evidence_missing": "Confirme los justificantes de las reducciones por precios de transferencia. La declaración incluye la deducción.",
   "ig.until_title": "Acceso de {name}",
   "ig.until_saved": "Fecha de finalización guardada",
+  "bank.booked_on": "El banco la contabilizó el {date}. Restablezca la línea para pasarla a ese día.",
 };
