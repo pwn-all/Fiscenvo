@@ -137,7 +137,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      weekend due date to the next business day; check UAE public holidays yourself.
 2. **Who is taxable.** Natural persons are taxable only when business turnover exceeds AED 1m in a
    January–December calendar year starting in 2024 or later (Cabinet Decision 49/2023, CTGRNP1 §3.3.2). Confirm business turnover for approval. An open earlier year without turnover neither creates nor consumes
-   losses. If that would change relief, enter its turnover before approval (`ct_prior_turnover_missing`).
+   losses or R&D credits. Its revenue and accounting basis still inform the provisional computation. Confirm turnover
+   before approval for years affecting losses, credits, the revenue ceiling or a change of basis (`ct_prior_turnover_missing`).
    An Exempt Person owes nothing from its exemption's
    effective date ([Exempt Persons](#exempt-persons)).
 3. **Basis.**
@@ -227,6 +228,12 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      a disclosure gives back what the period used with its own dates (`corporate_tax::brought_in`), for the
      continuity test of later periods. Results kept before December 2026 do not have it: what they used comes back
      dated from the start of Corporate Tax, the strictest test.
+   - Losses from before a company's first Tax Period are never relieved (Arts. 37(3)(a)-(b), 69): the profile refuses
+     them, and a return leaves out one that an earlier approval still carries or that comes out of a Tax Group. A
+     pre-grouping balance is dated the day before the member joined, so one declared for a member that joined on the
+     first day of its first Tax Period is left out of its own later returns (Art. 42(5)). The check
+     `ct_opening_loss_invalid` (warning) names the dates. The group's return uses the balance as declared: declare
+     only Tax Losses of the member's own Tax Periods.
    - A later return's own disclosure starts from the losses it carries in now, when a submitted disclosure of an
      earlier return changed them: that disclosure's result passed through the returns approved or filed between
      (`filings::ct_carried_in`). The check `ct_filed_return_losses_changed` still names such a return. In the test,
@@ -556,7 +563,8 @@ A line is exempt when the applicable conditions hold:
 | At most 50% of assets would fail to qualify (Related Parties only from 2025) | Art. 23(2)(d), MD302 Arts. 9–10 |
 
 Otherwise it stays taxable and the return says which condition failed (`ct.participations.lines[].reason`, check
-`ct_participation_not_exempt`). Registered UAE dividends go to line 8 (`exempt_income`).
+`ct_participation_not_exempt`). Registered UAE dividends go to line 8 (`exempt_income`). Enter a reversal as a negative dividend.
+The reversal increases taxable income in both company and Tax Group returns.
 Other exempt gains less exempt losses go to line 9 (`ct_result.participation_exempt`).
 In both cases what earning exempt income cost is added back with `exempt_income_costs`. A holding
 meant for 12 months but disposed of earlier raises `ct_participation_clawback` (Art. 23(10): the income it exempted is
@@ -661,7 +669,11 @@ An error of an earlier Tax Period whose tax impact is AED 10,000 or less is corr
 Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended, Art. 10(1)(b); FTA guide CTGTXR1 §9.5,
 fields 9.5.1-9.5.4). The return's **errors of earlier Tax Periods** (`ct_errors` on `PUT /filings/ct/:start`) are rows
 `{ period, increase, revenue?, description }`: the first day of an earlier Tax Period, the increase in Taxable Income and what
-was wrong. Their total is added back (`add_backs.prior_period_errors`) and the return shows each period with its
+was wrong. Enter the underlying error once. When corrected revenue removes relief, field 9.5.3
+includes the earlier period's entire positive corrected income before loss relief. Apply losses once
+in the receiving return. While relief stays, that period's Taxable Income stays nil and nothing is added. For example, 425,000 of profit plus an omitted sale of 60,000 takes revenue
+from 2,950,000 to 3,010,000. The impact is 9,900 and the adjustment is 485,000.
+The total adjustment is added back (`add_backs.prior_period_errors`) and the return shows each period with its
 `tax_impact`: the change in that period's Payable Tax (Art. 10(1)), its filed result taxed again with the increase as a
 voluntary disclosure works it out, 9% on what it moves above the zero-rate band, less the foreign tax and R&D credits
 it had left, which absorb the extra tax first (the R&D credits that reach it now when a disclosure of an earlier
@@ -672,8 +684,9 @@ lack because of the error: what an earlier disclosure already left them short of
 `an_error_is_charged_only_the_rd_shortfall_it_adds`: 2028 already 15,000 short, an error of 10,000 in 2027 costs
 nothing, one of 500,000 costs 11,250). For a period filed elsewhere the estimate is 9% of the whole increase.
 
-Enter the gross revenue increase separately, including zero for unchanged revenue. For a period with Small
-Business Relief this is required for approval. Until then `tax_impact` is null. The disclosure computation
+Enter the gross revenue increase separately, including zero for unchanged revenue. Approval requires the amount if the earlier
+year had Small Business Relief, this return elects it or a later period can still elect it. If the earlier
+year had relief, `tax_impact` stays null until the revenue change is known. The disclosure computation
 retests relief on the corrected revenue, which also counts towards the threshold in subsequent periods.
 Above AED 10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
 disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxed on 1,000,000: +100,000 has an

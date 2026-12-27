@@ -2540,8 +2540,7 @@ pub fn compute(
         .iter()
         .map(|m| {
             let f = &m.figures;
-            let (exempt, deductions) =
-                (round2(f.exempt_income.max(Decimal::ZERO)), round2(f.other_deductions.max(Decimal::ZERO)));
+            let (exempt, deductions) = (round2(f.exempt_income), round2(f.other_deductions.max(Decimal::ZERO)));
             // Participations, the realisation basis and downward transfer pricing go with the member's income.
             let others = round2(f.participation) + round2(f.unrealised) + round2(f.tp_downward.max(Decimal::ZERO));
             let standalone = round2(f.accounting_income) + f.add_backs.total() - exempt - deductions - others;
@@ -5656,6 +5655,27 @@ mod tests {
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("50.01"), d("300100.01")));
         assert_eq!(lines[1].contribution, d("300150.02"));
         assert_eq!(r.income_before_losses, d("900050.01"));
+    }
+
+    #[test]
+    fn group_dividend_reversal() {
+        let mut sub = member("400000", "450000", "0", "0", "0");
+        sub.figures.exempt_income = d("-50000");
+        let ms = [member("600000", "600000", "0", "0", "0"), sub];
+        let (r, lines) = compute(
+            date!(2026 - 01 - 01),
+            date!(2026 - 12 - 31),
+            false,
+            &ms,
+            vec![],
+            vec![],
+            true,
+            vec![],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(lines[1].attributable_income, Some(d("450000")));
+        assert_eq!((r.exempt_income, r.taxable_income, r.tax), (d("-50000"), d("1050000"), d("60750")));
     }
 
     /// MD 301/2024 Art. 7 and the FTA's example 36 (CTGTGR1 §10.2.1): pre-grouping losses reach only
