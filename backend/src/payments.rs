@@ -125,6 +125,9 @@ pub struct OnlineRefund {
     /// AED per unit on the day the money was paid back, when a quote was available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
+    /// The day whose rate the provider did not give (`fx::fill_missing` looks again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_missing: Option<String>,
     /// The payment refunded (on this invoice), its provider and the provider's reference of it.
     pub payment_id: Uuid,
     pub provider: String,
@@ -140,6 +143,14 @@ pub struct OnlineRefund {
     pub recorded: Option<Uuid>,
     /// Closed by an owner or admin who checked the provider's dashboard: their note.
     pub note: Option<String>,
+    /// When the provider said that this refund, confirmed and booked before, failed after all (a closed card): the money
+    /// is back in the provider's balance and the customer was not paid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_at: Option<String>,
+    /// The returned refund this entry takes back (`reverse_refund`): the same with a negative amount, booked on its own
+    /// day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverses: Option<Uuid>,
     /// The provider's clearing account it was paid back from, set when it was booked (B062); else 1010.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -184,6 +195,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/payment-link", post(create_link).delete(remove_link))
         .route("/api/companies/{cid}/invoices/{id}/refunds", post(refund))
         .route("/api/companies/{cid}/invoices/{id}/refunds/{refund}/resolve", post(resolve_refund))
+        .route("/api/companies/{cid}/invoices/{id}/refunds/{refund}/reverse", post(reverse_refund))
         .route("/api/companies/{cid}/payments/sync", post(sync_all))
         .route("/api/companies/{cid}/payments/balance-sync", post(balance_sync))
 }
@@ -326,13 +338,16 @@ async fn stripe(
     let res = req.send().await.map_err(|e| stripe_error(format!("Stripe unreachable: {e}")))?;
     let status = res.status();
     let v: Value = res.json().await.map_err(|e| stripe_error(format!("Stripe sent invalid JSON: {e}")))?;
+    if status.is_success() && !v.is_object() {
+        return Err(stripe_error("Stripe sent no answer"));
+    }
     if !status.is_success() {
         let message = v["error"]["message"].as_str().unwrap_or("Stripe request failed").to_string();
         // Unknown to this key (another Stripe account or mode since): asking again never helps. A 400 or
         // 402 is Stripe refusing the request: nothing was made.
         let code = match (v["error"]["code"] == "resource_missing", status.as_u16()) {
             (true, _) => "payment_not_found",
-            (_, 400 | 402) => "payment_refused",
+            (_, 400 | 402) if v["error"].is_object() => "payment_refused",
             _ => "payment_error",
         };
         return Err(AppError::new(StatusCode::FAILED_DEPENDENCY, code, message));
@@ -886,11 +901,11 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                 }
             }
         }
-        let rate = if let Some(d) = crate::validate::parse_date(&date) {
+        let (rate, rate_missing) = if let Some(d) = crate::validate::parse_date(&date) {
             date = crate::filings::first_open_day(&locked, d).to_string();
-            crate::fx::settlement_rate(st, ctx, &s.doc.input.currency, d).await
+            crate::fx::payment_rate(st, ctx, &s.doc.input.currency, d).await
         } else {
-            None
+            (None, None)
         };
         let id = Uuid::now_v7();
         let account = clearing.as_ref().and_then(|c| c.code(&provider, &date));
@@ -906,6 +921,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             applied_with: None,
             account,
             rate,
+            rate_missing,
             deposit: None,
             cheque: None,
             reverse_settlement: false,
@@ -1099,7 +1115,7 @@ async fn sync_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                 0
             });
         }
-        if s.doc.online_refunds.iter().any(|r| r.status == "pending") {
+        if s.doc.online_refunds.iter().any(asked_again) {
             if let Err(e) = sync_refunds(&st, &ctx, s.id).await {
                 tracing::warn!("refund check failed for invoice {}: {e:?}", s.id);
             }
@@ -1254,6 +1270,77 @@ async fn resolve_refund(
     let ids = json!({ "credit_note_id": cn, "invoice_id": inv, "refund_id": rid, "outcome": outcome });
     ctx.audit(&st.db, "payments.refund_resolved", ids).await;
     refund_json(&st, &ctx, id, inv, cn).await
+}
+
+/// `POST …/invoices/:id/refunds/:refund/reverse`: an owner or admin takes a refund the provider returned
+/// (`returned_at`) back out of the books, on today's date (the first open day): the money is in the provider's balance
+/// again and the customer's credit is open, to be refunded another way. Never done by itself: only a person knows
+/// whether the customer was paid meanwhile. Asking twice changes nothing.
+async fn reverse_refund(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, rid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    crate::integrations::require_full_scope(&ctx.auth)?;
+    let doc = invoices::load(&st, &ctx, id).await?;
+    let (inv_id, cn_id) = refund_target(&doc).ok_or_else(AppError::not_found)?;
+    let work = async {
+        let mut inv = invoices::load(&st, &ctx, inv_id).await?;
+        let refunds = &inv.doc.online_refunds;
+        let r = refunds.iter().find(|r| r.id == rid && r.credit_note_id == cn_id).ok_or_else(AppError::not_found)?;
+        if refunds.iter().any(|x| x.reverses == Some(rid)) {
+            return Ok(());
+        }
+        if r.returned_at.is_none() || r.status != "refunded" {
+            return Err(AppError::conflict("not_returned", "The payment provider did not return this refund"));
+        }
+        let date = confirmed_on(&st, &ctx, invoices::today()).await?;
+        let mut back = OnlineRefund {
+            id: Uuid::now_v7(),
+            amount: -r.amount,
+            date: cn_id.is_none().then(|| date.clone()),
+            created_at: rfc3339(OffsetDateTime::now_utc()),
+            reverses: Some(rid),
+            returned_at: None,
+            recorded: None,
+            note: None,
+            ..r.clone()
+        };
+        let recorded = r.recorded;
+        match cn_id {
+            Some(c) => {
+                let mut cn = invoices::load(&st, &ctx, c).await?;
+                // At the rate it was booked with: taking it back leaves no exchange difference.
+                let paid = cn.doc.payments.iter().find(|p| Some(p.id) == recorded).cloned();
+                let paid = paid.ok_or_else(|| AppError::conflict("conflict", "The refund is no longer recorded"))?;
+                let pid = Uuid::now_v7();
+                cn.doc.payments.push(Payment {
+                    id: pid,
+                    date,
+                    amount: -paid.amount,
+                    reverse_settlement: true,
+                    voucher: None,
+                    voucher_balance: None,
+                    ..paid
+                });
+                back.recorded = Some(pid);
+                inv.doc.online_refunds.push(back);
+                invoices::save_all(&st, &ctx, &mut [&mut inv, &mut cn]).await?;
+            }
+            None => {
+                inv.doc.online_refunds.push(back);
+                invoices::save(&st, &ctx, &mut inv).await?;
+            }
+        }
+        let ids = json!({ "credit_note_id": cn_id, "invoice_id": inv_id, "refund_id": rid });
+        ctx.audit(&st.db, "payments.refund_reversed", ids).await;
+        Ok(())
+    };
+    crate::with_lease(&st.db, &format!("refund:{inv_id}"), work)
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "A refund of this invoice is being made; try again"))??;
+    refund_json(&st, &ctx, id, inv_id, cn_id).await
 }
 
 async fn start_refund(
@@ -1485,12 +1572,15 @@ async fn store_refund(
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
             return Ok(());
         };
-        let rate = if r.status == "refunded" {
-            crate::fx::settlement_rate(st, ctx, &inv.doc.input.currency, settlement).await
+        let (rate, rate_missing) = if r.status == "refunded" {
+            crate::fx::payment_rate(st, ctx, &inv.doc.input.currency, settlement).await
         } else {
-            None
+            (None, None)
         };
-        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), rate, ..r.clone() };
+        // Missing where it posts: on the credit note's payment, else on the refund itself.
+        let on_refund = rate_missing.clone().filter(|_| r.credit_note_id.is_none());
+        inv.doc.online_refunds[i] =
+            OnlineRefund { account: account.clone(), rate, rate_missing: on_refund, ..r.clone() };
         let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
         let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
@@ -1507,6 +1597,7 @@ async fn store_refund(
                 applied_with: None,
                 account: account.clone(),
                 rate,
+                rate_missing,
                 deposit: None,
                 cheque: None,
                 payout: None,
@@ -1741,19 +1832,79 @@ async fn balance_sync(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     Ok(Json(sync_balance(&st, &ctx, true).await?))
 }
 
-/// Asks the providers again about the invoice's pending refunds (each at most once a minute) and stores
-/// their answers, except while the company's automatic work is paused. Returns the invoice's refunds as stored now,
-/// and whether any changed.
+/// A confirmed refund of Stripe's is asked about this long after it was made: a bank may send one back for some 30 days.
+const RETURN_WINDOW: time::Duration = time::Duration::days(45);
+
+/// Whether the provider still has something to say about a refund: a pending one, or one confirmed lately.
+pub(crate) fn asked_again(r: &OnlineRefund) -> bool {
+    let made = || OffsetDateTime::parse(&r.created_at, &time::format_description::well_known::Rfc3339);
+    match r.status.as_str() {
+        "pending" => true,
+        "refunded" => {
+            r.provider == "stripe"
+                && r.returned_at.is_none()
+                && r.reverses.is_none()
+                && r.reference.is_some()
+                && made().is_ok_and(|at| OffsetDateTime::now_utc() - at < RETURN_WINDOW)
+        }
+        _ => false,
+    }
+}
+
+/// Notes on a confirmed refund that its provider returned the money, and tells the owners and admins. The books stay:
+/// `reverse_refund` is theirs to decide.
+async fn mark_returned(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    inv_id: Uuid,
+    id: Uuid,
+    message: Option<String>,
+) -> AppResult<()> {
+    for _ in 0..3 {
+        let mut inv = invoices::load(st, ctx, inv_id).await?;
+        let Some(r) = inv.doc.online_refunds.iter_mut().find(|r| r.id == id && r.returned_at.is_none()) else {
+            return Ok(());
+        };
+        (r.returned_at, r.message) = (Some(rfc3339(OffsetDateTime::now_utc())), message.clone());
+        let ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": id });
+        match invoices::save(st, ctx, &mut inv).await {
+            Err(AppError::Api { code: "invoice_changed", .. }) => continue,
+            saved => saved?,
+        }
+        ctx.audit(&st.db, "payments.refund_returned", ids).await;
+        return Ok(());
+    }
+    Err(invoices::changed())
+}
+
+/// Asks the providers again about the invoice's pending refunds (each at most once a minute) and those confirmed
+/// lately (once a day: `asked_again`), and stores their answers, except while the company's automatic work is paused.
+/// Returns the invoice's refunds as stored now, and whether any changed.
 pub async fn sync_refunds(st: &AppState, ctx: &CompanyCtx, inv_id: Uuid) -> AppResult<(Vec<OnlineRefund>, bool)> {
     let before = invoices::load(st, ctx, inv_id).await?.doc.online_refunds;
-    if !before.iter().any(|r| r.status == "pending") || crate::registry::paused(&st.db, ctx.id).await? {
+    if !before.iter().any(asked_again) || crate::registry::paused(&st.db, ctx.id).await? {
         return Ok((before, false));
     }
     let sync = async {
         // An admin may have closed a refund between the first read and taking the lease.
         let inv = invoices::load(st, ctx, inv_id).await?;
         let mut refunds = inv.doc.online_refunds;
-        for r in refunds.iter_mut().filter(|r| r.status == "pending") {
+        for r in refunds.iter_mut().filter(|r| asked_again(r)) {
+            if r.status == "refunded" {
+                if st.guard.hit(&format!("refund-recheck:{}", r.id), 1, 86_400).await.is_err() {
+                    continue;
+                }
+                let mut said = r.clone();
+                match ask_refund(st, ctx, &inv.doc.input.currency, None, &mut said, true).await {
+                    Ok(_) if said.status == "failed" => {
+                        mark_returned(st, ctx, inv_id, r.id, said.message).await?;
+                        r.returned_at = Some(String::new()); // read again below
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("payments: refund {} of invoice {inv_id} not checked: {e:?}", r.id),
+                }
+                continue;
+            }
             if st.guard.hit(&format!("refund-check:{}", r.id), 1, 60).await.is_err() {
                 continue;
             }

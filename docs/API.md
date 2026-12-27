@@ -753,6 +753,8 @@ type Line = {
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
                  online?: boolean;          // recorded from a Stripe payment link
+                 rate?: string;             // AED per unit on its day, when it differs from the document's rate
+                 rate_missing?: string;     // the day whose rate could not be had yet; filled in later (FX-RATES.md)
                  applied_with?: string };   // credit applied between an invoice and a credit note: the other document's id
 // On an invoice, entries are money received, or credit applied from a credit note.
 // On a credit note, entries are refunds paid back to the customer, or credit applied to an invoice;
@@ -1179,7 +1181,8 @@ type Quote = {
 ```
 
 Errors: `422 fx_currency_unsupported`, `404 fx_not_published` (nothing in the week up to the date), `502
-fx_unavailable`, `409 fx_key_missing`, `422 fx_key_rejected`, `422 fx_provider_refused` (the provider's
+fx_unavailable` (the provider did not answer for the day: type the rate it published; a VAT rate is never taken from
+an earlier day instead), `409 fx_key_missing`, `422 fx_key_rejected`, `422 fx_provider_refused` (the provider's
 reason in `message`), `429 rate_limited` (120 provider calls an hour per company), `403 residency_blocked`.
 Invoices and expenses carry `fx_source: {provider, date}` when their rate is exactly a Central Bank
 publication of the week up to their date of supply (set by the server on save); projects in another
@@ -1428,8 +1431,8 @@ sealed to the old key pair, a reset **does not restore data access**: every memb
 instead use `/recover` with the recovery key. TOTP and passkeys are switched off by a reset, and the
 new session is restricted until a new second factor is enrolled.
 
-Invitations: `POST /api/companies/:cid/invitations` also returns `emailed: boolean` (the link is
-emailed to the invitee when SMTP is configured; it is still returned for copying). At most 200 a day per company
+Invitations: `POST /api/companies/:cid/invitations` also returns `emailed: boolean` (`true`: the letter with the link is
+queued for the invitee, which needs SMTP; it is not a receipt, and the link is still returned for copying). At most 200 a day per company
 (`429 rate_limited`); a mailbox that got 10 letters that day from any companies gets none (`emailed: false`).
 
 ## Expenses (purchases, input VAT)
@@ -2530,7 +2533,10 @@ type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null 
   payment_reference: string; amount: string; status: "pending" | "refunded" | "failed";
   reference: string | null /* the provider's */; message: string | null; created_at: string;
   recorded: string | null /* the refund entry on the credit note */;
-  note?: string | null /* closed by an owner or admin: their note */ };
+  note?: string | null /* closed by an owner or admin: their note */;
+  returned_at?: string /* confirmed before, then reported as failed: the money is back in the provider's balance */;
+  reverses?: string /* the returned refund this entry takes back, with a negative amount */;
+  rate_missing?: string /* as on a payment */ };
 // Payment gains: online?: boolean   (method "54" = card; reference = Stripe payment intent id; dated when it was
 //                                   paid, or on the first open day after a closed period it was paid in)
 //               account?: string   (the ledger code of the bank account a bank reconciliation recorded it from)
@@ -2546,6 +2552,7 @@ type OnlineRefund = { id: string /* refund_id */; credit_note_id: string | null 
 | POST | `/api/companies/:cid/payments/balance-sync` | – | accountant; bank, sales and purchases areas: reads Stripe's balance transactions into the Stripe clearing account (docs/BANK.md "Payment providers"): `{ imported, duplicates, skipped, fees, disputes, balance, matched }`, or `{ skipped: "not_configured" }` without Stripe or a Stripe clearing account. `fees` counts new purchases, excluding matches restored after reset. An earlier opening date triggers a replay from that date. Needs the restricted key's *Balance transactions: read* |
 | POST | `/api/companies/:cid/invoices/:id/refunds` | `{ payment_id, amount, refund_id? }` on an issued credit note, or on an overpaid invoice | On a credit note (`Invoice` with its `online_refunds`): refunds `amount` of the online payment `payment_id` of the invoice it corrects through the provider that took it. On an issued invoice: refunds what was paid beyond its total (`overpaid`) to one of its online payments, **without a credit note** (no sales or VAT change; ledger: Dr receivables / Cr bank on the day it is confirmed). Accountant+, API tokens need the `full` scope. `422 payment_id: invalid` (not an online payment of that invoice), `422 amount: out_of_range` (not above zero or more than two decimals), `422 refund_exceeds` (more than that payment took less its other refunds, or than the credit left — on the credit note, or overpaid — less pending refunds; the message names the most that can still be refunded), `422 refund_id: invalid` (another document's); `409 conflict` (not an issued invoice or a credit note for one), `409 currency_mismatch` (the credit note and the invoice in different currencies), `409 busy` (another refund of the invoice is being made), `409 refund_unavailable` (the plugin lacks `payments.refund`, or a Stripe payment without a payment intent), `409 payments_not_configured`. `refund_id` (a UUID, new by default) makes it idempotent: the same again refunds nothing more and asks about a pending one. |
 | POST | `/api/companies/:cid/invoices/:id/refunds/:refund/resolve` | `{ outcome: "refunded" \| "not_refunded", reference?, date?, note }` | The credit note (as above). Closes a refund that stayed `pending` for a day, after checking the provider's dashboard: `refunded` records it like a confirmed refund with the provider's `reference` (1–200 characters) and `date` (from the day it was asked for to today, after any import cut-over); `not_refunded` fails it, freeing the credit it held. `note` (1–500 characters, kept encrypted with the refund) is required. Owner or admin; API tokens need the `full` scope. `409 too_early` (asked for less than a day ago), `409 period_locked` (`date` in a VAT period already filed), `409 not_pending`, `409 busy`, `404` (not this credit note's refund); `422 outcome \| reference \| date \| note`. Either way the refund id is spent: it is never asked about again. Audit `payments.refund_resolved` with the ids and the outcome. |
+| POST | `/api/companies/:cid/invoices/:id/refunds/:refund/reverse` | – | The credit note or invoice (as above). Takes a refund the provider sent back (`returned_at`) out of the books: a second entry with the negative amount, at the rate it was booked with, dated today or on the first open day; the customer's credit is open again and can be refunded once more. Asking twice changes nothing. Owner or admin; API tokens need the `full` scope. `409 not_returned`, `409 busy`, `404`. Audit `payments.refund_reversed` |
 | GET | `/api/pay/:install/:invoice/:token` | public | An on-demand provider's pay page (`install`: a plugin's install, or the company for Stripe): `{ seller, number, currency, total, due, provider }` (`provider`: the plugin's name, or `Stripe`), after checking (and capturing) what the customer paid. `404 not_found` for any link that is not the invoice's active on-demand link, or when the plugin (or Stripe) lost its grant |
 | POST | `/api/pay/:install/:invoice/:token` | public, `{ lang?: "en" \| "ar" }` | `{ url }`: the provider's payment page for the amount due now (computed here, never taken from the request). `409 nothing_due`; `409 busy` while another click on the same invoice is being handled; `424 payment_error` while an earlier session cannot be checked or a partial capture is unresolved; `502 provider_failed` |
 
@@ -2567,7 +2574,10 @@ covering today was already filed, the day after the filed periods: the refund ha
 and a filed period keeps its payments) in the same write; a pending
 one is asked again when the credit note, its invoice or the list is opened (at most once a minute per
 refund), and `failed` (Stripe `failed`/`canceled`, or Stripe refusing the request: `424 payment_refused`
-inside) records nothing. While a refund is pending its amount stays held: recording a refund or applying
+inside) records nothing. A card refund Stripe confirmed can still come back (a closed card): for 45 days it is asked about
+once a day on the same visits, and a `failed` marks the refund `returned_at`, is audited as `payments.refund_returned` and
+emailed to the owners and admins. The books stay as they are until one of them reverses the recorded refund (below
+`resolve`), because only a person knows whether the customer was paid another way. While a refund is pending its amount stays held: recording a refund or applying
 credit on the credit note cannot use it. Audit: `payments.refund_started`, `payments.refund_recorded`,
 `payments.refund_failed` (identifiers only). Stripe errors are `424 payment_error`, or `424
 payment_refused` when Stripe refused the request (a 400 or 402: nothing was made).

@@ -1039,9 +1039,9 @@ The three optional fields tell the delivery to the buyer and the reporting to th
 leaves them out still works, and its documents show both as not stated.
 
 - `2xx` with a JSON object carrying `id` → state from `status` (`delivered` is shown as accepted).
-- `4xx` on a submit → the document is marked *rejected* and `message` is shown to the user, except `401`,
-  `403`, `408` and `429`: a refused key, a timeout or a rate limit says nothing about the document, which is
-  queued as below.
+- `4xx` with a JSON object on a submit → the document is marked *rejected* and `message` is shown to the user, except
+  `401`, `403`, `408` and `429`: a refused key, a timeout or a rate limit says nothing about the document, which is
+  queued as below. So is a `4xx` without a JSON object: a gateway's own page while the bridge is away.
 - On a status check only a `2xx` with one of the statuses above is an answer: a `4xx` there (a wrong route, a
   reference the bridge no longer keeps) or an answer without a status is an error (`424`) and the stored state
   stays, so an accepted document is never refused, nor made submitted again, by a status check.
@@ -1211,6 +1211,10 @@ being accepted, delivered or reported) is corrected under its number (**Correct 
 `POST …/einvoice/correct`, accountant+), once the provider is done with it: a *failed* transmission whose other
 track is still pending may yet reach the buyer or the FTA, and Flick keeps the document and its number until
 both tracks have ended, so it waits for that (`409 not_correctable`), and is not sent again as it is either.
+When an earlier hand-over went unanswered and the refusal names no document of the provider's, the provider may hold this
+version after all: correcting hands the same version over once more first, and goes on only if it is refused again. If
+the provider takes or already holds it, its answer is recorded and nothing is corrected (`409 not_correctable`: credit
+and re-issue instead); if it does not answer, the document is queued (`424 asp_error`).
 The seller's (a VAT group member's with the group's TRN, as on issue), buyer's and principal's details are taken
 again from their records (fix the customer's TIN or address there first), and so are a self-billed invoice's
 supplier account (its supplier profile's IBAN, for a credit transfer), an invoice's payee account (the customer's

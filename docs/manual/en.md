@@ -1064,10 +1064,16 @@ charge date with the provider before recording the advance.
 Accountants, admins and owners can remove a recorded payment. The removal is recorded in the audit log as
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
 automatically when the provider reports them paid. Foreign card payments and refunds use the company's
-exchange rate provider for the day the money moved, falling back to the document rate if unavailable. Checking a pending refund cannot send it again.
+exchange rate provider for the day the money moved. If the rates cannot be reached at that moment, the payment is still
+recorded and says that its rate is missing; it is filled in, with the exchange difference, once they answer. Checking a
+pending refund cannot send it again.
 If a day passes without an answer, an owner or admin can check the provider's dashboard and record the
 outcome with a note. Replacing a plugin link can leave the old one payable at the provider. Cancel it
 there too. The app keeps checking it for late payments until the provider confirms a final status.
+
+A confirmed card refund can still come back later, for example when the customer's card was closed. The owners and
+admins get an email, and the credit note (or the overpaid invoice) shows **Refund returned by the payment provider**.
+Make sure the customer was not paid another way, press **Reverse the recorded refund**, then pay the customer.
 
 **Prepare bank response** uses the last settlement on the invoice. Choose a particular payment to
 explain that one instead. Check the balance and reference before sending the letter. It identifies
@@ -1178,6 +1184,8 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   the Central Bank's rate for the document's date (the supply date, else the issue date) and shows where it
   is from, for example "CBUAE, 11 Dec 2026". On a weekend, a public holiday or before the day's rates are
   published (around 18:00), it takes the latest earlier publication and says so.
+- If the Central Bank's site does not answer, the field stays empty rather than take an older day's rate. Try again a
+  few minutes later, or look the rate of that date up on the bank's site and type it: the invoice can be issued with it.
 - You can type another rate, for example the rate Customs applied to imported goods. The field then shows
   the Central Bank's rate with a **Use** button and a reminder that VAT needs the Central Bank's rate.
 - An issued invoice shows the rate and, when it is the Central Bank's, its publication date. The invoice and

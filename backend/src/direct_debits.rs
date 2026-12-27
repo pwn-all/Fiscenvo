@@ -2003,6 +2003,7 @@ mod tests {
             reverse_settlement: false,
             voucher: None,
             voucher_balance: None,
+            rate_missing: None,
         };
         let mut other = instalment("paid");
         (other.key, other.reference) = ("b".repeat(32), Some("COL-7".into()));

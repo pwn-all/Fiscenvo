@@ -147,11 +147,11 @@ async fn token(st: &AppState, c: &Creds) -> AppResult<String> {
         .send()
         .await
         .map_err(|_| unavailable())?;
-    let code = res.status();
+    let (code, page) = (res.status(), crate::web_page(&res));
     let body = crate::json_capped(res, 64 * 1024).await;
     match body["access_token"].as_str().filter(|t| code.is_success() && !t.is_empty() && t.len() < 4096) {
         Some(t) => Ok(t.to_string()),
-        None if code == StatusCode::UNAUTHORIZED || code == StatusCode::BAD_REQUEST => Err(AppError::conflict(
+        None if [400, 401].contains(&code.as_u16()) && !page => Err(AppError::conflict(
             "uaepass_refused",
             "UAE PASS refused the client id or secret (Settings → Compliance)",
         )),
@@ -211,7 +211,7 @@ pub(crate) async fn start(st: &AppState, ctx: &CompanyCtx, link: Uuid, pdf: &[u8
         .send()
         .await
         .map_err(|_| unavailable())?;
-    let code = res.status();
+    let (code, page) = (res.status(), crate::web_page(&res));
     let v = crate::json_capped(res, 256 * 1024).await;
     let id = v["id"].as_str().filter(|i| {
         !i.is_empty() && i.len() <= 100 && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -222,7 +222,7 @@ pub(crate) async fn start(st: &AppState, ctx: &CompanyCtx, link: Uuid, pdf: &[u8
         (true, Some(id), Some(sign), Some(doc)) => {
             Ok((Process { id: id.to_string(), document_url: doc.to_string() }, sign.to_string()))
         }
-        _ if code.is_client_error() => {
+        _ if code.is_client_error() && !page => {
             Err(AppError::conflict("uaepass_refused", format!("UAE PASS refused the document (HTTP {code})")))
         }
         _ => Err(unavailable()),
@@ -251,6 +251,8 @@ pub(crate) async fn fetch_signed(st: &AppState, ctx: &CompanyCtx, p: &Process) -
         .await
         .map_err(|_| unavailable())?;
     match res.status() {
+        // A gateway's page, whatever its status, is not UAE PASS saying the document is gone, nor the document.
+        _ if crate::web_page(&res) => return Err(unavailable()),
         StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
         c if !c.is_success() => return Err(unavailable()),
         _ => {}

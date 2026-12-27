@@ -725,6 +725,9 @@ async fn http(h: &Host, granted: &[String], arg: Value) -> AppResult<Value> {
         None => url.to_string(),
     };
     let mut builder = client(pinned.is_some()).request(method, &target).timeout(HTTP_TIMEOUT.min(h.left()));
+    let json = req.headers.iter().any(|(k, v)| {
+        ["accept", "content-type"].contains(&k.to_ascii_lowercase().as_str()) && v.to_ascii_lowercase().contains("json")
+    });
     for (k, v) in &req.headers {
         let k = k.to_ascii_lowercase();
         if !["host", "content-length", "connection", "transfer-encoding", "upgrade"].contains(&k.as_str()) {
@@ -744,6 +747,10 @@ async fn http(h: &Host, granted: &[String], arg: Value) -> AppResult<Value> {
         };
         AppError::new(StatusCode::BAD_GATEWAY, "http_failed", kind)
     })?;
+    // A gateway's page in place of a JSON service is no answer: a payment plugin would read its 4xx as a refusal.
+    if json && crate::web_page(&res) {
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "http_failed", "web_page"));
+    }
     let status = res.status().as_u16();
     let headers: Map<String, Value> = res
         .headers()

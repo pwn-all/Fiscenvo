@@ -32,8 +32,9 @@ export const en = {
 	'fx.pos_filled': 'Central Bank of the UAE rates of {date} filled in. Save to use them.',
 	'onb.fx.title': 'Exchange rates',
 	'onb.fx.hint': 'Daily rates for amounts in other currencies: the Central Bank of the UAE’s by default.',
-	'err.fx_unavailable': 'The rates provider did not answer. Try again later or type the rate.',
+	'err.fx_unavailable': 'The rates provider did not answer. Try again in a few minutes, or type the rate it published for that date.',
 	'err.fx_not_published': 'No rate was published in the week up to that date. Type the rate.',
+	'pay.rate_missing': 'exchange rate of {date} still missing, filled in once the source answers',
 	'err.fx_currency_unsupported': 'The rates provider publishes no rate for this currency. Type the rate.',
 	'err.fx_key_missing': 'The rates provider needs an API key: Settings → Services → Exchange rates.',
 	'err.fx_key_rejected': 'The rates provider did not accept the API key.'
@@ -71,8 +72,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'fx.pos_filled': 'تم ملء أسعار البنك المركزي الإماراتي لـ {date}. احفظها لاستخدامها.',
 	'onb.fx.title': 'أسعار الصرف',
 	'onb.fx.hint': 'الأسعار اليومية للمبالغ بعملات أخرى: أسعار البنك المركزي الإماراتي بشكل افتراضي.',
-	'err.fx_unavailable': 'لم يرد مزود الأسعار. حاول مرة أخرى لاحقًا أو أدخل السعر.',
+	'err.fx_unavailable': 'لم يرد مزود الأسعار. حاول مرة أخرى بعد بضع دقائق، أو أدخل السعر الذي نشره لذلك التاريخ.',
 	'err.fx_not_published': 'لم يتم نشر أي سعر خلال الأسبوع الذي سبق ذلك التاريخ. أدخل السعر.',
+	'pay.rate_missing': 'سعر صرف {date} غير متوفر بعد، ويُضاف عندما يستجيب المصدر',
 	'err.fx_currency_unsupported': 'لا ينشر مزود الأسعار أي سعر لهذه العملة. أدخل السعر.',
 	'err.fx_key_missing': 'يحتاج مزود أسعار الصرف إلى مفتاح API: الإعدادات → الخدمات → أسعار الصرف.',
 	'err.fx_key_rejected': 'لم يقبل مزود الأسعار مفتاح واجهة برمجة التطبيقات (API).'

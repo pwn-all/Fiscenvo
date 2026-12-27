@@ -2083,10 +2083,15 @@ async fn deliver(
             body: d.body.clone(),
             attachments: Vec::new(),
         };
-        mailer.send_threaded(&out, &message_id, previous.as_deref()).await.map_err(|e| {
-            tracing::warn!("outreach email failed: {}", e.chars().take(200).collect::<String>());
-            AppError::new(StatusCode::BAD_GATEWAY, "email_failed", "The email could not be sent")
-        })?;
+        match mailer.send_threaded(&out, &message_id, previous.as_deref()).await {
+            Ok(()) => {}
+            // It may have arrived: counted as sent, for the retry would write to the customer twice.
+            Err(e) if e == crate::smtp::UNANSWERED => tracing::warn!("outreach email not confirmed by the mail server"),
+            Err(e) => {
+                tracing::warn!("outreach email failed: {}", e.chars().take(200).collect::<String>());
+                return Err(AppError::new(StatusCode::BAD_GATEWAY, "email_failed", "The email could not be sent"));
+            }
+        }
         Ok::<_, AppError>(message_id)
     }
     .await;

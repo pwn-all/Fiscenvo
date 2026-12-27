@@ -382,6 +382,8 @@ async fn release(
     InputOr(req): InputOr<EventIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
+    let currency = invoices::load(&st, &ctx, id).await?.doc.input.currency;
+    crate::fx::warm(&st, &ctx, &currency, [invoices::today()]).await;
     let mut tx = ctx.begin(&st.db).await?;
     let (mut s, held, docs) = load(&mut tx, &ctx, id).await?;
     if held.vat == "upfront" {

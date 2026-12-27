@@ -862,6 +862,9 @@ async fn twilio(st: &AppState, tw: &Twilio, path: &str, form: &[(&str, &str)]) -
         let msg = v["message"].as_str().unwrap_or("request refused");
         return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_failed", format!("Twilio: {msg}")));
     }
+    if !v.is_object() {
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", "Twilio: an unreadable answer"));
+    }
     Ok(v)
 }
 
@@ -2256,7 +2259,9 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
         };
         return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_failed", format!("Twilio: {msg}")));
     }
-    let v: Value = res.json().await.unwrap_or_default();
+    let v: Value = res.json().await.ok().filter(Value::is_object).ok_or_else(|| {
+        AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", "Twilio: an unreadable answer")
+    })?;
     Ok(Json(json!({ "ok": true, "status": v["status"].as_str() })))
 }
 

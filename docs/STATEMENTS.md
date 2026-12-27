@@ -140,7 +140,7 @@ the existing email path. A failed send is recorded without silently sending a se
 | Method and path | Who | |
 | --- | --- | --- |
 | `GET /customers/:id/statement?from&to&type=activity\|open&format=json\|pdf\|xlsx\|csv` | Sales area | `Statement` |
-| `POST /customers/:id/statement/email` | accountant; tokens `full` | `{ from?, until?, type?, to?, cc?, subject?, message?, language? }` → the email log; `424 email_failed` |
+| `POST /customers/:id/statement/email` | accountant; tokens `full` | `{ from?, until?, type?, to?, cc?, subject?, message?, language? }` → the email log; `424 email_failed` \| `email_try_later` \| `email_unconfirmed` ([SALES.md](SALES.md)) |
 | `POST /statements/email` | accountant; tokens `full` | `{ customer_ids?, filter?: "balance"\|"overdue"\|"all", from?, until?, type?, message?, language? }` → `{ sent, failed, skipped, more, results: [{ customer_id, name, status: "sent"\|"failed"\|"no_email", error }] }` |
 | `GET /suppliers/:id/statement?…` | Purchases area | as customers' (no email) |
 | `GET /ledger/reports/aged-receivables?as_of&by=due\|date&buckets=30,60,90&format=json\|csv\|xlsx\|pdf` | Accounting and Sales areas | `Aging` |

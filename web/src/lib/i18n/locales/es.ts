@@ -606,7 +606,7 @@ export const es: Record<string, string> = {
     "Ha iniciado sesión. Los datos de la empresa están cifrados con claves vinculadas a su contraseña anterior, por lo que un propietario o administrador debe restaurar su acceso a cada empresa (Equipo → Restaurar acceso). Los propietarios pueden restaurar su propio acceso con la clave de recuperación de la empresa.",
   "auth.reset_recover_link":
     "Restaurar el acceso con una clave de recuperación",
-  "team.emailed": "Invitación enviada por correo electrónico a {email}.",
+  "team.emailed": "La invitación va camino de {email}. Si no llega en una hora, envíele el enlace de abajo.",
   "err.ai_not_configured":
     "El asistente de IA no está configurado para esta empresa.",
   "err.period_locked":
@@ -6525,8 +6525,7 @@ export const es: Record<string, string> = {
   "onb.fx.title": "Tipos de cambio",
   "onb.fx.hint":
     "Tipos de cambio diarios para importes en otras divisas: se utilizan por defecto los del Banco Central de los EAU.",
-  "err.fx_unavailable":
-    "El proveedor de tipos de cambio no ha respondido. Inténtelo de nuevo más tarde o introduzca el tipo de cambio.",
+  "err.fx_unavailable": "El proveedor de tipos de cambio no ha respondido. Inténtelo de nuevo en unos minutos o introduzca el tipo que publicó para esa fecha.",
   "err.fx_not_published":
     "No se publicó ningún tipo de cambio en la semana anterior a esa fecha. Introduzca el tipo de cambio.",
   "err.fx_currency_unsupported":
@@ -12908,4 +12907,17 @@ export const es: Record<string, string> = {
   "v.not_a_statement": "Es un PDF, un libro de Excel, una imagen u otro archivo, no un extracto. Descargue el extracto de su banco en CSV, MT940, CAMT.053, OFX o QIF.",
   "err.same_person": "En esta nómina hay dos empleados con el mismo número de tarjeta laboral o Emirates ID en los mismos días: se pagaría dos veces a la misma persona. Indique una fecha de baja en el registro sobrante o elimínelo y vuelva a crear la nómina.",
   "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",
+  "err.email_unconfirmed": "El servidor de correo aceptó el mensaje, pero no lo confirmó: puede que haya llegado. Pregunte al destinatario antes de enviarlo de nuevo.",
+  "err.email_try_later": "El servidor de correo pide enviar el mensaje más tarde. No se ha enviado: inténtelo de nuevo en unos minutos.",
+  "mail.unconfirmed": "Sin confirmar: puede haber llegado",
+  "err.not_returned": "El proveedor de pago no ha devuelto este reembolso, así que no hay nada que anular.",
+  "rf.returned": "Reembolso devuelto por el proveedor de pago",
+  "rf.returned_hint": "Se había confirmado y falló después (comunicado el {date}): el dinero ha vuelto a su saldo en el proveedor y el cliente no lo ha recibido. Un propietario o administrador anula aquí el reembolso registrado; después, pague al cliente por otro medio.",
+  "rf.returned_on": "Abrir la nota de crédito para anularlo",
+  "rf.reverse": "Anular el reembolso registrado",
+  "rf.reverse_title": "¿Anular este reembolso?",
+  "rf.reverse_body": "{amount} vuelve a figurar en los libros como debido al cliente, con fecha de hoy. Hágalo solo si desde entonces no se ha pagado al cliente por otro medio.",
+  "rf.reversed": "Reembolso anulado: el crédito vuelve a estar disponible",
+  "pay.rate_missing": "falta el tipo de cambio del {date}; se completa cuando responda la fuente",
+  "cl.chk.payments_without_rate": "Pagos en otras divisas cuyo tipo de cambio aún no se ha podido obtener: falta su diferencia de cambio",
 };

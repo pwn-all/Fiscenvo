@@ -13,14 +13,16 @@ that one computer, with its own database.
 
 ## What is stateful
 
-Application instances keep nothing that matters in memory. Everything shared lives in PostgreSQL:
+Application instances keep nothing in memory that others need. Everything shared lives in PostgreSQL:
 
 | State | Where | Notes |
 | ----- | ----- | ----- |
 | Business data, keys sealed to members | regular tables | Encrypted with per-company keys (see [SECURITY-MODEL.md](SECURITY-MODEL.md)). |
 | Sessions, OAuth codes and tokens, WebAuthn challenges | regular tables | Any instance can serve any request; no sticky sessions. |
 | Rate-limit counters, request-signature replay cache | `rate_limits`, `seen_signatures` (UNLOGGED) | One write per guarded request (about 0.4 ms on a local database). |
-| Security-alert outbox | `audit_log.alert_pending` | Each alert is claimed by one instance (`FOR UPDATE SKIP LOCKED`). |
+| Security-alert outbox | `audit_log.alert_pending`, `job_leases` | One instance at a time sends the pending alerts, each marked done once its letters were handled. |
+| Webhook outbox | `webhook_endpoints.busy_until`, `webhook_deliveries` | An endpoint is claimed by one instance (`FOR UPDATE SKIP LOCKED`, a two-minute lease) for its next deliveries. |
+| Letters waiting to be sent again | memory of the instance that sent them | The exception: a restart within the hour drops them ([Letters refused for now](#letters-refused-for-now)). |
 | Hourly housekeeping, bank automation, bank-feed syncs, outreach and messenger workers | `job_leases` | One instance runs each job; a second request for the same company is skipped. A lease expires after 10 minutes (so a dead instance never blocks the job) and is released only by the acquisition that holds it; bank-feed syncs stop after 8 minutes and resume next time. |
 | Recurring invoices, payment reminders | row locks and unique rows | A run date is claimed under `FOR UPDATE SKIP LOCKED` and committed with its draft invoice; a reminder stage is recorded once per invoice. |
 
@@ -233,8 +235,17 @@ event type and recipient every 15 minutes and 20 per recipient per hour:
   change, not on every failed call, and shows in Settings → AI until the key passes a check or is replaced.
 
 The list is `ALERTS` in `backend/src/alerts.rs`. Each user also sees their recent security events in
-Settings → Security. Without SMTP the events are still recorded and shown, but no email is sent. An
-alert whose email fails is logged and not retried.
+Settings → Security. Without SMTP the events are still recorded and shown, but no email is sent.
+
+### Letters refused for now
+
+One letter, connecting and the whole dialogue included, takes at most 60 seconds, through the instance's server or a
+company's. What the app sends in the background (invitations, password resets, address confirmations, alerts and
+notices) goes again after 1, 5, 15 and 40 minutes when the mail server asks to repeat it later (a `4xx`, such as
+greylisting) or cannot be reached. A refusal for good (`5xx`), a TLS or sign-in error is logged and not repeated, and
+neither is a letter whose text was handed over without a reply: it may have arrived. The letters that wait are held in
+memory only, because their links are secrets that are not written to the database: a restart within the hour drops them
+(the log names the place in the code each came from). Invite the person or ask for the link again.
 
 ### Dependency and code scanning
 

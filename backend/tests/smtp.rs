@@ -241,6 +241,16 @@ async fn company_smtp() {
     ceo.ok("POST", &format!("{base}/invoices/{inv}/email"), Some(json!({ "language": "en" }))).await;
     common::wait_mail(&instance_inbox, &format!("invoice {number}")).await;
 
+    // --- Taken without a reply: it may have arrived, and the person is told so ----------------------------------------
+    let (port, letters) = scripted_smtp(&["cut"]).await;
+    let mut cut_cfg = cfg.clone();
+    cut_cfg.smtp_url = Some(format!("smtp://127.0.0.1:{port}"));
+    ceo.app = fiscenvo::app(AppState::new(db.clone(), cut_cfg));
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{inv}/email"), Some(json!({ "language": "en" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("email_unconfirmed")), "{err}");
+    assert_eq!(letters.lock().unwrap().len(), 1);
+
     // --- Production rules: public hosts and the standard ports only ---------------------------------
     let mut strict_cfg = test_config(url);
     strict_cfg.smtp_url = cfg.smtp_url.clone();
@@ -256,6 +266,90 @@ async fn company_smtp() {
     private["port"] = json!(port);
     let (status, err) = ceo.call("PUT", &smtp, Some(private)).await;
     assert_eq!((status, err["fields"]["port"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+}
+
+/// A mail server whose connections go as `script` says, one word each, the last one for all further ones: `450` asks to
+/// repeat the letter later, `drop` hangs up before its greeting, `cut` takes the letter and hangs up without a reply,
+/// `ok` takes it. Returns its port and the letters it took.
+async fn scripted_smtp(script: &'static [&'static str]) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let letters = Arc::new(Mutex::new(Vec::new()));
+    let store = letters.clone();
+    tokio::spawn(async move {
+        for n in 0.. {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (act, store) = (script[n.min(script.len() - 1)], store.clone());
+            tokio::spawn(async move {
+                if act == "drop" {
+                    return;
+                }
+                let (r, mut w) = sock.into_split();
+                let mut input = BufReader::new(r).lines();
+                w.write_all(b"220 test\r\n").await.unwrap();
+                let mut text: Option<String> = None;
+                while let Ok(Some(line)) = input.next_line().await {
+                    if let Some(t) = &mut text {
+                        if line != "." {
+                            *t += &format!("{line}\n");
+                            continue;
+                        }
+                        store.lock().unwrap().push(text.take().unwrap());
+                        if act == "cut" {
+                            return;
+                        }
+                    }
+                    let command = line.to_ascii_uppercase();
+                    let reply: &[u8] = match command.split([' ', ':']).next().unwrap_or_default() {
+                        "RCPT" if act == "450" => b"450 4.2.0 Greylisted, try again in 5 minutes\r\n",
+                        "DATA" => {
+                            text = Some(String::new());
+                            b"354 go\r\n"
+                        }
+                        _ => b"250 OK\r\n",
+                    };
+                    if w.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, letters)
+}
+
+/// A letter refused for now, or a server that hangs up, is tried again until it is taken once; one handed over without
+/// a reply may have arrived and is not sent a second time.
+#[tokio::test]
+async fn letters_refused_for_now_go_again() {
+    const QUICK: &[std::time::Duration] = &[std::time::Duration::from_millis(50); 4];
+    let mailer = |port: u16| {
+        let url = format!("smtp://127.0.0.1:{port}");
+        let from = "Fiscenvo <no-reply@fiscenvo.test>";
+        let mut m = fiscenvo::mail::Mailer::from_config(Some(&url), from, false).unwrap();
+        m.again = QUICK;
+        Arc::new(m)
+    };
+    let to = || vec!["ap@oasis.example".to_string()];
+    for script in [&["450", "drop", "ok"][..], &["ok"], &["cut"]] {
+        let (port, letters) = scripted_smtp(script).await;
+        assert!(fiscenvo::mail::send_later_with(Some(mailer(port)), to(), "Invitation".into(), "Join us".into()));
+        for _ in 0..100 {
+            if !letters.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let got = letters.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "{script:?}: {got:?}");
+        assert!(got[0].contains("Subject: Invitation") && got[0].contains("Join us"), "{got:?}");
+    }
+    for (script, failure) in [(&["450"][..], "try_later"), (&["drop"], "connect_failed"), (&["cut"], "unanswered")] {
+        let (port, _) = scripted_smtp(script).await;
+        let sent = mailer(port).send("ap@oasis.example", "Invoice", "Body".into()).await;
+        assert_eq!(sent, Err(failure.to_string()));
+    }
 }
 
 #[derive(Clone, Default)]

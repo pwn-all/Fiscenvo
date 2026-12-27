@@ -227,7 +227,8 @@ async fn payments_and_agent() {
     cfg.stripe_api_url = stripe_url;
     cfg.ai_anthropic_url = claude_url;
     cfg.plugins.key = None; // without PLUGIN_KEY Stripe falls back to Payment Links (one completed session)
-    let app = app(AppState::new(db.clone(), cfg));
+    let state = AppState::new(db.clone(), cfg);
+    let (guard, app) = (state.guard.clone(), app(state));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let pw = "correct horse battery staple";
     let mut ceo = Browser::new(&app);
@@ -369,6 +370,50 @@ async fn payments_and_agent() {
         let (status, err) = ceo.call("DELETE", &format!("{base}/invoices/{doc}/payments/{pid}"), None).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("online_payment")), "{err}");
     }
+    // --- Confirmed, then sent back by the customer's bank: the admins are told, the books wait for one of them ----------
+    let refund_id = out["online_refunds"][0]["id"].as_str().unwrap().to_string();
+    let reverse = format!("{refunds}/{refund_id}/reverse");
+    let (status, err) = ceo.call("POST", &reverse, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_returned")), "{err}");
+    {
+        let mut st = stripe.lock().unwrap();
+        (st.refunds[0]["status"], st.refunds[0]["failure_reason"]) = (json!("failed"), json!("lost_or_stolen_card"));
+    }
+    let open = async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    assert!(open(&mut ceo).await["online_refunds"][0].get("returned_at").is_none(), "asked about once a day");
+    guard.reset(&format!("refund-recheck:{refund_id}")).await; // the next day
+    let cn = open(&mut ceo).await;
+    assert!(cn["online_refunds"][0]["returned_at"].is_string(), "{cn}");
+    assert_eq!(cn["online_refunds"][0]["message"], "lost_or_stolen_card");
+    assert_eq!(cn["totals"]["due"], "0.00", "nothing is reversed by itself");
+    let told: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'payments.refund_returned' \
+         AND details->>'refund_id' = $2",
+    )
+    .bind(&cid)
+    .bind(&refund_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+    assert!(fiscenvo::alerts::find("payments.refund_returned").is_some());
+    let bank = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2030-12-31"), None).await;
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1010").cloned().unwrap_or_default();
+        (row["debit"].as_str().unwrap_or("0").to_string(), row["credit"].as_str().unwrap_or("0").to_string())
+    };
+    // 1,050.00 taken, 300.50 and 749.50 given back; then the 300.50 are in the balance again.
+    assert_eq!(bank(&mut ceo).await, ("0".into(), "0".into()));
+    for _ in 0..2 {
+        let cn = ceo.ok("POST", &reverse, None).await; // twice: once in the books
+        let amounts: Vec<&str> =
+            cn["payments"].as_array().unwrap().iter().map(|p| p["amount"].as_str().unwrap()).collect();
+        assert_eq!((amounts, cn["totals"]["due"].as_str()), (vec!["300.50", "749.50", "-300.50"], Some("300.50")));
+    }
+    assert_eq!(bank(&mut ceo).await.0, "300.50");
+    let again = json!({ "payment_id": receipt, "amount": "300.50" });
+    let cn = ceo.ok("POST", &refunds, Some(again)).await;
+    assert_eq!(cn["totals"]["due"], "0.00", "the customer can be refunded once more: {cn}");
     let keys: Vec<String> =
         stripe.lock().unwrap().requests.iter().filter(|r| r.0 == "/v1/refunds").map(|r| r.1.clone()).collect();
     let first = out["online_refunds"][0]["id"].as_str().unwrap();

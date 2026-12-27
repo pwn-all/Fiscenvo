@@ -9,23 +9,76 @@
 
 use std::sync::Arc;
 
+use lettre::Message;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use std::time::Duration;
 
 use crate::AppState;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::smtp::{LATER, UNANSWERED};
 use uuid::Uuid;
 
 enum Transport {
-    Instance(AsyncSmtpTransport<Tokio1Executor>),
+    Instance(InstanceServer),
     Company(crate::smtp::Server),
 }
+
+/// `SMTP_URL`: `scheme://user:password@host:port/ehlo-name?tls=required|opportunistic`.
+struct InstanceServer {
+    host: String,
+    port: u16,
+    hello: ClientId,
+    tls: Tls,
+    login: Option<Credentials>,
+}
+
+impl InstanceServer {
+    fn parse(url: &str) -> Result<Self, String> {
+        let u = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+        let host = u.host_str().ok_or("no host")?.trim_matches(['[', ']']).to_string();
+        if u.query_pairs().any(|(k, _)| k != "tls") {
+            return Err("the only parameter is tls".into());
+        }
+        let mode = u.query_pairs().next().map(|(_, v)| v.into_owned());
+        let params = || TlsParameters::new(host.clone()).map_err(|e| e.to_string());
+        let (port, tls) = match (u.scheme(), mode.as_deref()) {
+            ("smtps", _) => (465, Tls::Wrapper(params()?)),
+            ("smtp", Some("required")) => (587, Tls::Required(params()?)),
+            ("smtp", Some("opportunistic")) => (587, Tls::Opportunistic(params()?)),
+            ("smtp", None) => (25, Tls::None),
+            _ => return Err("use smtps://, or smtp:// with tls=required".into()),
+        };
+        // Form decoding gives `+`, `&` and `=` a meaning they do not have here.
+        let plain = |s: &str| {
+            let s = s.replace('+', "%2B").replace('&', "%26").replace('=', "%3D");
+            url::form_urlencoded::parse(s.as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default()
+        };
+        let name = u.path().trim_matches('/');
+        Ok(Self {
+            port: u.port().unwrap_or(port),
+            hello: if name.is_empty() { ClientId::default() } else { ClientId::Domain(name.into()) },
+            tls,
+            login: u.password().map(|p| Credentials::new(plain(u.username()), plain(p))),
+            host,
+        })
+    }
+}
+
+/// When a letter the server asked to repeat later, or could not be reached for, goes again: over about an hour, as
+/// greylisting asks for.
+const AGAIN: &[Duration] =
+    &[Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60), Duration::from_secs(40 * 60)];
 
 pub struct Mailer {
     transport: Transport,
     from: Mailbox,
     /// The company's reply-to setting; wins over the one a message asks for.
     reply_to: Option<Mailbox>,
+    /// The waits before each repeat of a letter sent in the background (`AGAIN`; tests shorten them).
+    pub again: &'static [Duration],
 }
 
 /// In production `SMTP_URL` must not carry mail in clear text over a network: `smtps://`, or
@@ -52,27 +105,25 @@ impl Mailer {
         if let Err(e) = check_instance_url(url, production) {
             panic!("{e}");
         }
-        let transport = match AsyncSmtpTransport::<Tokio1Executor>::from_url(url) {
-            Ok(t) => t.build(),
-            Err(e) => panic!("SMTP_URL is invalid: {e}"),
-        };
+        let transport = InstanceServer::parse(url).unwrap_or_else(|e| panic!("SMTP_URL is invalid: {e}"));
         let from = from.parse().unwrap_or_else(|e| panic!("MAIL_FROM is invalid: {e}"));
-        Some(Self { transport: Transport::Instance(transport), from, reply_to: None })
+        Some(Self { transport: Transport::Instance(transport), from, reply_to: None, again: AGAIN })
     }
 
     pub fn company(server: crate::smtp::Server, from: Mailbox, reply_to: Option<Mailbox>) -> Self {
-        Self { transport: Transport::Company(server), from, reply_to }
+        Self { transport: Transport::Company(server), from, reply_to, again: AGAIN }
     }
 
-    /// Failures come back as a category (`connect_failed`, `tls_failed`, `auth_failed`, `rejected`), never as the
-    /// server's own text: it can name the recipient, and the caller logs it.
+    /// Failures come back as a category (`connect_failed`, `tls_failed`, `auth_failed`, `rejected`, `try_later`,
+    /// `unanswered`), never as the server's own text: it can name the recipient, and the caller logs it.
     async fn deliver(&self, message: Message) -> Result<(), String> {
         match &self.transport {
-            Transport::Instance(t) => {
-                t.send(message).await.map(|_| ()).map_err(|e| crate::smtp::category(&e).to_string())
+            Transport::Instance(s) => {
+                crate::smtp::deliver((s.host.as_str(), s.port), &s.hello, &s.tls, s.login.as_ref(), &message).await
             }
-            Transport::Company(s) => s.send(message).await.map_err(String::from),
+            Transport::Company(s) => s.send(message).await,
         }
+        .map_err(String::from)
     }
 
     /// The sender: a company server's configured name wins, else the name the message asks for.
@@ -231,10 +282,15 @@ pub(crate) async fn send_reminder(
             if delivered.contains(&user) {
                 continue;
             }
-            if mailer.send(&address, &subject, body.clone()).await.is_err() {
-                tracing::warn!(%company, %user, "SMTP declined a reminder, will retry");
-                complete = false;
-                continue;
+            match mailer.send(&address, &subject, body.clone()).await {
+                Ok(()) => {}
+                // It may have arrived: not sent every hour for as long as the server confirms nothing.
+                Err(e) if e == UNANSWERED => tracing::warn!(%company, %user, "a reminder was not confirmed"),
+                Err(_) => {
+                    tracing::warn!(%company, %user, "SMTP declined a reminder, will retry");
+                    complete = false;
+                    continue;
+                }
             }
             sqlx::query(
                 "UPDATE reminder_log SET delivered_to=array_append(delivered_to,$5) \
@@ -270,8 +326,23 @@ pub(crate) async fn send_reminder(
     .unwrap_or(Ok(false))
 }
 
+/// Why a letter a person asked to send did not go, or may not have: `424`.
+pub(crate) fn not_sent(e: &str) -> AppError {
+    let (code, message) = match e {
+        UNANSWERED => (
+            "email_unconfirmed",
+            "The mail server took the letter but did not confirm it: it may have arrived. Ask the recipient before \
+             sending it again"
+                .into(),
+        ),
+        LATER => ("email_try_later", "The mail server asks to send the letter later; it was not sent".into()),
+        e => ("email_failed", format!("The email was not sent: {e}")),
+    };
+    AppError::new(axum::http::StatusCode::FAILED_DEPENDENCY, code, message)
+}
+
 /// Sends system mail in the background through the instance server; failures are logged, never
-/// block the request that triggered them.
+/// block the request that triggered them. `true`: queued (there is a mail server), not yet sent.
 #[track_caller]
 pub fn send_later(st: &AppState, to: Vec<String>, subject: String, body: String) -> bool {
     send_later_with(st.mailer.clone(), to, subject, body)
@@ -282,15 +353,57 @@ pub fn send_later(st: &AppState, to: Vec<String>, subject: String, body: String)
 #[track_caller]
 pub fn send_later_with(mailer: Option<Arc<Mailer>>, to: Vec<String>, subject: String, body: String) -> bool {
     let Some(mailer) = mailer else { return false };
-    let letter = std::panic::Location::caller();
+    let now = std::iter::once(Duration::ZERO).chain(mailer.again.iter().copied()).collect();
+    background(mailer, now, to, subject, body, std::panic::Location::caller());
+    true
+}
+
+/// `send_later_with` for a letter just refused for now ([`passing`]): only its repeats.
+#[track_caller]
+pub(crate) fn send_again(mailer: Arc<Mailer>, to: Vec<String>, subject: String, body: String) {
+    let waits = mailer.again.to_vec();
+    if !to.is_empty() {
+        background(mailer, waits, to, subject, body, std::panic::Location::caller());
+    }
+}
+
+/// One letter per recipient after each of `waits`, until it is taken or refused for good.
+// shortcut: letters waiting to go again are kept in memory only (their links are secrets, not to be stored), so a
+// restart within the hour drops them; keep them sealed under a server key if that ever loses letters that matter.
+fn background(
+    mailer: Arc<Mailer>,
+    waits: Vec<Duration>,
+    to: Vec<String>,
+    subject: String,
+    body: String,
+    letter: &'static std::panic::Location<'static>,
+) {
     tokio::spawn(async move {
-        for (n, addr) in to.iter().enumerate() {
-            if let Err(e) = mailer.send(addr, &subject, body.clone()).await {
-                tracing::warn!("email from {letter} to recipient {} of {} failed: {e}", n + 1, to.len());
+        let total = to.len();
+        let mut left: Vec<(usize, String)> = to.into_iter().enumerate().collect();
+        for wait in waits {
+            tokio::time::sleep(wait).await;
+            let mut again = Vec::new();
+            for (n, addr) in left {
+                if let Err(e) = mailer.send(&addr, &subject, body.clone()).await {
+                    tracing::warn!("email from {letter} to recipient {} of {total} failed: {e}", n + 1);
+                    if passing(&e) {
+                        again.push((n, addr));
+                    }
+                }
+            }
+            left = again;
+            if left.is_empty() {
+                return;
             }
         }
+        tracing::warn!("email from {letter} given up for {} of {total} recipient(s)", left.len());
     });
-    true
+}
+
+/// A failure that may be over in a few minutes, the letter surely not taken.
+pub(crate) fn passing(e: &str) -> bool {
+    [LATER, "connect_failed"].contains(&e)
 }
 
 pub const FOOTER: &str = "\n\n—\nFiscenvo · This is an automated message. / هذه رسالة آلية.";
@@ -486,5 +599,21 @@ mod tests {
         assert!(check("smtp://[::1]:25", true).is_ok());
         assert!(check("smtp://mail.example.ae:587", false).is_ok(), "development");
         assert!(check("not a url", false).is_err());
+    }
+
+    #[test]
+    fn the_instance_server_is_read_from_its_url() {
+        use super::{ClientId, Credentials, InstanceServer, Tls};
+        let s = InstanceServer::parse("smtps://ops%40x.ae:p+%2Bs=%26&%C3%A9@mail.example.ae/books.example.ae").unwrap();
+        assert_eq!((s.host.as_str(), s.port), ("mail.example.ae", 465));
+        assert!(matches!(s.tls, Tls::Wrapper(_)) && s.hello == ClientId::Domain("books.example.ae".into()));
+        assert!(s.login == Some(Credentials::new("ops@x.ae".into(), "p++s=&&\u{e9}".into())));
+        let s = InstanceServer::parse("smtp://mail.example.ae?tls=required").unwrap();
+        assert!(matches!(s.tls, Tls::Required(_)) && s.port == 587 && s.login.is_none());
+        let s = InstanceServer::parse("smtp://127.0.0.1:1025").unwrap();
+        assert!(matches!(s.tls, Tls::None) && s.port == 1025);
+        for bad in ["smtp://mail.example.ae?TLS=required", "smtp://mail.example.ae?tls=yes", "http://mail.example.ae"] {
+            assert!(InstanceServer::parse(bad).is_err(), "{bad}");
+        }
     }
 }

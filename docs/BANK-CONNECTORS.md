@@ -192,7 +192,9 @@ passed to `complete` as `callback`.
 `consent_expired`, `rate_limited`, `provider_unavailable`, `not_supported`, `invalid_request` (anything
 else counts as `provider_unavailable`). The app answers with `bank_invalid_credentials`,
 `bank_consent_expired`, `bank_rate_limited`, `bank_unavailable`, `bank_not_supported` or
-`bank_invalid_request`, so a bank's answer is never confused with the app's own errors.
+`bank_invalid_request`, so a bank's answer is never confused with the app's own errors. A `2xx` counts only with a JSON
+object, and the lists asked for (`providers`, `accounts`, `lines`) must be in it, empty or not: a page that broke off or
+a gateway's web page is `provider_unavailable`, never an empty last page, and the next sync reads the whole range again.
 
 ## Capabilities
 

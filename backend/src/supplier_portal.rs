@@ -677,11 +677,7 @@ async fn email(
     .await;
     if let Err(e) = sent {
         tracing::warn!("supplier portal email for supplier {supplier} failed: {e}");
-        return Err(AppError::new(
-            StatusCode::FAILED_DEPENDENCY,
-            "email_failed",
-            format!("The email was not sent: {e}"),
-        ));
+        return Err(crate::mail::not_sent(&e));
     }
     Ok(Json(json!({ "ok": true, "to": to, "portal": portal })))
 }

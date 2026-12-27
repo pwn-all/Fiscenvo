@@ -573,7 +573,7 @@ export const zh: Record<string, string> = {
   "auth.reset_done_body":
     "您已登录。公司数据使用与您旧密码关联的密钥加密，因此需要所有者或管理员恢复您对每家公司的访问权限（团队 → 恢复访问权限）。所有者可以使用公司恢复密钥自行恢复访问权限。",
   "auth.reset_recover_link": "使用恢复密钥恢复访问权限",
-  "team.emailed": "邀请已通过电子邮件发送至 {email}。",
+  "team.emailed": "邀请正在发送至 {email}。如果一小时内未收到，请将下方链接发给对方。",
   "err.ai_not_configured": "此公司尚未设置 AI 助手。",
   "err.period_locked":
     "该日期处于已结账期间：截至该日，其增值税申报已提交或账目已结清。",
@@ -5955,7 +5955,7 @@ export const zh: Record<string, string> = {
   "fx.pos_filled": "已填入阿联酋中央银行的汇率数据{date}。保存后即可使用。",
   "onb.fx.title": "汇率",
   "onb.fx.hint": "其他货币金额的每日汇率：默认采用阿联酋中央银行的汇率。",
-  "err.fx_unavailable": "汇率提供商未作回应。请稍后重试或手动输入汇率。",
+  "err.fx_unavailable": "汇率来源未作回应。请过几分钟再试，或手动输入其公布的该日汇率。",
   "err.fx_not_published": "截至该日的前一周内未公布汇率。请输入汇率。",
   "err.fx_currency_unsupported":
     "汇率提供商未发布该货币的汇率。请手动输入汇率。",
@@ -12335,4 +12335,17 @@ export const zh: Record<string, string> = {
   "v.not_a_statement": "这是 PDF、Excel 工作簿、图片或其他文件，不是对账单。请从银行下载 CSV、MT940、CAMT.053、OFX 或 QIF 格式的对账单。",
   "err.same_person": "本次工资批次中有两名员工在相同日期使用相同的劳工卡号或 Emirates ID，同一人会被支付两次。请为多余的记录设置离职日期或将其删除，然后重新创建工资批次。",
   "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",
+  "err.email_unconfirmed": "邮件服务器已收下邮件但未确认：邮件可能已送达。请先询问收件人，再决定是否重新发送。",
+  "err.email_try_later": "邮件服务器要求稍后再发送。邮件未发送：请过几分钟再试。",
+  "mail.unconfirmed": "未确认：可能已送达",
+  "err.not_returned": "支付服务商没有退回这笔退款，因此无需冲销。",
+  "rf.returned": "退款被支付服务商退回",
+  "rf.returned_hint": "该退款曾被确认，之后却失败（{date} 收到通知）：款项已回到您在服务商的余额中，客户并未收到。请由所有者或管理员在此冲销已记录的退款，然后以其他方式付款给客户。",
+  "rf.returned_on": "打开贷记单进行冲销",
+  "rf.reverse": "冲销已记录的退款",
+  "rf.reverse_title": "冲销这笔退款？",
+  "rf.reverse_body": "{amount} 将以今天的日期重新记为应付客户的款项。仅当客户此后没有以其他方式收到付款时才执行。",
+  "rf.reversed": "退款已冲销：贷项余额重新可用",
+  "pay.rate_missing": "{date} 的汇率尚缺，来源恢复后自动补上",
+  "cl.chk.payments_without_rate": "尚未取得汇率的外币收付款：其汇兑差额尚未入账",
 };

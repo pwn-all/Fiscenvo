@@ -122,16 +122,22 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 - Respond with any `2xx` within 10 seconds. Anything else, a timeout or a connection error is a failure.
 - Failures are retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours, then every
   12 hours: 11 attempts over about 2.7 days, after which the delivery is marked failed.
-- After 20 failed attempts in a row the endpoint is **paused** and the company's owners and admins get an
-  email. Resume it in Settings; what waited is then delivered.
+- An endpoint gets **one delivery at a time**. After a failure its other deliveries wait as well: a minute the first
+  time, five minutes after each further failure. Then one that is due finds out whether the receiver is back, and the
+  rest follow at once when it is. A burst of events during a short outage is therefore one failed attempt, not one each,
+  and events after a long one arrive within minutes of its end.
+- An endpoint is **paused** when an attempt fails more than 60 hours after its first failure since the last success,
+  however few or many attempts there were, and the company's owners and admins get an email. Resume it in Settings:
+  what waited is then delivered at once. Events that happen while it is paused are not recorded for it.
+- Each server instance serves up to eight endpoints side by side, at most four of one company, and the company with
+  the fewest under way goes first, so slow receivers of one company do not hold up another's.
 - Delivery is **at least once**: a retry or a restart can repeat an event. Deduplicate on
-  `Fiscenvo-Event-Id`. Each delivery is claimed (for two minutes) just before it is sent, one at a
-  time, and only the claim that sent it records the outcome, so a slow endpoint does not make another
-  server instance send the rest of a batch again.
+  `Fiscenvo-Event-Id`. An endpoint, and each delivery just before it is sent, is claimed for two minutes, and only
+  the claim that sent a delivery records its outcome, so no other server instance sends it again meanwhile.
 - Order is not guaranteed, especially after retries. Use `created_at`, and fetch the current state from
   the API rather than relying on the event's `status` alone.
 - Settings → Webhooks shows the latest 50 deliveries per endpoint (status, HTTP code, duration; response
-  bodies are not stored). **Redeliver** queues one again; **Send test event** sends a `webhook.test` now.
+  bodies are not stored). **Redeliver** queues one again, without waiting for the endpoint's next try; **Send test event** sends a `webhook.test` now.
 
 ## Recipes
 

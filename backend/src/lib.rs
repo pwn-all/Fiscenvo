@@ -158,6 +158,8 @@ impl AppState {
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
             // A redirect would skip the https and residency checks `outbound` made on the first URL.
             .redirect(reqwest::redirect::Policy::none())
+            // A call that needs longer (AI) or should give up sooner sets its own limit.
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("HTTP client");
         Self {
@@ -185,8 +187,15 @@ impl AppState {
     }
 }
 
-/// A JSON response body of at most `max` bytes (`Null` when longer or not JSON): an endpoint an admin
-/// configured cannot fill the server's memory.
+/// Whether an answer is a web page: a gateway, a firewall or a sign-in page answered in the provider's place, so
+/// neither its status nor its text says anything of what was asked.
+pub fn web_page(res: &reqwest::Response) -> bool {
+    let kind = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    kind.is_some_and(|k| k.trim_start().to_ascii_lowercase().starts_with("text/html"))
+}
+
+/// A JSON response body of at most `max` bytes (`Null` when longer, cut off or not JSON: no answer, whatever the
+/// status, never an empty one): an endpoint an admin configured cannot fill the server's memory.
 pub async fn json_capped(res: reqwest::Response, max: usize) -> serde_json::Value {
     body_capped(res, max).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }

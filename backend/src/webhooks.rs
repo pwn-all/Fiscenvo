@@ -8,10 +8,11 @@
 //!   so the background worker can sign without a company key; a leaked `WEBHOOK_KEY` only lets someone
 //!   forge deliveries to these endpoints. The endpoint's address is encrypted the same way: those of Zapier,
 //!   Make and Slack are the receiving flow's only credential.
-//! - **Outbox.** Each event and endpoint is a row claimed with `FOR UPDATE SKIP LOCKED` and a lease:
-//!   every instance can deliver, each row at least once, and a crash only delays it. Failures retry with
-//!   exponential backoff for about three days; an endpoint failing again and again is paused and the
-//!   company's admins are alerted.
+//! - **Outbox.** Each event and endpoint is a row. An instance claims an endpoint with `FOR UPDATE SKIP LOCKED` and a
+//!   lease, then sends its due rows one after another: each at least once, one at a time per endpoint, a few
+//!   endpoints side by side, companies in turn; a crash only delays. Failures retry with exponential backoff for
+//!   about three days and hold the endpoint's other rows back meanwhile; one that took nothing in all that time is
+//!   paused and the company's admins are alerted.
 //! - **Safe targets.** https only, public addresses only (checked when saved and when dialled), and the
 //!   data residency allow-list; `ALLOW_PRIVATE_WEBHOOKS` allows http and private networks for an
 //!   automation tool running next to the server (e.g. self-hosted n8n).
@@ -25,6 +26,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,8 +68,19 @@ pub const EVENTS: &[&str] = &[
 const TEST_EVENT: &str = "webhook.test";
 /// Delays after each failed attempt: about 2.7 days in all, then the delivery is given up.
 const BACKOFF_SECS: &[i64] = &[60, 300, 1800, 7200, 18_000, 36_000, 43_200, 43_200, 43_200, 43_200];
-/// Consecutive failed attempts that pause an endpoint.
-const PAUSE_AFTER: i32 = 20;
+/// An endpoint is paused when an attempt fails this long after the first failure since its last success: with the last
+/// retry of a delivery (65.6 hours after its first attempt), never within a delivery's own retries.
+const PAUSE_HOURS: i32 = 60;
+/// Endpoints one instance delivers to at once, and those of one company (over all instances): its slow receivers never
+/// take every lane.
+const LANES: usize = 8;
+const COMPANY_LANES: i64 = 4;
+/// How often the outbox is looked at.
+const POLL: Duration = Duration::from_secs(3);
+/// How long, and how many deliveries, one claim of an endpoint lasts before others get the lane. With one more attempt
+/// (5 s to resolve, 10 s to answer) well within the endpoint's lease of two minutes.
+const CLAIM_TIME: Duration = Duration::from_secs(60);
+const CLAIM_ROWS: usize = 20;
 const MAX_ENDPOINTS: i64 = 20;
 /// SQL: endpoint `e` is no REST hook, or its token still works: unexpired access or an unused, unexpired
 /// refresh token (an OAuth grant). Revoking a token deletes its hooks; an expired one leaves them silent.
@@ -253,30 +267,86 @@ fn client(allow_private: bool) -> &'static reqwest::Client {
     cell.get_or_init(|| crate::asp::client(allow_private))
 }
 
+/// SQL: delivery `d` is due: its time came, or the instance that sent it died.
+const DUE: &str =
+    "((d.state = 'pending' AND d.next_attempt_at <= now()) OR (d.state = 'delivering' AND d.lease_until < now()))";
+
 /// Delivers the pending deliveries that are due; returns how many were attempted. Safe to run on every
 /// instance at once.
 pub async fn deliver_due(st: &AppState) -> AppResult<usize> {
     let Some(key) = st.cfg.webhooks.key.clone() else { return Ok(0) };
-    let mut sent = 0;
-    // One row at a time, claimed right before its send: a lease never runs out while a row waits behind
-    // slow endpoints in a batch, so another instance does not send it too.
-    let claim = format!(
-        "UPDATE webhook_deliveries d SET state = 'delivering', lease_until = now() + interval '2 minutes', \
-                attempts = d.attempts + 1 \
-         WHERE d.id = (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e ON e.id = d2.endpoint_id \
-                       WHERE e.active AND {TOKEN_LIVE} AND ((d2.state = 'pending' AND d2.next_attempt_at <= now()) \
-                             OR (d2.state = 'delivering' AND d2.lease_until < now())) \
-                       ORDER BY d2.next_attempt_at, d2.created_at LIMIT 1 FOR UPDATE OF d2 SKIP LOCKED) \
-         RETURNING d.id, d.endpoint_id, d.event_id, d.attempts"
-    );
-    while sent < 20 {
-        let Some(r) = sqlx::query(sqlx::AssertSqlSafe(claim.as_str())).fetch_optional(&st.db).await? else {
-            break;
-        };
-        deliver_one(st, &key, r.get("id"), r.get("endpoint_id"), r.get("event_id"), r.get("attempts")).await?;
-        sent += 1;
+    let (started, mut sent, mut lanes) = (Instant::now(), 0, FuturesUnordered::new());
+    loop {
+        // Bounded, so the worker's hourly work gets its turn under a steady stream of events.
+        while lanes.len() < LANES && started.elapsed() < Duration::from_secs(600) {
+            let Some(claim) = claim_endpoint(st).await? else { break };
+            lanes.push(serve(st, &key, claim));
+        }
+        // A slow receiver does not keep the free lanes from what fell due meanwhile.
+        match tokio::time::timeout(POLL, lanes.next()).await {
+            Ok(Some(n)) => sent += n,
+            Ok(None) => return Ok(sent),
+            Err(_) => {}
+        }
     }
-    Ok(sent)
+}
+
+/// Claims an endpoint with something due that nobody delivers to: of the company with the fewest under way, the one
+/// that waited longest. Returns it with its lease, which tells this claim from a later one.
+async fn claim_endpoint(st: &AppState) -> AppResult<Option<(Uuid, OffsetDateTime)>> {
+    let sql = format!(
+        "UPDATE webhook_endpoints SET busy_until = now() + interval '2 minutes' WHERE id = ( \
+           SELECT e.id FROM webhook_endpoints e \
+           CROSS JOIN LATERAL (SELECT min(d.next_attempt_at) AS since FROM webhook_deliveries d \
+                               WHERE d.endpoint_id = e.id AND {DUE}) due \
+           CROSS JOIN LATERAL (SELECT count(*) AS n FROM webhook_endpoints b \
+                               WHERE b.company_id = e.company_id AND b.busy_until > now()) busy \
+           WHERE e.active AND {TOKEN_LIVE} AND due.since IS NOT NULL AND busy.n < $1 \
+             AND COALESCE(e.busy_until, '-infinity') < now() AND COALESCE(e.held_until, '-infinity') <= now() \
+           ORDER BY busy.n, due.since LIMIT 1 FOR UPDATE OF e SKIP LOCKED) \
+         RETURNING id, busy_until"
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(COMPANY_LANES).fetch_optional(&st.db).await?)
+}
+
+/// Sends a claimed endpoint's due deliveries one after another until none is left, one fails or the claim's time is
+/// up, then lets it go; returns how many were attempted.
+async fn serve(st: &AppState, key: &Secret32, (endpoint, lease): (Uuid, OffsetDateTime)) -> usize {
+    // Each row is claimed right before its send. A failure holds the endpoint back (`held_until`).
+    let claim = format!(
+        "UPDATE webhook_deliveries SET state = 'delivering', lease_until = now() + interval '2 minutes', \
+                attempts = attempts + 1 \
+         WHERE id = (SELECT d.id FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id = d.endpoint_id \
+                     WHERE d.endpoint_id = $1 AND {DUE} AND e.active AND COALESCE(e.held_until, '-infinity') <= now() \
+                     ORDER BY d.next_attempt_at, d.created_at LIMIT 1 FOR UPDATE OF d SKIP LOCKED) \
+         RETURNING id, event_id, attempts"
+    );
+    let (started, mut sent) = (Instant::now(), 0);
+    while sent < CLAIM_ROWS && started.elapsed() < CLAIM_TIME {
+        let next = async {
+            let row: Option<(Uuid, Uuid, i32)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(claim.as_str())).bind(endpoint).fetch_optional(&st.db).await?;
+            let Some((id, event, attempts)) = row else { return Ok(false) };
+            deliver_one(st, key, id, endpoint, event, attempts).await.map(|()| true)
+        };
+        match next.await {
+            Ok(true) => sent += 1,
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!("webhook delivery to endpoint {endpoint} failed: {e:?}");
+                break;
+            }
+        }
+    }
+    let free = sqlx::query("UPDATE webhook_endpoints SET busy_until = NULL WHERE id = $1 AND busy_until = $2")
+        .bind(endpoint)
+        .bind(lease)
+        .execute(&st.db)
+        .await;
+    if let Err(e) = free {
+        tracing::warn!("webhook endpoint {endpoint} not released, waits for its lease: {e}");
+    }
+    sent
 }
 
 async fn deliver_one(
@@ -304,15 +374,17 @@ async fn deliver_one(
         "data": serde_json::from_str::<Value>(&ev.get::<String, _>("data")).unwrap_or_default(),
     })
     .to_string();
-    let secret = crypto::decrypt(&secret_key(key, endpoint), &aad(endpoint), &e.get::<Vec<u8>, _>("wrapped_secret"))
-        .map_err(|_| AppError::internal("webhook secret does not open: WEBHOOK_KEY changed?"))?;
-    let secret = String::from_utf8_lossy(&secret).to_string();
+    let secret = crypto::decrypt(&secret_key(key, endpoint), &aad(endpoint), &e.get::<Vec<u8>, _>("wrapped_secret"));
     let started = Instant::now();
-    let url = open_url(Some(key), &e)
-        .ok_or_else(|| AppError::internal("webhook address does not open: WEBHOOK_KEY changed?"))?;
-    let outcome: Result<u16, String> = match check_url(st, &url).await {
+    let target = match secret.ok().zip(open_url(Some(key), &e)) {
+        Some((secret, url)) => {
+            check_url(st, &url).await.map(|url| (String::from_utf8_lossy(&secret).into_owned(), url))
+        }
+        None => Err("key_changed"), // saved under another WEBHOOK_KEY
+    };
+    let outcome: Result<u16, String> = match target {
         Err(code) => Err(code.to_string()),
-        Ok(url) => {
+        Ok((secret, url)) => {
             let sent = client(st.cfg.webhooks.allow_private)
                 .post(url)
                 .timeout(Duration::from_secs(10))
@@ -349,10 +421,12 @@ async fn deliver_one(
             if done.rows_affected() == 0 {
                 return Ok(());
             }
-            sqlx::query("UPDATE webhook_endpoints SET failures = 0 WHERE id = $1")
-                .bind(endpoint)
-                .execute(&st.db)
-                .await?;
+            sqlx::query(
+                "UPDATE webhook_endpoints SET failures = 0, failing_since = NULL, held_until = NULL WHERE id = $1",
+            )
+            .bind(endpoint)
+            .execute(&st.db)
+            .await?;
         }
         Err(err) => {
             let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
@@ -419,14 +493,18 @@ async fn deliver_one(
             if done.rows_affected() == 0 {
                 return Ok(());
             }
+            // The endpoint's other deliveries wait a little: every few minutes one of them finds out whether the receiver
+            // is back, and then the rest follow at once.
             let paused: Option<bool> = sqlx::query_scalar(
-                "UPDATE webhook_endpoints SET failures = failures + 1, \
-                        active = CASE WHEN failures + 1 >= $2 THEN false ELSE active END, \
-                        paused_reason = CASE WHEN failures + 1 >= $2 THEN 'failing' ELSE paused_reason END \
+                "UPDATE webhook_endpoints SET failures = failures + 1, failing_since = COALESCE(failing_since, now()), \
+                        held_until = now() + make_interval(mins => CASE WHEN failures = 0 THEN 1 ELSE 5 END), \
+                        active = COALESCE(failing_since > now() - make_interval(hours => $2), true), \
+                        paused_reason = CASE WHEN failing_since <= now() - make_interval(hours => $2) THEN 'failing' \
+                                             ELSE paused_reason END \
                  WHERE id = $1 AND active RETURNING NOT active",
             )
             .bind(endpoint)
-            .bind(PAUSE_AFTER)
+            .bind(PAUSE_HOURS)
             .fetch_optional(&st.db)
             .await?;
             if paused == Some(true) {
@@ -440,12 +518,13 @@ async fn deliver_one(
 
 /// Delivers due events every few seconds and prunes old ones hourly. Runs on every instance.
 pub async fn worker(st: AppState) {
-    let mut round: u64 = 0;
+    let mut cleaned: Option<Instant> = None;
     loop {
         if let Err(e) = deliver_due(&st).await {
             tracing::warn!("webhook delivery failed: {e:?}");
         }
-        if round % 1200 == 0 {
+        if cleaned.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
+            cleaned = Some(Instant::now());
             if let Err(e) = seal_urls(&st).await {
                 tracing::warn!("webhook addresses not encrypted: {e:?}");
             }
@@ -453,8 +532,7 @@ pub async fn worker(st: AppState) {
                 .execute(&st.db)
                 .await;
         }
-        round += 1;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -626,11 +704,13 @@ async fn update(
         Some(url) => Some(seal_url(&enabled_key(&st)?, id, url)),
         None => None,
     };
-    // Resuming clears the failure count and the pause reason.
+    // Resuming clears the failures and the pause reason; it and a new address let what waited go out at once.
     let row = sqlx::query(
         "UPDATE webhook_endpoints SET url_enc = COALESCE($3, url_enc), url = CASE WHEN $3 IS NULL THEN url END, description = COALESCE($4, description), \
                 events = COALESCE($5, events), active = COALESCE($6, active), \
                 failures = CASE WHEN $6 THEN 0 ELSE failures END, \
+                failing_since = CASE WHEN $6 OR $3 IS NOT NULL THEN NULL ELSE failing_since END, \
+                held_until = CASE WHEN $6 OR $3 IS NOT NULL THEN NULL ELSE held_until END, \
                 paused_reason = CASE WHEN $6 IS NULL THEN paused_reason WHEN $6 THEN NULL ELSE 'paused' END \
          WHERE id = $1 AND company_id = $2 \
          RETURNING id, url, url_enc, description, events, active, paused_reason, failures, created_at",
@@ -644,6 +724,14 @@ async fn update(
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(AppError::not_found)?;
+    if req.active == Some(true) {
+        sqlx::query(
+            "UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'",
+        )
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+    }
     let action = match req.active {
         Some(false) => "webhook.paused",
         Some(true) => "webhook.resumed",
@@ -776,6 +864,8 @@ async fn redeliver(
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    // Asked for by a person: not held back by the endpoint's last failure.
+    sqlx::query("UPDATE webhook_endpoints SET held_until = NULL WHERE id = $1").bind(id).execute(&st.db).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

@@ -177,6 +177,9 @@ async fn change(
     Input(req): Input<ChangeIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
+    if req.prorate {
+        crate::sales::warm_recurring(&st, &ctx, id, Some(invoices::today())).await?;
+    }
     let mut tx = ctx.begin(&st.db).await?;
     let r = crate::sales::lock_recurring(&mut tx, &ctx, id, "invoice").await?;
     let mut d = r.data.clone();

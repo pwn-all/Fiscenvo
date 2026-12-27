@@ -1202,7 +1202,7 @@ async fn lookup_lei(
         .map_err(|e| {
             AppError::new(StatusCode::FAILED_DEPENDENCY, "lookup_failed", format!("GLEIF unreachable: {e}"))
         })?;
-    if res.status() == reqwest::StatusCode::NOT_FOUND {
+    if res.status() == reqwest::StatusCode::NOT_FOUND && !crate::web_page(&res) {
         return Err(AppError::not_found());
     }
     let body: serde_json::Value = res

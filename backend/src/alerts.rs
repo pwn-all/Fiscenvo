@@ -1,7 +1,7 @@
 //! Security alerts and the user's security events.
 //!
-//! `audit()` flags rows whose action is listed in [`ALERTS`]; [`worker`] claims them (one instance
-//! per row, `FOR UPDATE SKIP LOCKED`) and emails the affected user or the company's owners and
+//! `audit()` flags rows whose action is listed in [`ALERTS`]; [`worker`] takes them (one instance at a time, a
+//! lease; no transaction is open while a letter is sent) and emails the affected user or the company's owners and
 //! admins through the instance mailer. Alerts are rate-limited per recipient and action.
 //! To alert on a new audit action, add one line to [`ALERTS`].
 
@@ -157,6 +157,12 @@ pub const ALERTS: &[Alert] = &[
         To::Admins,
         "A payment provider reported a payment dated outside the invoice's dates. It was not recorded: check it in the provider's dashboard and record it by hand if it is genuine.",
         "أبلغ أحد مزودي خدمات الدفع عن دفعة تاريخها خارج نطاق تواريخ الفاتورة. ولم يتم تسجيلها: يرجى التحقق منها في لوحة التحكم الخاصة بالمزود وتسجيلها يدويًّا إذا كانت صحيحة.",
+    ),
+    alert(
+        "payments.refund_returned",
+        To::Admins,
+        "A card refund that had been confirmed failed afterwards: the payment provider returned the money to your balance and the customer was not paid. Open the invoice or credit note, reverse the recorded refund and pay the customer another way.",
+        "فشل ردّ مبلغ إلى بطاقة بعد تأكيده: أعاد مزود خدمة الدفع المبلغ إلى رصيدكم ولم يستلمه العميل. افتح الفاتورة أو الإشعار الدائن، واعكس الاسترداد المسجَّل، ثم ادفع للعميل بطريقة أخرى.",
     ),
     alert(
         "messenger.enabled",
@@ -336,62 +342,75 @@ pub async fn worker(st: AppState) {
     }
 }
 
-/// Claims and sends every pending alert; returns the number of emails sent. A batch stays locked (and
-/// pending) until it has been handled, so a crash part-way sends it again rather than losing it; the
-/// per-recipient rate limit keeps such repeats rare.
+/// How long one round goes on taking alerts: with the slowest last one (`smtp::deliver`) within the lease's ten minutes.
+const ROUND: std::time::Duration = std::time::Duration::from_secs(7 * 60);
+
+/// Sends every pending alert, oldest first; returns the number of emails sent. An alert stays pending until its letters
+/// were handled, so a crash part-way sends it again rather than losing it; the per-recipient rate limit keeps such
+/// repeats rare. A letter the mail server asks to repeat later goes again in the background (`mail::send_later_with`).
 pub async fn deliver_pending(st: &AppState) -> AppResult<usize> {
-    let mut sent = 0;
-    loop {
-        let mut tx = st.db.begin().await?;
-        let rows = sqlx::query(
-            "SELECT id, company_id, user_id, action, details::text AS details, ip, created_at FROM audit_log \
-             WHERE alert_pending ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        if rows.is_empty() {
-            return Ok(sent);
-        }
-        let ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
-        // No SMTP: the events stay visible in the app.
-        if let Some(mailer) = st.mailer.clone() {
-            sent += send_batch(st, &mailer, rows).await?;
-        }
-        sqlx::query("UPDATE audit_log SET alert_pending = false WHERE id = ANY($1)")
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-    }
+    crate::with_lease(&st.db, "security-alerts", send_pending(st)).await?.unwrap_or(Ok(0))
 }
 
-async fn send_batch(st: &AppState, mailer: &crate::mail::Mailer, rows: Vec<sqlx::postgres::PgRow>) -> AppResult<usize> {
-    let mut sent = 0;
-    for r in rows {
-        let action: String = r.get("action");
-        let Some(alert) = find(&action) else { continue };
-        let company: Option<Uuid> = r.get("company_id");
-        let details: Value = serde_json::from_str(&r.get::<String, _>("details")).unwrap_or_default();
-        let to = recipients(st, alert.to, company, r.get("user_id"), &details).await?;
-        let body = body(st, alert, company, r.get("user_id"), r.get("ip"), r.get("created_at")).await?;
-        for email in to {
-            let scope = company.map(|c| c.to_string()).unwrap_or_default();
-            let limited = st.guard.hit(&format!("alert:{action}:{scope}:{email}"), 1, 900).await.is_err()
-                || st.guard.hit(&format!("alert:{email}"), 20, 3600).await.is_err();
-            if limited {
-                continue;
+async fn send_pending(st: &AppState) -> AppResult<usize> {
+    // No SMTP: the events stay visible in the app.
+    let Some(mailer) = &st.mailer else {
+        sqlx::query("UPDATE audit_log SET alert_pending = false WHERE alert_pending").execute(&st.db).await?;
+        return Ok(0);
+    };
+    let (started, mut sent) = (std::time::Instant::now(), 0);
+    while started.elapsed() < ROUND {
+        let next = sqlx::query(
+            "SELECT id, company_id, user_id, action, details::text AS details, ip, created_at FROM audit_log \
+             WHERE alert_pending ORDER BY id LIMIT 1",
+        )
+        .fetch_optional(&st.db)
+        .await?;
+        let Some(r) = next else { break };
+        sent += send_one(st, mailer, &r).await?;
+        sqlx::query("UPDATE audit_log SET alert_pending = false WHERE id = $1")
+            .bind(r.get::<i64, _>("id"))
+            .execute(&st.db)
+            .await?;
+    }
+    Ok(sent)
+}
+
+async fn send_one(st: &AppState, mailer: &std::sync::Arc<mail::Mailer>, r: &sqlx::postgres::PgRow) -> AppResult<usize> {
+    const SUBJECT: &str = "Fiscenvo security alert / تنبيه أمني";
+    let action: String = r.get("action");
+    let Some(alert) = find(&action) else { return Ok(0) };
+    let company: Option<Uuid> = r.get("company_id");
+    let details: Value = serde_json::from_str(&r.get::<String, _>("details")).unwrap_or_default();
+    let body = body(st, alert, company, r.get("user_id"), r.get("ip"), r.get("created_at")).await?;
+    let mut to = Vec::new();
+    for email in recipients(st, alert.to, company, r.get("user_id"), &details).await? {
+        let scope = company.map(|c| c.to_string()).unwrap_or_default();
+        let limited = st.guard.hit(&format!("alert:{action}:{scope}:{email}"), 1, 900).await.is_err()
+            || st.guard.hit(&format!("alert:{email}"), 20, 3600).await.is_err();
+        if !limited {
+            to.push(email);
+        }
+    }
+    // Side by side: a server that hangs costs one letter's time, however many the recipients.
+    let letters =
+        futures_util::future::join_all(to.iter().map(|email| mailer.send(email, SUBJECT, body.clone()))).await;
+    let (mut sent, mut again) = (0, Vec::new());
+    for (email, letter) in to.into_iter().zip(letters) {
+        match letter {
+            Ok(()) => {
+                sent += 1;
+                tracing::info!(target: "security", action = "security.alert_sent", alert = action.as_str(), outcome = "success");
             }
-            match mailer.send(&email, "Fiscenvo security alert / تنبيه أمني", body.clone()).await {
-                Ok(()) => {
-                    sent += 1;
-                    tracing::info!(target: "security", action = "security.alert_sent", alert = action.as_str(), outcome = "success");
-                }
-                Err(e) => {
-                    tracing::warn!(target: "security", action = "security.alert_sent", alert = action.as_str(), outcome = "failure", "{e}")
+            Err(e) => {
+                tracing::warn!(target: "security", action = "security.alert_sent", alert = action.as_str(), outcome = "failure", "{e}");
+                if mail::passing(&e) {
+                    again.push(email);
                 }
             }
         }
     }
+    mail::send_again(mailer.clone(), again, SUBJECT.into(), body);
     Ok(sent)
 }
 

@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { returnedRefunds } from '#lib/sales.ts';
 	import { askDuplicate } from '#lib/duplicate.ts';
 	import { problemLabel } from '#lib/problems.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
@@ -298,6 +299,23 @@
 
 	function openClose(r: OnlineRefund) {
 		[closing, close, closeErrors, closeOpen] = [r, { outcome: 'refunded', reference: r.reference ?? '', date: today(), note: '' }, {}, true];
+	}
+
+	// Confirmed, then sent back by the customer's bank: the money is in the provider's balance and the customer was not
+	// paid. Only a person knows whether they were paid since, so an owner or admin reverses the recorded refund.
+	const returned = $derived(returnedRefunds(refunds));
+	async function reverseRefund(r: OnlineRefund) {
+		if (!(await ask({ title: t('rf.reverse_title'), body: t('rf.reverse_body', { amount: money(r.amount, inv?.currency) }), confirm: t('rf.reverse') }))) return;
+		busy = 'reverse';
+		try {
+			const res = await post<Invoice>(`${base}/refunds/${r.id}/reverse`);
+			[inv, refunds] = [res, res.online_refunds ?? []];
+			toast(t('rf.reversed'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
 	}
 
 	async function closeRefund(e: SubmitEvent) {
@@ -916,6 +934,17 @@
 									</div>
 								{/if}
 							{/each}
+							{#each returned as r (r.id)}
+								<div class="alert danger stack tight small" role="alert">
+									<span><strong>{t('rf.returned')} · <span class="num">{money(r.amount, inv.currency)}</span></strong>{r.message ? ` · ${r.message}` : ''}</span>
+									<span>{t('rf.returned_hint', { date: dateTime(r.returned_at ?? '') })}</span>
+									{#if !credit && r.credit_note_id}
+										<a href="/c/{cid}/invoices/{r.credit_note_id}">{t('rf.returned_on')}</a>
+									{:else if isAdmin()}
+										<div class="row"><button class="btn sm" onclick={() => reverseRefund(r)} disabled={!!busy}>{t('rf.reverse')}</button></div>
+									{/if}
+								</div>
+							{/each}
 							{#if inv.payments.length}
 								<ul class="list">
 									{#each inv.payments as p (p.id)}
@@ -927,9 +956,10 @@
 													{#if p.applied_with}
 														{t('cr.applied_entry')} · <a href="/c/{cid}/invoices/{p.applied_with}" class="mono">{p.reference ?? ''}</a>
 													{:else}
-														{credit ? `${t('cr.refund_entry')} · ` : ''}{p.cheque ? '' : p.method === 'loyalty' ? t('pos.tender.loyalty') : tc('pm', p.method)}{p.reference ? `${p.cheque ? '' : ' · '}${p.reference}` : ''}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}
+														{credit ? `${t(Number(p.amount) < 0 && !p.cheque ? 'rf.returned' : 'cr.refund_entry')} · ` : ''}{p.cheque ? '' : p.method === 'loyalty' ? t('pos.tender.loyalty') : tc('pm', p.method)}{p.reference ? `${p.cheque ? '' : ' · '}${p.reference}` : ''}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}
 													{/if}
 													{#if p.cheque}{' · '}<a href="/c/{cid}/bank?view=cheques&cheque={p.cheque}">{Number(p.amount) < 0 ? t('chq.returned_entry') : t('chq.in_register')}</a>{/if}
+													{#if p.rate_missing}{' · '}{t('pay.rate_missing', { date: date(p.rate_missing) })}{/if}
 												</span>
 											</span>
 											<!-- Numbering a voucher writes the payment: read-only members reprint numbered ones only. -->
