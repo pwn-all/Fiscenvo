@@ -1770,6 +1770,18 @@ pub fn sif(settings: &PayrollSettings, month: Date, lines: &[RunLine], created: 
 // Ledger
 // ---------------------------------------------------------------------------
 
+/// The company's payroll is left out of this member's books (`postings`): it has runs in them, and nobody granted the
+/// member payroll totals (`access::split`). Reports made from those books must say so.
+pub(crate) async fn hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(!ctx.payroll_totals
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
+        )
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?)
+}
+
 /// Payroll postings, each with the only basis it belongs to (`None`: both).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     if !ctx.payroll_totals {

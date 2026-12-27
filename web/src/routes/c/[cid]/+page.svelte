@@ -9,6 +9,8 @@
 	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
 	import CashflowChart from '#lib/components/CashflowChart.svelte';
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
+	import BankBalances from '#lib/components/BankBalances.svelte';
+	import type { BankBalances as Balances } from '#lib/bank.ts';
 	import Amount from '#lib/components/Amount.svelte';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
@@ -23,6 +25,7 @@
 	let range = $state<6 | 12>(Number(localStorage.getItem('dash_range')) === 12 ? 12 : 6);
 	let feed = $state<'all' | 'invoices' | 'expenses'>('all');
 	// The next 13 weeks (docs/REPORTS.md "Cash-flow forecast"): its lowest balance and the first week below zero.
+	let bank = $state<Balances | null>(null);
 	let forecast = $state<{ lowest: string | null; shortfall: string | null; periods: { start: string; closing: string }[] } | null>(null);
 
 	$effect(() => {
@@ -44,6 +47,8 @@
 					if (id === cid) vat = current;
 				}
 			}, () => {});
+			bank = null;
+			if (level('bank') !== 'none') get<Balances>(`/api/companies/${id}/bank/balances`).then((b) => id === cid && (bank = b), () => {});
 			forecast = null;
 			if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => (forecast = f), () => {});
 			await loadDashboard(id);
@@ -166,7 +171,7 @@
 			{#each ['rev', 'exp', 'hero', 'act', 'age', 'flow'] as a (a)}<div class="skeleton" style="grid-area: {a}; min-height: 150px"></div>{/each}
 		</div>
 	{:else}
-		<div class="bento">
+		<div class="bento" class:banked={!!bank}>
 			<a class="card hero rise" href="/c/{cid}/invoices" style="--i: 0">
 				<div class="card-top">
 					<h2>{t('dash.receivable')}</h2>
@@ -205,6 +210,8 @@
 					<div class="stat-value"><Amount value={data.expenses_month} animate /></div>
 					<span class="small muted">{t('dash.this_month')}</span>
 				</a>
+
+				{#if bank}<BankBalances {cid} data={bank} />{/if}
 
 				<div class="pair" style="grid-area: due">
 					{#if deadline}
@@ -411,6 +418,15 @@
 			'rev hero act'
 			'exp hero act'
 			'age due act'
+			'age flow vat'
+			'top flow vat';
+	}
+	.bento.banked {
+		grid-template-areas:
+			'rev hero act'
+			'exp hero act'
+			'bank bank act'
+			'age due vat'
 			'age flow vat'
 			'top flow vat';
 	}
@@ -669,6 +685,16 @@
 				'act age'
 				'vat top';
 		}
+		.bento.banked {
+			grid-template-areas:
+				'hero hero'
+				'rev exp'
+				'bank bank'
+				'due due'
+				'flow flow'
+				'act age'
+				'vat top';
+		}
 	}
 
 	/* Phone: a big figure with actions on the dark page, everything else on a sheet. */
@@ -759,6 +785,17 @@
 			border-start-start-radius: 32px;
 			border-start-end-radius: 32px;
 			background: var(--surface);
+		}
+		.banked .rest {
+			grid-template-areas:
+				'rev exp'
+				'bank bank'
+				'due due'
+				'act act'
+				'flow flow'
+				'age age'
+				'vat vat'
+				'top top';
 		}
 		.rest > .card,
 		.pair > .card {

@@ -37,8 +37,9 @@
 	let imports = $state<BankImport[]>([]);
 	let error = $state('');
 	let aiEnabled = $state(false);
-	let selected = $state(''); // '' = all accounts
-	let status = $state<BankStatus | 'all'>('unmatched');
+	// '' = all accounts; `?account=` (the dashboard's bank card) opens one with all its lines.
+	let selected = $state(page.url.searchParams.get('account') ?? '');
+	let status = $state<BankStatus | 'all'>(page.url.searchParams.has('account') ? 'all' : 'unmatched');
 	let q = $state('');
 	let pageNo = $state(1);
 	const SIZE_KEY = 'bank_page_size';

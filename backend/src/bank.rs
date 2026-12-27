@@ -1449,6 +1449,55 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     }))
 }
 
+/// What each account in use holds and the totals in AED, for the dashboard and the Bank page (docs/BANK.md "Balances and
+/// totals"). Money in another currency is worth today's rate (IAS 21.23(a)), the account's own rate when none was
+/// published. `books`, the ledger balance of the account's code, is for members who read the whole ledger: without
+/// payroll totals the salaries paid would be missing from it.
+async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let today = crate::filings::today();
+    let accounts: Vec<_> = load_accounts(&st, &ctx).await?.into_iter().filter(|(_, a)| !a.archived).collect();
+    let txs = load_txs(&st, &ctx, None, None).await?;
+    let whole = ctx.reaches(Area::Accounting, false) && !crate::payroll::hidden(&st, &ctx).await?;
+    // Payments recorded without an account post to 1010, whether or not an account has that code.
+    let unassigned = whole && !accounts.iter().any(|(_, a)| a.ledger_code == acct::BANK);
+    let codes: Vec<String> = accounts
+        .iter()
+        .filter(|(_, a)| whole || a.cash())
+        .map(|(_, a)| a.ledger_code.clone())
+        .chain(unassigned.then(|| acct::BANK.into()))
+        .collect();
+    let books = ledger_balances(&st, &ctx, &codes, today).await?;
+    let mut rates: HashMap<&str, Option<Decimal>> = HashMap::new();
+    let mut totals: BTreeMap<&str, Decimal> =
+        ["bank", "cash", "clearing", "card"].into_iter().map(|k| (k, round2(Decimal::ZERO))).collect();
+    let mut in_books = totals.clone();
+    let mut rows = Vec::with_capacity(accounts.len());
+    for (id, a) in &accounts {
+        if a.currency != AED && !rates.contains_key(a.currency.as_str()) {
+            rates.insert(&a.currency, crate::fx::settlement_rate(&st, &ctx, &a.currency, today).await);
+        }
+        let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
+        let booked = books.get(&a.ledger_code).copied();
+        let held = booked.filter(|_| a.cash()).unwrap_or_else(|| balance(a, &lines));
+        let aed = round2(held * rates.get(a.currency.as_str()).copied().flatten().unwrap_or_else(|| a.rate()));
+        let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
+        *totals.entry(kind).or_default() += aed;
+        *in_books.entry(kind).or_default() += booked.unwrap_or_default();
+        rows.push(json!({
+            "id": id, "name": a.name, "kind": kind, "bank": a.bank, "iban": a.iban, "currency": a.currency,
+            "balance": held, "balance_aed": aed, "books": booked.filter(|_| whole),
+            "last_date": lines.first().map(|t| t.date.to_string()),
+            "unmatched": lines.iter().filter(|t| t.data.status() == "unmatched").count(),
+        }));
+    }
+    let unassigned = books.get(acct::BANK).copied().filter(|b| unassigned && !b.is_zero());
+    *in_books.entry("bank").or_default() += unassigned.unwrap_or_default();
+    Ok(Json(json!({
+        "as_of": today.to_string(), "accounts": rows, "totals": totals,
+        "books": whole.then_some(in_books), "unassigned": unassigned,
+    })))
+}
+
 /// A payment plugin's reported settlements as statement rows of its clearing account: each charge, its fee, and one
 /// payout per batch (its reference, else its day). A settlement dated today or later leaves out its fee and payout:
 /// its batch may still grow, and a payout imported short would stay beside the full one (an import's duplicate key
@@ -6284,6 +6333,7 @@ pub fn routes() -> Router<AppState> {
     let p = "/api/companies/{cid}/bank";
     Router::new()
         .route(&format!("{p}/accounts"), get(list_accounts).post(create_account))
+        .route(&format!("{p}/balances"), get(balances))
         .route(&format!("{p}/accounts/{{id}}"), put(update_account).delete(delete_account))
         .route(&format!("{p}/accounts/{{id}}/archive"), post(archive_account))
         .route(&format!("{p}/accounts/{{id}}/preview"), post(preview))

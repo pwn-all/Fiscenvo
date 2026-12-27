@@ -833,7 +833,7 @@ async fn build_for(
         }
     }
     let mut warnings = Vec::new();
-    if payroll_hidden(st, ctx).await? {
+    if crate::payroll::hidden(st, ctx).await? {
         warnings.push("payroll_not_included");
     }
     if snap.drafts > 0 {
@@ -916,17 +916,6 @@ fn company_table(profile: &crate::company::CompanyProfile, trn: Option<&str>, fr
         FAF_VERSION.into(),
     ]);
     out + "CompInfoEnd\r\n"
-}
-
-/// Payroll postings are hidden from this member (`access::split`; docs/FAF.md, open point 8).
-async fn payroll_hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
-    Ok(!ctx.payroll_totals
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM payroll_runs WHERE company_id = $1 AND status <> 'draft')",
-        )
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?)
 }
 
 /// The General Ledger table: every posting line dated in the period, with the running balance of its
@@ -1591,7 +1580,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     out += "SFEnd\r\n";
 
     let mut warnings = Vec::new();
-    if payroll_hidden(st, ctx).await? {
+    if crate::payroll::hidden(st, ctx).await? {
         warnings.push("payroll_not_included");
     }
     if trn.is_none() {

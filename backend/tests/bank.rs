@@ -2699,6 +2699,98 @@ async fn import_lines(
     lines_by_ref(&all).into_iter().map(|(k, v)| (k, v["id"].as_str().unwrap().to_string())).collect()
 }
 
+/// The bank summary of the dashboard: each account in use with what its lines and the books say it holds, and the totals
+/// in AED by kind. A card is money owed, a float holds what the books say, an archived account leaves the totals, and a
+/// payment recorded without an account is named.
+#[tokio::test]
+async fn balances_total_every_account_in_use() {
+    let Some((mut co, acc, _, inv)) = falcon_co("Falcon Balances LLC").await else { return };
+    let (base, today) = (co.base.clone(), support::today().to_string());
+    let (bank, balances) = (format!("{base}/bank"), format!("{base}/bank/balances"));
+    let u = &mut co.owner;
+    let mut ids = Vec::new();
+    for a in [
+        json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725", "opening_balance": "1000" }),
+        json!({ "name": "Petty cash", "kind": "cash" }),
+        json!({ "name": "Visa", "kind": "card" }),
+        json!({ "name": "Closed", "opening_balance": "70000" }),
+    ] {
+        ids.push(support::id(&u.post(&format!("{bank}/accounts"), a).await));
+    }
+    let [_, float, card, closed] = &ids[..] else { unreachable!() };
+    u.post(&format!("{bank}/accounts/{closed}/archive"), json!({ "archived": true })).await;
+    import_lines(u, &base, &acc, "05/12/2026;Oasis;R1;;1050.00\n06/12/2026;DEWA;R2;300.00;\n").await;
+    import_lines(u, &base, card, "07/12/2026;Salik;R3;200.00;\n").await;
+    // 500 from the bank to the float, not on the statement yet, and the invoice paid by hand into 1010.
+    let top_up = json!({ "date": today, "amount": "500", "description": "Top-up", "transfer_account_id": acc });
+    u.post(&format!("{bank}/accounts/{float}/entries"), top_up).await;
+    let paid = json!({ "date": "2026-12-05", "amount": "1050", "method": "30" });
+    u.post(&format!("{base}/invoices/{inv}/payments"), paid).await;
+
+    let got = u.get(&balances).await;
+    let rows: Vec<_> = got["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let [name, kind, books] = ["name", "kind", "books"].map(|k| a[k].as_str().unwrap());
+            let figures = [&a["balance"], &a["balance_aed"]].map(support::d);
+            (name, kind, figures, dec(books), a["unmatched"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Current", "bank", [dec("750"), dec("750")], dec("550"), 2),
+            ("Dollars", "bank", [dec("1000"), dec("3672.5")], dec("0"), 0),
+            ("Petty cash", "cash", [dec("500"), dec("500")], dec("500"), 0),
+            ("Visa", "card", [dec("-200"), dec("-200")], dec("0"), 1),
+        ],
+        "{got}"
+    );
+    let totals = |v: &Value| ["bank", "cash", "clearing", "card"].map(|k| support::d(&v[k]));
+    assert_eq!(totals(&got["totals"]), [dec("4422.5"), dec("500"), dec("0"), dec("-200")]);
+    assert_eq!(totals(&got["books"]), [dec("550"), dec("500"), dec("0"), dec("0")]);
+    assert_eq!((got["as_of"].as_str(), &got["unassigned"]), (Some(today.as_str()), &Value::Null));
+    assert_eq!(got["accounts"][0]["last_date"], "2026-12-06");
+    assert_eq!(balance(&mut u.b, &base, &today, "1010").await, dec("550"), "the trial balance's figure");
+
+    // Once payroll has run, an accountant's books leave the salaries paid out: no book figures, unless granted totals.
+    let employee = json!({ "name": "Omar Haddad", "nationality": "JO", "person_id": "12345678", "joining_date": "2025-06-01",
+        "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": "7000", "housing": "3000",
+        "transport": "500", "other_allowances": "0" });
+    u.post(&format!("{base}/employees"), employee).await;
+    let run = support::id(&u.post(&format!("{base}/payroll/runs"), json!({ "month": "2026-11" })).await);
+    let mut omar = co.member("Omar Haddad", "accountant", None).await;
+    assert_eq!(omar.get(&balances).await["books"]["bank"], got["books"]["bank"], "a draft run posts nothing");
+    co.owner.b.approve_payroll(&format!("{base}/payroll/runs/{run}")).await;
+    let hidden = omar.get(&balances).await;
+    assert_eq!((&hidden["books"], &hidden["accounts"][0]["books"]), (&Value::Null, &Value::Null), "{hidden}");
+    assert_eq!(hidden["totals"], got["totals"]);
+    let access = format!("{base}/members/{}/access", omar.id);
+    co.owner.put(&access, json!({ "access": { "payroll": "totals" } })).await;
+    assert_eq!(omar.get(&balances).await["books"], got["books"]);
+
+    // No account on 1010: what was recorded there is named and stays in the books' total.
+    let Some(mut other) =
+        support::Co::start("Sara", support::profile("No Accounts LLC", "بلا حسابات", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = other.base.clone();
+    let u = &mut other.owner;
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = u.post(&format!("{base}/customers"), customer).await;
+    let inv = support::id(&issue(&mut u.b, &base, &customer).await);
+    let paid = json!({ "date": "2026-12-05", "amount": "1050", "method": "30" });
+    u.post(&format!("{base}/invoices/{inv}/payments"), paid).await;
+    let got = u.get(&format!("{base}/bank/balances")).await;
+    assert_eq!(got["accounts"], json!([]));
+    assert_eq!([&got["unassigned"], &got["books"]["bank"]].map(support::d), [dec("1050"); 2]);
+    assert_eq!(support::d(&got["totals"]["bank"]), dec("0"));
+}
+
 /// What a bank line refuses before anything posts: categorisations that would overflow, split a transfer, or pay a
 /// tax return that is not one (or with money in); matches mixing a cheque, transfer, payroll run or facility with
 /// other documents, a difference on a whole-line match, a payroll run for money in or on a card, a recorded receipt
