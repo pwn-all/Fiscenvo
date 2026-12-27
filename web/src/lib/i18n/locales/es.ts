@@ -4001,6 +4001,7 @@ export const es: Record<string, string> = {
   "mp.std.profit_and_loss": "Pérdidas y ganancias",
   "mp.std.balance_sheet": "Balance",
   "mp.std.cash_flow": "Flujo de caja",
+  "mp.std.changes_in_equity": "Variaciones en el patrimonio neto",
   "mp.std.aged_receivables": "Cuentas por cobrar vencidas",
   "mp.std.vat_summary": "Resumen de IVA",
   "mp.saved_reports": "Informes guardados",

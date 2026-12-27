@@ -128,6 +128,7 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 | `profit_and_loss` | the profit and loss statement of **Accounting → Reports** (IFRS for SMEs, IAS 1 or IFRS 18 as the company's framework and the year say; [LEDGER.md](LEDGER.md#financial-statements)) |
 | `balance_sheet` | the classified balance sheet at the period end; earnings of the current and of earlier financial years shown apart |
 | `cash_flow` | the statement of cash flows by the indirect method (operating, investing and financing activities, the effect of exchange rates, cash at the start and at the end), the same as the report in the app ([LEDGER.md](LEDGER.md#cash-flows)) |
+| `changes_in_equity` | share capital, retained earnings and other equity at the start, the profit, what each equity account moved and the end, for the period alone ([LEDGER.md](LEDGER.md#financial-statements)) |
 | `cash_forecast` | the 13-week cash-flow forecast from the day the pack is made: each week's opening, in, out and closing balance ([below](#cash-flow-forecast)); expected, never booked |
 | `aged_receivables` | open invoice balances at the period end by customer and currency: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due") and what was written off as a bad debt, with the AED total, the receivables account 1100 and the difference; payments dated after the period end are ignored ([STATEMENTS.md](STATEMENTS.md#ageing-aged-receivables-and-payables)) |
 | `aged_payables` | the same for bills and supplier credit notes by supplier, reconciled with payables (2000) and what stock receipts and landed costs booked before their bill |
@@ -210,7 +211,7 @@ Mail goes through the company's SMTP server when one is configured, else the ins
 type PackDef = {
   name: string;                                   // 1–100 characters
   reports: string[];                              // saved report ids, up to 20
-  standard: ("profit_and_loss" | "balance_sheet" | "cash_flow" | "aged_receivables" | "vat_summary")[];
+  standard: ("profit_and_loss" | "balance_sheet" | "cash_flow" | "changes_in_equity" | "cash_forecast" | "aged_receivables" | "aged_payables" | "vat_summary")[];
   period: "last_month" | "last_quarter" | "year_to_date" | "last_year";
   schedule: { every: "week" | "month" | "quarter" | "year"; weekday: number; day: number; month?: number };
   members: string[];                              // user ids of current members

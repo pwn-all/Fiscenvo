@@ -3960,6 +3960,7 @@ export const ru: Record<string, string> = {
   "mp.std.profit_and_loss": "Прибыли и убытки",
   "mp.std.balance_sheet": "Бухгалтерский баланс",
   "mp.std.cash_flow": "Денежный поток",
+  "mp.std.changes_in_equity": "Изменения в собственном капитале",
   "mp.std.aged_receivables": "Просроченная дебиторская задолженность",
   "mp.std.vat_summary": "Сводка по НДС",
   "mp.saved_reports": "Сохраненные отчёты",

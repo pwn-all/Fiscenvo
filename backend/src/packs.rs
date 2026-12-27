@@ -31,6 +31,7 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("profit_and_loss", "Profit and loss"),
     ("balance_sheet", "Balance sheet"),
     ("cash_flow", "Cash flow"),
+    ("changes_in_equity", "Changes in equity"),
     ("cash_forecast", "Cash-flow forecast (13 weeks)"),
     ("aged_receivables", "Aged receivables"),
     ("aged_payables", "Aged payables"),
@@ -187,7 +188,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
     let periods = statements::earlier(from, to, compare, 1);
     let (was_from, was_to) = periods[1];
     let payroll = crate::payroll::left_out(st, ctx).await?;
-    let note = format!("{from} – {to} · {basis_name} basis · beside {was_from} – {was_to}{payroll}");
+    let beside = format!(" · beside {was_from} – {was_to}");
     let statement = |kind: &'static str| {
         let spec = statements::Spec {
             kind,
@@ -198,11 +199,14 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
             framework: settings.framework.clone(),
             end_month,
         };
-        statements::sheet(&books.statement(&postings, &spec), note.clone())
+        // Its columns are the parts of equity: one period.
+        let beside = if kind == "changes_in_equity" { "" } else { &beside };
+        let note = format!("{from} – {to} · {basis_name} basis{beside}{payroll}");
+        statements::sheet(&books.statement(&postings, &spec), note)
     };
     for (key, _) in STANDARD.iter().filter(|(k, _)| p.standard.iter().any(|x| x == k)) {
         sheets.push(match *key {
-            "profit_and_loss" | "balance_sheet" | "cash_flow" => statement(key),
+            "profit_and_loss" | "balance_sheet" | "cash_flow" | "changes_in_equity" => statement(key),
             // The next 13 weeks from the day the pack is made (B152): what is expected in and out, never posted.
             "cash_forecast" => {
                 let f = crate::forecast::forecast(st, ctx, &Default::default()).await?;

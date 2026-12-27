@@ -3832,6 +3832,7 @@ export const hi: Record<string, string> = {
   "mp.std.profit_and_loss": "लाभ और हानि",
   "mp.std.balance_sheet": "बैलेंस शीट",
   "mp.std.cash_flow": "नकदी प्रवाह",
+  "mp.std.changes_in_equity": "इक्विटी में परिवर्तन",
   "mp.std.aged_receivables": "वसूली योग्य देयियाँ",
   "mp.std.vat_summary": "VAT सारांश",
   "mp.saved_reports": "सहेजी गई रिपोर्टें",

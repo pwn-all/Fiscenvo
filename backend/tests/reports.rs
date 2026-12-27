@@ -315,7 +315,7 @@ async fn management_packs_schedule_and_send() {
     let cfo = format!("cfo-{run}@board.test");
     let pack = json!({
         "name": "Monthly pack", "reports": [report["id"]],
-        "standard": ["profit_and_loss", "balance_sheet", "cash_flow", "aged_receivables", "vat_summary"],
+        "standard": ["profit_and_loss", "balance_sheet", "cash_flow", "changes_in_equity", "aged_receivables", "vat_summary"],
         "period": "last_month", "schedule": { "every": "month", "day": 1 },
         "members": [me], "emails": [cfo.to_uppercase()], "formats": ["pdf", "xlsx"]
     });
@@ -371,21 +371,34 @@ async fn management_packs_schedule_and_send() {
     assert!(!raw.contains(&ceo_email), "outside recipients do not see the other addresses");
     assert!(raw.contains("application/pdf") && raw.contains("spreadsheetml.sheet"), "both formats attached");
     let body = common::decode_mail(raw);
-    for title in
-        ["Revenue by customer", "Profit and loss", "Balance sheet", "Cash flow", "Aged receivables", "VAT summary"]
-    {
+    for title in [
+        "Revenue by customer",
+        "Profit and loss",
+        "Balance sheet",
+        "Cash flow",
+        "Statement of changes in equity",
+        "Aged receivables",
+        "VAT summary",
+    ] {
         assert!(body.contains(title), "{title} listed in {body}");
     }
     // The pack's statements are the app's (B113, B114): its cash flow sheet is the report beside the month before.
     let end = add_months(m, 1) - Duration::days(1);
     let q = format!("kind=cash_flow&from={m}&to={end}&compare=previous_period&format=xlsx");
     let (_, book) = ceo.call("GET", &format!("{base}/ledger/reports/statement?{q}"), None).await;
-    let rows = |xml: &str| -> String {
-        let at = xml.find("<t>Cash flow statement</t>").expect("the cash flow sheet");
-        let sheet = &xml[at..at + xml[at..].find("</sheetData>").unwrap()];
-        sheet.split_once("<row r=\"4\">").unwrap().1.to_string() // from the header: the title and note differ
+    let sheet = |xml: &str, title: &str| -> String {
+        let at = xml.find(&format!("<t>{title}</t>")).expect(title);
+        xml[at..at + xml[at..].find("</sheetData>").unwrap()].to_string()
     };
-    assert_eq!(rows(&workbook(raw)), rows(book.as_str().unwrap()));
+    // From the header: the title and note differ.
+    let rows = |xml: &str, title: &str| sheet(xml, title).split_once("<row r=\"4\">").unwrap().1.to_string();
+    assert_eq!(rows(&workbook(raw), "Cash flow statement"), rows(book.as_str().unwrap(), "Cash flow statement"));
+    // The columns of the changes in equity are its parts: the period alone.
+    let q = format!("kind=changes_in_equity&from={m}&to={end}&format=xlsx");
+    let (_, book) = ceo.call("GET", &format!("{base}/ledger/reports/statement?{q}"), None).await;
+    let equity = "Statement of changes in equity";
+    assert_eq!(rows(&workbook(raw), equity), rows(book.as_str().unwrap(), equity));
+    assert!(!sheet(&workbook(raw), equity).contains("beside"));
 
     // Due: automation, run by an accountant's visit, sends it once and schedules the next one.
     sqlx::query("UPDATE report_packs SET next_run = $2 WHERE id = $1::uuid")

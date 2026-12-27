@@ -3682,6 +3682,7 @@ export const zh: Record<string, string> = {
   "mp.std.profit_and_loss": "利润表",
   "mp.std.balance_sheet": "资产负债表",
   "mp.std.cash_flow": "现金流",
+  "mp.std.changes_in_equity": "权益变动",
   "mp.std.aged_receivables": "逾期应收账款",
   "mp.std.vat_summary": "增值税汇总",
   "mp.saved_reports": "已保存的报表",
