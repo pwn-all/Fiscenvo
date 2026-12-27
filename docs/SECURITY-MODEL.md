@@ -278,7 +278,9 @@ A session must pass **all** of these checks on every request:
    `timestamp, method, path+query, SHA-256(body)`. JavaScript, an extension or malware that copies the
    cookie cannot copy the private key out of the browser's key store.
 3. **Freshness and replay:** timestamps must be within ±5 minutes. Each signature (normalised to
-   low-S, so a malleated copy is caught) is accepted only once.
+   low-S, so a malleated copy is caught) is accepted only once. The same signed request again does nothing, gets no data
+   and answers `409 request_repeated`. It does not end the session: a browser repeats a request by itself when its
+   connection closed without an answer. A wrong signature ends it.
 4. **Binding:** the browser fingerprint (hash of stable traits), the exact `User-Agent` and the client
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
@@ -809,6 +811,20 @@ in by the host, not trusted:
   recorded, a payment batch sent before it is settled). A handler that panics, a read included, answers the generic
   `500 internal` (the router's panic layer); what it said goes to the log only. Leases are released on
   every path; dropping one outside a runtime leaves it to expire.
+- <a id="answers-kept-for-repeated-requests"></a>**Answers kept for repeated requests.** A write sent with an
+  `Idempotency-Key` is done once ([API.md](API.md#repeating-a-request-safely)). For 24 hours (removed by the hourly
+  housekeeping) `idempotency_keys` holds:
+  - **`id`**: HKDF-SHA256 of the header's UUID with the user's id. No user, company, path or IP address is stored.
+  - **`request`**: HKDF of the UUID with the SHA-256 of method, path and body, so a body with a password or an amount
+    cannot be guessed from it.
+  - **`answer`**: status, headers and body of a successful answer up to 1 MiB, which can hold business data or a secret shown
+    once (a new API token), encrypted (XChaCha20-Poly1305) under a key derived from the UUID and the user's id.
+
+  The UUID is stored nowhere, is taken off the request before a handler runs and is not logged, so a copy of the database
+  opens none of it. Keep `Idempotency-Key` out of your reverse proxy's logs if it logs request headers. An answer is given
+  only after the full check of the session or token, to a freshly signed request with the same body; the person gets what
+  they were already given, also when their role changed since. The rows are in no company backup, and rotating a company
+  key does not concern them.
 - **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
   (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
   with their own page.

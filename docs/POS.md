@@ -295,7 +295,8 @@ sales. Sync the register before clearing any data.
   number. The till sends the original `session_id` with sales and refunds. After closing, a retry can
   retrieve its receipt from that session and cannot post it in the new session. A refund carries a
   `client_id` the same way. The till keeps these ids (and a terminal operation's)
-  after any answer that does not say the request was refused (a network error, a 5xx, a gateway's error), so
+  after any answer that does not say the request was refused (a network error, a 5xx, a gateway's or guest
+  network's page, a session that ended), so
   its retry replays the same sale or refund; only a 4xx with the server's error code starts a new one, and so
   does any change to the cart (items, quantities, discounts, customer, currency): another cart is another sale.
   Card approvals taken for a cart that is cleared are listed as unused, to use or pay back. A

@@ -179,6 +179,38 @@ async fn ai_reaches_only_companies_where_it_is_switched_on() {
         false
     );
 
+    // A write repeated under its key is done once, over MCP and over the HTTP API; a refused call frees the key.
+    let keyed = async |key: &str, path: &str, body: &Value| -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        (status, serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap())
+    };
+    let address = json!({ "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" });
+    let mut create = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": { "name": "create_customer", "arguments": { "company_id": a, "kind": "individual", "street": "Khalifa St",
+                    "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } } });
+    let key = uuid::Uuid::new_v4().to_string();
+    let (_, nameless) = keyed(&key, "/mcp", &create).await;
+    assert_eq!(nameless["result"]["isError"], true, "{nameless}");
+    create["params"]["arguments"]["name"] = json!("Palm Garden");
+    let first = keyed(&key, "/mcp", &create).await;
+    assert_eq!(first.1["result"]["isError"], false, "{}", first.1);
+    assert_eq!(keyed(&key, "/mcp", &create).await, first);
+    let (key, path) = (uuid::Uuid::new_v4().to_string(), format!("/api/companies/{a}/customers"));
+    let body = json!({ "kind": "individual", "name": "Oasis Garden", "address": address });
+    let first = keyed(&key, &path, &body).await;
+    assert_eq!((first.0, keyed(&key, &path, &body).await), (StatusCode::CREATED, first.clone()));
+    let customers = ceo.ok("GET", &path, None).await;
+    assert_eq!(customers.as_array().unwrap().len(), 2, "{customers}");
+
     // OAuth grants follow the same rule.
     let (status, err) = ceo
         .call(

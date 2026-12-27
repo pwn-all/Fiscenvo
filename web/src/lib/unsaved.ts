@@ -14,6 +14,12 @@ const guards = new Set<Dirty>();
 let typed = false;
 export const noteEdit = (e: Event) => void (typed ||= !signedOut.reason && isEdit(e)); // not the sign-in over the page
 
+/**
+ * The `Idempotency-Key` of each write whose answer has not come (api.ts), by method, path and text. It ends with the page
+ * whose form would send it again: the same payment entered later is another one. The assistant stays open over every page.
+ */
+export const unanswered = new Map<string, string>();
+
 /** Whether going away now could lose work; also true after a save on a page that stayed open. */
 export const hasUnsaved = () => typed || [...guards].some((dirty) => dirty('leave'));
 
@@ -33,6 +39,8 @@ export function askBeforeLeaving() {
 		})
 	);
 	afterNavigate(({ from, to }) => {
-		if (from?.url.pathname !== to?.url.pathname) typed = false;
+		if (from?.url.pathname === to?.url.pathname) return;
+		typed = false;
+		for (const write of unanswered.keys()) if (!write.includes('/chats')) unanswered.delete(write);
 	});
 }

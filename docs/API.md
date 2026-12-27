@@ -280,12 +280,12 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 
 | Status | `error` codes |
 | ------ | ------------- |
-| 400 | `bad_request` (also a JSON body with a NUL character, `\u0000`, in any text) |
+| 400 | `bad_request` (also a JSON body with a NUL character, `\u0000`, in any text), `bad_idempotency_key` |
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `totp_reused` (a right authenticator code whose 30 seconds were used already: wait for the next), `passkey_required`, `email_code_required`, `local_code_required` (local mode without email: the code is shown in the Fiscenvo window on that computer), `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature`, `dbsc_refresh_required` (a device-bound session without its fresh bound cookie: the browser renews it) |
 | 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `password_change_required` (an owner or admin asked this user for a new password: only `GET /api/me`, `POST /api/auth/logout` and `POST /api/auth/password` answer, before and instead of the second-factor setup, until it is changed), `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host), `auditor_read_only` (an auditor's write), `membership_expired` (the membership's end date passed: it is gone now) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase, payment, customer or cheque like it is already recorded; send `allow_duplicate: true` to record it anyway: [Repeated records](#repeated-records)), `bill_has_payments` / `payment_linked` / `not_a_bill` / `in_payment_batch` / `retention_released` (bill payments, [Expenses](#expenses-purchases-input-vat)), `period_locked` (the date is in a filed VAT period or in closed books), `late_tax_invoice` (the tax invoice of a purchase recorded without recovery arrived once the return of its period was filed: enter the VAT in box 9's adjustment column of the return for the day it was received), `asset_disposed` (an invoice line sells a fixed asset already sold or disposed of), `sold_on_invoice` (an asset an invoice sold is not reversed, deleted or un-capitalised; credit the sale first), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
-| 422 | `validation_failed` |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `request_repeated` ([a signature used before](#session-security-client-obligations): sign the request again), `request_running`, `request_done`, `request_interrupted` ([Repeating a request safely](#repeating-a-request-safely)), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase, payment, customer or cheque like it is already recorded; send `allow_duplicate: true` to record it anyway: [Repeated records](#repeated-records)), `bill_has_payments` / `payment_linked` / `not_a_bill` / `in_payment_batch` / `retention_released` (bill payments, [Expenses](#expenses-purchases-input-vat)), `period_locked` (the date is in a filed VAT period or in closed books), `late_tax_invoice` (the tax invoice of a purchase recorded without recovery arrived once the return of its period was filed: enter the VAT in box 9's adjustment column of the return for the day it was received), `asset_disposed` (an invoice line sells a fixed asset already sold or disposed of), `sold_on_invoice` (an asset an invoice sold is not reversed, deleted or un-capitalised; credit the sale first), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
+| 422 | `validation_failed`, `idempotency_key_reused` |
 | 429 | `rate_limited` |
 | 503 | `scanner_unavailable` (the operator's malware scanner did not answer; the file was not taken, try again) |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -306,6 +306,28 @@ The assistant's and MCP's `record_payment`, `create_customer`, `update_customer`
 and the same operations of plugins, answer the error `duplicate` and take `allow_duplicate`. Nothing the app records by itself
 is questioned: bank matches, direct debits, marketplace settlements, payment batches, online payments and the point of
 sale recognise their own records. Customer imports skip a customer that exists.
+
+### Repeating a request safely
+
+A connection that breaks after the server did the work loses only the answer. Send every write (`POST`, `PUT`, `PATCH`,
+`DELETE`) with the header `Idempotency-Key`: a random UUID made for this one action. Sent again with the same key, method, path
+and body, the request does nothing again and gets the first answer, from any instance, for 24 hours. The web app does this
+for every write. API tokens and `POST /mcp` may do it too (over MCP the JSON-RPC body, its `id` included, must be the same).
+Without the header each request is an action of its own.
+
+| Answer to the repeated request | Meaning |
+| ------------------------------ | ------- |
+| the first answer | it was done, once |
+| it runs | the first one was refused (4xx, 5xx, a tool's error over MCP): the key is free again, for a corrected body too |
+| `409 request_running` | the first one still runs after a wait of 30 seconds: send it again later, with the same key |
+| `409 request_done` | done, but the answer is not kept: one above 1 MiB (a large PDF or ZIP), or sent as a stream |
+| `409 request_interrupted` | the server stopped while it worked on it: look whether it was saved, then use a new key |
+| `422 idempotency_key_reused` | the key was used with another method, path or body |
+| `400 bad_idempotency_key` | the key is not a UUID |
+
+A key belongs to the user: another user's equal key is another action. Uploads (JSON with the file inside) work like any
+write. Reads and the routes used without a session (signing in, registration, recovery, share links, webhooks received) ignore
+the header. What is kept and how: [SECURITY-MODEL.md](SECURITY-MODEL.md#answers-kept-for-repeated-requests).
 
 ## Session security (client obligations)
 
@@ -329,8 +351,11 @@ is also bound to the device:
      `path_and_query` is exactly what is sent, for example `/api/companies/…/invoices?kind=invoice`.
      `body` is the exact request body bytes (empty string when there is no body).
 
-The server rejects requests whose timestamp is more than 60 s away from server time, signatures
-it has already seen (replay), a different fingerprint or `User-Agent`, or a client IP outside the
+A signature works once. The same signed request again (a browser sends one by itself when its connection closed without an
+answer) does nothing and answers `409 request_repeated`; the session goes on. Sign the request anew, with the same
+`Idempotency-Key`, to get the first answer.
+
+The server rejects requests whose timestamp is more than 5 minutes away from server time, a different fingerprint or `User-Agent`, or a client IP outside the
 bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revokes the session.
 
 ## Auth
@@ -2635,6 +2660,10 @@ type ChatSummary = Pick<Chat, "id" | "title" | "updated_at" | "expires_at">;
 | GET | `/api/companies/:cid/chats/:id` | – | `Chat` |
 | POST | `/api/companies/:cid/chats/:id/messages` | `{message}` | `Chat` with the agent's reply appended |
 | DELETE | `/api/companies/:cid/chats/:id` | – | `204` |
+
+When the AI provider fails after the agent did or prepared something, the answer is still a `Chat`: its last message says
+that the provider stopped and carries the `actions` and `pending` cards so far. A failure before that is an error, and the
+message is not kept.
 
 A message has at most 4,000 characters. Errors: `409 ai_not_configured`, `424 ai_error`, `429 rate_limited`.
 Tools available to the agent:

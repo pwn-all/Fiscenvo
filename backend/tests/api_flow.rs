@@ -311,7 +311,8 @@ async fn full_business_and_security_flow() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_signature")));
     assert_eq!(ceo.login_mfa(&owner_email, password).await.0, StatusCode::OK);
 
-    // Replaying an exact signed request is refused.
+    // Replaying an exact signed request is refused, and it ends no session: a browser does it by itself when its
+    // connection closed without an answer.
     let req = ceo.request("GET", "/api/me", "", true);
     let replay = Request::builder()
         .method("GET")
@@ -325,7 +326,9 @@ async fn full_business_and_security_flow() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(ceo.send(req).await.0, StatusCode::OK);
-    assert_eq!(ceo.send(replay).await.0, StatusCode::UNAUTHORIZED);
+    let (status, err) = ceo.send(replay).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("request_repeated")));
+    ceo.ok("GET", "/api/me", None).await;
 
     // --- Wrong passwords are rate limited ------------------------------------------------------
     let mut guesser = Browser::new(&app);

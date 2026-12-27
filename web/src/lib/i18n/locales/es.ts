@@ -12926,4 +12926,8 @@ export const es: Record<string, string> = {
   "vr.member_years": "Último año fiscal de los miembros antes de entrar en el grupo de IVA",
   "vr.member_years_hint": "La entrada en el grupo cierra el año fiscal del miembro (Reglamento de Ejecución, art. 55(4)(b)). Su corrección anual va en la primera declaración posterior, que es la del grupo: casilla 9, columna de ajustes.",
   "pos.vat_outside": "Hoy no se pueden vender artículos con IVA: el día está fuera del registro de la empresa a efectos del IVA. Pida a un contable que cambie la categoría de IVA de los artículos.",
+  "err.answer_lost": "La respuesta del servidor se perdió, así que es posible que esto ya esté guardado. Puede guardar de nuevo sin riesgo: nunca se hace dos veces.",
+  "err.request_running": "El servidor todavía está trabajando en esto. Vuelva a intentarlo en un momento para obtener el resultado.",
+  "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
+  "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
 };

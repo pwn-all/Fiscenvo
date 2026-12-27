@@ -20,6 +20,7 @@ Application instances keep nothing that matters in memory. Everything shared liv
 | Business data, keys sealed to members | regular tables | Encrypted with per-company keys (see [SECURITY-MODEL.md](SECURITY-MODEL.md)). |
 | Sessions, OAuth codes and tokens, WebAuthn challenges | regular tables | Any instance can serve any request; no sticky sessions. |
 | Rate-limit counters, request-signature replay cache | `rate_limits`, `seen_signatures` (UNLOGGED) | One write per guarded request (about 0.4 ms on a local database). |
+| Writes in progress and answers of the last 24 hours, for repeated requests | `idempotency_keys` | Two small writes per change, plus the encrypted answer (at most 1 MiB). A running write says every 10 seconds that it lives, so a dead instance is noticed ([SECURITY-MODEL.md](SECURITY-MODEL.md#answers-kept-for-repeated-requests)). |
 | Security-alert outbox | `audit_log.alert_pending` | Each alert is claimed by one instance (`FOR UPDATE SKIP LOCKED`). |
 | Hourly housekeeping, bank automation, bank-feed syncs, outreach and messenger workers | `job_leases` | One instance runs each job; a second request for the same company is skipped. A lease expires after 10 minutes (so a dead instance never blocks the job) and is released only by the acquisition that holds it; bank-feed syncs stop after 8 minutes and resume next time. |
 | Recurring invoices, payment reminders | row locks and unique rows | A run date is claimed under `FOR UPDATE SKIP LOCKED` and committed with its draft invoice; a reminder stage is recorded once per invoice. |

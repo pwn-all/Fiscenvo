@@ -1322,7 +1322,7 @@ async fn csrf_needs_the_device_signature() {
         .unwrap();
     assert_eq!(send(&w.app, req).await.status, StatusCode::OK);
     let replay = send(&w.app, copy).await;
-    assert_eq!((replay.status, replay.json["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("bad_signature")));
+    assert_eq!((replay.status, replay.json["error"].as_str()), (StatusCode::CONFLICT, Some("request_repeated")));
     // A signature over another body (a tampered request) is refused and revokes the session.
     let mut req = signed(&b, "POST", "/api/auth/logout", b"{}", "application/json");
     *req.body_mut() = Body::from("{\"x\":1}");

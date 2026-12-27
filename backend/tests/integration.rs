@@ -1084,3 +1084,176 @@ async fn a_mistyped_year_is_refused_or_listed() {
     ceo.ok("DELETE", &format!("{base}/expenses/{wrong}"), None).await;
     assert_eq!(ahead(&mut ceo).await, None);
 }
+
+// ---------------------------------------------------------------------------
+// The same write sent twice (`Idempotency-Key`)
+// ---------------------------------------------------------------------------
+
+fn new_key() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn keyed(b: &Browser, key: &str, method: &str, path: &str, body: &Value) -> (StatusCode, Value) {
+    let mut req = b.request(method, path, &body.to_string(), true);
+    req.headers_mut().insert("idempotency-key", key.parse().unwrap());
+    b.clone().send(req).await
+}
+
+/// Sends a write, then again under the same key: the same answer. Returns it.
+async fn twice(b: &Browser, path: &str, body: &Value) -> Value {
+    let key = new_key();
+    let first = keyed(b, &key, "POST", path, body).await;
+    assert!(first.0.is_success(), "{path}: {} {}", first.0, first.1);
+    assert_eq!(keyed(b, &key, "POST", path, body).await, first, "{path}");
+    first.1
+}
+
+async fn rows(db: &sqlx::PgPool, table: &str, base: &str) -> i64 {
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let sql = format!("SELECT count(*) FROM {table} WHERE company_id = $1");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(cid).fetch_one(db).await.unwrap()
+}
+
+/// The row a user's key has.
+fn row_id(user: &str, key: &str) -> Vec<u8> {
+    let (user, key): (uuid::Uuid, uuid::Uuid) = (user.parse().unwrap(), key.parse().unwrap());
+    fiscenvo::crypto::hkdf32(key.as_bytes(), user.as_bytes(), b"einv/idempotency-id/v1").to_vec()
+}
+
+#[tokio::test]
+async fn a_write_repeated_under_its_key_is_done_once() {
+    let Some((db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, _) = owner(&app, &inbox).await;
+    let buyer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                        "email": "ap@oasis.ae",
+                        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let buyer = id(&twice(&ceo, &format!("{base}/customers"), &buyer).await);
+    let line = json!({ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" });
+    let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": day(0), "currency": "AED",
+                        "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
+    let inv = id(&twice(&ceo, &format!("{base}/invoices"), &draft).await);
+    let inv = format!("{base}/invoices/{inv}");
+    // Issued once, and the repeated request learns the number instead of a conflict.
+    let issued = twice(&ceo, &format!("{inv}/issue"), &json!({})).await;
+    assert_eq!(issued["number"], "INV-00001");
+    // 1,000 + 5 % = 1,050; two part payments of 300 on purpose leave 450, whatever was sent twice.
+    let pay = json!({ "date": day(0), "amount": "300.00", "method": "30" });
+    for due in ["750.00", "450.00"] {
+        twice(&ceo, &format!("{inv}/payments"), &pay).await;
+        assert_eq!(ceo.ok("GET", &inv, None).await["totals"]["due"], due);
+    }
+    let journal = json!({ "date": day(0), "memo": "Capital", "lines": [
+        { "account": "1010", "debit": "200" }, { "account": "3000", "credit": "200" } ] });
+    twice(&ceo, &format!("{base}/ledger/journals"), &journal).await;
+    let bill = json!({ "date": day(0), "supplier_name": "Gulf Paper", "description": "Paper", "category": "office",
+                       "currency": "AED", "net_amount": "1200", "vat_amount": "60", "treatment": "standard", "due_date": day(30) });
+    twice(&ceo, &format!("{base}/expenses"), &bill).await;
+    for table in ["customers", "invoices", "journals", "expenses"] {
+        assert_eq!(rows(&db, table, &base).await, 1, "{table}");
+    }
+    let letters = || {
+        let mails = inbox.lock().unwrap();
+        mails.iter().filter(|m| m.contains("ap@oasis.ae")).count()
+    };
+    assert_eq!(letters(), 0);
+    twice(&ceo, &format!("{inv}/email"), &json!({ "language": "en" })).await;
+    assert_eq!(letters(), 1);
+    // A deletion answers 204 again, and without a key each request is its own.
+    let extra = id(&ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await);
+    let (key, extra) = (new_key(), format!("{base}/invoices/{extra}"));
+    for _ in 0..2 {
+        assert_eq!(keyed(&ceo, &key, "DELETE", &extra, &json!({})).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(ceo.call("DELETE", &extra, None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_key_belongs_to_one_request_of_one_user() {
+    let Some((db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, me) = owner(&app, &inbox).await;
+    let (other, other_base, _) = owner(&app, &inbox).await;
+    let path = format!("{base}/customers");
+    let body = |name: &str| {
+        json!({ "kind": "individual", "name": name,
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })
+    };
+    let code = |r: &(StatusCode, Value)| (r.0.as_u16(), r.1["error"].as_str().unwrap_or("").to_string());
+
+    // Two at once, as two server processes would take them: one works, the other waits for its answer.
+    let key = new_key();
+    let oasis = body("Oasis Garden");
+    let (a, b) = tokio::join!(keyed(&ceo, &key, "POST", &path, &oasis), keyed(&ceo, &key, "POST", &path, &oasis));
+    assert_eq!((a.0, &a), (StatusCode::CREATED, &b));
+    assert_eq!(rows(&db, "customers", &base).await, 1);
+
+    // The key of another body or path is refused; another user's equal key is their own.
+    let reused = (422, "idempotency_key_reused".to_string());
+    assert_eq!(code(&keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await), reused);
+    assert_eq!(code(&keyed(&ceo, &key, "POST", &format!("{path}?x=1"), &oasis).await), reused);
+    let theirs = keyed(&other, &key, "POST", &format!("{other_base}/customers"), &body("Palm Garden")).await;
+    assert_eq!((theirs.0, theirs.1["name"].as_str()), (StatusCode::CREATED, Some("Palm Garden")));
+    assert_eq!(rows(&db, "customers", &base).await, 1);
+
+    // What is kept is not readable, and neither the key nor a plain hash of the request is there.
+    let row: (Vec<u8>, Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT id, request, answer FROM idempotency_keys WHERE id = $1")
+            .bind(row_id(&me, &key))
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let raw_key = key.parse::<uuid::Uuid>().unwrap();
+    for column in [&row.0, &row.1, &row.2] {
+        let text = String::from_utf8_lossy(column);
+        assert!(!text.contains("Oasis") && !text.contains(&key));
+        assert!(!column.windows(16).any(|w| w == raw_key.as_bytes()));
+    }
+    let digest = fiscenvo::crypto::sha256(format!("POST\n{path}\n{oasis}").as_bytes());
+    assert_ne!(row.1, digest);
+    assert_ne!(row.1, fiscenvo::crypto::sha256(oasis.to_string().as_bytes()));
+
+    // A refused request frees its key: the corrected one runs under it.
+    let key = new_key();
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &body("")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await.0, StatusCode::CREATED);
+    assert_eq!(rows(&db, "customers", &base).await, 2);
+
+    // The very same signed request again (a browser's own retry) is told so and never gets the kept answer; the session
+    // lives and a freshly signed one gets it.
+    let signed = |req: &Request<Body>| {
+        let mut copy = Request::builder().method("POST").uri(&path);
+        *copy.headers_mut().unwrap() = req.headers().clone();
+        copy.body(Body::from(body("Palm Garden").to_string())).unwrap()
+    };
+    let mut first = ceo.request("POST", &path, &body("Palm Garden").to_string(), true);
+    first.headers_mut().insert("idempotency-key", key.parse().unwrap());
+    let copy = signed(&first);
+    let answer = ceo.send(first).await;
+    assert_eq!(answer.0, StatusCode::CREATED);
+    assert_eq!(code(&ceo.send(copy).await), (409, "request_repeated".into()));
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await, answer);
+    assert_eq!(rows(&db, "customers", &base).await, 2);
+
+    // A server that stopped before it could keep the answer, one still working, and an answer too large to keep.
+    let state = async |set: &str| {
+        let sql = format!("UPDATE idempotency_keys SET {set} WHERE id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(row_id(&me, &key)).execute(&db).await.unwrap();
+    };
+    state("answer = NULL").await;
+    let again = async || code(&keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await);
+    assert_eq!(again().await, (409, "request_done".into()));
+    state("done = false, beat_at = now() - interval '5 minutes'").await;
+    assert_eq!(again().await, (409, "request_interrupted".into()));
+    // Alive now, and silent from its next missed sign on: the repeated request waits its 30 seconds first.
+    state("beat_at = now()").await;
+    assert_eq!(again().await, (409, "request_running".into()));
+    assert_eq!(rows(&db, "customers", &base).await, 2);
+
+    // After a day the row goes.
+    state("created_at = now() - interval '25 hours'").await;
+    fiscenvo::idempotency::purge(&db).await;
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await.0, StatusCode::CREATED);
+    assert_eq!(rows(&db, "customers", &base).await, 3);
+
+    let guessable = keyed(&ceo, "payment-1", "POST", &path, &oasis).await;
+    assert_eq!(code(&guessable), (400, "bad_idempotency_key".into()));
+}

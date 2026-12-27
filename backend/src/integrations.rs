@@ -29,7 +29,7 @@ use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::registry::{self, Access, Rotated};
 use crate::validate::Input;
-use crate::{AppState, audit, rfc3339};
+use crate::{AppState, audit, idempotency, rfc3339};
 
 /// Nothing here is encrypted with a company key: grants are sealed to token keys and re-sealed by
 /// `team::rotate`.
@@ -1282,7 +1282,7 @@ async fn handle(st: &AppState, auth: &Auth, token: &TokenInfo, role: Role, msg: 
     })
 }
 
-async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp(State(st): State<AppState>, meta: ReqMeta, mut headers: HeaderMap, body: Bytes) -> Response {
     let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(header_token) else {
         return unauthorized(&st, None);
     };
@@ -1291,6 +1291,19 @@ async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body
         Err(AppError::Api { status: StatusCode::UNAUTHORIZED, .. }) => return unauthorized(&st, Some("invalid_token")),
         Err(e) => return e.into_response(),
     };
+    // As every write of the HTTP API (`auth::require_session`): to its end, and once per `Idempotency-Key`.
+    let key = headers.remove(idempotency::HEADER);
+    crate::auth::to_its_end(async move {
+        let user = session.user_id;
+        let Some(key) = key else { return mcp_answer(&st, session, &body).await };
+        let work = mcp_answer(&st, session, &body);
+        let done = idempotency::once(&st.db, user, &key, (&Method::POST, "/mcp", &body), work).await;
+        done.unwrap_or_else(IntoResponse::into_response)
+    })
+    .await
+}
+
+async fn mcp_answer(st: &AppState, session: Session, body: &[u8]) -> Response {
     let token = session.token.clone().expect("token session");
     let auth = Auth(Arc::new(session));
     let roles: Vec<String> =
@@ -1304,9 +1317,9 @@ async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body
             Err(e) => return AppError::from(e).into_response(),
         };
     let Some(role) = roles.iter().filter_map(|r| Role::parse(r)).max() else {
-        return unauthorized(&st, Some("invalid_token")); // no longer a member of any shared company
+        return unauthorized(st, Some("invalid_token")); // no longer a member of any shared company
     };
-    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return Json(rpc_error(Value::Null, -32700, "Parse error")).into_response();
     };
     let reply = match msg.as_array() {
@@ -1318,16 +1331,20 @@ async fn mcp(State(st): State<AppState>, meta: ReqMeta, headers: HeaderMap, body
         Some(batch) => {
             let mut out = Vec::new();
             for m in batch {
-                out.extend(handle(&st, &auth, &token, role, m).await);
+                out.extend(handle(st, &auth, &token, role, m).await);
             }
             (!out.is_empty()).then_some(Value::Array(out))
         }
-        None => handle(&st, &auth, &token, role, &msg).await,
+        None => handle(st, &auth, &token, role, &msg).await,
     };
-    match reply {
-        Some(v) => Json(v).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
+    let Some(reply) = reply else { return StatusCode::ACCEPTED.into_response() };
+    let failed = |v: &Value| v.get("error").is_some() || v["result"]["isError"] == true;
+    let refused = reply.as_array().map_or_else(|| failed(&reply), |all| all.iter().all(failed));
+    let mut res = Json(reply).into_response();
+    if refused {
+        res.extensions_mut().insert(idempotency::Refused);
     }
+    res
 }
 
 /// No server-initiated stream: the server only answers POSTs.

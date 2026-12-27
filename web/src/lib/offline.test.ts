@@ -1,11 +1,13 @@
 // The till's offline store (offline.ts): the browser's IndexedDB and the one in memory keep the same promises.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { browser, fakeIndexedDB } from '../../scripts/test-browser.mjs';
+import { browser, failed, fakeIndexedDB, server } from '../../scripts/test-browser.mjs';
 import { deviceId, idbStore, memoryStore, Till, type Store } from './offline.ts';
 
 const idb = fakeIndexedDB();
 browser({ indexedDB: idb });
+const { post } = await import('./api.ts');
+const { isNetwork, refused, signedOff } = await import('./pos.ts');
 
 let n = 0;
 /** One session number per test, since the IndexedDB is shared; a sale is `{ total }`, its receipt number `POS-<n>`. */
@@ -83,6 +85,28 @@ test('A till reloaded without a network goes on selling: same device, cached cat
 	assert.deepEqual((await after.history()).map((x) => x.status).sort(), ['queued', 'queued', 'synced', 'synced']);
 	assert.ok((await after.history()).some((x) => x.message === 'price; stock'));
 	assert.equal(await (await Till.open(idbStore(), session())).cache('items'), undefined, 'another session sees none of it');
+});
+
+test('A sale whose answer was lost waits in the queue and is sent again as it was', async () => {
+	const till = await Till.open(idbStore(), session());
+	await till.enqueue(1, sale('21'));
+	const send = () => till.sync((b) => post<{ number: string }>('/api/companies/c1/pos/sales', b), (q) => String(q.receipt), (e) => isNetwork(e) || signedOff(e), String);
+	const page = () => new Response('<html>', { headers: { 'content-type': 'text/html' } });
+	const keys: string[] = [];
+	for (const answer of [failed, page, () => [409, { error: 'request_repeated' }], () => [409, { error: 'request_running' }], () => [401, { error: 'session_expired' }]]) {
+		const sent = server((r) => (keys.push(r.headers['Idempotency-Key']), answer()));
+		assert.deepEqual(await send(), { sent: 0, failed: null });
+		assert.ok(sent.length > 0);
+		const e = await post('/api/companies/c1/pos/sales', { total: '21', seq: 1 }).catch((x) => x);
+		assert.equal(refused(e), false, 'nothing says it was not recorded');
+		assert.equal((await till.pending()).length, 1);
+	}
+	server((r) => (keys.push(r.headers['Idempotency-Key']), { number: 'POS-1' }));
+	assert.deepEqual(await send(), { sent: 1, failed: null });
+	assert.equal(new Set(keys).size, 1, 'one key: the server records it once');
+	assert.deepEqual(await till.pending(), []);
+	server(() => [422, { error: 'validation_failed' }]);
+	assert.equal(refused(await post('/api/x').catch((x) => x)), true);
 });
 
 test('Two tabs of one till selling at once never share a receipt number', async () => {

@@ -52,6 +52,7 @@ pub mod forecast;
 #[cfg(test)]
 mod fuzz;
 pub mod fx;
+pub mod idempotency;
 pub mod inbound;
 pub mod integrations;
 pub mod inventory;
@@ -478,6 +479,7 @@ async fn housekeeping_round(st: &AppState) {
     }
     let _ = sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
+    idempotency::purge(&st.db).await;
     let _ = sqlx::query("DELETE FROM data_migrations WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM crm_imports WHERE expires_at < now()").execute(&st.db).await;
     // Backup parts not downloaded and restore uploads left behind (docs/BACKUP.md).

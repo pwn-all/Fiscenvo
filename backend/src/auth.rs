@@ -32,7 +32,7 @@ use crate::config::{Config, IpBinding};
 use crate::crypto::{self, KdfParams, PasswordKeys, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::validate::{Errors, Input, is_email};
-use crate::{AppState, audit};
+use crate::{AppState, audit, idempotency};
 
 pub const BODY_LIMIT: usize = 8 * 1024 * 1024; // 5 MiB receipts arrive base64-encoded
 const SIGNATURE_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -260,21 +260,42 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
     let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let run = async move {
         match authenticate(&st, req).await {
-            Ok(req) => next.run(req).await,
+            Ok(req) if read => next.run(req).await,
+            Ok(req) => write_once(&st, req, next).await.unwrap_or_else(IntoResponse::into_response),
             Err(e) => e.into_response(),
         }
     };
-    if read {
-        return run.await;
-    }
-    // A write runs to its end in a task of its own: hyper drops a handler's future when the client disconnects (a
-    // closed tab, a proxy's timeout), which would stop a write between its steps (a bank line saved as matched
-    // before its payments are recorded). Only the response is lost then.
+    if read { run.await } else { to_its_end(run).await }
+}
+
+/// A write runs to its end in a task of its own: hyper drops a handler's future when the client disconnects (a
+/// closed tab, a proxy's timeout), which would stop a write between its steps (a bank line saved as matched
+/// before its payments are recorded). Only the response is lost then.
+pub(crate) async fn to_its_end(run: impl Future<Output = Response> + Send + 'static) -> Response {
     use tracing::Instrument;
     tokio::spawn(run.in_current_span()).await.unwrap_or_else(|e| {
         tracing::error!("request handler failed: {e}");
         AppError::internal("request handler failed").into_response()
     })
+}
+
+/// A write with an `Idempotency-Key` is done once per user and key.
+async fn write_once(st: &AppState, req: Request, next: Next) -> AppResult<Response> {
+    let (mut parts, body) = req.into_parts();
+    // Taken off here: the key opens the kept answer, so no handler sees or logs it.
+    let Some(key) = parts.headers.remove(idempotency::HEADER) else {
+        return Ok(next.run(Request::from_parts(parts, body)).await);
+    };
+    let user = parts.extensions.get::<Auth>().expect("authenticated").user_id;
+    let bytes = read_body(body).await?;
+    let method = parts.method.clone();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+    let work = next.run(Request::from_parts(parts, Body::from(bytes.clone())));
+    idempotency::once(&st.db, user, &key, (&method, &path, &bytes), work).await
+}
+
+async fn read_body(body: Body) -> AppResult<axum::body::Bytes> {
+    axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| AppError::bad_request("Request body too large"))
 }
 
 pub(crate) async fn revoke_session(st: &AppState, id_hash: &[u8], user: Uuid, ip: &str, reason: &str) {
@@ -352,8 +373,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         .and_then(|b| Signature::from_slice(&b).ok())
         .ok_or_else(|| AppError::unauthorized("bad_signature"))?
         .normalize_s(); // canonical form, so a malleated copy cannot bypass the replay cache
-    let bytes =
-        axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| AppError::bad_request("Request body too large"))?;
+    let bytes = read_body(body).await?;
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let message = format!("{ts}\n{}\n{path}\n{}", parts.method, crypto::hex(&crypto::sha256(&bytes)));
     let device_key: Vec<u8> = row.get("device_key");
@@ -362,8 +382,10 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         revoke_session(st, &id_hash, user_id, &ip, "signature").await;
         return Err(AppError::unauthorized("bad_signature"));
     }
+    // Not a forged one: a browser sends a request again by itself when its connection closed without an answer. Nothing
+    // is done or answered here; the client signs the request anew.
     if !st.guard.fresh_signature(&sig.to_bytes(), ts).await? {
-        return Err(AppError::unauthorized("bad_signature"));
+        return Err(AppError::conflict("request_repeated", "This request was already received: sign it again"));
     }
     let mfa: bool = row.get("mfa");
     // An owner or admin asked for a new password (`team::require_password_change`): nothing else until then, not
