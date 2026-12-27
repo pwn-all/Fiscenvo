@@ -25,7 +25,7 @@ fn a_server_with_a_bad_setting_says_which_one() {
         (good, "BIND_ADDR", "nowhere", "BIND_ADDR must be host:port"),
         (good, "SESSION_IP_BINDING", "maybe", "SESSION_IP_BINDING must be strict, subnet or off"),
         (good, "DATA_RESIDENCY", "mars", "DATA_RESIDENCY must be off or ae"),
-        ("not an address", "RUST_LOG", "warn", "cannot prepare the database"),
+        ("not an address", "RUST_LOG", "warn", "DATABASE_URL is not the address of a PostgreSQL database"),
     ] {
         let out: Output = Command::new(env!("CARGO_BIN_EXE_fiscenvo"))
             .env("DATABASE_URL", database)

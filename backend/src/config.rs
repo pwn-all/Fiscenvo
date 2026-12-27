@@ -251,7 +251,9 @@ impl Config {
         if let Some(b) = self.bank_bridge.as_ref().filter(|b| !https_or_local(&b.url)) {
             bad.push(format!("BANK_BRIDGE_URL must be https unless it points to this machine (got {})", b.url));
         }
-        if !db_secure(&self.database_url) {
+        if self.database_url.parse::<PgConnectOptions>().is_err() {
+            bad.push("DATABASE_URL is not the address of a PostgreSQL database".into());
+        } else if !db_secure(&self.database_url) {
             bad.push(
                 "DATABASE_URL must use TLS (sslmode=require or verify-full) unless PostgreSQL runs on this machine"
                     .into(),

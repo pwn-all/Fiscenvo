@@ -843,11 +843,9 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
             continue;
         }
         // Only over the version read, as any payment is recorded: a change meanwhile leaves it to the next run.
-        match invoices::save(st, ctx, &mut s).await {
-            Ok(()) => {
-                filled += n;
-                ctx.audit(&st.db, "invoice.payment_rate_filled", json!({ "invoice_id": s.id, "count": n })).await;
-            }
+        let details = json!({ "invoice_id": s.id, "count": n });
+        match invoices::save_with(st, ctx, &mut [&mut s], "invoice.payment_rate_filled", details).await {
+            Ok(()) => filled += n,
             Err(e) => tracing::warn!("exchange rate of invoice {} not filled: {e:?}", s.id),
         }
     }
@@ -876,15 +874,13 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
                 Ok(())
             })
             .await?;
+            let details = json!({ "expense_id": e.id, "count": rates.len() });
+            ctx.audit_tx(&mut tx, "expense.payment_rate_filled", details).await?;
             tx.commit().await?;
             Ok::<_, AppError>(())
         };
         match change.await {
-            Ok(()) => {
-                filled += rates.len();
-                let ids = json!({ "expense_id": e.id, "count": rates.len() });
-                ctx.audit(&st.db, "expense.payment_rate_filled", ids).await;
-            }
+            Ok(()) => filled += rates.len(),
             Err(err) => tracing::warn!("exchange rate of purchase {} not filled: {err:?}", e.id),
         }
     }

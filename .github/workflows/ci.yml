@@ -43,7 +43,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
         env:
-          DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
+          DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test?options=-c%20lock_timeout%3D60s
 
   security:
     name: Security tests
@@ -61,7 +61,7 @@ jobs:
       run:
         working-directory: backend
     env:
-      DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
+      DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test?options=-c%20lock_timeout%3D60s
       # More sampled payloads and fuzz iterations than the default `cargo test` run (docs/SECURITY-MODEL.md).
       SECURITY_ITERATIONS: "25"
     steps:

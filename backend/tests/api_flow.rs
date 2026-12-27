@@ -398,14 +398,20 @@ async fn full_business_and_security_flow() {
     }
 }
 
-/// Waits until `n` requests are blocked writing an invoice (behind a row lock the test holds): on the
+/// Waits until `n` requests are blocked writing an invoice behind the row lock `holder` has, one after another: on the
 /// `UPDATE`, or on the lock that reads the version the amendment history keeps (revisions::track).
-async fn blocked_updates(db: &sqlx::PgPool, n: i64) {
+async fn blocked_updates(db: &sqlx::PgPool, holder: &mut sqlx::PgConnection, n: i64) {
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(holder).await.unwrap();
     for _ in 0..500 {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-             AND (query LIKE 'UPDATE invoices SET %' OR query LIKE 'SELECT data FROM invoices WHERE % FOR NO KEY UPDATE')",
+            "WITH RECURSIVE behind AS ( \
+               SELECT pid, query FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid)) \
+               UNION \
+               SELECT a.pid, a.query FROM pg_stat_activity a JOIN behind b ON b.pid = ANY (pg_blocking_pids(a.pid))) \
+             SELECT count(DISTINCT pid) FROM behind \
+             WHERE query LIKE 'UPDATE invoices SET %' OR query LIKE 'SELECT data FROM invoices WHERE % FOR NO KEY UPDATE'",
         )
+        .bind(holder)
         .fetch_one(db)
         .await
         .unwrap();
@@ -507,7 +513,7 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
         tokio::spawn(async move { b.call("POST", &p, Some(body)).await })
     };
     let (first, second) = (pay("40"), pay("60"));
-    blocked_updates(&db, 2).await;
+    blocked_updates(&db, &mut lock, 2).await;
     lock.commit().await.unwrap();
     let mut results = [first.await.unwrap(), second.await.unwrap()];
     results.sort_by_key(|r| r.0);
@@ -525,12 +531,12 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     sqlx::query("SELECT 1 FROM invoices WHERE id = $1::uuid FOR UPDATE").bind(&id).execute(&mut *lock).await.unwrap();
     let (mut b, p) = (ceo.clone(), format!("{path}/issue"));
     let issuing = tokio::spawn(async move { b.call("POST", &p, None).await });
-    blocked_updates(&db, 1).await;
+    blocked_updates(&db, &mut lock, 1).await;
     let mut edit = draft.clone();
     edit["notes"] = json!("late edit");
     let (mut b, p) = (ceo.clone(), path.clone());
     let editing = tokio::spawn(async move { b.call("PUT", &p, Some(edit)).await });
-    blocked_updates(&db, 2).await;
+    blocked_updates(&db, &mut lock, 2).await;
     lock.commit().await.unwrap();
     let (issued, edited) = (issuing.await.unwrap(), editing.await.unwrap());
     assert_eq!(issued.0, StatusCode::OK, "{}", issued.1);

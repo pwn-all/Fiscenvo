@@ -3643,8 +3643,8 @@ pub(crate) async fn issue_loaded(
 }
 
 /// Settles the invoices credit note `s` corrects with it, in the transaction that issues it (its row is written in
-/// `tx`), which locked the invoices (`credits::check`). One it cannot settle (paid already, a closed period) is left; the note stays as credit. Returns the Stripe
-/// links retired, to switch off once committed.
+/// `tx`), which locked the invoices (`credits::check`). One it cannot settle (paid already, a closed period) is left; the
+/// note stays as credit. Returns the Stripe links retired, to switch off once committed.
 async fn settle_references(
     st: &AppState,
     tx: &mut sqlx::PgConnection,
@@ -3657,10 +3657,8 @@ async fn settle_references(
         // Refused before it writes anything, so the transaction goes on; a database error ends it.
         match settle_credit(st, &mut *tx, ctx, s, auto, true).await {
             Ok((_, link)) => stale.extend(link),
-            Err(e @ AppError::Api { .. }) => {
-                tracing::info!("credit note {} issued without settling invoice {target}: {e:?}", s.id);
-            }
-            Err(e) => return Err(e),
+            Err(e @ (AppError::Internal(_) | AppError::Api { code: "busy", .. })) => return Err(e),
+            Err(e) => tracing::info!("credit note {} issued without settling invoice {target}: {e:?}", s.id),
         }
     }
     Ok(stale)

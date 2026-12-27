@@ -380,6 +380,7 @@ async fn way_to_database(url: &str) -> (String, tokio::sync::watch::Sender<bool>
 async fn a_database_that_falls_silent_ends_requests_and_frees_their_connections() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     fiscenvo::db::migrate(&url).await.unwrap();
+    fiscenvo::version::info().await; // the checksum of this large program, once: the health check states it
     let direct = fiscenvo::db::connect(&url).await.unwrap();
     let (address, silent) = way_to_database(&url).await;
     let pool = fiscenvo::db::connect_with(&address, 4).await.unwrap();
