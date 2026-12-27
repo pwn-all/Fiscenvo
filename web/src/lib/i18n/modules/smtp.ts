@@ -38,6 +38,8 @@ export const en = {
 	'err.smtp_tls_failed': 'A secure connection failed: the server must support encryption with a valid certificate.',
 	'err.smtp_auth_failed': 'The email server refused the username or password.',
 	'err.smtp_rejected': 'The email server refused the message. Check the sender address is allowed on this server.',
+	'err.email_unconfirmed': 'The mail server took the letter but did not confirm it: it may have arrived. Ask the recipient before sending it again.',
+	'err.email_try_later': 'The mail server asks to send the letter later. It was not sent: try again in a few minutes.',
 	'v.private_address': 'This host is on a private network. Use a public mail server.',
 	'v.unresolved': 'This host name cannot be found.'
 };
@@ -81,6 +83,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.smtp_tls_failed': 'فشل الاتصال الآمن: يجب أن يدعم الخادم التشفير بشهادة صالحة.',
 	'err.smtp_auth_failed': 'رفض خادم البريد اسم المستخدم أو كلمة المرور.',
 	'err.smtp_rejected': 'رفض خادم البريد الرسالة. تحقق من أن عنوان المرسل مسموح به على هذا الخادم.',
+	'err.email_unconfirmed': 'استلم خادم البريد الرسالة لكنه لم يؤكد ذلك: ربما وصلت. اسأل المستلم قبل إرسالها مرة أخرى.',
+	'err.email_try_later': 'يطلب خادم البريد إرسال الرسالة لاحقًا. لم تُرسل: حاول مرة أخرى بعد بضع دقائق.',
 	'v.private_address': 'هذا المضيف على شبكة خاصة. استخدم خادم بريد عامًا.',
 	'v.unresolved': 'تعذّر العثور على اسم المضيف هذا.'
 };

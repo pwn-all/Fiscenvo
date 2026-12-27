@@ -157,6 +157,45 @@ async fn security_alerts_are_sent_once() {
     let invite_alert = mails("A person was invited").pop().expect("owner alerted about the invitation");
     assert!(invite_alert.contains(&format!("/c/{cid}/team")) && invite_alert.contains("راجع الفريق"), "{invite_alert}");
 
+    // A mail server that hangs holds no transaction and no other alert: the next one goes over its own connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stuck, real) = (listener.local_addr().unwrap(), a.cfg.smtp_url.clone().unwrap());
+    let (arrived, go) =
+        (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let (hung, resume) = (arrived.clone(), go.clone());
+    tokio::spawn(async move {
+        let (silent, _) = listener.accept().await.unwrap();
+        hung.notify_one();
+        resume.notified().await;
+        drop(silent);
+        loop {
+            let Ok((mut near, _)) = listener.accept().await else { return };
+            let mut far = tokio::net::TcpStream::connect(real.trim_start_matches("smtp://")).await.unwrap();
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut near, &mut far).await });
+        }
+    });
+    let mut cfg = (*a.cfg).clone();
+    cfg.smtp_url = Some(format!("smtp://{stuck}"));
+    let slow = AppState::new(db.clone(), cfg);
+    let user: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = $1").bind(&email).fetch_one(&db).await.unwrap();
+    for action in ["user.password_changed", "user.passkey_added"] {
+        fiscenvo::audit(&db, None, Some(user), action, json!({}), "10.0.0.1").await;
+    }
+    let round = tokio::spawn(async move { alerts::deliver_pending(&slow).await });
+    arrived.notified().await;
+    let free: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT id FROM audit_log WHERE user_id = $1 AND alert_pending FOR UPDATE SKIP LOCKED) x",
+    )
+    .bind(user)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(free, 2, "no lock is held while a letter is on its way");
+    go.notify_one();
+    round.await.unwrap().unwrap();
+    assert_eq!(count("A passkey was added"), 1, "delivered after the one that hung");
+
     // The user sees their own security events in Settings → Security.
     let events = ceo.ok("GET", "/api/auth/security-events", None).await;
     let actions: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();

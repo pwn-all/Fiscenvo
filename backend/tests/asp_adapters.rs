@@ -747,6 +747,10 @@ struct Bridge {
     last: String,
     by_number: bool,
     holds: Option<String>,
+    /// A gateway answers in the bridge's place: 404 with its own page. `lose`: the next filing is taken and its answer
+    /// lost on the way.
+    gateway: bool,
+    lose: bool,
 }
 
 fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
@@ -766,6 +770,10 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                     if f.down {
                         return (StatusCode::SERVICE_UNAVAILABLE, "<html>maintenance</html>").into_response();
                     }
+                    if f.gateway {
+                        let page = axum::response::Html("<html><h1>404 Not Found</h1><hr>nginx</html>");
+                        return (StatusCode::NOT_FOUND, page).into_response();
+                    }
                     let reference = f.by_number.then(|| format!("N-{}", number(&body)));
                     if f.refuse {
                         return (
@@ -781,6 +789,9 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                     }
                     if !f.filed.iter().any(|(k, _)| *k == key) {
                         f.filed.push((key.clone(), number(&body)));
+                    }
+                    if std::mem::take(&mut f.lose) {
+                        return (StatusCode::BAD_GATEWAY, "cut").into_response();
                     }
                     let reference = reference.unwrap_or_else(|| format!("B-{key}"));
                     Json(json!({ "id": reference, "status": "submitted" })).into_response()
@@ -1907,6 +1918,45 @@ async fn hand_over_edges_lose_nothing() {
     let fixed = ceo.ok("POST", &correct, Some(json!({}))).await;
     assert_eq!(fixed["einvoice"]["status"], "queued", "{fixed}");
     fake.lock().unwrap().down = false;
+
+    // --- A gateway's 404 page while the bridge is away is not the bridge's refusal: queued, then sent once -----------
+    fake.lock().unwrap().gateway = true;
+    let away = issue(&mut ceo, draft(&business)).await;
+    assert_eq!(away["einvoice"]["status"], "queued", "{away}");
+    let (away, before) = (id(&away), fake.lock().unwrap().filed.len());
+    let make_due = async |i: &str| {
+        sqlx::query(due).bind(vec![i.to_string()]).execute(&db).await.unwrap();
+    };
+    // The bridge takes it, the answer is lost, then the gateway's page again: still one document in the end.
+    (fake.lock().unwrap().gateway, fake.lock().unwrap().lose) = (false, true);
+    make_due(&away).await;
+    automate(&mut ceo).await;
+    fake.lock().unwrap().gateway = true;
+    make_due(&away).await;
+    automate(&mut ceo).await;
+    assert_eq!(status_of(&mut ceo, &away).await, "queued");
+    fake.lock().unwrap().gateway = false;
+    make_due(&away).await;
+    automate(&mut ceo).await;
+    assert_eq!(status_of(&mut ceo, &away).await, "submitted");
+    assert_eq!(fake.lock().unwrap().filed.len(), before + 1, "one document at the bridge");
+
+    // --- Refused after a lost answer: correcting asks the bridge about that version first; it holds it, so the number
+    // is not filed again under another UUID ------------------------------------------------------------------------
+    fake.lock().unwrap().lose = true;
+    let unsure = id(&issue(&mut ceo, draft(&business)).await);
+    assert_eq!(status_of(&mut ceo, &unsure).await, "queued");
+    let before = fake.lock().unwrap().filed.len();
+    fake.lock().unwrap().refuse = true;
+    make_due(&unsure).await;
+    automate(&mut ceo).await;
+    assert_eq!(status_of(&mut ceo, &unsure).await, "rejected");
+    fake.lock().unwrap().refuse = false;
+    let correct = format!("{base}/invoices/{unsure}/einvoice/correct");
+    let (status, err) = ceo.call("POST", &correct, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_correctable")), "{err}");
+    assert_eq!(status_of(&mut ceo, &unsure).await, "submitted");
+    assert_eq!(fake.lock().unwrap().filed.len(), before, "nothing filed twice");
 
     // --- Credit and re-issue: a credit note refused leaves no mark and no copy; the invoice is re-issued once -------
     let drafts = async |b: &mut Browser| {

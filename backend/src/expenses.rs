@@ -272,6 +272,9 @@ pub struct BillPayment {
     /// exchange difference (`ledger::bill_payments_aed`). `None`: the bill's rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
+    /// The day whose rate the provider did not give when this was recorded (`fx::fill_missing` looks again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_missing: Option<String>,
     /// The cheque of the register (B085, `cheques.rs`) this payment is, or returns when negative. Its money leaves the
     /// bank when the bank pays the cheque (`cleared`); recorded and changed only by the register.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -305,6 +308,7 @@ impl Default for BillPayment {
             applied_with: None,
             by: None,
             rate: None,
+            rate_missing: None,
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
@@ -3315,12 +3319,11 @@ async fn add_payment(
     let date = date.expect("validated");
     // A payment in another currency is worth the day's rate of the company's provider unless given (IAS 21.21-22).
     let bill = load_one(&st, &ctx, id).await?;
-    let rate = match (req.rate, bill.data.currency.as_str()) {
-        (_, "AED") => None,
-        (Some(r), _) => Some(r),
-        (None, c) => crate::fx::settlement_rate(&st, &ctx, c, date).await,
-    }
-    .filter(|r| *r != bill.data.fx());
+    let (rate, rate_missing) = match (req.rate, bill.data.currency.as_str()) {
+        (Some(r), c) if c != "AED" => (Some(r), None),
+        (_, c) => crate::fx::payment_rate(&st, &ctx, c, date).await,
+    };
+    let rate = rate.filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();
     let pay = crate::aml::Event {
         contact_id: bill.data.supplier_id,
@@ -3353,6 +3356,7 @@ async fn add_payment(
             reference: req.reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
             account: req.account,
             rate,
+            rate_missing,
             ..Default::default()
         });
         Ok(())
@@ -3635,6 +3639,7 @@ pub(crate) async fn apply_in(
         // At another exchange rate the bill keeps the credit's: the difference is booked on the bill (B063,
         // `ledger::applied_bill_fx`); an advance leaves its account at its own rate.
         rate: (c.fx() != b.fx()).then(|| c.fx()),
+        rate_missing: None,
         cheque: None,
         reverse_settlement: false,
         cleared: None,

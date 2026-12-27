@@ -6,7 +6,7 @@
 //! Blocking checks: bank lines not reconciled, draft invoices and purchases waiting for approval dated in the period,
 //! payroll runs of its months not approved. To review (shown, not blocking): deliveries not invoiced, balances left on
 //! the clearing accounts (1160 marketplaces, 1170 undeposited funds, 3999 migration clearing), negative stock, foreign
-//! balances not revalued at the period end, VAT and Excise returns of the period not filed.
+//! balances not revalued at the period end, payments still without the exchange rate of their day, VAT and Excise returns of the period not filed.
 
 use std::collections::HashMap;
 
@@ -221,6 +221,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         .filter(|a| a.kind == crate::items::EventKind::Value && from <= a.date && a.unit_cost != a.value);
     let write_downs = write_downs.count();
     let missing_rates = books.missing_closing_rates(to);
+    let unrated = books.payments_without_rate(from, to);
     let unfiled = crate::filings::unfiled_returns(st, ctx, from, to).await?;
     // Purchases of a company not registered for VAT that still claim input tax (Decree-Law Arts. 54, 55(1)).
     let registered = crate::filings::purchase_registration(st, ctx).await?;
@@ -257,6 +258,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("negative_stock", negative, false, format!("{base}/items")),
         item("write_down_changed", write_downs, false, format!("{base}/items")),
         item("fx_not_revalued", missing_rates, false, format!("{base}/accounting?tab=settings")),
+        item("payments_without_rate", unrated, false, format!("{base}/accounting?tab=reports")),
         item("returns_not_filed", unfiled, false, format!("{base}/tax")),
         item("input_vat_not_registered", claimed, false, format!("{base}/expenses")),
         item("output_vat_not_registered", charged, false, format!("{base}/invoices")),

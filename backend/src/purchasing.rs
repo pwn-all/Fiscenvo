@@ -1006,11 +1006,7 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     .await;
     if let Err(err) = sent {
         tracing::warn!("purchase order email {id} failed: {err}");
-        return Err(AppError::new(
-            StatusCode::FAILED_DEPENDENCY,
-            "email_failed",
-            format!("The email was not sent: {err}"),
-        ));
+        return Err(crate::mail::not_sent(&err));
     }
     // The email took a while: what it changes goes onto the order as it is now (a receipt may have landed).
     let mut po = load(st, ctx, id).await?;

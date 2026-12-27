@@ -747,6 +747,8 @@ fn deposit_amounts(parts: &[&calc::Breakdown], share: Decimal, requested: Option
 /// order, in proportion to its net. Issuing it is the date of supply of the advance.
 pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DepositIn) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
+    let currency = load_order(st, ctx, id).await?.doc.input.currency;
+    crate::fx::warm(st, ctx, &currency, [invoices::today()]).await;
     // Under the order's lock: an edit or a cancellation committed meanwhile is seen, and waits for this draft.
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
@@ -1413,6 +1415,16 @@ fn certificate(o: &Order, docs: &[Stored], lines: &[Line], skip: Option<Uuid>) -
 /// increment to its cumulative progress. The order's retention terms go with it (B151).
 pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ProgressIn) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
+    let seen = load_order(st, ctx, id).await?;
+    let foreign = &seen.doc.input;
+    if foreign.currency != "AED" {
+        // The rate of the day found below, before the order is locked.
+        let key = |(i, l): (usize, &Line)| Line { order_line: Some(seen.key(i)), ..l.clone() };
+        let lines: Vec<Line> = foreign.lines.iter().enumerate().map(key).collect();
+        let (day, _) = Book::load(st, ctx).await?.first_delivery(&lines, true);
+        let today = invoices::today();
+        crate::fx::warm(st, ctx, &foreign.currency, [day.unwrap_or(today).min(today)]).await;
+    }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
     let book = Book::load(st, ctx).await?;

@@ -261,7 +261,7 @@
 				{#each card.emails as m, i (i)}
 					<li>
 						<span class="row">
-							<span class="badge {m.ok ? 'ok' : 'danger'}">{m.ok ? originLabel(m.origin) : t('mail.failed')}</span>
+							<span class="badge {m.ok ? 'ok' : 'danger'}">{m.ok ? originLabel(m.origin) : t(m.error === 'unanswered' ? 'mail.unconfirmed' : 'mail.failed')}</span>
 							<span class="small muted">{dateTime(m.at)}</span>
 						</span>
 						<span class="small mono to">{m.to.join(', ')}{m.cc.length ? ` · cc ${m.cc.join(', ')}` : ''}</span>

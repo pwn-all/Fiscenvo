@@ -4463,6 +4463,7 @@ async fn record_links(
             by: Some(t.id),
             // In the account's own foreign currency the bill is paid at the account's rate (B063).
             rate: (a.currency != AED).then(|| a.rate()),
+            rate_missing: None,
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
@@ -5151,7 +5152,9 @@ async fn categorise_tx(
     // booked here); the account's own rate only when none can be had.
     t.data.rate = match own.filter(|a| a.currency != AED) {
         Some(a) => {
-            Some(crate::fx::lookup(st, ctx, true, &a.currency, t.date).await.map_or_else(|_| a.rate(), |q| q.rate))
+            // No tax is charged on these lines: while the bank's site is down the latest rate at hand does.
+            let rate = crate::fx::quote(st, ctx, true, false, &a.currency, t.date).await;
+            Some(rate.map_or_else(|_| a.rate(), |q| q.rate))
         }
         None => None,
     };

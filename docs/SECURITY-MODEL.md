@@ -670,6 +670,8 @@ in by the host, not trusted:
   and password-reset tokens sit in the link's URL fragment. Reset links expire after 1 hour and work
   once. In production (`COOKIE_SECURE=true`) the server refuses to start with a plaintext `SMTP_URL`
   to a network host: it must be `smtps://` or `smtp://…?tls=required` (a loopback relay is exempt).
+  Letters the mail server asks to repeat later wait in memory, never in the database: their links are secrets
+  ([OPERATIONS.md](OPERATIONS.md#letters-refused-for-now)).
 - **Company mail server.** Owners and admins can set the company's own SMTP server (Settings → Email
   server). Everything sent on behalf of the company while its key is available then goes through it:
   documents to customers, payment reminders, purchase orders, review requests and team notifications.

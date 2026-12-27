@@ -651,7 +651,7 @@ export const en = {
 	'auth.reset_done_title': 'Password changed',
 	'auth.reset_done_body': 'You are signed in. Company data is encrypted with keys tied to your old password, so an owner or admin must restore your access to each company (Team → Restore access). Owners can restore access themselves with the company recovery key.',
 	'auth.reset_recover_link': 'Restore access with a recovery key',
-	'team.emailed': 'Invitation emailed to {email}.',
+	'team.emailed': 'The invitation is on its way to {email}. If it does not arrive within an hour, send them the link below.',
 	'err.ai_not_configured': 'The AI assistant is not set up for this company.',
 	'err.period_locked': 'This date is in a closed period: its VAT return is filed or the books are closed up to it.',
 	'err.invoice_changed': 'This invoice was changed meanwhile. Reload it and try again.',

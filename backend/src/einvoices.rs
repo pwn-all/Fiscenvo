@@ -801,6 +801,18 @@ async fn correct_held(
 ) -> AppResult<Stored> {
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
+    let settings = load_asp(st, ctx).await?;
+    let e = &s.doc.einvoice;
+    // A hand-over went unanswered and the refusal names no document of the provider's: it may hold this version, and a
+    // corrected one would file the number twice. The same version goes again first (the provider knows it by its
+    // UUID or number); only what it refuses once more is corrected.
+    if correctable(e)
+        && e.attempts.iter().any(|a| a.outcome == "error")
+        && e.asp_ref.as_deref().is_none_or(|r| r.trim().is_empty())
+        && same_service(e, &settings)
+    {
+        s = send_held(st, ctx, id, &settings, None).await?;
+    }
     if !correctable(&s.doc.einvoice) {
         return Err(AppError::conflict(
             "not_correctable",
@@ -880,7 +892,6 @@ async fn correct_held(
     ctx.audit_tx(&mut tx, "einvoice.corrected", json!({ "invoice_id": id })).await?;
     tx.commit().await?;
     invoices::touch_portals(st, ctx, &[&mut s]).await;
-    let settings = load_asp(st, ctx).await?;
     if settings.provider == "none" {
         return Ok(s);
     }

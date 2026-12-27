@@ -17,10 +17,12 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get, routing::post};
+use lettre::Message;
 use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Tls, TlsParameters};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Tls, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -163,32 +165,92 @@ impl Server {
             let params = TlsParameters::new(self.host.clone()).map_err(|_| "tls_failed")?;
             if self.implicit_tls { Tls::Wrapper(params) } else { Tls::Required(params) }
         };
-        let mut b = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(addr.ip().to_string())
-            .port(addr.port())
-            .tls(tls)
-            .timeout(Some(Duration::from_secs(20)));
-        if let (Some(u), Some(p)) = (&self.username, &self.password) {
-            b = b.credentials(Credentials::new(u.clone(), p.clone()));
-        }
-        // lettre's timeout covers the connection only; a stalled TLS handshake or SMTP dialogue stops here.
-        match tokio::time::timeout(Duration::from_secs(60), b.build().send(message)).await {
-            Ok(r) => r.map(|_| ()).map_err(|e| category(&e)),
-            Err(_) => Err("connect_failed"),
-        }
+        let login = self.username.clone().zip(self.password.clone()).map(|(u, p)| Credentials::new(u, p));
+        deliver((addr.ip(), addr.port()), &ClientId::default(), &tls, login.as_ref(), &message).await
     }
 }
 
+/// The server asks to repeat the letter later (a 4xx: greylisting, a full queue).
+pub(crate) const LATER: &str = "try_later";
+/// The letter's text went out and the server never answered: it may have arrived.
+pub(crate) const UNANSWERED: &str = "unanswered";
+
+/// How long one letter may take: connecting, the handshake and the whole dialogue.
+const LETTER_TIME: Duration = Duration::from_secs(60);
+
+/// One letter over a connection of its own, of the instance's server or a company's. The dialogue is led here and not by
+/// lettre's transport, which does not say whether a broken one had already handed the text over.
+pub(crate) async fn deliver(
+    server: impl tokio::net::ToSocketAddrs,
+    hello: &ClientId,
+    tls: &Tls,
+    login: Option<&Credentials>,
+    message: &Message,
+) -> Result<(), &'static str> {
+    let mut handed_over = false;
+    match tokio::time::timeout(LETTER_TIME, talk(server, hello, tls, login, message, &mut handed_over)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) if !handed_over || e.status().is_some() => Err(category(&e)),
+        Err(_) if !handed_over => Err("connect_failed"),
+        _ => Err(UNANSWERED),
+    }
+}
+
+async fn talk(
+    server: impl tokio::net::ToSocketAddrs,
+    hello: &ClientId,
+    tls: &Tls,
+    login: Option<&Credentials>,
+    message: &Message,
+    handed_over: &mut bool,
+) -> Result<(), lettre::transport::smtp::Error> {
+    let implicit = if let Tls::Wrapper(p) = tls { Some(p.clone()) } else { None };
+    let mut c =
+        AsyncSmtpConnection::connect_tokio1(server, Some(Duration::from_secs(20)), hello, implicit, None).await?;
+    match tls {
+        Tls::Required(p) => c.starttls(p.clone(), hello).await?,
+        Tls::Opportunistic(p) if c.can_starttls() => c.starttls(p.clone(), hello).await?,
+        _ => {}
+    }
+    if let Some(login) = login {
+        c.auth(DEFAULT_MECHANISMS, login).await?;
+    }
+    let (envelope, text) = (message.envelope(), message.formatted());
+    let ascii = envelope.from().into_iter().chain(envelope.to()).all(|a| AsRef::<str>::as_ref(a).is_ascii());
+    let mut options = Vec::new();
+    // Both only ever with a server that offers them; without, it refuses the address or the text itself.
+    if !ascii && c.server_info().supports_feature(Extension::SmtpUtfEight) {
+        options.push(MailParameter::SmtpUtfEight);
+    }
+    if !text.is_ascii() && c.server_info().supports_feature(Extension::EightBitMime) {
+        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+    c.command(Mail::new(envelope.from().cloned(), options)).await?;
+    for to in envelope.to() {
+        c.command(Rcpt::new(to.clone(), Vec::new())).await?;
+    }
+    c.command(Data).await?;
+    *handed_over = true;
+    c.message(&text).await?;
+    // The letter is taken: a slow goodbye changes nothing.
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.quit()).await;
+    Ok(())
+}
+
 /// A failure by kind, without the server's text.
-pub(crate) fn category(e: &lettre::transport::smtp::Error) -> &'static str {
+fn category(e: &lettre::transport::smtp::Error) -> &'static str {
     let auth_code = e.status().is_some_and(|c| ["454", "530", "534", "535", "538"].contains(&c.to_string().as_str()));
     // lettre reports a server without STARTTLS as a client error.
     if e.is_tls() || (e.is_client() && e.to_string().contains("STARTTLS")) {
         "tls_failed"
     } else if auth_code || e.is_client() {
         "auth_failed"
-    } else if e.is_permanent() || e.is_transient() || e.is_response() {
+    } else if e.is_transient() {
+        LATER
+    } else if e.is_permanent() {
         "rejected"
     } else {
+        // Not reached, hung up on, or answered with something that is no mail server's reply.
         "connect_failed"
     }
 }
@@ -334,7 +396,7 @@ fn error_code(category: &str) -> &'static str {
     match category {
         "tls_failed" => "smtp_tls_failed",
         "auth_failed" => "smtp_auth_failed",
-        "rejected" => "smtp_rejected",
+        "rejected" | LATER => "smtp_rejected",
         _ => "smtp_connect_failed",
     }
 }
@@ -351,6 +413,19 @@ mod tests {
         for bad in ["", "-mail.example.ae", "mail..example.ae", "mail example.ae", "smtp.example.ae:587", "a/b"] {
             assert!(!is_host(bad), "{bad}");
         }
+    }
+
+    /// A server that takes the connection and says nothing costs one letter's time, not the request or the worker.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_is_given_up() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let from: Mailbox = "a@fiscenvo.test".parse().unwrap();
+        let letter =
+            Message::builder().from(from.clone()).to(from).subject("Alert").body(String::from("text")).unwrap();
+        let started = tokio::time::Instant::now();
+        let sent = deliver(silent.local_addr().unwrap(), &ClientId::default(), &Tls::None, None, &letter).await;
+        assert_eq!(sent, Err("connect_failed"));
+        assert!(started.elapsed() <= LETTER_TIME + Duration::from_secs(1));
     }
 
     #[test]

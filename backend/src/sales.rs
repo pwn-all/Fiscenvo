@@ -503,6 +503,8 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> A
     let mut input = q.doc.input.clone();
     input.issue_date = invoices::today().to_string();
     input.due_date = None; // payment terms apply when the invoice is issued; an order's delivery date is new
+    let supply = input.supply_date.as_deref().and_then(v::parse_date).unwrap_or_else(invoices::today);
+    crate::fx::warm(st, ctx, &input.currency, [supply]).await;
     let mut tx = ctx.begin(&st.db).await?;
     let made = if order {
         crate::orders::insert_in(st, ctx, &mut tx, input, Some(q.id)).await?
@@ -1736,11 +1738,7 @@ pub async fn send_document(
     let (log, customer) = deliver(st, ctx, kind, id, req, "manual").await?;
     insert_log(st, ctx, kind.as_str(), id, customer, None, &log).await?;
     if let Some(e) = &log.error {
-        return Err(AppError::new(
-            StatusCode::FAILED_DEPENDENCY,
-            "email_failed",
-            format!("The email was not sent: {e}"),
-        ));
+        return Err(crate::mail::not_sent(e));
     }
     Ok(json!(log))
 }
@@ -2217,6 +2215,23 @@ pub(crate) async fn lock_recurring(
     .await?
     .ok_or_else(AppError::not_found)?;
     recurring_row(ctx, &row)
+}
+
+/// The rate of what schedule `id` makes on `day` (`None`: its next run), fetched before the schedule is locked
+/// (`fx::warm`).
+pub(crate) async fn warm_recurring(st: &AppState, ctx: &CompanyCtx, id: Uuid, day: Option<Date>) -> AppResult<()> {
+    let row: Option<(Option<Date>, Vec<u8>)> =
+        sqlx::query_as("SELECT next_run, data FROM recurring WHERE company_id = $1 AND id = $2 AND NOT paused")
+            .bind(ctx.id)
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+    if let Some((next, data)) = row {
+        let d: RecurringData = open_doc(&ctx.dek, "recurring", id, &data)?;
+        let currency = d.bill.as_ref().map_or(&d.template.currency, |b| &b.currency);
+        crate::fx::warm(st, ctx, currency, day.or(next.filter(|n| *n <= invoices::today()))).await;
+    }
+    Ok(())
 }
 
 /// An invoice schedule checked as `PUT /recurring/:id` checks it.
@@ -2852,6 +2867,7 @@ async fn recurring_error(
 /// Creates the next due invoice of one schedule. The run is claimed (row lock + unique run date)
 /// in the transaction that creates the draft, so concurrent callers never bill a customer twice.
 async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms: u32) -> AppResult<RunOutcome> {
+    warm_recurring(st, ctx, rid, None).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let Some(row) = sqlx::query(
         "SELECT kind, next_run, paused, data FROM recurring WHERE id = $1 AND company_id = $2 FOR UPDATE SKIP LOCKED",

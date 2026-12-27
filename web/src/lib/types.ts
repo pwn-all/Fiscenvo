@@ -375,6 +375,8 @@ export type Payment = {
 	cheque?: string | null;
 	/** Its receipt (or refund's payment) voucher number, given when first printed (docs/SALES.md "Vouchers"). */
 	voucher?: string | null;
+	/** The day whose exchange rate could not be had when it was recorded; filled in later (docs/FX-RATES.md). */
+	rate_missing?: string;
 };
 
 /** A refund of an online payment through its provider, kept on the invoice that holds the payment (docs/API.md). */
@@ -394,6 +396,10 @@ export type OnlineRefund = {
 	recorded: string | null;
 	/** Closed by an owner or admin who checked the provider's dashboard. */
 	note?: string | null;
+	/** When the provider said a confirmed refund failed after all: the money is back in its balance. */
+	returned_at?: string;
+	/** The returned refund this entry takes back, with a negative amount. */
+	reverses?: string;
 };
 
 export type Totals = {

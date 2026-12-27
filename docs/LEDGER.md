@@ -737,6 +737,7 @@ the one after the current close date (the start of the year when the books were 
 | Items with negative stock at the day | no |
 | Write-downs and reversals of stock in the period that no longer give the value recorded, because of what was entered later with an earlier date ([ITEMS.md](ITEMS.md#valuation)) | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
+| Payments and refunds in another currency of the period whose day's rate could not be had yet, so their exchange difference is missing ([FX-RATES.md](FX-RATES.md#exchange-differences)); record them again with the rate typed to close without waiting (`payments_without_rate`) | no |
 | Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
 | Purchases of a company not registered for VAT that claim input tax ([PURCHASING.md](PURCHASING.md#lines)) | no |
 | Bank and card accounts in AED with lines up to the day that no signed [reconciliation statement](BANK.md#reconciliation-statements) covers | no |

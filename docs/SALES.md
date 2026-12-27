@@ -82,7 +82,9 @@ open, the day of its release ([SALES-ORDERS.md](SALES-ORDERS.md#retention)).
 The email carries the customer link, a **PDF copy** of the document (reminders too) and, when active,
 the Stripe pay-online link. The sender name is
 the company; replies go to the company email (or the member's). Requires `SMTP_URL`: `409
-email_disabled` otherwise. An SMTP failure is logged and returns `424 email_failed`. Sending a draft
+email_disabled` otherwise. An SMTP failure is logged and returns `424 email_failed`, or `424 email_try_later` when the
+mail server asks to send it later. `424 email_unconfirmed`: the server took the letter and the connection broke before
+its reply, so it may have arrived; ask the recipient before sending it again (the log says *Not confirmed*). Sending a draft
 quote marks it `sent`.
 
 `GET /api/companies/:cid/{invoices|quotes}/:id/sales` returns the sidebar card:

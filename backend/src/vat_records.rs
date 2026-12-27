@@ -336,11 +336,7 @@ async fn notice(
         };
         mailer.send_full(&message).await.map_err(|e| {
             tracing::warn!("bad debt notice for invoice {id} not sent: {e}");
-            AppError::new(
-                axum::http::StatusCode::FAILED_DEPENDENCY,
-                "email_failed",
-                "The mail server refused the email",
-            )
+            crate::mail::not_sent(&e)
         })?;
     }
     let mut links = vec![crate::files::RecordLink { kind: "invoice".into(), id, label: number.clone() }];

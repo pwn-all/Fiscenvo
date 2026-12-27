@@ -1,5 +1,5 @@
 // Types and helpers for quotes, recurring invoices, customer email and share links.
-import type { CompanyProfile, Invoice, InvoiceInput, InvoiceSummary } from './types.ts';
+import type { CompanyProfile, Invoice, InvoiceInput, InvoiceSummary, OnlineRefund } from './types.ts';
 import { sumAmounts } from './calc.ts';
 
 /** Bilingual A4 and receipt printers follow the issued type (VAT Executive Regulation Arts. 59 and 60).
@@ -107,6 +107,10 @@ export type Recurring = RecurringSummary & {
 };
 
 export type Share = { id: string; url: string; expires_at: string; views: number; last_viewed_at?: string | null; created_at: string };
+
+/** Refunds the provider sent back after confirming them, not reversed in the books yet (docs/API.md "Online payments"). */
+export const returnedRefunds = (all: OnlineRefund[]): OnlineRefund[] =>
+	all.filter((r) => r.returned_at && !all.some((x) => x.reverses === r.id));
 
 export type EmailLog = {
 	to: string[];

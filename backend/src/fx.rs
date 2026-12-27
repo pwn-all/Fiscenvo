@@ -479,26 +479,36 @@ pub fn aed_per(rates: &[(String, String, Decimal)], currency: &str) -> Option<De
 // Fetching and the cache
 // ---------------------------------------------------------------------------
 
-/// Days a provider answered without rates (or a keyless one failed on), by endpoint: not asked again for a
-/// while. Per instance.
-static CHECKED: Mutex<BTreeMap<(String, Date), Instant>> = Mutex::new(BTreeMap::new());
-
-fn checked(slot: &str, day: Date) -> bool {
-    CHECKED.lock().unwrap().get(&(slot.to_string(), day)).is_some_and(|until| *until > Instant::now())
+/// What a provider said about a day it gave no rates for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    /// It answered: nothing published.
+    Empty,
+    /// It did not answer, or not readably.
+    Failed,
 }
 
-fn mark(slot: &str, day: Date, ttl: Duration) {
+/// Days a provider answered without rates (or a keyless one failed on), by endpoint: not asked again for a
+/// while. Per instance.
+static CHECKED: Mutex<BTreeMap<(String, Date), (Asked, Instant)>> = Mutex::new(BTreeMap::new());
+
+fn checked(slot: &str, day: Date) -> Option<Asked> {
+    let m = CHECKED.lock().unwrap();
+    m.get(&(slot.to_string(), day)).filter(|(_, until)| *until > Instant::now()).map(|(said, _)| *said)
+}
+
+fn mark(slot: &str, day: Date, said: Asked, ttl: Duration) {
     let mut m = CHECKED.lock().unwrap();
     let now = Instant::now();
-    m.retain(|_, until| *until > now);
-    m.insert((slot.to_string(), day), now + ttl);
+    m.retain(|_, (_, until)| *until > now);
+    m.insert((slot.to_string(), day), (said, now + ttl));
 }
 
 fn unavailable(p: &Provider) -> AppError {
     AppError::new(
         StatusCode::BAD_GATEWAY,
         "fx_unavailable",
-        format!("{} did not answer with rates; try again later or type the rate", p.name),
+        format!("{} did not answer with its rates: try again in a few minutes, or type the rate it published", p.name),
     )
 }
 
@@ -648,10 +658,14 @@ struct Ask<'a> {
     company: Option<Uuid>,
     /// Asks the provider about the asked day even if it is cached (the settings test).
     fresh: bool,
+    /// An earlier day's rate only when every later day was answered with "nothing published": the rate of a tax
+    /// document (Decree-Law Art. 69) or a payment is never an older one because the provider was down.
+    strict: bool,
 }
 
 /// The rate of `currency` on `date`: from the cache, else from the provider; a day without a publication
-/// takes the latest one before it, up to a week back. After a provider error only the cache is read.
+/// takes the latest one before it, up to a week back. After a provider error only the cache is read (`strict`: the
+/// error is the answer).
 async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppResult<Quote> {
     let p = ask.p;
     let endpoint = format!("{}@{}", ask.slot, base_url(st, p));
@@ -677,7 +691,11 @@ async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppRe
                 vat: p.id == VAT,
             });
         }
-        if failed.is_none() && (fresh || !checked(&endpoint, day)) {
+        let said = checked(&endpoint, day).filter(|_| !fresh);
+        if said == Some(Asked::Failed) {
+            failed.get_or_insert_with(|| unavailable(p));
+        }
+        if failed.is_none() && said.is_none() {
             let probe = std::mem::take(&mut fresh);
             if let Some(c) = ask.company {
                 st.guard.hit(&format!("fx:{c}"), FETCHES_PER_HOUR, 3600).await?;
@@ -693,7 +711,7 @@ async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppRe
                             .iter()
                             .any(|(x, r)| *x == d && r.iter().any(|(b, c, _)| is_code(b) && is_code(c) && b != c))
                         {
-                            mark(&endpoint, d, EMPTY_TTL);
+                            mark(&endpoint, d, Asked::Empty, EMPTY_TTL);
                         }
                         d = d.previous_day().unwrap_or(d);
                     }
@@ -702,13 +720,13 @@ async fn find(st: &AppState, ask: &Ask<'_>, currency: &str, date: Date) -> AppRe
                 Err(e) if probe => return Err(e), // the settings test: an older cached day proves nothing
                 Err(e) => {
                     if !p.keyed {
-                        mark(&endpoint, day, FAILED_TTL);
+                        mark(&endpoint, day, Asked::Failed, FAILED_TTL);
                     }
                     failed = Some(e);
                 }
             }
         }
-        if day <= oldest {
+        if day <= oldest || (ask.strict && failed.is_some()) {
             break;
         }
         day = day.previous_day().unwrap_or(oldest);
@@ -752,8 +770,7 @@ async fn effective(st: &AppState, ctx: &CompanyCtx) -> AppResult<(&'static Provi
     })
 }
 
-/// IAS 21.21–22, 28: use the settlement day's quote for cash and keep the original VAT conversion.
-/// With no quote, the ledger falls back to the rate on the document.
+/// What money held in `currency` is worth on `date`, for a figure shown: the latest rate at hand, `None` without any.
 pub(crate) async fn settlement_rate(st: &AppState, ctx: &CompanyCtx, currency: &str, date: Date) -> Option<Decimal> {
     if currency == "AED" {
         return None;
@@ -761,8 +778,142 @@ pub(crate) async fn settlement_rate(st: &AppState, ctx: &CompanyCtx, currency: &
     lookup(st, ctx, false, currency, date).await.ok().map(|q| q.rate)
 }
 
+/// The rate a payment in `currency` on `date` is recorded with, and the day it still lacks one for.
+/// IAS 21.21–22, 28: use the settlement day's quote for cash and keep the original VAT conversion. With no quote the
+/// ledger falls back to the rate on the document: for good when none is published, until [`fill_missing`] finds it
+/// when the provider did not answer.
+pub(crate) async fn payment_rate(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    currency: &str,
+    date: Date,
+) -> (Option<Decimal>, Option<String>) {
+    if currency == "AED" {
+        return (None, None);
+    }
+    match quote(st, ctx, false, true, currency, date).await {
+        Ok(q) => (Some(q.rate), None),
+        Err(AppError::Api { code: "fx_not_published" | "fx_currency_unsupported" | "residency_blocked", .. }) => {
+            (None, None)
+        }
+        Err(_) => (None, Some(date.to_string())),
+    }
+}
+
+/// Gives the payments recorded while the rates did not answer (`rate_missing`) the rate of their day once they do
+/// (docs/FX-RATES.md "Exchange differences"). A payment in a closed period stays as it was closed, and a rate given
+/// meanwhile stays. Stops at the first day the provider still says nothing about. Returns how many it settled.
+pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    // Reads every document: at most every ten minutes, however often the app is opened.
+    if ctx.role < Role::Accountant || st.guard.hit(&format!("fx-fill:{}", ctx.id), 1, 600).await.is_err() {
+        return Ok(0);
+    }
+    let mut filled = 0;
+    // The rate to record for a payment entered on `date` whose day `missing` has none (`None`: not now); `Err(())`:
+    // the provider still does not answer.
+    let found = async |currency: &str, fx: Decimal, date: Option<&str>, missing: &str| {
+        let (Some(date), Some(day)) = (date.and_then(parse_date), parse_date(missing)) else { return Ok(None) };
+        if crate::filings::ensure_unlocked(&st.db, ctx.id, date).await.is_err() {
+            return Ok(None);
+        }
+        match payment_rate(st, ctx, currency, day).await {
+            (_, Some(_)) => Err(()),
+            (rate, None) => Ok(Some(rate.filter(|r| *r != fx))),
+        }
+    };
+    for mut s in invoices::load_all(st, ctx).await? {
+        let (fx, currency, mut n) = (s.doc.fx(), s.doc.input.currency.clone(), 0);
+        for p in s.doc.payments.iter_mut().filter(|p| p.rate.is_none()) {
+            let Some(missing) = p.rate_missing.clone() else { continue };
+            match found(&currency, fx, Some(&p.date), &missing).await {
+                Ok(Some(rate)) => (p.rate, p.rate_missing, n) = (rate, None, n + 1),
+                Ok(None) => {}
+                Err(()) => return Ok(filled),
+            }
+        }
+        for r in s.doc.online_refunds.iter_mut().filter(|r| r.rate.is_none()) {
+            let Some(missing) = r.rate_missing.clone() else { continue };
+            match found(&currency, fx, r.date.as_deref(), &missing).await {
+                Ok(Some(rate)) => (r.rate, r.rate_missing, n) = (rate, None, n + 1),
+                Ok(None) => {}
+                Err(()) => return Ok(filled),
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        // Only over the version read, as any payment is recorded: a change meanwhile leaves it to the next run.
+        match invoices::save(st, ctx, &mut s).await {
+            Ok(()) => {
+                filled += n;
+                ctx.audit(&st.db, "invoice.payment_rate_filled", json!({ "invoice_id": s.id, "count": n })).await;
+            }
+            Err(e) => tracing::warn!("exchange rate of invoice {} not filled: {e:?}", s.id),
+        }
+    }
+    for e in crate::expenses::load_range(st, ctx, None, None).await? {
+        let (fx, mut rates) = (e.data.fx(), BTreeMap::new());
+        for p in e.data.paid().iter().filter(|p| p.rate.is_none()) {
+            let Some(missing) = &p.rate_missing else { continue };
+            match found(&e.data.currency, fx, Some(&p.date), missing).await {
+                Ok(Some(rate)) => _ = rates.insert(p.id, rate),
+                Ok(None) => {}
+                Err(()) => return Ok(filled),
+            }
+        }
+        if rates.is_empty() {
+            continue;
+        }
+        let change = async {
+            let mut tx = ctx.begin(&st.db).await?;
+            crate::expenses::change_payments(st, &mut tx, ctx, e.id, false, |now, list| {
+                let same = now.data.fx() == fx; // the bill's own rate changed meanwhile: the next run compares anew
+                for p in list.iter_mut().filter(|p| same && p.rate.is_none() && p.rate_missing.is_some()) {
+                    if let Some(rate) = rates.get(&p.id) {
+                        (p.rate, p.rate_missing) = (*rate, None);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            tx.commit().await?;
+            Ok::<_, AppError>(())
+        };
+        match change.await {
+            Ok(()) => {
+                filled += rates.len();
+                let ids = json!({ "expense_id": e.id, "count": rates.len() });
+                ctx.audit(&st.db, "expense.payment_rate_filled", ids).await;
+            }
+            Err(err) => tracing::warn!("exchange rate of purchase {} not filled: {err:?}", e.id),
+        }
+    }
+    Ok(filled)
+}
+
+/// Has the Central Bank's rates of `days` in the cache before a transaction that converts at them opens: nothing is
+/// fetched while its locks are held (a day that fails now is not asked again for a while either).
+pub(crate) async fn warm(st: &AppState, ctx: &CompanyCtx, currency: &str, days: impl IntoIterator<Item = Date>) {
+    if currency != "AED" && is_code(currency) {
+        for day in days {
+            let _ = lookup(st, ctx, true, currency, day).await;
+        }
+    }
+}
+
 /// The rate for a conversion: VAT ones (`vat`) at the Central Bank's, the rest at the company's provider.
 pub async fn lookup(st: &AppState, ctx: &CompanyCtx, vat: bool, currency: &str, date: Date) -> AppResult<Quote> {
+    quote(st, ctx, vat, vat, currency, date).await
+}
+
+pub(crate) async fn quote(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    vat: bool,
+    strict: bool,
+    currency: &str,
+    date: Date,
+) -> AppResult<Quote> {
     let (p, key) = if vat { (&PROVIDERS[0], None) } else { effective(st, ctx).await.map(|(p, k, _)| (p, k))? };
     if p.keyed && key.is_none() {
         return Err(key_missing(p));
@@ -770,7 +921,7 @@ pub async fn lookup(st: &AppState, ctx: &CompanyCtx, vat: bool, currency: &str, 
     let slot = if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() };
     // Nothing is published ahead: a future day takes today's (or the latest) rate.
     let date = date.min(invoices::today());
-    find(st, &Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: false }, currency, date).await
+    find(st, &Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: false, strict }, currency, date).await
 }
 
 /// A tax document in another currency without a rate takes the Central Bank's for its date of supply
@@ -837,7 +988,7 @@ pub async fn source(
 /// next round; forms fetch on demand anyway.
 pub async fn refresh(st: &AppState) {
     for p in PROVIDERS.iter().filter(|p| !p.keyed) {
-        let ask = Ask { p, key: None, slot: p.id.into(), company: None, fresh: false };
+        let ask = Ask { p, key: None, slot: p.id.into(), company: None, fresh: false, strict: false };
         if let Err(e) = find(st, &ask, "USD", invoices::today()).await {
             tracing::debug!(provider = p.id, "exchange-rate refresh failed: {e:?}");
         }
@@ -962,7 +1113,14 @@ async fn put_settings(
     if let Some(k) = &key
         && p.keyed
     {
-        let ask = Ask { p, key: Some(k), slot: format!("{}:{}", p.id, ctx.id), company: Some(ctx.id), fresh: true };
+        let ask = Ask {
+            p,
+            key: Some(k),
+            slot: format!("{}:{}", p.id, ctx.id),
+            company: Some(ctx.id),
+            fresh: true,
+            strict: false,
+        };
         find(&st, &ask, "USD", invoices::today()).await?;
     }
     let settings = Settings { provider: p.id.into(), api_key };
@@ -985,7 +1143,7 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
         return Err(key_missing(p));
     }
     let slot = if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() };
-    let ask = Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: true };
+    let ask = Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: true, strict: false };
     Ok(Json(find(&st, &ask, "USD", invoices::today()).await?))
 }
 

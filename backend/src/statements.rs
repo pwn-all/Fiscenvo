@@ -1248,11 +1248,7 @@ async fn email_route(
         .await?
         .ok_or_else(AppError::not_found)?;
     if let Some(e) = &log.error {
-        return Err(AppError::new(
-            axum::http::StatusCode::FAILED_DEPENDENCY,
-            "email_failed",
-            format!("The email was not sent: {e}"),
-        ));
+        return Err(crate::mail::not_sent(e));
     }
     Ok(Json(json!(log)))
 }

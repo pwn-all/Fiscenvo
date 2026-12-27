@@ -32,8 +32,10 @@ What the app does today:
    `Idempotency-Key: <company>:<kind>:<period start>:<approval id>` (each approval is its own submission: a return reopened and approved again is sent as new; approvals stored before this key existed keep `<company>:<kind>:<period start>`). The body is the same JSON as the export. The reply
    `{ "id", "status": "submitted" | "filed" | "rejected", "reference", "message" }` updates the filing. Of a longer
    text the first 100, 60 and 500 characters are kept (`id`, `reference`, `message`), an unknown status counts as
-   `submitted`, and a reply above 1 MiB is an `integrator_error`: the return stays approved, and submitting it again sends
-   the same `Idempotency-Key`.
+   `submitted`. A `4xx` with a JSON object rejects the return, except `401`, `403`, `408` and `429`. Anything else is no
+   answer about the return and fails as `integrator_error`: a reply that is not a JSON object (a gateway's or sign-in page,
+   also with `200`), is cut off or above 1 MiB, a redirect, a `5xx`. The return stays approved, and submitting it again
+   sends the same `Idempotency-Key`.
    The same SSRF protections apply as for e-invoicing endpoints. The key is write-only and stays only with the
    provider and endpoint it was given for: saving another endpoint or provider without a new key drops it.
 3. **Filing plugin.** An owner or admin can select an enabled integrator with the `tax.file` permission

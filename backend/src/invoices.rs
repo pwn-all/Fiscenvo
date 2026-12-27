@@ -777,6 +777,9 @@ pub struct Payment {
     /// rate. `None`: the document's rate (AED documents, payments recorded before rates were kept).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
+    /// The day whose rate the provider did not give when this was recorded (`fx::fill_missing` looks again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_missing: Option<String>,
     /// Money in hand (cash, a cheque in undeposited funds) a bank line deposited (B064); a cheque of the register cleared
     /// by a bank line, or by hand (`line` nil).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2648,7 +2651,7 @@ async fn read(
             refunds = Some(list);
             changed
         })
-    } else if s.doc.online_refunds.iter().any(|r| r.status == "pending") {
+    } else if s.doc.online_refunds.iter().any(crate::payments::asked_again) {
         crate::payments::sync_refunds(&st, &ctx, id).await.map(|(_, changed)| changed)
     } else {
         Ok(false)
@@ -4313,6 +4316,7 @@ async fn book_self_billed(
             applied_with: Some(credit.id),
             by: None,
             rate: None,
+            rate_missing: None,
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
@@ -4653,14 +4657,14 @@ async fn record_payment_to(
         e.add("account", "invalid");
     }
     e.finish()?;
-    let mut rate = req.rate;
+    let (mut rate, mut rate_missing) = (req.rate, None);
     if let Some(d) = v::parse_date(&req.date) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
         check_receipt_date(&s, d)?;
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
         if rate.is_none() {
-            rate = crate::fx::settlement_rate(st, ctx, &currency, d).await;
+            (rate, rate_missing) = crate::fx::payment_rate(st, ctx, &currency, d).await;
         }
     }
     let pid = Uuid::now_v7();
@@ -4686,6 +4690,7 @@ async fn record_payment_to(
         applied_with: None,
         account: req.account,
         rate: rate.filter(|r| *r != s.doc.fx() || req.reconciled),
+        rate_missing,
         deposit: None,
         cheque: None,
         payout: None,
@@ -4847,6 +4852,7 @@ async fn settle_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyIn, 
         applied_with: Some(with.id),
         account: None,
         rate: (inv_rate != cn_rate).then_some(rate),
+        rate_missing: None,
         deposit: None,
         cheque: None,
         payout: None,

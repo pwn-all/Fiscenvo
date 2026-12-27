@@ -446,7 +446,7 @@ latter into `Err`.
 | `setting` | – | `{ key }` → the value or `null` |
 | `secret` | `secrets.store` | `{ key }` → the secret or `null` |
 | `storage_get`, `storage_set` | – | `{ key }` → the value; `{ key, value }` stores it (`null` deletes) |
-| `http` | `net:<host>` | `{ method?, url, headers?, body? }` → `{ status, headers, body }` |
+| `http` | `net:<host>` | `{ method?, url, headers?, body? }` → `{ status, headers, body }`; `http_failed` when there was no whole answer, or a web page (`text/html`) came for a request that sends or accepts JSON: that is a gateway's page, not the service's refusal |
 | `read` | per operation | `{ op, input }` → the operation's answer |
 | `write` | per operation | `{ op, input }` → the operation's answer |
 | `ai` | `ai.use` (AI switched on) | `{ system?, prompt, schema }` → JSON matching `schema` |

@@ -222,11 +222,16 @@ async fn webhooks_deliver_signed_thin_events() {
     .unwrap();
     assert_eq!(attempts, 1);
     assert!((50.0..=61.0).contains(&secs), "first retry after a minute, got {secs}");
-    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
-        .bind(endpoint.parse::<Uuid>().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
+    // As if the waits were over: the deliveries' own and the endpoint's.
+    let due_now = async || {
+        for wait in [
+            "UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'",
+            "UPDATE webhook_endpoints SET held_until = now() WHERE id = $1",
+        ] {
+            sqlx::query(wait).bind(endpoint.parse::<Uuid>().unwrap()).execute(&db).await.unwrap();
+        }
+    };
+    due_now().await;
     webhooks::deliver_due(&state).await.unwrap();
     let secs: f64 = sqlx::query_scalar(
         "SELECT extract(epoch FROM next_attempt_at - now())::float8 FROM webhook_deliveries WHERE endpoint_id = $1 AND state = 'pending'",
@@ -236,17 +241,21 @@ async fn webhooks_deliver_signed_thin_events() {
     .await
     .unwrap();
     assert!(secs > 250.0, "then five minutes, got {secs}");
-    // Many failures in a row pause the endpoint and alert the admins.
-    sqlx::query("UPDATE webhook_endpoints SET failures = 19 WHERE id = $1")
-        .bind(endpoint.parse::<Uuid>().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
-        .bind(endpoint.parse::<Uuid>().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
+    // Only days without any success pause the endpoint and alert the admins, however many attempts failed.
+    let failing_for = async |hours: i32| {
+        sqlx::query("UPDATE webhook_endpoints SET failures = 50, failing_since = now() - make_interval(hours => $2) WHERE id = $1")
+            .bind(endpoint.parse::<Uuid>().unwrap())
+            .bind(hours)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    failing_for(59).await;
+    due_now().await;
+    webhooks::deliver_due(&state).await.unwrap();
+    assert_eq!(ceo.ok("GET", &format!("{base}/webhooks"), None).await["endpoints"][0]["active"], true);
+    failing_for(61).await;
+    due_now().await;
     webhooks::deliver_due(&state).await.unwrap();
     let list = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
     assert_eq!(
@@ -264,11 +273,7 @@ async fn webhooks_deliver_signed_thin_events() {
     // A paused endpoint gets nothing; resuming delivers what waited.
     code.store(200, Ordering::SeqCst);
     let before = seen.lock().unwrap().len();
-    sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND state = 'pending'")
-        .bind(endpoint.parse::<Uuid>().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
+    due_now().await;
     assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 0, "paused");
     let resumed = ceo.ok("PUT", &format!("{base}/webhooks/{endpoint}"), Some(json!({ "active": true }))).await;
     assert_eq!((resumed["active"].as_bool(), resumed["failures"].as_i64()), (Some(true), Some(0)));
@@ -337,6 +342,72 @@ async fn webhooks_deliver_signed_thin_events() {
     let (status, _) =
         acct.call("POST", &format!("{base}/webhooks"), Some(json!({ "url": hook, "events": events }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // --- A burst while the receiver restarts: one attempt finds out, the rest wait, and all 25 arrive -----------------
+    sqlx::query("DELETE FROM webhook_deliveries WHERE endpoint_id = $1")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    code.store(500, Ordering::SeqCst);
+    let before = seen.lock().unwrap().len();
+    for _ in 0..25 {
+        emit().await;
+    }
+    webhooks::deliver_due(&state).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), before + 1, "the others are held back");
+    let now = ceo.ok("GET", &format!("{base}/webhooks"), None).await;
+    assert_eq!(
+        (now["endpoints"][0]["active"].as_bool(), now["endpoints"][0]["failures"].as_i64()),
+        (Some(true), Some(1))
+    );
+    code.store(200, Ordering::SeqCst);
+    due_now().await;
+    webhooks::deliver_due(&state).await.unwrap();
+    let events: std::collections::BTreeSet<String> = seen.lock().unwrap()[before + 1..]
+        .iter()
+        .map(|(h, _)| h["fiscenvo-event-id"].to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(events.len(), 25);
+
+    // --- A company whose receivers never answer does not keep another company's waiting -----------------------------
+    let hang = Router::new().route("/hang", post(|| async { std::future::pending::<StatusCode>().await }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}/hang", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, hang).await.unwrap() });
+    let slow = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..10 {
+        let hook = json!({ "url": silent, "events": ["customer.created"] });
+        ceo.ok("POST", &format!("/api/companies/{slow}/webhooks"), Some(hook)).await;
+    }
+    let slow_id: Uuid = slow.parse().unwrap();
+    let one = json!({ "object": "customer", "id": Uuid::now_v7() });
+    webhooks::emit(&state, slow_id, "customer.created", one.clone()).await;
+    webhooks::emit(&state, slow_id, "customer.created", one).await;
+    emit().await;
+    let (before, worker) = (seen.lock().unwrap().len(), state.clone());
+    let started = std::time::Instant::now();
+    let round = tokio::spawn(async move { webhooks::deliver_due(&worker).await });
+    while seen.lock().unwrap().len() == before {
+        assert!(started.elapsed().as_secs() < 8, "served while the others hang");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // At most one delivery is under way per endpoint, and one company takes at most half of the lanes.
+    let (busy, most): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), COALESCE(max(n), 0) FROM (SELECT count(*) AS n FROM webhook_deliveries d \
+         JOIN webhook_endpoints e ON e.id = d.endpoint_id \
+         WHERE d.state = 'delivering' AND e.company_id = $1 GROUP BY e.id) x",
+    )
+    .bind(slow_id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(busy <= 4 && most <= 1, "{busy} endpoints, {most} at once on one");
+    round.abort();
+    sqlx::query("DELETE FROM webhook_endpoints WHERE company_id = $1").bind(slow_id).execute(&db).await.unwrap();
 
     // --- Delete ---------------------------------------------------------------------------------------
     assert_eq!(ceo.call("DELETE", &format!("{base}/webhooks/{endpoint}"), None).await.0, StatusCode::NO_CONTENT);

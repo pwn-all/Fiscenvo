@@ -274,7 +274,17 @@ async fn send(
     let status = res.status();
     // A page of transactions is well under this.
     let v = crate::json_capped(res, 16 * 1024 * 1024).await;
-    if status.is_success() { Ok(v) } else { Err(Fail::Bridge(known(v["error"].as_str().unwrap_or_default()))) }
+    match status.is_success() {
+        true if v.is_object() => Ok(v),
+        // A page that broke off or a gateway's web page is no answer, not an empty one.
+        true => Err(Fail::Bridge("provider_unavailable")),
+        false => Err(Fail::Bridge(known(v["error"].as_str().unwrap_or_default()))),
+    }
+}
+
+/// An answer that must hold the list `key`: without it nothing was said, which is not an empty list.
+fn with_list(v: Value, key: &str) -> Result<Value, Fail> {
+    if v[key].is_array() { Ok(v) } else { Err(Fail::Bridge("provider_unavailable")) }
 }
 
 /// The providers the bridge offers, cached for five minutes (per bridge and token).
@@ -289,7 +299,7 @@ async fn providers(st: &AppState, ctx: &CompanyCtx) -> Result<Vec<Value>, Fail> 
     {
         return Ok(list.clone());
     }
-    let v = call(st, ctx, Method::GET, "/v1/providers", None).await?;
+    let v = with_list(call(st, ctx, Method::GET, "/v1/providers", None).await?, "providers")?;
     let list = v["providers"].as_array().cloned().unwrap_or_default();
     *CACHE.lock().unwrap() = Some((which, Instant::now(), list.clone()));
     Ok(list)
@@ -578,7 +588,8 @@ async fn accounts(
 async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Feed> {
     let mut f = load(st, ctx, id).await?;
     let body = json!({ "provider": f.provider, "connection": connected(&f)? });
-    let v = match call(st, ctx, Method::POST, "/v1/accounts", Some(&body)).await {
+    let v = match call(st, ctx, Method::POST, "/v1/accounts", Some(&body)).await.and_then(|v| with_list(v, "accounts"))
+    {
         Ok(v) => v,
         Err(e) => return Err(failed(st, ctx, &mut f, e).await),
     };
@@ -760,7 +771,8 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             if let Some(c) = &cursor {
                 body["cursor"] = json!(c);
             }
-            let v = match call(st, ctx, Method::POST, "/v1/statements", Some(&body)).await {
+            let page = call(st, ctx, Method::POST, "/v1/statements", Some(&body)).await;
+            let v = match page.and_then(|v| with_list(v, "lines")) {
                 Ok(v) => v,
                 Err(e) => return Err(failed(st, ctx, &mut f, e).await),
             };
@@ -1435,7 +1447,7 @@ async fn test_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
     if own_bridge(&st, &ctx).await?.is_none() {
         return Err(AppError::conflict("bridge_not_configured", "Save the company's own bridge first"));
     }
-    let v = call(&st, &ctx, Method::GET, "/v1/providers", None).await?;
+    let v = with_list(call(&st, &ctx, Method::GET, "/v1/providers", None).await?, "providers")?;
     Ok(Json(json!({ "ok": true, "providers": v["providers"].as_array().map_or(0, Vec::len) })))
 }
 

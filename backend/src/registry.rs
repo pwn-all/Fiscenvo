@@ -397,6 +397,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({ "skipped": "restored" }));
     }
     Ok(json!({
+        // Payments recorded while the exchange rates did not answer get theirs before anything reads the books.
+        "fx_filled": crate::fx::fill_missing(st, ctx).await?,
         "sales": sales::automate(st, ctx).await?,
         // E-invoices queued while the provider did not answer, and those it has not finished with (after "sales",
         // whose recurring invoices are handed over as they are issued).

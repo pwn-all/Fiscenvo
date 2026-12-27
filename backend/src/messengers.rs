@@ -641,21 +641,26 @@ async fn put_bot(
     let platform = platform_of(&platform)?;
     let key = bot_key_required(&st)?;
     st.guard.hit(&format!("messenger-bot:{}", ctx.id), 20, 3600).await?;
-    let mut tx = st.db.begin().await?;
-    // One change of the company's bots at a time (the id must stay the same for its links and URL).
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("msgbot:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    // One change of the company's bots at a time (the id must stay the same for its links and URL): a lease, for the
+    // platform is asked in between and no transaction waits for it.
+    let saved =
+        crate::with_lease(&st.db, &format!("msgbot:{}", ctx.id), save_bot(&st, &ctx, platform, key, req)).await?;
+    let id = saved.ok_or_else(|| AppError::conflict("busy", "The company's bots are being changed; try again"))??;
+    ctx.audit(&st.db, "messenger.bot_saved", json!({ "platform": platform, "bot_id": id })).await;
+    Ok(Json(bots_json(&st, &ctx).await?))
+}
+
+/// [`put_bot`] under its lease; returns the bot's id.
+async fn save_bot(st: &AppState, ctx: &CompanyCtx, platform: &str, key: &Secret32, req: BotIn) -> AppResult<Uuid> {
     let existing: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM messenger_bots WHERE company_id = $1 AND platform = $2")
             .bind(ctx.id)
             .bind(platform)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&st.db)
             .await?;
     let id = existing.unwrap_or_else(Uuid::now_v7);
     let current = match existing {
-        Some(b) => own_bot(&st, b).await?.map(|(_, _, v)| v),
+        Some(b) => own_bot(st, b).await?.map(|(_, _, v)| v),
         None => None,
     };
     let filled = |o: &Option<String>| o.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
@@ -670,13 +675,13 @@ async fn put_bot(
         }
         let secret = crypto::b64u(&crypto::random_bytes::<24>());
         let mut tg = Telegram { token, username: String::new(), secret, api: m.telegram_api.clone() };
-        let me = tg_call(&st, &tg, "getMe", json!({})).await.map_err(|e| rejected(e, "token"))?;
+        let me = tg_call(st, &tg, "getMe", json!({})).await.map_err(|e| rejected(e, "token"))?;
         let username = me["username"].as_str().unwrap_or_default();
         if username.is_empty() || !username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(AppError::field("token", "rejected"));
         }
         tg.username = username.to_string();
-        set_webhook(&st, &tg, &webhook_url(&st, platform, id)).await.map_err(|e| rejected(e, "token"))?;
+        set_webhook(st, &tg, &webhook_url(st, platform, id)).await.map_err(|e| rejected(e, "token"))?;
         serde_json::to_value(&tg)
     } else {
         let phone_id = req.phone_number_id.trim().to_string();
@@ -712,7 +717,7 @@ async fn put_bot(
             number: String::new(),
             api: m.whatsapp_api.clone(),
         };
-        wa.number = whatsapp_number(&st, &wa).await.map_err(|e| rejected(e, "access_token"))?;
+        wa.number = whatsapp_number(st, &wa).await.map_err(|e| rejected(e, "access_token"))?;
         let mut config = json!(wa);
         if let Some(mut names) = req.templates {
             names.retain(|_, name| !name.is_empty());
@@ -743,11 +748,9 @@ async fn put_bot(
     .bind(wrapped)
     .bind(key_fp(key).as_slice())
     .bind(ctx.auth.user_id)
-    .execute(&mut *tx)
+    .execute(&st.db)
     .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "messenger.bot_saved", json!({ "platform": platform, "bot_id": id })).await;
-    Ok(Json(bots_json(&st, &ctx).await?))
+    Ok(id)
 }
 
 /// Removes the company's own bot: its chats are disconnected; the company falls back to the operator's
@@ -1492,6 +1495,7 @@ async fn tg_download(st: &AppState, tg: &Telegram, file_id: &str) -> AppResult<V
         .timeout(Duration::from_secs(60))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(fail)?
         .bytes()
         .await
@@ -1710,6 +1714,9 @@ async fn wa_call(st: &AppState, wa: &WhatsApp, method: Method, url: &str, body: 
         // An upstream error can echo the private PDF link.
         return Err(AppError::internal(format!("whatsapp error {status}")));
     }
+    if !v.is_object() {
+        return Err(AppError::internal("whatsapp: an answer that is not Meta's"));
+    }
     Ok(v)
 }
 
@@ -1749,6 +1756,7 @@ async fn wa_download(st: &AppState, wa: &WhatsApp, media: &str) -> AppResult<Vec
         .timeout(Duration::from_secs(60))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(fail)?
         .bytes()
         .await

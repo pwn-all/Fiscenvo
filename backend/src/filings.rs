@@ -8398,13 +8398,16 @@ async fn submit_http(
     http_answer(code, &body)
 }
 
-/// An HTTP integrator's reply: one of our outcomes and its short texts.
+/// An HTTP integrator's reply: one of our outcomes and its short texts. Only its own words count: a 2xx or a refusal
+/// with a JSON object. A gateway's page, an answer cut off or a refused key says nothing of the return.
 fn http_answer(code: StatusCode, body: &[u8]) -> AppResult<(String, Value)> {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let status = v["status"].as_str().filter(|s| ["submitted", "filed", "rejected"].contains(s));
-    let outcome = if code.is_client_error() { "rejected" } else { status.unwrap_or("submitted") };
+    let refused = asp::refusal(code, &v);
+    let outcome = if refused { "rejected" } else { status.unwrap_or("submitted") };
+    let answered = refused || (code.is_success() && v.is_object());
     let v = crate::plugins::filing_texts(outcome, &v);
-    if code.is_server_error() {
+    if !answered {
         let message = v["message"].as_str().map_or_else(|| format!("HTTP {code}"), str::to_string);
         return Err(AppError::new(StatusCode::FAILED_DEPENDENCY, "integrator_error", message));
     }
@@ -8827,8 +8830,18 @@ mod tests {
         let (outcome, v) = http_answer(ok, long.as_bytes()).unwrap();
         assert_eq!((outcome.as_str(), v["id"].as_str().unwrap().len()), ("submitted", 100));
         assert_eq!(v["message"].as_str().unwrap().chars().count(), 500);
-        assert_eq!(http_answer(StatusCode::BAD_REQUEST, b"no").unwrap().0, "rejected");
-        assert!(http_answer(StatusCode::BAD_GATEWAY, b"{}").is_err());
+        assert_eq!(http_answer(StatusCode::BAD_REQUEST, br#"{"message":"no"}"#).unwrap().0, "rejected");
+        // Nothing the integrator said: a gateway's page (also with 200), a cut answer, a refused key, a redirect.
+        for (code, body) in [
+            (StatusCode::BAD_GATEWAY, "{}"),
+            (StatusCode::NOT_FOUND, "<html>404 Not Found</html>"),
+            (ok, "<html>Sign in</html>"),
+            (ok, r#"{"status":"fil"#),
+            (StatusCode::UNAUTHORIZED, "{}"),
+            (StatusCode::FOUND, "{}"),
+        ] {
+            assert!(http_answer(code, body.as_bytes()).is_err(), "{code} {body}");
+        }
     }
 
     /// A part of the figures a later version adds is no change to an approved return; a change in what it held is.

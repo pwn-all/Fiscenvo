@@ -129,7 +129,7 @@ create or update and `full` to revoke or email):
 | GET | `/api/companies/:cid/customers/:id/portal` | – | `{ portal: Portal \| null, email_enabled }` |
 | POST | `/api/companies/:cid/customers/:id/portal` | `{ expires_days?: number }` (1–365, `0` never; absent: 90 for a new link, unchanged for the live one) | `Portal`: creates the link or rebuilds the live one |
 | DELETE | `/api/companies/:cid/customers/:id/portal` | – | 204; 404 when there is no link |
-| POST | `/api/companies/:cid/customers/:id/portal/email` | `{ to?, cc?, subject?, message?, language?: "both"\|"en"\|"ar" }` | `{ ok, to, portal }`; `409 email_disabled`, `424 email_failed`, `422` field errors as for document emails |
+| POST | `/api/companies/:cid/customers/:id/portal/email` | `{ to?, cc?, subject?, message?, language?: "both"\|"en"\|"ar" }` | `{ ok, to, portal }`; `409 email_disabled`, `424 email_failed` \| `email_try_later` \| `email_unconfirmed` ([SALES.md](SALES.md)), `422` field errors as for document emails |
 
 ```ts
 type Portal = { id: string; url: string; expires_at: string | null; views: number;

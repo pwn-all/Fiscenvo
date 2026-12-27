@@ -3122,3 +3122,12 @@ test('Arabic: the FTA is the tax authority, and accounting labels keep their mea
 	assert.ok(!a['tr.reason.financial_services']!.includes('معفاة'), 'zero-rated is not exempt (Decree-Law Arts. 45, 46)');
 	assert.notEqual(a['cl.checks'], 'الشيكات', 'checks, not cheques');
 });
+
+import type { OnlineRefund } from './types.ts';
+
+test('A refund the provider sent back is offered for reversal once', () => {
+	const refund = (id: string, more = {}) => ({ id, status: 'refunded', amount: '10.00', ...more }) as OnlineRefund;
+	const sent = refund('a', { returned_at: '2026-12-01T10:00:00Z' });
+	assert.deepEqual(sales.returnedRefunds([sent, refund('b')]), [sent]);
+	assert.deepEqual(sales.returnedRefunds([sent, refund('c', { amount: '-10.00', reverses: 'a' })]), []);
+});

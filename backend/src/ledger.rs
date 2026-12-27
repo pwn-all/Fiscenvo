@@ -1105,7 +1105,9 @@ fn overpayment_refunds(s: &Stored, after: Option<Date>) -> Vec<Posting> {
                 PostLine::credit(m.account, m.money).fcy(currency, m.amount),
                 m.fx_line(false),
             ];
-            entry(m.date, "refund", s.id, &reference, &format!("Overpayment refunded: {who}"), lines)
+            // Negative: a refund the provider sent back (`payments::reverse_refund`).
+            let memo = if m.amount.is_sign_negative() { "Refund returned" } else { "Overpayment refunded" };
+            normal(entry(m.date, "refund", s.id, &reference, &format!("{memo}: {who}"), lines))
         })
         .collect()
 }
@@ -4607,6 +4609,21 @@ impl Books {
     pub(crate) fn missing_closing_rates(&self, day: Date) -> usize {
         let run = self.src.runs.iter().find(|r| r.date == day);
         self.foreign_currencies(day).iter().filter(|c| run.is_none_or(|r| !r.data.rates.contains_key(*c))).count()
+    }
+    /// Payments and refunds of `[from, to]` still booked at their document's rate because the rate of their day could not
+    /// be had (`fx::fill_missing`).
+    pub(crate) fn payments_without_rate(&self, from: Date, to: Date) -> usize {
+        let dated = |date: Option<&str>| date.and_then(v::parse_date).is_some_and(|d| from <= d && d <= to);
+        let sales = self.src.invoices.iter().map(|s| {
+            let payments = s.doc.payments.iter().filter(|p| p.rate.is_none() && p.rate_missing.is_some());
+            let refunds = s.doc.online_refunds.iter().filter(|r| r.rate.is_none() && r.rate_missing.is_some());
+            payments.filter(|p| dated(Some(&p.date))).count() + refunds.filter(|r| dated(r.date.as_deref())).count()
+        });
+        let bills = self.src.expenses.iter().map(|e| {
+            let paid = e.data.paid().iter().filter(|p| p.rate.is_none() && p.rate_missing.is_some());
+            paid.filter(|p| dated(Some(&p.date))).count()
+        });
+        sales.chain(bills).sum()
     }
     /// A run's unrealised gain (positive) or loss per currency on its day.
     pub fn revaluation_effect(&self, run: Uuid, day: Date) -> BTreeMap<String, Decimal> {

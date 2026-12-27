@@ -1048,24 +1048,10 @@ async fn receive(
             .await?;
     let mut n = 0;
     for item in items {
-        let mut tx = ctx.begin(&st.db).await?;
-        // The hierarchy lock before the link's row, as trash takes them (it revokes the folder's links), held
-        // through the scan so the destination checked below is the tree the file goes into.
-        let tree = Tree::locked(&mut tx, ctx, true).await?;
-        // Serialize acceptance with other uploads and visits. A receipt means we retained a file.
-        let Some(enc) =
-            sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM file_links WHERE id=$1 AND company_id=$2 FOR UPDATE")
-                .bind(id)
-                .bind(ctx.id)
-                .fetch_optional(&mut *tx)
-                .await?
-        else {
-            break;
-        };
-        let mut current: LinkData = open_doc(&ctx.dek, "file_links", id, &enc)?;
-        let Some(r) = sqlx::query("DELETE FROM file_link_items WHERE id = $1 RETURNING nonce, blob")
+        // Read and scanned before anything is locked (the scanner may take half a minute): an upload never changes.
+        let Some(r) = sqlx::query("SELECT nonce, blob FROM file_link_items WHERE id = $1")
             .bind(item)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&st.db)
             .await?
         else {
             continue; // another member's visit took it
@@ -1087,6 +1073,25 @@ async fn receive(
             Some((_, bytes, _)) => super::scan::malware(st, bytes).await?.is_none(),
             None => false,
         };
+        let mut tx = ctx.begin(&st.db).await?;
+        // The hierarchy lock before the link's row, as trash takes them (it revokes the folder's links), so the
+        // destination checked below is the tree the file goes into.
+        let tree = Tree::locked(&mut tx, ctx, true).await?;
+        // Serialize acceptance with other uploads and visits. A receipt means we retained a file.
+        let Some(enc) =
+            sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM file_links WHERE id=$1 AND company_id=$2 FOR UPDATE")
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            break;
+        };
+        let mut current: LinkData = open_doc(&ctx.dek, "file_links", id, &enc)?;
+        let gone = sqlx::query("DELETE FROM file_link_items WHERE id = $1").bind(item).execute(&mut *tx).await?;
+        if gone.rows_affected() == 0 {
+            continue; // another member's visit took it
+        }
         let Some((name, bytes, mime)) = parsed.filter(|_| clean) else {
             if !current.fulfilled {
                 // A failed batch must not exhaust the link. This also reopens older requests
@@ -1115,8 +1120,7 @@ async fn receive(
             custom_fields: Default::default(),
         };
         let version = VersionData { filename: name, uploaded_by: by, signature: None };
-        // Check the destination after scanning. Rolling back leaves the incoming
-        // item on the link until the protected folder is restored.
+        // Rolling back leaves the incoming item on the link until the protected folder is restored.
         let folder = if tree.live(folder) {
             folder
         } else if tree.retention(folder).is_some()

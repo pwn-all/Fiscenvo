@@ -7,6 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::{Json, routing::get, routing::post};
 use common::{Browser, test_config};
 use fiscenvo::bankfeeds::Bridge;
@@ -21,6 +22,8 @@ const SECRET: &str = "very-secret-credential";
 struct Fake {
     calls: Vec<(String, Value)>,
     expired: bool,
+    /// The second statements page is this text, with status 200 (cut off, or a gateway's web page).
+    second_page: Option<&'static str>,
     /// Every statements page has a next cursor (more than the sync reads in one go).
     endless: bool,
     /// A connect request signals the first and waits for the second before answering.
@@ -142,12 +145,16 @@ async fn fake_bridge() -> (String, Shared) {
             post(move |Json(b): Json<Value>| async move {
                 rec(&f4, "statements", &b);
                 if f4.lock().unwrap().expired {
-                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "consent_expired", "message": "again" })));
+                    let error = json!({ "error": "consent_expired", "message": "again" });
+                    return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+                }
+                if let Some(text) = f4.lock().unwrap().second_page.filter(|_| !b["cursor"].is_null()) {
+                    return text.into_response();
                 }
                 if f4.lock().unwrap().endless {
                     let n: u32 = b["cursor"].as_str().and_then(|c| c.trim_start_matches('c').parse().ok()).unwrap_or(0) + 1;
                     let line = json!({ "id": format!("e{n}"), "booking_date": "2026-12-04", "amount": "1.00", "currency": "AED" });
-                    return (StatusCode::OK, Json(json!({ "lines": [line], "next_cursor": format!("c{n}") })));
+                    return Json(json!({ "lines": [line], "next_cursor": format!("c{n}") })).into_response();
                 }
                 let line = |id: &str, date: &str, amount: &str| {
                     json!({ "id": id, "booking_date": date, "amount": amount, "currency": "AED", "description": format!("Line {id}") })
@@ -160,7 +167,7 @@ async fn fake_bridge() -> (String, Shared) {
                         { "id": "t4", "booking_date": "2026-12-03", "amount": "10.00", "currency": "USD", "description": "Other currency" },
                         { "id": "t5", "booking_date": "03/12/2026", "amount": "1", "currency": "AED" }] })
                 };
-                (StatusCode::OK, Json(page))
+                Json(page).into_response()
             }),
         )
         .route(
@@ -361,6 +368,21 @@ async fn bank_feeds_through_the_bridge() {
             .to_string();
     let window = (fiscenvo::invoices::today() - time::Duration::days(90)).to_string();
     assert_eq!(from, window, "the first-sync window, not the old account's checkpoint");
+
+    // --- A page that breaks off is no empty last page: the sync fails and the next one brings every line -------------
+    let broken = account(&mut ceo, "Broken").await;
+    ceo.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": broken } }))).await;
+    for text in [r#"{ "lines": [{ "id": "t3", "booking_da"#, "<html>Sign in to the network</html>", r#"{ "ok": true }"#]
+    {
+        fake.lock().unwrap().second_page = Some(text);
+        let (status, err) = acct.call("POST", &format!("{feeds}/{id}/sync"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")), "{text}");
+        let list = ceo.ok("GET", &feeds, None).await;
+        assert_eq!(list["connections"][0]["last_error"], "provider_unavailable", "{text}");
+    }
+    fake.lock().unwrap().second_page = None;
+    let s = acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    assert_eq!(s["accounts"][0]["imported"].as_u64(), Some(3), "both pages: {s}");
 
     // --- An account with statement lines: the feed takes over after them, never repeating them ---------
     let third = account(&mut ceo, "Third").await;

@@ -174,15 +174,16 @@ pub(crate) fn feed(s: &AspSettings) -> String {
 /// `reporting_status`, `reporting_reference`) to our state: the answer to a hand-over, or (`polled`: the reference
 /// asked about) to a status check. A hand-over refused with a 4xx is rejected; otherwise only a 2xx JSON object with
 /// a reference is recorded, anything else (5xx, a redirect, an HTML error page, no `id`) is an `asp_error` and the
-/// document waits in the queue, so a retry is safe. A refused key (401, 403), a timeout (408) or a rate limit (429)
-/// says nothing about the document either: refusing it would stop its retries. A status check is answered only by
+/// document waits in the queue, so a retry is safe. A refused key (401, 403), a timeout (408), a rate limit (429) or
+/// a 4xx without a JSON object (a gateway's own page while the bridge is down) says nothing about the document
+/// either: refusing it would stop its retries. A status check is answered only by
 /// a 2xx naming one of the protocol's statuses: a 4xx there (a wrong route, a reference the bridge no longer keeps)
 /// or a reply without one says nothing about the document, whose stored state stays.
 fn bridge_answer(code: StatusCode, body: &Value, polled: Option<&str>) -> AppResult<EInvoiceState> {
     let message = body["message"].as_str().map(str::to_string);
     let blank = |r: &&str| !r.trim().is_empty();
     let asp_ref = body["id"].as_str().filter(blank).or(polled.filter(blank)).map(|r| r.trim().to_string());
-    let refused = polled.is_none() && code.is_client_error() && ![401, 403, 408, 429].contains(&code.as_u16());
+    let refused = polled.is_none() && refusal(code, body);
     if !refused && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
         return Err(asp_error(
             message.unwrap_or_else(|| format!("Provider returned an unusable response (HTTP {code})")),
@@ -202,6 +203,11 @@ fn bridge_answer(code: StatusCode, body: &Value, polled: Option<&str>) -> AppRes
     out.exchange = track(body["exchange_status"].as_str(), &EXCHANGE, None);
     out.reporting = track(body["reporting_status"].as_str(), &REPORTING, nonblank(&body["reporting_reference"]));
     Ok(out)
+}
+
+/// Whether an answer is the provider's own refusal of what was sent, and not of the key, the pace or the way there.
+pub(crate) fn refusal(code: StatusCode, body: &Value) -> bool {
+    code.is_client_error() && ![401, 403, 408, 429].contains(&code.as_u16()) && body.is_object()
 }
 
 /// Every mapping of a provider's JSON answer to our state, for the fuzzer (fuzz.rs).
@@ -319,6 +325,9 @@ fn full(out: &[Incoming]) -> bool {
 /// A received document's XML as the provider serves it: `None` when it is larger than `INBOX_XML_MAX` or not UTF-8;
 /// an error when the reading broke off, so the document is read again next time.
 async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Option<String>> {
+    if crate::web_page(&res) {
+        return Err(asp_error("A web page came in place of a received document's XML"));
+    }
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(offline)? {
         body.extend_from_slice(&chunk);
@@ -677,9 +686,14 @@ mod acube {
         Ok(Some(body))
     }
 
-    /// A collection: a plain array, or JSON-LD `member` should A-Cube ignore our `Accept`.
-    fn items(v: &Value) -> &[Value] {
-        v.as_array().or_else(|| v["member"].as_array()).map(Vec::as_slice).unwrap_or_default()
+    /// A page of a collection: a plain array, or JSON-LD `member` should A-Cube ignore our `Accept`. Anything else
+    /// (a 404 too: the lists are always there) is no answer, never an empty page.
+    async fn list(st: &AppState, s: &AspSettings, token: &str, path: &str) -> AppResult<Vec<Value>> {
+        match read(st, s, token, path).await? {
+            Some(Value::Array(all)) => Ok(all),
+            Some(mut v) if v["member"].is_array() => Ok(serde_json::from_value(v["member"].take()).unwrap_or_default()),
+            _ => Err(asp_error("A-Cube gave no list of documents")),
+        }
     }
 
     pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, retry: bool) -> AppResult<EInvoiceState> {
@@ -707,9 +721,8 @@ mod acube {
         let tin = url::form_urlencoded::byte_serialize(tin.as_bytes()).collect::<String>();
         let issued = text(xml, "<cbc:IssueDate").unwrap_or_default();
         for page in 1..=if retry { PAGES } else { 1 } {
-            let list = format!("{path}?direction=outgoing&itemsPerPage=100&page={page}&tin={tin}");
-            let Some(found) = read(st, s, &token, &list).await? else { break };
-            let docs = items(&found);
+            let asked = format!("{path}?direction=outgoing&itemsPerPage=100&page={page}&tin={tin}");
+            let docs = list(st, s, &token, &asked).await?;
             // A document the buyer's ASP rejected is final: the number goes again with the corrected document.
             if let Some(d) = docs.iter().find(|d| d[number_field].as_str() == Some(number) && d["status"] != "rejected")
             {
@@ -717,7 +730,7 @@ mod acube {
             }
             // Only on a page sorted newest first does a page of older documents mean ours is not further down.
             let older = |d: &Value| !day(d).is_empty() && day(d) < issued;
-            if docs.len() < 100 || (newest_first(docs) && docs.iter().all(older)) {
+            if docs.len() < 100 || (newest_first(&docs) && docs.iter().all(older)) {
                 break;
             }
             if retry && page == PAGES {
@@ -742,7 +755,7 @@ mod acube {
         }
         let body = crate::json_capped(res, 1024 * 1024).await;
         // A-Cube's XML schema and PINT AE Schematron checks refused it: correct it and send again.
-        if code == StatusCode::BAD_REQUEST || code == StatusCode::UNPROCESSABLE_ENTITY {
+        if [400, 422].contains(&code.as_u16()) && refusal(code, &body) {
             return Ok(state("rejected", None, format!("A-Cube: {}", problem(&body))));
         }
         if !code.is_success() {
@@ -831,9 +844,8 @@ mod acube {
                     return Ok((out, Some(format!("{i}:{page}"))));
                 }
                 left -= 1;
-                let list = format!("{path}?direction=incoming&itemsPerPage=100&page={page}&tin={tin}");
-                let Some(found) = read(st, s, &token, &list).await? else { break };
-                let docs = items(&found);
+                let asked = format!("{path}?direction=incoming&itemsPerPage=100&page={page}&tin={tin}");
+                let docs = list(st, s, &token, &asked).await?;
                 for id in docs.iter().filter_map(|d| reference(&d["uuid"])) {
                     if known.contains(id) || out.iter().any(|x| x.asp_ref == id) {
                         continue;
@@ -873,11 +885,7 @@ mod acube {
     pub async fn legal_entity(st: &AppState, s: &AspSettings, tin: &str) -> AppResult<Option<Value>> {
         with_session(st, s, |token| async move {
             for page in 1..=10 {
-                let Some(found) = read(st, s, &token, &format!("/legal-entities?itemsPerPage=100&page={page}")).await?
-                else {
-                    break;
-                };
-                let all = items(&found);
+                let all = list(st, s, &token, &format!("/legal-entities?itemsPerPage=100&page={page}")).await?;
                 if let Some(e) = all.iter().find(|e| e["tin"].as_str() == Some(tin)) {
                     return Ok(Some(e.clone()));
                 }
@@ -898,10 +906,10 @@ mod acube {
             async move {
                 let url = checked_url(st, s.endpoint_url.as_deref(), &path)?;
                 let res = st.asp_http.post(url).bearer_auth(&token).header(ACCEPT, "application/json").send().await;
-                let code = res.map_err(offline)?.status();
-                match code {
+                let res = res.map_err(offline)?;
+                match res.status() {
                     StatusCode::UNAUTHORIZED => Err(expired()),
-                    c if c.is_success() => Ok(()),
+                    c if c.is_success() && !crate::web_page(&res) => Ok(()),
                     c => Err(asp_error(format!("A-Cube did not publish the capabilities again (HTTP {c})"))),
                 }
             }
@@ -910,11 +918,11 @@ mod acube {
     }
 
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
-        let found = with_session(st, s, |token| async move { read(st, s, &token, "/legal-entities").await }).await?;
-        match found {
-            Some(l) if !items(&l).is_empty() => Ok(()),
-            _ => Err(asp_error("This A-Cube account has no legal entity yet: onboard the company in A-Cube first")),
+        let found = with_session(st, s, |token| async move { list(st, s, &token, "/legal-entities").await }).await?;
+        if found.is_empty() {
+            return Err(asp_error("This A-Cube account has no legal entity yet: onboard the company in A-Cube first"));
         }
+        Ok(())
     }
 
     /// The lifecycle (docs: /documentation/gov-ae/documents/lifecycle): `accepted` and `rejected`, the buyer's
@@ -1030,7 +1038,7 @@ mod flick {
 
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
         let (code, b) = call(st.asp_http.get(url(st, s, "")?), s).await?;
-        if code.is_success() { Ok(()) } else { Err(fail(code, &b)) }
+        if code.is_success() && b.is_object() { Ok(()) } else { Err(fail(code, &b)) }
     }
 
     /// The incoming event feed (`GET …/events?direction=incoming`): each `document.received` with its XML
@@ -1329,6 +1337,9 @@ mod tests {
         let answer = |code: u16| bridge_answer(StatusCode::from_u16(code).unwrap(), &json!({ "message": "no" }), None);
         assert_eq!(answer(422).unwrap().status, "rejected");
         assert_eq!(answer(400).unwrap().status, "rejected");
+        // A gateway's own page: not the bridge's refusal.
+        assert!(bridge_answer(StatusCode::NOT_FOUND, &Value::Null, None).is_err());
+        assert!(bridge_answer(StatusCode::BAD_REQUEST, &json!("bad request"), None).is_err());
         // A refused key, a timeout or a rate limit: the document is queued and sent again, never refused.
         for code in [401, 403, 408, 429, 503] {
             assert!(matches!(answer(code), Err(AppError::Api { code: "asp_error", .. })), "{code}");

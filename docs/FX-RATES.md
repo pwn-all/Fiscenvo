@@ -28,6 +28,9 @@ What the app does:
 - A day without a publication takes **the latest publication on or before it**, up to a week back: a weekend,
   a public holiday, or today before 18:00. A day ahead takes today's (nothing is published ahead). The form
   says which day the rate is from ("CBUAE, 15 Mar 2019 (latest before 17 Mar 2019)").
+- An earlier day is used only when the CBUAE itself answered that nothing was published on the later ones. While its
+  page cannot be read, the rate field stays empty and says so (`fx_unavailable`): try again a few minutes later, or type
+  the rate the CBUAE published for the date of supply, and the document is issued with it.
 - The rate is stored as the CBUAE published it, never rounded or crossed.
 - A user can keep another rate (for example the Customs rate for imported goods, or an agreed rate). The
   form then shows the CBUAE rate with a button to use it and a note that VAT needs the CBUAE rate of the date
@@ -108,8 +111,9 @@ published (base = the currency, currency = AED).
   under `provider:company-id`, so one company's licence never serves another. The key itself is never stored
   there.
 - A day a provider answered without rates is not asked again for an hour, and a keyless provider that failed
-  is not asked for five minutes. These marks are per server instance. After a provider error, a lookup
-  reads only the cache. Each company's members may cause at most 120 provider calls an hour; cache hits
+  is not asked for five minutes; the two are kept apart. These marks are per server instance. After a provider error a
+  lookup for a tax document or a payment fails for that day; figures only shown (bank balances, projects) take the
+  latest rate in the cache. Each company's members may cause at most 120 provider calls an hour; cache hits
   are free.
 - Backups leave the cache out: it is not company data, and it is fetched again when needed
   ([BACKUP.md](BACKUP.md)).
@@ -176,14 +180,19 @@ A document and its VAT keep the document's rate. Money received or paid later is
 or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 
 - **Typed payments** (`POST /invoices/:id/payments`, `POST /expenses/:id/payments`): `rate` as given; unsaid, the day's
-  rate of the company's provider (the CBUAE unless it chose another); when none can be had, the document's rate (no
+    rate of the company's provider (the CBUAE unless it chose another); when none was published, the document's rate (no
   difference). An AED document takes no rate (`422 rate: invalid`).
 - **Online receipts and refunds** use the same provider as typed payments. The rate is fixed on the payment
   date, or on confirmation of a refund, including a refund of excess money. A manually confirmed refund uses
   the date given. If the accounting entry must move to an open day, the original settlement rate stays with
-  the entry. When no quote is available, the document rate applies. Realised differences go to 7300
+  the entry. When no quote was published, the document rate applies. Realised differences go to 7300
   ([IAS 21, paragraphs 28–29](https://www.ifrs.org/content/dam/ifrs/publications/pdf-standards/english/2024/issued/part-a/ias-21-the-effects-of-changes-in-foreign-exchange-rates.pdf?bypass=on#page=10)).
   The VAT conversion remains at the date of supply (VAT Decree-Law, Article 69).
+- **The provider did not answer**: the payment is recorded all the same, at the document's rate for the time being, and
+  keeps the day it lacks a rate for (`rate_missing`; the invoice shows it, and the
+  [period close](LEDGER.md#closing-a-period) counts such payments). The automation run asks again, at most every ten
+  minutes, and gives the payment its own day's rate with the exchange difference, as if it had been there at once.
+  Not in a closed period, whose books stay as they were closed, and never over a rate given meanwhile.
 - **Bank matches**: a line of a foreign-currency account pays a document in that currency at the account's rate; a
   line in another currency than the document's (a USD invoice paid in dirhams) gives the document's amount and the
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
