@@ -39,6 +39,11 @@ the order is billed (turned into a purchase).
     batches with expiry dates, serials and bins (`lines: [{ line, quantity, lots }]`, required for batch and
     serial items, [ITEMS.md](ITEMS.md#batches-serials-and-bins));
   - until the order is billed, the receipt is owed to the supplier (Dr Inventory, Cr Accounts payable);
+  - excise goods from a supplier abroad, for a company registered for Excise on that day, need to say who pays their
+    excise (`lines.N.excise`: `import` or `duty_paid`; else `422 lines.N.excise: required`). An `import` is in box 1 of
+    the Excise return, with its customs declaration number (`permit_no`); duty-paid goods can name the supplier's proof
+    (`supplier_excise_declaration`, [EXCISE.md](EXCISE.md#taxable-events-and-deductions)). Both are optional for a
+    supplier in the UAE;
   - the stock receipts and the order are saved together: a second receipt of the same units at the same
     moment (another tab, a retry) gets `409 purchase_order_changed` and books nothing.
 - **Billing** creates the purchase (an expense), a bill to pay later due on the supplier's payment terms
@@ -77,8 +82,15 @@ the order is billed (turned into a purchase).
     reserves its units and leaves the goods owed until approval ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
     Each stock allocation credits the matching purchase line's account and dimensions. For a service of AED 100
     followed by goods of AED 1,000, receiving and billing all the goods leaves AED 100 in service expense.
-    A bill received ahead of the goods reserves their order cost until delivery. Closing a short delivery
+    A bill received ahead of the goods reserves their cost until delivery. Closing a short delivery
     releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
+  - stock costs what the supplier charges (IAS 2.10-11). When the bill's price, its exchange rate or VAT that cannot be
+    recovered makes the goods cost more or less than the order's price they came in at, the difference moves to the goods
+    on the day both the receipt and the bill are in the books: units still held take it in Inventory, units already sold
+    in Cost of sales ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). 100 units received at AED 10 and billed at
+    AED 9.50 are worth AED 950. Editing the bill's price moves the difference with it. Bills linked to their receipts by
+    earlier versions keep the order's price in stock and the difference in the bill's account; so does a bill whose
+    lines are regrouped, because they no longer say what each receipt cost.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within
   1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when
@@ -118,15 +130,22 @@ bank is a person's decision and is not held.
 
 Editing the supplier's bill recalculates the variance using its original order quantities, current
 amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
-requires a separate purchase. If the lines no longer correspond, the changed amounts are listed as
+requires a separate purchase (`409 linked_bill`). If the lines no longer correspond, the changed amounts are listed as
 unordered for review. A prior exception or dispute needs a fresh decision after the bill's details
 change, even when the revised prices are now within tolerance. The latest request controls availability
 for batches. Notes and part-payments leave the match intact. Both decisions must include the request's
 `updated_at` from the approvals queue. Reload on `409 changed`. For an older pending request whose
 purchase has already changed, save the current bill again to submit it for review.
 
+**Reverse and re-enter** ([LEDGER.md](LEDGER.md#corrections-by-adjusting-entries)) puts the corrected copy in the bill's
+place, in the transaction that reverses it: the copy covers the same receipts and the same quantities of the order, so
+stock and payables stay as they were, and it is matched again. A bill that was ever held is held again under the copy
+until an admin decides, and so is a copy that names another supplier. The copy must keep the currency and stay a bill to pay
+later (`409 linked_bill`), and must cover the landed costs and receipts already taken from the purchase
+(`409 landed_cost`).
+
 Orders billed by earlier versions, which allowed one bill per order, show on their lines what that bill
-covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
+covered. Limitation: a bill deleted, or reversed without a corrected copy, does not give its quantities back to the order.
 
 ## Approvals
 
@@ -259,6 +278,11 @@ single line sent is stored as the header: one-line purchases post and report the
   recoverable uses and blocked input tax. Corporate Tax Decree-Law 47/2022 Arts. 32–33 cover restricted
   entertainment and non-deductible amounts.
 
+- **Not registered for VAT.** A company that is not registered recovers no input tax (Decree-Law Arts. 54 and 55(1)):
+  a new purchase, however it is recorded, takes the VAT the supplier or Customs charged as cost (`recoverable_percent`
+  0). Self-assessed VAT keeps its two equal sides. To claim input tax paid before registering (Art. 56), edit the
+  purchase's recoverable share once the company is registered. Purchases recorded with a share stay as they are; **Accounting → Close** counts them
+  (`input_vat_not_registered`).
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.
 - **Ledger:** each line's cost on its account, input VAT (1300) and self-assessed VAT (2100) of every line;

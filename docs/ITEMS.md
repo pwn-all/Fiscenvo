@@ -102,7 +102,7 @@ type Item = ItemData & { id; created_at; updated_at;
            lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'value'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
-  expense_id?: string;          // receipt only, limited to the remaining purchase cost
+  expense_id?: string;          // receipt only (never production), limited to the remaining purchase cost
   reason?: string;              // required for adjustments and value changes
   value?: string;               // signed AED change with kind value and quantity 0
   supplier_excise_declaration?: { per_unit: string; file: string; version_id?: string }; // duty-paid receipts and opening stock
@@ -161,7 +161,9 @@ require the lower of cost and net realisable value. Estimate selling price less 
 Post the difference via `POST /items/:id/movements` with `kind: "value"`, `quantity: "0"`, date, reason
 and signed AED `value`. A negative amount debits 5100 and credits 1200, reducing average cost without
 moving units. Ten units at 50 written down by 120 now cost 38 each. A positive reversal cannot exceed
-the write-down still attached to stock (`422 value: exceeds_writedown`). Sales consume it proportionally.
+the write-down still attached to stock (`422 value: exceeds_writedown`). Sales consume it proportionally. A sale
+dated back before a reversal can cut what that reversal restores; it never blocks a later entry (IAS 2.33 asks for a
+new assessment in each period).
 With location costing, select the location whose units lost value. Earlier valuations stay intact. A value
 change comes after the other movements of its day, so it values the units left at the end of that day.
 
@@ -186,9 +188,10 @@ formula; the Inventory account always equals the valuation):
 - Transfers move units between locations and change neither the company's stock nor its value.
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
   units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
-  With no units on hand they stay an expense.
+  With no units on hand they stay an expense. The excise of an import or of production belongs to its own units:
+  the share of those already sold before they arrived stays an expense (IAS 2.34).
 - Same-day order: opening, receipts, transfers, bin moves, assemblies, value-only costs (excise, stamps,
-  landed costs), adjustments, returns, sales; events of one kind in the order they were recorded.
+  landed costs, the supplier's price), adjustments, returns, sales; events of one kind in the order they were recorded.
 - Kits issue their components and assembly orders consume and produce units ([Kits and assembly](#kits-and-assembly));
   a landed cost adds value once, on its date, to the units of its receipt still held ([Landed costs](#landed-costs)).
 - Selling or writing off the last units clears the value exactly, so no cents linger.
@@ -204,7 +207,10 @@ formula; the Inventory account always equals the valuation):
 | ----- | ----- | ------ |
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
+| Receipt of goods produced (excise event `production`): owed to nobody | 1200 Inventory | 5180 Production costs absorbed |
 | Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
+| The bill charges more than the price the goods came in at (`price`, on the later of the receipt and the bill's posting date): the share of units still held / already sold | 1200 Inventory / 5000 Cost of sales | 2000 Payables |
+| The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
@@ -243,11 +249,12 @@ cash accounting and eligibility.
 
 A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
 in the first purchase line's account and dimensions. The server checks availability under a purchase lock.
-A supplier bill for goods still due on an open purchase order reserves their cost at the order price.
+A supplier bill for goods still due on an open purchase order reserves their cost.
 For example, after receiving 40 of 100 billed units at AED 10, AED 400 covers the receipt and AED 600
 stays reserved. Closing the short delivery releases the AED 600. Only actual receipts post to inventory.
 A receipt over that limit returns `422 expense_id: out_of_range`. A purchase edit that would leave existing
-allocations uncovered returns `409 landed_cost`.
+allocations uncovered returns `409 landed_cost`; a bill that is already below what its receipts took can still be
+edited while the gap does not grow.
 
 ## Locations
 

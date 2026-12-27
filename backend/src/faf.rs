@@ -1270,7 +1270,7 @@ fn stock_type(kind: items::EventKind, tag: Option<&str>, qty: Decimal) -> &'stat
         (K::Move, _) => "Bin move",
         (K::Assembly, _) if qty < Decimal::ZERO => "Consumed in assembly",
         (K::Assembly, _) => "Assembly",
-        (K::Excise | K::Stamps | K::Value | K::Landed, _) => "",
+        (K::Excise | K::Stamps | K::Value | K::Landed | K::Price, _) => "",
     }
 }
 
@@ -1308,7 +1308,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         let e = event(m.id, m.item_id);
         let value = round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
         let tax = e.map_or(Decimal::ZERO, |e| e.tax);
-        (p_value, p_tax) = (p_value + value, p_tax + tax);
+        p_tax += tax;
         imports_tax += tax;
         let zone = b.zone(m.data.location_id.unwrap_or(main)).is_some();
         // One row per linked bill line (FTA Requirements Document, Appendix 6).
@@ -1323,14 +1323,14 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             quantity += link.quantity;
             allocated += link.amount;
             let through = if quantity >= m.data.quantity { tax } else { round2(tax * quantity / m.data.quantity) };
-            parts.push((Some(expense), link.part, link.amount, through - duty));
+            parts.push((Some(expense), link.part, link.net(expense), through - duty));
             duty = through;
         }
         if quantity < m.data.quantity || parts.is_empty() {
             parts.push((None, 0, value - allocated, tax - duty));
         }
         for (expense, part, value, tax) in parts {
-            p_count += 1;
+            (p_count, p_value) = (p_count + 1, p_value + value);
             // Stock is recorded in AED: a receipt bought in another currency shows it at the purchase's rate.
             let fcy = expense.filter(|x| x.currency != "AED");
             let in_fcy = |aed: Decimal| fcy.map_or(Decimal::ZERO, |x| aed / x.fx());

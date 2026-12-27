@@ -2,7 +2,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
 	import { recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
@@ -581,6 +581,8 @@
 			hint: k === 'credit_note' ? t('exp.credit_note_hint') : k === 'debit_note' ? t('exp.debit_note_hint') : undefined
 		}))
 	);
+	// Not registered for VAT: the server books the VAT of a new purchase as cost (docs/PURCHASING.md "Lines").
+	const noRecovery = $derived(!expense && app.company?.profile.vat_registered === false);
 	const blocked = $derived(BLOCKED_CATEGORIES.includes(x.category as never));
 	const recoverable = $derived(recoverableVatAed(split ? lines : [x], x.currency === 'AED' ? '1' : x.exchange_rate));
 	const imported = $derived(split ? lines.some((l) => l.treatment === 'import_goods') : x.treatment === 'import_goods');
@@ -754,7 +756,7 @@
 								{/if}
 								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
 								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
-								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />
+								{#if !noRecovery}<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />{/if}
 								{#if projects.length || l.project_id || more.project_id}
 									<Field id="ex-l{i}-project" label={t('pj.project')} bind:value={l.project_id} options={projectOptions(l.project_id, true)} />
 								{/if}
@@ -796,6 +798,9 @@
 					oninput={() => (vatTouched = true)}
 				/>
 			</div>
+			{#if noRecovery}
+				<p class="small muted">{t('bill.not_registered')}</p>
+			{:else}
 			<div class:ai={ai('recoverable_percent')}>
 				<Field
 					id="ex-rec"
@@ -809,6 +814,7 @@
 					oninput={() => (recTouched = true)}
 				/>
 			</div>
+			{/if}
 				{#if accounts.length && x.category !== 'supplier_advance'}
 					<div><Field id="ex-account" disabled={frozen} label={t('bill.account')} bind:value={more.account} options={accountOptions} error={errors.account} /></div>
 				{/if}
@@ -833,7 +839,7 @@
 		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
 		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
-		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable) })}</p>{/if}
+		{:else if recoverable && !noRecovery && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable) })}</p>{/if}
 
 		<div class="stack tight">
 			{#if !bankKind}

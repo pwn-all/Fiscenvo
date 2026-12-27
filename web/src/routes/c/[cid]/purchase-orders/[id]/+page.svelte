@@ -16,6 +16,7 @@
 	import PoForm from '#lib/components/PoForm.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Picker from '#lib/components/Picker.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import LotsEditor from '#lib/components/LotsEditor.svelte';
 	import type { Item, LotLine } from '#lib/items.ts';
@@ -97,7 +98,7 @@
 
 	// --- Receive -------------------------------------------------------------------------------------
 	let receiveOpen = $state(false);
-	let rcv = $state<{ date: string; qty: string[]; lots: LotLine[][] }>({ date: today(), qty: [], lots: [] });
+	let rcv = $state<{ date: string; qty: string[]; lots: LotLine[][]; excise: string[]; permit: string[] }>({ date: today(), qty: [], lots: [], excise: [], permit: [] });
 	let rcvErrs = $state<Record<string, string>>({});
 	// Batches, serial numbers and bins of what arrives (tracked items, locations with bins).
 	let catalogue = $state<Item[]>([]);
@@ -105,12 +106,18 @@
 	const trackingOf = (i: number) => catalogue.find((x) => x.id === po?.lines[i]?.item_id)?.tracking ?? 'none';
 	const rcvBins = $derived(locs?.locations.find((l) => l.id === (po?.location_id || locs?.default_location_id))?.bins ?? []);
 	const lotsFor = (i: number) => !!po?.lines[i]?.item_id && catalogue.find((x) => x.id === po!.lines[i]!.item_id)?.track_stock && (trackingOf(i) !== 'none' || rcvBins.length > 0);
+	// Excise goods from abroad: who pays their excise (docs/EXCISE.md "Taxable events").
+	const exciseFor = (i: number) => overseas && !!catalogue.find((x) => x.id === po?.lines[i]?.item_id)?.excise;
+	const exciseOptions = $derived([
+		{ value: 'import', label: t('ex.ev.import'), hint: t('ex.evh.import') },
+		{ value: 'duty_paid', label: t('ex.ev.purchase'), hint: t('ex.evh.purchase') }
+	]);
 	const outstanding = (i: number) => {
 		const l = po!.lines[i]!;
 		return quantityLeft(l.quantity, l.received);
 	};
 	function openReceive() {
-		rcv = { date: today(), qty: po!.lines.map((_, i) => outstanding(i)), lots: po!.lines.map(() => []) };
+		rcv = { date: today(), qty: po!.lines.map((_, i) => outstanding(i)), lots: po!.lines.map(() => []), excise: po!.lines.map(() => ''), permit: po!.lines.map(() => '') };
 		rcvErrs = {};
 		receiveOpen = true;
 		if (!locs) {
@@ -126,7 +133,9 @@
 			return;
 		}
 		const lines = received.map(({ line, quantity }) => ({
-			line, quantity, lots: lotsFor(line) && rcv.lots[line]?.length ? rcv.lots[line] : undefined
+			line, quantity, lots: lotsFor(line) && rcv.lots[line]?.length ? rcv.lots[line] : undefined,
+			excise: (exciseFor(line) && rcv.excise[line]) || undefined,
+			permit_no: (exciseFor(line) && rcv.excise[line] === 'import' && rcv.permit[line]?.trim()) || undefined
 		}));
 		busy = 'receive';
 		try {
@@ -140,7 +149,7 @@
 				Object.entries(raw).map(([k, v]) => {
 					const m = /^lines\.(\d+)\.(.*)$/.exec(k);
 					const line = m && lines[Number(m[1])]?.line;
-					return [m ? (m[2]!.startsWith('lots') ? `l${line}.${m[2]}` : `qty.${line}`) : k, v];
+					return [m ? (m[2]!.startsWith('lots') ? `l${line}.${m[2]}` : ['excise', 'permit_no'].includes(m[2]!) ? `${m[2]}.${line}` : `qty.${line}`) : k, v];
 				})
 			);
 			toastError(err);
@@ -480,6 +489,16 @@
 					</tbody>
 				</table>
 			</div>
+			{#each po.lines as l, i (i)}
+				{#if exciseFor(i) && outstanding(i) !== '0' && Number(decimalInput(rcv.qty[i] ?? '')) > 0}
+					<div class="grid c2">
+						<Picker id="po-excise-{i}" label={`${t('ex.event')} · ${l.description}`} bind:value={rcv.excise[i]} options={exciseOptions} placeholder={t('common.select')} error={rcvErrs[`excise.${i}`]} />
+						{#if rcv.excise[i] === 'import'}
+							<Field id="po-excise-permit-{i}" label={t('ex.permit_no')} bind:value={rcv.permit[i]} optional maxlength={20} dir="ltr" error={rcvErrs[`permit_no.${i}`]} />
+						{/if}
+					</div>
+				{/if}
+			{/each}
 			{#if rcvErrs.lines}<div class="alert danger" role="alert">{tc('v', rcvErrs.lines)}</div>{/if}
 			<div class="row end">
 				<button type="button" class="btn ghost" onclick={() => (receiveOpen = false)}>{t('common.cancel')}</button>

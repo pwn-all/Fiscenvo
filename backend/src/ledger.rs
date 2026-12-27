@@ -1600,6 +1600,11 @@ pub fn expense_cost(e: &StoredExpense) -> Decimal {
     part_costs(&e.data).iter().map(|c| c.total).sum()
 }
 
+/// The cost of one line of the purchase, in AED.
+pub(crate) fn part_cost(d: &crate::expenses::ExpenseData, part: usize) -> Decimal {
+    d.parts().get(part).map_or(Decimal::ZERO, |p| costs_of(d, std::slice::from_ref(p)).iter().map(|c| c.total).sum())
+}
+
 struct Cost {
     account: String,
     /// The tracking dimensions of its lines (B115): lines sharing the account but not the dimensions stay apart.
@@ -5530,6 +5535,7 @@ mod tests {
             project_id: None,
             asset_id: None,
             would_be_taxable: false,
+            summary: false,
             purchase_price: None,
             order_line: None,
             deposit_id: None,

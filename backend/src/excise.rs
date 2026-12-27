@@ -1050,6 +1050,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
 // valuations of excise-registered companies become a hot path.
 pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
     let Some(b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
+    let by_units: HashSet<Uuid> = b.movements.iter().filter(|m| m.data.excise_by_units).map(|m| m.id).collect();
     let mut out: Vec<(Uuid, Event)> = derive(&b)
         .into_iter()
         .filter(|e| e.capitalise && !e.tax.is_zero())
@@ -1063,10 +1064,15 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
                 source_id: e.source_id,
                 reference: e.reference,
                 expense_linked: false,
+                produced: false,
                 transfer_order: None,
                 // A transfer's own units carry the duty, including while they are in transit (IAS 2.11).
-                receipt: (e.source == "transfer" && b.movements_from.is_none_or(|from| e.date >= from))
-                    .then_some(items::LandedReceipt { id: e.source_id, largest_remainder: true }),
+                // So do a receipt's, those already sold short as an expense (IAS 2.34).
+                receipt: match e.source {
+                    "transfer" => b.movements_from.is_none_or(|from| e.date >= from),
+                    _ => by_units.contains(&e.source_id),
+                }
+                .then_some(items::LandedReceipt { id: e.source_id, largest_remainder: true }),
                 dims: Default::default(),
                 lots: Vec::new(),
             };
@@ -1090,6 +1096,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
             source_id: id,
             reference: r.order_ref.clone().unwrap_or_default(),
             expense_linked: false,
+            produced: false,
             transfer_order: None,
             receipt: None,
             dims: Default::default(),
@@ -1593,6 +1600,25 @@ pub async fn figures(
         .map(|s| s.id.to_string())
         .collect();
     check("excise_drafts", "warning", drafts);
+    // Goods from a supplier abroad received without saying who paid their excise: an import is in box 1 (Excise
+    // Decree-Law 7/2017 Arts. 2, 4 and 10).
+    // shortcut: the newest 1000 orders (`purchasing::load_all`), read by period when a company needs more.
+    let received = crate::purchasing::load_all(st, ctx).await?;
+    let unsaid = |po: &crate::purchasing::Po| {
+        let excise =
+            |i: usize| po.doc.input.lines.get(i).and_then(|l| l.item_id).is_some_and(|id| b.excise(id).is_some());
+        let dated = |d: &str| in_period(d) && v::parse_date(d).is_some_and(|d| b.profile.active_on(d));
+        po.doc.receipts.iter().any(|r| dated(&r.date) && r.lines.iter().any(|l| l.excise.is_none() && excise(l.line)))
+    };
+    check(
+        "excise_foreign_receipts",
+        "warning",
+        received
+            .iter()
+            .filter(|po| po.doc.input.supplier.country != "AE" && unsaid(po))
+            .map(|po| po.id.to_string())
+            .collect(),
+    );
     // Goods saved before their content was required: their tax lacks the minimum price (CD 137/2026 Art. 2).
     let mut incomplete: Vec<String> = b
         .items

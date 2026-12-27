@@ -1227,7 +1227,9 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 							? `/c/${c}/accounting?tab=journal`
 							: code === 'excise_content_missing'
 								? `/c/${c}/items?open=${id}`
-								: `/c/${c}/invoices/${id}`;
+								: code === 'excise_foreign_receipts'
+									? `/c/${c}/purchase-orders/${id}`
+									: `/c/${c}/invoices/${id}`;
 	return [...new Set(refs.map((id) => to(id)))].slice(0, 10);
 }
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };

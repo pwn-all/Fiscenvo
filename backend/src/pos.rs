@@ -556,6 +556,10 @@ pub struct SaleData {
     pub point_value: Decimal,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terms: Option<LoyaltyTerms>,
+    /// The part of the sale's net price its new points take (IFRS 15.74: by relative stand-alone selling price); sales
+    /// recorded without it defer the points' full value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub award: Option<Decimal>,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -2130,7 +2134,8 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     };
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
-    let total = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE)).tax_inclusive;
+    let totals = calc::compute(&input.lines, &[], rate.unwrap_or(Decimal::ONE));
+    let total = totals.tax_inclusive;
     if req.preview {
         let q = SaleQuote { customer: customer_id, currency, day: date, rate, lines: input.lines };
         let quote = crate::crypto::b64u(&seal_doc(&ctx.dek, "pos_quote", id, &q));
@@ -2233,6 +2238,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         redeemed,
         point_value,
         terms: (!points.is_zero() || !redeemed.is_zero()).then(|| settings.terms()),
+        award: (points > Decimal::ZERO).then(|| award(totals.tax_exclusive, points * point_value)),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
@@ -2243,6 +2249,12 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     }
     ctx.audit(&st.db, "pos.sale", json!({ "invoice_id": id, "session_id": session.id, "offline": sale.offline })).await;
     Ok((StatusCode::CREATED, Json(receipt(&st, &ctx, id).await?)).into_response())
+}
+
+/// What points worth `worth` take of a sale's `net` price, the goods and the points each at its own selling price
+/// (IFRS 15.74, B42).
+fn award(net: Decimal, worth: Decimal) -> Decimal {
+    round2((net * worth).checked_div(net + worth).unwrap_or_default())
 }
 
 /// Quantities already returned per line of `sale`, by refunds issued or still being issued.
@@ -3181,6 +3193,9 @@ pub struct PointsEvent {
     pub terms: Option<LoyaltyTerms>,
     #[serde(default)]
     pub tender: Decimal,
+    /// What the points earned deferred (`SaleData::award`); `None`: their full value.
+    #[serde(default)]
+    pub award: Option<Decimal>,
 }
 
 /// A customer's points by date, oldest earned first used and first to expire (`expiry_months` after they were earned):
@@ -3227,8 +3242,11 @@ fn point_movements(
         expire(&mut lots, e.date);
         let months = e.terms.map_or(legacy_expiry, |t| t.expiry_months);
         let ends = months.map(|m| crate::expenses::add_months(e.date, m as i32));
-        for gained in [e.earned, -e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO) {
-            lots.push(Lot { ends, left: gained, value: e.value });
+        let carried = e.award.and_then(|a| a.checked_div(e.earned)).unwrap_or(e.value);
+        for (gained, value) in [(e.earned, carried), (-e.redeemed, e.value)] {
+            if gained > Decimal::ZERO {
+                lots.push(Lot { ends, left: gained, value });
+            }
         }
         let mut used: Decimal = [-e.earned, e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO).sum();
         let mut cost = Decimal::ZERO;
@@ -3366,6 +3384,7 @@ async fn points_events(
                         value: sale.point_value,
                         terms: sale.terms,
                         tender: sale.tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum(),
+                        award: sale.award,
                     };
                     counted = Some(Movement { customer, at: r.get("created_at"), event });
                 }
@@ -3462,10 +3481,12 @@ async fn loyalty_balance(
         return Ok(Json(json!({ "enabled": settings.loyalty.is_some(), "points": "0", "worth": "0.00" })));
     };
     let left = points_left(&mut *st.db.acquire().await?, &ctx, &settings, customer).await?;
-    Ok(Json(json!({ "enabled": true, "points": left.normalize(), "value": l.value, "worth": round2(left * l.value) })))
+    // Down to the fils: a tender of it never takes more points than are left.
+    let worth = (left * l.value).round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero);
+    Ok(Json(json!({ "enabled": true, "points": left.normalize(), "value": l.value, "worth": format!("{worth:.2}") })))
 }
 
-/// Loyalty entries (both bases): points earned defer their value from sales to 2400 on the sale's day, points a refund
+/// Loyalty entries (both bases): points earned defer their share of the price from sales to 2400 on the sale's day, points a refund
 /// takes back return it, points that expire unused become revenue on the day they expire (IFRS 15.B46 breakage).
 async fn loyalty_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
     let settings = load_settings(st, ctx).await?;
@@ -3489,7 +3510,11 @@ async fn loyalty_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Post
             if !e.earned.is_zero() {
                 let award = e.earned > Decimal::ZERO;
                 let memo = if award { "Loyalty points earned" } else { "Loyalty points taken back" };
-                let amount = if award || e.terms.is_none() { round2(e.earned * e.value) } else { -cost };
+                let amount = match e.award {
+                    Some(a) if award => a,
+                    _ if award || e.terms.is_none() => round2(e.earned * e.value),
+                    _ => -cost,
+                };
                 out.push(entry(e.date, e.id, memo, amount));
             }
             if e.terms.is_some() && e.redeemed > Decimal::ZERO && e.tender != cost {
@@ -3556,6 +3581,7 @@ mod tests {
             value: Decimal::new(5, 2),
             terms: None,
             tender: Decimal::ZERO,
+            award: None,
         };
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         // 100 earned in January, 50 in March; 120 redeemed in April use January's 100 and 20 of March's.
@@ -3572,6 +3598,15 @@ mod tests {
         let (mut morning, mut afternoon) = (ev("2027-05-01", "105", "0"), ev("2027-05-01", "99", "105"));
         (morning.id, afternoon.id) = (Uuid::from_u128(2), Uuid::from_u128(1));
         assert_eq!(points(&[morning, afternoon], None, day("2027-05-02")).0, d("99"));
+        // 200 points worth 10.00 on a sale of 100.00 net take 100 x 10 / 110 = 9.09 of it: half of them are used
+        // (4.54 left of 9.09, released 4.55), the rest expires.
+        let (sale, used) = (ev("2027-01-10", "200", "0"), ev("2027-02-10", "0", "100"));
+        let sale = PointsEvent { award: Some(award(d("100"), d("10"))), ..sale };
+        assert_eq!(sale.award, Some(d("9.09")));
+        let mut released = Vec::new();
+        let (left, expired) = point_movements(&[sale, used], Some(12), day("2028-01-10"), |_, c| released.push(c));
+        assert_eq!((left, released), (d("0"), vec![d("0"), d("4.55")]));
+        assert_eq!(round2(expired[0].1 * expired[0].2), d("4.54"));
     }
 
     use super::*;

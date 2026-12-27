@@ -123,6 +123,7 @@ of the EX200 return.
 | Export of duty-paid goods | Delivery abroad from a duty-paid location, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the release date | 7 |
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
+| Goods received on a purchase order from abroad | The receipt says `import` or `duty_paid` for each line ([PURCHASING.md](PURCHASING.md#purchase-orders)) | As an import or a duty-paid purchase | 1 or – |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
 | Stockpiling | EX203D schedule or manual totals | Due | 5 |
 | Other deductible tax: a rate fall (Law Art. 16(1)(c)), tax paid in error, the 2026 sugar transition (FTA Decision No. 11 of 2025) | Entered on the return | Deductible | 7 |
@@ -271,7 +272,9 @@ Each line has the item code (SKU), the designated price and the quantity, as the
 
 Checklist: `movements_complete`, `zones_reconciled`, `deductions_evidenced`, `stockpiling_reviewed`,
 `figures_reconciled`. Checks: `excise_credit_notes`, `excise_drafts`, `excise_exports_not_deducted`,
-`excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`.
+`excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`, `excise_foreign_receipts` (excise goods
+received on an order from a supplier abroad without saying who paid their excise: an import is missing from box 1; its
+references are the orders).
 
 **Corrections of earlier months.** A filed month is locked, so an import or release it missed is corrected in a later
 return (Executive Regulation of the Tax Procedures Law Art. 10(1)(b)): `corrections` on `PUT /filings/excise/:start`
@@ -313,12 +316,14 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
 | Excise deductible (box 7, derived) | 2150 Excise tax payable | 5150 Excise tax |
 | Excise on goods that stay in stock (import, production, release to an own location) | 1200 Inventory | 5150 Excise tax |
 | Duty-paid goods brought into a zone | 5150 Excise tax | 1200 Inventory |
+| Goods produced (receipt, event `production`), at the cost entered | 1200 Inventory | 5180 Production costs absorbed |
 | Payment to the FTA | 2150 Excise tax payable (reconcile the bank line to it) | Bank |
 
 - IAS 2.10–11 counts non-recoverable taxes paid to acquire or produce inventories in their cost. So excise
   on goods that stay in stock moves from 5150 into Inventory, through the stock valuation. The weighted
   average then carries it into cost of sales when the goods are sold. With no units on hand, it stays in
-  5150. Excise due on a sale from a zone is a cost of that sale and stays in 5150.
+  5150, and so does the share of an import's or production's units sold before they were recorded (5 of 10 cans sold
+  short: half the duty). Excise due on a sale from a zone is a cost of that sale and stays in 5150.
 - **Limit:** with one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)), excise
   capitalised on duty-paid units is shared with the units still in a zone. Choose per-location costing
   ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units. On a transfer out
@@ -328,6 +333,12 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
   (`422 components.<i>.item_id`, `item_id: invalid`): their production and use as inputs are excise events, recorded
   as receipts (`production`) and adjustments (`input`). They can be tracked by batch or serial like other goods;
   name the batch on both the sale and the return to keep the chain of evidence.
+- **Producers.** Materials used are written off with a negative adjustment (5100 Stock adjustments; event `input` for
+  duty-paid excise goods) and the batch is received with event `production` at its full cost, which 5180 absorbs. AED 800
+  of materials in a batch worth AED 1,000 leaves AED 800 in 5100 and AED 1,000 credit in 5180: the AED 200 between them is the
+  labour and overhead taken out of the period's expenses (IAS 2.10 and 2.12). No supplier is owed the batch, so it
+  takes no `expense_id`. Production recorded by earlier versions stays in 2000 Payables: move it with a journal, Dr 2000 /
+  Cr 5180, in an open period.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
   them.
 

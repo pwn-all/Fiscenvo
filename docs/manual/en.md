@@ -1316,7 +1316,7 @@ contact never lifts a hold.
 - **Loyalty points.** In **POS settings → Loyalty points**, set the points a customer earns per AED, the value of a
   point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
   them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
-  points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
+  points earned, as their share of the sale's price, waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
   customer do not earn or spend points. Points apply to AED sales and refunds. Earlier awards keep their
   expiry terms. A pending refund can reserve points until you resolve it. Look for **Points** on the receipt and
   register report to see how much the customer paid or received in points.
@@ -1337,7 +1337,9 @@ Details: [POS.md](../POS.md#loyalty-points).
 
 Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
 before booking. Select the original fee expense for a partial credit or when more than one matches. In orders
-mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. After a retry, check the amount
+mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
+summary invoices of the same emirate, up to what is left on them; anything more stays in the clearing account and the
+preview warns you. After a retry, check the amount
 still to book before reconciling the payout. See [Marketplace settlements](../MARKETPLACES.md).
 
 ### 4.15 Projects and time
@@ -1438,7 +1440,8 @@ To record a purchase:
 
    For imported goods, enter the **Customs declaration number** (the import permit); it goes in the
    FAF.
-5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment, vehicle and **employee benefit** costs
+5. Set **Recoverable VAT (%)**. It is 100 by default. A company not registered for VAT has none to set: the VAT is part
+   of the cost. Entertainment, vehicle and **employee benefit** costs
    default to 0, because their input tax is blocked. For an employee benefit, choose the **exception** that
    allows recovery, if one applies (required by labour law; a contract or documented policy in a case of FTA
    Decision 17/2026, with its condition; health insurance for the employee, one spouse and three children; a
@@ -1575,7 +1578,8 @@ total before approving. If a claim changes, reopen it to check the resubmission.
    `PO-00001` and up.
 2. Send the order to the supplier by email (with a PDF), or mark it as sent.
 3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
-   **Receive** needs at least one quantity. Stock items go into stock.
+   **Receive** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad, choose
+   whether you import them (you owe the excise) or their excise is already paid.
 4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
    Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
    customs treatment, enter the permit and clearance date and check the import value (5.7). On a standard-rated
@@ -1593,6 +1597,9 @@ does not cover it). If 100 units arrive and the first bill covers 40, the other 
 The order is **Partly billed** until every line is billed, and still takes deliveries. When the
 rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
 come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
+When the bill's price or exchange rate differs from the order's, the stock takes the bill's cost: units you still hold
+change in value, and the part of units already sold goes to cost of sales. To correct a bill, **Reverse and re-enter** it:
+the copy replaces it on the order and on its receipts, and a bill that was held is held again.
 
 **Matching.** Each bill is checked line by line. On the Documents tab of **Purchases → Approvals** an admin chooses
 whether a bill may cover what was ordered (two-way) or only what was received (three-way), and how far above the

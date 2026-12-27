@@ -621,7 +621,9 @@ period of the correction (the reason given above for not posting edits as dated 
 new purchase (checked, numbered against duplicates and sent for approval as any: while it waits, the purchase
 stays in the books and is not reversed again (`409 correction_pending`), and the approval reverses it, unless the
 purchase changed since the copy was made (`409 correction_outdated`); so approvals still apply and nothing is ever
-out of the books twice), keeps the file, and the two
+out of the books twice) and keeps the file;
+the copy of a purchase order's bill takes its place on the order and on the stock receipts it covers
+([PURCHASING.md](PURCHASING.md#several-bills-and-matching)); the two
 link both ways: `reversal: { at, by, replaced_by }` on the original (also in its History) and `corrects` on the
 copy; the audit log has `expense.reversed`. Without `replacement` it is the reversal alone (what a deletion
 was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed
@@ -698,6 +700,7 @@ the one after the current close date (the start of the year when the books were 
 | Items with negative stock at the day | no |
 | Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
 | Unfiled VAT periods and Excise months ending in the interval, including those with no draft (VAT ER Art. 62 and Excise ER Art. 17) | no |
+| Purchases of a company not registered for VAT that claim input tax ([PURCHASING.md](PURCHASING.md#lines)) | no |
 | A payment provider's clearing account on 1010 with the receipts recorded without an account (made before clearing accounts started at 1011; `clearing_on_bank_code` lists them in `accounts`: [BANK.md](BANK.md#payment-providers)) | no |
 
 The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;

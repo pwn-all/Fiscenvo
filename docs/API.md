@@ -717,6 +717,8 @@ type Line = {
   retention_of?: string;           // releases the on-release retention of this issued invoice of the same customer and
                                    // currency (at most what it still holds, checked on issue: 422 lines.N.retention_of)
   retention_rate?: string;         // read-only, set on issue: that invoice's exchange rate (1105 leaves at it)
+  summary?: boolean;               // the total of many sales or refunds kept elsewhere (no item_id): its quantity counts
+                                   // no goods, so credit notes are limited by value only (marketplace summaries)
   would_be_taxable?: boolean;      // an out-of-scope (O) line for a supply made outside the UAE that would be taxable
                                    // here (Decree-Law Art. 54(1)(b)): a taxable supply in the supplies-based recovery
                                    // percentage (TAX-FILING.md "Partial exemption"); dropped on other lines
@@ -1914,7 +1916,8 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
 `correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
-`excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
+`excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`,
+`excise_foreign_receipts` (references are purchase orders);
 Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), `ct_loan_interest_trued_up` (a
 loan's final settlement in the period booked principal against interest that instalments of the earlier periods in
@@ -2083,8 +2086,8 @@ type Disclosure = {
 | POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | checks tasks and blockers under the closing lock and closes the books to the day. `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
 
 Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
-`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`.
-The last counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.
+`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`, `input_vat_not_registered`.
+`returns_not_filed` counts each registered VAT period or Excise month ending in the interval once until filed, even before a draft exists. A VAT group filing covering the whole period counts as filed.
 
 ## Certification readiness
 

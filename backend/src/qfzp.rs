@@ -764,6 +764,7 @@ mod tests {
             project_id: None,
             asset_id: None,
             would_be_taxable: false,
+            summary: false,
             purchase_price: None,
             order_line: None,
             deposit_id: None,

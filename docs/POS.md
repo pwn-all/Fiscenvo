@@ -400,7 +400,7 @@ including a refund paid back as points, become available only when the document 
   `expiry_months` after they were earned. Each award keeps its own expiry, including no expiry.
   For older awards without stored terms, the first settings change preserves the preceding expiry
   policy. Removing or changing the policy affects only future awards. The request `GET /pos/loyalty?customer=` gives the balance and its
-  worth for the till. A balance opens only the POS documents written since the last one counted: what the issued
+  worth for the till, rounded down to the fils so that a tender of it always passes. A balance opens only the POS documents written since the last one counted: what the issued
   ones hold for loyalty is kept with the company's data, sealed with the company key (`pos_loyalty`, one checkpoint
   per company), moved on by the read that counts them (the sale's own transaction when a till redeems points) and
   re-sealed by a key rotation; nothing decrypted stays in the server's memory between requests. An issued sale or
@@ -412,10 +412,13 @@ including a refund paid back as points, become available only when the document 
   whole points, less earlier withdrawals. It never takes more than the sale earned less
   earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
   can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the current redemption value.
-- **Books** (both bases; IFRS 15.B39-B43): the value of points earned is a liability, deferred revenue in **2400**
-  (Dr 4000 Sales / Cr 2400 on the sale's day); a points tender pays the invoice out of 2400 (`ledger::payment_account`
+- **Books** (both bases; IFRS 15.B39-B43): points earned take their share of the sale's net price, by the selling
+  prices of the goods and of the points (IFRS 15.74): `net × points value ÷ (net + points value)`. A sale of AED 100 net
+  that earns points worth AED 10 defers AED 9.09. The share is frozen on the sale; sales recorded without it defer
+  the points' full value. Points expected to lapse are not estimated: they become revenue when they expire. The share is a
+  liability, deferred revenue in **2400** (Dr 4000 Sales / Cr 2400 on the sale's day); a points tender pays the invoice out of 2400 (`ledger::payment_account`
   `loyalty`). The ledger releases the carrying amount of the oldest points used, rounding the balance on
-  each lot to fils. When a change of value makes the tender differ from that amount, a separate entry on
+  each lot to fils. When the tender differs from that amount (it is worth the points' full value), a separate entry on
   the redemption date adjusts sales and deferred revenue for the difference. A refund withdrawing earned
   points releases their carrying amount. Points that expire unused become revenue on
   the day they expire (breakage, IFRS 15.B46). The tax invoice shows the full price paid partly with points: VAT is on

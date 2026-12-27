@@ -1139,10 +1139,12 @@ impl Stock {
         let products = items.into_iter().map(|x| (x.id, x.data)).collect();
         let mut stock = Self { products, values, ..Self::default() };
         if ic.values().any(|(_, sale)| !*sale) {
+            let bills: HashMap<Uuid, _> = books.expenses().iter().map(|e| (e.id, e)).collect();
             for m in items::load_movements(st, ctx).await? {
                 for b in m.data.shares() {
+                    let bill = bills.get(&b.expense_id);
                     let share = stock.bills.entry((m.id, b.expense_id)).or_default();
-                    *share = (share.0 + b.quantity, share.1 + b.amount);
+                    *share = (share.0 + b.quantity, share.1 + bill.map_or(b.amount, |e| b.net(&e.data)));
                 }
             }
         }

@@ -1801,3 +1801,151 @@ async fn purchases_are_checked_field_by_field() {
     let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
     assert_eq!(list.as_array().map(Vec::len), Some(0), "nothing was recorded");
 }
+
+/// An order of 100 units of a stock item at AED 10, sent and received in full on 5 November 2026.
+async fn received(b: &mut Browser, base: &str) -> (String, Value) {
+    let item = json!({ "name": "Toner", "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": true });
+    let item = b.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+        "currency": "AED", "lines": [{ "item_id": item["id"], "description": "Toner", "quantity": "100", "unit_code": "H87",
+        "unit_price": "10", "tax_category": "S" }] });
+    let po = b.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    b.ok("POST", &format!("{url}/mark-sent"), None).await;
+    b.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-11-05", "receive_all": true }))).await;
+    (url, item["id"].clone())
+}
+
+/// 1200 Inventory, 5000 Cost of sales, 1300 Input VAT and 2000 Payables at the end of November 2026.
+async fn stock_accounts(b: &mut Browser, base: &str) -> [Decimal; 4] {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+    ["1200", "5000", "1300", "2000"].map(|code| tb_amount(&tb, code))
+}
+
+fn aed(amounts: [&str; 4]) -> [Decimal; 4] {
+    amounts.map(|a| a.parse().unwrap())
+}
+
+/// A bill of an order reversed and entered again with the supplier's right number: the copy covers the same receipt
+/// and the same quantities, so nothing is counted twice; one held by matching is held again, whoever entered the copy.
+#[tokio::test]
+async fn a_corrected_bill_takes_the_place_of_the_reversed_one() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "recorrect").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let (po, _) = received(&mut omar, &base).await;
+    let bill = json!({ "date": "2026-11-10", "document_number": "GP-1" });
+    let billed = omar.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
+    // 100 x 10 in stock; owed: 1,000 and 5% VAT.
+    let books = aed(["1000", "0", "50", "-1050"]);
+    assert_eq!(stock_accounts(&mut ceo, &base).await, books);
+    let mut copy = billed.clone();
+    copy["document_number"] = json!("GP-10");
+    let reverse = format!("{base}/expenses/{}/reverse", billed["id"].as_str().unwrap());
+    let done = omar.ok("POST", &reverse, Some(json!({ "replacement": copy }))).await;
+    assert_eq!(stock_accounts(&mut ceo, &base).await, books, "nothing doubled");
+    let order = ceo.ok("GET", &po, None).await;
+    let b = &order["bills"][0];
+    assert_eq!((&b["expense_id"], &order["expense_id"]), (&done["replacement"]["id"], &done["replacement"]["id"]));
+    assert_eq!((b["document_number"].as_str(), &b["hold"]), (Some("GP-10"), &Value::Null), "matched: not held");
+    assert_eq!(order["status"], "billed");
+
+    // 110 billed of 100: held and rejected. Its identical copy, entered by the accountant, is no way out.
+    let (po, _) = received(&mut omar, &base).await;
+    let over = json!({ "date": "2026-11-10", "document_number": "GP-2", "lines": [{ "line": 0, "quantity": "110" }] });
+    let held = omar.ok("POST", &format!("{po}/bill"), Some(over)).await;
+    let id = held["expense"]["id"].as_str().unwrap().to_string();
+    let at = held["purchase_order"]["bills"][0]["hold_request"]["updated_at"].clone();
+    let no = json!({ "comment": "10 units too many", "updated_at": at });
+    ceo.ok("POST", &format!("{po}/bills/{id}/reject"), Some(no)).await;
+    let reverse = format!("{base}/expenses/{id}/reverse");
+    let done = omar.ok("POST", &reverse, Some(json!({ "replacement": held["expense"] }))).await;
+    let copy = done["replacement"]["id"].as_str().unwrap();
+    let order = ceo.ok("GET", &po, None).await;
+    assert_eq!((order["bills"][0]["expense_id"].as_str(), &order["bills"][0]["hold"]), (Some(copy), &json!("pending")));
+    let account = json!({ "name": "Current", "iban": "AE070331234567890123456" });
+    let account = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(account)).await;
+    let due = format!("{base}/payment-batches/bills?account_id={}", account["id"].as_str().unwrap());
+    let due = ceo.ok("GET", &due, None).await;
+    assert_eq!(find(&due["bills"], "id", copy).unwrap()["state"], "on_hold");
+}
+
+/// Stock costs what the supplier charges, not the order's price: a cheaper bill lowers it and can still be edited, a
+/// dearer one is shared between the units held and those sold before it came.
+#[tokio::test]
+async fn stock_takes_the_price_on_the_bill() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "billprice").await;
+    let priced = |price: &str| {
+        json!({ "date": "2026-11-10", "document_number": format!("P-{price}"),
+                "lines": [{ "line": 0, "quantity": "100", "unit_price": price }] })
+    };
+    let (po, _) = received(&mut ceo, &base).await;
+    let bill = ceo.ok("POST", &format!("{po}/bill"), Some(priced("9.50"))).await["expense"].clone();
+    // 950 + 47.50 VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["950", "0", "47.50", "-997.50"]));
+    let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+    let mut edit = bill;
+    edit["notes"] = json!("Checked with the supplier");
+    let mut edit = ceo.ok("PUT", &url, Some(edit)).await;
+    // The price itself corrected to 9.80 a unit: stock follows.
+    (edit["net_amount"], edit["vat_amount"]) = (json!("980"), json!("49"));
+    ceo.ok("PUT", &url, Some(edit)).await;
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["980", "0", "49", "-1029"]));
+
+    // Another item: 40 of 100 sold at the 10 they came in at, then billed at 10.50. 60 x 10.50 = 630 left, 40 x 10.50 =
+    // 420 sold; owed 1,050 and 52.50 VAT.
+    let (po, item) = received(&mut ceo, &base).await;
+    let buyer = json!({ "kind": "individual", "name": "Maryam",
+        "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    let sale = json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2026-11-06", "currency": "AED",
+        "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "Toner", "item_type": "G",
+        "quantity": "40", "unit_code": "H87", "unit_price": "30", "tax_category": "S", "item_id": item }] });
+    let sale = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    ceo.ok("POST", &format!("{po}/bill"), Some(priced("10.50"))).await;
+    let sum = |a: [&str; 4], b: [&str; 4]| {
+        let (a, b) = (aed(a), aed(b));
+        [0, 1, 2, 3].map(|i| a[i] + b[i])
+    };
+    let both = sum(["980", "0", "49", "-1029"], ["630", "420", "52.50", "-1102.50"]);
+    assert_eq!(stock_accounts(&mut ceo, &base).await, both);
+}
+
+/// A company not registered for VAT recovers none (Decree-Law Arts. 54, 55(1)): the tax on its purchases is cost, in the
+/// stock of goods still held; purchases that claim it are counted when closing a period.
+#[tokio::test]
+async fn an_unregistered_company_books_input_vat_as_cost() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("small-{run}@falcon.ae");
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &email, PW).await;
+    verify_email(&mut b, &inbox, &email).await;
+    let profile = json!({ "legal_name": "Small Shop LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": false,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    // Goods for stock: 1,000 and 50 VAT, all still held.
+    let (po, _) = received(&mut b, &base).await;
+    b.ok("POST", &format!("{po}/bill"), Some(json!({ "date": "2026-11-10", "document_number": "S-1" }))).await;
+    assert_eq!(stock_accounts(&mut b, &base).await, aed(["1050", "0", "0", "-1050"]));
+    // Office chairs entered by hand: 1,000 and 50 VAT on 7900.
+    let chairs = json!({ "date": "2026-11-12", "supplier_name": "Office Mart", "supplier_country": "AE",
+        "description": "Chairs", "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+        "treatment": "standard" });
+    let mut chairs = b.ok("POST", &format!("{base}/expenses"), Some(chairs)).await;
+    assert_eq!(num(&chairs["recoverable_percent"]), Decimal::ZERO);
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!((tb_amount(&tb, "7900"), tb_amount(&tb, "1300")), (Decimal::from(1050), Decimal::ZERO));
+    let close = format!("{base}/close/2026-11-30");
+    let claims = |c: &Value| find(&c["checks"], "key", "input_vat_not_registered").unwrap()["count"].clone();
+    assert_eq!(claims(&b.ok("GET", &close, None).await), 0);
+    chairs["recoverable_percent"] = json!("100");
+    let url = format!("{base}/expenses/{}", chairs["id"].as_str().unwrap());
+    b.ok("PUT", &url, Some(chairs)).await;
+    assert_eq!(claims(&b.ok("GET", &close, None).await), 1);
+}

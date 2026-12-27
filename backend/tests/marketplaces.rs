@@ -552,3 +552,82 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err["fields"]["fee_expense_id"], "invalid");
 }
+
+/// Refunds correct the summaries of their destination by value, however often each was credited before; what no summary
+/// can take stays in clearing with a warning, and the rest of the report is booked.
+#[tokio::test]
+async fn refunds_are_credited_up_to_what_the_summaries_have_left() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &format!("refunds-{run}@market.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let mk = format!("{base}/marketplaces");
+    let report = |reference: &str, sales: &[(&str, &str, &str)]| {
+        let rows: Vec<Value> = sales
+            .iter()
+            .map(|(date, order, amount)| {
+                json!({ "date": date, "order": order, "kind": "sale", "amount": amount, "emirate": "RAK" })
+            })
+            .chain([json!({ "date": sales[0].0, "kind": "fee", "amount": "-10" })])
+            .collect();
+        json!({ "marketplace": "noon", "reference": reference, "rows": rows, "payouts": [] })
+    };
+    let credits = async |b: &mut Browser, s: &Value| {
+        let mut out = Vec::new();
+        for x in docs(s, "credit_note") {
+            let cn = b.ok("GET", &format!("{base}/invoices/{}", x["id"].as_str().unwrap()), None).await;
+            assert_eq!(cn["status"], "issued");
+            out.push(cn);
+        }
+        out
+    };
+    let named = |cn: &Value| {
+        let more = cn["credit_note"]["references"].as_array().cloned().unwrap_or_default();
+        1 + more.len()
+    };
+
+    // January: sales of 1,050 and a refund of 105 on its summary. February: only a refund of 52.50, on the same summary.
+    let january =
+        report("R-1", &[("2027-01-10", "A1", "1050"), ("2027-01-20", "B1", "-105"), ("2027-02-03", "C1", "-52.50")]);
+    let s = ceo.ok("POST", &format!("{mk}/import"), Some(january)).await["settlement"].clone();
+    assert_eq!((s["status"].as_str(), num(&s["unbooked"])), (Some("booked"), Decimal::ZERO), "{s}");
+    let summary = docs(&s, "invoice")[0]["id"].clone();
+    let notes = credits(&mut ceo, &s).await;
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|cn| cn["credit_note"]["original_invoice_id"] == summary));
+
+    // Another report with a refund only: the summary was credited twice and has 892.50 left.
+    let refund = report("R-2", &[("2027-02-10", "D1", "-52.50")]);
+    let s = ceo.ok("POST", &format!("{mk}/import"), Some(refund)).await["settlement"].clone();
+    assert_eq!((s["status"].as_str(), docs(&s, "expense").len()), (Some("booked"), 1), "the fees are booked: {s}");
+    assert_eq!(credits(&mut ceo, &s).await[0]["credit_note"]["original_invoice_id"], summary);
+
+    // Sales of 105 and refunds of 315: 105 on its own summary, the other 210 on January's (840 left before).
+    let week = report("R-3", &[("2027-03-05", "E1", "105"), ("2027-03-06", "F1", "-315")]);
+    let s = ceo.ok("POST", &format!("{mk}/import"), Some(week)).await["settlement"].clone();
+    let notes = credits(&mut ceo, &s).await;
+    assert_eq!((num(&notes[0]["totals"]["tax_inclusive"]), named(&notes[0])), (d("315"), 2));
+    assert_eq!(notes[0]["credit_note"]["original_invoice_id"], docs(&s, "invoice")[0]["id"]);
+
+    // 630 are left in all: a refund of 700 leaves 70 in clearing, and the preview says so.
+    let last = report("R-4", &[("2027-04-02", "G1", "-700")]);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(last.clone())).await;
+    assert_eq!((num(&plan["unbooked"]), num(&docs(&plan, "credit_note")[0]["total"])), (d("70"), d("630")), "{plan}");
+    assert!(plan["warnings"].as_array().unwrap().contains(&json!("refunds_without_invoice")));
+    let s = ceo.ok("POST", &format!("{mk}/import"), Some(last)).await["settlement"].clone();
+    assert_eq!((s["status"].as_str(), num(&s["unbooked"])), (Some("booked"), d("70")));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-04-30"), None).await;
+    // Every dirham of the summaries (1,155) is credited; four fees of 10 stay to be paid out of clearing.
+    assert_eq!((balance(&tb, "4000"), balance(&tb, "2100"), balance(&tb, "1160")), (d("0"), d("0"), d("-40")), "{tb}");
+}

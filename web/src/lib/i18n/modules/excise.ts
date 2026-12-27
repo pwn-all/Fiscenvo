@@ -152,6 +152,7 @@ export const en = {
 	'chk.excise_credit_notes': 'Credit notes of excise goods: a return of released goods changes nothing here; ask the FTA before you deduct',
 	'chk.excise_drafts': 'Draft invoices with excise goods in this month are not counted',
 	'chk.excise_content_missing': 'Excise goods saved without their content (cigarettes, grams or ml): their tax misses the minimum price and new movements are refused until you complete them',
+	'chk.excise_foreign_receipts': 'Excise goods from a supplier abroad were received without saying who paid their excise. If your company imported them, box 1 misses the tax: write the units off with a stock adjustment and record them again as a receipt with the event “Import”',
 	'chk.excise_exports_not_deducted': 'Exports of duty-paid goods are not deducted: record their export evidence on the invoice (older invoices: proof of export in the excise settings)',
 	'chk.excise_stamp_overrides': 'Documents an owner or admin let through without enough digital tax stamps',
 
@@ -354,6 +355,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.excise_credit_notes': 'إشعارات دائنة للسلع الانتقائية: لا يؤثر إرجاع البضائع التي تم الإفراج عنها على هذا الأمر؛ استشر هيئة الضرائب الإماراتية قبل إجراء أي خصم',
 	'chk.excise_drafts': 'لا يتم احتساب مسودات الفواتير التي تتضمن سلعًا انتقائية في هذا الشهر',
 	'chk.excise_content_missing': 'يتم حفظ السلع الانتقائية الخاضعة للضريبة الانتقائية دون محتواها (السجائر، أو الجرامات، أو الملليلترات): ولا يتم احتساب الضريبة عليها وفقًا للسعر الأدنى، ويتم رفض أي تحركات جديدة حتى يتم استكمال هذه البيانات',
+	'chk.excise_foreign_receipts': 'تم استلام سلع انتقائية من مورّد خارج الدولة دون تحديد من سدّد ضريبتها الانتقائية. إذا كانت شركتك هي المستورد فإن الخانة 1 لا تتضمن هذه الضريبة: اشطب الوحدات بتسوية مخزون ثم سجّلها من جديد كاستلام بحدث «استيراد»',
 	'chk.excise_exports_not_deducted': 'لا يتم خصم صادرات البضائع التي تم دفع الرسوم الجمركية عليها: قم بتسجيل إثبات تصديرها على الفاتورة (الفواتير القديمة: إثبات التصدير في إعدادات الضريبة الانتقائية)',
 	'chk.excise_stamp_overrides': 'المستندات التي يسمح المالك أو المسؤول بمرورها دون وجود طوابع ضريبية رقمية كافية',
 

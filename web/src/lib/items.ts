@@ -92,7 +92,7 @@ export type Stock = {
 	lots?: LotBalance[];
 };
 export type Item = ItemData & { id: string; created_at: string; updated_at: string; stock: Stock | null };
-export type MovementKind = 'value' | 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery' | 'move' | 'assembly' | 'landed';
+export type MovementKind = 'value' | 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery' | 'move' | 'assembly' | 'landed' | 'price';
 export type Movement = {
 	date: string;
 	kind: MovementKind;

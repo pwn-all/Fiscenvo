@@ -457,19 +457,21 @@ async fn stock_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid,
     Ok(links)
 }
 
+/// The first line's group and what stock takes beyond the cost of all of them; `None` when a line a receipt is billed
+/// on is gone.
 fn stock_cost(
     e: &StoredExpense,
     landed: &[Stored<LandedDoc>],
     links: &HashMap<Uuid, Vec<items::ReceiptBill>>,
-) -> Option<StockCost> {
+) -> Option<(StockCost, Decimal)> {
     let parts = e.data.parts();
     let group = |part: &expenses::ExpenseData| (part.cost_account(), part.dims.clone());
     let first = group(parts.first()?);
-    let mut groups = BTreeMap::new();
+    let mut groups: BTreeMap<_, StockCost> = BTreeMap::new();
     if e.booked() && !e.data.credit_note && !e.data.capitalize && e.imported.is_none() {
         for p in ledger::expense_postings(e, Basis::Accrual).into_iter().filter(|p| p.source == "expense") {
             for l in p.lines {
-                groups.entry((l.account, l.dims)).or_insert_with(StockCost::default).cost += l.debit - l.credit;
+                groups.entry((l.account, l.dims)).or_default().cost += l.debit - l.credit;
             }
         }
     }
@@ -477,18 +479,21 @@ fn stock_cost(
         landed.iter().filter(|l| l.status == "posted" && l.doc.expense_id == e.id).map(|l| l.doc.amount).sum();
     groups.entry(first.clone()).or_default().taken += used;
     for link in links.get(&e.id).into_iter().flatten() {
-        groups.entry(group(parts.get(link.part)?)).or_default().taken += link.amount;
+        groups.entry(group(parts.get(link.part)?)).or_default().taken += link.cost(e);
     }
-    if groups.values().any(|g| g.taken > Decimal::ZERO && g.taken > g.cost) {
-        return None;
-    }
-    groups.remove(&first)
+    let over = groups.values().filter(|g| g.taken > Decimal::ZERO).map(|g| (g.taken - g.cost).max(Decimal::ZERO)).sum();
+    Some((groups.remove(&first)?, over))
+}
+
+/// The first line's cost while stock takes no more than the purchase charges.
+fn covered(cost: Option<(StockCost, Decimal)>) -> Option<StockCost> {
+    cost.filter(|(_, over)| over.is_zero()).map(|(first, _)| first)
 }
 
 async fn available(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Option<StockCost>> {
     let landed = inventory::load_all(st, ctx, LANDED, None).await?;
     let links = stock_links(st, ctx).await?;
-    Ok(stock_cost(e, &landed, &links))
+    Ok(covered(stock_cost(e, &landed, &links)))
 }
 
 /// One purchase's stock allocations are checked one at a time, against its cost as last saved, held until `conn`'s
@@ -503,12 +508,14 @@ pub(crate) async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) 
 
 /// A purchase edit (`next`: as it would be booked) may not leave less cost than its posted landed costs and
 /// the receipts it bills took (`409 landed_cost`): their clearing entries credit its account by those amounts,
-/// which would go negative, or (a capitalised purchase) count the cost twice. Cancel the landed costs first.
+/// which would go negative, or (a capitalised purchase) count the cost twice. Cancel the landed costs first. A
+/// purchase already short (`now`: a bill below the price its receipts keep) may stay as short as it is.
 pub async fn ensure_cost_kept(
     st: &AppState,
     ctx: &CompanyCtx,
     conn: &mut sqlx::PgConnection,
     next: &StoredExpense,
+    now: Option<&StoredExpense>,
 ) -> AppResult<()> {
     lock_purchase(conn, next.id).await?;
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
@@ -517,7 +524,9 @@ pub async fn ensure_cost_kept(
         return Ok(());
     }
     let links = stock_links(st, ctx).await?;
-    if stock_cost(next, &landed, &links).is_none() {
+    let short = |e: &StoredExpense| stock_cost(e, &landed, &links).map(|(_, over)| over);
+    let allowed = now.and_then(short).unwrap_or_default();
+    if short(next).is_none_or(|over| over > allowed) {
         return Err(AppError::conflict(
             "landed_cost",
             "This purchase must cover the cost already assigned to stock receipts and landed costs",
@@ -711,6 +720,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
             source_id: a.id,
             reference: a.number.clone(),
             expense_linked: false,
+            produced: false,
             transfer_order: None,
             receipt: None,
             dims: Default::default(),
@@ -743,6 +753,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
                 source_id: l.id,
                 reference: l.number.clone(),
                 expense_linked: false,
+                produced: false,
                 transfer_order: None,
                 receipt: Some(items::LandedReceipt { id: x.movement_id, largest_remainder: l.doc.largest_remainder }),
                 dims: Default::default(),
@@ -893,7 +904,9 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     let links = stock_links(&st, &ctx).await?;
     let mut out = Vec::new();
     for e in list.iter().take(500) {
-        let Some(StockCost { cost, taken }) = stock_cost(e, &landed, &links).filter(|g| g.cost > Decimal::ZERO) else {
+        let Some(StockCost { cost, taken }) =
+            covered(stock_cost(e, &landed, &links)).filter(|g| g.cost > Decimal::ZERO)
+        else {
             continue;
         };
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
