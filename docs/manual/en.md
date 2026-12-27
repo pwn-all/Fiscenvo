@@ -2809,8 +2809,9 @@ What the computation includes:
   required. After a period change, wait for the documents to load before editing. If loading fails, use
   **Try again**. If someone changed the return, check the refreshed list before saving.
   Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
-  increase raises taxable income in the periods that deduct the cost or earn the income: with the depreciation of an
-  asset, over the months of a service, or as a bill is paid on the cash basis. Disclose every decrease and confirm the supporting evidence.
+  increase raises taxable income in the periods that deduct the cost or earn the income: over the months of a service, or as
+  a bill is paid on the cash basis. An asset bought above market value deducts no depreciation until its book value is down
+  to the market value. Disclose every decrease and confirm the supporting evidence.
   Corresponding adjustments under Art. 34(10)–(11) go through the FTA. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
