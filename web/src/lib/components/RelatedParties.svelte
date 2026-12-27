@@ -94,11 +94,11 @@
 	// --- What a schedule row records: method, arm's length or market value, evidence -----------------------
 	let valueKey = $state<string | null>(null);
 	let value = $state<TpValue>({});
-	let valueRow = $state<{ income: boolean; expenditure: boolean }>({ income: true, expenditure: true });
-	function openValue(key: string, income: boolean, expenditure: boolean) {
+	let valueRow = $state<{ income: boolean; expenditure: boolean; asset: boolean }>({ income: true, expenditure: true, asset: false });
+	function openValue(key: string, income: boolean, expenditure: boolean, asset = false) {
 		const v = docs?.tp_values?.[key] ?? {};
-		value = { method: v.method ?? '', method_other: v.method_other ?? '', market_income: v.market_income ?? '', market_expenditure: v.market_expenditure ?? '', evidence: v.evidence ?? '', downward_approved: !!v.downward_approved };
-		valueRow = { income, expenditure };
+		value = { method: v.method ?? '', method_other: v.method_other ?? '', market_income: v.market_income ?? '', market_expenditure: v.market_expenditure ?? '', evidence: v.evidence ?? '', downward_approved: !!v.downward_approved, seller_taxed: !!v.seller_taxed };
+		valueRow = { income, expenditure, asset: asset || !!v.seller_taxed };
 		valueKey = key;
 	}
 	async function saveValue(e: SubmitEvent) {
@@ -110,7 +110,8 @@
 			market_income: blankish(value.market_income) ? decimalInput(value.market_income!) : null,
 			market_expenditure: blankish(value.market_expenditure) ? decimalInput(value.market_expenditure!) : null,
 			evidence: blankish(value.evidence),
-			downward_approved: !!value.downward_approved
+			downward_approved: !!value.downward_approved,
+			seller_taxed: !!value.seller_taxed
 		};
 		const empty = !v.method && !v.market_income && !v.market_expenditure && !v.evidence;
 		if (valueKey) await classify({ tp_values: { [valueKey]: empty ? null : v } });
@@ -328,7 +329,8 @@
 												{#if recorded(key)?.method}<span class="small">{tc('ctx.method', recorded(key)!.method!)}</span>{/if}
 												{#if Number(r.upward ?? 0)}<span class="small block over">{t('ctx.tp_up', { amount: money(r.upward!) })}</span>{/if}
 												{#if Number(r.downward ?? 0)}<span class="small block">{t(r.recorded?.downward_approved ? 'ctx.tp_down_ok' : 'ctx.tp_down', { amount: money(r.downward!) })}</span>{/if}
-												{#if editable}<button class="linkish small" onclick={() => openValue(key, Number(r.income) !== 0, Number(r.expenditure) !== 0)}>{recorded(key) ? t('common.edit') : t('ctx.tp_record')}</button>{/if}
+												{#if Number(r.unconfirmed ?? 0)}<span class="small block over">{t('ctx.tp_unconfirmed', { amount: money(r.unconfirmed!) })}</span>{/if}
+												{#if editable}<button class="linkish small" onclick={() => openValue(key, Number(r.income) !== 0, Number(r.expenditure) !== 0, (r.type === 'assets' && Number(r.expenditure) !== 0) || !!Number(r.unconfirmed ?? 0))}>{recorded(key) ? t('common.edit') : t('ctx.tp_record')}</button>{/if}
 											{/if}
 										</td>
 									</tr>
@@ -492,6 +494,7 @@
 		<Field id="tpv-ev" label={t('ctx.tp_evidence')} bind:value={value.evidence as string} optional maxlength={300} />
 		{#if !valueKey?.endsWith(':connected')}
 			<label class="check"><input type="checkbox" bind:checked={value.downward_approved} /><span>{t('ctx.tp_down_approved')}</span></label>
+			{#if valueRow.asset}<label class="check"><input type="checkbox" bind:checked={value.seller_taxed} /><span>{t('ctx.tp_seller_taxed')}</span></label>{/if}
 		{/if}
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (valueKey = null)}>{t('common.cancel')}</button>

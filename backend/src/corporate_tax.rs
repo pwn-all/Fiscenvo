@@ -200,7 +200,8 @@ pub struct BasisFigures {
     /// Net interest expenditure (Art. 30(2)): the expenditure, less what another rule disallows (the Art. 31 add-back,
     /// Art. 30(5)), less the income; negative for net interest income.
     pub net_interest: Decimal,
-    /// Depreciation and amortisation in the P&L, for EBITDA (MD 126/2023 Art. 9(1)(b); `ledger::Books::depreciation_codes`).
+    /// Depreciation and amortisation that Taxable Income deducts, for EBITDA (MD 126/2023 Art. 9(1)(b);
+    /// `deducted_depreciation`).
     pub depreciation: Decimal,
     /// Income from participations excluding UAE dividends (Art. 23; `participations::exempt`): gains less losses.
     pub participation: Decimal,
@@ -2465,6 +2466,14 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
     }
 }
 
+/// Of the depreciation `booked` in the P&L, what Taxable Income deducts: without the part its tag, private use or a price
+/// above market value adds back (MD 126/2023 Art. 9(1)(b) counts only what is taken into account in Taxable Income).
+pub fn deducted_depreciation(booked: Decimal, tax: &ledger::TaxSummary) -> Decimal {
+    let (by_deductibility, added) = tax.depreciation.clone();
+    let tagged = ledger::TaxSummary { by_deductibility, ..Default::default() };
+    booked - round2(added + add_backs(&tagged, &BTreeMap::new()).unrounded())
+}
+
 /// Whether an account holds interest (Art. 30(2)): kept for an interest role (`ledger::ROLE_ACCOUNTS` 4150, 7150 and
 /// 7160, at the company's codes of them), named in the profile (`tagged`), or of sub-type interest income or finance
 /// cost (B114; docs/LEDGER.md "Account sub-types").
@@ -2599,7 +2608,10 @@ pub fn period_input(
     };
     let (accrual, cash) = (market(ledger::Basis::Accrual), market(ledger::Basis::Cash));
     let codes = books.depreciation_codes();
-    let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
+    let depreciation = |pl: &ProfitAndLoss| {
+        let booked = pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
+        deducted_depreciation(booked, &pl.tax)
+    };
     let participation = participations::lines_with_holdings(
         &profile.participations,
         &period.participation_income,
@@ -3047,6 +3059,22 @@ mod tests {
         let r = compute(&with_interest(s, e, "-2000000", "12000000"));
         assert!(r.interest.is_none() && r.interest_after.is_empty(), "exactly AED 12m: the rule does not apply");
         assert_eq!(r.income_before_losses, d("-2000000.00"));
+    }
+
+    /// MD 126/2023 Art. 9(1)(b): profit of 24m after 20m of interest and 6m of depreciation that a price above market value
+    /// adds back whole. Taxable income is 30m, EBITDA 50m and its 30% 15m: 5m of interest is disallowed.
+    #[test]
+    fn depreciation_added_back_does_not_raise_the_interest_ceiling() {
+        let (s, e) = year(2026);
+        let mut i = with_interest(s, e, "24000000", "20000000");
+        let tax = ledger::TaxSummary { depreciation: (BTreeMap::new(), d("6000000")), ..Default::default() };
+        i.accrual.add_backs.transfer_pricing = d("6000000");
+        i.accrual.depreciation = deducted_depreciation(d("6000000"), &tax);
+        let r = compute(&i);
+        let c = r.interest.unwrap();
+        assert_eq!((c.ebitda, c.limit, c.disallowed), (d("50000000.00"), d("15000000.00"), d("5000000.00")));
+        // (35,000,000 - 375,000) x 9%.
+        assert_eq!((r.taxable_income, r.tax), (d("35000000.00"), d("3116250.00")));
     }
 
     /// Net interest of 20m with EBITDA of 40m: 12m deductible, 8m carried; the next year 2m with EBITDA of 100m is

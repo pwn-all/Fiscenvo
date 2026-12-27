@@ -841,6 +841,8 @@ struct Inputs {
     invoices: Vec<Stored>,
     drafts: Vec<Stored>,
     expenses: Vec<StoredExpense>,
+    /// A transfer pricing schedule's: those the books recognise before the period they are billed in (`tp_inputs`).
+    across: Vec<Uuid>,
     /// Self-assessments due in the period, including those recovered later (Arts. 25, 48, 55).
     liabilities: Vec<StoredExpense>,
     /// Expenses dated in the period that still wait for approval (not counted).
@@ -997,6 +999,7 @@ impl Inputs {
             invoices: Vec::new(),
             drafts: Vec::new(),
             expenses: Vec::new(),
+            across: Vec::new(),
             liabilities: Vec::new(),
             pending: Vec::new(),
             ahead: Vec::new(),
@@ -3141,6 +3144,88 @@ pub(crate) async fn ct_carried_with(
     Ok((q.end.next_day() == Some(start)).then_some(carried))
 }
 
+/// A Tax Period's return for where a document's transfer pricing belongs (`schedule_period`).
+struct Holder {
+    period: Period,
+    /// On the cash basis, or meant to be.
+    cash: bool,
+    /// Approved or filed: the documents recognised early that it holds (`Schedule::across`), `None` inside for one
+    /// approved before returns said so. Open: `None`.
+    kept: Option<Option<Vec<Uuid>>>,
+}
+
+/// The period whose schedule holds document `id`, billed in the one starting `billed` and recognised by the books from
+/// `from` on (accrual basis, either basis): the first open return that recognises it, but a return approved with it keeps
+/// it, and one approved without it leaves it to a later one. `returns`: oldest first.
+fn schedule_period(id: Uuid, from: (Date, Date), billed: Date, returns: &[Holder]) -> Date {
+    let mut open = None;
+    for r in returns.iter().filter(|r| r.period.end >= from.1 && r.period.start <= billed) {
+        let start = r.period.start;
+        match &r.kept {
+            Some(Some(held)) if held.contains(&id) => return start,
+            Some(None) if start == billed => return start,
+            None if (if r.cash { from.1 } else { from.0 }) <= r.period.end => open = open.or(Some(start)),
+            _ => {}
+        }
+    }
+    open.unwrap_or(billed)
+}
+
+/// The documents of a Tax Period's transfer pricing schedule: those billed in it, and those billed later whose cost or
+/// income it recognises first (a service of December invoiced in January), each document in one schedule. The market
+/// value is recorded there, and the periods after it take the document's share from it (`Gaps`). With no `parties` tagged
+/// there is no schedule to share out.
+async fn tp_inputs(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    profile: &corporate_tax::Profile,
+    parties: &[transfer_pricing::Party],
+    p: &Period,
+) -> AppResult<Inputs> {
+    let mut inp = Box::pin(inputs(st, ctx, p, ct_document)).await?;
+    if parties.is_empty() {
+        return Ok(inp);
+    }
+    let mut later = expenses::load_range(st, ctx, Some(p.end + Duration::days(1)), None).await?;
+    later.retain(|e| e.imported.is_none());
+    let period = |day: Date| ct_period(s, day);
+    let sales = inp.invoices.iter().chain(&inp.others).map(|x| (x.id, ledger::sale_from(x), tax_date(x)));
+    let purchases = inp.expenses.iter().chain(&later);
+    let purchases = purchases.map(|e| (e.id, ledger::purchase_from(e), e.data.tax_point()));
+    let early: Vec<(Uuid, (Date, Date), Date)> = sales
+        .chain(purchases)
+        .filter_map(|(id, from, billed)| Some((id, from?, period(billed.filter(|d| *d >= p.start)?).start)))
+        .filter(|(_, from, billed)| from.1 < *billed)
+        .collect();
+    let Some(last) = early.iter().map(|x| x.2).max() else { return Ok(inp) };
+    let groups = crate::tax_group::memberships(st, ctx).await?;
+    let mut returns = Vec::new();
+    for q in earlier_periods(s, profile, last).into_iter().chain([period(last)]) {
+        let past = load(st, ctx, "ct", q).await?;
+        let held = |a: &Value| Option::<Vec<Uuid>>::deserialize(&a["transfer_pricing"]["across"]).ok().flatten();
+        let of_group = groups.iter().find_map(|g| g.tp_across(q.start)).map(Some);
+        returns.push(Holder {
+            period: q,
+            cash: past.data.ct.basis.unwrap_or(profile.basis) == corporate_tax::Basis::Cash,
+            kept: of_group.or_else(|| frozen_figures(&past).map(held)),
+        });
+    }
+    let here: std::collections::HashMap<Uuid, bool> = early
+        .into_iter()
+        .map(|(id, from, billed)| (id, schedule_period(id, from, billed, &returns) == p.start))
+        .collect();
+    let stays = |id: &Uuid| here.get(id).copied().unwrap_or(true);
+    let joins = |id: &Uuid| here.get(id).copied().unwrap_or(false);
+    inp.invoices.retain(|x| stays(&x.id));
+    inp.invoices.extend(std::mem::take(&mut inp.others).into_iter().filter(|x| joins(&x.id)));
+    inp.expenses.retain(|e| stays(&e.id));
+    inp.expenses.extend(later.into_iter().filter(|e| joins(&e.id)));
+    inp.across = here.into_iter().filter_map(|(id, here)| here.then_some(id)).collect();
+    inp.across.sort_unstable();
+    Ok(inp)
+}
+
 /// A Tax Period's transfer pricing schedule from its documents (`inp`) and what its return recorded of each row, with
 /// what the rows put on their documents (`transfer_pricing::Gaps`; `earlier`: the documents of the periods before): it
 /// raises Taxable Income and, under Art. 34(1), reduces it. With no Market Value limit on payments to Connected Persons
@@ -3155,7 +3240,14 @@ fn transfer_pricing_of(
     let parties = &profile.related_parties;
     let (txns, ambiguous) =
         transfer_pricing::collect_checked(parties, &inp.invoices, &inp.expenses, &data.tp_overrides, &data.tp_manual);
-    let mut tp = transfer_pricing::schedule(parties, &txns, &data.tp_values);
+    // One approved before returns named their early documents is worked out as it was then.
+    let older = data.approved.as_ref().is_some_and(|a| a.figures["transfer_pricing"]["across"].is_null());
+    let mut tp = transfer_pricing::schedule_as(parties, &txns, &data.tp_values, older);
+    if !older {
+        let mut across = inp.across.clone();
+        across.retain(|id| txns.iter().any(|t| t.id == Some(*id)));
+        tp.across = Some(across);
+    }
     let mut dropped = false;
     if profile.connected_limit_exempt() {
         tp.without_connected_limit();
@@ -3207,7 +3299,8 @@ async fn tp_carried(
         .and_then(|a| transfer_pricing::Schedule::deserialize(&a["transfer_pricing"]).ok())
         .filter(|s| !s.parties.is_empty());
     let parties = shown.as_ref().map_or(&profile.related_parties, |s| &s.parties);
-    let inp = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
+    let s = require_settings(st, ctx).await?;
+    let inp = Box::pin(tp_inputs(st, ctx, &s, profile, parties, &q)).await?;
     let data = &past.data;
     // shortcut: a company that left a Tax Group reads its shares with the group's own documents in the rows; pass
     // `removed` for it once a member's return can hold values of both.
@@ -3407,7 +3500,7 @@ async fn ct_replay(
                 if !errors.is_zero() {
                     adj.insert("prior_period_errors".into(), errors);
                 }
-                let documents = Box::pin(inputs(st, ctx, &q, ct_document)).await?;
+                let documents = Box::pin(tp_inputs(st, ctx, s, profile, &profile.related_parties, &q)).await?;
                 let own = transfer_pricing_of(profile, &documents, &past.data, &gaps, &mut adj).1;
                 let (mut input, _) = corporate_tax::period_input(
                     books,
@@ -3586,9 +3679,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
     // (docs/CORPORATE-TAX.md): they change taxable income as far as this period's profit holds the documents.
+    let documents = Box::pin(tp_inputs(st, ctx, &s, &profile, &profile.related_parties, &f.period)).await?;
     let (mut tp, gaps, connected_excess_dropped, ambiguous) =
-        transfer_pricing_of(&profile, inp, &f.data, &carried, &mut adjustments);
-    let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &inp.expenses);
+        transfer_pricing_of(&profile, &documents, &f.data, &carried, &mut adjustments);
+    let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &documents.expenses);
 
     let (mut input, pl) = corporate_tax::period_input(
         &books,
@@ -4982,27 +5076,28 @@ fn qfzp_failure(de_minimis_met: bool, inputs: &corporate_tax::PeriodInputs) -> O
 
 /// What the values recorded in a Tax Group member's own returns put on its documents (`transfer_pricing::Gaps`) in the
 /// Tax Period holding `day` and before it, without the documents the group removes (`removed`: those with another
-/// member, Art. 42(1)); manual lines stay.
+/// member, Art. 42(1)); manual lines stay. Then the documents the period's schedule holds early (`Schedule::across`).
 pub(crate) async fn group_tp(
     st: &AppState,
     ctx: &CompanyCtx,
     profile: &corporate_tax::Profile,
     day: Date,
     removed: impl Fn(Uuid) -> bool,
-) -> AppResult<transfer_pricing::Gaps> {
+) -> AppResult<(transfer_pricing::Gaps, Vec<Uuid>)> {
     let s = require_settings(st, ctx).await?;
     if !s.ct_started(day) {
         return Ok(Default::default());
     }
     let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
     let earlier = tp_carried_into(st, ctx, &s, profile, f.period.start, &removed).await?;
-    if f.data.tp_values.is_empty() {
-        return Ok(earlier);
+    if profile.related_parties.is_empty() {
+        return Ok((earlier, Vec::new()));
     }
-    let mut inp = inputs(st, ctx, &f.period, ct_document).await?;
+    let mut inp = Box::pin(tp_inputs(st, ctx, &s, profile, &profile.related_parties, &f.period)).await?;
     inp.invoices.retain(|x| !removed(x.id));
     inp.expenses.retain(|x| !removed(x.id));
-    Ok(transfer_pricing_of(profile, &inp, &f.data, &earlier, &mut BTreeMap::new()).1)
+    let (tp, gaps, ..) = transfer_pricing_of(profile, &inp, &f.data, &earlier, &mut BTreeMap::new());
+    Ok((gaps, tp.across.unwrap_or_default()))
 }
 
 /// CTGTGR1 §8.4.4. A declared pre-grouping amount does not carry dates.
@@ -6257,7 +6352,8 @@ async fn registration_data(
                     if y >= 2026 {
                         gaps = tp_carried_into(st, ctx, cal, &profile, start, |_| false).await?;
                         if !f.data.tp_values.is_empty() {
-                            let docs = inputs(st, ctx, &Period { end, ..p }, ct_document).await?;
+                            let docs =
+                                Box::pin(tp_inputs(st, ctx, cal, &profile, &profile.related_parties, &p)).await?;
                             gaps = transfer_pricing_of(&profile, &docs, &f.data, &gaps, &mut BTreeMap::new()).1;
                         }
                     }
@@ -7284,7 +7380,8 @@ struct FiledIn {
 /// type and what decided it, so each can be checked and changed.
 async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let profile = corporate_tax::load_profile(st, ctx).await?;
-    let inp = inputs(st, ctx, &f.period, ct_document).await?;
+    let s = require_settings(st, ctx).await?;
+    let inp = Box::pin(tp_inputs(st, ctx, &s, &profile, &profile.related_parties, &f.period)).await?;
     let (related, ambiguous) = transfer_pricing::collect_checked(
         &profile.related_parties,
         &inp.invoices,
@@ -7294,7 +7391,6 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     );
     let revenue = if profile.qualifying_free_zone {
         let books = ledger::Books::load(st, ctx).await?;
-        let s = require_settings(st, ctx).await?;
         let mut adj = f.data.adjustments.clone();
         let earlier = tp_carried_into(st, ctx, &s, &profile, f.period.start, |_| false).await?;
         let gaps = transfer_pricing_of(&profile, &inp, &f.data, &earlier, &mut adj).1;
@@ -8801,6 +8897,32 @@ mod tests {
         assert!(!taxed_at_once(&relief, &relief) && !taxed_at_once(&exempt, &exempt));
         assert!(!taxed_at_once(&shares, &shares));
         assert!(taxed_at_once(&relief, &whole), "a disclosure ended the relief: the whole is taxed there");
+    }
+
+    /// A document billed in 2027 whose service began in 2025, and the return whose schedule holds it: the first open one
+    /// that recognises it, one approved with it, never one approved without it, and its own when that was approved before
+    /// returns said what they hold.
+    #[test]
+    fn a_document_is_in_one_schedule() {
+        let (id, year) = (Uuid::now_v7(), |y: i32| Date::from_calendar_date(y, Month::January, 1).unwrap());
+        let returns = |kept: [Option<Option<Vec<Uuid>>>; 3], cash: bool| -> Vec<Holder> {
+            let period = |y: i32| Period { start: year(y), end: year(y + 1) - Duration::days(1), due: year(y + 1) };
+            (2025..).zip(kept).map(|(y, kept)| Holder { period: period(y), cash, kept }).collect()
+        };
+        let early = date!(2025 - 12 - 31);
+        let of = |from: (Date, Date), kept, cash| schedule_period(id, from, year(2027), &returns(kept, cash)).year();
+        let (with, without) = (|| Some(Some(vec![id])), || Some(Some(vec![])));
+        let both = (early, early);
+        assert_eq!(of(both, [None, None, None], false), 2025);
+        assert_eq!(of(both, [with(), None, None], false), 2025);
+        assert_eq!(of(both, [without(), None, None], false), 2026, "entered after that return was approved");
+        assert_eq!(of(both, [without(), without(), without()], false), 2027);
+        assert_eq!(of(both, [Some(None), Some(None), None], false), 2027, "approved with what was billed in them");
+        assert_eq!(of(both, [None, None, with()], false), 2027, "a return reopened takes nothing from an approved one");
+        assert_eq!(of(both, [None, None, Some(None)], false), 2027);
+        // Paid in 2025, billed in 2027: recognised early on the cash basis only.
+        let paid = (date!(2027 - 01 - 05), early);
+        assert_eq!((of(paid, [None, None, None], true), of(paid, [None, None, None], false)), (2025, 2027));
     }
 
     #[test]

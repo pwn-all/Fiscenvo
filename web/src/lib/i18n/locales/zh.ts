@@ -12357,7 +12357,7 @@ export const zh: Record<string, string> = {
   "err.request_running": "服务器仍在处理此请求。请稍后重试以获取结果。",
   "err.request_interrupted": "服务器在处理此请求时中断。请先刷新页面，确认是否已保存，然后再重新操作。",
   "err.request_done": "此操作已完成。请刷新页面查看结果。",
-  "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值购入的资产，在账面价值降至市场价值之前，折旧不得扣除。服务按所属月份计入，收付实现制下账单在付款时计入。",
+  "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值从关联方购入的资产，在账面价值降至市场价值之前，折旧不得扣除；从不属于关联方的关联人（第36条）购入的，每次扣除均剔除相同比例。服务按所属月份计入，收付实现制下账单在付款时计入。",
   "mny.fx_kind.receipt": "先于账单收到的货物",
   "err.email_unconfirmed": "邮件服务器已收下邮件但未确认：邮件可能已送达。请先询问收件人，再决定是否重新发送。",
   "err.email_try_later": "邮件服务器要求稍后再发送。邮件未发送：请过几分钟再试。",
@@ -12376,4 +12376,6 @@ export const zh: Record<string, string> = {
   "notice_cta.archive_missing": "打开档案",
   "notice.archive_differs": "截至 {date} 期间的申报表归档较晚，当时账簿的数字已有不同。申报文件显示已批准的数字，审计文件显示归档时的账簿。",
   "notice_cta.archive_differs": "打开档案",
+  "ctx.tp_seller_taxed": "卖方已将该资产与市场价值之间的差额计入其应纳税所得额",
+  "ctx.tp_unconfirmed": "低于市场价值 {amount}，未调减：请确认卖方已就差额纳税",
 };

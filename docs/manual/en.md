@@ -1211,8 +1211,8 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
 - A payment in another currency is worth the day's rate: the difference from the document's rate is a realised
   exchange gain or loss (account 7300). A credit note at one rate can be applied to an invoice at another; the
   difference is booked the same way.
-- At a period end, **Accounting → Settings → Exchange revaluation** restates open invoices, bills and foreign-currency
-  account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
+- At a period end, **Accounting → Settings → Exchange revaluation** restates open invoices, bills, goods received and
+  not billed yet, and foreign-currency account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
   reversed the next day. **Accounting → Reports → Exchange differences** shows realised and unrealised differences per
   currency, and the general ledger shows each line's amount in its own currency.
   The closing checklist counts currencies still missing a rate. If a backdated entry adds a
@@ -2811,8 +2811,12 @@ What the computation includes:
   **Try again**. If someone changed the return, check the refreshed list before saving.
   Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
   increase raises taxable income in the periods that deduct the cost or earn the income: over the months of a service, or as
-  a bill is paid on the cash basis. An asset bought above market value deducts no depreciation until its book value is down
-  to the market value. Disclose every decrease and confirm the supporting evidence.
+  a bill is paid on the cash basis. An asset bought from a related party above market value deducts no depreciation until its
+  book value is down to the market value; bought from a connected person who is no related party, each deduction loses the
+  same share. For an asset bought below market value, confirm that the seller has taxed the difference: only then is it taken
+  off when you sell the asset. Disclose every decrease and confirm the supporting evidence.
+  A document is in the return of the period that first bears its cost or income: a service of December invoiced in January is
+  in December's schedule, and its market value is recorded there. A return already approved keeps its documents.
   Corresponding adjustments under Art. 34(10)–(11) go through the FTA. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
@@ -2922,7 +2926,7 @@ Choose whether to apply Section 23 retrospectively or only to contracts starting
 on financing liabilities, supplier finance, ageing and impairment of financial assets and liability maturities
 (7.19A–C and 11.43–43B). See [financial statements](../LEDGER.md#financial-statements) for full IFRS notes.
 
-On the cash-flow statement, the money paid for a fixed asset is investing, its VAT included. Receipts on a mixed sale include the asset share of actual cash under investing.
+On the cash-flow statement, the money paid for a fixed asset is investing, its VAT included. An advance for it moves there when you apply it to the asset's bill. Receipts on a mixed sale include the asset share of actual cash under investing.
 Lease principal goes to financing when paid, including instalments on linked rent bills. Only settled interest
 counts as paid. Ageing uses posted AED settlement amounts. In the general ledger, foreign settlements of
 imported open documents show their original currency. In group reports use the seller's invoice number on

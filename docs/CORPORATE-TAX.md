@@ -156,7 +156,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - Expense tags apply only to costs that reduced profit before tax. Corporate Tax booked below that
      line (for example on 8000) is already excluded. The same cost on 6300 requires the Corporate Tax tag. Corporate
      Tax a voluntary disclosure or a journal sets against 2600 is added back whatever expense account it is on, and a
-     refund of it booked there is not taxed.
+     refund of it booked there is not taxed. What the same entry has on 8xxx explains 2600 first: other costs in it stay
+     deductible.
    - 50% of entertaining customers, shareholders, suppliers or business partners (Art. 32). Staff
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),
@@ -357,7 +358,8 @@ P&L of the period, on the basis the return uses:
   with the disallowed interest brought forward (19.2.4) exceeds the de minimis, net interest is deductible up to the
   higher of the de minimis and 30% of adjusted EBITDA (19.2.6): taxable income before this rule and before losses,
   plus the period's net interest and the depreciation and amortisation in the P&L (the depreciation accounts, the
-  right-of-use role 7210 and each registered asset's class account), nil if negative (19.2.5). What is not deductible is
+  right-of-use role 7210 and each registered asset's class account) as far as taxable income deducts it (MD126 Art. 9(1)(b)):
+  not what a price above market value, private use or its tag adds back. Nil if negative (19.2.5). What is not deductible is
   carried forward and deducted in the next ten Tax Periods, the oldest first (Art. 30(4): the brought-forward amounts
   go before the period's own, as the FTA's example 21 does), and expires after the tenth (19.3.4). The return shows
   the schedule (`ct.interest_cap`, also in `ct_result.interest` with the carried amounts in `interest_after`) and
@@ -945,7 +947,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    no deferred group margin to release on resale.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
    The interest limitation uses only external interest. EBITDA adds back the depreciation left in the group's costs:
-   for an asset transferred between members, the depreciation on the seller's carrying amount. Private-use add-backs
+   for an asset transferred between members, the depreciation on the seller's carrying amount, and only what taxable income
+   deducts of it. Private-use add-backs
    follow the same amount. Banks' and insurers' entire post-elimination profit,
    depreciation and net interest are outside this calculation (MD126 Art. 12(5)). Their profit still counts
    for group tax. If the limitation restricts deductions, divide deductible net interest among members in
@@ -1070,9 +1073,12 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
     with a `ct_tp_ambiguous_party` warning. Link the customer, correct the supplier name or enter the
     transaction manually and remove the manual line if a later link resolves the match.
   - Accountants can tag; the rest of the profile stays admin-only.
-- **Aggregation.** Invoices, credit notes and expenses of the Tax Period (the same documents as the
-  return), in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
+- **Aggregation.** Invoices, credit notes and expenses of the Tax Period, in AED net of VAT as booked (a margin-scheme sale less the VAT on its margins; a disclosed
   agent's invoices are its principal's and left out), by party and type, income and expenditure apart.
+  - A document is in one schedule: that of the period it is billed in (its tax point or date of supply), or of an earlier one
+    whose books recognise its cost or income first, as a service of December invoiced in January. An approved return keeps
+    the documents it holds: such an invoice entered after its approval, or for a return approved before schedules named
+    these documents (`transfer_pricing.across`), is in the period it is billed in.
   - Include transactions between members of a VAT group in each member's own Corporate Tax schedule.
     Only a Corporate Tax Group consolidates its members for Corporate Tax (Art. 40).
   - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
@@ -1126,10 +1132,16 @@ Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): 
 as the profit and loss does: the difference is a share of each document (AED 1,000,000 booked and 600,000 of market value:
 40%), and a period adds back that share of what it deducts for the document, because Art. 36(1) and Art. 34(1) limit
 deductions: the months of a service, the payments on the cash basis. Revenue billed ahead below its market value follows
-its months in the same way, and so do decreases. A fixed asset has its own order (MD134 Art. 3; FTA guide CTGACS1,
-examples 9 and 10). Bought above market value, none of its depreciation and write-downs is deducted until its net book
+its months in the same way, and so do decreases. A fixed asset bought from a Related Party has its own order (MD134 Art. 3;
+FTA guide CTGACS1, examples 9 and 10). Bought above market value, none of its depreciation and write-downs is deducted until its net book
 value is down to the market value, from then on all of it is, and a sale adds back what the book value still holds above
-it. Bought below, its depreciation stays what the books say and a sale takes the difference off. Later periods read the
+it. Bought below, its depreciation stays what the books say and a sale takes the difference off, all that is left of it
+whatever the book value is by then (a fully depreciated asset too), if the seller has taxed the difference (Art. 3(1)(b)):
+confirm it on the row (`seller_taxed`). Without it nothing is taken off and the row shows the amount (`unconfirmed`). A
+return approved before the confirmation was asked keeps its decrease, also for later periods. MD134 Art. 3 is about Related
+Parties only: an asset bought from a Connected Person who is none is limited by Art. 36(1), so each deduction loses the same
+share. Bought for AED 1,000,000 with a market value of 600,000 and ten years of life, a year of 99,999.96 deducts nothing
+from a Related Party and 59,999.98 from such a director. Later periods read the
 share from the return the document is in, also when that return claimed Small Business Relief. `transfer_pricing.applied`
 (`{ upward, downward }`) is what the return's taxable income holds, documents of earlier periods included. A return
 approved without it held the whole difference at once: later periods add nothing for its documents, and private use and
@@ -1145,6 +1157,7 @@ their own period; goods still in stock and the payments of a lease on the balanc
 | Cash basis, billed on 20 December and paid in January | 0 | 400,000 |
 
 (Tests `the_excess_over_market_value_follows_the_deduction`, `an_asset_above_market_value_deducts_nothing_until_it_is_down_to_it`,
+`a_connected_persons_asset_loses_the_same_share_of_each_deduction`, `a_service_billed_later_is_in_the_schedule_of_its_year`,
 `a_return_that_taxed_the_whole_excess_keeps_it`.)
 
 Confirm the rationale, arm’s length analysis including benchmarking, reconciliation and matching related-party adjustments.
@@ -1303,7 +1316,8 @@ type Party = { id?: string; name: string; customer_id?: string; trn?: string; ti
                related_parties?: string[] /* its Related Parties, other tagged parties */;
                exempt?: boolean; sbr?: boolean; other_rate?: boolean; independent?: boolean; same_rate_uae_pe?: boolean /* local file */ };
 type TpValue = { method?: 'cup' | 'resale_price' | 'cost_plus' | 'tnmm' | 'profit_split' | 'other'; method_other?: string;
-                 market_income?: string; market_expenditure?: string; evidence?: string; downward_approved?: boolean };
+                 market_income?: string; market_expenditure?: string; evidence?: string; downward_approved?: boolean;
+                 seller_taxed?: boolean /* an asset bought below market value: the seller taxed the difference */ };
 type Participation = { id?: string; name: string; country: string; percent: string; acquisition_cost?: string;
                        acquired_on: string; exchange_on?: string; intends_12_months: boolean; tax_rate?: string; qfzp_or_exempt: boolean;
                        rights_5: boolean; asset_test: boolean; related_party?: boolean; disposed_on?: string };
@@ -1336,7 +1350,8 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 
 The CT return (`GET /filings/ct/:start`) also carries `ct.accounting_schedule` and `ct.tax_summary` (a taxable
 person's; [The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)), `ct.transfer_pricing` (the schedule, with what was
-recorded per row and `upward`, `downward`, `downward_pending`, `related_total_market`), `ct.qfzp` (the split, the de
+recorded per row and `upward`, `downward`, `unconfirmed`; `upward`, `downward`, `downward_pending`, `related_total_market`,
+`across`), `ct.qfzp` (the split, the de
 minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip_revenue`, `ip_qualifying`,
 `ip_assets`), `ct.interest` (`{ expense, income, net, excluded }`), and when they apply `ct.interest_cap` (Schedule 19),
 `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule` and

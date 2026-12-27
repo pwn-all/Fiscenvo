@@ -414,6 +414,13 @@ impl Membership {
         self.filed().any(|f| v::parse_date(&f.start) == Some(start))
     }
 
+    /// The documents of later periods the group return filed for the period starting `start` holds of the company
+    /// (`transfer_pricing::Schedule::across`); `None`: no such return.
+    pub(crate) fn tp_across(&self, start: Date) -> Option<Vec<Uuid>> {
+        let f = self.filed().find(|f| v::parse_date(&f.start) == Some(start))?;
+        Some(f.lines.iter().find(|l| l.company == self.company).map(|l| l.tp_across.clone()).unwrap_or_default())
+    }
+
     /// The group return filed for the period starting `start` taxed the whole difference between its members' documents
     /// and their market value (`transfer_pricing::Schedule::applied`): nothing of it is left for later periods.
     pub(crate) fn taxed_at_once(&self, start: Date) -> bool {
@@ -2373,6 +2380,8 @@ pub struct MemberIn {
     pub interest_excluded: bool,
     /// Its R&D Tax Credit claim, on its own pre-approved projects: the group's claim adds them up (MD 24/2026 Art. 2(3)).
     pub rd: Option<corporate_tax::RdClaim>,
+    /// `MemberOut::tp_across`.
+    pub tp_across: Vec<Uuid>,
 }
 
 fn joined_income(lines: &[MemberOut]) -> Vec<(Date, Decimal)> {
@@ -2422,6 +2431,9 @@ pub struct MemberOut {
     pub pre_grouping_cap: Option<Decimal>,
     pub pre_grouping_available: Decimal,
     pub pre_grouping_used: Decimal,
+    /// The documents of its transfer pricing schedule billed in a later period (`transfer_pricing::Schedule::across`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tp_across: Vec<Uuid>,
 }
 
 fn deduct_pool_fifo(pool: &mut Vec<LossBlock>, mut amount: Decimal) {
@@ -2578,6 +2590,7 @@ pub fn compute(
                 pre_grouping_cap: None,
                 pre_grouping_available: round2(m.pre_grouping),
                 pre_grouping_used: round2(Decimal::ZERO),
+                tp_across: m.tp_across.clone(),
             }
         })
         .collect();
@@ -3436,7 +3449,8 @@ impl<'a> OpenEnv<'a> {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
             // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
-            let mut gaps = filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
+            let (mut gaps, tp_across) =
+                filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
             gaps.internal = ic[i].keys().copied().collect();
             if i == self.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
@@ -3476,24 +3490,24 @@ impl<'a> OpenEnv<'a> {
                 .cloned()
                 .collect();
             let codes = self.books[i].depreciation_codes();
+            // What Taxable Income deducts of the depreciation in these entries (`corporate_tax::deducted_depreciation`).
+            let deducted = |postings: &[Posting]| {
+                let lines = postings.iter().filter(|x| (p.start..=p.end).contains(&x.date)).flat_map(|x| &x.lines);
+                let booked = lines.filter(|l| codes.contains(&l.account)).map(|l| l.debit - l.credit).sum();
+                let tax = self.books[i].tax_summary(postings, p.start, p.end, |_| true);
+                corporate_tax::deducted_depreciation(booked, &tax)
+            };
             if !internal.is_empty() {
                 let pl = self.books[i].pl(&internal, p.start, p.end, Basis::Accrual);
                 let (expense, income) = corporate_tax::interest(&self.books[i], &pl, &m.profile.interest_accounts);
                 input.accrual.interest_expense -= expense;
                 input.accrual.interest_income -= income;
                 input.accrual.net_interest -= expense - income;
-                input.accrual.depreciation -=
-                    pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum::<Decimal>();
+                input.accrual.depreciation -= deducted(&internal);
             }
             // The buyer depreciates the transfer price. EBITDA and tax tags follow
             // the same change to group cost as profit, including in later years.
-            input.accrual.depreciation += group.adjustments[i]
-                .iter()
-                .filter(|x| (p.start..=p.end).contains(&x.date))
-                .flat_map(|x| &x.lines)
-                .filter(|l| codes.contains(&l.account))
-                .map(|l| l.debit - l.credit)
-                .sum::<Decimal>();
+            input.accrual.depreciation += deducted(&group.adjustments[i]);
             let tagged = |postings: &[Posting]| {
                 corporate_tax::add_backs(
                     &self.books[i].tax_summary(postings, p.start, p.end, |_| true),
@@ -3547,6 +3561,7 @@ impl<'a> OpenEnv<'a> {
                 mne_member: input.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
                 rd: input.rd,
+                tp_across,
             });
         }
         if late && !inputs.iter().any(|m| m.rd.as_ref().is_some_and(|c| c.accepted_late)) {
@@ -5225,6 +5240,7 @@ mod tests {
             mne_member: false,
             interest_excluded: false,
             rd: None,
+            tp_across: vec![],
         }
     }
 

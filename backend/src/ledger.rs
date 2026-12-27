@@ -324,7 +324,8 @@ pub struct PostLine {
     /// Keep the posting's source document intact for reports and exports.
     #[serde(skip)]
     pub(crate) bank_line: Option<Uuid>,
-    /// Native leg behind a realised transfer spread, or behind the exchange difference on goods received before their bill.
+    /// Native leg behind a realised transfer spread, behind goods received before their bill (what they are owed for in
+    /// their order's currency) or behind the exchange difference on them.
     /// The posting itself is entirely in AED.
     #[serde(skip)]
     pub(crate) transfer: Option<Fcy>,
@@ -1204,6 +1205,29 @@ fn deemed_postings(s: &Stored) -> Vec<Posting> {
 pub(crate) fn booked_on(s: &Stored) -> Option<Date> {
     let issue = v::parse_date(&s.doc.input.issue_date)?;
     Some(if s.doc.booked_on_supply { crate::filings::tax_date(s).unwrap_or(issue) } else { issue })
+}
+
+/// The first day the books hold a sale's income: on the accrual basis, and on either (money received ahead of it).
+pub(crate) fn sale_from(s: &Stored) -> Option<(Date, Date)> {
+    let booked = booked_on(s)?;
+    // An advance is a liability until its supply is invoiced.
+    let earned = revenue_schedule(s, booked, Decimal::ONE_HUNDRED).filter(|_| !s.doc.input.deposit);
+    let accrual = earned.and_then(|x| x.first().map(|x| x.0)).unwrap_or(booked);
+    let cash = invoice_postings(s, Basis::Cash).into_iter().filter(|p| matches!(p.source, "payment" | "refund"));
+    Some((accrual, cash.map(|p| p.date).fold(accrual, Date::min)))
+}
+
+/// The same of a purchase's cost, or the asset it bought.
+pub(crate) fn purchase_from(e: &StoredExpense) -> Option<(Date, Date)> {
+    let date = e.data.tax_point()?;
+    let accrual = spread_over(&e.data, date).map_or(date, |(a, b)| spread(Decimal::ONE_HUNDRED, a, b)[0].0.min(date));
+    let cash = expense_postings(e, Basis::Cash).into_iter().filter(|p| p.source == "expense");
+    Some((accrual, cash.map(|p| p.date).fold(accrual, Date::min)))
+}
+
+/// The service period a purchase booked on `date` is a cost of month by month.
+fn spread_over(d: &crate::expenses::ExpenseData, date: Date) -> Option<(Date, Date)> {
+    d.service_period().filter(|(s, en)| !d.capitalize && !(same_month(*s, date) && same_month(*en, date)))
 }
 
 /// What a document's receipts are for on the cash basis, in AED: its total, the net in it, the parts of the net that are an
@@ -2192,11 +2216,9 @@ fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>, 
         return vec![entry(paid, "expense", e.id, &reference, &memo, lines)];
     }
     let mut out = Vec::new();
-    let spread_over =
-        d.service_period().filter(|(s, en)| !d.capitalize && !(same_month(*s, date) && same_month(*en, date)));
     if d.capitalize {
         lines.push(PostLine::debit(d.asset_class.as_ref().map_or(acct::FIXED_ASSETS, |c| &c.cost_account), cost));
-    } else if let Some((start, end)) = spread_over {
+    } else if let Some((start, end)) = spread_over(d, date) {
         // Each account's (and dimension's) cost over the period by days, one entry a month.
         let schedules: Vec<_> = costs.iter().map(|c| (c, spread(c.total, start, end))).collect();
         let whole = Decimal::from((end - start).whole_days() + 1);
@@ -3918,7 +3940,7 @@ impl Sources {
 /// What a revaluation run on `day` restates (B063), at their document's rate: what invoices and credit notes leave open
 /// in 1100 that day (`statements::invoice_open`: credit applied, payments, refunds and bad debts counted) and the
 /// retention they withhold upfront still held in 1105 (B151), open bills and supplier credit notes and purchases paid on
-/// a later day (2000), supplier retention still owed (2010), and the
+/// a later day (2000), goods received and not billed (2000), supplier retention still owed (2010), and the
 /// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
 /// (`bank::FxAccount::at`). Deemed supplies hold no receivable.
 fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) -> Vec<Open> {
@@ -4003,6 +4025,33 @@ fn open_foreign(src: &Sources, day: Date, rules: Option<&crate::fx::RunData>) ->
             for (account, (fcy, carried)) in retained {
                 out.push(Open { document: Some(e.id), account, currency: e.data.currency.clone(), fcy, carried });
             }
+        }
+    }
+    // Goods received in another currency and not billed: owed like a payable, at the rate of the day they came in. A bill
+    // takes over what it charges on its own day.
+    if rules.is_none_or(|r| r.receipts) {
+        let mut received = BTreeMap::<Uuid, (Decimal, Option<(&str, Decimal)>)>::new();
+        for (basis, p) in &src.module {
+            if p.source != "stock" || *basis == Some(Basis::Cash) || p.date > day {
+                continue;
+            }
+            for l in p.lines.iter().filter(|l| l.account == acct::PAYABLES) {
+                let owed = received.entry(p.source_id.unwrap_or_default()).or_default();
+                owed.0 += l.debit - l.credit;
+                if let Some(leg) = l.transfer.as_ref().filter(|x| !x.amount.is_zero()) {
+                    owed.1 = Some((&leg.currency, (l.debit + l.credit) / leg.amount));
+                }
+            }
+        }
+        for (id, (carried, leg)) in received {
+            let Some((currency, rate)) = leg.filter(|x| !x.1.is_zero()) else { continue };
+            out.push(Open {
+                document: Some(id),
+                account: acct::PAYABLES.into(),
+                currency: currency.into(),
+                fcy: round2(carried / rate),
+                carried,
+            });
         }
     }
     for a in &src.fx_accounts {
@@ -4292,6 +4341,10 @@ pub struct TaxSummary {
     /// private share are on what it leaves of a cost.
     #[serde(skip)]
     pub market: Gap,
+    /// Of what the period adds back, the part that is depreciation: by tag, then the private share and the excess over
+    /// market value together (`corporate_tax::deducted_depreciation`).
+    #[serde(skip)]
+    pub depreciation: (BTreeMap<String, Decimal>, Decimal),
 }
 
 /// The cost a purchase's entry takes to the profit and loss. A disposal's is the net book value it writes out: the
@@ -4300,8 +4353,7 @@ pub struct TaxSummary {
 fn deducted(p: &Posting, chart: &Chart, tag: &ExpenseTax, before_tax: impl Fn(&&PostLine) -> bool) -> Decimal {
     let net = |l: &PostLine| l.debit - l.credit;
     if p.source == "disposal" {
-        let written_out = |l: &&PostLine| l.account != acct::BANK && chart.get(&l.account).kind == AccountType::Asset;
-        return -p.lines.iter().filter(written_out).map(net).sum::<Decimal>();
+        return -p.lines.iter().filter(|l| written_out(l, chart)).map(net).sum::<Decimal>();
     }
     // shortcut: goods still in stock, and a lease's payments, count when billed; follow the stock layers and the lease
     // schedule once related parties' goods are held over a year end in size.
@@ -4311,10 +4363,17 @@ fn deducted(p: &Posting, chart: &Chart, tag: &ExpenseTax, before_tax: impl Fn(&&
     p.lines.iter().filter(|l| before_tax(l) || elsewhere(l)).map(net).sum()
 }
 
+/// A line of a disposal that takes the asset's cost or depreciation out of the books.
+fn written_out(l: &PostLine, chart: &Chart) -> bool {
+    l.account != acct::BANK && chart.get(&l.account).kind == AccountType::Asset
+}
+
 /// Of each entry of a fixed asset (by its place in `postings`), what is the difference between the price and the market
 /// value: above it and below it (MD 134/2023 Art. 3(1); FTA guide CTGACS1, examples 9 and 10). Bought above market
 /// value, its depreciation and write-downs are no deduction until the net book value is down to the market value, and a
-/// sale leaves out what the book value still holds above it. Bought below it, only a sale counts the difference.
+/// sale leaves out what the book value still holds above it. Bought below it, only a sale counts the difference: whatever
+/// the book value is by then, the last one releases all that is left. A purchase from a Connected Person who is no Related
+/// Party is not here (`Gaps::limited`).
 fn asset_gaps(
     postings: &[Posting],
     chart: &Chart,
@@ -4335,21 +4394,27 @@ fn asset_gaps(
     let mut out = HashMap::new();
     for of_one in entries.chunk_by(|a, b| a.0 == b.0) {
         let id = &of_one[0].0;
+        if gaps.limited.contains(id) {
+            continue;
+        }
         let (Some(share), Some(tag)) = (gaps.cost.get(id), tags.get(id)) else { continue };
         let mut book = costs[id];
-        let (mut above, mut below, mut sold) = ((share.up + share.taxed) * book, share.down * book, (zero, zero));
+        let (mut above, mut below) = ((share.up + share.taxed) * book, share.down * book);
+        // What the sale released, while the asset is sold.
+        let mut sold: Option<(Decimal, Decimal)> = None;
         for (_, _, kind, i) in of_one {
             let of = deducted(&postings[*i], chart, tag, before_tax);
             let part = match kind {
                 0 | 1 if above > zero => (of.min(above), zero), // a write-down taken back returns its part
-                0 | 1 => (zero, zero),
-                _ if of < zero => (-sold.0, -sold.1), // the sale taken back by a credit note
-                _ if book > zero => (above * of / book, below * of / book),
-                _ => (zero, zero),
+                2 if book > zero => (above * of / book, below * of / book),
+                0..=2 => (zero, zero),
+                // The cash basis has no asset to write out: its cost went when it was paid.
+                _ if !postings[*i].lines.iter().any(|l| written_out(l, chart)) => (zero, zero),
+                _ => match sold.take() {
+                    Some((up, down)) => (-up, -down), // taken back by a credit note
+                    None => *sold.insert((above, below)),
+                },
             };
-            if *kind > 1 {
-                sold = part;
-            }
             (book, above, below) = (book - of, above - part.0, below - part.1);
             out.insert(*i, part);
         }
@@ -4358,15 +4423,23 @@ fn asset_gaps(
 }
 
 /// Of an entry's untagged `cost`, the Corporate Tax: set against the liability (2600), it is no more deductible on
-/// another expense account than on 8000 (CT Law Art. 33(6)). An entry with income or equity is balances brought over.
+/// another expense account than on 8000 (CT Law Art. 33(6)). What the entry has on 8xxx is the liability's first: profit
+/// before tax never held it. An entry with income or equity is balances brought over.
 fn untagged_corporate_tax(p: &Posting, chart: &Chart, cost: Decimal) -> Decimal {
     let balances = |l: &PostLine| matches!(chart.get(&l.account).kind, AccountType::Income | AccountType::Equity);
     if p.lines.iter().any(balances) {
         return Decimal::ZERO;
     }
+    let zero = Decimal::ZERO;
     let owed: Decimal =
         p.lines.iter().filter(|l| l.account == acct::CORPORATE_TAX_PAYABLE).map(|l| l.credit - l.debit).sum();
-    if cost > Decimal::ZERO { cost.min(owed.max(Decimal::ZERO)) } else { cost.max(owed.min(Decimal::ZERO)) }
+    let on_tax = |l: &&PostLine| pl_group(&chart.get(&l.account)) == Some("tax");
+    let booked: Decimal = p.lines.iter().filter(on_tax).map(|l| l.debit - l.credit).sum();
+    if cost > zero {
+        cost.min((owed - booked.max(zero)).max(zero))
+    } else {
+        cost.max((owed - booked.min(zero)).min(zero))
+    }
 }
 
 fn tax_summary(
@@ -4374,14 +4447,15 @@ fn tax_summary(
     chart: &Chart,
     tags: &HashMap<Uuid, ExpenseTax>,
     (gaps, asset_costs): (&Gaps, &HashMap<Uuid, Decimal>),
+    depreciation: &std::collections::BTreeSet<String>,
     keep: impl Fn(&Uuid) -> bool,
     from: Date,
     to: Date,
 ) -> TaxSummary {
     let mut out = TaxSummary { market: gaps.at_once, ..Default::default() };
-    // Per entry and tag: the cost left after the excess over market value, its private share and whether the user's own
-    // figure of the excess is about it.
-    let mut costs: Vec<(&str, Decimal, Decimal, bool)> = Vec::new();
+    // Per entry and tag: the cost left after the excess over market value, its private share, whether the user's own
+    // figure of the excess is about it, and the share of it that is depreciation.
+    let mut costs: Vec<(&str, Decimal, Decimal, bool, Decimal)> = Vec::new();
     // CT Law Arts. 20, 33. Only expenses included in profit before tax
     // can require an add-back, irrespective of the purchase's tag.
     let before_tax =
@@ -4417,14 +4491,17 @@ fn tax_summary(
             }
             continue;
         };
-        let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
+        // Per tag its cost, and the depreciation in it.
+        let mut by_tag: Vec<(&str, Decimal, Decimal)> = Vec::new();
         for l in p.lines.iter().filter(before_tax) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
                 tag.by_account.iter().find(|(a, _)| *a == l.account).map_or(tag.deductibility.as_str(), |x| &x.1)
             });
-            match by_tag.iter_mut().find(|(x, _)| *x == t) {
-                Some(x) => x.1 += l.debit - l.credit,
-                None => by_tag.push((t, l.debit - l.credit)),
+            let cost = l.debit - l.credit;
+            let worn = if depreciation.contains(&l.account) { cost } else { Decimal::ZERO };
+            match by_tag.iter_mut().find(|x| x.0 == t) {
+                Some(x) => (x.1, x.2) = (x.1 + cost, x.2 + worn),
+                None => by_tag.push((t, cost, worn)),
             }
         }
         let id = p.source_id.unwrap_or_default();
@@ -4441,7 +4518,7 @@ fn tax_summary(
             out.market.down += below;
             (*above, of)
         });
-        for (deductibility, cost) in by_tag.into_iter().filter(|(_, c)| !c.is_zero()) {
+        for (deductibility, cost, worn) in by_tag.into_iter().filter(|x| !x.1.is_zero()) {
             if tag.connected_person {
                 out.connected_persons += cost;
             }
@@ -4453,7 +4530,12 @@ fn tax_summary(
                 Some((_, of)) if of.is_zero() => cost,
                 Some((above, of)) => cost - cost * above / of,
             };
-            costs.push((deductibility, left, tag.private_percent, gaps.connected.contains(&id)));
+            let worn = worn / cost;
+            // What an earlier return taxed is not added back here: this period deducts it.
+            if gaps.cost.get(&id).is_some_and(|share| share.taxed.is_zero()) {
+                out.depreciation.1 += (cost - left) * worn;
+            }
+            costs.push((deductibility, left, tag.private_percent, gaps.connected.contains(&id), worn));
         }
     }
     // The user's own figure of the excess is taken off the Connected Persons' costs in proportion.
@@ -4463,12 +4545,16 @@ fn tax_summary(
     } else {
         Decimal::ZERO
     };
-    for (deductibility, left, private_percent, paid_to_connected) in costs {
+    for (deductibility, left, private_percent, paid_to_connected, worn) in costs {
         let cost = if paid_to_connected { left - left * typed } else { left };
         // The private share is added back whole; only the business share follows its category's rule.
         let private = round2(cost * private_percent / Decimal::ONE_HUNDRED);
         *out.by_deductibility.entry(deductibility.to_string()).or_default() += cost - private;
         out.private_use += private;
+        if !worn.is_zero() {
+            *out.depreciation.0.entry(deductibility.to_string()).or_default() += (cost - private) * worn;
+            out.depreciation.1 += (left - cost + private) * worn;
+        }
     }
     out
 }
@@ -4561,29 +4647,14 @@ impl Books {
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
     }
-    /// Expense accounts holding depreciation and amortisation: 7200, the right-of-use role (7210), the expense
-    /// account of each registered asset's class and the accounts of sub-type `depreciation` (EBITDA,
-    /// `corporate_tax::period_input`).
+    /// `depreciation_codes` of these books.
     pub fn depreciation_codes(&self) -> std::collections::BTreeSet<String> {
-        let mut out: std::collections::BTreeSet<String> =
-            self.src.assets.iter().map(|a| a.data.terms.accounts().2.to_string()).collect();
-        // The class of a capital bill lives on the purchase, even with a register overlay.
-        out.extend(
-            self.src
-                .expenses
-                .iter()
-                .filter(|e| e.data.capitalize)
-                .filter_map(|e| e.data.asset_class.as_ref())
-                .map(|c| c.expense_account.clone()),
-        );
-        out.insert(acct::DEPRECIATION.into());
-        out.extend(role_code(&self.src.custom, "7210"));
-        out.extend(self.chart.0.values().filter(|a| a.subtype == "depreciation").map(|a| a.code.clone()));
-        out
+        depreciation_codes(&self.src, &self.chart)
     }
     /// The tax tags of the expenses `keep` selects, from postings already derived.
     pub fn tax_summary(&self, postings: &[Posting], from: Date, to: Date, keep: impl Fn(&Uuid) -> bool) -> TaxSummary {
-        tax_summary(postings, &self.chart, &tags(&self.src), (&Gaps::default(), &HashMap::new()), keep, from, to)
+        let none = (&Gaps::default(), &HashMap::new());
+        tax_summary(postings, &self.chart, &tags(&self.src), none, &self.depreciation_codes(), keep, from, to)
     }
     pub fn invoices(&self) -> &[Stored] {
         &self.src.invoices
@@ -4714,6 +4785,25 @@ impl Books {
     }
 }
 
+/// Expense accounts holding depreciation and amortisation: 7200, the right-of-use role (7210), the expense account of each
+/// registered asset's class and the accounts of sub-type `depreciation` (EBITDA, `corporate_tax::period_input`).
+fn depreciation_codes(src: &Sources, chart: &Chart) -> std::collections::BTreeSet<String> {
+    let mut out: std::collections::BTreeSet<String> =
+        src.assets.iter().map(|a| a.data.terms.accounts().2.to_string()).collect();
+    // The class of a capital bill lives on the purchase, even with a register overlay.
+    out.extend(
+        src.expenses
+            .iter()
+            .filter(|e| e.data.capitalize)
+            .filter_map(|e| e.data.asset_class.as_ref())
+            .map(|c| c.expense_account.clone()),
+    );
+    out.insert(acct::DEPRECIATION.into());
+    out.extend(role_code(&src.custom, "7210"));
+    out.extend(chart.0.values().filter(|a| a.subtype == "depreciation").map(|a| a.code.clone()));
+    out
+}
+
 fn profit_and_loss_of(
     src: &Sources,
     chart: &Chart,
@@ -4755,7 +4845,8 @@ fn profit_and_loss_with(
         .sum();
     let assets = if gaps.cost.is_empty() { Vec::new() } else { register(src) };
     let costs = assets.iter().filter(|a| gaps.cost.contains_key(&a.id)).map(|a| (a.id, a.cost)).collect();
-    pl.tax = tax_summary(&postings, chart, &tags(src), (gaps, &costs), |_| true, from, to);
+    let codes = depreciation_codes(src, chart);
+    pl.tax = tax_summary(&postings, chart, &tags(src), (gaps, &costs), &codes, |_| true, from, to);
     pl
 }
 
@@ -7408,8 +7499,8 @@ mod tests {
         assert_eq!(at(&ps, Some("2027-01-01"), "2027-01-31"), ["-40000", "50000", "2500", "0", "-12500"].map(d));
         // The bill's Corporate Tax tag is on its whole cost, the advance's comes back under its own.
         let tax = |ps: &[Posting]| {
-            let none = (&Gaps::default(), &HashMap::new());
-            tax_summary(ps, &chart0(), &tags(&src), none, |_| true, day("2026-12-01"), day("2027-12-31"))
+            let (none, codes) = ((&Gaps::default(), &HashMap::new()), Default::default());
+            tax_summary(ps, &chart0(), &tags(&src), none, &codes, |_| true, day("2026-12-01"), day("2027-12-31"))
                 .by_deductibility
         };
         assert_eq!((tax(&ps)["fine_penalty"], tax(&ps)["normal"]), (d("50000"), Decimal::ZERO));
@@ -7518,6 +7609,112 @@ mod tests {
                 assert_eq!((of("profit_before_tax"), of("non_cash")), (d("-30000"), d("30000")));
             }
         }
+    }
+
+    /// IAS 7.16(a): 40,000 paid ahead for a machine of 105,000 is investing once applied to its bill, with the 65,000 paid
+    /// then. Applied in the next year, that year shows the move and December stays operating; applied before the rules'
+    /// date it stays there. For an ordinary cost it is operating throughout.
+    #[test]
+    fn an_advance_for_an_asset_is_investing_once_applied() {
+        let books = |applied: &str, capital: bool, rules: Option<&str>| {
+            let mut advance = expense("2026-12-01", "40000", "supplier_advance", |e| {
+                (e.vat_amount, e.treatment) = (d("0"), "out_of_scope".into());
+            });
+            let mut bill = expense(applied, "100000", "office", |e| {
+                (e.capitalize, e.useful_life_months) = (capital, capital.then_some(60));
+                e.due_date = Some(applied.into());
+            });
+            apply_bill(&mut bill, &mut advance, applied, "40000");
+            bill.data.payments.as_mut().unwrap().push(payment(applied, "65000"));
+            let mut src = sources_of(vec![], vec![advance, bill]);
+            src.rules.credited = rules.map(day);
+            src
+        };
+        for (applied, capital, rules, year, invested, operating, moved) in [
+            ("2026-12-20", true, None, "2026", "-105000", "0", "0"),
+            ("2027-01-10", true, None, "2026", "0", "-40000", "-40000"),
+            ("2027-01-10", true, None, "2027", "-105000", "40000", "40000"),
+            ("2027-01-10", true, Some("2027-02-01"), "2027", "-65000", "0", "0"),
+            ("2026-12-20", false, None, "2026", "0", "-105000", "0"),
+        ] {
+            let (from, to) = (format!("{year}-01-01"), format!("{year}-12-31"));
+            let of = shown(books(applied, capital, rules), "cash_flow", Basis::Accrual, &from, &to);
+            let got = (of("purchases"), of("operating_activities"), of("1450"));
+            assert_eq!(got, (d(invested), d(operating), d(moved)), "{applied} {year} {rules:?}");
+            assert_eq!(of("net_change"), d(invested) + d(operating), "{applied} {year}");
+        }
+    }
+
+    /// IAS 21.23(a): EUR 1,000 of goods received on 20 December at 4.00 and billed on 5 January at 4.12. A run on 31 December
+    /// at 4.10 owes 4,100 and loses 100; on 31 January nothing of the receipt is left to restate, only the bill. With 400 of
+    /// it billed on 28 December, 600 is owed: 60. A run saved without the rule leaves goods received alone.
+    #[test]
+    fn goods_received_and_not_billed_are_revalued() {
+        let id = Uuid::now_v7();
+        let stock =
+            |date: &str, lines: Vec<PostLine>| (None, entry(day(date), "stock", id, "PO-1", "Stock received", lines));
+        let received = PostLine {
+            transfer: Some(Fcy { currency: "EUR".into(), amount: d("1000") }),
+            ..PostLine::credit(acct::PAYABLES, d("4000"))
+        };
+        let received = stock("2026-12-20", vec![PostLine::debit(acct::INVENTORY, d("4000")), received]);
+        let billed = |date: &str, share: &str, rate: &str| {
+            let at = |rate: &str| d(share) * d(rate);
+            let exchange = at(rate) - at("4.00");
+            [
+                stock(date, vec![signed(acct::FX_DIFFERENCES, exchange), signed(acct::PAYABLES, -exchange)]),
+                stock(date, vec![signed(acct::PAYABLES, at(rate)), signed(acct::COST_OF_SALES, -at(rate))]),
+            ]
+        };
+        let run = |date: &str, receipts: bool| {
+            let mut run = run_at(date, "4.10");
+            run.data.rates = [("EUR".to_string(), d("4.10"))].into();
+            run.data.receipts = receipts;
+            run
+        };
+        for (bills, date, receipts, owed) in [
+            (vec![billed("2027-01-05", "1000", "4.12")], "2026-12-31", true, "-100.00"),
+            (vec![billed("2027-01-05", "1000", "4.12")], "2026-12-31", false, "0"),
+            (vec![billed("2027-01-05", "1000", "4.12")], "2027-01-31", true, "0"),
+            (
+                vec![billed("2026-12-28", "400", "4.05"), billed("2027-01-05", "600", "4.12")],
+                "2026-12-31",
+                true,
+                "-60.00",
+            ),
+        ] {
+            let mut src = sources_of(vec![], vec![]);
+            src.module = [received.clone()].into_iter().chain(bills.into_iter().flatten()).collect();
+            src.runs = vec![run(date, receipts)];
+            let ps = derive(&src, Basis::Accrual);
+            all_balanced(&ps);
+            let got = (revalued(&ps, acct::PAYABLES), revalued(&ps, acct::FX_UNREALISED));
+            assert_eq!(got, (d(owed), -d(owed)), "{date} {receipts}");
+        }
+    }
+
+    /// The day the books first hold a document's income or cost: a service of December billed in January is one of December,
+    /// one of the next year billed ahead begins later than its bill, and money paid ahead counts on the cash basis only.
+    #[test]
+    fn a_document_counts_from_the_day_the_books_recognise_it() {
+        let cost = |date: &str, months: Option<(&str, &str)>, paid: Option<&str>| {
+            expense(date, "1000", "office", |e| {
+                (e.service_start, e.service_end) = months.map(|(a, b)| (a.to_string(), b.to_string())).unzip();
+                e.paid_at = paid.map(Into::into);
+            })
+        };
+        let december = Some(("2026-12-01", "2026-12-31"));
+        let from = |e: &StoredExpense| purchase_from(e).unwrap();
+        assert_eq!(from(&cost("2027-01-05", december, None)), (day("2026-12-31"), day("2026-12-31")));
+        assert_eq!(from(&cost("2027-01-05", None, Some("2026-12-20"))), (day("2027-01-05"), day("2026-12-20")));
+        let ahead = Some(("2027-01-01", "2027-12-31"));
+        assert_eq!(from(&cost("2026-12-20", ahead, None)).0, day("2026-12-20"));
+        let sale = |date: &str, months, paid: &[(&str, &str)]| {
+            sale_from(&invoice("invoice", date, "1000", months, paid)).unwrap()
+        };
+        assert_eq!(sale("2027-01-05", december, &[]), (day("2026-12-31"), day("2026-12-31")));
+        assert_eq!(sale("2027-01-05", None, &[("2026-12-20", "1050")]), (day("2027-01-05"), day("2026-12-20")));
+        assert_eq!(sale("2026-12-15", ahead, &[]), (day("2027-01-31"), day("2027-01-31")));
     }
 
     /// IAS 7.20(a): a year of support billed ahead, 36,500 and 1,825 VAT from 1 February, paid in February. 31 days of
@@ -7987,12 +8184,22 @@ mod tests {
     /// An asset bought for AED 1,000,000, depreciated over ten years (8,333.33 a month), with a market value of
     /// `share` less or more, what happened to it, and what the return adds and takes off in a period.
     fn asset_market(share: Gap, data: AssetData) -> impl Fn(&str, &str, Basis) -> (Decimal, Decimal, Decimal) {
+        asset_bought(share, false, data)
+    }
+
+    /// The same, `limited`: from a Connected Person who is no Related Party.
+    fn asset_bought(
+        share: Gap,
+        limited: bool,
+        data: AssetData,
+    ) -> impl Fn(&str, &str, Basis) -> (Decimal, Decimal, Decimal) {
         let e = expense("2026-01-01", "1000000", "other", |x| {
             x.vat_amount = Decimal::ZERO;
             x.capitalize = true;
             x.useful_life_months = Some(120);
         });
-        let gaps = Gaps { cost: HashMap::from([(e.id, share)]), ..Default::default() };
+        let limited = limited.then_some(e.id).into_iter().collect();
+        let gaps = Gaps { cost: HashMap::from([(e.id, share)]), limited, ..Default::default() };
         let asset = StoredAsset { id: Uuid::now_v7(), expense_id: Some(e.id), data };
         let src = Sources { assets: vec![asset], ..sources_of(vec![], vec![e]) };
         move |from, to, basis| {
@@ -8058,6 +8265,84 @@ mod tests {
         let zero = d("0.00");
         assert_eq!(of("2026-01-01", "2026-05-31", Basis::Accrual), (zero, zero, d("41666.65")));
         assert_eq!(of("2026-06-01", "2026-06-30", Basis::Accrual), (zero, d("250000.00"), d("8333.33")));
+        // Fully depreciated in ten years and sold in the eleventh, nothing is left to write out: the 250,000 still counts,
+        // comes back when a credit note takes the sale back, and counts again with the next sale.
+        let below = || Gap { down: d("0.25"), ..Default::default() };
+        let sale = AssetSale {
+            invoice_id: Uuid::now_v7(),
+            date: "2036-06-30".into(),
+            proceeds: d("400000"),
+            credited: d("400000"),
+            debited: None,
+            returned: Some("2036-07-31".into()),
+            disposal: None,
+        };
+        let sold = AssetData {
+            disposed: Some("2036-08-31".into()),
+            proceeds: Some(d("400000")),
+            sale: Some(sale),
+            ..Default::default()
+        };
+        let of = asset_market(below(), sold);
+        assert_eq!(of("2026-01-01", "2036-05-31", Basis::Accrual), (zero, zero, d("1000000.00")));
+        assert_eq!(of("2036-06-01", "2036-06-30", Basis::Accrual).1, d("250000.00"));
+        assert_eq!(of("2036-07-01", "2036-07-31", Basis::Accrual).1, d("-250000.00"));
+        assert_eq!(of("2036-08-01", "2036-08-31", Basis::Accrual).1, d("250000.00"));
+        // Cash books took it off with the payment, once.
+        let of = asset_market(below(), AssetData { disposed: Some("2036-08-31".into()), ..Default::default() });
+        assert_eq!(of("2036-01-01", "2036-12-31", Basis::Cash).1, zero);
+    }
+
+    /// Worth 600,000 and bought from a director who is no Related Party: Art. 36(1) allows 60% of every deduction from the
+    /// first month on, 59,999.98 of a year's 99,999.96. Sold on 30 June for 900,000, 950,000.02 is written out: with June's
+    /// depreciation 958,333.35 x 40% = 383,333.34 is added back, so the gain is 900,000 - 570,000.01.
+    #[test]
+    fn a_connected_persons_asset_loses_the_same_share_of_each_deduction() {
+        let above = || Gap { up: d("0.4"), ..Default::default() };
+        let of = asset_bought(above(), true, AssetData::default());
+        let (zero, year) = (d("0.00"), (d("39999.98"), d("0.00"), d("59999.98")));
+        assert_eq!(of("2026-01-01", "2026-12-31", Basis::Accrual), year);
+        assert_eq!(of("2034-01-01", "2034-12-31", Basis::Accrual), year);
+        assert_eq!(of("2026-01-01", "2035-12-31", Basis::Accrual), (d("400000.00"), zero, d("600000.00")));
+        let sold = AssetData { disposed: Some("2026-06-30".into()), proceeds: Some(d("900000")), ..Default::default() };
+        let of = asset_bought(above(), true, sold);
+        assert_eq!(of("2026-06-01", "2026-06-30", Basis::Accrual), (d("383333.34"), zero, d("5000.00")));
+        assert_eq!(of("2026-01-01", "2026-12-31", Basis::Accrual).0, d("400000.00"));
+    }
+
+    /// MD 126/2023 Art. 9(1)(b): EBITDA adds back the depreciation taxable income deducts. Of a year's 99,999.96: nothing
+    /// of a Related Party's asset still above its market value, 60% of a Connected Person's, half with private use (each
+    /// month's 4,166.665 rounds up) or as client entertainment, nothing of a fine; all when nothing is added back.
+    #[test]
+    fn ebitda_counts_the_depreciation_that_is_deducted() {
+        let above = || Gap { up: d("0.4"), ..Default::default() };
+        for (share, limited, private, tag, deducted) in [
+            (above(), false, "0", "normal", "0.00"),
+            (above(), true, "0", "normal", "59999.98"),
+            (above(), true, "0", "client_entertainment", "29999.99"),
+            (Gap { taxed: d("0.4"), ..Default::default() }, false, "0", "normal", "99999.96"),
+            (Gap::default(), false, "50", "normal", "49999.92"),
+            (Gap::default(), false, "0", "client_entertainment", "49999.98"),
+            (Gap::default(), false, "0", "fine_penalty", "0.00"),
+            (Gap::default(), false, "0", "normal", "99999.96"),
+        ] {
+            let e = expense("2026-01-01", "1000000", "other", |x| {
+                (x.vat_amount, x.capitalize, x.useful_life_months) = (Decimal::ZERO, true, Some(120));
+                (x.private_percent, x.deductibility) = (d(private), Some(tag.into()));
+            });
+            let gaps = Gaps {
+                cost: HashMap::from([(e.id, share)]),
+                limited: limited.then_some(e.id).into_iter().collect(),
+                ..Default::default()
+            };
+            let src = sources_of(vec![], vec![e]);
+            let (from, to) = (day("2026-01-01"), day("2026-12-31"));
+            let pl = profit_and_loss_with(&src, &chart0(), from, to, Basis::Accrual, None, &gaps);
+            let booked = pl.lines.iter().find(|l| l.code == acct::DEPRECIATION).unwrap().amount;
+            assert_eq!(booked, d("99999.96"));
+            let got = crate::corporate_tax::deducted_depreciation(booked, &pl.tax);
+            assert_eq!(got, d(deducted), "{share:?} {private}% {tag}");
+        }
     }
 
     /// A lease's payments are booked to its liability: the excess of a payment counts with it.
@@ -8123,6 +8408,16 @@ mod tests {
         let opening =
             vec![debit(fees, d("50000")), credit(owed, d("18000")), credit(acct::RETAINED_EARNINGS, d("32000"))];
         assert_eq!(of(opening), Decimal::ZERO);
+        // Fees paid beside the year's tax on 8000 stay a cost; of 18,000 owed with 10,000 on 8000, 8,000 sits on the fees.
+        let tax = acct::CORPORATE_TAX;
+        let beside =
+            vec![debit(tax, d("18000")), credit(owed, d("18000")), debit(fees, d("1000")), credit(bank, d("1000"))];
+        assert_eq!(of(beside), Decimal::ZERO);
+        let shared = vec![debit(tax, d("10000")), debit(fees, d("8000")), credit(owed, d("18000"))];
+        assert_eq!(of(shared), d("8000"));
+        let refund =
+            vec![debit(owed, d("9000")), credit(tax, d("9000")), debit(bank, d("500")), credit(fees, d("500"))];
+        assert_eq!(of(refund), Decimal::ZERO);
     }
 
     /// A normal cost of AED 1,000 and a regulatory fine of AED 2,000 on one account (7900): the fine stays a fine (CT

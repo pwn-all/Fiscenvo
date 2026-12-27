@@ -619,6 +619,7 @@ mod tests {
             kind: "services".into(),
             income: true,
             amount: d("50000"),
+            capital: false,
             by: "default",
         }];
         let values = BTreeMap::from([(
