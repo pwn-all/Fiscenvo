@@ -309,6 +309,8 @@ fn profile_of<'a>(profiles: &'a [suppliers::Profile], e: &StoredExpense) -> Opti
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
     pub expense_id: Uuid,
     pub supplier_id: Option<Uuid>,
     pub supplier_name: String,
@@ -333,6 +335,8 @@ pub struct Item {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct BatchData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debtor_city: Option<String>,
     pub execution_date: String,
     pub currency: String,
     pub items: Vec<Item>,
@@ -614,9 +618,22 @@ fn batch_changed() -> AppError {
 
 /// Bills of one supplier account travel as one transfer, in the order they were added.
 pub fn transfers(items: &[Item]) -> Vec<Transfer<'_>> {
+    group_items(items, false)
+}
+
+// A frozen transfer can name several suppliers using the same collection account.
+// Keep its bank identity for settlement, but disclose only each supplier's share.
+pub(crate) fn remittances(items: &[Item]) -> Vec<Transfer<'_>> {
+    group_items(items, true)
+}
+
+fn group_items(items: &[Item], separate: bool) -> Vec<Transfer<'_>> {
     let mut out: Vec<Transfer> = Vec::new();
     for i in items {
-        match out.iter_mut().find(|t| t.first().end_to_end == i.end_to_end) {
+        match out
+            .iter_mut()
+            .find(|t| t.first().end_to_end == i.end_to_end && (!separate || t.first().supplier_id == i.supplier_id))
+        {
             Some(t) => {
                 t.amount += i.amount;
                 t.items.push(i);
@@ -654,6 +671,16 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Batch> {
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
+}
+
+pub(crate) async fn sent_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Batch>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM payment_batches WHERE company_id = $1 AND status = 'sent' ORDER BY created_at"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
 pub async fn load_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Batch>> {
@@ -989,6 +1016,12 @@ fn text(s: &str, max: usize) -> String {
     crate::pint_ae::esc(&one.chars().take(max).collect::<String>())
 }
 
+fn postal(city: Option<&str>, country: &str) -> String {
+    let town =
+        city.filter(|s| !s.trim().is_empty()).map(|s| format!("<TwnNm>{}</TwnNm>", text(s, 35))).unwrap_or_default();
+    format!("<PstlAdr>{town}<Ctry>{}</Ctry></PstlAdr>", crate::pint_ae::esc(country))
+}
+
 fn agent(bic: Option<&str>) -> String {
     match bic {
         Some(b) => format!("<FinInstnId><BIC>{}</BIC></FinInstnId>", crate::pint_ae::esc(b)),
@@ -1026,7 +1059,7 @@ pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor,
     x += &format!("<PmtInf><PmtInfId>{}</PmtInfId><PmtMtd>TRF</PmtMtd><BtchBookg>true</BtchBookg>", text(number, 35));
     x += &format!("<NbOfTxs>{count}</NbOfTxs><CtrlSum>{sum:.2}</CtrlSum>");
     x += &format!("<ReqdExctnDt>{}</ReqdExctnDt>", esc(&b.execution_date));
-    x += &format!("<Dbtr><Nm>{}</Nm><PstlAdr><Ctry>AE</Ctry></PstlAdr></Dbtr>", text(company, 140));
+    x += &format!("<Dbtr><Nm>{}</Nm>{}</Dbtr>", text(company, 140), postal(b.debtor_city.as_deref(), "AE"));
     x += &format!("<DbtrAcct><Id><IBAN>{}</IBAN></Id><Ccy>{ccy}</Ccy></DbtrAcct>", esc(&d.iban));
     x += &format!("<DbtrAgt>{}</DbtrAgt><ChrgBr>SHAR</ChrgBr>", agent(d.bic.as_deref()));
     for t in &ts {
@@ -1036,11 +1069,7 @@ pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor,
         if let Some(bic) = &i.bic {
             x += &format!("<CdtrAgt>{}</CdtrAgt>", agent(Some(bic)));
         }
-        x += &format!(
-            "<Cdtr><Nm>{}</Nm><PstlAdr><Ctry>{}</Ctry></PstlAdr></Cdtr>",
-            text(&i.supplier_name, 140),
-            esc(&i.country)
-        );
+        x += &format!("<Cdtr><Nm>{}</Nm>{}</Cdtr>", text(&i.supplier_name, 140), postal(i.city.as_deref(), &i.country));
         x += &format!("<CdtrAcct><Id><IBAN>{}</IBAN></Id></CdtrAcct>", esc(&i.iban));
         x += &format!("<RmtInf><Ustrd>{}</Ustrd></RmtInf></CdtTrfTxInf>", text(&t.remittance(), 140));
     }
@@ -1363,12 +1392,13 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         booked_aed += round2(b.amount * b.e.data.fx());
         let next = transfer_of.len() + 1;
         // A cheque per supplier; a transfer per supplier account.
-        let key = if by_cheque { p.id.to_string() } else { iban.clone() };
+        let key = format!("{}:{iban}", p.id);
         let t = *transfer_of.entry(key).or_insert(next);
         items.push(Item {
             expense_id: *id,
             supplier_id: Some(p.id),
             supplier_name: p.data.name.clone(),
+            city: p.data.address.as_ref().map(|a| a.city.clone()).filter(|s| !s.trim().is_empty()),
             supplier_trn: p.data.trn.clone(),
             country: p.data.country.clone(),
             iban,
@@ -1412,6 +1442,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     }
     let threshold = rules.approval_threshold_aed;
     let mut data = BatchData {
+        debtor_city: Some(ctx.profile(&st.db).await?.address.city.clone()).filter(|s| !s.trim().is_empty()),
         execution_date: execution,
         currency: a.currency.clone(),
         items,
@@ -1606,6 +1637,15 @@ async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> 
 }
 
 async fn check_items(st: &AppState, ctx: &CompanyCtx, b: &Batch, items: &[&Item]) -> AppResult<()> {
+    if b.data.method.is_empty()
+        && b.data.bank.is_none()
+        && transfers(&b.data.items).iter().any(|t| t.items.iter().any(|i| i.supplier_id != t.first().supplier_id))
+    {
+        return Err(AppError::conflict(
+            "batch_changed",
+            "Separate suppliers sharing a bank account by recreating this batch",
+        ));
+    }
     let ids: Vec<Uuid> = items.iter().map(|i| i.expense_id).collect();
     let rows: HashMap<Uuid, StoredExpense> =
         expenses::load_ids(st, ctx, &ids).await?.into_iter().map(|e| (e.id, e)).collect();
@@ -1879,7 +1919,7 @@ async fn email(
     let company = seller.display_name().to_string();
     let (mut sent, mut skipped, mut failed) = (0, 0, 0);
     // A transfer its credit notes cover sends no money.
-    for t in transfers(&b.data.items).into_iter().filter(|t| !t.amount.is_zero()) {
+    for t in remittances(&b.data.items).into_iter().filter(|t| !t.amount.is_zero()) {
         let Some(to) = t.first().email.clone() else {
             skipped += 1;
             continue;
@@ -2681,9 +2721,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shared_collection_advice() {
+        let mut b = batch();
+        for (i, item) in b.items.iter_mut().enumerate() {
+            item.supplier_id = Some(Uuid::from_u128(if i == 1 { 2 } else { 1 }));
+            item.end_to_end = "PAY-1".into();
+        }
+        let advice = remittances(&b.items);
+        assert_eq!(advice.len(), 2);
+        assert_eq!(advice[0].amount.to_string(), "1149.50");
+        assert_eq!(advice[1].amount.to_string(), "210.50");
+        assert_eq!(transfers(&b.items).len(), 1);
+    }
+
+    #[test]
     fn pain001_has_the_iso_structure_and_sums() {
         let created = OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
-        let x = pain001("PAY-00001", created, "Falcon Trading LLC", &debtor(), &batch());
+        let mut data = batch();
+        data.debtor_city = Some("Dubai".into());
+        data.items[0].city = Some("Al Ain & City".into());
+        let x = pain001("PAY-00001", created, "Falcon Trading LLC", &debtor(), &data);
+        assert!(x.contains("<TwnNm>Dubai</TwnNm><Ctry>AE</Ctry></PstlAdr></Dbtr>"));
+        assert!(x.contains("<TwnNm>Al Ain &amp; City</TwnNm><Ctry>AE</Ctry></PstlAdr></Cdtr>"));
+        assert!(x.contains("<PstlAdr><Ctry>AE</Ctry></PstlAdr></Cdtr>"));
         let doc = roxmltree::Document::parse(&x).expect("well-formed XML");
         let root = doc.root_element();
         assert_eq!(root.tag_name().namespace(), Some("urn:iso:std:iso:20022:tech:xsd:pain.001.001.03"));

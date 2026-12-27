@@ -1195,11 +1195,13 @@ async fn bank_notifications_between_statements() {
     same["line"]["id"] = json!("s6");
     fake.lock().unwrap().queue = vec![same];
     automation(&mut acct).await;
-    fake.lock().unwrap().lines = vec![booked("s6", day, "-6.00", "R6")];
+    fake.lock().unwrap().lines = vec![booked("s6", "2026-12-15", "-6.25", "R6")];
     acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
     acct.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
     let got = lines(&mut ceo).await;
-    let six: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-6.00").collect();
+    let six: Vec<&Value> = got.iter().filter(|l| l["amount"] == "-6.25").collect();
+    assert_eq!(six[0]["date"], "2026-12-15");
+    assert!(!got.iter().any(|l| l["amount"] == "-6.00"));
     assert_eq!(
         (six.len(), six[0]["provisional"].as_bool(), six[0]["description"].as_str()),
         (1, Some(false), Some("Statement s6")),

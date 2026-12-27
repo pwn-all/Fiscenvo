@@ -2193,6 +2193,7 @@ mod writers {
             ("AE070331234567890123456".into(), Some("EBILAEAD".into()), "AE".into())
         };
         Item {
+            city: Some(t(45)),
             expense_id: uuid::Uuid::nil(),
             supplier_id: None,
             supplier_name: t(300),

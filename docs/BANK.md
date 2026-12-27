@@ -9,9 +9,9 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 | Format | Notes |
 | ------ | ----- |
 | CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or directional debit and/or credit columns (each column has one role), balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names such as `01-OCT-2026`, ISO dates with or without a time, `1.234,56`, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. A Unicode minus or `-100 DR` denotes a debit. Contradictory signs such as `-100 CR` flag a row error. Preview settings are remembered per account only for identical column headers in the same order. A changed layout or an older mapping without a header fingerprint triggers fresh detection. Map unrecognised columns manually. |
-| MT940 | `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
+| MT940 | Separate files per account and currency. `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
 | CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit (a reversal, `RvslInd`, keeps the direction `CdtDbtInd` gives: a returned payment is money in), end-to-end reference, remittance text, counterparty; running balance from `OPBD`. Statements in one file must name the same account and currency. An aggregate entry stays one movement (`aggregate: true`) with the bank entry reference and transaction details for manual allocation. Rules and automatic matching skip it. |
-| OFX | OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
+| OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
 | QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
 
 Changing any CSV option clears the parsed rows. Choose **Update preview** and check the amounts before importing.
@@ -120,7 +120,7 @@ Every line has a **Files** panel (link kind `bank_transaction`): the bank's advi
 Suggestions are ranked by amount (exact, part payment or within 1%), invoice or document number in
 the bank text, customer or supplier name, the customer's virtual account named in the bank text
 ([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)), and date (expenses within 5 days). Automation matches an invoice by
-itself when the line is its exact amount and names its number, or its customer's virtual account. Confidence is high,
+itself when the line is its exact amount and names its complete number, or its customer's virtual account. Confidence is high,
 medium or low. "Accept clear matches" accepts every line whose best suggestion is high and at least 20
 points ahead of the next one. Both checks consider all candidates, including those outside the five
 shown, except a variable-rate loan's instalment (`interest_required`), which is matched only with the interest of the
@@ -323,8 +323,7 @@ guarantee pays.
 - **Never before its date.** A cheque is not presented before the date written on it (Federal Decree-Law 50/2022
   Art. 648): depositing, clearing, bouncing or a part payment before it is refused (`422 date: before_cheque_date`), and
   bank suggestions never offer it before then. Clearing or returning a cheque cannot predate the payment it
-  settles or reverses. This includes later allocations, partial payments and re-presentations (`before_allocation`). Received six months after its date it is refused as stale (Art. 649:
-  presentment within six months; `422 cheque_date: stale`); one held that long is flagged stale.
+  settles or reverses. This includes later allocations, partial payments and re-presentations (`before_allocation`). The register warns after six months (Art. 649). The drawee may still pay (Art. 651(1)), so late receipts and actual clearings can be recorded.
 - **Clearing.** A bank line of exactly what the cheque holds, the right way (money in for a received cheque, out for an
   issued one), on or after its date, clears it: link `{ kind: "cheque", id }`. Suggestions rank the cheque number in the
   bank's text (a deposit slip or a cheque debit carries it), the party's name and the date; on import, a deposit with
@@ -340,14 +339,17 @@ guarantee pays.
   both ways (`replaces`, `replaced_by`). A cheque a bank line cleared is paid: it no longer bounces; one only marked
   cleared by hand still can (the bounce takes the marking back, from the day it was made).
 - **Partly paid.** When the account holds less, the bank may pay what it holds (Art. 648(2)): `partial { amount }`
-  returns the rest to the documents and keeps the paid part waiting for its bank line.
+  returns the rest to the documents and keeps the paid part waiting for its bank line. After clearing, record
+  another collection up to the residual face amount. Each collection keeps its own date, payments and clearing.
+  Undo newest first. Reset its bank line, then use **Undo latest collection** to withdraw the additional receipt
+  in an open period and restore the preceding clearing.
 - **Bank charges** for a returned cheque come through their own statement line, categorised to 7100 Bank charges like
   any bank fee (with their VAT, when the bank's tax invoice shows it); the register does not book them twice.
 - **Reminders.** The bell counts cheques received whose date is within a week (to deposit), cheques issued due within
   a week (keep the account funded), stale and bounced ones. Owners and admins get a weekly count-only email while
   cheques reach their date within 7 days. Automation rules have the object `cheque` with the events `maturing` (`days`
   before its date, at most 90) and `bounced`; webhooks have `cheque.bounced`.
-- **Report.** The register's summary per direction: held or outstanding in total and per bank, by month (the maturity
+- **Report.** The register's summary per direction and currency (`currencies`): held or outstanding in total and per bank, by month (the maturity
   calendar), what is due already, within a week, a month or later, and how many are stale or bounced.
 
 ### Ledger of cheques
@@ -475,7 +477,7 @@ so it cannot run on its own):
    lines containing this text the same way" in the reconcile panel creates one. Rules are edited (`PUT /rules/:id`,
    history kept) and **tried** on the lines of the last 90 days before saving (`POST /rules/test`: how many fit and what
    each would post; nothing is written). Rules saved before conditions existed keep working as saved.
-2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
+2. **Invoice payments**: a line paid in full whose text contains exactly one complete open invoice number (internal punctuation and spaces are optional) is
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
 
@@ -516,7 +518,10 @@ a revaluation restates the lines matched or categorised and the opening balance 
 [FX-RATES.md](FX-RATES.md#revaluation)). A transfer
 between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
-so each account shows what really left and arrived.
+so each account shows what really left and arrived. Within five days reciprocal categorisations
+pair once, at equal amounts for the same currency or within 1% in AED for different currencies.
+Both dates must be open. For a wider spread review the signed AED gain or loss in Suggestions and
+match the specific counterpart with a transfer link. Reset breaks the saved pairing.
 
 Each bank account has its own ledger code (1010, 1011, …, skipping codes of custom ledger accounts;
 allocated one creation at a time). The codes are part of the chart: manual journals (e.g. an opening
@@ -561,7 +566,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }`. Send the reviewed currency on both requests. A currency change invalidates the import (`409 account_changed`). Saving the mapping and lines is atomic. |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
-| GET | `/transactions?account_id&status&limit` | – | `{ total, items }`; `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
+| GET | `/transactions?account_id&status&q&line&limit&offset` | – | `{ total, items }`, newest first. Search text, counterparty, reference and amount before paging (zero-based offset, default limit 1,000, maximum 5,000). `line` looks up one UUID including archived accounts. `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
@@ -591,11 +596,11 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
-| GET | `/api/companies/:cid/cheques?direction&status` | – | `{ items: Cheque[], summary: { received, issued } }` (the member's areas: received with sales, issued with purchases) |
+| GET | `/api/companies/:cid/cheques?direction&status` | – | `{ items: Cheque[], summary: { received, issued } }`. Each side gives counts and `currencies[]` with amount, buckets, by_bank and by_month. Only single-currency lists have an overall monetary total. (the member's areas: received with sales, issued with purchases) |
 | POST | `/cheques` | `{ direction, number?, bank?, party?, contact_id?, amount, currency?, date?, cheque_date, security?, memo?, links?: [{ id, amount? }], account_id? (issued), book_id?, payee_only? }` | `201` `Cheque` |
 | POST | `/cheques/schedule` | the same with `count` (2–60) and `every_months` (1–12), one link at most | `201` `Cheque[]` |
 | GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
-| POST | `/cheques/:id/{deposit,clear,bounce,partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
+| POST | `/cheques/:id/{deposit,clear,bounce,partial,undo_partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
 | POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id? }` | `201` the new `Cheque` |
 | POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
 | GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book, `409 cheque_book_overlap` |

@@ -1029,11 +1029,12 @@ note's, quote's and order's total in English and Arabic below its totals ("… D
    **Mark as cleared**.
 5. If it bounces (also after you marked it cleared by hand), choose **Bounced** with the bank's reason: the invoice is
    owed again from that day, the cheque keeps its history, and **Replace** records the new cheque. If the bank paid
-   only part (the account held less), choose **Partly paid**.
+   only part, choose **Record collection**. After it clears, open the cheque in **All** and record further collections up to the unpaid amount.
+   To correct an additional collection, reset its bank line and choose **Undo latest collection**. Work backwards.
 
 The bell reminds you of cheques to deposit or to fund within a week, stale cheques (more than six months after their
-date: they can no longer be presented) and bounced ones. The summary shows what is held per bank and what falls due by
-month.
+date) and bounced ones. Confirm late receipts when prompted. The bank may still honour them.
+The summary separates bank balances and monthly maturities by cheque currency.
 
 **Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Use a separate range for each book on that bank account. Print a **calibration page** on
 plain paper, hold it against a leaf and move each field by the millimetres it is off. An issued cheque recorded from
@@ -1674,8 +1675,8 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
    ticked; a bill refused there shows its reason on the bills step. If a bill or credit note changes before you
    create the batch, nothing is made and the review shows the new figures. Leave "bills due by" empty to see every
    bill.
-5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
-   it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
+5. Download the **ISO 20022 pain.001** file (company and supplier towns included where known) or the **CSV** (columns as set in Payment rules; each download is kept as
+   it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". Shared IBANs have separate transfers and advice per supplier. **Email remittance advice**
    tells each supplier what you paid.
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
    line: each bill becomes paid, and each credit note settled, on that date from that account.
@@ -1757,6 +1758,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- Search all pages of the selected account and status by reference, amount, description or counterparty.
+  Import OFX and MT940 separately for each account and currency. OFX uses the transaction ID to detect repeats.
 - After changing a CSV column, date format or decimal separator, choose **Update preview** and check the amounts.
   The app reuses your mapping only for the same headers in the same order. Map each column to one role.
   A debit column alone is sufficient for withdrawals. Correct rows with conflicting signs in the source file.
@@ -1780,6 +1783,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Rules** test the text, reference, counterparty or amount (e.g. between 99 and 101 and containing "DEWA"), for some
   accounts only, with a priority; they post, split (by percent, amount or the rest) or make a purchase. **Try on the
   last 90 days** shows what a rule would do before you save it.
+- For transfers, categorise the first line to the other account. Match the reciprocal line within five days.
+  For different currencies review the AED exchange difference in Suggestions before accepting a wide spread.
+  Both dates must be open.
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
   receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
@@ -1792,7 +1798,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
-  takes the statement's text and balance and keeps your reconciliation; nothing is added twice. A line the statement
+  takes the final amount and date while unmatched. Reset and sync again if the bank changed a reconciled amount or date. On confirmation, nothing is added twice. A line the statement
   never brings stays marked **Notified**: undo its bank notification under **Imports** to remove it (lines the
   statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
   there.
@@ -1807,6 +1813,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
+- Matching a facility fee records a purchase with zero VAT recovery. In Purchases enter the receipt date
+  and recoverable percentage when you have the tax invoice. Resetting and matching reuses the purchase.
 - For a guarantee claim, record the invocation and match only what the bank debited after using the margin.
   Undo those debits before taking back the invocation.
 - When a loan pays a supplier directly, select the bill first. Enter what the supplier receives in the bill's currency.
@@ -1814,7 +1822,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - To finance a bill with a trust receipt, first present it under the letter of credit. Use a bill in the same currency
   and make sure its unpaid amount fits the documents presented by the financing date.
 - Match loan repayments in date order. If you missed one, undo later repayments first and match them again in order.
-  A line that is exactly the next scheduled instalment of a fixed-rate loan is split by the schedule. For anything else
+  Fixed interest is paid down by amount, earliest first. A line that is exactly the next scheduled instalment of a fixed-rate loan is split by the schedule. For anything else
   (a prepayment, an early payoff, less than the instalment, or any repayment of a variable-rate loan), type the
   interest the bank statement shows; the rest repays principal. The loan is repaid when no more than AED 0.01 of
   principal is left, or when you tick **The bank's final settlement of the loan** with its interest. What a final
@@ -1868,12 +1876,16 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 Details: [BANK.md](../BANK.md), [FACILITIES.md](../FACILITIES.md).
 
+The exchange differences report includes bank transfer spreads on arrival and employee card differences on
+approval under accrual accounting or reimbursement under cash accounting.
+
 ### 5.9.2 Cash-flow forecast
 
 **Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
 month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
 approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
-and your own items. Tick **Customers pay as late as they usually do** to move invoices by each customer's average
+and your own items. Ordinary AED cheques count even before allocation, security cheques only once called.
+With bank access, sent supplier transfers count net of credits on the execution date. Tick **Customers pay as late as they usually do** to move invoices by each customer's average
 delay. **Add an item** for a what-if (a new loan, a large order) or name a **Scenario** to see it only when chosen;
 move an invoice's or bill's expected date when you know better. Owners and admins set a **Low-balance alert**: the
 dashboard warns of the week the forecast falls below it. Nothing in the forecast is booked. It downloads as CSV,

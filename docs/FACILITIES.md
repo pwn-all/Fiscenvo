@@ -67,7 +67,7 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     accrued and, on a final settlement, the principal the app still showed beyond the bank's (IFRS 9 3.3.3). That gap
     comes from instalments matched at the schedule's split when the bank split them otherwise (a variable rate that
     fell: more principal, less interest), so it trues up the interest those instalments overstated; beyond AED 1.00
-    the 7150 line says so in its note. Nothing accrues after it.
+    the 7150 line says so in its note. Nothing accrues after it. An explicit final settlement also ends a partly drawn loan, cancels the undrawn balance and stops future instalments. Undo restores the schedule.
   - While an instalment is due more than **7 days** after the line (`PAYOFF_DAYS`: a bank may debit the last one early,
     over a weekend or a holiday), a final settlement whose own split (the line less its interest) leaves more than AED
     1.00 of the principal is refused (`422 links: principal_left`). This covers a bullet loan's single repayment and an
@@ -178,8 +178,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     accepted. The assistant's `suggest_bank_matches` marks the loan `variable` (tests
     `a_variable_rate_instalment_waits_for_the_banks_interest`, `a_variable_rate_early_payoff_takes_the_banks_interest`).
   The schedule, bank suggestions and cash-flow forecast track unpaid
-  principal and interest separately: a row's interest is paid by one repayment that carries interest, whatever the
-  bank charged (a variable rate), so an interest-only row stays due until it is paid and its repayment repays no
+  principal and interest separately. Fixed interest is applied by amount, earliest first. For variable rates each
+  payment carrying interest covers one estimated interest row, so an interest-only row stays due until it is paid and its repayment repays no
   principal. On the **cash basis** nothing accrues: interest is a cost when paid (the 2620 debit becomes
   7150, as gratuity and pensions are booked when paid, `ledger::derive`).
 - Undo loan repayments in reverse order, including those matched on the same day. Undo them all before removing
@@ -220,13 +220,15 @@ bank's final settlement.
 1. **Opened**: the credit's amount counts against its credit line. The **margin** the bank blocks is a bank line matched
    as `margin`: Dr 1190 Margin deposits (restricted cash, no creditor). A USD 100,000 credit at 3.6725 with a 10% margin
    blocks AED 36,725. The bank's **charges** (`charge`) become purchases of bank charges from the bank with 5% VAT,
-   recovered with its tax invoice (a bank's fee is a taxable financial service: Executive Regulation Art. 42(1)).
+   with zero input recovery until evidence is recorded. Enter the tax invoice receipt date and recoverable
+   percentage on the purchase (VAT Decree-Law Art. 55). This applies to guarantee commissions too.
+   Resetting a charge keeps the purchase and its VAT treatment. Matching the charge again reuses that purchase.
 2. **Amended** (`amended`): a new amount or expiry.
 3. **Documents presented** (`documents`): the supplier's bill, entered as a bill (from the purchase order), is drawn on
    the credit: 40,000 of 100,000 leaves 60,000 undrawn (`open_amount`).
 4. **Settled by payment** (`settled`): the bank paid the supplier from the account; match that bank line to the bill.
    When the bank keeps the margin towards the payment, the line is less than the bill: write the difference off to 1190
-   ([BANK.md](BANK.md#find-and-match)).
+   ([BANK.md](BANK.md#find-and-match)). Undo dependent settlements and releases before resetting the deposit. Margin must remain nonnegative on every movement date.
 5. **Settled by a trust receipt** (`trust_receipt`, with its maturity and `loan: { rate, day_count }`): the bank paid
    the bill with a loan. Present that bill under the credit by the financing date. Its currency must match the
    credit and its open balance must fit the amount presented for it. The total presented must still fit the face

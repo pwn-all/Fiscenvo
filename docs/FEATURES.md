@@ -273,7 +273,7 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
 ## Banking and payments
 
 - **Bank** ([details](BANK.md)):
-  - statement import from CSV, MT940, CAMT.053, OFX or QIF. Preview column mappings and amounts before importing.
+  - statement import from CSV, MT940, CAMT.053, OFX or QIF. Preview column mappings and amounts before importing. Search and page through the full account history.
     Live bank feeds use a separately deployed bank bridge ([details](BANK-CONNECTORS.md));
   - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
     has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
@@ -297,7 +297,7 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   - **recorded payments** matched to their statement lines, cheques received into undeposited funds deposited together;
   - **cheque register**: post-dated cheques received and issued (PDC receivable 1120, PDC payable 2060), schedules of
     cheques for rent and instalments, deposits, clearing by the bank line that carries the cheque number (never before
-    the cheque date), bounces with replacements, partial payment by the bank, maturity and stale-cheque reminders and a
+    the cheque date), bounces with replacements, successive partial payments by the bank, totals per currency, maturity and stale-cheque reminders and a
     maturity calendar; **cheque books** with printing on the bank leaf (date boxes, amount in words in English or
     Arabic, A/C Payee Only, calibration print) and supplier payment batches paid by cheque
     ([details](BANK.md#cheques));

@@ -1,3 +1,14 @@
+import { sumAmounts } from './calc.ts';
+
+export function chequeTotals(items: Pick<Cheque, 'amount' | 'paid' | 'currency'>[]) {
+	const groups = new Map<string, string[]>();
+	for (const c of items) {
+		if (!groups.has(c.currency)) groups.set(c.currency, []);
+		groups.get(c.currency)!.push(c.paid ?? c.amount);
+	}
+	return [...groups].map(([currency, values]) => ({ currency, amount: sumAmounts(values) }));
+}
+
 // Types of the cheque register (/api/companies/:cid/cheques, docs/BANK.md "Cheques") and cheque books
 // (/bank/cheque-books, "Printing cheques").
 export type ChequeStatus =
@@ -32,6 +43,8 @@ export type Cheque = {
 	deposited_on: string | null;
 	cleared: { date: string; account: string; line: string | null; amount: string } | null;
 	paid: string | null;
+	prior?: { clearing: Cheque['cleared'] }[];
+	residual?: string;
 	replaces: string | null;
 	replaced_by: string | null;
 	payee_only: boolean;
@@ -44,12 +57,17 @@ export type Cheque = {
 	printed: number;
 };
 export type Bucket = { key: string; count: number; amount: string };
-export type ChequeSide = {
+export type ChequeCurrency = {
+	currency: string;
 	count: number;
 	amount: string;
 	by_bank: Bucket[];
 	by_month: Bucket[];
 	buckets: Partial<Record<'due' | 'week' | 'month' | 'later', string>>;
+};
+export type ChequeSide = {
+	count: number;
+	currencies: ChequeCurrency[];
 	stale: number;
 	bounced: number;
 };
@@ -90,6 +108,8 @@ export function actions(c: Cheque): string[] {
 	const incoming = c.direction === 'in';
 	const allocated = c.links.length > 0;
 	if (incoming && (s === 'in_hand' || s === 'bounced')) out.push('deposit');
+	if (s === 'cleared' && c.residual && /[1-9]/.test(c.residual)) out.push('partial');
+	if (s === 'partly_paid' && c.prior?.length) out.push('undo_partial');
 	if (allocated && (incoming ? ['in_hand', 'deposited', 'partly_paid'] : ['issued', 'partly_paid']).includes(s)) out.push('clear');
 	if ((incoming ? ['in_hand', 'deposited'] : ['issued']).includes(s)) {
 		out.push('bounce');

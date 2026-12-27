@@ -99,7 +99,9 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    whichever arrives first, and a statement line with the notified line's own id is that posting too
    (a bank may give both the same id); such lines pair first, so another posting of the same reference and
    amount listed before it in the statement stays a line of its own. A statement line takes over a notified
-   line: the line keeps its date, amount and reconciliation, and takes the statement's id, text and balance.
+   line: the statement sets the booking date and amount on an unmatched line, along with its text and balance.
+   A changed amount or date on a reconciled notification stops sync with `409 feed_line_changed`.
+   Reset the line and repeat the sync. Signed periods must first be reopened.
    A notification arriving
    after its statement line adds nothing: it is recorded on that line (its own id first, as above). Two identical
    charges under one reference pair with two lines. The pairing key is a salted hash (`bank_transactions.refkey`),

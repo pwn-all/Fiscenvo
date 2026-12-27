@@ -1000,6 +1000,8 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
 pub struct RunData {
     /// Older runs keep their original carrying basis, including in filed periods.
     pub posted_bank: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub complete_bank: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1071,7 +1073,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
     let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
-    let mut data = RunData { posted_bank: true, by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut data = RunData { posted_bank: true, complete_bank: true, by: Some(ctx.auth.user_id), ..Default::default() };
     let mut e = Errors::default();
     for currency in books.foreign_currencies(date) {
         let given = req.rates.get(&currency).copied();
@@ -1139,6 +1141,7 @@ async fn delete_run(
 
 #[derive(Deserialize)]
 struct FxReportQuery {
+    basis: Option<crate::ledger::Basis>,
     from: Option<String>,
     to: Option<String>,
 }
@@ -1158,7 +1161,12 @@ async fn fx_report(
     let to = date("to", &q.to)?.unwrap_or_else(invoices::today);
     let from = date("from", &q.from)?.unwrap_or_else(|| Date::from_ordinal_date(to.year(), 1).unwrap_or(to));
     let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
-    Ok(Json(books.fx_report(from, to)))
+    let basis = match q.basis {
+        Some(b) => b,
+        None => crate::ledger::settings(&st, &ctx).await?.basis,
+    };
+    let claims = crate::claims::fx_parts(&st, &ctx, &books).await?;
+    Ok(Json(books.fx_report(from, to, basis, &claims)))
 }
 
 // ---------------------------------------------------------------------------

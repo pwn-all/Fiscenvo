@@ -196,6 +196,24 @@ async fn received_and_issued_pdcs_through_their_life() {
     assert_eq!(tb(u, &base, "2026-11-30").await.get("1120"), dec("62500"));
     u.post(&p(&format!("bank/transactions/{part}/match")), link(&ids[2])).await;
 
+    // A further collection on the original instrument, and its own clearing.
+    let cheque = format!("{base}/cheques/{}", ids[2]);
+    let extra = statement(&[("2026-11-06", "SECOND COLLECTION", "", "5,000.00")]);
+    u.post(&p(&format!("bank/accounts/{account}/import")), extra).await;
+    let second = line(u, &base, "SECOND COLLECTION").await;
+    let more = u.post(&format!("{cheque}/partial"), json!({"date":"2026-11-05","amount":"5000"})).await;
+    assert_eq!(d(&more["residual"]), dec("11250"));
+    assert_eq!(more["prior"][0]["clearing"]["line"], part);
+    u.post(&format!("{base}/bank/transactions/{second}/match"), link(&ids[2])).await;
+    assert_eq!(due(u, &base, &invoice).await, "11250.00");
+    assert_eq!(tb(u, &base, "2026-11-30").await.get("1010"), dec("41250"));
+    u.fails(StatusCode::CONFLICT, "POST", &format!("{base}/bank/transactions/{part}/reset"), Some(json!({}))).await;
+    u.post(&format!("{base}/bank/transactions/{second}/reset"), json!({})).await;
+    let restored = u.post(&format!("{cheque}/undo_partial"), json!({"date":"2026-11-07"})).await;
+    assert_eq!(restored["cleared"]["line"], part);
+    assert_eq!(due(u, &base, &invoice).await, "16250.00");
+    assert_eq!(tb(u, &base, "2026-11-30").await.get("1010"), dec("36250"));
+
     // An issued PDC against a bill: 2060 holds it until the bank's debit; the bill is settled by it.
     let bill = json!({ "date": "2026-06-10", "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100222333444003",
                        "document_number": "GS-77", "description": "Shelving", "category": "office", "currency": "AED",
@@ -705,6 +723,31 @@ async fn cheque_allocations_are_checked_before_anything_posts() {
 }
 
 #[tokio::test]
+async fn late_honour() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Late LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let c = u
+        .post(
+            &format!("{base}/cheques"),
+            json!({"direction":"in","number":"000456","bank":"ADCB",
+        "contact_id":customer,"amount":"5000","date":"2026-07-02","cheque_date":"2026-01-01","links":[{"id":invoice}]}),
+        )
+        .await;
+    let path = format!("{base}/cheques/{}", id(&c));
+    u.put(&path, json!({"cheque_date":"2025-12-31"})).await;
+    u.post(
+        &format!("{base}/bank/accounts/{account}/import"),
+        statement(&[("2026-07-03", "LATE HONOUR", "", "5,000.00")]),
+    )
+    .await;
+    let l = line(u, &base, "LATE HONOUR").await;
+    u.post(&format!("{base}/bank/transactions/{l}/match"), json!({"links":[{"kind":"cheque","id":c["id"]}]})).await;
+    assert_eq!(u.get(&path).await["status"], "cleared");
+    assert_eq!(tb(u, &base, "2026-07-31").await.get("1010"), dec("5000"));
+}
+
+#[tokio::test]
 async fn cheque_returns_cannot_predate_the_current_allocation() {
     let Some((mut co, account, customer, invoice)) = start("Oasis Timing LLC").await else { return };
     let base = co.base.clone();
@@ -823,6 +866,23 @@ async fn cheques_without_documents_are_allocated_later() {
     let summary = u.get(&p("cheques?direction=in")).await["summary"]["received"].clone();
     assert_eq!((d(&summary["amount"]), d(&summary["buckets"]["later"])), (dec("105000"), dec("52500")), "{summary}");
 
+    let foreign = json!({"direction":"in","currency":"USD","number":"000204","bank":"ADCB","contact_id":customer,
+        "amount":"1000","date":today().to_string(),"cheque_date":later});
+    u.post(&p("cheques"), foreign).await;
+    let summary = &u.get(&p("cheques?direction=in")).await["summary"]["received"];
+    assert!(summary["amount"].is_null());
+    let sides = &summary["currencies"];
+    assert_eq!(d(&sides[0]["amount"]), dec("105000"));
+    assert_eq!(sides[1]["currency"], "USD");
+    for amount in [
+        &sides[1]["amount"],
+        &sides[1]["buckets"]["later"],
+        &sides[1]["by_bank"][0]["amount"],
+        &sides[1]["by_month"][0]["amount"],
+    ] {
+        assert_eq!(d(amount), dec("1000"));
+    }
+
     // Corrections: not of a returned cheque; of one in hand its number and note, never an impossible date; a cheque
     // in hand is not replaced.
     let err = u.fails(StatusCode::CONFLICT, "PUT", &p(&format!("cheques/{a}")), Some(json!({ "memo": "x" }))).await;
@@ -849,6 +909,23 @@ async fn cheques_without_documents_are_allocated_later() {
             u.fails(StatusCode::CONFLICT, "POST", &p("cheques/print"), Some(json!({ "ids": [not_printed] }))).await;
         assert_eq!(err["error"], "cheque_status");
     }
+    let mut rent = out("000303");
+    rent["amount"] = json!("12000");
+    rent["date"] = json!(today().to_string());
+    rent["cheque_date"] = json!((today() + time::Duration::days(7)).to_string());
+    let rent = id(&u.post(&p("cheques"), rent).await);
+    let forecast = u.get(&p("ledger/reports/cash-forecast")).await;
+    let flows: Vec<_> = forecast["flows"].as_array().unwrap().iter().filter(|x| x["id"] == rent).collect();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(d(&flows[0]["amount"]), dec("-12000"));
+    let bill = id(&u.post(&p("expenses"),json!({"date":today().to_string(),"supplier_name":"Delta Supplies",
+        "document_number":"RENT-1","description":"Office rent","category":"office","currency":"AED",
+        "net_amount":"12000","vat_amount":"0","treatment":"exempt","due_date":(today()+time::Duration::days(7)).to_string()})).await);
+    u.post(&act(&rent, "allocate"), json!({"date":today().to_string(),"links":[{"id":bill}]})).await;
+    let forecast = u.get(&p("ledger/reports/cash-forecast")).await;
+    let flows = forecast["flows"].as_array().unwrap();
+    assert_eq!(flows.iter().filter(|x| x["id"] == rent).count(), 1);
+    assert!(!flows.iter().any(|x| x["id"] == bill));
     let printable = id(&u.post(&p("cheques"), out("000302")).await);
     let (status, _) = u.b.call("POST", &p("cheques/print"), Some(json!({ "ids": [printable] }))).await;
     assert_eq!(status, StatusCode::OK);

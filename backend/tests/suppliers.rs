@@ -196,7 +196,8 @@ async fn suppliers_portal_and_payments() {
     let again = ceo.ok("POST", &sup, Some(json!({ "name": "GULF PAPER", "trn": "100123456700003" }))).await;
     assert_eq!(again["id"], gulf["id"], "one profile per supplier (same TRN)");
     let ink = ceo
-        .ok("POST", &sup, Some(json!({ "name": "Desert Ink", "email": format!("ink-{run}@desertink.ae"), "iban": "AE070331234567890123456" })))
+        .ok("POST", &sup, Some(json!({ "name": "Desert Ink", "email": format!("ink-{run}@desertink.ae"),
+            "address": {"street":"Office 1","city":"Sharjah","country":"AE","emirate":"SHJ"}, "iban": "AE580260001015333439201" })))
         .await;
     let ink_id = ink["id"].as_str().unwrap().to_string();
     let nobank = ceo.ok("POST", &sup, Some(json!({ "name": "No Bank Co" }))).await;
@@ -520,7 +521,8 @@ async fn suppliers_portal_and_payments() {
         |name: &str| doc.descendants().filter(|n| n.has_tag_name(name)).filter_map(|n| n.text()).collect::<Vec<_>>();
     assert_eq!(doc.root_element().tag_name().namespace(), Some("urn:iso:std:iso:20022:tech:xsd:pain.001.001.03"));
     assert_eq!(text("CtrlSum"), ["1260.00", "1260.00"]);
-    assert_eq!(text("IBAN"), ["AE950210000000693123456", "AE580260001015333439201", "AE070331234567890123456"]);
+    assert_eq!(text("IBAN"), ["AE950210000000693123456", "AE580260001015333439201", "AE580260001015333439201"]);
+    assert_eq!(text("TwnNm"), ["Dubai", "Sharjah"]);
     assert_eq!(text("BIC"), ["NBADAEAA", "EBILAEAD"]);
     assert_eq!(text("Ustrd"), ["GP-9", "DI-7"]);
     assert_eq!(text("EndToEndId"), ["PAY-00001-1", "PAY-00001-2"]);
@@ -1545,6 +1547,15 @@ async fn batches_net_supplier_credit_notes() {
     assert_eq!(state(&mut ceo, &c3).await, open("840.00"), "the rest of NU-C3 stays to come back");
     assert_eq!(state(&mut ceo, &sg).await, open("525.00"), "Sigma waits for the bank");
     assert_eq!(tb(&mut ceo, day(0)).await, before, "credit applied moves no money");
+    let forecast = ceo.ok("GET", &format!("{base}/ledger/reports/cash-forecast"), None).await;
+    let payables: Vec<_> = forecast["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["source"] == "payable")
+        .map(|f| dec(&f["amount"]))
+        .collect();
+    assert_eq!(payables, [Decimal::from(-420)], "{forecast}");
     // ...nor once it is sent.
     refused(&mut ceo, &lone, json!([{ "kind": "expense", "id": b1 }]), "batch_not_payable").await;
 

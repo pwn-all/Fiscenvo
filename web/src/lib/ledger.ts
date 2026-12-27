@@ -127,7 +127,7 @@ export type FxReport = {
 		realised: string;
 		unrealised: string;
 		total: string;
-		items: { date: string; kind: 'payment' | 'refund' | 'credit_applied' | 'bill_payment' | 'revaluation' | 'reversal'; source_id: string; reference: string; amount: string; gain: string }[];
+		items: { date: string; kind: 'payment' | 'refund' | 'credit_applied' | 'transfer' | 'claim' | 'bill_payment' | 'revaluation' | 'reversal'; source_id: string; reference: string; amount: string; gain: string }[];
 	}[];
 };
 

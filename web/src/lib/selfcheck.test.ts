@@ -8,6 +8,22 @@ import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, purchaseLineInput, receiptQuantities, supplierCategory } from './purchasing.ts';
 
+import { actions as chequeActions, chequeTotals, type Cheque } from './cheques.ts';
+
+test('Later cheque collections are limited to the residual', () => {
+	const c = { direction: 'in', status: 'cleared', links: [{}], residual: '10.00' } as Cheque;
+	assert.ok(chequeActions(c).includes('partial'));
+	assert.ok(!chequeActions({ ...c, residual: '0.00' }).includes('partial'));
+});
+
+test('Cheque month totals keep currencies separate and use the part collected', () => {
+	assert.deepEqual(chequeTotals([
+		{ currency: 'AED', amount: '1000', paid: null },
+		{ currency: 'USD', amount: '1000', paid: null },
+		{ currency: 'AED', amount: '100', paid: '5.10' }
+	]), [{ currency: 'AED', amount: '1005.10' }, { currency: 'USD', amount: '1000.00' }]);
+});
+
 test('Foreign orders exclude reverse charge from the amount to pay', () => {
 	const total = (country: string) => computeTotals([line({ quantity: '1', unit_price: '1000', tax_category: supplierCategory('S', country) })]).tax_inclusive;
 	assert.equal(total('AE'), '1050.00');
@@ -85,6 +101,13 @@ test('Stock counts send only edited bins with the quantity the counter saw', () 
 	assert.deepEqual(changedCounts([a, b], typed), [{ item_id: 'p', bin: 'C', lot: 'B', counted: '8.25', previous_counted: '5' }]);
 	typed[countKey(b)] = '';
 	assert.equal(changedCounts([a, b], typed)[0].counted, null);
+});
+
+import { bankPage } from './bank.ts';
+
+test('Bank paging reaches older lines within the selected search', () => {
+	assert.deepEqual(Object.fromEntries(bankPage('ops', 'unmatched', ' July ', 41, 25)),
+		{ account_id: 'ops', status: 'unmatched', q: 'July', offset: '1000', limit: '25' });
 });
 
 test('Bank import only submits the file and mapping that were previewed', () => {

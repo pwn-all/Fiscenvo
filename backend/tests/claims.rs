@@ -642,6 +642,14 @@ async fn booked_claim_expense_keeps_what_is_owed() {
     let fx = pl["lines"].as_array().unwrap().iter().find(|l| l["code"] == "7300").map(|l| num(&l["amount"]));
     // Card 7,938.00 against booked 3,856.13 (full, at 3.6725) + 3,969.00 (simplified, at the card's rate).
     assert_eq!(fx, Some(Decimal::new(11287, 2)), "{pl}");
+    for (basis, want) in [("accrual", -11287), ("cash", 0)] {
+        let report = ceo.ok("GET", &format!("{base}/ledger/reports/fx?basis={basis}"), None).await;
+        assert_eq!(num(&report["total"]), Decimal::new(want, 2), "{report}");
+        if basis == "accrual" {
+            assert_eq!(report["currencies"][0]["currency"], "USD");
+            assert_eq!(report["currencies"][0]["items"][0]["source_id"], c["id"]);
+        }
+    }
     let bs = ceo.ok("GET", &format!("{base}/ledger/reports/balance-sheet"), None).await;
     assert_eq!(amount(&bs["liabilities"], "2210"), Decimal::new(804300, 2), "105 + 7,938 owed");
 

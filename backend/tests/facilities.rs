@@ -472,6 +472,17 @@ async fn letters_of_credit_and_trust_receipts() {
         .ok("POST", &format!("{base}/bank/transactions/{}/match", lines["M2"]), Some(json!({ "links": links })))
         .await;
     assert_eq!(t["links"][0]["kind"], "expense", "{t}");
+    let charge = format!("{base}/bank/transactions/{}", lines["M2"]);
+    ceo.ok("POST", &format!("{charge}/reset"), None).await;
+    let expense = format!("{base}/expenses/{}", t["links"][0]["id"].as_str().unwrap());
+    let mut bill = ceo.ok("GET", &expense, None).await;
+    assert_eq!(dec(bill["recoverable_percent"].as_str().unwrap()), dec("0"));
+    bill["recoverable_percent"] = json!("100");
+    bill["document_number"] = json!("LC-CHARGE");
+    ceo.ok("PUT", &expense, Some(bill)).await;
+    let again = ceo.ok("POST", &format!("{charge}/match"), Some(json!({"links": links}))).await;
+    assert_eq!(again["links"][0]["id"], t["links"][0]["id"]);
+    assert_eq!(balance(&mut ceo, &base, "2026-08-31", "1010").await, dec("-37250"));
     assert_eq!(
         (balance(&mut ceo, &base, "2026-08-31", "7100").await, balance(&mut ceo, &base, "2026-08-31", "1300").await),
         (dec("500.00"), dec("25.00"))
@@ -624,12 +635,30 @@ async fn guarantees_issued_and_received() {
         (balance(&mut ceo, &base, "2026-06-30", "1190").await, balance(&mut ceo, &base, "2026-06-30", "7100").await),
         (dec("10000.00"), dec("0"))
     );
-    take(&mut ceo, &base, &lines["G2"], &bond, "charge").await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12})),
+    )
+    .await;
+    let g2 = take(&mut ceo, &base, &lines["G2"], &bond, "charge").await;
+    assert_eq!(balance(&mut ceo, &base, "2026-06-30", "1300").await, dec("0"));
+    let expense = format!("{base}/expenses/{}", g2["links"][0]["id"].as_str().unwrap());
+    let mut fee = ceo.ok("GET", &expense, None).await;
+    fee["received_on"] = json!("2026-07-01");
+    fee["recoverable_percent"] = json!("100");
+    fee["document_number"] = json!("BG-2026");
+    ceo.ok("PUT", &expense, Some(fee)).await;
+    for (period, want) in [("2026-04-01", "0"), ("2026-07-01", "9.38")] {
+        let v = ceo.ok("GET", &format!("{base}/filings/vat/{period}"), None).await;
+        let row = v["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "9").unwrap();
+        assert_eq!(dec(row["vat"].as_str().unwrap()), dec(want));
+    }
     take(&mut ceo, &base, &lines["G3"], &bond, "charge").await;
     // 1.5% a year on 50,000 for a quarter is 187.50, with 9.38 VAT.
     assert_eq!(
         (balance(&mut ceo, &base, "2026-09-30", "7100").await, balance(&mut ceo, &base, "2026-09-30", "1300").await),
-        (dec("375.00"), dec("18.76"))
+        (dec("384.38"), dec("9.38"))
     );
     // Extended: its reminder moves to the new claim date and comes again.
     let events = format!("{facilities}/{id}/events");
@@ -765,6 +794,8 @@ async fn settlement_consumes_only_the_presented_credits_margin() {
     let (_, err) = u.call("POST", &format!("{}/match", path("X")), Some(req("100.01"))).await;
     assert_eq!(err["fields"]["links"], "exceeds_margin", "{err}");
     u.ok("POST", &format!("{}/match", path("S")), Some(req("100"))).await;
+    let (status, err) = u.call("POST", &format!("{}/reset", path("M")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("facility_used")));
     assert_eq!(u.ok("GET", &url, None).await["margin_held"], "0.00");
     for code in ["1190", "2000"] {
         assert_eq!(balance(&mut u, &base, "2026-09-30", code).await, dec("0"));
@@ -808,7 +839,7 @@ async fn settlement_consumes_only_the_presented_credits_margin() {
 }
 
 /// A custom schedule whose first instalment is interest only: before any repayment nothing is paid; its repayment
-/// (AED 99.50, the bank's interest a little under the schedule's 100) is interest out of what accrued (2620), the
+/// (AED 40 followed by AED 60) is interest out of what accrued (2620), the
 /// principal outstanding stays AED 10,000, and the next instalment repays the principal in full.
 #[tokio::test]
 async fn an_interest_only_instalment_repays_no_principal() {
@@ -829,7 +860,7 @@ async fn an_interest_only_instalment_repays_no_principal() {
         &mut ceo,
         &base,
         &acc,
-        "01/01/2026;LOAN BL-7;D;;10,000.00\n01/02/2026;LOAN INSTALMENT BL-7;I;99.50;\n",
+        "01/01/2026;LOAN BL-7;D;;10,000.00\n01/02/2026;LOAN INSTALMENT BL-7;I;40.00;\n02/02/2026;LOAN BL-7;K;60.00;\n",
     )
     .await;
     take(&mut ceo, &base, &lines["D"], &loan, "drawdown").await;
@@ -838,12 +869,15 @@ async fn an_interest_only_instalment_repays_no_principal() {
     let path = format!("{base}/bank/transactions/{}/match", lines["I"]);
     let (status, err) = ceo.call("POST", &path, Some(link(None))).await;
     assert_eq!((status, field(&err, "links")), (StatusCode::UNPROCESSABLE_ENTITY, Some("interest_required")));
-    ceo.ok("POST", &path, Some(link(Some("99.50")))).await;
+    ceo.ok("POST", &path, Some(link(Some("40.00")))).await;
     assert_eq!(
         (balance(&mut ceo, &base, "2026-02-01", "2610").await, balance(&mut ceo, &base, "2026-02-01", "2620").await),
-        (dec("-10000"), dec("-0.50")),
-        "the interest accrued in January is paid, no principal"
+        (dec("-10000"), dec("-60")),
+        "only part of the interest is paid, no principal"
     );
+    let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", loan["id"].as_str().unwrap()), None).await;
+    assert_eq!(paid(&f), (Some(false), Some(false)));
+    take(&mut ceo, &base, &lines["K"], &loan, "instalment").await;
     let f = ceo.ok("GET", &format!("{base}/bank/facilities/{}", loan["id"].as_str().unwrap()), None).await;
     assert_eq!((dec(f["outstanding"].as_str().unwrap()), paid(&f)), (dec("10000"), (Some(true), Some(false))), "{f}");
     let lines = statement(&mut ceo, &base, &acc, "01/03/2026;LOAN INSTALMENT BL-7;J;10,100.00;\n").await;
@@ -962,6 +996,30 @@ async fn a_variable_rate_repayment_books_the_banks_interest() {
     let drawn = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "drawdown", "interest": "1" }] });
     let (status, err) = ceo.call("POST", &format!("{base}/bank/transactions/{}/match", lines["X"]), Some(drawn)).await;
     assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("facility_part")));
+}
+
+#[tokio::test]
+async fn partial_draw_payoff() {
+    let Some((_, _, mut u, base, acc)) = setup("partdraw").await else { return };
+    let path = format!("{base}/bank/facilities");
+    let loan=u.ok("POST",&path,Some(json!({"kind":"loan","name":"Term loan","bank":"ADCB","account_id":acc,"amount":"10000","start":"2026-01-01","expiry":"2026-04-01","loan":{"method":"bullet","day_count":"30/360","rate":"12"}}))).await;
+    let lines = statement(&mut u, &base, &acc, "01/01/2026;Draw;D;;8000\n01/02/2026;Final;F;8080;\n").await;
+    let line = |k: &str| format!("{base}/bank/transactions/{}", lines[k]);
+    u.ok(
+        "POST",
+        &format!("{}/match", line("D")),
+        Some(json!({"links":[{"kind":"facility","id":loan["id"],"part":"drawdown"}]})),
+    )
+    .await;
+    let (status, res) = repay(&mut u, &base, &lines["F"], &loan, Some("80"), true).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    for (code, v) in [("2610", "0"), ("2620", "0"), ("7150", "80")] {
+        assert_eq!(balance(&mut u, &base, "2026-04-01", code).await, dec(v));
+    }
+    let got = u.ok("GET", &format!("{path}/{}", loan["id"].as_str().unwrap()), None).await;
+    assert_eq!(got["schedule"][0]["paid"], true);
+    u.ok("POST", &format!("{}/reset", line("F")), None).await;
+    assert_eq!(balance(&mut u, &base, "2026-04-01", "2620").await, dec("-300"));
 }
 
 /// A loan with the bank's own schedule (date, principal, interest), drawn in full on 1 January.

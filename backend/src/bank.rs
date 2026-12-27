@@ -151,6 +151,9 @@ pub(crate) struct TxData {
     /// Other statement line of a matched transfer. Older categorisations have no explicit pair.
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_peer: Option<Uuid>,
+    /// Unpaired lines saved with explicit pairing never enter the historical estimate.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fixed_transfer: bool,
     /// AED per unit of a foreign-currency account when the line was categorised: its posting keeps it
     /// when the account's rate is changed later.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -887,6 +890,8 @@ struct FxMovement {
     amount: Decimal,
     at_account_rate: Decimal,
     posted: Decimal,
+    legacy_posted: Decimal,
+    book_only: bool,
 }
 
 impl FxAccount {
@@ -894,35 +899,57 @@ impl FxAccount {
     pub fn of(code: &str, currency: &str, opening: (Decimal, Decimal), lines: Vec<(Date, Decimal, Decimal)>) -> Self {
         let lines = lines
             .into_iter()
-            .map(|(day, amount, posted)| FxMovement { day, amount, at_account_rate: posted, posted })
+            .map(|(day, amount, posted)| FxMovement {
+                day,
+                amount,
+                at_account_rate: posted,
+                posted,
+                legacy_posted: posted,
+                book_only: false,
+            })
             .collect();
         Self { code: code.into(), currency: currency.into(), since: None, opening, lines }
     }
 
-    pub fn at(&self, day: Date, posted_bank: bool) -> (Decimal, Decimal) {
+    pub fn at(&self, day: Date, posted_bank: bool, complete_bank: bool) -> (Decimal, Decimal) {
         if self.since.is_some_and(|s| s > day) {
             return (Decimal::ZERO, Decimal::ZERO);
         }
-        let moved = self.lines.iter().filter(|m| m.day <= day && self.since.is_none_or(|s| m.day >= s));
+        let moved = self
+            .lines
+            .iter()
+            .filter(|m| (complete_bank || !m.book_only) && m.day <= day && self.since.is_none_or(|s| m.day >= s));
         moved.fold(self.opening, |(fcy, aed), m| {
-            (fcy + m.amount, aed + if posted_bank { m.posted } else { m.at_account_rate })
+            (
+                fcy + m.amount,
+                aed + if complete_bank {
+                    m.posted
+                } else if posted_bank {
+                    m.legacy_posted
+                } else {
+                    m.at_account_rate
+                },
+            )
         })
     }
 
     /// In its currency.
     pub fn balance(&self, day: Date) -> Decimal {
-        self.at(day, true).0
+        self.at(day, true, true).0
     }
 }
 
 /// A matched document posts its own bank leg. Sum those legs and the separate bank difference,
 /// which alone uses the account rate. An interrupted match can still have no payment id.
-fn matched_aed(t: &Tx, a: &AccountData, amounts: &ledger::BankAmounts) -> Option<Decimal> {
+fn matched_aed(t: &Tx, a: &AccountData, amounts: &ledger::BankAmounts, legacy: bool) -> Option<Decimal> {
     let documents: Decimal = t
         .data
         .links
         .iter()
         .map(|l| match l.kind.as_str() {
+            "expense" if legacy && l.payment_id.is_none() && amounts.legacy_credits.contains_key(&l.id) => {
+                amounts.legacy_credits.get(&l.id).copied()
+            }
             "payment" | "invoice" | "expense" => amounts.payments.get(&(l.id, l.payment_id)).copied(),
             "cheque" => amounts.cheques.get(&t.id).copied(),
             _ => None,
@@ -939,21 +966,50 @@ pub(crate) async fn fx_accounts(
     let mut out = Vec::new();
     let mut amounts = None;
     for (id, a) in load_accounts(st, ctx).await?.into_iter().filter(|(_, a)| a.currency != AED) {
-        // Only lines in the books: one not reconciled yet (or ignored) posts nothing, and the receipt it may be is
-        // still an open invoice, revalued there.
-        let lines = load_txs(st, ctx, Some(id), None)
+        if let Some(s) = src {
+            amounts.get_or_insert_with(|| s.bank_amounts());
+        }
+        let values = amounts.as_ref();
+        let mut matched = HashSet::new();
+        let mut lines: Vec<_> = load_txs(st, ctx, Some(id), None)
             .await?
             .into_iter()
             .filter(|t| matches!(t.data.status(), "matched" | "categorised"))
             .map(|t| {
+                matched.extend(t.data.links.iter().filter_map(|l| l.payment_id));
                 let at_account_rate = round2(t.data.amount * t.rate(&a));
-                let posted = src
-                    .filter(|_| !t.data.links.is_empty())
-                    .and_then(|s| matched_aed(&t, &a, amounts.get_or_insert_with(|| s.bank_amounts())))
-                    .unwrap_or(at_account_rate);
-                FxMovement { day: t.date, amount: t.data.amount, at_account_rate, posted }
+                let posted = |legacy| {
+                    values
+                        .filter(|_| !t.data.links.is_empty())
+                        .and_then(|v| matched_aed(&t, &a, v, legacy))
+                        .unwrap_or(at_account_rate)
+                };
+                FxMovement {
+                    day: t.date,
+                    amount: t.data.amount,
+                    at_account_rate,
+                    posted: posted(false),
+                    legacy_posted: posted(true),
+                    book_only: false,
+                }
             })
             .collect();
+        // Direct receipts on this code are already in the ledger before statement import.
+        // A matched payment contributes through its bank line exactly once.
+        if let Some(receipts) = values.and_then(|v| v.receipts.get(&a.ledger_code)) {
+            for &(pid, ref currency, day, amount, posted) in receipts {
+                if currency == &a.currency && !matched.contains(&pid) {
+                    lines.push(FxMovement {
+                        day,
+                        amount,
+                        posted,
+                        book_only: true,
+                        at_account_rate: Decimal::ZERO,
+                        legacy_posted: Decimal::ZERO,
+                    });
+                }
+            }
+        }
         let opening = (a.opening_balance, round2(a.opening_balance * a.opening_rate.unwrap_or_else(|| a.rate())));
         out.push(FxAccount {
             since: a.opening_date.as_deref().and_then(v::parse_date),
@@ -1830,7 +1886,7 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
     {
         parsed = statement::parse(&req.content, format, None).map_err(|_| AppError::field("content", "unreadable"))?;
     }
-    let keys = dedupe_keys(&a.salt, &parsed.lines);
+    let mut keys = dedupe_keys(&a.salt, &parsed.lines);
     let existing: HashSet<Vec<u8>> =
         sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
             .bind(id)
@@ -1838,7 +1894,19 @@ async fn prepare(st: &AppState, id: Uuid, a: &AccountData, req: &ImportIn) -> Ap
             .await?
             .into_iter()
             .collect();
-    let duplicate = keys.iter().map(|k| existing.contains(k)).collect();
+    // Keep recognising legacy imports whose bank-assigned IDs were not retained.
+    let mut seen = HashSet::new();
+    let duplicate = keys
+        .iter_mut()
+        .zip(&parsed.lines)
+        .map(|(key, line)| {
+            let legacy = existing.contains(key);
+            if let Some(id) = &line.fitid {
+                *key = crypto::sha256(format!("{}|ofx|{id}", a.salt).as_bytes()).to_vec();
+            }
+            !seen.insert(key.clone()) || legacy || existing.contains(key)
+        })
+        .collect();
     let mut warnings = Vec::new();
     let stated = parsed.account.as_deref().map(v::compact_upper);
     if let (Some(iban), Some(stated)) = (&a.iban, &stated) {
@@ -2150,8 +2218,8 @@ pub(crate) async fn feed_import(
 
 /// Pairs a feed line with the account's line from the other source that has the same bank reference and
 /// amount (`refkey`) and no partner yet, first one under its own key (the bank gave both the same id); returns whether
-/// it did, so the line is not added. A statement line takes over a notified line: the line keeps its id, date, amount
-/// and reconciliation, and takes the statement's key, and its text and balance while not reconciled (a reconciled
+/// it did, so the line is not added. A statement line takes over a notified line: the line keeps its id and takes the final amount, date and key
+/// while unmatched, and its text and balance while not reconciled (a reconciled
 /// line's postings keep what they showed); it leaves its notification batch. A notified line arriving after its
 /// statement line is only recorded on it. Either way the notification's key stays on the line (`alt`, the line's own
 /// key when both had the same id): paired, it pairs with nothing else. The row is locked, and a statement line takes
@@ -2182,8 +2250,8 @@ async fn pair(
         tx.commit().await?;
         return Ok(n == 1);
     }
-    let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, data FROM bank_transactions WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND provisional \
+    let row: Option<(Uuid, Date, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, date, data FROM bank_transactions WHERE account_id = $1 AND (refkey = $2 OR dedupe = $3) AND provisional \
          AND voided_at IS NULL ORDER BY dedupe = $3 DESC, date, created_at LIMIT 1 FOR UPDATE",
     )
     .bind(account)
@@ -2191,9 +2259,9 @@ async fn pair(
     .bind(key)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, sealed)) = row else { return Ok(false) };
+    let Some((id, day, sealed)) = row else { return Ok(false) };
     let lease = lock_line(st, id).await?;
-    let done = take_over(&mut tx, ctx, id, &sealed, line, key).await;
+    let done = take_over(st, &mut tx, ctx, (id, account, day), &sealed, line, key).await;
     let done = match done {
         Ok(()) => tx.commit().await.map_err(AppError::from),
         Err(e) => Err(e),
@@ -2204,14 +2272,27 @@ async fn pair(
 
 /// `pair`'s statement line taking over notified line `id` (its sealed data as locked in `tx`).
 async fn take_over(
+    st: &AppState,
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    id: Uuid,
+    (id, account, day): (Uuid, Uuid, Date),
     sealed: &[u8],
     line: &Line,
     key: &[u8],
 ) -> AppResult<()> {
     let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, sealed)?;
+    if day != line.date || data.amount != round2(line.amount) {
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, [day, line.date]).await?;
+        reconciliation::ensure_open_in(tx, ctx, account, day.min(line.date)).await?;
+        if data.status() != "unmatched" {
+            return Err(AppError::conflict(
+                "feed_line_changed",
+                "The statement changed a notified amount or date. Reset the line and sync again.",
+            ));
+        }
+        data.amount = round2(line.amount);
+        data.balance = None;
+    }
     if data.status() == "unmatched" {
         data.description = line.description.chars().take(1000).collect();
         if let Some(r) = &line.reference {
@@ -2226,11 +2307,12 @@ async fn take_over(
     // not take the statement's line with it, which the next sync would not bring back past its overlap.
     sqlx::query(
         "UPDATE bank_transactions SET dedupe = $2, alt = dedupe, provisional = false, import_id = NULL, \
-         data = $3, updated_at = clock_timestamp() WHERE id = $1",
+         data = $3, date=$4, updated_at = clock_timestamp() WHERE id = $1",
     )
     .bind(id)
     .bind(key)
     .bind(seal_doc(&ctx.dek, "bank_transactions", id, &data))
+    .bind(line.date)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -2427,6 +2509,9 @@ fn balance(a: &AccountData, lines: &[&Tx]) -> Decimal {
 
 #[derive(Deserialize)]
 struct AccountQuery {
+    offset: Option<usize>,
+    q: Option<String>,
+    line: Option<Uuid>,
     account_id: Option<Uuid>,
     status: Option<String>,
     limit: Option<usize>,
@@ -2547,15 +2632,68 @@ async fn list_transactions(
     Query(q): Query<AccountQuery>,
 ) -> AppResult<Json<Value>> {
     let status = q.status.filter(|s| ["unmatched", "matched", "categorised", "ignored"].contains(&s.as_str()));
-    let mut all = load_txs(&st, &ctx, q.account_id, status.as_deref()).await?;
-    if q.account_id.is_none() {
-        // An archived account's lines show only when it is asked for.
-        let archived: HashSet<Uuid> =
-            load_accounts(&st, &ctx).await?.into_iter().filter(|(_, a)| a.archived).map(|(id, _)| id).collect();
-        all.retain(|t| !archived.contains(&t.account_id));
-    }
+    let archived: Vec<Uuid> = if q.account_id.is_none() && q.line.is_none() {
+        load_accounts(&st, &ctx).await?.into_iter().filter(|(_, a)| a.archived).map(|(id, _)| id).collect()
+    } else {
+        Vec::new()
+    };
     let limit = q.limit.unwrap_or(1000).min(5000);
-    Ok(Json(json!({ "total": all.len(), "items": all.iter().take(limit).map(tx_json).collect::<Vec<_>>() })))
+    let offset = q.offset.unwrap_or_default();
+    let query = q.q.unwrap_or_default().trim().to_lowercase();
+    // Search needs plaintext. Otherwise fetch just the sealed rows on the requested page.
+    // Count and page share a snapshot, even for an offset past the last transaction.
+    let paging = query.is_empty();
+    let rows = sqlx::query(
+        "WITH hits AS (
+           SELECT id, date, created_at FROM bank_transactions
+           WHERE company_id=$1 AND voided_at IS NULL AND ($2::uuid IS NULL OR account_id=$2)
+           AND ($3::text IS NULL OR status=$3) AND ($4::uuid IS NULL OR id=$4) AND account_id <> ALL($5)
+         ), page AS (
+           SELECT id FROM hits ORDER BY date DESC,created_at DESC,id DESC LIMIT $6 OFFSET $7
+         )
+         SELECT totals.n,t.id,t.account_id,t.import_id,t.date,t.data,t.provisional,t.updated_at
+         FROM (SELECT count(*) AS n FROM hits) totals LEFT JOIN page ON true
+         LEFT JOIN bank_transactions t ON t.id=page.id AND t.company_id=$1
+         ORDER BY t.date DESC,t.created_at DESC,t.id DESC",
+    )
+    .bind(ctx.id)
+    .bind(q.account_id)
+    .bind(status)
+    .bind(q.line)
+    .bind(archived)
+    .bind(paging.then_some(limit as i64))
+    .bind(if paging { i64::try_from(offset).unwrap_or(i64::MAX) } else { 0 })
+    .fetch_all(&st.db)
+    .await?;
+    let mut total = if paging { rows.first().map_or(0, |r| r.get::<i64, _>("n") as usize) } else { 0 };
+    let mut items = Vec::new();
+    for row in &rows {
+        if row.get::<Option<Uuid>, _>("id").is_none() {
+            break;
+        }
+        let t = decode_tx(&ctx, row)?;
+        let d = &t.data;
+        if !query.is_empty()
+            && !format!(
+                "{} {} {} {}",
+                d.description,
+                d.counterparty.as_deref().unwrap_or(""),
+                d.reference.as_deref().unwrap_or(""),
+                d.amount
+            )
+            .to_lowercase()
+            .contains(&query)
+        {
+            continue;
+        }
+        if paging || (total >= offset && items.len() < limit) {
+            items.push(tx_json(&t));
+        }
+        if !paging {
+            total += 1;
+        }
+    }
+    Ok(Json(json!({"total":total,"items":items})))
 }
 
 // --- Suggestions ------------------------------------------------------------
@@ -2875,16 +3013,34 @@ fn suggest(
         return Vec::new();
     }
     let text = d.text();
-    let (flat, text_words) = (norm(&text), words(&text));
+    let text_words = words(&text);
+    // Compare whole alphanumeric runs, allowing internal formatting (INV-00004, spaced IBANs).
+    let tokens: Vec<_> =
+        text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(str::to_uppercase).collect();
+    let contains_id = |id: &str| {
+        tokens.iter().enumerate().any(|(i, _)| {
+            let mut rest = id;
+            for token in &tokens[i..] {
+                let Some(tail) = rest.strip_prefix(token.as_str()) else {
+                    return false;
+                };
+                if tail.is_empty() {
+                    return true;
+                }
+                rest = tail;
+            }
+            false
+        })
+    };
     let has_name = |name: &str| words(name).iter().any(|w| text_words.contains(w));
-    let has_number = |n: &str| norm(n).len() >= 3 && flat.contains(&norm(n));
+    let has_number = |n: &str| {
+        let n = norm(n);
+        n.len() >= 3 && contains_id(&n)
+    };
     // Resolve the destination before scoring amounts. A named invoice or receipt for a
     // different customer must never win over the virtual account, even for an exact amount.
-    let mut owners = book
-        .virtual_accounts
-        .iter()
-        .filter(|(_, ids)| ids.iter().any(|id| flat.contains(id.as_str())))
-        .map(|(id, _)| *id);
+    let mut owners =
+        book.virtual_accounts.iter().filter(|(_, ids)| ids.iter().any(|id| contains_id(id))).map(|(id, _)| *id);
     let owner = if d.amount > Decimal::ZERO { owners.next() } else { None };
     let belongs = |customer| owner.is_none() || customer == owner;
     if owner.is_some()
@@ -3360,6 +3516,31 @@ async fn suggestions(
     out.extend(payroll_candidates(&st, &ctx, &t, &a).await?);
     out.sort_by_key(|c| std::cmp::Reverse(c.score));
     out.truncate(5);
+    // A spread is for a member to review. Never feed these candidates to bulk acceptance.
+    if !t.data.aggregate && t.data.status() == "unmatched" {
+        let accounts = load_accounts(&st, &ctx).await?.into_iter().collect::<HashMap<_, _>>();
+        let lines = load_txs(&st, &ctx, None, Some("categorised")).await?;
+        let paired = transfer_pairs(&accounts, &lines);
+        for o in &lines {
+            let Some(other) = accounts.get(&o.account_id) else { continue };
+            if o.data.account.as_deref() != Some(&a.ledger_code)
+                || other.archived
+                || other.currency == a.currency
+                || o.data.transfer_peer.is_some()
+                || paired.contains_key(&o.id)
+                || (o.date - t.date).whole_days().abs() > 5
+                || o.data.amount.is_sign_negative() == t.data.amount.is_sign_negative()
+            {
+                continue;
+            }
+            let gain = round2(t.data.amount * a.rate()) + round2(o.data.amount * o.rate(other));
+            let detail = format!(
+                "{} · {} · {} {} · FX AED {gain:+.2}",
+                other.ledger_code, o.date, other.currency, o.data.amount
+            );
+            out.push(candidate("transfer", o.id, other.name.clone(), detail, t.data.amount.abs(), 55, vec!["date"]));
+        }
+    }
     Ok(Json(json!(out)))
 }
 
@@ -3609,8 +3790,8 @@ async fn match_line(
             _ => Err(AppError::field("links", "facility_only")),
         };
     }
-    // Money in on a card is a refund or the card's payment, never a customer's: categorise it instead.
-    if a.card() && t.data.amount > Decimal::ZERO {
+    // A card payment can be an own-account transfer, never a customer's receipt.
+    if a.card() && t.data.amount > Decimal::ZERO && !links.iter().any(|l| l.kind == "transfer") {
         return Err(AppError::field("links", "card_money_in"));
     }
     if links.iter().any(|l| l.kind == "payout") {
@@ -4331,12 +4512,20 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at, t.data.amount).await?;
         }
         let from = t.data.status();
-        let mut peer = if let Some(id) = t.data.transfer_peer.take() {
+        let explicit = t.data.transfer_peer.take();
+        let mut counterpart = explicit;
+        if explicit.is_none() && !t.data.fixed_transfer && t.data.account.as_deref().is_some_and(bank_code_ok) {
+            let accounts = load_accounts(st, ctx).await?.into_iter().collect();
+            let lines = load_txs(st, ctx, None, Some("categorised")).await?;
+            counterpart = transfer_pairs(&accounts, &lines).get(&t.id).map(|p| p.id);
+        }
+        let mut peer = if let Some(id) = counterpart {
             let mut other = load_tx(st, ctx, id).await?;
             reconcilable(st, ctx, &other).await?;
-            if other.data.transfer_peer.take() != Some(t.id) {
+            if other.data.transfer_peer.take() != explicit.map(|_| t.id) {
                 return Err(AppError::conflict("already_reconciled", "The counterpart changed. Reload the statement"));
             }
+            other.data.fixed_transfer = true;
             Some(other)
         } else {
             None
@@ -4448,9 +4637,9 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     let oa = load_account(st, ctx, o.account_id).await?;
     let from = o.data.status();
     let waits = from == "unmatched";
-    let incoming = -round2(t.data.amount * a.rate());
     if o.account_id == t.account_id
-        || (round2(o.data.amount * oa.rate()) != incoming && round2(o.data.amount * o.rate(&oa)) != incoming)
+        || (oa.currency == a.currency && o.data.amount != -t.data.amount)
+        || o.data.amount.is_sign_negative() == t.data.amount.is_sign_negative()
         || (t.date - o.date).whole_days().abs() > 5
         || !(waits || o.data.account.as_deref() == Some(a.ledger_code.as_str()))
     {
@@ -4743,6 +4932,7 @@ async fn categorise_tx(
         }
     }
     let from = t.data.status();
+    let previous_transfer = t.data.account.as_ref().is_some_and(|c| accounts.iter().any(|(_, a)| a.ledger_code == *c));
     if single {
         let x = splits.remove(0);
         (t.data.account, t.data.vat, t.data.splits, t.data.dims) = (Some(x.account), x.vat, Vec::new(), x.dims);
@@ -4776,7 +4966,57 @@ async fn categorise_tx(
         _ => return Err(AppError::field("tax_period", "invalid")),
     };
     let mut tx = ctx.begin(&st.db).await?;
-    save_line(&mut tx, ctx, t, from).await?;
+    let target = accounts.iter().find(|(_, a)| single && a.ledger_code == code);
+    let mut peer = None;
+    if previous_transfer || target.is_some() {
+        // Serialize reciprocal categorisations before looking for the other leg.
+        sqlx::query("SELECT id FROM bank_accounts WHERE company_id=$1 ORDER BY id FOR UPDATE")
+            .bind(ctx.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let chart = accounts.iter().cloned().collect::<HashMap<_, _>>();
+        let mut lines = load_txs(st, ctx, None, Some("categorised")).await?;
+        let paired = transfer_pairs(&chart, &lines);
+        if paired.contains_key(&t.id) {
+            return Err(AppError::conflict("already_reconciled", "Undo this transfer first"));
+        }
+        if let (Some((id, to)), Some(own)) = (target, own) {
+            let mut spread = false;
+            let pick = lines.iter().position(|o| {
+                if o.account_id != *id
+                    || o.data.account.as_deref() != Some(&own.ledger_code)
+                    || paired.contains_key(&o.id)
+                    || o.data.transfer_peer.is_some()
+                    || (o.date - t.date).whole_days().abs() > 5
+                    || o.data.amount.is_sign_negative() == t.data.amount.is_sign_negative()
+                {
+                    return false;
+                }
+                if own.currency == to.currency {
+                    return t.data.amount == -o.data.amount;
+                }
+                spread = true;
+                let sent = round2(t.data.amount * t.rate(own));
+                let received = round2(o.data.amount * o.rate(to));
+                (sent + received).abs() * Decimal::ONE_HUNDRED <= sent.max(received)
+            });
+            if let Some(index) = pick {
+                let mut o = lines.swap_remove(index);
+                reconcilable(st, ctx, &o).await?;
+                t.data.transfer_peer = Some(o.id);
+                o.data.transfer_peer = Some(t.id);
+                peer = Some(o);
+            } else if spread {
+                return Err(AppError::field("account", "confirm_transfer"));
+            }
+            t.data.fixed_transfer = true;
+        }
+    }
+    if let Some(o) = peer.as_mut() {
+        save_pair(&mut tx, ctx, t, from, o, "categorised").await?;
+    } else {
+        save_line(&mut tx, ctx, t, from).await?;
+    }
     crate::tax_account::link_bank_line(&mut tx, ctx, t.id, payment).await?;
     tx.commit().await?;
     let parts: Vec<&str> = t.data.parts().into_iter().map(|p| p.0).collect();
@@ -4834,7 +5074,7 @@ async fn ignore(
     Ok(Json(tx_json(&t)))
 }
 
-/// Reset detaches a rule's purchase, but the sealed line history still identifies it (including
+/// Reset detaches a rule or facility purchase, but the sealed line history still identifies it (including
 /// resets before this check). Never infer ownership from a supplier, amount or provider reference.
 async fn prior_purchase(st: &AppState, ctx: &CompanyCtx, line: Uuid) -> AppResult<Option<Uuid>> {
     let changes: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
@@ -4851,7 +5091,7 @@ async fn prior_purchase(st: &AppState, ctx: &CompanyCtx, line: Uuid) -> AppResul
     for (id, data) in changes {
         let change: Change = open_doc(&ctx.dek, "revisions", id, &data)?;
         if let Some(t) = change.before
-            && t.by.as_deref() == Some("rule")
+            && (t.by.as_deref() == Some("rule") || t.facility.as_ref().is_some_and(|r| r.part == "charge"))
             && let [l] = t.links.as_slice()
             && l.kind == "expense"
         {
@@ -4915,7 +5155,7 @@ async fn expense_for_line(
         // Entered by a person (a bank rule's expense carries no custom fields).
         crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     }
-    if by == Some("rule")
+    if (by == Some("rule") || t.data.facility.as_ref().is_some_and(|r| r.part == "charge"))
         && let Some(id) = prior_purchase(st, ctx, t.id).await?
     {
         let lease = claim(st, id).await?;
@@ -4933,7 +5173,7 @@ async fn expense_for_line(
                 return Err(AppError::field("links", "payment_not_matchable"));
             }
             t.data.links = vec![purchase_link(&e)];
-            t.data.by = Some("rule".into());
+            t.data.by = by.map(str::to_string);
             save_tx(st, ctx, t, "unmatched").await?;
             Ok(e)
         }
@@ -5235,13 +5475,17 @@ async fn match_facility(
             crate::facilities::Plan::Post(_, trued_up) => *trued_up,
             crate::facilities::Plan::Charge { .. } => None,
         };
-        t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone(), trued_up });
+        t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone(), trued_up, payoff: l.payoff });
         match plan {
             crate::facilities::Plan::Post(splits, _) => {
                 categorise_tx(st, ctx, t, splits, None, None, None, None, false).await
             }
             crate::facilities::Plan::Charge { supplier, treatment } => {
-                let draft = expense_draft(t, a, &supplier, "bank_charges", &treatment);
+                let mut draft = expense_draft(t, a, &supplier, "bank_charges", &treatment);
+                // A debit establishes payment, not receipt of a tax invoice (VAT Decree-Law Art. 55).
+                // Keep the payment date when the accountant later records receipt on the purchase.
+                draft.paid_at = Some(t.date.to_string());
+                draft.recoverable_percent = Decimal::ZERO;
                 expense_for_line(st, ctx, t, draft, by, false).await.map(|_| ())
             }
         }
@@ -6003,7 +6247,7 @@ fn transfer_pairs<'a>(accounts: &HashMap<Uuid, AccountData>, txs: &'a [Tx]) -> H
             }
             match (t.data.transfer_peer, received.data.transfer_peer) {
                 (Some(credit), Some(debit)) => credit == received.id && debit == t.id,
-                (None, None) => {
+                (None, None) if !t.data.fixed_transfer && !received.data.fixed_transfer => {
                     let sent = round2(-t.data.amount * t.rate(&accounts[source]));
                     (sent - aed).abs() * Decimal::ONE_HUNDRED <= aed && (t.date - received.date).whole_days().abs() <= 5
                 }
@@ -6070,10 +6314,22 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
             && let Some(sent) = pairs.get(&t.id)
         {
             let diff = aed - round2(-sent.data.amount * sent.rate(&accounts[&sent.account_id]));
-            if diff > Decimal::ZERO {
-                out.push(posting(&a.ledger_code, acct::FX_DIFFERENCES, diff));
-            } else if diff < Decimal::ZERO {
-                out.push(posting(acct::FX_DIFFERENCES, &a.ledger_code, -diff));
+            if !diff.is_zero() {
+                let mut spread = if diff > Decimal::ZERO {
+                    posting(&a.ledger_code, acct::FX_DIFFERENCES, diff)
+                } else {
+                    posting(acct::FX_DIFFERENCES, &a.ledger_code, -diff)
+                };
+                let source = &accounts[&sent.account_id];
+                let (currency, amount) = if source.currency == "AED" {
+                    (&a.currency, t.data.amount)
+                } else {
+                    (&source.currency, -sent.data.amount)
+                };
+                for line in spread.lines.iter_mut().filter(|l| l.account == acct::FX_DIFFERENCES) {
+                    line.transfer = Some(crate::ledger::Fcy { currency: currency.clone(), amount });
+                }
+                out.push(spread);
             }
             continue;
         }
@@ -6648,6 +6904,11 @@ mod tests {
     #[test]
     fn invoice_suggestions_rank_number_and_name() {
         let b = book();
+        for text in ["DESERT ROSE TRADING REF INV-000040", "XINV00004", "90000123456789"] {
+            let candidates =
+                suggest(&line("1050.00", text), (Uuid::nil(), day("2026-12-05")), (Uuid::nil(), "AED", "1010"), &b);
+            assert!(auto_pick(&candidates).is_none(), "{text}");
+        }
         let c = suggest(
             &line("1050.00", "IPI TT REF INV00004 OASIS RETAIL"),
             (Uuid::nil(), day("2026-12-05")),
@@ -6971,6 +7232,7 @@ mod tests {
             amount: d("-5.00"),
             description: "COFFEE".into(),
             batch_identity: None,
+            fitid: None,
             reference: None,
             counterparty: None,
             balance: None,

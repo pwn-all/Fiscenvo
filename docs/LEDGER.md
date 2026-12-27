@@ -244,7 +244,7 @@ in 1100 that day (less payments and refunds, and what is written off as a bad de
 retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
 retention still payable (2010). The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
-lines matched or posted, not lines still to reconcile) at the rates they were posted at: a line categorised or matched
+lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
 rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
 currencies held only in bank accounts too. The difference posts to **7310 Unrealised exchange differences** (source
@@ -253,7 +253,7 @@ difference as realised. Example: an open USD 1,000 invoice at 3.6725 revalued on
 7310 that day and takes it back on 1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only
 (the cash basis books money only), one per day (`409 conflict`), and refused (and kept) when the day or the next is in
 a closed period (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
-differences) gives the realised and unrealised amounts per currency with what makes them up; the general ledger shows
+differences) includes transfer spreads and employee claim differences. Unrealised amounts appear on accrual only. The general ledger shows
 each receivable, payable and payment line's amount in the document's currency (`fcy`).
 
 ## Fixed assets
@@ -848,7 +848,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
 | GET | `/reports/general-ledger?account&from&to&basis&format` | viewer | opening, lines with running balance and `fcy` (`{ currency, amount }` in the document's currency, on receivable, payable and payment lines), closing; `format=csv\|xlsx\|pdf` for a file |
 | GET | `/reports/by-dimension?dimension&report=pl\|tb\|bs&from&to&basis` | viewer | a column per value of a tracking dimension, the unassigned part and the total ([DIMENSIONS.md](DIMENSIONS.md#reports)); the reports above (and `/postings`) take `dimension` and `value` (a value id or `none`) for one value's figures |
-| GET | `/reports/fx?from&to` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
+| GET | `/reports/fx?from&to&basis` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
 | GET | `/fx-revaluations` | viewer | runs, newest first: `{ id, date, rates, sources, effect }` (`effect`: the gain per currency on its day) |
 | POST | `/fx-revaluations` | accountant | `{ date, rates?: { USD: "3.68" } }` → `201` run; each currency the books hold that day at the rate given, else the Central Bank's (`422 rates.<CUR>: required` when none); `422 date: out_of_range` (future); `409 conflict` (the day has one); `409 period_locked`; `409 no_free_code` (7310) |
 | DELETE | `/fx-revaluations/:id` | accountant | `204`; `409 period_locked` when its day or the next is closed |

@@ -237,8 +237,49 @@ async fn flows(
         }
     }
     if ctx.reaches(crate::access::Area::Purchases, false) {
+        // Count each sent transfer once, net of its credits. The open balances already
+        // exclude allocations settled by earlier bank matches and non-cash set-offs.
+        let mut sent = std::collections::HashSet::new();
+        if ctx.reaches(crate::access::Area::Bank, false) {
+            let open: HashMap<_, _> = books
+                .expenses()
+                .iter()
+                .filter(|e| e.booked() && e.is_bill())
+                .map(|e| (e.id, e.open_balance().max(Decimal::ZERO)))
+                .collect();
+            for batch in crate::supplier_payments::sent_batches(st, ctx).await? {
+                if batch.data.method == "cheque" {
+                    continue;
+                }
+                let date = v::parse_date(&batch.data.execution_date).unwrap_or(today).max(today);
+                for transfer in crate::supplier_payments::transfers(&batch.data.items) {
+                    if transfer.amount.is_zero() {
+                        continue;
+                    }
+                    let mut net = Decimal::ZERO;
+                    for item in &transfer.items {
+                        let amount = open.get(&item.expense_id).copied().unwrap_or_default().min(item.amount.abs());
+                        if item.amount.is_sign_negative() {
+                            net -= amount;
+                        } else {
+                            sent.insert(item.expense_id);
+                            net += amount;
+                        }
+                    }
+                    if net > Decimal::ZERO {
+                        out.push(Flow {
+                            date,
+                            amount: -round2(net * batch.data.rate),
+                            source: "payable",
+                            label: format!("{} {}", batch.number, transfer.items[0].supplier_name),
+                            id: None,
+                        });
+                    }
+                }
+            }
+        }
         for e in books.expenses() {
-            if !e.is_bill() || !e.booked() || e.data.credit_note {
+            if sent.contains(&e.id) || !e.is_bill() || !e.booked() || e.data.credit_note {
                 continue;
             }
             let open = e.open_balance();
@@ -291,7 +332,8 @@ async fn flows(
         }
         // shortcut: cheques in another currency are left out (their AED depends on the documents they pay); count them
         // in AED when such cheques become common.
-        for c in crate::cheques::open_for_bank(st, ctx).await?.into_iter().filter(|c| !c.by_hand && c.currency == "AED")
+        for c in
+            crate::cheques::open_for_forecast(st, ctx).await?.into_iter().filter(|c| !c.by_hand && c.currency == "AED")
         {
             let amount = if c.incoming { c.amount } else { -c.amount };
             let label = format!("Cheque {} {}", c.number, c.party);

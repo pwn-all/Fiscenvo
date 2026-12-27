@@ -14,6 +14,8 @@ pub struct Line {
     pub reference: Option<String>,
     pub counterparty: Option<String>,
     pub balance: Option<Decimal>,
+    #[serde(skip)]
+    pub(crate) fitid: Option<String>,
     /// For an aggregate booking only, the text and reference previously used for duplicate
     /// detection. Re-imports must still recognise the original statement.
     #[serde(skip)]
@@ -76,8 +78,8 @@ pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Pa
     let text = text.trim_start_matches('\u{feff}');
     match format {
         "camt053" => camt053(text),
-        "mt940" => Ok(mt940(text)),
-        "ofx" => Ok(ofx(text)),
+        "mt940" => mt940(text),
+        "ofx" => ofx(text),
         "qif" => Ok(qif(text)),
         _ => Ok(csv(text, mapping)),
     }
@@ -379,6 +381,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             counterparty: cell(row, m.counterparty).map(str::to_string),
             balance: num(m.balance).flatten(),
             batch_identity: None,
+            fitid: None,
         });
     }
     m.date_format = format.into();
@@ -390,7 +393,17 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
 // MT940
 // ---------------------------------------------------------------------------
 
-fn mt940(text: &str) -> Parsed {
+fn header(slot: &mut Option<String>, value: Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        if slot.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(&value)) {
+            return Err("mixed_statement".into());
+        }
+        *slot = Some(value);
+    }
+    Ok(())
+}
+
+fn mt940(text: &str) -> Result<Parsed, String> {
     let mut out = Parsed { format: "mt940", ..Default::default() };
     // Tag blocks: ":61:" starts a field, continuation lines belong to it until the next tag.
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -414,12 +427,13 @@ fn mt940(text: &str) -> Parsed {
     let mut balance: Option<Decimal> = None;
     for (n, (tag, value)) in fields.iter().enumerate() {
         match tag.as_str() {
-            "25" => out.account = Some(value.trim().to_string()),
+            "25" => header(&mut out.account, Some(value.trim().to_string()))?,
+            "62F" | "62M" => header(&mut out.currency, value.trim().get(7..10).map(str::to_string))?,
             "60F" | "60M" => {
                 // C/D mark, YYMMDD, currency, amount
                 let v = value.trim();
                 let sign = if v.starts_with('D') { -Decimal::ONE } else { Decimal::ONE };
-                out.currency = v.get(7..10).map(str::to_string);
+                header(&mut out.currency, v.get(7..10).map(str::to_string))?;
                 balance = v.get(10..).and_then(|a| amount(a, true)).map(|a| a * sign);
             }
             "61" => match mt940_line(value) {
@@ -458,7 +472,7 @@ fn mt940(text: &str) -> Parsed {
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// `:61:` = value date YYMMDD, [entry date MMDD], C/D/RC/RD, [funds code], amount, type, ref[//bank ref], details.
@@ -511,6 +525,7 @@ fn mt940_line(value: &str) -> Option<Line> {
         counterparty: None,
         balance: None,
         batch_identity: None,
+        fitid: None,
     })
 }
 
@@ -639,6 +654,7 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 counterparty,
                 balance,
                 batch_identity,
+                fitid: None,
             });
         }
     }
@@ -663,10 +679,14 @@ fn ofx_field(block: &str, tag: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn ofx(text: &str) -> Parsed {
+fn ofx(text: &str) -> Result<Parsed, String> {
     let mut out = Parsed { format: "ofx", ..Default::default() };
-    out.account = ofx_field(text, "ACCTID");
-    out.currency = ofx_field(text, "CURDEF");
+    // Only the account in a statement header identifies its owner. Transfers may also name a destination.
+    for block in text.split("<STMTRS>").flat_map(|s| s.split("<CCSTMTRS>")) {
+        let head = block.split("<STMTTRN>").next().unwrap_or_default();
+        header(&mut out.account, ofx_field(head, "ACCTID"))?;
+        header(&mut out.currency, ofx_field(head, "CURDEF"))?;
+    }
     for (n, block) in text.split("<STMTTRN>").skip(1).enumerate() {
         let block = block.split("</STMTTRN>").next().unwrap_or(block);
         let value = ofx_field(block, "TRNAMT").and_then(|a| amount(&a, false));
@@ -679,8 +699,8 @@ fn ofx(text: &str) -> Parsed {
         };
         let (name, memo) = (ofx_field(block, "NAME"), ofx_field(block, "MEMO"));
         let description = [name.clone(), memo].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let reference =
-            ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| ofx_field(block, "FITID"));
+        let fitid = ofx_field(block, "FITID");
+        let reference = ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| fitid.clone());
         out.lines.push(Line {
             date: day,
             amount: value,
@@ -689,9 +709,10 @@ fn ofx(text: &str) -> Parsed {
             counterparty: name,
             balance: None,
             batch_identity: None,
+            fitid,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Quicken Interchange Format: records of `D` date, `T` amount, `P` payee, `M` memo, `N` number, ended by `^`.
@@ -737,6 +758,7 @@ fn qif(text: &str) -> Parsed {
             counterparty: payee,
             balance: None,
             batch_identity: None,
+            fitid: None,
         });
     }
     out
