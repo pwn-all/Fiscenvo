@@ -72,7 +72,8 @@ removed.
 - income and expense accounts: the intercompany sale and the matching cost;
 - receivables, accrued income, prepayments, payables, deferred revenue and accrued expenses: the
   amounts the members owe each other, including customer and supplier retentions in their designated accounts.
-  Closing-rate runs and their reversals follow the underlying documents so unrelated balances remain. The
+  Closing-rate runs and their reversals follow the underlying documents, whatever each member's ledger rules
+  date, so unrelated balances remain. The
   reconciliation lists sales from their ledger booking date and imported items from cutover.
 
 **What stays.**
@@ -88,8 +89,16 @@ A unique capital bill between those members with the same document number and ne
 carries the seller's book value into the buyer's register for group reporting. Depreciation then follows the
 buyer's terms on that adjusted basis. At AED 100,000 proceeds and AED 80,000 carrying value, remove AED 20,000
 from the buyer's cost. Unmatched amounts stay in intercompany differences for review. The Tax Group uses the
-same adjustments in its computation and accounting schedule for transfers under the applicable ledger rules
-while both are members (CT Law Art. 42(1), MD 301/2024 Art. 6(2), IFRS 10.B86(c)).
+same adjustments in its computation and accounting schedule for transfers while both are members, whatever each
+member's own ledger rules date (CT Law Art. 42(1), MD 301/2024 Art. 6(2), IFRS 10.B86(c)). The private-use share
+of an eliminated disposal loss or depreciation is not added back. A group return marked filed keeps its figures:
+where it deducted the seller's disposal, correct it with a voluntary disclosure.
+
+**An asset taken back.** When the seller's credit note for returned goods puts the asset back in its register, the
+buyer records the supplier credit note and writes the asset off for nothing. The group reverses that write-off and
+the depreciation the buyer charged, because the seller's register resumes at the value the asset left with. If the
+capital bill was not matched, this needs a supplier credit note naming the bill as the invoice it adjusts, for
+the bill's whole net; otherwise the write-off stays in the group's costs and in intercompany differences.
 
 **Unrealised profit on stock (accrual basis).** Goods one member sells to another stay inside the group until the
 buyer sells them on. When the buyer receives them into stock with a receipt linked to its purchase of the seller's

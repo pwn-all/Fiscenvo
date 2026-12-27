@@ -4745,9 +4745,26 @@ async fn transfer_asset(
     life: u32,
     private: &str,
 ) {
-    let buyer = customer(b, parent, "Falcon Services LLC", "100345345300003").await;
     let base = format!("/api/companies/{parent}");
     let van=b.ok("POST",&format!("{base}/ledger/fixed-assets"),Some(json!({"name":"Van","acquired":"2025-01-01","cost":cost,"residual":cost,"useful_life_months":60,"paid_from":"1010"}))).await;
+    sell_asset(b, parent, sub, &van, (price, vat), life, private, None).await;
+}
+
+/// Sells the seller's asset to the other member on 31 December 2025. The buyer's capital bill has the invoice's number
+/// unless `number` is given. Returns the invoice and the bill.
+#[allow(clippy::too_many_arguments)]
+async fn sell_asset(
+    b: &mut Browser,
+    parent: &str,
+    sub: &str,
+    van: &Value,
+    (price, vat): (&str, &str),
+    life: u32,
+    private: &str,
+    number: Option<&str>,
+) -> (Value, Value) {
+    let buyer = customer(b, parent, "Falcon Services LLC", "100345345300003").await;
+    let base = format!("/api/companies/{parent}");
     let draft=b.ok("POST",&format!("{base}/invoices"),Some(json!({"kind":"invoice","customer_id":buyer,"issue_date":"2025-12-31","currency":"AED","payment_means":"30",
         "lines":[{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421","unit_code":"H87","quantity":"1","unit_price":price,"tax_category":"S"}]}))).await;
     let sale = b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
@@ -4760,7 +4777,7 @@ async fn transfer_asset(
     .await;
     let class=b.ok("POST",&format!("{base}/ledger/asset-classes"),Some(json!({"name":"Vans","cost_account":"1500","accumulated_account":"1590","expense_account":"7401","method":"straight_line","useful_life_months":life}))).await;
     let bill=b.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2025-12-31","supplier_name":"Falcon Holding LLC","class_id":class["id"],"private_percent":private,"supplier_trn":"100123456700003","supplier_country":"AE",
-        "document_number":sale["number"],"description":"Van","category":"office","currency":"AED","net_amount":price,"vat_amount":vat,"treatment":"standard","recoverable_percent":"100",
+        "document_number":number.map_or(sale["number"].clone(), Value::from),"description":"Van","category":"office","currency":"AED","net_amount":price,"vat_amount":vat,"treatment":"standard","recoverable_percent":"100",
         "due_date":"2026-01-31","capitalize":true,"useful_life_months":life}))).await;
     b.ok(
         "PUT",
@@ -4768,6 +4785,17 @@ async fn transfer_asset(
         Some(json!({"in_use_from":"2026-01-01"})),
     )
     .await;
+    (sale, bill)
+}
+
+/// The books of `company` up to the day before `from` are closed under the earlier ledger rules.
+async fn ledger_rules(db: &sqlx::PgPool, company: &str, from: Option<&str>) {
+    sqlx::query("UPDATE companies SET ledger_rules_from = $2::text::date WHERE id = $1::text::uuid")
+        .bind(company)
+        .bind(from)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -4788,37 +4816,106 @@ async fn asset_before_group_entry() {
 
 #[tokio::test]
 async fn group_asset_transfer() {
-    let Some((mut b, _)) = owner("group-asset").await else { return };
+    let Some((mut b, db)) = owner("group-asset").await else { return };
     let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
     let group = report.strip_suffix("/corporate-tax").unwrap();
     book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
     transfer_asset(&mut b, &parent, &sub, "80000", ("100000", "5000"), 40, "10").await;
+    // Neither, one or both members closed the sale's day under the earlier rules: the group's figures are the same.
+    let closed = Some("2026-01-01");
+    for (seller, buyer) in [(None, None), (closed, None), (None, closed), (closed, closed)] {
+        ledger_rules(&db, &parent, seller).await;
+        ledger_rules(&db, &sub, buyer).await;
+        let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+        assert_eq!(r["result"]["accounting_income"], "500000.00", "{r}");
+        assert_eq!(r["result"]["tax"], "11250.00");
+        assert_eq!(r["mismatches"], json!([]));
+        let pnl = r["schedule"]["profit_or_loss"].as_array().unwrap();
+        assert_eq!(pnl.iter().find(|x| x["key"] == "net_profit").unwrap()["amount"], "500000.00");
+        let fp = r["schedule"]["financial_position"].as_array().unwrap();
+        assert_eq!(fp.iter().find(|x| x["key"] == "ppe").unwrap()["amount"], "80000.00");
+        let tb = b.ok("GET", &format!("{group}/report?kind=tb&to=2025-12-31"), None).await;
+        let rows = tb["sections"][0]["lines"].as_array().unwrap();
+        let value = |k: &str| {
+            rows.iter()
+                .find(|x| x["code"] == k)
+                .map(|x| x["total"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
+                .unwrap_or_default()
+        };
+        assert_eq!(value("1500"), rust_decimal::Decimal::from(80000));
+        assert_eq!(value("IC"), rust_decimal::Decimal::ZERO);
+        let next = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+        // Private use is 10% of the group's 24,000 annual charge.
+        assert_eq!(line(&next, &sub, "add_backs").as_deref(), Some("2400.00"));
+        let pl = b.ok("GET", &format!("{group}/report?kind=pl&from=2026-01-01&to=2026-01-31"), None).await;
+        assert_eq!(
+            pl["totals"].as_array().unwrap().iter().find(|x| x["key"] == "net_profit").unwrap()["total"],
+            "-2000.00"
+        );
+    }
+}
+
+/// An asset sold inside the group and taken back: the group has it at what it cost the group, and nothing of the sale,
+/// the buyer's write-off or the depreciation it charged in between is left in profit.
+#[tokio::test]
+async fn group_asset_returned() {
+    let amount = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    for (number, day) in [(None, "2025-12-31"), (Some("OTHER-7"), "2025-12-31"), (None, "2026-03-31")] {
+        let Some((mut b, _)) = owner("group-asset-back").await else { return };
+        let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+        book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
+        let (seller, buyer) = (format!("/api/companies/{parent}"), format!("/api/companies/{sub}"));
+        let van = json!({"name":"Van","acquired":"2025-01-01","cost":"80000","residual":"80000","useful_life_months":60,
+            "paid_from":"1010"});
+        let van = b.ok("POST", &format!("{seller}/ledger/fixed-assets"), Some(van)).await;
+        let (sale, bill) = sell_asset(&mut b, &parent, &sub, &van, ("100000", "5000"), 40, "10", number).await;
+        let note = format!("{seller}/invoices/{}/credit-note", sale["id"].as_str().unwrap());
+        let mut note = b.ok("POST", &note, None).await;
+        note["issue_date"] = json!(day);
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        let path = format!("{seller}/invoices/{}", note["id"].as_str().unwrap());
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        let credit = json!({"date":day,"supplier_name":"Falcon Holding LLC","supplier_trn":"100123456700003",
+            "supplier_country":"AE","document_number":"CN-7","original_document":number.map_or(sale["number"].clone(), Value::from),
+            "credit_note":true,"description":"Van returned","category":"office","currency":"AED","net_amount":"100000",
+            "vat_amount":"5000","treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"});
+        b.ok("POST", &format!("{buyer}/expenses"), Some(credit)).await;
+        let asset = format!("{buyer}/ledger/fixed-assets/{}", bill["id"].as_str().unwrap());
+        b.ok("PUT", &asset, Some(json!({"in_use_from":"2026-01-01","disposed":day,"proceeds":"0"}))).await;
+
+        // The return's year and the year of the sale: 500,000 of outside income in 2025, nothing in 2026.
+        for (year, income) in [("2025", 500000), ("2026", 0)] {
+            let r = b.ok("GET", &format!("{report}?start={year}-01-01"), None).await;
+            assert_eq!(amount(&r["result"]["accounting_income"]), income.into(), "{number:?} {day} {year}: {r}");
+            assert_eq!(line(&r, &sub, "add_backs").as_deref(), Some("0.00"), "{number:?} {day} {year}");
+        }
+        let group = report.strip_suffix("/corporate-tax").unwrap();
+        let tb = b.ok("GET", &format!("{group}/report?kind=tb&to={day}"), None).await;
+        let rows = tb["sections"][0]["lines"].as_array().unwrap();
+        let value = |k: &str| rows.iter().find(|x| x["code"] == k).map(|x| amount(&x["total"])).unwrap_or_default();
+        assert_eq!(["1500", "1590", "IC"].map(value), [80000, 0, 0].map(Into::into), "{number:?} {day}: {tb}");
+    }
+}
+
+/// The seller's loss inside the group is eliminated with its private-use share: 10% of 200,000.
+#[tokio::test]
+async fn group_asset_sold_at_a_loss_with_private_use() {
+    let Some((mut b, _)) = owner("group-asset-private").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    book_member(&mut b, &parent, "2025-01-01", "1010", "4000", "500000").await;
+    let base = format!("/api/companies/{parent}");
+    let car = json!({"date":"2025-12-01","supplier_name":"Car dealer","supplier_country":"AE","description":"Car",
+        "category":"office","currency":"AED","net_amount":"1000000","vat_amount":"0","treatment":"zero",
+        "recoverable_percent":"100","private_percent":"10","capitalize":true,"useful_life_months":60});
+    let car = b.ok("POST", &format!("{base}/expenses"), Some(car)).await;
+    let asset = format!("{base}/ledger/fixed-assets/{}", car["id"].as_str().unwrap());
+    b.ok("PUT", &asset, Some(json!({"in_use_from":"2026-01-01"}))).await;
+    sell_asset(&mut b, &parent, &sub, &car, ("800000", "40000"), 60, "0", None).await;
     let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["accounting_income"], "500000.00", "{r}");
+    assert_eq!(line(&r, &parent, "add_backs").as_deref(), Some("0.00"));
     assert_eq!(r["result"]["tax"], "11250.00");
-    assert_eq!(r["mismatches"], json!([]));
-    let pnl = r["schedule"]["profit_or_loss"].as_array().unwrap();
-    assert_eq!(pnl.iter().find(|x| x["key"] == "net_profit").unwrap()["amount"], "500000.00");
-    let fp = r["schedule"]["financial_position"].as_array().unwrap();
-    assert_eq!(fp.iter().find(|x| x["key"] == "ppe").unwrap()["amount"], "80000.00");
-    let tb = b.ok("GET", &format!("{group}/report?kind=tb&to=2025-12-31"), None).await;
-    let rows = tb["sections"][0]["lines"].as_array().unwrap();
-    let value = |k: &str| {
-        rows.iter()
-            .find(|x| x["code"] == k)
-            .map(|x| x["total"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
-            .unwrap_or_default()
-    };
-    assert_eq!(value("1500"), rust_decimal::Decimal::from(80000));
-    assert_eq!(value("IC"), rust_decimal::Decimal::ZERO);
-    let next = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
-    // Private use is 10% of the group's 24,000 annual charge.
-    assert_eq!(line(&next, &sub, "add_backs").as_deref(), Some("2400.00"));
-    let pl = b.ok("GET", &format!("{group}/report?kind=pl&from=2026-01-01&to=2026-01-31"), None).await;
-    assert_eq!(
-        pl["totals"].as_array().unwrap().iter().find(|x| x["key"] == "net_profit").unwrap()["total"],
-        "-2000.00"
-    );
 }
 
 #[tokio::test]

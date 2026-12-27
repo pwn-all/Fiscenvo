@@ -3658,11 +3658,9 @@ fn revaluations(src: &Sources, group: bool) -> Vec<Posting> {
             if let Some(rate) = run.data.rates.get(&o.currency) {
                 let diff = round2(o.fcy * rate) - o.carried;
                 // Keep the run intact in the member's ledger. In group reports keep
-                // the source of each monetary balance through the next-day reversal.
-                if group
-                    && src.rules_from.is_none_or(|d| run.date >= d)
-                    && let Some(id) = o.document
-                {
+                // the source of each monetary balance through the next-day reversal, whatever `rules_from`:
+                // it only names the documents, and one member's date would leave the other's side alone.
+                if group && let Some(id) = o.document {
                     if !diff.is_zero() {
                         let p = entry(
                             run.date,
@@ -4046,9 +4044,6 @@ impl Books {
     }
     pub(crate) fn register(&self) -> Vec<Asset> {
         register(&self.src)
-    }
-    pub(crate) fn rules_from(&self) -> Option<Date> {
-        self.src.rules_from
     }
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
