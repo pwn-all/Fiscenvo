@@ -218,6 +218,10 @@ async fn a_contact_is_never_saved_without_its_screening() {
         ("suppliers", json!({ "name": "Ivan Petrov", "address": address })),
     ] {
         for cut_off in [true, false] {
+            let mut body = body.clone();
+            if table == "suppliers" {
+                body["trn"] = json!(if cut_off { "100222333444003" } else { "100333222444003" }); // two profiles
+            }
             let (kept, before) = (count(table).await, count("screening_hits").await);
             let mut hold = db.begin().await.unwrap();
             common::lock_table(&mut hold, "LOCK TABLE screening_hits IN SHARE MODE").await;

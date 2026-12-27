@@ -554,7 +554,7 @@ Each bank account has its own ledger code (1010, 1011, …, skipping codes of cu
 allocated one creation at a time). The codes are part of the chart: manual journals (e.g. an opening
 balance) and fixed assets can use them, they are listed with their balances, and a custom account
 cannot take one (`422 code: taken`).
-Opening balances belong in the opening journal. Archive an account with ledger activity. Even a reversed
+Opening balances belong in the opening journal, dated the account's opening day or before it. Archive an account with ledger activity. Even a reversed
 journal or a zero balance preserves the account and its code (`409 lines_kept`, Cabinet Decision 74/2023
 Arts. 2–3). An account added later skips codes retained by earlier journals or postings. Payments made
 without specifying an account still use the built-in Bank code 1010.
