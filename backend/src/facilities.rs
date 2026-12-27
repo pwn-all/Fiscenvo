@@ -374,24 +374,44 @@ pub async fn instalments(
 
 /// Allocate principal and accrued interest independently, earliest first. Only variable-rate rows
 /// use the count of interest payments because their scheduled amounts are estimates. The bank rounds each
-/// instalment its own way: what fixed-rate interest differs by in all, up to `SETTLEMENT_GAP`, stays on 2620 until
-/// the last repayment and is neither the next instalment nor taken off it.
+/// instalment its own way: what principal, and fixed-rate interest, differ by in all, up to `SETTLEMENT_GAP`, is neither
+/// the next instalment nor taken off it. The last row with principal asks all that is left of it; interest stays on
+/// 2620 until the last repayment.
 fn remaining(d: &FacilityData, m: &Moved) -> impl Iterator<Item = (Instalment, Decimal, Decimal)> {
     let mut principal = m.repaid;
     let settled = closed_on(d, m).is_some();
     let variable = d.loan.as_ref().is_some_and(|t| t.variable);
     let mut applied = m.interest;
     let mut paid = m.interest_paid;
-    schedule(d).into_iter().map(move |row| {
+    let payoff = m.payoff.is_some();
+    let rows = schedule(d);
+    let last = rows.iter().rposition(|r| !r.principal.is_zero());
+    // What the rows before the last were repaid short of their principal (negative: beyond it) and still count as paid.
+    let mut carried = Decimal::ZERO;
+    rows.into_iter().enumerate().map(move |(i, row)| {
         let p = row.principal.min(principal);
         principal -= p;
+        let left = row.principal - p;
+        let principal_due = if payoff || left.is_zero() {
+            Decimal::ZERO
+        } else if Some(i) == last {
+            (left + carried).max(Decimal::ZERO)
+        } else if p > Decimal::ZERO && left <= SETTLEMENT_GAP {
+            carried += left;
+            Decimal::ZERO
+        } else if p <= SETTLEMENT_GAP {
+            carried -= p;
+            row.principal
+        } else {
+            left
+        };
         let interest = if settled {
             Decimal::ZERO
         } else if !variable {
             let used = row.interest.min(applied);
             applied -= used;
             let left = row.interest - used;
-            if left.is_zero() || (used > Decimal::ZERO && p == row.principal && left <= SETTLEMENT_GAP) {
+            if left.is_zero() || (used > Decimal::ZERO && principal_due.is_zero() && left <= SETTLEMENT_GAP) {
                 Decimal::ZERO
             } else if used <= SETTLEMENT_GAP {
                 row.interest
@@ -404,7 +424,6 @@ fn remaining(d: &FacilityData, m: &Moved) -> impl Iterator<Item = (Instalment, D
         } else {
             row.interest
         };
-        let principal_due = if m.payoff.is_some() { Decimal::ZERO } else { row.principal - p };
         (row, principal_due, interest)
     })
 }
@@ -785,8 +804,8 @@ fn margin_held(f: &Stored, m: &Moved) -> Decimal {
 
 /// A fils: what the app's principal of a loan may differ from the bank's and still be repaid in full.
 const CENT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
-/// The most principal the bank's final settlement may leave of the app's, and the most a fixed rate's interest paid may
-/// differ from the schedule's: the rounding of its schedule, AED 1.00.
+/// The most principal the bank's final settlement may leave of the app's, and the most the principal and a fixed rate's
+/// interest paid may differ from the schedule's: the rounding of its schedule, AED 1.00.
 const SETTLEMENT_GAP: Decimal = Decimal::ONE;
 /// How many days before an instalment's due date the bank's final settlement may come and still be that instalment,
 /// with no confirmation of what it leaves: a debit brought forward over a weekend or a holiday.
@@ -2258,6 +2277,44 @@ mod tests {
         assert_eq!(next("10000", "598.99"), (feb.clone(), d("0"), d("1.01")));
         assert_eq!(next("10000", "240"), (feb, d("0"), d("360")));
         assert_eq!(next("20000", "1149.98").0, "2026-04-01", "two instalments a fils short each");
+    }
+
+    /// The annuity of 120,000 at 6% (9,727.97 + 600.00, then 9,776.61 + 551.36): a fils more or less interest is a fils
+    /// less or more principal, and the next instalment stays 10,327.97. A real shortfall or prepayment does not.
+    #[test]
+    fn principal_rounding_is_not_the_next_instalment() {
+        let f = loan("120000", "2026-01-01", "2027-01-01", "6", "annuity", 1, "30/360");
+        let after = |repaid: &str, interest: &str| Moved {
+            drawn: d("120000"),
+            repaid: d(repaid),
+            interest: d(interest),
+            ..Default::default()
+        };
+        let next = |m: &Moved| {
+            let (r, p, i) = remaining(&f, m).find(|(_, p, i)| !(p + i).is_zero()).unwrap();
+            (r.date, p, i)
+        };
+        let (feb, mar) = ("2026-02-01".to_string(), "2026-03-01".to_string());
+        for (repaid, interest) in
+            [("9726.97", "601.00"), ("9727.96", "600.01"), ("9727.98", "599.99"), ("9728.97", "599.00")]
+        {
+            assert_eq!(next(&after(repaid, interest)), (mar.clone(), d("9776.61"), d("551.36")), "{repaid}");
+        }
+        assert_eq!(next(&after("9726.96", "600")), (feb.clone(), d("1.01"), d("0")));
+        assert_eq!(next(&after("9687.97", "600")), (feb, d("40"), d("0")));
+        assert_eq!(next(&after("9729.98", "600")), (mar, d("9774.60"), d("551.36")), "2.01 repaid ahead");
+        // Everything after it as scheduled: the last instalment asks what is left of the principal (10,276.61 in the
+        // schedule), so the loan ends at nil.
+        for (first, interest, last) in [("9727.96", "600.01", "10276.62"), ("9727.98", "599.99", "10276.60")] {
+            let mut m = after(first, interest);
+            for _ in 2..12 {
+                let (_, p, i) = next(&m);
+                assert_eq!(p + i, d("10327.97"));
+                (m.repaid, m.interest) = (m.repaid + p, m.interest + i);
+            }
+            assert_eq!(next(&m), ("2027-01-01".to_string(), d(last), d("51.38")));
+            assert_eq!(m.repaid + d(last), d("120000"));
+        }
     }
 
     /// The current portion is what the schedule repays in the next 12 months (IAS 1.69): a 24-month loan at its start.

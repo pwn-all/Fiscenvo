@@ -207,25 +207,34 @@ fn recorded_cash(ctx: &CompanyCtx, books: &crate::ledger::Books, today: Date, to
 }
 
 /// A cheque recorded without its document (`amount`, signed) is the money of the open documents of its party, earliest
-/// first: they keep only what it does not cover, or the same money would count twice.
+/// first, then of its recurring ones not made yet, nearest to the cheque's day (`on`; none for a cheque after the
+/// forecast, whose run is after it too): they keep only what it does not cover, or the same money would count twice.
+/// `parties` has the flows' parties by their place in `flows`.
 fn cover(
     flows: &mut [Flow],
-    parties: &HashMap<Uuid, (Option<Uuid>, String)>,
+    parties: &HashMap<usize, (Option<Uuid>, String)>,
     (contact, name): (Option<Uuid>, &str),
+    on: Option<Date>,
     amount: Decimal,
 ) {
     let source = if amount > Decimal::ZERO { "receivable" } else { "payable" };
     let mut open: Vec<&mut Flow> = flows
         .iter_mut()
-        .filter(|f| f.source == source && f.amount.is_sign_positive() == amount.is_sign_positive())
-        .filter(|f| {
-            f.id.and_then(|id| parties.get(&id)).is_some_and(|(c, n)| match (contact, c) {
+        .enumerate()
+        .filter(|(_, f)| f.source == source || (f.source == "recurring" && on.is_some()))
+        .filter(|(_, f)| f.amount.is_sign_positive() == amount.is_sign_positive())
+        .filter(|(i, _)| {
+            parties.get(i).is_some_and(|(c, n)| match (contact, c) {
                 (Some(a), Some(b)) => a == *b,
                 _ => n == name,
             })
         })
+        .map(|(_, f)| f)
         .collect();
-    open.sort_by_key(|f| f.date);
+    open.sort_by_key(|f| {
+        let away = on.filter(|_| f.source == "recurring").map(|d| (f.date - d).whole_days().abs());
+        (away, f.date)
+    });
     let mut left = amount.abs();
     for f in open {
         let covered = left.min(f.amount.abs());
@@ -244,8 +253,8 @@ async fn flows(
 ) -> AppResult<(Decimal, Vec<Flow>)> {
     let books = crate::ledger::Books::load(st, ctx).await?;
     let (opening, mut out) = recorded_cash(ctx, &books, today, to);
-    // Whose AED document it is (contact and name), for the cheques recorded without one.
-    let mut parties: HashMap<Uuid, (Option<Uuid>, String)> = HashMap::new();
+    // Whose AED document each flow is (contact and name, by its place in `out`), for the cheques recorded without one.
+    let mut parties: HashMap<usize, (Option<Uuid>, String)> = HashMap::new();
     let items = load_items(st, ctx).await?;
     let moved: HashMap<Uuid, Date> =
         items.iter().filter_map(|(_, i)| Some((i.document_id?, v::parse_date(&i.date)?))).collect();
@@ -259,10 +268,10 @@ async fn flows(
             let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
             let lateness = s.doc.input.customer_id.and_then(|c| late.get(&c)).copied().unwrap_or(0);
             let who = s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
-            if s.doc.input.currency == "AED" {
-                parties.insert(s.id, (s.doc.input.customer_id, v::fold(&who)));
-            }
             for (due, amount) in asked(s, today) {
+                if s.doc.input.currency == "AED" {
+                    parties.insert(out.len(), (s.doc.input.customer_id, v::fold(&who)));
+                }
                 out.push(Flow {
                     date: at(s.id, due, lateness),
                     amount: sign * round2(amount * s.doc.fx()),
@@ -325,7 +334,7 @@ async fn flows(
             }
             let due = e.data.due_date.as_deref().and_then(v::parse_date);
             if e.data.currency == "AED" {
-                parties.insert(e.id, (e.data.supplier_id, v::fold(&e.data.supplier_name)));
+                parties.insert(out.len(), (e.data.supplier_id, v::fold(&e.data.supplier_name)));
             }
             out.push(Flow {
                 date: at(e.id, due, 0),
@@ -338,7 +347,10 @@ async fn flows(
     }
     if ctx.reaches(crate::access::Area::Sales, false) && ctx.reaches(crate::access::Area::Purchases, false) {
         let terms = ctx.profile(&st.db).await?.payment_terms_days;
-        for (date, amount, label) in crate::sales::forecast(st, ctx, to, terms).await? {
+        for (date, amount, label, party) in crate::sales::forecast(st, ctx, to, terms).await? {
+            if let Some((contact, name)) = party {
+                parties.insert(out.len(), (contact, v::fold(&name)));
+            }
             out.push(Flow { date: date.max(today), amount, source: "recurring", label, id: None });
         }
     }
@@ -377,7 +389,8 @@ async fn flows(
         {
             let amount = if c.incoming { c.amount } else { -c.amount };
             if c.unallocated {
-                cover(&mut out, &parties, (c.contact_id, &v::fold(&c.party)), amount);
+                let on = Some(c.cheque_date.max(today)).filter(|d| *d <= to);
+                cover(&mut out, &parties, (c.contact_id, &v::fold(&c.party)), on, amount);
             }
             let label = format!("Cheque {} {}", c.number, c.party);
             out.push(Flow { date: c.cheque_date.max(today), amount, source: "cheque", label, id: Some(c.id) });
@@ -735,6 +748,38 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// Rent of 10,000 on the 4th of January to March: a cheque for March takes March's run. The landlord's open bill
+    /// comes before its runs, another party's never, and a cheque after the forecast takes none of them.
+    #[test]
+    fn a_cheque_covers_the_nearest_run_of_its_party() {
+        let day = |m: time::Month, d: u8| Date::from_calendar_date(2027, m, d).unwrap();
+        use time::Month::{February, January, March};
+        let flow = |date: Date, source: &'static str| Flow {
+            date,
+            amount: d("-10000"),
+            source,
+            label: String::new(),
+            id: None,
+        };
+        let covered = |open_bill: bool, party: &str, on: Option<Date>, amount: &str| {
+            let mut flows: Vec<Flow> = [January, February, March].map(|m| flow(day(m, 4), "recurring")).into();
+            if open_bill {
+                flows.push(flow(day(February, 20), "payable"));
+            }
+            let parties = (0..flows.len()).map(|i| (i, (None, "marina towers".to_string()))).collect();
+            cover(&mut flows, &parties, (None, party), on, d(amount));
+            flows.iter().map(|f| f.amount).collect::<Vec<_>>()
+        };
+        let (full, none) = (d("-10000"), d("0"));
+        let march = Some(day(March, 5));
+        assert_eq!(covered(false, "marina towers", march, "-10000"), [full, full, none]);
+        assert_eq!(covered(false, "marina towers", march, "-15000"), [full, d("-5000"), none]);
+        assert_eq!(covered(true, "marina towers", march, "-10000"), [full, full, full, none]);
+        assert_eq!(covered(false, "gulf supplies", march, "-10000"), [full; 3]);
+        assert_eq!(covered(false, "marina towers", march, "10000"), [full; 3], "money in covers no bill");
+        assert_eq!(covered(false, "marina towers", None, "-10000"), [full; 3]);
     }
 
     #[test]

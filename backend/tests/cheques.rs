@@ -9,6 +9,7 @@ mod common;
 mod support;
 
 use axum::http::StatusCode;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use support::*;
 
@@ -957,6 +958,54 @@ async fn cheques_without_documents_are_allocated_later() {
     let (status, _) = u.b.call("POST", &p("cheques/print"), Some(json!({ "ids": [printable] }))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(u.get(&p(&format!("cheques/{printable}"))).await["printed"], 1);
+}
+
+/// Rent of AED 10,000 a month as a recurring bill with the landlord's three cheques recorded, and a customer's retainer
+/// of AED 10,500 with its three: 13 weeks count each payment once, by its cheque.
+#[tokio::test]
+async fn cheques_take_the_place_of_recurring_documents_in_the_forecast() {
+    let Some((mut co, account, _, _)) = start("Oasis Rent Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let day = |n: i64| (today() + time::Duration::days(n)).to_string();
+    let bill = json!({ "supplier_name": "Marina Towers", "description": "Office rent", "category": "rent",
+                       "currency": "AED", "net_amount": "10000", "vat_amount": "0", "treatment": "exempt" });
+    let bill = json!({ "frequency": "monthly", "start_date": day(10), "bill": bill });
+    u.post(&p("recurring-bills"), bill).await;
+    let tenant = json!({ "kind": "business", "name": "Tenant", "legal_name": "Tenant LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let tenant = id(&u.post(&p("customers"), tenant).await);
+    let template = json!({ "kind": "invoice", "customer_id": tenant, "issue_date": day(10), "currency": "AED",
+                           "payment_means": "20", "transaction_flags": "00000000",
+                           "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                       "unit_price": "10000", "tax_category": "S" }] });
+    let schedule = json!({ "template": template, "frequency": "monthly", "start_date": day(10), "due_days": 0,
+                           "name": "Retainer" });
+    u.post(&p("recurring"), schedule).await;
+    let recurring = async |u: &mut User| -> Vec<Decimal> {
+        let f = u.get(&p("ledger/reports/cash-forecast")).await;
+        f["flows"].as_array().unwrap().iter().filter(|x| x["source"] == "recurring").map(|x| d(&x["amount"])).collect()
+    };
+    let (rent, retainer) = (dec("-10000"), dec("10500"));
+    assert_eq!(recurring(u).await, [retainer, rent, retainer, rent, retainer, rent]);
+    // The second month's cheque first: it takes the second run, not the first.
+    for (n, days) in [(2, 41), (1, 10), (3, 71)] {
+        let out = json!({ "direction": "out", "number": format!("00040{n}"), "party": "Marina Towers", "amount": "10000",
+                          "date": day(0), "cheque_date": day(days), "account_id": account });
+        u.post(&p("cheques"), out).await;
+        if n == 2 {
+            assert_eq!(recurring(u).await, [retainer, rent, retainer, retainer, rent]);
+        }
+        let got = json!({ "direction": "in", "number": format!("00050{n}"), "bank": "ADCB", "contact_id": tenant,
+                          "amount": "10500", "date": day(0), "cheque_date": day(days) });
+        u.post(&p("cheques"), got).await;
+    }
+    assert!(recurring(u).await.is_empty());
+    let f = u.get(&p("ledger/reports/cash-forecast")).await;
+    let sum = |key: &str| f["periods"].as_array().unwrap().iter().map(|x| d(&x[key])).sum::<Decimal>();
+    // In: the open invoice of 105,000.00 and three cheques of 10,500.00.
+    assert_eq!((sum("outflows"), sum("inflows")), (dec("30000"), dec("136500")), "{f}");
 }
 
 /// Bank lines clear cheques only for what they hold, in their direction, one cheque per line, never on a card; the

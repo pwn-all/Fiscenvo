@@ -589,7 +589,8 @@ if they withdraw it. The PDF link expires after seven days.
 3. Enter the legal name (also in Arabic if you have it), the TRN, the address and contact details.
 
 Fiscenvo checks every identifier when you save, for example the TRN format, email and phone. A customer of type
-**Individual** with no TRN, TIN or Peppol address is a **consumer**. Sales to consumers are made on a
+**Individual** with no TRN, TIN or Peppol address is a **consumer**. (With 9900000098 as the Peppol
+address it is a business not on e-invoicing yet, and its invoices are reported.) Sales to consumers are made on a
 simplified tax invoice and are not sent as e-invoices (see 4.4).
 
 Under **E-invoicing** you record whether the customer receives e-invoices: leave the status empty for a
@@ -818,7 +819,8 @@ Sales to a member of your own VAT group (1 January 2027 to 31 December 2028, tic
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
 e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
 and does not send them. The customer gets the PDF without an XML file. You can still choose **Send voluntarily** on the
-invoice; if your TIN was missing when you issued it, enter it in the company profile first. If your company is a member of
+invoice; if your TIN or IBAN was missing when you issued it, enter it in the company profile first, and a missing HS code
+on the item. When the invoice lacks anything else an e-invoice needs, use **Credit and re-issue** and send the new one. If your company is a member of
 a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
 your TIN comes from it, not from the group's TRN. Until the group is set up under **Consolidation**, a sale to a
 customer with the group's TRN is then issued out of scope as a sale inside the group. Resolve mismatched
@@ -1980,8 +1982,8 @@ day reduces forecast cash on that date if you have access to payroll totals.
 **Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
 month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
 approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
-and your own items. Ordinary AED cheques count even before allocation, in place of the open documents of the same customer or supplier
-they cover; security cheques only once called.
+and your own items. Ordinary AED cheques count even before allocation, in place of the open documents, then of the recurring invoices or
+bills, of the same customer or supplier they cover; security cheques only once called.
 With bank access, sent supplier transfers count net of credits on the execution date. Tick **Customers pay as late as they usually do** to move invoices by each customer's average
 delay. **Add an item** for a what-if (a new loan, a large order) or name a **Scenario** to see it only when chosen;
 move an invoice's or bill's expected date when you know better. Owners and admins set a **Low-balance alert**: the

@@ -865,6 +865,36 @@ async fn interest_rounding_keeps_the_next_instalment() {
     assert_eq!(balance(&mut u, &base, "2026-04-01", "2620").await, dec("-0.02"));
 }
 
+/// The annuity of 120,000 at 6% asks 10,327.97 a month (9,727.97 + 600.00, then 9,776.61 + 551.36). The bank prints a
+/// fils more or less interest on the first debit: the second is suggested and matched without its split all the same.
+#[tokio::test]
+async fn principal_rounding_keeps_the_next_annuity_instalment() {
+    let Some((_, _, mut u, base, acc)) = setup("rounded-principal").await else { return };
+    let path = format!("{base}/bank/facilities");
+    for (interest, owed) in [("600.01", "100495.43"), ("599.99", "100495.41")] {
+        let name = format!("Loan {interest}");
+        let terms = json!({ "method": "annuity", "every": 1, "day_count": "30/360", "rate": "6" });
+        let loan = json!({ "kind": "loan", "name": name, "bank": "ADCB", "account_id": acc, "amount": "120000",
+                           "start": "2026-01-01", "expiry": "2027-01-01", "loan": terms });
+        let loan = u.ok("POST", &path, Some(loan)).await;
+        let csv = format!(
+            "01/01/2026;Draw;D{interest};;120000\n01/02/2026;First;I{interest};10327.97;\n\
+             01/03/2026;Second;J{interest};10327.97;\n"
+        );
+        let lines = statement(&mut u, &base, &acc, &csv).await;
+        let line = |k: &str| &lines[format!("{k}{interest}").as_str()];
+        take(&mut u, &base, line("D"), &loan, "drawdown").await;
+        let (status, res) = repay(&mut u, &base, line("I"), &loan, Some(interest), false).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        take(&mut u, &base, line("J"), &loan, "instalment").await;
+        let f = u.ok("GET", &format!("{path}/{}", loan["id"].as_str().unwrap()), None).await;
+        // 120,000 less 9,727.96 (or .98) and 9,776.61.
+        assert_eq!(dec(f["outstanding"].as_str().unwrap()), dec(owed));
+        let paid: Vec<_> = f["schedule"].as_array().unwrap()[..3].iter().map(|r| r["paid"] == true).collect();
+        assert_eq!(paid, [true, true, false]);
+    }
+}
+
 /// The bank's tax invoice for a June commission arrives in August, with the April-June return filed: the purchase
 /// stays as filed, the refusal names box 9's adjustment column, and the VAT is in the July-September return.
 #[tokio::test]

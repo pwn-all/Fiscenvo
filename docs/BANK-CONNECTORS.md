@@ -100,7 +100,9 @@ bridge (`POST /v1/events`), after the statement sync when one is due (and so doe
    (a bank may give both the same id); such lines pair first, so another posting of the same reference and
    amount listed before it in the statement stays a line of its own. A statement line takes over a notified
    line: the statement sets the booking date and amount on an unmatched line, along with its text and balance.
-   A change of date alone confirms a reconciled line on its existing date and reports `date_kept`.
+   A change of date alone confirms a reconciled line on its existing date and reports `date_kept`; the line keeps
+   the bank's day (`booked_on`). Resetting the line (or no longer ignoring it) moves it to that day while both days
+   are open, so a line notified on 31 October and booked on 2 November leaves October's reconciliation.
    A changed reconciled amount or a locked change leaves the line provisional for retry. The sync continues
    and lists the affected line IDs and booking dates in `accounts[].issues`. Review the linked lines under
    Bank feeds. For an amount change in an open period, reset the match and sync again.

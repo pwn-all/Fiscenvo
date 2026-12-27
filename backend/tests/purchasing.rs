@@ -25,6 +25,49 @@ fn has_check(filing: &Value, code: &str) -> bool {
     filing["checks"].as_array().unwrap().iter().any(|c| c["code"] == code)
 }
 
+/// An invoice with the supplier's own reference offers its open order, however many orders came after it; without a
+/// reference the order of the same amount is suggested.
+#[tokio::test]
+async fn an_open_order_is_offered_whatever_its_age() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("old-order-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let orders = format!("{base}/purchase-orders");
+    let order = |supplier: Value, quantity: &str| {
+        json!({ "supplier": supplier, "issue_date": "2026-01-05", "currency": "AED",
+                "lines": [{ "description": "A4 paper, box", "quantity": quantity, "unit_code": "C62", "unit_price": "10",
+                            "tax_category": "S" }] })
+    };
+    let paper = json!({ "name": "Gulf Paper Trading LLC", "trn": "100222333444003" });
+    let old = b.ok("POST", &orders, Some(order(paper, "100"))).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{orders}/{old}/mark-sent"), None).await;
+    for _ in 0..1000 {
+        b.ok("POST", &orders, Some(order(json!({ "name": "Office Mart" }), "1"))).await;
+    }
+    let xml = include_str!("fixtures/supplier-invoice.xml").replace("100123456700003", "100222333444003");
+    let own = "<cac:OrderReference><cbc:ID>Seller-42</cbc:ID></cac:OrderReference><cac:TaxTotal>";
+    let foreign = xml.replace("GP-2026-0412", "GP-OLD-1").replacen("<cac:TaxTotal>", own, 1);
+    for (xml, field) in [(foreign, "/order_choices/0/id"), (xml, "/purchase_order/id")] {
+        let up = b.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+        let seen = b.ok("GET", &format!("{base}/inbound/{}", up["id"].as_str().unwrap()), None).await;
+        assert_eq!(seen.pointer(field).and_then(Value::as_str), Some(old.as_str()), "{seen}");
+    }
+}
+
 #[tokio::test]
 async fn purchase_orders_and_approvals() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

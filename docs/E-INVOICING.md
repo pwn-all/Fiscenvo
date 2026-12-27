@@ -307,7 +307,8 @@ simplified invoices out only for documents issued as e-invoices. Checked against
 Finance's consolidated text of the Executive Regulation on 11 December 2026.
 
 A customer is a **consumer** when its kind is `individual` and it has no TRN, TIN or Peppol endpoint
-(the customer form says so). An individual with a TRN (a sole trader registered for VAT) is a business
+(the customer form says so). The reporting address 9900000098 as its endpoint marks an individual without a TIN as a
+business buyer not on e-invoicing yet: it stays on the contact and its invoices are reported e-invoices. An individual with a TRN (a sole trader registered for VAT) is a business
 buyer and gets an e-invoice; a business or government buyer without a TIN is still refused.
 Invoices and credit notes to a consumer (not deemed supplies):
 
@@ -1281,8 +1282,11 @@ An excluded document is not handed over on issue, in bulk or by the retry queue 
 queued leaves the queue), and is not in the VAT return's `einvoice_not_sent`, the deadlines or the worklist.
 **Send voluntarily** (`POST …/submit?voluntary=true`, audited `einvoice.voluntary`) sends it all the same: from
 then on the transmission deadline also feeds the invoice list and bell for supplies from go-live, without penalty exposure (Art. 4(3)).
-For (g) and (h), a TIN or buyer identifier missing when the invoice was issued is taken from the company profile and the
-customer at the first voluntary sending. Until then an excluded document is emailed and shared as its PDF, without XML.
+For (g) and (h), what was missing when the invoice was issued is taken at the first voluntary sending: the TIN and the
+IBAN of a credit transfer from the company profile, the buyer's identifiers from the customer and the HS code of goods
+from the line's item. Enter it there and send again (`422` names it). Anything else a complete e-invoice needs, such as
+the HS code of a line without an item, cannot be added to an issued invoice: `409 reissue_required`, use **Credit and
+re-issue** and send the new invoice. Until then an excluded document is emailed and shared as its PDF, without XML.
 **Credit and re-issue** leaves an exclusion found on issue out of the copy, so issuing the copy decides it again.
 
 **A member of a VAT group** (company profile, **We are a member of a VAT group**): its VAT TRN is the
