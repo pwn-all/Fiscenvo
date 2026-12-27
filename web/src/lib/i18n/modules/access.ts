@@ -65,6 +65,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'acc.area.payroll': 'الرواتب',
 	'acc.area.reports': 'لوحة المعلومات والتقارير',
 	'acc.area.settings': 'الإعدادات والتكاملات',
-	'acc.area.team': 'سجل الفريق والتدقيق',
+	'acc.area.team': 'الفريق وسجل التدقيق',
 	'err.area_restricted': 'وصولك إلى هذا الجزء من الشركة مقيد.'
 };

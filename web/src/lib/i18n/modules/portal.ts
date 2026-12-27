@@ -133,7 +133,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'portal.accept_body': 'سيشاهد البائع إجابتك على الفور. لتعديلها لاحقًا، يرجى الاتصال به.',
 	'portal.decline_title': 'رفض عرض السعر {number}؟',
 	'portal.decline_body': 'سيشاهد البائع إجابتك على الفور. لتعديلها لاحقًا، يرجى الاتصال به.',
-	'portal.accepted_note': 'شكرًا: يُسمح باستخدام علامة {number}.',
+	'portal.accepted_note': 'شكرًا لكم: تم قبول عرض السعر {number}.',
 	'portal.declined_note': 'تم رفض عرض السعر {number}.',
 	'portal.quote_closed': 'لم يعد من الممكن الرد على هذا العرض السعر هنا. يرجى الاتصال بالبائع.',
 	'portal.quote_changed': 'تم تغيير عرض السعر {number} بعد فتحك لهذه الصفحة. تعرض الصفحة الآن النسخة الجديدة: يرجى التحقق منها والإجابة مرة أخرى.',
