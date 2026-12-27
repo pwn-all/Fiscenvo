@@ -1159,6 +1159,9 @@ pub struct RunData {
     /// Include direct supplier payments only in runs saved with this rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bill_bank: bool,
+    /// Include goods received and not billed only in runs saved with this rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipts: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1234,6 +1237,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
         posted_bank: true,
         complete_bank: true,
         bill_bank: true,
+        receipts: true,
         by: Some(ctx.auth.user_id),
         ..Default::default()
     };

@@ -257,7 +257,9 @@ of a day, what the books hold in other currencies (IAS 21.23 monetary items): wh
 in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
 retention they withhold upfront still held in 1105, open bills and supplier credit notes (2000) and supplier
 retention still payable (2010), and purchases paid on a later day than bought (a credit card settled since), unless an
-employee paid (runs from `ledger_rules2_from` on). The carrying value is the posted AED amount less the actual settlement
+employee paid (runs from `ledger_rules2_from` on), and goods received at their own rate and not billed yet (2000; a run keeps
+in `receipts` that it includes them, saved runs without it stay as they are). Example: EUR 1,000 received at 4.00 is owed as
+4,000; a run at 4.10 restates it to 4,100 and the goods stay at 4,000. The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
@@ -872,7 +874,11 @@ change in cash to the fils (`ledger::statements::flows`):
   (a payment recorded on it, a matched bank line or a payment batch all post under the bill; test
   `bank_payment_of_a_capitalised_bill_is_investing`), its VAT and realised exchange difference included, so neither is
   working capital or an operating flow (IAS 7.16(a); on the cash basis the purchase is a cost, operating), and each receipt's gross fixed-asset share including attributable VAT and realised FX.
-  Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25).
+  Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25). An advance to the supplier is operating
+  when paid (1450) and moves to investing on the day it is applied to a capitalised purchase: the period it was paid in stays
+  as reported. AED 40,000 paid in December and applied in January to an asset of 105,000, 65,000 of it paid then: December has
+  -40,000 in operating, January -105,000 in investing and 40,000 back in operating; within one period all 105,000 is
+  investing. An advance applied before `ledger_rules2_from` stays in operating;
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease principal). A linked rent bill moves to cash flows on settlement, proportionately for instalments.
   VAT remains operating. Interest counts when paid against accrued charges, first on the linked lease or oldest

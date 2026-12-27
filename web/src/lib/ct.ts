@@ -64,10 +64,12 @@ export type TpValue = {
 	market_expenditure?: string | null;
 	evidence?: string | null;
 	downward_approved?: boolean;
+	/** The seller of an asset bought below market value has taxed the difference (MD 134/2023 Art. 3(1)(b)). */
+	seller_taxed?: boolean;
 };
 export type TpSchedule = {
 	parties?: Party[];
-	rows: { party: string; type: TpType; income: string; expenditure: string; disclose: boolean; recorded?: TpValue | null; upward?: string; downward?: string }[];
+	rows: { party: string; type: TpType; income: string; expenditure: string; disclose: boolean; recorded?: TpValue | null; upward?: string; downward?: string; unconfirmed?: string }[];
 	by_type: Record<string, string>;
 	related_total: string;
 	related_required: boolean;

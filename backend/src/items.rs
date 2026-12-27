@@ -1925,6 +1925,38 @@ pub(crate) async fn ensure_effects_open(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, entries.iter().map(|e| e.1)).await
 }
 
+/// What goods received at their own rate (`MovementData::exchange_rate`) are owed for in their order's currency, on the
+/// payables line of the receipt: the balance a revaluation restates until their bill comes (`ledger::open_foreign`).
+async fn in_their_currency(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    vals: &HashMap<Uuid, Valuation>,
+    out: &mut [(Option<Basis>, Posting)],
+) -> AppResult<()> {
+    if !vals.values().flat_map(|v| &v.history).any(|a| a.kind == EventKind::Receipt && !a.produced) {
+        return Ok(());
+    }
+    let rates: HashMap<Uuid, Decimal> =
+        load_movements(st, ctx).await?.into_iter().filter_map(|m| Some((m.id, m.data.exchange_rate?))).collect();
+    if rates.is_empty() {
+        return Ok(());
+    }
+    let mut currencies = HashMap::new();
+    for po in crate::purchasing::load_where(st, ctx, |po| po.doc.input.currency != "AED").await? {
+        for id in po.doc.receipts.iter().flat_map(|r| &r.movements) {
+            currencies.insert(*id, po.doc.input.currency.clone());
+        }
+    }
+    for (_, p) in out.iter_mut().filter(|(_, p)| p.source == "stock") {
+        let Some((id, rate)) = p.source_id.and_then(|id| Some((id, rates.get(&id)?))) else { continue };
+        let Some(currency) = currencies.get(&id).filter(|_| !rate.is_zero()) else { continue };
+        for l in p.lines.iter_mut().filter(|l| l.account == acct::PAYABLES) {
+            l.transfer = Some(ledger::Fcy { currency: currency.clone(), amount: (l.debit + l.credit) / rate });
+        }
+    }
+    Ok(())
+}
+
 /// Inventory postings for the ledger (see `registry::module_postings`).
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let items = load_items(st, ctx).await?;
@@ -1935,6 +1967,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .flatten()
         .map(|p| (None, p))
         .collect();
+    in_their_currency(st, ctx, &vals, &mut out).await?;
     let mut costs = Vec::new();
     out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
     // A pending or deleted bill leaves its receipts owed.

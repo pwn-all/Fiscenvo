@@ -2206,6 +2206,19 @@ async fn goods_received_keep_the_rate_of_their_day() {
         received += Decimal::from(4000);
         let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-10"), None).await;
         assert_eq!((tb_amount(&tb, "1200"), tb_amount(&tb, "2000")), (received, -received), "{tb}");
+        if price == "10" {
+            // At a month end the EUR 1,000 are owed at 4.10 and the goods stay at 4,000 (IAS 21.23(a)).
+            let runs = format!("{base}/ledger/fx-revaluations");
+            let run = json!({ "date": "2026-10-31", "rates": { "EUR": "4.10" } });
+            let run = ceo.ok("POST", &runs, Some(run)).await;
+            assert_eq!(run["effect"]["EUR"], "-100.00", "{run}");
+            let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-10-31"), None).await;
+            let got = ["1200", "2000", "7310"].map(|c| tb_amount(&tb, c));
+            assert_eq!(got, [4000, -4100, 100].map(Decimal::from), "{tb}");
+            let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of=2026-10-31"), None).await;
+            assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+            ceo.ok("DELETE", &format!("{runs}/{}", run["id"].as_str().unwrap()), None).await;
+        }
         let bill = json!({ "date": "2026-11-11", "document_number": format!("DE-{price}"),
                            "lines": [{ "line": 0, "quantity": "100", "unit_price": price }] });
         let billed = ceo.ok("POST", &format!("{url}/bill"), Some(bill)).await["expense"].clone();

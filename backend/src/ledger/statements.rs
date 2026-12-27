@@ -446,6 +446,8 @@ fn trial_balance_rows(chart: &Chart, postings: &[Posting], at: Date) -> Vec<Row>
 pub(crate) struct CashDocuments {
     /// Purchases of fixed assets (accrual basis; on the cash basis they are costs).
     pub purchases: HashSet<Uuid>,
+    /// From which day an advance applied to one of them is investing (`Rules::credited`; `None`: always).
+    advances_from: Option<Date>,
     // A correcting journal has a new id. Reversed purchases keep theirs.
     reverses: HashMap<Uuid, Uuid>,
     // Asset consideration including its VAT, invoice total and asset VAT share.
@@ -477,7 +479,8 @@ fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal)
 ///   IAS 7.28), the changes of each working-capital account (current assets, liabilities but borrowings and lease
 ///   liabilities, provisions included) and income tax paid (Corporate Tax 8xxx and 2600);
 /// - investing: money for non-current assets, all the money paid for a capitalised purchase (its VAT and realised exchange
-///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets;
+///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets. An advance is operating when paid and
+///   moves here on the day it is applied to such a purchase, so the period it was paid in stays as reported;
 /// - financing: equity, borrowings and lease liabilities, per account.
 ///
 /// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
@@ -684,6 +687,13 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
         // Entries of a fixed asset's purchase, but those of its register (`CashDocuments::purchases`).
         let capital = matches!(p.source, "expense" | "expense_payment" | INPUT_VAT)
             && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
+        if capital && !has_cash && docs.advances_from.is_none_or(|from| p.date >= from) {
+            let advances = p.lines.iter().zip(&accounts).filter(|(_, a)| a.role == Some(acct::SUPPLIER_ADVANCES));
+            for (l, a) in advances {
+                f.purchases -= l.credit - l.debit;
+                *f.working.entry(a.code.clone()).or_default() += l.credit - l.debit;
+            }
+        }
         let outside = |a: &Account| invested(a) || financed(a) || tax(a) || accrued_interest(a);
         if !has_cash && !accounts.iter().any(pnl) && (capital || accounts.iter().any(outside)) {
             continue;
@@ -1003,6 +1013,7 @@ impl Books {
     fn cash_documents(&self, basis: Basis) -> CashDocuments {
         CashDocuments {
             reverses: self.src.journals.iter().filter_map(|j| Some((j.id, j.data.reverses?))).collect(),
+            advances_from: self.src.rules.credited,
             leases: self
                 .src
                 .expenses

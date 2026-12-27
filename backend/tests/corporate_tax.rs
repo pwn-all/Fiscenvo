@@ -3117,6 +3117,66 @@ async fn the_excess_over_market_value_follows_the_deduction() {
     }
 }
 
+/// AED 100,000 for a service of December 2026, invoiced by the owner on 5 January 2027 and worth 60,000 (CT Law Arts. 28,
+/// 36(1)): 2026 deducts it, so its schedule holds the bill and its 40,000 are added back there. 2027 holds it nowhere, also
+/// once 2026 is filed. The same bill entered after that is in 2027's schedule, and the filed return keeps what it had.
+#[tokio::test]
+async fn a_service_billed_later_is_in_the_schedule_of_its_year() {
+    let Some(mut b) = owner("ct-accrued").await else { return };
+    let late = json!({ "date": "2027-01-05", "net_amount": "100000", "service_start": "2026-12-01", "service_end": "2026-12-31" });
+    let (base, party, bill) = paid_to_the_owner(&mut b, ["1000000", "1000000"], late.clone(), false).await;
+    let [first, second] = ["2026", "2027"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
+    let held = async |b: &mut Browser, ct: &str| -> Vec<String> {
+        let c = b.ok("GET", &format!("{ct}/classification"), None).await;
+        c["related"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!((held(&mut b, &first).await, held(&mut b, &second).await), (vec![bill.clone()], vec![]));
+    let values = json!({ "tp_values": { format!("{party}:connected"): { "market_expenditure": "60000" } } });
+    b.ok("PUT", &format!("{first}/classification"), Some(values)).await;
+    let f = b.ok("GET", &first, None).await;
+    // 1,000,000 - 100,000 + 40,000; (940,000 - 375,000) x 9%.
+    assert_eq!(
+        (f["ct"]["taxable_income"].as_str(), f["ct"]["tax_due"].as_str()),
+        (Some("940000.00"), Some("50850.00"))
+    );
+    assert_eq!(f["ct"]["transfer_pricing"]["across"], json!([bill]));
+    let next = b.ok("GET", &second, None).await;
+    assert_eq!(next["ct"]["taxable_income"], "1000000.00");
+    file(&mut b, &first, "2027-01-20").await;
+    assert_eq!(b.ok("GET", &first, None).await["changed_since_approval"], false);
+    assert_eq!((held(&mut b, &first).await, held(&mut b, &second).await), (vec![bill.clone()], vec![]));
+    let mut again = json!({ "supplier_name": "Omar", "supplier_country": "AE", "description": "Cost", "document_number": "2",
+                            "category": "professional_fees", "currency": "AED", "vat_amount": "0", "treatment": "zero",
+                            "recoverable_percent": "100" });
+    again.as_object_mut().unwrap().extend(late.as_object().unwrap().clone());
+    let again = b.ok("POST", &format!("{base}/expenses"), Some(again)).await["id"].as_str().unwrap().to_string();
+    assert_eq!((held(&mut b, &first).await, held(&mut b, &second).await), (vec![bill], vec![again]));
+}
+
+/// A machine bought from a related party for AED 1,000,000, worth 1,250,000 and scrapped in the same year (MD 134/2023 Art.
+/// 3(1)(b)): the 250,000 come off only once the seller's tax on them is confirmed. 2,000,000 - 1,000,000 = 1,000,000 before,
+/// 750,000 after; (750,000 - 375,000) x 9%.
+#[tokio::test]
+async fn an_asset_below_market_value_waits_for_the_sellers_tax() {
+    let Some(mut b) = owner("ct-seller-tax").await else { return };
+    let machine = json!({ "date": "2026-01-01", "capitalize": true, "useful_life_months": 120 });
+    let (base, party, bill) = paid_to_the_owner(&mut b, ["2000000", "1000000"], machine, true).await;
+    let assets = format!("{base}/ledger/fixed-assets");
+    let asset = json!({ "name": "Machine", "residual": "0", "useful_life_months": 120, "disposed": "2026-06-30", "proceeds": "0" });
+    b.ok("PUT", &format!("{assets}/{bill}"), Some(asset)).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    for (confirmed, unconfirmed, taxable, tax) in
+        [(false, json!("250000.00"), "1000000.00", "56250.00"), (true, Value::Null, "750000.00", "33750.00")]
+    {
+        let value = json!({ "method": "cup", "market_expenditure": "1250000", "downward_approved": true, "seller_taxed": confirmed });
+        let values = json!({ "tp_values": { format!("{party}:assets"): value } });
+        b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+        let f = b.ok("GET", &ct, None).await;
+        assert_eq!(f["ct"]["transfer_pricing"]["rows"][0]["unconfirmed"], unconfirmed);
+        assert_eq!((f["ct"]["taxable_income"].as_str(), f["ct"]["tax_due"].as_str()), (Some(taxable), Some(tax)));
+    }
+}
+
 /// Corporate Tax is not deductible whatever expense account holds it (CT Law Art. 33(6)): 2026 filed on 1,000,000 and
 /// corrected by +200,000 books 18,000 on 6700; then by -100,000, 9,000 back; a journal sets 5,000 more against 2600.
 /// 2027 earns 1,000,000: its profit is 986,000 and its taxable income 1,000,000.

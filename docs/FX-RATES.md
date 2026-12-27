@@ -213,7 +213,8 @@ goods received on an order and their bill. The default basis is the company sett
 At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
 revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
 notes (what is written off as a bad debt is no longer open), and purchases paid on a later day than bought (a credit card
-settled since). Customer retention withheld upfront is restated
+settled since), and goods received on an order in another currency whose bill has not come: they are owed at the rate of the
+day they came in, and their bill takes over what it charges on its own day. Customer retention withheld upfront is restated
 in 1105 and amounts held back from suppliers in 2010 until release. The run also covers
 foreign-currency bank, card and payment-provider accounts, also in a company's first run (their opening balance and the
 lines matched or posted, each carried at the rate it was posted at, including signed immediate supplier
@@ -268,3 +269,5 @@ through the app's own code, and prints the latest USD rate of each. The other te
   difference. A manual receipt retains its own settlement rate. Earlier runs retain the previous account-rate
   calculation. To correct one in an open period, undo it and run it again.
 - Payments in a third currency are matched by hand.
+- Goods received count in runs made since runs include them. Services accrued before their bill in another currency are not
+  restated: they are booked at the bill's rate.

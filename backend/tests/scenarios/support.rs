@@ -407,7 +407,8 @@ async fn check_working_capital(
             && ["expense", "expense_payment", "input_vat"].iter().any(|s| p["source"] == *s)
             && capital.contains(&&p["source_id"]);
         if asset || (!moves && outside) {
-            for l in lines {
+            // An advance applied to a fixed asset's bill leaves 1450 for investing.
+            for l in lines.iter().filter(|l| !asset || l["account"] != "1450") {
                 *elsewhere.entry(l["account"].as_str().unwrap().into()).or_default() +=
                     d(&l["debit"]) - d(&l["credit"]);
             }

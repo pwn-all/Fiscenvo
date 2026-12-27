@@ -214,6 +214,9 @@ pub struct Txn {
     pub kind: String,
     pub income: bool,
     pub amount: Decimal,
+    /// It bought a fixed asset.
+    #[serde(skip)]
+    pub capital: bool,
     /// "default" (from the line or expense), "document" (set by the user) or "manual".
     pub by: &'static str,
 }
@@ -323,6 +326,7 @@ pub(crate) fn collect_checked(
                 kind: kind.to_string(),
                 income: true,
                 amount: round2(sign * amount),
+                capital: false,
                 by: if overrides.contains_key(&s.id) { "document" } else { "default" },
             });
         }
@@ -340,6 +344,7 @@ pub(crate) fn collect_checked(
             kind,
             income: false,
             amount: e.data.totals().net_aed,
+            capital: e.data.capitalize,
             by: if overrides.contains_key(&e.id) { "document" } else { "default" },
         });
     }
@@ -352,6 +357,7 @@ pub(crate) fn collect_checked(
         kind: m.kind.clone(),
         income: m.income,
         amount: round2(m.amount),
+        capital: false,
         by: "manual",
     }));
     (out, ambiguous)
@@ -383,6 +389,10 @@ pub struct TpValue {
     pub evidence: Option<String>,
     /// Confirmation that the CTP011 evidence is held.
     pub downward_approved: bool,
+    /// Confirmation that the seller of an asset bought below market value has the difference in its Taxable Income: only
+    /// then does the buyer take it off (MD 134/2023 Art. 3(1)(b)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seller_taxed: bool,
 }
 
 /// The key of a row's recorded value.
@@ -439,6 +449,9 @@ pub struct Row {
     pub upward: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub downward: Decimal,
+    /// Assets bought below market value: the difference not taken off without the confirmation `TpValue::seller_taxed`.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub unconfirmed: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -494,6 +507,11 @@ pub struct Schedule {
     /// of the period's documents was taxed at once: later periods add nothing for those documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// The documents here whose cost or income the books recognise in a period before the one they are billed in: with an
+    /// approved return they stay in its schedule, and out of the others (`filings::tp_inputs`). Absent on returns approved
+    /// when a schedule held what was billed in its period and took the seller's tax on an asset for granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub across: Option<Vec<Uuid>>,
 }
 
 /// The adjustments in a period's Taxable Income: of its own documents and of earlier ones, as far as its profit holds
@@ -517,6 +535,16 @@ impl Schedule {
 
 /// Values are gross: a credit note reduces its own direction, and income and expenditure add up.
 pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpValue>) -> Schedule {
+    schedule_as(parties, txns, values, false)
+}
+
+/// `sellers_taxed`: taken as confirmed on every row (`TpValue::seller_taxed`), as returns approved before it was asked.
+pub(crate) fn schedule_as(
+    parties: &[Party],
+    txns: &[Txn],
+    values: &BTreeMap<String, TpValue>,
+    sellers_taxed: bool,
+) -> Schedule {
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);
     let mut rows: BTreeMap<(Uuid, String), (Decimal, Decimal)> = BTreeMap::new();
     let mut paid = BTreeMap::<Uuid, BTreeMap<&str, Decimal>>::new();
@@ -532,6 +560,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         }
     }
     let zero = Decimal::ZERO;
+    let assets: HashSet<(Uuid, &str)> = txns.iter().filter(|t| t.capital).map(|t| (t.party, t.kind.as_str())).collect();
     let mut by_type: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
     for ((p, kind), (i, x)) in &rows {
         let v = values.get(&value_key(*p, kind));
@@ -558,7 +587,10 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
             let i = gap(v.and_then(|v| v.market_income), income);
             let x = gap(v.and_then(|v| v.market_expenditure), expenditure);
             // Income below its arm's length value and expenditure above it raise taxable income.
-            let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero));
+            let confirmed = sellers_taxed || v.is_some_and(|v| v.seller_taxed);
+            let asset = kind == "assets" || assets.contains(&(party, kind.as_str()));
+            let unconfirmed = if asset && !confirmed { x.max(zero) } else { zero };
+            let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero) - unconfirmed);
             upward += up;
             disallowed.insert((party, kind.clone()), (-x).max(zero));
             downward += down;
@@ -577,6 +609,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
                 recorded,
                 upward: round2(up),
                 downward: round2(down),
+                unconfirmed: round2(unconfirmed),
             }
         })
         .collect();
@@ -646,6 +679,7 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         downward: round2(downward),
         downward_pending: round2(downward_pending),
         applied: None,
+        across: None,
     }
 }
 
@@ -675,6 +709,10 @@ impl Gap {
 pub struct Gaps {
     /// Purchase → the share of its cost above (`up`) or below (`down`) market value.
     pub cost: HashMap<Uuid, Gap>,
+    /// Those of a Connected Person who is no Related Party. Art. 36(1) limits what is deducted to market value, so every
+    /// deduction of an asset loses the same share; MD 134/2023 Art. 3, which first excludes the whole of it until the
+    /// book value is down to market value, is for transfers between Related Parties.
+    pub limited: HashSet<Uuid>,
     /// Sale → the share its income is below (`up`) or above (`down`) market value.
     pub income: HashMap<Uuid, Gap>,
     /// Amounts no document carries (manual lines, a row that nets to nothing): in their own period.
@@ -692,6 +730,7 @@ impl Gaps {
     /// Adds the documents of earlier periods.
     pub fn extend(&mut self, earlier: &Gaps) {
         self.cost.extend(&earlier.cost);
+        self.limited.extend(&earlier.limited);
         self.income.extend(&earlier.income);
     }
 
@@ -707,6 +746,7 @@ impl Gaps {
     /// The same values with the whole difference in the period of the documents.
     pub fn at_once(mut self, s: &Schedule) -> Self {
         self.cost.clear();
+        self.limited.clear();
         for g in self.income.values_mut() {
             (g.up, g.down) = (Decimal::ZERO, Decimal::ZERO);
         }
@@ -731,7 +771,11 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
             let more = if income { market - booked } else { booked - market };
             // Directive 9/2026 clauses 1 and 3: financing principal is no revenue.
             let revenue = if income && r.kind != "liabilities" { more } else { zero };
-            let gap = Gap { up: more.max(zero), down: (-more).max(zero), revenue, taxed: zero };
+            // Of a cost below market value, what the row took off (`Row::unconfirmed`).
+            let earned = v.market_income.map_or(zero, |m| (r.income - m).max(zero));
+            let taken = if income { r.downward } else { (r.downward - earned).max(zero) };
+            let down = (-more).max(zero).min(taken);
+            let gap = Gap { up: more.max(zero), down, revenue, taxed: zero };
             if booked > zero {
                 shares.entry((r.party, &r.kind, income)).or_default().add(&gap, Decimal::ONE / booked);
             } else {
@@ -756,6 +800,9 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
         match t.id {
             None => out.at_once.add(&share, t.amount),
             Some(id) => {
+                if !t.income && s.parties.iter().any(|p| p.id == t.party && !p.related_party) {
+                    out.limited.insert(id);
+                }
                 let x = documents.entry((id, t.income)).or_default();
                 x.0.add(&share, t.amount);
                 x.1 += t.amount;
@@ -977,7 +1024,7 @@ mod tests {
             (value_key(p.id, "services"), TpValue { market_expenditure: Some(d("900")), ..income("450") }),
             (value_key(p.id, "goods"), income("700")),
             (format!("{}:connected", p.id), cost("600")),
-            (value_key(seller.id, "assets"), cost("1200")),
+            (value_key(seller.id, "assets"), TpValue { seller_taxed: true, ..cost("1200") }),
             (value_key(seller.id, "interest"), cost("150")),
         ]);
         let g = gaps(&schedule(&[p, seller], &txns, &values), &txns);
@@ -986,6 +1033,60 @@ mod tests {
         assert_eq!(share(&g.cost[&bill]), (d("0.40"), d("0"), d("0")));
         assert_eq!(share(&g.cost[&cheap]), (d("0"), d("0.20"), d("0")));
         assert_eq!(share(&g.at_once), (d("50"), d("0"), d("0")));
+        assert!(g.limited.is_empty(), "both are Related Parties");
+    }
+
+    /// An asset bought for 1,000 worth 1,250 (MD 134/2023 Art. 3(1)(b)): nothing is taken off until the seller's tax on the
+    /// 250 is confirmed, whatever type the purchase has; goods need no such confirmation. A return approved before it was
+    /// asked keeps its decrease, and so do the shares later periods read from it.
+    #[test]
+    fn an_asset_below_market_value_needs_the_sellers_tax() {
+        let seller = party(true, false);
+        let bill = Uuid::now_v7();
+        for (kind, capital) in [("assets", false), ("intellectual_property", true)] {
+            let txns = [Txn { id: Some(bill), capital, ..txn(&seller, kind, false, "1000") }];
+            let worth = |seller_taxed| {
+                let v = TpValue { market_expenditure: Some(d("1250")), seller_taxed, ..Default::default() };
+                BTreeMap::from([(value_key(seller.id, kind), v)])
+            };
+            let parties = std::slice::from_ref(&seller);
+            let s = schedule(parties, &txns, &worth(false));
+            assert_eq!((s.rows[0].downward, s.rows[0].unconfirmed, s.downward), (d("0"), d("250"), d("0")), "{kind}");
+            assert!(gaps(&s, &txns).cost.is_empty(), "{kind}");
+            for s in [schedule(parties, &txns, &worth(true)), schedule_as(parties, &txns, &worth(false), true)] {
+                assert_eq!((s.rows[0].downward, s.rows[0].unconfirmed, s.downward), (d("250"), d("0"), d("250")));
+                assert_eq!(gaps(&s, &txns).cost[&bill].down, d("0.25"), "{kind}");
+            }
+        }
+        // The decrease of the income on the same row does not stand for the cost's.
+        let txns = [
+            Txn { id: Some(bill), capital: true, ..txn(&seller, "assets", false, "1000") },
+            txn(&seller, "assets", true, "1000"),
+        ];
+        let v = TpValue { market_expenditure: Some(d("1250")), market_income: Some(d("700")), ..Default::default() };
+        let s = schedule(std::slice::from_ref(&seller), &txns, &BTreeMap::from([(value_key(seller.id, "assets"), v)]));
+        let g = gaps(&s, &txns);
+        assert_eq!((s.downward, g.at_once.down, g.cost.is_empty()), (d("300"), d("300"), true));
+    }
+
+    /// The director is a Connected Person only: his purchases are marked for Art. 36; the owner's, a Related Party too, not.
+    #[test]
+    fn a_connected_persons_purchases_keep_their_origin() {
+        let (director, owner) = (party(false, true), party(true, true));
+        let (his, hers) = (Uuid::now_v7(), Uuid::now_v7());
+        let txns = [
+            Txn { id: Some(his), capital: true, ..txn(&director, "assets", false, "1000") },
+            Txn { id: Some(hers), capital: true, ..txn(&owner, "assets", false, "1000") },
+        ];
+        let v = || TpValue { market_expenditure: Some(d("600")), ..Default::default() };
+        let values =
+            BTreeMap::from([(format!("{}:connected", director.id), v()), (format!("{}:connected", owner.id), v())]);
+        let g = gaps(&schedule(&[director, owner], &txns, &values), &txns);
+        assert_eq!((g.cost[&his].up, g.cost[&hers].up), (d("0.4"), d("0.4")));
+        assert_eq!(g.limited, HashSet::from([his]));
+        let mut later = Gaps::default();
+        later.extend(&g.taxed());
+        assert_eq!((later.limited, later.cost[&his].taxed), (HashSet::from([his]), d("0.4")));
     }
 
     fn txn(p: &Party, kind: &str, income: bool, amount: &str) -> Txn {
@@ -998,6 +1099,7 @@ mod tests {
             kind: kind.into(),
             income,
             amount: d(amount),
+            capital: false,
             by: "manual",
         }
     }

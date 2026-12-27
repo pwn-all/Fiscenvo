@@ -12929,7 +12929,7 @@ export const es: Record<string, string> = {
   "err.request_running": "El servidor todavía está trabajando en esto. Vuelva a intentarlo en un momento para obtener el resultado.",
   "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
   "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
-  "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
+  "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado a una parte vinculada por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él; si se compra a una persona vinculada (art. 36) que no es parte vinculada, cada deducción pierde la misma proporción. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
   "mny.fx_kind.receipt": "Mercancías recibidas antes de su factura",
   "err.email_unconfirmed": "El servidor de correo aceptó el mensaje, pero no lo confirmó: puede que haya llegado. Pregunte al destinatario antes de enviarlo de nuevo.",
   "err.email_try_later": "El servidor de correo pide enviar el mensaje más tarde. No se ha enviado: inténtelo de nuevo en unos minutos.",
@@ -12948,4 +12948,6 @@ export const es: Record<string, string> = {
   "notice_cta.archive_missing": "Abrir el archivo",
   "notice.archive_differs": "La declaración del periodo hasta el {date} se archivó tarde, cuando los libros daban otras cifras. Sus ficheros muestran las cifras aprobadas; su fichero de auditoría, los libros tal como estaban entonces.",
   "notice_cta.archive_differs": "Abrir el archivo",
+  "ctx.tp_seller_taxed": "El vendedor ha incluido en su base imponible la diferencia hasta el valor de mercado del activo",
+  "ctx.tp_unconfirmed": "{amount} por debajo del valor de mercado, sin restar: confirme que el vendedor ha tributado por la diferencia",
 };
