@@ -2271,6 +2271,42 @@ async fn import_vat_includes_excise_without_increasing_the_supplier_bill() {
 }
 
 #[tokio::test]
+async fn split_reverse_credit_keeps_its_liability_on_merge_and_edit() {
+    let Some((mut b, base)) = setup().await else { return };
+    // Unmarked backup row. The explicit supply date equals the credit date.
+    let row = purchase(
+        "2026-03-28",
+        "2000",
+        "100",
+        "taxable",
+        json!({
+            "received_on":"2026-04-03","supply_date":"2026-03-28","credit_note":true,
+            "document_number":"CN-R","original_document":"R","treatment":"reverse_charge"
+        }),
+    );
+    let backup = json!({"format":"fiscenvo/backup","version":1,"expenses":[row]});
+    let merged = b.ok("POST", &format!("{base}/import/backup"), Some(json!({"backup":backup}))).await;
+    assert_eq!(merged["created"]["expenses"], 1, "{merged}");
+    for edit in [false, true] {
+        let path = format!("{base}/expenses");
+        let mut bill = b.ok("GET", &path, None).await[0].clone();
+        assert_eq!(bill["supply_date"], "2026-03-28");
+        if edit {
+            let url = format!("{path}/{}", bill["id"].as_str().unwrap());
+            bill["notes"] = json!("Supplier confirmed");
+            b.ok("PUT", &url, Some(bill)).await;
+        }
+        let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+        let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+        assert_eq!(vat_box(&q1, "3").1, "-100");
+        assert_eq!(vat_box(&q1, "10").1, "0");
+        assert_eq!(vat_box(&q2, "3").1, "0");
+        assert_eq!(vat_box(&q2, "10").1, "-100");
+        assert_eq!(balance(&mut b, &base, "2100", "2026-03-31").await, dec("100"));
+    }
+}
+
+#[tokio::test]
 async fn reverse_charge_credit_adjusts_both_sides_on_receipt() {
     let Some((mut b, base)) = setup().await else { return };
     post(
@@ -2569,21 +2605,27 @@ async fn released_residual_input_enters_the_years_wash_up() {
 #[tokio::test]
 async fn capital_year_one_follows_acquisition_unless_first_use_applies() {
     let Some((mut b, base)) = setup().await else { return };
+    // Supply in March, first use on 1 April, invoice and recovery on 2 April.
     let asset = post(
         &mut b,
         &base,
         purchase(
-            "2026-03-20",
+            "2026-04-02",
             "6000000",
             "300000",
             "taxable",
-            json!({"capitalize":true,"useful_life_months":120,"description":"Machine"}),
+            json!({"supply_date":"2026-03-25","capitalize":true,"useful_life_months":120,"description":"Machine"}),
         ),
     )
     .await;
     let path = format!("{base}/ledger/fixed-assets/{asset}");
     let mut scheme = json!({"capital_scheme":{"first_use":"2026-04-01","uses":[{"year":3,"attribution":"exempt"}]}});
+    let mut early = scheme.clone();
+    early["capital_scheme"]["first_use"] = json!("2026-03-24");
+    assert_eq!(refused(&mut b, "PUT", &path, early).await["capital_scheme.first_use"], "out_of_range");
     b.ok("PUT", &path, Some(scheme.clone())).await;
+    assert_eq!(balance(&mut b, &base, "1300", "2026-03-31").await, Decimal::ZERO);
+    assert_eq!(balance(&mut b, &base, "1300", "2026-04-02").await, dec("300000"));
     let ret = format!("{base}/filings/vat/2028-04-01");
     let q = b.ok("GET", &ret, None).await;
     assert_eq!(q["vat"]["recovery"]["capital_assets"][0]["year"], 3);

@@ -3073,6 +3073,9 @@ async fn expected_registration_and_deregistration_are_noticed() {
     let forecast = b.ok("GET", &format!("{small}/filings"), None).await;
     assert_eq!(forecast["registration"]["status"], "voluntary");
     assert_eq!(forecast["registration"]["upcoming"], "200000.00");
+    b.ok("POST", &format!("{small}/automation/run"), None).await;
+    let mail = common::wait_mail(&inbox, "voluntarily").await;
+    assert!(mail.contains("187,500") && mail.contains("next 30 days"), "{mail}");
 
     // Registered, one sale of 1,000 fourteen months ago and nothing since: deregistration due.
     let (reg, walk_in) = company(&mut b, true).await;

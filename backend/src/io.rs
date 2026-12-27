@@ -731,16 +731,16 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
         .collect();
     d.payments = Some(kept);
     d.plan_as_bill(crate::invoices::today());
-    let single_date = restore && d.supply_date.is_none();
+    let supply_date = d.supply_date.clone();
     let credit_on_receipt = d.credit_on_receipt;
     d.normalize();
     if restore {
+        // Preserve the booked split, including both an absent liability
+        // date and an explicit liability date equal to the invoice date.
         d.credit_on_receipt = credit_on_receipt;
-    }
-    // Before purchases had a separate liability date, their VAT was posted
-    // on the claim date. A document merge must not split that historical entry.
-    if single_date {
-        d.supply_date = None;
+        if supply_date.is_none() || (d.credit_note && !credit_on_receipt && supply_date.as_ref() == Some(&d.date)) {
+            d.supply_date = supply_date;
+        }
     }
     let date = d.validate()?;
     let paid_total = d.paid().iter().try_fold(rust_decimal::Decimal::ZERO, |a, p| a.checked_add(p.amount));
@@ -1025,6 +1025,7 @@ async fn import_expenses(
     let rules = purchasing::settings(&st, &ctx).await?;
     let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
+    let registered = filings::purchase_registration(&st, &ctx).await?;
     // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
     // which saves waiting for that lock may hold.
     let mut rows = Vec::new();
@@ -1052,6 +1053,9 @@ async fn import_expenses(
             }
             Ok(p) => p,
         };
+        if !registered(date) {
+            d.recover_nothing();
+        }
         if !unlinked(&mut d, waits) {
             report.skipped += 1;
             continue;

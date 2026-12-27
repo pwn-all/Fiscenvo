@@ -897,7 +897,7 @@ type EInvoice = {
 };
 ```
 
-A credit with multiple references (`422 credit_location` for a mismatch) requires the same establishment emirate and online classification. Online sales must also share a delivery emirate.
+Linked credit and debit notes inherit an omitted establishment emirate from the invoice (company emirate if absent). They and all referenced invoices must agree on establishment emirate and online classification (`422 credit_location` for a mismatch). Online sales must also share a delivery emirate.
 
 Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
 changed, `C` consideration altered, `D` goods or services returned, `E` tax charged in error,

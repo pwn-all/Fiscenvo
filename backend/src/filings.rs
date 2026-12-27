@@ -137,6 +137,16 @@ impl Settings {
     }
 }
 
+/// Whether the company is registered for VAT on the day a purchase counts in the return (`ExpenseData::tax_point`): a
+/// late bill of the final period keeps its input tax. The first assigned VAT period and the final one bound the
+/// registration; a calendar without either only sets the stagger (a company with Corporate Tax alone has one too), so
+/// the profile decides.
+pub(crate) async fn purchase_registration(st: &AppState, ctx: &CompanyCtx) -> AppResult<impl Fn(Date) -> bool + use<>> {
+    let cal = settings(&st.db, ctx.id).await?.filter(|s| s.vat_first_end.is_some() || s.vat_final.is_some());
+    let current = cal.is_none() && ctx.profile(&st.db).await?.vat_registered;
+    Ok(move |day| cal.as_ref().map_or(current, |s| s.registered(day)))
+}
+
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
         "SELECT vat_period_months, vat_first_period_start, vat_first_period_end, vat_final_period_end, ct_year_end_month, reminders, ct_first_period_start, \
@@ -889,6 +899,7 @@ struct Deferred {
 #[allow(clippy::too_many_arguments)]
 fn deferral_window<'a>(
     cal: &Settings,
+    membership: &crate::vat_group::Membership,
     received: Date,
     tp: Date,
     id: Uuid,
@@ -898,10 +909,14 @@ fn deferral_window<'a>(
     released: Option<Date>,
 ) -> Option<(Date, Option<Date>)> {
     let own = vat_period(cal, tp);
+    // The representative keeps the calendar deadline. A standalone return
+    // ending at accession has its own verification cut-off.
+    let standalone = |p: &Period| membership.own(p, &cal.holidays).ok().flatten();
+    let due = standalone(&own).filter(|p| p.start <= tp && tp <= p.end).map_or(own.due, |p| p.due);
     match filed(tp) {
         Some(f) if !f.deferred.contains_key(&id) => return None,
         Some(_) => {}
-        None if !on_at(tp) || verified.is_some_and(|c| c <= own.due) => return None,
+        None if !on_at(tp) || verified.is_some_and(|c| c <= due) => return None,
         None => {}
     }
     // A prior release remains in the books even if it was outside today's window.
@@ -916,10 +931,12 @@ fn deferral_window<'a>(
     // A VAT group member's next period may be split on a day the FTA set, each part its side's return (`filed`, `on_at`):
     // the release is the first day of a part still open on which the checks are no longer required, or by which they
     // were completed (by the next return's due date), whichever return is filed first.
-    let done = verified.filter(|d| *d <= next.due).map(|d| d.clamp(next.start, next.end));
+    let part = standalone(&next);
     let mut day = next.start;
     let release = loop {
-        if filed(day).is_none() && (!on_at(day) || done.is_some_and(|v| v <= day)) {
+        let period = part.filter(|p| p.start <= day && day <= p.end).unwrap_or(next);
+        let done = verified.is_some_and(|d| d <= period.due && d.min(period.end) <= day);
+        if filed(day).is_none() && (!on_at(day) || done) {
             break Some(day);
         }
         match day.next_day().filter(|d| *d <= next.end) {
@@ -997,6 +1014,8 @@ pub(crate) async fn deferrals(
     };
     let setting_at = |d: Date| if in_group(d) { rep_on } else { own_on };
     let from = crate::verification::in_force();
+    let rules_from = crate::ledger::rules_from(st, ctx).await?;
+    let calendar = crate::vat_group::Membership::default();
     let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
     let assessor = crate::verification::Assessor::load_in(st, ctx, from, group.map(|g| g.2)).await?;
     for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
@@ -1017,7 +1036,8 @@ pub(crate) async fn deferrals(
         let verified = assessor.verified_on(&a, &e.data);
         let released =
             own.values().chain(rep.values()).chain(kept.values()).find_map(|f| f.released.get(&e.id)).copied();
-        if let Some(w) = deferral_window(&cal, received, tp, e.id, verified, on_at, filed, released) {
+        let periods = if rules_from.is_some_and(|first| tp < first) { &calendar } else { &days };
+        if let Some(w) = deferral_window(&cal, periods, received, tp, e.id, verified, on_at, filed, released) {
             // The filed return's amount is the record; until then, what the purchase holds now (`input_vat_changes_with`).
             let amount = filed(tp).and_then(|f| f.deferred.get(&e.id)).copied();
             out.insert(e.id, expenses::Deferral { from: w.0, until: w.1, amount });
@@ -5661,8 +5681,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                 format!("تجاوزت توريداتك المتوقعة خلال 30 يوماً مبلغ 375,000 درهم إماراتي. تقدم بطلب للتسجيل في ضريبة القيمة المضافة بحلول {date}."),
             ),
             "vat_registration_voluntary" => (
-                "Your supplies or expenses of the last 12 months passed AED 187,500: you may register for VAT voluntarily.".to_string(),
-                "إذا تجاوزت توريداتك أو مصروفاتك خلال الـ 12 شهراً الماضية مبلغ 187,500 درهم إماراتي، فيمكنك التسجيل في ضريبة القيمة المضافة طواعيةً.".to_string(),
+                "You may register for VAT voluntarily based on supplies or taxable expenses above AED 187,500 in the past 12 months or the next 30 days.".to_string(),
+                "يمكنك التسجيل اختياريًا لضريبة القيمة المضافة لتجاوز التوريدات أو المصروفات الخاضعة للضريبة 187,500 درهم خلال الأشهر الاثني عشر الماضية أو الثلاثين يومًا المقبلة.".to_string(),
             ),
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
@@ -8435,6 +8455,7 @@ mod tests {
                 let released = filed.values().find_map(|f| f.released.get(&id)).copied();
                 deferral_window(
                     &cal,
+                    &Default::default(),
                     received,
                     tp,
                     id,
@@ -8488,7 +8509,12 @@ mod tests {
         let joined = date!(2026 - 11 - 15);
         let own_q4 = Deferred::default();
         let mine = |d: Date| (d < joined).then_some(&own_q4);
-        let window = |day: Date| deferral_window(&cal, day, day, id, None, |d| d >= joined, mine, None);
+        let member = crate::vat_group::Membership { others: vec![(joined, Date::MAX)], ..Default::default() };
+        let check = |verified| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, |_| None, None);
+        assert_eq!(check(date!(2026 - 12 - 14)), None);
+        assert_eq!(check(date!(2026 - 12 - 15)), Some((tp, Some(date!(2027 - 01 - 01)))));
+        assert_eq!(check(date!(2027 - 01 - 05)), Some((tp, Some(date!(2027 - 01 - 05)))));
+        let window = |day: Date| deferral_window(&cal, &member, day, day, id, None, |d| d >= joined, mine, None);
         assert_eq!(window(date!(2026 - 11 - 20)), Some((date!(2026 - 11 - 20), None)));
         assert_eq!(window(date!(2026 - 11 - 10)), None);
         // Its next period split on a day the FTA set: released in the part still open, whichever part was filed first.
@@ -8502,7 +8528,9 @@ mod tests {
         let second = std::collections::HashMap::new();
         let cut = date!(2027 - 02 - 15);
         let filed = |d: Date| (if d <= cut { &first } else { &second }).get(&vat_period(&cal, d).start);
-        let split = |verified: Date| deferral_window(&cal, tp, tp, id, Some(verified), |_| true, filed, None);
+        let member =
+            crate::vat_group::Membership { others: vec![(date!(2027 - 02 - 16), Date::MAX)], ..Default::default() };
+        let split = |verified: Date| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, filed, None);
         assert_eq!(split(date!(2027 - 03 - 10)), Some((tp, Some(date!(2027 - 03 - 10)))));
         assert_eq!(split(date!(2027 - 02 - 01)), Some((tp, Some(date!(2027 - 02 - 16)))), "from its first day");
         assert_eq!(split(date!(2027 - 04 - 20)), Some((tp, Some(date!(2027 - 03 - 31)))), "by Q1's due date");

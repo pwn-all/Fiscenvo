@@ -597,6 +597,48 @@ async fn refunds_are_credited_up_to_what_the_summaries_have_left() {
         1 + more.len()
     };
 
+    let cal = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    // A refund reaching an older summary. The establishment was implicit, and
+    // earlier summaries may also predate the online flag.
+    for (month, online) in [(1, true), (2, false)] {
+        let single = |date: &str, amount: &str| {
+            let mut r = report(date, &[(date, date, amount)]);
+            r["rows"].as_array_mut().unwrap().truncate(1);
+            r["rows"][0]["emirate"] = Value::Null;
+            r
+        };
+        let old = single(&format!("2026-0{month}-01"), "1050");
+        let s = ceo.ok("POST", &format!("{mk}/import"), Some(old)).await["settlement"].clone();
+        let invoice = docs(&s, "invoice")[0]["id"].as_str().unwrap();
+        common::edit_sealed(&db, &base, company["recovery_key"].as_str().unwrap(), "invoices", invoice, |d| {
+            d["emirate"] = Value::Null;
+            if !online {
+                d["transaction_flags"] = json!("00000000");
+            }
+        })
+        .await;
+        let new = single(&format!("2026-0{month}-10"), "1050");
+        ceo.ok("POST", &format!("{mk}/import"), Some(new)).await;
+        let refund = single(&format!("2026-0{}-10", month + 3), "-2100");
+        let preview = ceo.ok("POST", &format!("{mk}/preview"), Some(refund.clone())).await;
+        assert_eq!(docs(&preview, "credit_note").len(), if online { 1 } else { 2 });
+        let s = ceo.ok("POST", &format!("{mk}/import"), Some(refund)).await["settlement"].clone();
+        assert_eq!(s["status"], "booked");
+        assert_eq!(num(&s["unbooked"]), Decimal::ZERO);
+        let notes = credits(&mut ceo, &s).await;
+        if online {
+            assert_eq!((notes.len(), named(&notes[0])), (1, 2));
+        } else {
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes[1]["transaction_flags"], "00000000");
+        }
+        let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+        let dubai = ret["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap();
+        let expected = if online { (d("-2000"), d("-100")) } else { (d("-4000"), d("-200")) };
+        assert_eq!((num(&dubai["amount"]), num(&dubai["vat"])), expected);
+    }
+
     // January: sales of 1,050 and a refund of 105 on its summary. February: only a refund of 52.50, on the same summary.
     let january =
         report("R-1", &[("2027-01-10", "A1", "1050"), ("2027-01-20", "B1", "-105"), ("2027-02-03", "C1", "-52.50")]);

@@ -337,7 +337,7 @@ async fn bad_debt_relief_leaves_out_credit_notes_and_the_cutover() {
     assert_eq!(vat_box(&q3, "1b").2, "-400.00", "{}", q3["vat"]);
 
     // Brought over at a cut-over on 31 July: written off after it only, as its payments are.
-    sqlx::query("UPDATE invoices SET imported_cutover = '2026-07-31' WHERE id = $1::uuid")
+    sqlx::query("UPDATE invoices SET imported_cutover = '2026-07-31' WHERE id::text = $1")
         .bind(&opening)
         .execute(&db)
         .await
@@ -1120,6 +1120,84 @@ async fn credit_cannot_mix_reporting_emirates() {
     b.ok("PUT", &path, Some(note)).await;
     let res = b.call("POST", &format!("{path}/issue"), None).await;
     assert_eq!(field(&res, "credit_note.references.0.invoice_id").as_deref(), Some("credit_location"));
+}
+
+#[tokio::test]
+async fn linked_notes_follow_the_original_branch() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut sale = invoice(&buyer, "2026-02-01", json!([line("Work", "S", "1000", "S")]));
+    sale["emirate"] = json!("AUH");
+    let original = issued(&mut b, &base, sale).await;
+    for (field_name, kind, day) in
+        [("credit_note", "credit_note", "2026-04-02"), ("debit_note", "invoice", "2026-07-02")]
+    {
+        let mut note = invoice(&buyer, day, json!([line("Work", "S", "1000", "S")]));
+        note["kind"] = json!(kind);
+        note[field_name] = json!({"original_invoice_id":id(&original),"original_number":original["number"],
+            "original_issue_date":"2026-02-01","reason_code":"DL8.61.1.C"});
+        let mut wrong = note.clone();
+        wrong["emirate"] = json!("DXB");
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(wrong)).await);
+        let res = b.call("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        assert_eq!(field(&res, &format!("{field_name}.original_invoice_id")).as_deref(), Some("credit_location"));
+        assert_eq!(issued(&mut b, &base, note).await["emirate"], "AUH");
+    }
+    for (day, net, vat) in [("2026-04-01", "-1000.00", "-50.00"), ("2026-07-01", "1000.00", "50.00")] {
+        let ret = b.ok("GET", &format!("{base}/filings/vat/{day}"), None).await;
+        let row = vat_box(&ret, "1a");
+        assert_eq!((row.0.as_str(), row.1.as_str()), (net, vat));
+        assert_eq!(vat_box(&ret, "1b").1, "0.00");
+    }
+}
+
+/// An invoice stored without an emirate is reported in the company's: one credit covers it together with an invoice
+/// naming that emirate. One brought over from another app says nothing about where it was reported: the note does.
+#[tokio::test]
+async fn credits_of_invoices_stored_without_an_emirate() {
+    let Some((_, mut b, _)) = setup(json!({})).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let profile = json!({ "legal_name": "Falcon Services LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", id(&company["company"]));
+    let recovery = company["recovery_key"].as_str().unwrap();
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]));
+    let mut sales = Vec::new();
+    for bare in [true, false, true] {
+        let sale = id(&issued(&mut b, &base, body.clone()).await);
+        if bare {
+            common::edit_sealed(&db, &base, recovery, "invoices", &sale, |d| d["emirate"] = Value::Null).await;
+        }
+        sales.push(sale);
+    }
+    // 1,000 + 1,000 credited by one note, both sales in box 1b.
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", sales[1]), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-04-02");
+    note["credit_note"]["references"] = json!([{ "invoice_id": sales[0] }]);
+    note["lines"][0]["unit_price"] = json!("2000");
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+
+    sqlx::query("UPDATE invoices SET imported_cutover = '2026-03-31' WHERE id::text = $1")
+        .bind(&sales[2])
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", sales[2]), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-04-03");
+    note["emirate"] = json!("SHJ");
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let ret = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let boxes = ["1b", "1c"].map(|x| vat_box(&ret, x)).map(|r| (r.0, r.1));
+    assert_eq!(boxes, [("-2000.00", "-100.00"), ("-1000.00", "-50.00")].map(|(a, v)| (a.into(), v.into())), "{ret}");
 }
 
 #[tokio::test]

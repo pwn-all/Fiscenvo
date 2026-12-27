@@ -3290,18 +3290,21 @@ pub(crate) async fn issue_loaded(
             return Err(AppError::field("issue_date", "must_be_today"));
         }
     }
-    if credit && !self_billed {
-        // One credit has one VAT 201 reporting location. A missing establishment inherits the sale's.
-        if let Some(original) = &corrected
-            && s.doc.input.credit_note.as_ref().is_some_and(|c| !c.references.is_empty())
-        {
-            if s.doc.input.emirate.is_none() {
-                s.doc.input.emirate.clone_from(&original.doc.input.emirate);
-            }
-            if !same_credit_location(&s, original) {
-                return Err(AppError::field("credit_note.original_invoice_id", "credit_location"));
-            }
+    // A note is reported where its sale was (Executive Regulation Art. 72). An invoice brought over from another app
+    // may not say where that was: the note's own emirate stands.
+    if !self_billed
+        && let Some(original) = corrected.as_ref().filter(|o| o.imported.is_none() || o.doc.input.emirate.is_some())
+    {
+        let company = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
+        if s.doc.input.emirate.is_none() {
+            s.doc.input.emirate = Some(crate::filings::reporting_emirate(original, company, false).to_owned());
         }
+        if credit_location(&s, company) != credit_location(original, company) {
+            let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
+            return Err(AppError::field(field, "credit_location"));
+        }
+    }
+    if credit && !self_billed {
         // The customer issues the credit notes of the sales it raised while its agreement covers them (as above).
         let buyer_issues =
             customer.data.self_billed_by.as_ref().is_some_and(|a| a.covers(&s.doc.input.issue_date, true));
@@ -3670,7 +3673,8 @@ async fn credit_references(
         {
             return Err(invalid());
         }
-        if !same_credit_location(s, &o) {
+        let company = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
+        if credit_location(s, company) != credit_location(&o, company) {
             return Err(AppError::field(format!("credit_note.references.{i}.invoice_id"), "credit_location"));
         }
         let number = o.original_number().unwrap_or_default();
@@ -3769,11 +3773,13 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
 }
 
 // ER Art. 72. Both the establishment and the destination split must fit one reporting row.
-fn same_credit_location(note: &Stored, original: &Stored) -> bool {
-    let online = |s: &Stored| s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
-    note.doc.input.emirate == original.doc.input.emirate
-        && online(note) == online(original)
-        && (!online(note) || crate::filings::delivery(note) == crate::filings::delivery(original))
+pub(crate) fn credit_location<'a>(s: &'a Stored, company: Option<&'a str>) -> (&'a str, bool, Option<&'a str>) {
+    let online = s.doc.input.flag(pint_ae::FLAG_ECOMMERCE);
+    (
+        crate::filings::reporting_emirate(s, company, false),
+        online,
+        if online { crate::filings::delivery(s) } else { None },
+    )
 }
 
 // Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
@@ -3951,6 +3957,10 @@ pub async fn received_sale(
             {
                 return Err(invalid());
             }
+            let company = seller.address.emirate.as_deref();
+            if credit_location(first, company) != credit_location(sale, company) {
+                return Err(AppError::field("credit_note.references", "credit_location"));
+            }
             ensure_creditable(sale, &input)?;
             refs.push(InvoiceRef {
                 invoice_id: Some(sale.id),
@@ -3971,6 +3981,14 @@ pub async fn received_sale(
     }
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();
+    if let Some(sale) = original {
+        let (emirate, online, _) = credit_location(sale, seller.address.emirate.as_deref());
+        input.emirate = Some(emirate.to_owned());
+        input.set_flag(pint_ae::FLAG_ECOMMERCE, online);
+        if online {
+            input.delivery.clone_from(&sale.doc.input.delivery);
+        }
+    }
     // Keep the familiar TRN suffix for a standalone customer. A group member has its own TIN.
     let type_code = p.type_code.clone();
     let issuer = match (&customer.data.trn, &customer.data.tin) {
@@ -4144,6 +4162,9 @@ async fn book_self_billed(
         data.payment_method = b.data.payment_method.clone().filter(|m| m == "bank_transfer" || m == "cheque");
     }
     let date = data.validate()?;
+    if !crate::filings::purchase_registration(st, ctx).await?(date) {
+        data.recover_nothing();
+    }
     let approval = crate::purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let file = Some((xml.as_bytes(), "application/xml"));
     let mut credit =

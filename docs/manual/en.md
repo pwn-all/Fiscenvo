@@ -1499,7 +1499,9 @@ To record a purchase:
    For imported goods, enter the **Customs declaration number** (the import permit); it goes in the
    FAF.
 5. Set **Recoverable VAT (%)**. It is 100 by default. A company not registered for VAT has none to set: the VAT is part
-   of the cost. Entertainment, vehicle and **employee benefit** costs
+   of the cost. What counts is the registration on the day you received the bill, so you can still enter one of your last
+   VAT period afterwards and recover its VAT.
+   Entertainment, vehicle and **employee benefit** costs
    default to 0, because their input tax is blocked. For an employee benefit, choose the **exception** that
    allows recovery, if one applies (required by labour law; a contract or documented policy in a case of FTA
    Decision 17/2026, with its condition; health insurance for the employee, one spouse and three children; a

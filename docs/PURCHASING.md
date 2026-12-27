@@ -284,9 +284,13 @@ single line sent is stored as the header: one-line purchases post and report the
   entertainment and non-deductible amounts.
 
 - **Not registered for VAT.** A company that is not registered recovers no input tax (Decree-Law Arts. 54 and 55(1)):
-  a new purchase, however it is recorded, takes the VAT the supplier or Customs charged as cost (`recoverable_percent`
-  0). Self-assessed VAT keeps its two equal sides. To claim input tax paid before registering (Art. 56), edit the
-  purchase's recoverable share once the company is registered. Purchases recorded with a share stay as they are; **Accounting → Close** counts them
+  a new purchase, however it is recorded (by hand, from a file, an order, a claim, a bank line or an e-invoice), takes
+  the VAT the supplier or Customs charged as cost (`recoverable_percent` 0). Self-assessed VAT keeps its two equal sides.
+  The day the purchase counts in the return decides (the later of its date, supply and receipt, or its `vat_date`): with
+  a first VAT period's end or a last day of registration in the tax settings, that day against the registration, so a
+  late bill of the final period is still recovered; without either, whether the company is registered now. To claim input
+  tax paid before registering (Art. 56), set the purchase's `vat_date` in the first return and its recoverable share.
+  Purchases recorded with a share stay as they are; **Accounting → Close** counts those of a day without registration
   (`input_vat_not_registered`).
 - **VAT return:** each line in its own box (9, 3 and 10, 6, margin goods), the boxes computed line by line
   (RD Appendix 8; Decree-Law Art. 55); checks such as `expense_vat_mismatch` look at each line.

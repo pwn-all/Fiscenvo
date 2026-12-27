@@ -2268,7 +2268,7 @@ pub async fn insert_tx(
     ensure_open(st, ctx, &data, None).await?;
     crate::ledger::check_accounts(st, ctx, &mut data).await?;
     (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy
-    if !ctx.profile(&st.db).await?.vat_registered {
+    if !filings::purchase_registration(st, ctx).await?(date) {
         data.recover_nothing();
     }
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
@@ -2403,6 +2403,7 @@ async fn paid_from_float(
 /// A member entering a new purchase, including from the document inbox. Generated bills
 /// use the same defaults in `check_accounts` without requiring a member to supply missing values.
 pub(crate) async fn validate_entry(st: &AppState, ctx: &CompanyCtx, data: &mut ExpenseData) -> AppResult<Date> {
+    data.vat_rate(st, ctx).await?;
     let date = data.validate()?;
     crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     crate::ledger::purchase_dims(st, ctx, data, true).await?;
@@ -2415,7 +2416,6 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.document_fx = false;
     data.normalize();
     let float = data.paid_account.take();
-    data.vat_rate(&st, &ctx).await?;
     data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
@@ -2538,6 +2538,10 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     data.document_fx = e.data.document_fx;
     if e.data.credit_note && e.data.has_reverse_charge() && data.credit_note {
         data.credit_on_receipt = e.data.credit_on_receipt;
+        // A stored split credit can have an explicit liability day equal to the invoice date.
+        if !data.credit_on_receipt && data.supply_date.is_none() && data.date == e.data.date && same_supplier {
+            data.supply_date.clone_from(&e.data.supply_date);
+        }
     }
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
@@ -2798,6 +2802,9 @@ async fn confirm(
     data.normalize();
     data.vat_rate(&st, &ctx).await?;
     let date = data.validate()?;
+    if !crate::filings::purchase_registration(&st, &ctx).await?(date) {
+        data.recover_nothing();
+    }
     ensure_open(&st, &ctx, &data, None).await?;
     crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
     let approval = purchasing::approval_needed(&st, &ctx, &data).await?.then(|| "pending".to_string());
@@ -4042,6 +4049,9 @@ async fn corrected(
     data.normalize();
     data.vat_rate(st, ctx).await?;
     let date = data.validate()?;
+    if !crate::filings::purchase_registration(st, ctx).await?(date) {
+        data.recover_nothing();
+    }
     crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     let same_supplier =

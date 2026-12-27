@@ -1,6 +1,14 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
-import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine } from './types.ts';
+import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine, type TaxSettings } from './types.ts';
 import { decimalInput, parseDec, sumAmounts } from './calc.ts';
+
+/** An anchor alone only sets the stagger. Use the date input tax enters the books. */
+export function registeredForPurchase(current: boolean, calendar: Pick<TaxSettings, 'vat_first_period_start' | 'vat_first_period_end' | 'vat_final_period_end'> | undefined, ...dates: string[]) {
+	if (!calendar?.vat_first_period_end && !calendar?.vat_final_period_end) return current;
+	const day = dates.reduce((a, b) => a > b ? a : b);
+	return (!calendar.vat_first_period_end || day >= calendar.vat_first_period_start)
+		&& (!calendar.vat_final_period_end || day <= calendar.vat_final_period_end);
+}
 
 /** What a list of purchases adds up to in the books. Pending, rejected and reversed ones are listed but not counted; an
  * advance to a supplier is money held, no cost; goods released from a customs suspension were counted when imported,
