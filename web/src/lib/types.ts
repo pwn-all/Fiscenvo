@@ -1207,6 +1207,8 @@ export type Disclosure = {
 	paid: boolean;
 	/** Later filed Corporate Tax returns that used R&D credit this disclosure takes away (each needs a disclosure). */
 	rd_overused?: { period_start: string; amount: string }[];
+	/** Later filed returns with Small Business Relief that the corrected revenue ends (each needs a disclosure). */
+	relief_lost?: string[];
 	/** Tax Losses this company transferred to another one that the corrected return no longer leaves (each recipient needs its own disclosure). */
 	transfers_reduced?: { company: string; name: string | null; trn: string | null; filed: string; corrected: string }[];
 };
@@ -1243,7 +1245,7 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
  * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
  * across income accounts, or a document with several lines, is listed once per part. */
 /** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
-export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_loan_interest_trued_up'];
+export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
 	const to = (id: string, c = company(id)) =>

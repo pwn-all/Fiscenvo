@@ -669,13 +669,26 @@ An error of an earlier Tax Period whose tax impact is AED 10,000 or less is corr
 Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended, Art. 10(1)(b); FTA guide CTGTXR1 §9.5,
 fields 9.5.1-9.5.4). The return's **errors of earlier Tax Periods** (`ct_errors` on `PUT /filings/ct/:start`) are rows
 `{ period, increase, revenue?, description }`: the first day of an earlier Tax Period, the increase in Taxable Income and what
-was wrong. Enter the underlying error once. When corrected revenue removes relief, field 9.5.3
-includes the earlier period's entire positive corrected income before loss relief. Apply losses once
-in the receiving return. While relief stays, that period's Taxable Income stays nil and nothing is added. For example, 425,000 of profit plus an omitted sale of 60,000 takes revenue
-from 2,950,000 to 3,010,000. The impact is 9,900 and the adjustment is 485,000.
+was wrong. Enter the underlying error once. What it adds (field 9.5.3) follows from its period worked out again
+(`filings::ct_corrections`):
+- **The period's tax does not change** (before R&D credits, after the foreign tax credit): only the losses the error uses
+  up of those carried forward are added, nothing without any (Tax Procedures Law Art. 10(5)). The check
+  `ct_error_no_tax_effect` says that the earlier return itself still has to be corrected. 2025 with relief, revenue
+  2,950,000 and profit 300,000, plus an omitted sale of 60,000: relief is lost, 360,000 stays in the 0% band and 2026
+  adds nothing (test `an_error_without_tax_adds_only_the_losses_it_takes`).
+- **Relief is lost and tax becomes due:** the period's entire positive corrected income before loss relief. Losses are
+  applied once, in the receiving return. 425,000 of profit plus an omitted sale of 60,000 takes revenue from 2,950,000
+  to 3,010,000: the impact is 9,900 and the adjustment 485,000, as the filed Taxable Income was nil. The guide does not
+  mention relief lost through an error: a company for which this costs much more than the impact may ask the FTA for a
+  private clarification.
+- **Otherwise** the whole increase.
+
+When relief is lost and the period is a Tax Loss without it, the row adds nothing and the loss is carried nowhere: the
+check `ct_error_loss_unused` names the period, `loss_unused` the amount. A disclosure of the period carries the loss on
+(test `an_error_that_leaves_an_uncarried_loss_says_so`).
 The total adjustment is added back (`add_backs.prior_period_errors`) and the return shows each period with its
 `tax_impact`: the change in that period's Payable Tax (Art. 10(1)), its filed result taxed again with the increase as a
-voluntary disclosure works it out, 9% on what it moves above the zero-rate band, less the foreign tax and R&D credits
+voluntary disclosure works it out, losses included, 9% on what it moves above the zero-rate band, less the foreign tax and R&D credits
 it had left, which absorb the extra tax first (the R&D credits that reach it now when a disclosure of an earlier
 return changed them, test `an_error_of_a_return_a_disclosure_left_less_credit_costs_its_tax`: 18,000, not nil), plus
 the R&D credit later filed returns used that it would no longer
@@ -690,8 +703,16 @@ year had relief, `tax_impact` stays null until the revenue change is known. The 
 retests relief on the corrected revenue, which also counts towards the threshold in subsequent periods.
 Above AED 10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
 disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxed on 1,000,000: +100,000 has an
-impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). Losses carried forward are not applied again to
-the increase (the impact shown is the larger one).
+impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). All errors of one period count together, those in
+other approved or filed returns included: `tax_impact` is their total, the adjustment only what this return's rows add
+to them. The filed 2026 return took 2025 to 485,000; 55,000 more in 2027 has an impact of 14,850, a disclosure, which
+starts from the 485,000 (test `errors_of_one_period_count_together_across_returns`). A filed return keeps the
+adjustment it was filed with.
+
+A corrected revenue above AED 3m ends the relief of every later period too. The check `ct_filed_return_relief_lost` names
+the approved or filed ones that took it, whether the correction is a row here or a submitted disclosure. Each needs its
+own disclosure, with a zero row if its own figures were right (test
+`relief_of_later_filed_years_ends_with_an_earlier_one`).
 
 A Tax Group's periods are the group's, whose return the Parent files: members do not file returns of their own
 (Decree-Law 47/2022 Art. 40(4)-(5)). Which return covers a Tax Period follows the one rule of [Tax Groups](#tax-groups).

@@ -2707,6 +2707,196 @@ async fn small_error_removing_relief() {
     assert_eq!(b.ok("GET", &prior, None).await["ct"]["tax_due"], "0.00");
 }
 
+/// A company with these journals (day, debit, credit, amount): sales on 4000, costs on 6300.
+async fn traded(slug: &str, rows: &[(&str, &str, &str, &str)]) -> Option<(Browser, String)> {
+    let mut b = owner(slug).await?;
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2024-01-01","ct_year_end_month":12});
+    let base = company(&mut b, "Falcon Trading", calendar).await;
+    for (date, debit, credit, amount) in rows {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    Some((b, base))
+}
+
+fn omitted(period: &str, increase: &str, revenue: &str) -> Value {
+    json!({"ct_errors":[{"period":period,"increase":increase,"revenue":revenue,"description":"Omitted sale"}]})
+}
+
+fn check_refs(f: &Value, code: &str) -> Value {
+    f["checks"].as_array().unwrap().iter().find(|c| c["code"] == code).map_or(Value::Null, |c| c["refs"].clone())
+}
+
+/// Tax Procedures Law Art. 10(5). 60,000 more takes 2025 above AED 3m of revenue, and 360,000 without relief stays in the
+/// 0% band: 2026 is taxed on its own 500,000 (11,250). With 400,000 of losses from 2024, 485,000 without relief uses
+/// 363,750 of them and is taxed on 121,250, at nil: 2026 takes the 363,750 back and uses the 400,000 still carried,
+/// 463,750 (7,987.50), as the 36,250 left would have made it.
+#[tokio::test]
+async fn an_error_without_tax_adds_only_the_losses_it_takes() {
+    for (loss24, costs25, total, tax) in
+        [("0", "2650000", "0.00", "11250.00"), ("400000", "2525000", "363750.00", "7987.50")]
+    {
+        let mut rows = vec![
+            ("2025-06-01", "1010", "4000", "2950000"),
+            ("2025-07-01", "6300", "1010", costs25),
+            ("2026-03-01", "1010", "4000", "500000"),
+        ];
+        if loss24 != "0" {
+            rows.push(("2024-06-01", "6300", "1010", loss24));
+        }
+        let Some((mut b, base)) = traded("ct-error-nil", &rows).await else { return };
+        let prior = format!("{base}/filings/ct/2025-01-01");
+        b.ok("PUT", &prior, Some(json!({"sbr_elected":true}))).await;
+        file(&mut b, &prior, "2026-03-01").await;
+        let next = format!("{base}/filings/ct/2026-01-01");
+        let f = b.ok("PUT", &next, Some(omitted("2025-01-01", "60000", "60000"))).await;
+        let errors = &f["ct"]["prior_period_errors"];
+        assert_eq!((&errors["periods"][0]["tax_impact"], &errors["total"]), (&json!("0.00"), &json!(total)));
+        assert_eq!(f["ct"]["tax_due"], tax);
+        assert_eq!(f["ct"]["sbr_blockers"], json!(["earlier_period_above_limit"]));
+        assert_eq!(check_refs(&f, "ct_error_no_tax_effect"), json!(["2025-01-01"]));
+    }
+}
+
+/// CD 74/2023 Art. 10(1)(b): the errors of one period are tested together. The filed 2026 return took 60,000, which left
+/// 2025 at 485,000 (9,900). In 2027, 1,000 more makes 9,990 and adds 1,000; 30,000 of costs 12,600; 55,000 makes 14,850,
+/// a disclosure, which starts from the 485,000.
+#[tokio::test]
+async fn errors_of_one_period_count_together_across_returns() {
+    let rows = [
+        ("2025-06-01", "1010", "4000", "2950000"),
+        ("2025-07-01", "6300", "1010", "2525000"),
+        ("2026-03-01", "1010", "4000", "300000"),
+    ];
+    let Some((mut b, base)) = traded("ct-error-again", &rows).await else { return };
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    b.ok("PUT", &ct(2025), Some(json!({"sbr_elected":true}))).await;
+    file(&mut b, &ct(2025), "2026-03-01").await;
+    b.ok("PUT", &ct(2026), Some(omitted("2025-01-01", "60000", "60000"))).await;
+    file(&mut b, &ct(2026), "2027-03-01").await;
+    for (increase, revenue, impact, total, disclosure) in [
+        ("1000", "1000", "9990.00", "1000.00", false),
+        ("30000", "0", "12600.00", "30000.00", true),
+        ("55000", "55000", "14850.00", "55000.00", true),
+    ] {
+        let f = b.ok("PUT", &ct(2027), Some(omitted("2025-01-01", increase, revenue))).await;
+        let errors = &f["ct"]["prior_period_errors"];
+        assert_eq!((&errors["periods"][0]["tax_impact"], &errors["total"]), (&json!(impact), &json!(total)));
+        assert_eq!(has_check(&f, "ct_correction_needs_voluntary_disclosure"), disclosure, "{increase}");
+    }
+    let filed = b.ok("GET", &ct(2026), None).await;
+    assert_eq!(filed["ct"]["prior_period_errors"]["total"], "485000.00");
+    assert_eq!(filed["changed_since_approval"], false);
+    let body = json!({"rows":[{"box":"taxable_income","amount":"55000"},{"box":"revenue","amount":"55000"}],
+        "reason":"Sales omitted","aware_on":"2027-04-01"});
+    let vd = b.ok("POST", &format!("{}/disclosures", ct(2025)), Some(body)).await;
+    assert_eq!((&vd["before"]["tax_due"], &vd["after"]["tax_due"]), (&json!("9900.00"), &json!("14850.00")));
+    assert_eq!((&vd["difference"], &vd["route"]), (&json!("4950.00"), &json!("required")));
+    let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = json!({"reference":"VD-25","submitted_on":"2027-04-01"});
+    // The row still open in the 2027 return comes out first; the one of the filed 2026 return stays.
+    let (status, error) = b.call("POST", &format!("{path}/submit"), Some(submit.clone())).await;
+    assert_eq!((status.as_u16(), error["error"].as_str()), (409, Some("already_corrected")));
+    b.ok("PUT", &ct(2027), Some(json!({"ct_errors":[]}))).await;
+    let vd = b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+    assert_eq!((&vd["status"], &vd["difference"]), (&json!("submitted"), &json!("4950.00")));
+}
+
+/// 2025 is filed with a loss of 500,000. The filed 2026 return takes back 200,000 of it with 100,000 of its own and uses
+/// 225,000 (75% of 300,000). A disclosure then takes 55,000 more off 2025: 500,000 - 55,000 - 225,000 = 220,000 is left
+/// for 2027, as 2026 was already taxed on the 200,000.
+#[tokio::test]
+async fn a_disclosure_leaves_the_losses_a_filed_return_already_took_back() {
+    let rows = [
+        ("2025-06-01", "1010", "4000", "1000000"),
+        ("2025-07-01", "6300", "1010", "1500000"),
+        ("2026-03-01", "1010", "4000", "1000000"),
+        ("2026-05-01", "6300", "1010", "900000"),
+    ];
+    let Some((mut b, base)) = traded("ct-error-loss-vd", &rows).await else { return };
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    file(&mut b, &ct(2025), "2026-03-01").await;
+    let f = b.ok("PUT", &ct(2026), Some(omitted("2025-01-01", "200000", "0"))).await;
+    assert_eq!(f["ct"]["prior_period_errors"]["total"], "200000.00");
+    assert_eq!(f["ct"]["losses"]["used"], "225000.00");
+    file(&mut b, &ct(2026), "2027-03-01").await;
+    let vd = disclose(&mut b, &base, &ct(2025), "55000", "2027-04-01").await;
+    let created = |f: &Value| f["losses"]["created"].clone();
+    assert_eq!((created(&vd["before"]), created(&vd["after"])), (json!("300000.00"), json!("245000.00")));
+    let f = b.ok("GET", &ct(2027), None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "220000.00");
+    assert!(!has_check(&f, "ct_filed_return_losses_changed"), "{}", f["checks"]);
+}
+
+/// MD 73/2023 Art. 2: a sale that takes 2024 above AED 3m ends the relief of the filed 2025 too, 600,000 of profit:
+/// (600,000 - 375,000) x 9% = 20,250. The 2026 return names 2025 while the sale is its own row and once it is a
+/// disclosure of 2024, until 2025 is disclosed.
+#[tokio::test]
+async fn relief_of_later_filed_years_ends_with_an_earlier_one() {
+    let rows = [
+        ("2024-06-01", "1010", "4000", "2950000"),
+        ("2024-07-01", "6300", "1010", "2525000"),
+        ("2025-06-01", "1010", "4000", "2500000"),
+        ("2025-07-01", "6300", "1010", "1900000"),
+    ];
+    let Some((mut b, base)) = traded("ct-relief-later", &rows).await else { return };
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for (y, on) in [(2024, "2025-03-01"), (2025, "2026-03-01")] {
+        b.ok("PUT", &ct(y), Some(json!({"sbr_elected":true}))).await;
+        file(&mut b, &ct(y), on).await;
+    }
+    assert!(!has_check(&b.ok("GET", &ct(2026), None).await, "ct_filed_return_relief_lost"));
+    let f = b.ok("PUT", &ct(2026), Some(omitted("2024-01-01", "60000", "60000"))).await;
+    assert_eq!(f["ct"]["prior_period_errors"]["periods"][0]["tax_impact"], "9900.00");
+    assert_eq!(check_refs(&f, "ct_filed_return_relief_lost"), json!(["2025-01-01"]));
+    let disclosure = |rows: Value| json!({"rows":rows,"reason":"Sales omitted","aware_on":"2026-04-01"});
+    let unchanged = disclosure(json!([{"box":"taxable_income","amount":"0"}]));
+    let vd25 = b.ok("POST", &format!("{}/disclosures", ct(2025)), Some(unchanged)).await;
+    assert_eq!(vd25["after"]["tax_due"], "20250.00");
+    b.ok("PUT", &ct(2026), Some(json!({"ct_errors":[]}))).await;
+    let sale = disclosure(json!([{"box":"taxable_income","amount":"60000"},{"box":"revenue","amount":"60000"}]));
+    let vd24 = b.ok("POST", &format!("{}/disclosures", ct(2024)), Some(sale)).await;
+    assert_eq!(vd24["relief_lost"], json!(["2025-01-01"]));
+    for (vd, on, left) in [(vd24, "2026-04-01", json!(["2025-01-01"])), (vd25, "2026-04-02", Value::Null)] {
+        let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+        b.ok("POST", &format!("{path}/approve"), None).await;
+        let submit = json!({"reference":format!("VD-{on}"),"submitted_on":on});
+        b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+        assert_eq!(check_refs(&b.ok("GET", &ct(2026), None).await, "ct_filed_return_relief_lost"), left);
+    }
+}
+
+/// CT Law Art. 37: without relief 2025 is a loss of 440,000, which its filed return does not carry. As a row in 2026 the
+/// error adds nothing and the loss is lost (56,250); a disclosure of 2025 carries it on: 560,000, 16,650.
+#[tokio::test]
+async fn an_error_that_leaves_an_uncarried_loss_says_so() {
+    let rows = [
+        ("2025-06-01", "1010", "4000", "2950000"),
+        ("2025-07-01", "6300", "1010", "3450000"),
+        ("2026-03-01", "1010", "4000", "1000000"),
+    ];
+    let Some((mut b, base)) = traded("ct-error-loss", &rows).await else { return };
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    b.ok("PUT", &ct(2025), Some(json!({"sbr_elected":true}))).await;
+    file(&mut b, &ct(2025), "2026-03-01").await;
+    let f = b.ok("PUT", &ct(2026), Some(omitted("2025-01-01", "60000", "60000"))).await;
+    let row = &f["ct"]["prior_period_errors"]["periods"][0];
+    assert_eq!((&row["increase"], &row["loss_unused"]), (&json!("0.00"), &json!("440000.00")));
+    assert_eq!(check_refs(&f, "ct_error_loss_unused"), json!(["2025-01-01"]));
+    assert_eq!(f["ct"]["tax_due"], "56250.00");
+    b.ok("PUT", &ct(2026), Some(json!({"ct_errors":[]}))).await;
+    let body = json!({"rows":[{"box":"taxable_income","amount":"60000"},{"box":"revenue","amount":"60000"}],
+        "reason":"Sales omitted","aware_on":"2026-04-01"});
+    let vd = b.ok("POST", &format!("{}/disclosures", ct(2025)), Some(body)).await;
+    let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = json!({"reference":"VD-25","submitted_on":"2026-04-01"});
+    b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+    let f = b.ok("GET", &ct(2026), None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "440000.00");
+    assert_eq!(f["ct"]["tax_due"], "16650.00");
+}
+
 /// An approval with no loss breakdown restores the consumed balance at the
 /// earliest continuity date. Both the joining suggestion and a later disclosure use it.
 #[tokio::test]

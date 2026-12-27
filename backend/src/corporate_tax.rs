@@ -48,19 +48,6 @@ pub const ZERO_RATE_BAND: i64 = 375_000;
 /// The rate above the band (CT Law Art. 3(1)(b); Cabinet Decision 116/2022).
 pub const RATE: Decimal = Decimal::from_parts(9, 0, 0, false, 2);
 
-/// What adding `delta` to the taxable income of a Tax Period computed as `prev` changes its tax by: the rate on what it
-/// moves above the zero-rate band (none for a Qualifying Free Zone Person's period, whose band is nil), nothing when
-/// Small Business Relief applied or no tax did. The test of a prior-period error (Executive Regulation of the Tax
-/// Procedures Law Art. 10(1): above AED 10,000 a voluntary disclosure) and a Corporate Tax disclosure's tax.
-// shortcut: for an error corrected in a later return (B096) losses carried forward are not re-applied to the corrected
-// income (the impact is the larger, safe side); a disclosure re-applies them first (`relieve_again`).
-pub fn tax_impact(prev: &Result, delta: Decimal) -> Decimal {
-    if !prev.taxable_person || prev.sbr_applied {
-        return round2(Decimal::ZERO);
-    }
-    let tax = |ti: Decimal| round2((ti - prev.zero_rate_band).max(Decimal::ZERO) * RATE);
-    tax(prev.taxable_income + delta) - tax(prev.taxable_income)
-}
 pub const SMALL_BUSINESS_LIMIT: i64 = 3_000_000;
 pub const CASH_BASIS_LIMIT: i64 = 3_000_000;
 pub const IFRS_FOR_SMES_LIMIT: i64 = 50_000_000;
@@ -712,6 +699,10 @@ pub struct Result {
     /// dates (`brought_in`). Results before it was kept leave it out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub losses_brought_in: Vec<LossBlock>,
+    /// A disclosure's: losses this period takes for errors a later filed return corrected. That return added them to its
+    /// own income, so they are handed on all the same (`handed_on`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses_settled: Vec<LossBlock>,
     /// Ownership continuity failed (Art. 39): nothing carried in passes this period, a loss restored since neither.
     /// Always written, so a result from before it is told apart (`filings::ct_result`).
     #[serde(default)]
@@ -787,6 +778,11 @@ impl Result {
     /// pre-grouping losses lost (`pre_grouping_forfeited`) leave the group's pool alone.
     pub(crate) fn lost_all(&self) -> bool {
         self.continuity_failed || (self.losses_forfeited > self.pre_grouping_forfeited && self.continuity_cut.is_none())
+    }
+
+    /// The losses the next Tax Period carries in.
+    pub(crate) fn handed_on(&self) -> Vec<LossBlock> {
+        self.losses_after.iter().chain(&self.losses_settled).cloned().collect()
     }
 }
 
@@ -1579,6 +1575,23 @@ pub(crate) fn relieve_again(
     out
 }
 
+/// What of the losses `from` is no longer in `to`, by the period each arose in.
+pub(crate) fn losses_taken(from: &[LossBlock], to: &[LossBlock]) -> Vec<LossBlock> {
+    let mut left = to.to_vec();
+    let mut taken = Vec::new();
+    for b in from {
+        let mut gone = b.amount;
+        for x in left.iter_mut().filter(|x| x.origin_end == b.origin_end) {
+            let kept = gone.min(x.amount);
+            (gone, x.amount) = (gone - kept, x.amount - kept);
+        }
+        if gone > Decimal::ZERO {
+            taken.push(LossBlock { amount: gone, ..b.clone() });
+        }
+    }
+    taken
+}
+
 /// The losses a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it was
 /// filed (a disclosure of an earlier period): it used and transferred what its return did, oldest first, and adds its
 /// own loss (Art. 37(4), 38(2)(c)); when its continuity failed nothing carried in passes it, even with nothing lost then
@@ -1587,7 +1600,7 @@ pub(crate) fn relieve_again(
 /// that return needs its own disclosure.
 pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (Vec<LossBlock>, bool) {
     if r.lost_all() {
-        return (r.losses_after.clone(), true);
+        return (r.handed_on(), true);
     }
     let mut pool: Vec<LossBlock> = carried.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
     pool.sort_by_key(|b| b.origin_end);
@@ -1600,6 +1613,7 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
     short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
+    pool.extend(r.losses_settled.iter().cloned());
     let too_little = !r.sbr_applied && used < allowed;
     (pool, short.is_zero() && !too_little)
 }

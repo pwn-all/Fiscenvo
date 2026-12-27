@@ -386,6 +386,7 @@ fn check_ct_rows(figures: &Value, rows: &[Row]) -> AppResult<()> {
 }
 
 /// Balances a disclosure of an earlier period left a Corporate Tax return.
+#[derive(Clone)]
 pub struct Carried {
     pub losses: Vec<LossBlock>,
     pub rd: crate::corporate_tax::RdCarry,
@@ -414,6 +415,7 @@ pub(crate) fn ct_corrected(
     // the lines that make it up.
     if let Some(o) = out.as_object_mut() {
         o.remove("tax_summary");
+        o.remove("corrected_in_returns"); // the figures corrected from there on hold them
     }
     let income = round2(num(&figures["taxable_income"]) + delta);
     out["taxable_income"] = json!(income);
@@ -715,7 +717,8 @@ pub(crate) async fn open_deadlines(
     Ok(due.into_iter().map(|((aware, kind), by)| (kind, aware, by)).collect())
 }
 
-/// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
+/// The return's approved figures and due date, or the last submitted disclosure's figures before `id`; a Corporate Tax
+/// return's with the errors later filed returns corrected (`filings::ct_with_errors`).
 async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, filings::Period)> {
     prior_figures(st, ctx, &d.kind, d.period_start, Some(d)).await
 }
@@ -737,7 +740,11 @@ async fn prior_figures(
                     && (d.status != "submitted" || (x.submitted_on, x.created_at) < (d.submitted_on, d.created_at))
             })
     });
-    let figures = earlier.next_back().and_then(|x| x.data.figures).unwrap_or(approved);
+    let figures = match earlier.next_back().and_then(|x| x.data.figures) {
+        Some(last) => last,
+        None if kind == "ct" => filings::ct_with_errors(st, ctx, approved, start, period.end).await?,
+        None => approved,
+    };
     Ok((figures, period))
 }
 
@@ -773,6 +780,10 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
     };
     let rd_overused: Vec<Value> =
         rd_overused.iter().map(|(p, a)| json!({ "period_start": p.to_string(), "amount": a })).collect();
+    let relief_lost: Vec<String> = match d.kind.as_str() {
+        "ct" => relief_lost(st, ctx, d.period_start, &after, d.id).await?.iter().map(Date::to_string).collect(),
+        _ => Vec::new(),
+    };
     let h = filings::holidays(&st.db, ctx.id).await?;
     let on = d.submitted_on.or(on).unwrap_or_else(filings::today);
     let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
@@ -782,7 +793,10 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
     let deadline = deadline(&h, d.aware_on, last, on);
     // Out of time (Tax Procedures Law Art. 46(6)) it has no route left; an approval covers the route its figures take,
     // and the time limit is checked on the day it is recorded as submitted (`submit`).
-    let legal = route(&d.kind, difference, &d.data.rows, !no_return_left(st, ctx, d).await?);
+    // The errors of one period count together (Art. 10(1)(b)), those later returns corrected too.
+    let together =
+        if difference > Decimal::ZERO { difference + num(&before["corrected_in_returns"]) } else { difference };
+    let legal = route(&d.kind, together, &d.data.rows, !no_return_left(st, ctx, d).await?);
     let route = if deadline.is_none() && d.submitted_on.is_none() { "time_barred" } else { legal };
     let refunds: Vec<_> = account
         .refunds_for(&d.kind, d.period_start, end)
@@ -813,6 +827,7 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
         "tax_assessment": d.data.tax_assessment,
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
         "rd_overused": rd_overused,
+        "relief_lost": relief_lost,
         "transfers_reduced": transfers_reduced(&before, &after),
     });
     // The version shown, with the figures it shows: a change sent back with it is refused once either changed.
@@ -848,6 +863,27 @@ fn stored(d: &Stored) -> String {
 fn unchanged(ctx: &CompanyCtx, d: &Stored, sent: &Option<String>, shown: Option<&Value>) -> AppResult<()> {
     let message = "This disclosure was changed meanwhile, or its figures did: review it again";
     v::unchanged(sent.as_deref(), (ctx.dek.as_slice(), &stored(d), shown), "disclosure_changed", message)
+}
+
+/// Later filed Corporate Tax returns that took Small Business Relief although the return starting `start`, corrected to
+/// `after`, is above its revenue limit (MD 73/2023 Art. 2): each needs its own disclosure.
+async fn relief_lost(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+    after: &Value,
+    except: Uuid,
+) -> AppResult<Vec<Date>> {
+    let limit = Decimal::from(crate::corporate_tax::SMALL_BUSINESS_LIMIT);
+    if !filings::ct_result(after).is_some_and(|r| r.revenue > limit) {
+        return Ok(Vec::new());
+    }
+    let corrected = filings::ct_disclosed(st, ctx, Some(except)).await?;
+    let later = filings::filed_after(st, ctx, "ct", start).await?;
+    let relieved = |(approved, p): &(Value, filings::Period)| {
+        filings::ct_result(corrected.get(&p.start).unwrap_or(approved)).is_some_and(|r| r.sbr_applied)
+    };
+    Ok(later.iter().filter(|x| relieved(x)).map(|(_, p)| p.start).collect())
 }
 
 /// Later filed Corporate Tax returns that used R&D credit that the return starting `start`, corrected to `after`, no

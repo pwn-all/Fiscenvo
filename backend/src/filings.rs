@@ -1484,7 +1484,8 @@ fn ct_working_copy(kind: &str, data: &FilingData) -> Option<Value> {
     Some(figures)
 }
 
-/// A submitted disclosure must not repeat a correction carried by a later return, even a draft.
+/// A submitted disclosure must not repeat a correction carried by a later return, even a draft. A Corporate Tax one
+/// starts from the errors filed returns corrected (`ct_with_errors`).
 pub(crate) async fn ensure_uncorrected(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -1503,12 +1504,57 @@ pub(crate) async fn ensure_uncorrected(
         stored_returns(tx, ctx, &disclosure.kind, (start.next_day().expect("period start"), Date::MAX), false).await?
     {
         if data.corrections.iter().any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
-            || data.ct_errors.iter().any(|c| same(&c.period))
+            || (!data.is_filed() && data.ct_errors.iter().any(|c| same(&c.period)))
         {
             return Err(AppError::conflict("already_corrected", "A later return already includes this correction"));
         }
     }
     Ok(())
+}
+
+/// The errors of earlier Tax Periods in the stored Corporate Tax returns from `from` on that `keep` takes.
+async fn stored_ct_errors(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    keep: impl Fn(Date, &FilingData) -> bool,
+) -> AppResult<Vec<CtError>> {
+    let stored = stored_returns(&st.db, ctx, "ct", (from, Date::MAX), false).await?;
+    Ok(stored.into_iter().filter(|(end, data)| keep(*end, data)).flat_map(|(_, data)| data.ct_errors).collect())
+}
+
+/// What the errors of the Tax Period starting `start` add to its taxable income and revenue.
+fn error_sums(rows: &[CtError], start: Date) -> (Decimal, Decimal) {
+    rows.iter()
+        .filter(|x| v::parse_date(&x.period) == Some(start))
+        .fold((Decimal::ZERO, Decimal::ZERO), |(i, r), x| (i + x.increase, r + x.revenue.unwrap_or_default()))
+}
+
+/// A filed Corporate Tax return's approved `figures` with the errors of its period that later filed returns corrected:
+/// what its first disclosure starts from, as the errors of one period are tested together (Executive Regulation of the
+/// Tax Procedures Law, Art. 10(1)). `corrected_in_returns`: what they changed its Payable Tax by.
+// shortcut: interest and R&D credit those errors took stay out of the disclosure's own carry, although the later return
+// was taxed on them; hand them on as `losses_settled` once a company needs a disclosure after such an error.
+pub(crate) async fn ct_with_errors(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    figures: Value,
+    start: Date,
+    end: Date,
+) -> AppResult<Value> {
+    let rows = stored_ct_errors(st, ctx, start, |_, data| data.is_filed()).await?;
+    let (increase, revenue) = error_sums(&rows, start);
+    if increase.is_zero() {
+        return Ok(figures);
+    }
+    let mut out = crate::disclosures::ct_corrected(&figures, (increase, &[], revenue), end, None, None);
+    if let (Some(filed), Some(mut r)) = (ct_result(&figures), ct_result(&out)) {
+        r.losses_settled = corporate_tax::losses_taken(&filed.losses_after, &r.losses_after);
+        out["ct_result"] = json!(r);
+    }
+    let payable = |f: &Value| f["payable"].as_str().and_then(|x| x.parse().ok()).unwrap_or(Decimal::ZERO);
+    out["corrected_in_returns"] = json!(round2(payable(&out) - payable(&figures)));
+    Ok(out)
 }
 
 /// Returns wholly in the range, with the last day of each; `reported`: those whose last day is in it (the day their
@@ -1605,10 +1651,10 @@ async fn returned(
     };
     let (mut frozen, mut filed) = (BTreeMap::new(), BTreeMap::new());
     for (end, data) in stored_returns(&st.db, ctx, "vat", (vat_period(cal, first).start, Date::MAX), false).await? {
-        let Some(a) = data.approved else { continue };
+        let Some(a) = &data.approved else { continue };
         let percent = a.figures["recovery"]["percent"].as_str().and_then(|v| v.parse().ok()).unwrap_or_default();
         frozen.insert(end, percent);
-        if data.filing.as_ref().is_some_and(|f| f.filed_at.is_some()) {
+        if data.is_filed() {
             filed.insert(end, a.figures["input_vat"]["changes"].clone());
         }
     }
@@ -2489,10 +2535,18 @@ fn earlier_periods(s: &Settings, profile: &corporate_tax::Profile, before: Date)
     earlier
 }
 
-fn correct_prior_sales(prior: &mut [corporate_tax::PriorPeriod], errors: &[CtError]) {
+/// Adds the revenue of `errors` to the periods they are of. A submitted disclosure (`corrected`) already holds it for a
+/// row of a filed return (`ct_with_errors`).
+fn correct_prior_sales(
+    prior: &mut [corporate_tax::PriorPeriod],
+    errors: &[CtError],
+    filed: bool,
+    corrected: &BTreeMap<Date, Value>,
+) {
     for row in errors {
         if let Some(amount) = row.revenue
             && let Some(period) = prior.iter_mut().find(|p| Some(p.start) == v::parse_date(&row.period))
+            && !(filed && corrected.contains_key(&period.start))
         {
             period.revenue += amount;
         }
@@ -2505,14 +2559,17 @@ struct CtCorrections {
     errors: Vec<Value>,
     missing_revenue: Vec<String>,
     over_limit: Vec<String>,
+    /// Periods whose tax their errors do not change.
+    no_effect: Vec<String>,
+    /// Periods that lost the relief and are a Tax Loss without it, which their filed return carries nowhere.
+    loss_unused: Vec<String>,
 }
 
-fn ct_sources(figures: &Value) -> Vec<corporate_tax::ForeignSource> {
-    serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default()
-}
-
-/// Apply the same adjustment on the return and through an unapproved gap.
-/// Only the return itself reviews subsequent credit use: that review can itself replay a gap.
+/// What the errors of earlier Tax Periods add to this return's Taxable Income (CTGTXR1 9.5.3) and, for the return itself
+/// (`review`), each period's tax impact: of all its errors together, those other approved returns correct included
+/// (Executive Regulation of the Tax Procedures Law, Art. 10(1)(b)). An error that leaves the period's tax as it was adds
+/// only the losses it takes from those carried forward (Tax Procedures Law Art. 10(5)). The same adjustment applies on
+/// the return and through an unapproved gap. A filed return keeps what it was filed with.
 async fn ct_corrections(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2522,14 +2579,29 @@ async fn ct_corrections(
     review: bool,
 ) -> AppResult<CtCorrections> {
     let mut out = CtCorrections::default();
+    if f.status == "filed"
+        && let Some(kept) = f.data.approved.as_ref().map(|a| &a.figures["prior_period_errors"])
+        && let (Some(total), Some(periods)) = (kept["total"].as_str(), kept["periods"].as_array())
+    {
+        (out.total, out.errors) = (total.parse().unwrap_or_default(), periods.clone());
+        return Ok(out);
+    }
     let mut by_period: BTreeMap<&str, Decimal> = BTreeMap::new();
     for x in &f.data.ct_errors {
         *by_period.entry(&x.period).or_default() += x.increase;
     }
+    let others = if by_period.is_empty() {
+        Vec::new()
+    } else {
+        let own = f.period.end;
+        let from = corporate_tax::sbr_window().0;
+        stored_ct_errors(st, ctx, from, |end, data| end != own && data.approved.is_some()).await?
+    };
     for (period, increase) in &by_period {
         let start = v::parse_date(period).filter(|d| *d < f.period.start);
+        let disclosed = start.and_then(|d| corrected.get(&d));
         let earlier = match start {
-            Some(d) => match corrected.get(&d) {
+            Some(d) => match disclosed {
                 Some(figures) => Some(figures.clone()),
                 None => ct_working_copy("ct", &load(st, ctx, "ct", ct_period(s, d)).await?.data),
             },
@@ -2543,35 +2615,49 @@ async fn ct_corrections(
         let had_relief = result.as_ref().is_some_and(|r| r.sbr_applied);
         let incomplete = rows.clone().any(|x| x.revenue.is_none());
         let mut adjustment = *increase;
+        let mut loss_unused = Decimal::ZERO;
         let impact = if incomplete && had_relief {
             None
-        } else if let (Some(d), Some(figures), Some(r)) = (start, &earlier, result.as_ref()) {
+        } else if let (Some(d), Some(figures), Some(filed)) = (start, &earlier, &result) {
             let p = ct_period(s, d);
-            let carry =
-                if review || had_relief { Box::pin(ct_carried_with(st, ctx, corrected, p.start)).await? } else { None };
-            let mut work = r.clone();
-            if let Some(c) = &carry {
-                corporate_tax::rd_rebase(&mut work, &c.rd, p.end);
-                corporate_tax::resettle(&mut work, ct_sources(figures));
+            let carry = Box::pin(ct_carried_with(st, ctx, corrected, p.start)).await?;
+            let with = |(more, sales), carry| {
+                let revised = crate::disclosures::ct_corrected(figures, (more, &[], sales), p.end, carry, None);
+                ct_result(&revised).ok_or_else(|| AppError::internal("Missing corrected CT figures"))
+            };
+            let had = if disclosed.is_some() { Default::default() } else { error_sums(&others, d) };
+            let as_filed = carry.clone().map(|c| crate::disclosures::Carried { prior_high: None, ..c });
+            let before = with((Decimal::ZERO, Decimal::ZERO), as_filed)?;
+            let standing = if had.0.is_zero() { before.clone() } else { with(had, carry.clone())? };
+            let after = with((had.0 + *increase, had.1 + revenue), carry)?;
+            // Before R&D credits: those the error uses are no longer there for this return. Unused foreign tax credit
+            // is lost either way (Art. 47(3)).
+            let tax = |r: &corporate_tax::Result| r.tax - r.foreign_tax_credit;
+            let taken = |r: &corporate_tax::Result| -> Decimal {
+                let blocks = corporate_tax::losses_taken(&before.losses_after, &r.losses_after);
+                blocks.iter().map(|b| b.amount).sum()
+            };
+            // Losing relief exposes the whole period's income. Losses still reach this return, so apply them only here.
+            let exposed = |r: &corporate_tax::Result| {
+                if r.sbr_applied { Decimal::ZERO } else { r.income_before_losses.max(Decimal::ZERO) }
+            };
+            // A natural person the error takes above AED 1m of turnover: the filed result cannot say what tax follows.
+            let turnover = figures["inputs"]["turnover"].as_str().and_then(|x| x.parse().ok());
+            let unknown = filed.warnings.iter().any(|w| w == "natural_person_below_threshold")
+                && (incomplete
+                    || turnover.unwrap_or(Decimal::ZERO) + had.1 + revenue
+                        > Decimal::from(corporate_tax::NATURAL_PERSON_THRESHOLD));
+            if !unknown && tax(&after) == tax(&standing) {
+                adjustment = round2((taken(&after) - taken(&standing)).max(Decimal::ZERO));
+                if before.sbr_applied && !after.sbr_applied {
+                    loss_unused = round2(after.loss_created);
+                }
+                let list = if loss_unused > Decimal::ZERO { &mut out.loss_unused } else { &mut out.no_effect };
+                list.push(period.to_string());
+            } else if before.sbr_applied {
+                adjustment = round2(exposed(&after) - exposed(&standing));
             }
-            let mut after = work.clone();
-            if had_relief {
-                let revised = crate::disclosures::ct_corrected(figures, (*increase, &[], revenue), p.end, carry, None);
-                after = ct_result(&revised).ok_or_else(|| AppError::internal("Missing corrected CT figures"))?;
-                // CTGTXR1 9.5.3. Losing relief exposes the whole period's
-                // income. Losses still reach this return, so apply them only here.
-                // While relief stays, that period's Taxable Income stays nil (Art. 21(1)).
-                adjustment = if after.sbr_applied {
-                    Decimal::ZERO
-                } else {
-                    round2(after.income_before_losses.max(Decimal::ZERO))
-                };
-            } else if review {
-                after.tax = round2((work.tax + corporate_tax::tax_impact(&work, *increase)).max(Decimal::ZERO));
-                after.taxable_income += *increase;
-                corporate_tax::resettle(&mut after, ct_sources(figures));
-            }
-            if review { Some(ct_error_impact(st, ctx, p, &work, &after).await?) } else { None }
+            if review { Some(ct_error_impact(st, ctx, p, &before, &after).await?) } else { None }
         } else {
             Some(round2(*increase * corporate_tax::RATE))
         };
@@ -2587,16 +2673,20 @@ async fn ct_corrections(
         {
             out.over_limit.push(period.to_string());
         }
-        out.errors.push(json!({ "period": period, "increase": adjustment, "tax_impact": impact, "filed_here": result.is_some(),
-                            "descriptions": f.data.ct_errors.iter().filter(|x| x.period == *period).map(|x| &x.description).collect::<Vec<_>>() }));
+        let mut row = json!({ "period": period, "increase": adjustment, "tax_impact": impact, "filed_here": result.is_some(),
+                              "descriptions": f.data.ct_errors.iter().filter(|x| x.period == *period).map(|x| &x.description).collect::<Vec<_>>() });
+        if loss_unused > Decimal::ZERO {
+            row["loss_unused"] = json!(loss_unused);
+        }
+        out.errors.push(row);
     }
     Ok(out)
 }
 
 /// The extra Payable Tax (Executive Regulation of the Tax Procedures Law, Art. 10(1)) of an error raising the Taxable
-/// Income of the filed Corporate Tax return of period `p` (its `figures`) by `increase`: its tax on the increase
-/// (losses carried forward are not applied again: the larger impact), less the credits it had left (foreign tax, R&D
-/// carried: those that reach it now, `ct_carried_in`, when a disclosure of an earlier return changed them), plus the R&D
+/// Income of the filed Corporate Tax return of period `p` from `before` to `after`: its tax on the increase, worked out
+/// again as a disclosure does (losses included), less the credits it had left (foreign tax, R&D carried: those that
+/// reach it now, `ct_carried_in`, when a disclosure of an earlier return changed them), plus the R&D
 /// credit later filed returns then used beyond what is left (their tax rises by as much) that they did not already lack
 /// without the error (an earlier disclosure's shortfall stays that disclosure's matter).
 async fn ct_error_impact(
@@ -2739,7 +2829,15 @@ pub(crate) async fn ct_carried_with(
     let groups = crate::tax_group::memberships(st, ctx).await?;
     let group_disclosed = groups.iter().any(|g| g.has_disclosure_before(start));
     let first_own = corrected.range(..start).next().and_then(|(p, f)| Some((*p, ct_result(f)?)));
-    if first_own.is_none() && !group_disclosed {
+    let disclosed = first_own.is_some() || group_disclosed;
+    // Sales of an earlier period entered in the return of this period or a later one: they end this period's relief too
+    // (MD 73/2023 Art. 2). `ct_replay` reads those of the returns before it.
+    let mut sales = stored_ct_errors(st, ctx, start, |_, _| true).await?;
+    sales.retain(|x| {
+        x.revenue.is_some_and(|r| r > Decimal::ZERO)
+            && v::parse_date(&x.period).is_some_and(|d| d < start && !corrected.contains_key(&d))
+    });
+    if !disclosed && sales.is_empty() {
         return Ok(None);
     }
     let s = require_settings(st, ctx).await?;
@@ -2754,7 +2852,8 @@ pub(crate) async fn ct_carried_with(
             .collect();
         let derived = qfzp_postings(&profile, &books);
         let all = (&s, &profile, &books, &derived);
-        let r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
+        let mut r = Box::pin(ct_replay(st, ctx, all, corrected, &rd_projects, start)).await?;
+        correct_prior_sales(&mut r.prior, &sales, false, corrected);
         Ok(Some(crate::disclosures::Carried {
             losses: r.losses,
             rd: r.rd,
@@ -2762,8 +2861,9 @@ pub(crate) async fn ct_carried_with(
             prior_high: Some(corporate_tax::prior_above_limit(&r.prior, start)),
         }))
     };
-    if group_disclosed {
-        return replay().await;
+    if group_disclosed || !sales.is_empty() {
+        // Without a disclosure the filed return stands, unless those sales end its relief.
+        return Ok(replay().await?.filter(|c| disclosed || c.prior_high == Some(true)));
     }
     let (first, r) = first_own.expect("checked");
     let mut q = ct_period(&s, first);
@@ -2777,7 +2877,7 @@ pub(crate) async fn ct_carried_with(
         || r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit")
         || corporate_tax::prior_above_limit(&profile.history, first);
     let mut carried = crate::disclosures::Carried {
-        losses: r.losses_after,
+        losses: r.handed_on(),
         rd: r.rd_after,
         interest: r.interest_after,
         prior_high: Some(high),
@@ -2907,6 +3007,8 @@ struct Replay {
     /// Approved or filed periods whose losses no longer add up with what is carried into them now.
     losses_changed: Vec<String>,
     interest_changed: Vec<String>,
+    /// Approved or filed periods with Small Business Relief.
+    relief: Vec<Date>,
     /// The Tax Groups the company is or was in.
     groups: Vec<crate::tax_group::Membership>,
 }
@@ -2940,6 +3042,7 @@ async fn ct_replay(
     let (mut missing_turnover, mut unconfirmed_years, mut invalid_losses) = (Vec::new(), Vec::new(), Vec::new());
     let (mut failed, mut losses_changed) = (Vec::new(), Vec::new());
     let mut interest_changed = Vec::new();
+    let mut relief = Vec::new();
     // The group of the period before and that period's last day: a stay ends where the next period is not that group's.
     let mut stay: Option<(&crate::tax_group::Membership, Date)> = None;
     let left = |g: &crate::tax_group::Membership, q: &Period| {
@@ -2964,10 +3067,13 @@ async fn ct_replay(
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
         previous = Some(q.start);
         let past = load(st, ctx, "ct", q).await?;
-        correct_prior_sales(&mut prior, &past.data.ct_errors);
+        correct_prior_sales(&mut prior, &past.data.ct_errors, past.status == "filed", corrected);
         let approved = carried_from(&past);
         let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
+        if snapshot.as_ref().is_some_and(|r| r.sbr_applied) {
+            relief.push(q.start);
+        }
         let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
             None => {
@@ -3056,7 +3162,7 @@ async fn ct_replay(
                     }
                     through
                 } else {
-                    result.losses_after.clone()
+                    result.handed_on()
                 };
             }
             let earlier_disclosed =
@@ -3098,6 +3204,7 @@ async fn ct_replay(
         invalid_losses,
         losses_changed,
         interest_changed,
+        relief,
         groups,
     })
 }
@@ -3132,6 +3239,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         invalid_losses,
         losses_changed,
         interest_changed,
+        relief,
         groups,
     } = Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
         .await?;
@@ -3140,9 +3248,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // Errors of earlier Tax Periods raise this one's Taxable Income (return fields 9.5.1-9.5.4); each earlier period's
     // tax impact, from its filed result, decides whether a return may correct it (B096).
     let mut adjustments = f.data.adjustments.clone();
-    let CtCorrections { total: errors_total, errors, over_limit, missing_revenue } =
+    let CtCorrections { total: errors_total, errors, over_limit, missing_revenue, no_effect, loss_unused } =
         ct_corrections(st, ctx, &s, &corrected, f, true).await?;
-    correct_prior_sales(&mut prior, &f.data.ct_errors);
+    correct_prior_sales(&mut prior, &f.data.ct_errors, f.status == "filed", &corrected);
+    // MD 73/2023 Art. 2: one Tax Period above the limit ends the relief for all later ones, filed or not.
+    let relief_lost =
+        relief.into_iter().filter(|d| corporate_tax::prior_above_limit(&prior, *d)).map(|d| d.to_string()).collect();
     if !errors_total.is_zero() {
         adjustments.insert("prior_period_errors".into(), errors_total);
     }
@@ -3243,6 +3354,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_prior_turnover_missing", "error", missing_turnover);
     check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     check(&mut checks, "ct_filed_return_interest_changed", "warning", interest_changed);
+    check(&mut checks, "ct_filed_return_relief_lost", "warning", relief_lost);
     // Loans whose final settlement here trued up interest of earlier periods: shown, never adjusted by the app.
     let trued: Vec<_> = crate::facilities::trued_up(st, ctx, &s, (f.period.start, f.period.end), None)
         .await?
@@ -3362,6 +3474,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     check(&mut checks, "ct_error_revenue_required", "error", missing_revenue);
     check(&mut checks, "ct_correction_needs_voluntary_disclosure", "error", over_limit);
+    check(&mut checks, "ct_error_loss_unused", "warning", loss_unused);
+    check(&mut checks, "ct_error_no_tax_effect", "info", no_effect);
     if let Some((_, by)) = exemption_deadline(&profile, f.period.end, &s.holidays) {
         check(&mut checks, "ct_exemption_apply_by", "info", vec![by.to_string()]);
     }
@@ -3750,6 +3864,12 @@ struct FilingData {
     box7: Option<ImportAdjustment>,
     /// CT: errors of earlier Tax Periods corrected in this return (`CtError`).
     ct_errors: Vec<CtError>,
+}
+
+impl FilingData {
+    fn is_filed(&self) -> bool {
+        self.filing.as_ref().is_some_and(|f| f.filed_at.is_some())
+    }
 }
 
 struct Ctx {
