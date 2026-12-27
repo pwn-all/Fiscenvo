@@ -11618,7 +11618,7 @@ export const zh: Record<string, string> = {
   "st.sub.operating_activities": "经营活动产生的净现金流量",
   "st.sub.investing_activities": "投资活动的净现金流量",
   "st.sub.financing_activities": "融资活动产生的净现金流量",
-  "st.cf_note": "间接法。资产负债表科目之间不涉及现金的变动（如资产或赊购的租赁）不属于现金流量；支付资本化采购款项以及仅涉及固定资产销售的发票收款均属于投资活动。",
+  "st.cf_note": "间接法。资产负债表科目之间不涉及现金的变动（以赊购方式取得的资产或租赁）不属于现金流量；支付资本化采购款以及发票收款中固定资产所占的份额属于投资活动。",
   "st.classify_note": "每个账户都位于其分类所对应的目录下：会计 → 账户。",
   "st.classification": "在财务报表中的列示",
   "st.classified": "分类已保存",

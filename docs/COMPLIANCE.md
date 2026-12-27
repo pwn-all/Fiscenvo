@@ -177,8 +177,7 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
 - **User manual for users and auditors (3.2.1).** [manual/en.md](manual/en.md): getting started, roles,
   sales and purchases, VAT return, Corporate Tax, the FAF, audit trail, period lock, backup and restore,
   data retention with its legal sources, security, and a section for auditors. `node
-  scripts/manual-pdf.mjs` renders it to PDF (right to left for the Arabic version, which is produced
-  from the English text with DeepL).
+  scripts/manual-pdf.mjs` renders it to PDF (right to left for the Arabic version).
 - **Hosting facts the application form asks for** (location of data centres, support centres, backup).
   [HOSTING.md](HOSTING.md): UAE regions, PostgreSQL with TLS and encrypted storage, backups in a second
   UAE location, `DATA_RESIDENCY=ae`, monitoring, incidents, support, and a table of answers for the form.

@@ -12197,7 +12197,7 @@ export const es: Record<string, string> = {
   "st.sub.operating_activities": "Flujos de efectivo netos procedentes de actividades de explotación",
   "st.sub.investing_activities": "Flujos de efectivo netos procedentes de actividades de inversión",
   "st.sub.financing_activities": "Flujos de caja netos procedentes de actividades de financiación",
-  "st.cf_note": "Método indirecto. Un movimiento entre cuentas del balance sin movimiento de efectivo (un activo o un arrendamiento a crédito) no constituye un flujo de caja; el pago de una compra capitalizada y el cobro de una factura por la venta exclusiva de activos fijos se consideran inversiones.",
+  "st.cf_note": "Método indirecto. Un cambio entre cuentas del balance sin dinero (un activo o un arrendamiento a crédito) no es un flujo de efectivo; el pago de una compra capitalizada y la parte de los activos fijos en los cobros de una factura son actividades de inversión.",
   "st.classify_note": "Cada cuenta se encuentra en la sección que indica su clasificación: Contabilidad → Cuentas.",
   "st.classification": "En los estados financieros",
   "st.classified": "Clasificación guardada",

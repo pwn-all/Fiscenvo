@@ -7,7 +7,7 @@
 // playwright-core is not a dependency of this repository. Point PLAYWRIGHT_CORE at an installed copy
 // (PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core) or install it next to the script; its Chromium
 // must be installed (`npx playwright-core install chromium-headless-shell`).
-// Right-to-left languages (docs/manual/ar.md, produced from en.md with DeepL) render right to left:
+// Right-to-left languages (docs/manual/ar.md) render right to left:
 // the layout uses logical CSS properties only, and code stays left to right.
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
