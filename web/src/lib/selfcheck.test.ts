@@ -13,6 +13,7 @@ test('Foreign tax IDs can identify private buyers and sole traders', () => {
 	assert.equal(consumerContact(c), true);
 	assert.equal(consumerContact({ ...c, kind: 'business' }), false);
 	assert.equal(consumerContact({ ...c, tin: '1001234567' }), false);
+	assert.equal(consumerContact({ ...c, peppol_endpoint: '9900000098' }), false);
 });
 
 import { actions as chequeActions, chequeTotals, type Cheque } from './cheques.ts';

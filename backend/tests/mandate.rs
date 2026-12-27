@@ -658,6 +658,41 @@ async fn exclusions_require_evidence_and_respect_customs_limits() {
         assert!(xml.as_str().unwrap().contains(">1001234567<"));
         assert_eq!(sent["totals"]["tax_total"], "0.00");
     }
+    // Goods without an HS code, to be paid to an IBAN the profile does not have yet: both issue. Entered in the item and
+    // the profile, they complete the invoice; a line without an item can only be credited and re-issued.
+    let mut p = b.ok("GET", &a, None).await["profile"].clone();
+    let bank = std::mem::take(&mut p["bank"]);
+    b.ok("PUT", &a, Some(json!({"profile":p.clone()}))).await;
+    let mut dates = json!({ "name": "Dates", "item_type": "G", "unit_code": "KGM", "price": "1000", "currency": "AED",
+                            "tax_category": "O" });
+    let item = b.ok("POST", &format!("{a}/items"), Some(dates.clone())).await["id"].as_str().unwrap().to_string();
+    let mut goods = Vec::new();
+    for item in [json!(item), Value::Null] {
+        let lines = json!([{ "description": "Dates", "item_type": "G", "quantity": "1", "unit_code": "KGM",
+                             "unit_price": "1000", "tax_category": "O", "item_id": item }]);
+        let mut d = draft(&buyer, "2027-01-05", None, lines);
+        d["einvoice_excluded"] = json!("non_taxable_individual");
+        d["exclusion_evidence"] = json!("Natural person, VAT status confirmed");
+        let s = issue(&mut b, &a, d).await;
+        goods.push(format!("{a}/invoices/{}", s["id"].as_str().unwrap()));
+    }
+    let (code, err) = b.call("POST", &format!("{}/submit?voluntary=true", goods[0]), None).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["fields"], json!({ "lines.0.hs_code": "required", "payment_means": "requires_iban" }));
+    dates["hs_code"] = json!("080410");
+    b.ok("PUT", &format!("{a}/items/{item}"), Some(dates)).await;
+    p["bank"] = bank;
+    b.ok("PUT", &a, Some(json!({"profile":p}))).await;
+    let sent = b.ok("POST", &format!("{}/submit?voluntary=true", goods[0]), None).await;
+    assert_eq!(
+        (sent["einvoice"]["status"].as_str(), sent["lines"][0]["hs_code"].as_str()),
+        (Some("accepted"), Some("080410"))
+    );
+    let xml = b.ok("GET", &format!("{}/xml", goods[0]), None).await;
+    assert!(xml.as_str().unwrap().contains("AE070331234567890123456"), "{xml}");
+    let (code, err) = b.call("POST", &format!("{}/submit?voluntary=true", goods[1]), None).await;
+    assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("reissue_required")), "{err}");
+    assert_eq!(b.ok("GET", &goods[1], None).await["einvoice_excluded"], "non_taxable_individual");
     let mut natural = draft(&buyer, &fiscenvo::invoices::today().to_string(), None, service("100"));
     natural["lines"][0]["tax_category"] = json!("O");
     let original = issue(&mut b, &a, natural.clone()).await;

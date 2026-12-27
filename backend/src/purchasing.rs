@@ -1914,13 +1914,14 @@ pub(crate) async fn match_for(
             Err(e) => Err(e),
         };
     }
-    let candidates = load_all(st, ctx).await?.into_iter().filter(|p| matches_invoice(p, invoice));
+    let candidates = load_where(st, ctx, |p| matches_invoice(p, invoice)).await?;
     if reference.is_some() {
-        return Ok((None, candidates.collect()));
+        return Ok((None, candidates));
     }
     let net = invoice.tax_exclusive;
     let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
     let best = candidates
+        .into_iter()
         .filter_map(|p| {
             let target: Decimal = p.doc.billable().iter().map(|b| b.net).sum();
             let gap = (target - net).abs();

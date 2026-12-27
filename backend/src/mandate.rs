@@ -606,13 +606,27 @@ pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Sto
     let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     let relaxed = matches!(s.doc.excluded(), Some("non_taxable_individual" | "board_duties"));
     s.doc.einvoice_voluntary = true;
-    // Complete missing electronic identifiers only before the very first transmission.
+    // Complete what a relaxed issue left out only before the very first transmission.
     // Keep the issued VAT identities, group treatment, addresses and payment details.
     if relaxed && s.doc.einvoice.status == "not_sent" && s.doc.einvoice.attempts.is_empty() {
-        if let Some(seller) = s.doc.seller.as_mut()
-            && seller.tin.is_none()
-        {
-            seller.tin = ctx.profile(&st.db).await?.tin;
+        let transfer = s.doc.input.payment_means == "30";
+        if let Some(seller) = s.doc.seller.as_mut() {
+            let no_iban = transfer && seller.bank.as_ref().is_none_or(|b| b.iban.is_none());
+            if seller.tin.is_none() || no_iban {
+                let current = ctx.profile(&st.db).await?;
+                seller.tin = seller.tin.take().or(current.tin);
+                if no_iban && current.bank.as_ref().is_some_and(|b| b.iban.is_some()) {
+                    seller.bank = current.bank;
+                }
+            }
+        }
+        for l in s.doc.input.lines.iter_mut().filter(|l| l.item_type != "S" && l.hs_code.is_none()) {
+            let Some(id) = l.item_id else { continue };
+            match crate::items::load_item(st, ctx, id).await {
+                Ok(item) => l.hs_code = item.data.hs_code,
+                Err(AppError::Api { code: "not_found", .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
         if pint_ae::check(&s.doc).is_err()
             && let Some(customer) = s.doc.customer.as_mut()
@@ -645,8 +659,35 @@ pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Sto
             }
         }
     }
-    pint_ae::check(&s.doc)?;
+    pint_ae::check(&s.doc).map_err(|e| completable(&s.doc.input.lines, e))?;
     set_deadline(st, ctx, s, &p, on).await
+}
+
+/// What `elect_voluntary` still misses: the fields as they are while entering them in the profile, the customer or the
+/// line's item completes the document, else only a new one can be sent.
+fn completable(lines: &[invoices::Line], e: AppError) -> AppError {
+    let AppError::Validation(fields) = &e else { return e };
+    let known = |f: &str| match f.strip_prefix("lines.").and_then(|f| f.strip_suffix(".hs_code")) {
+        Some(i) => i.parse().ok().and_then(|i: usize| lines.get(i)).is_some_and(|l| l.item_id.is_some()),
+        None => [
+            "company.tin",
+            "payment_means",
+            "customer.tin",
+            "customer.foreign_tax_id",
+            "customer.legal_id",
+            "customer.legal_id_type",
+            "customer.legal_name",
+        ]
+        .contains(&f),
+    };
+    if fields.iter().all(|(f, _)| known(f)) {
+        return e;
+    }
+    AppError::conflict(
+        "reissue_required",
+        "This issued invoice lacks details an e-invoice needs and cannot get them: credit and re-issue it, complete the \
+         new draft and send that one",
+    )
 }
 
 async fn set_deadline(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, p: &Profile, on: Date) -> AppResult<()> {

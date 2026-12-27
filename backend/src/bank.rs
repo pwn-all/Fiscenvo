@@ -186,6 +186,10 @@ pub(crate) struct TxData {
     /// its `splits`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     dims: crate::dimensions::Dims,
+    /// The day the bank booked a notified line reconciled on its notified day (`take_over`), which it kept: the line
+    /// moves to it once undone (`to_booked_day`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    booked_on: Option<String>,
 }
 
 /// One account of a split line, or a match's difference (`TxData::splits`, `TxData::difference`).
@@ -763,7 +767,7 @@ async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &mut Tx, fr
     reconciliation::ensure_open_in(db, ctx, t.account_id, t.date).await?;
     crate::revisions::track(db, ctx, "bank_transactions", t.id, &t.data).await?;
     let written: Option<time::OffsetDateTime> = sqlx::query_scalar(
-        "UPDATE bank_transactions SET data = $3, status = $4, updated_at = clock_timestamp() \
+        "UPDATE bank_transactions SET data = $3, status = $4, date = $7, updated_at = clock_timestamp() \
          WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(t.id)
@@ -772,11 +776,29 @@ async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &mut Tx, fr
     .bind(t.data.status())
     .bind(from)
     .bind(t.updated_at)
+    .bind(t.date)
     .fetch_optional(db)
     .await?;
     t.updated_at = written.ok_or_else(|| {
         AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it")
     })?;
+    Ok(())
+}
+
+/// Moves a line that is no longer reconciled to the day the bank booked it (`TxData::booked_on`), in the transaction
+/// that saves it; it stays, still knowing that day, while either day is in a closed period.
+async fn to_booked_day(db: &mut sqlx::PgConnection, st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
+    let Some(on) = t.data.booked_on.as_deref().and_then(v::parse_date) else { return Ok(()) };
+    let open = async {
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, [t.date, on]).await?;
+        reconciliation::ensure_open_in(db, ctx, t.account_id, t.date.min(on)).await
+    }
+    .await;
+    match open {
+        Err(AppError::Api { code: "period_locked" | "reconciliation_locked", .. }) => return Ok(()),
+        open => open?,
+    }
+    (t.date, t.data.booked_on) = (on, None);
     Ok(())
 }
 
@@ -1032,7 +1054,10 @@ pub(crate) async fn fx_accounts(
             .into_iter()
             .filter(|t| matches!(t.data.status(), "matched" | "categorised"))
             .map(|t| {
-                matched.extend(t.data.links.iter().filter_map(|l| l.payment_id));
+                // A link without a payment id paid an imported bill before bills had payments (its payment has the
+                // bill's id, `ExpenseData::upgrade`), or its match was interrupted (its payment names the line).
+                matched.insert(t.id);
+                matched.extend(t.data.links.iter().map(|l| l.payment_id.unwrap_or(l.id)));
                 let at_account_rate = round2(t.data.amount * t.rate(&a));
                 let posted = |legacy| {
                     values
@@ -1054,8 +1079,11 @@ pub(crate) async fn fx_accounts(
         if let Some(v) = values {
             for (direct, amounts) in [(Direct::Receipt, &v.receipts), (Direct::Bill, &v.bill_payments)] {
                 let Some(payments) = amounts.get(&a.ledger_code) else { continue };
-                for &(pid, ref currency, day, amount, posted) in payments {
-                    if currency == &a.currency && !matched.contains(&pid) {
+                for &(pid, by, ref currency, day, amount, posted) in payments {
+                    if currency == &a.currency
+                        && !matched.contains(&pid)
+                        && by.is_none_or(|line| !matched.contains(&line))
+                    {
                         lines.push(FxMovement {
                             day,
                             amount,
@@ -2409,7 +2437,8 @@ async fn take_over(
     key: &[u8],
 ) -> AppResult<bool> {
     let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, sealed)?;
-    // A later booking for the same money confirms the existing reconciliation without moving it.
+    // A later booking for the same money confirms the existing reconciliation without moving it (until undone:
+    // `to_booked_day`).
     let kept = data.status() != "unmatched" && day != line.date && data.amount == round2(line.amount);
     if !kept && (day != line.date || data.amount != round2(line.amount)) {
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, [day, line.date]).await?;
@@ -2433,6 +2462,7 @@ async fn take_over(
         }
         data.balance = line.balance.or(data.balance);
     }
+    data.booked_on = kept.then(|| line.date.to_string());
     // Out of its notification batch: undoing that batch (to drop a notified line the statement never brought) must
     // not take the statement's line with it, which the next sync would not bring back past its overlap.
     sqlx::query(
@@ -2756,6 +2786,7 @@ fn tx_json(t: &Tx) -> Value {
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
         "splits": t.data.splits, "difference": t.data.difference, "manual": t.data.manual, "facility": t.data.facility,
         "einvoice_reason": t.data.einvoice_reason, "dims": t.data.dims, "provisional": t.provisional,
+        "booked_on": t.data.booked_on,
     })
 }
 
@@ -4703,6 +4734,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             einvoice_reason: None,
             ..t.data.clone()
         };
+        to_booked_day(&mut tx, st, ctx, t).await?;
         // A payment to the FTA this line recorded goes with its categorisation.
         if let Some(o) = peer.as_mut() {
             save_pair(&mut tx, ctx, t, from, o, "categorised").await?;
@@ -5228,7 +5260,12 @@ async fn ignore(
     reconciliation::ensure_open(&st, &ctx, t.account_id, t.date).await?;
     let from = t.data.status();
     t.data.ignored = req.ignored;
-    save_tx(&st, &ctx, &mut t, from).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    if !req.ignored {
+        to_booked_day(&mut tx, &st, &ctx, &mut t).await?;
+    }
+    save_line(&mut tx, &ctx, &mut t, from).await?;
+    tx.commit().await?;
     Ok(Json(tx_json(&t)))
 }
 

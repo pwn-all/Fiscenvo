@@ -1050,6 +1050,80 @@ async fn bearer(app: &axum::Router, token: &str, method: &str, path: &str) -> St
     app.clone().oneshot(req).await.unwrap().status()
 }
 
+/// Two lines notified on Saturday 31 October, reconciled and ignored that day, are booked on Monday 2 November. They
+/// keep their day, so October's statement of 10,000.00 is 1,070.00 away. Undone, both take the bank's day and October
+/// signs with no difference.
+#[tokio::test]
+async fn an_undone_line_moves_to_the_day_the_bank_booked_it() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = notify_bridge().await;
+    let mut cfg = test_config(url);
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("booked-{run}@falcon.ae"), "correct horse battery staple").await;
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let feeds = format!("{base}/bank-feeds");
+    let main = json!({ "name": "Main", "opening_balance": "10000", "opening_date": "2026-10-01" });
+    let main = b.ok("POST", &format!("{base}/bank/accounts"), Some(main)).await;
+    let (acc, code) = (main["id"].as_str().unwrap(), main["ledger_code"].as_str().unwrap());
+    let journal = json!({ "date": "2026-10-01", "memo": "Opening balance",
+                          "lines": [{ "account": code, "debit": "10000" }, { "account": "3000", "credit": "10000" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let id = b.ok("POST", &feeds, Some(json!({ "provider": "notify" }))).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{feeds}/{id}/accounts"), None).await;
+    b.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": acc } }))).await;
+
+    fake.lock().unwrap().queue = vec![
+        notified("e1", "ext-aed", "2026-10-31", "-1050.00", Some("R1")),
+        notified("e2", "ext-aed", "2026-10-31", "-20.00", Some("R2")),
+    ];
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    let line = async |b: &mut Browser, amount: &str| {
+        let all = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{all}");
+        items.iter().find(|l| l["amount"] == amount).unwrap().clone()
+    };
+    let (fee, small) = (line(&mut b, "-1050.00").await, line(&mut b, "-20.00").await);
+    let path = |l: &Value, action: &str| format!("{base}/bank/transactions/{}/{action}", l["id"].as_str().unwrap());
+    b.ok("POST", &path(&fee, "categorise"), Some(json!({ "account": "7100" }))).await;
+    b.ok("POST", &path(&small, "ignore"), Some(json!({ "ignored": true }))).await;
+    fake.lock().unwrap().lines =
+        vec![booked("s1", "2026-11-02", "-1050.00", "R1"), booked("s2", "2026-11-02", "-20.00", "R2")];
+    b.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    let kept = line(&mut b, "-1050.00").await;
+    assert_eq!(
+        (kept["date"].as_str(), kept["booked_on"].as_str(), kept["status"].as_str()),
+        (Some("2026-10-31"), Some("2026-11-02"), Some("categorised"))
+    );
+    let october = format!("{base}/bank/accounts/{acc}/reconciliation?date=2026-10-31&statement_balance=10000");
+    assert_eq!(b.ok("GET", &october, None).await["difference"], "1070.00");
+
+    b.ok("POST", &path(&fee, "reset"), None).await;
+    b.ok("POST", &path(&small, "ignore"), Some(json!({ "ignored": false }))).await;
+    b.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+    for amount in ["-1050.00", "-20.00"] {
+        let l = line(&mut b, amount).await;
+        assert_eq!((l["date"].as_str(), &l["booked_on"]), (Some("2026-11-02"), &Value::Null), "{l}");
+    }
+    let sign = json!({ "date": "2026-10-31", "statement_balance": "10000" });
+    let signed = b.ok("POST", &format!("{base}/bank/accounts/{acc}/reconciliations"), Some(sign)).await;
+    assert_eq!((signed["status"].as_str(), signed["difference"].as_str()), (Some("locked"), Some("0.00")), "{signed}");
+}
+
 #[tokio::test]
 async fn bank_notifications_between_statements() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

@@ -2131,6 +2131,62 @@ async fn foreign_bill_bank_balance() {
     assert_eq!(balance(&mut b, &base, "2026-11-30", code).await, dec("16400"));
 }
 
+/// An imported EUR bill paid by a bank line, whose link has no payment id: the match was interrupted (the payment names
+/// the line), or it was made before bills had payments (the bill has only the day and account it was paid from). The
+/// EUR 1,000 left the account once: 4,000 at 4.00 are 16,000.00, at 4.10 16,400.00.
+#[tokio::test]
+async fn an_imported_foreign_bill_paid_by_a_line_is_revalued_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("old-bill-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let recovery = made["recovery_key"].as_str().unwrap();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let euros = json!({ "name": "Euros", "currency": "EUR", "exchange_rate": "4", "opening_balance": "5000",
+                        "opening_date": "2026-11-01" });
+    let bank = b.ok("POST", &format!("{base}/bank/accounts"), Some(euros)).await;
+    let code = bank["ledger_code"].as_str().unwrap();
+    let journal = json!({ "date": "2026-11-01", "memo": "Opening balance",
+                          "lines": [{ "account": code, "debit": "20000" }, { "account": "3000", "credit": "20000" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let bill = json!({ "date": "2026-10-15", "supplier_name": "Hotel", "description": "Paris stay", "category": "travel",
+                       "currency": "EUR", "exchange_rate": "4", "net_amount": "1000", "vat_amount": "0",
+                       "treatment": "out_of_scope", "due_date": "2026-11-20" });
+    let bill = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE expenses SET imported_cutover = '2026-10-31' WHERE id = $1::uuid")
+        .bind(&bill)
+        .execute(&db)
+        .await
+        .unwrap();
+    let lines = statement(&mut b, &base, bank["id"].as_str().unwrap(), "20/11/2026;Hotel;H;1000;\n").await;
+    let line = lines["H"]["id"].as_str().unwrap();
+    let links = json!({ "links": [{ "kind": "expense", "id": bill }] });
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(links)).await;
+    common::edit_sealed(&db, &base, recovery, "bank_transactions", line, |t| {
+        t["links"][0].as_object_mut().unwrap().remove("payment_id").unwrap();
+    })
+    .await;
+    let runs = format!("{base}/ledger/fx-revaluations");
+    let run = b.ok("POST", &runs, Some(json!({ "date": "2026-11-29", "rates": { "EUR": "4.1" } }))).await;
+    assert_eq!(run["effect"]["EUR"], "400.00", "interrupted");
+    common::edit_sealed(&db, &base, recovery, "expenses", &bill, |e| {
+        e.as_object_mut().unwrap().remove("payments").unwrap();
+        (e["paid_at"], e["paid_account"], e["payment_method"]) =
+            (json!("2026-11-20"), json!(code), json!("bank_transfer"));
+    })
+    .await;
+    let run = b.ok("POST", &runs, Some(json!({ "date": "2026-11-30", "rates": { "EUR": "4.1" } }))).await;
+    assert_eq!(run["effect"]["EUR"], "400.00", "before bills had payments");
+    assert_eq!(balance(&mut b, &base, "2026-11-30", code).await, dec("16400"));
+}
+
 #[tokio::test]
 async fn a_matched_receipt_is_revalued_from_its_posted_bank_amount() {
     let Some((_, mut b, base, customer, _)) = bank_fixture("receipt-revalue").await else { return };

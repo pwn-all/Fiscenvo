@@ -52,9 +52,10 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   before inserting an earlier one (`422 links: repayment_order`). Principal and interest follow the bank:
   - A line that is exactly the instalment the schedule asks next (its principal and interest still due) is split as
     the schedule says: the principal to 2610, the interest out of what accrued (Dr 2620).
-    On a fixed rate, interest paid that differs from the schedule's by up to AED 1.00 in all is the bank's rounding:
-    the next instalment stays as scheduled in the list, the suggestions and the forecast, and the difference stays in
-    2620 until the last repayment clears it. A larger shortfall is still due.
+    Principal repaid, and on a fixed rate interest paid, that differs from the schedule's by up to AED 1.00 in all is the
+    bank's rounding: the next instalment stays as scheduled in the list, the suggestions and the forecast. The last
+    instalment asks the principal really outstanding, and the interest difference stays in 2620 until the last
+    repayment clears it. A larger shortfall is still due, and more principal repaid ahead comes off the next instalment.
   - Any other repayment needs **the bank's split** (`interest` on the match, from the statement): a prepayment, a
     partial prepayment, an early payoff, a payment short of the instalment, and every repayment of a variable-rate loan,
     even one of exactly the scheduled instalment (its schedule only estimates the interest, and a bank that keeps the

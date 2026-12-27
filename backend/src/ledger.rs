@@ -3471,8 +3471,9 @@ fn invoice_carried(s: &Stored, day: Date, rules_from: Option<Date>) -> (Decimal,
     (receivable, held)
 }
 
-/// Payment ID, currency, posting date, signed native amount and signed AED carrying amount.
-pub(crate) type BankReceipt = (Uuid, String, Date, Decimal, Decimal);
+/// Payment ID, what recorded a bill's payment (`BillPayment::by`), currency, posting date, signed native amount and
+/// signed AED carrying amount.
+pub(crate) type BankReceipt = (Uuid, Option<Uuid>, String, Date, Decimal, Decimal);
 
 /// Bank movements at the exact AED amounts used in the journal, including the last payment's rounding.
 /// A document can have several payments on the same day. Ordinary purchases are keyed by document alone.
@@ -3505,6 +3506,7 @@ impl Sources {
                     let amount = if s.kind == "invoice" { m.amount } else { -m.amount };
                     out.receipts.entry(m.account.to_owned()).or_default().push((
                         m.id,
+                        None,
                         s.doc.input.currency.clone(),
                         m.date,
                         amount,
@@ -3529,7 +3531,7 @@ impl Sources {
                         && !m.cheque
                         && !m.retention
                         && e.imported.is_none_or(|cut| m.day > cut)
-                        && e.data.paid().iter().any(|p| {
+                        && let Some(p) = e.data.paid().iter().find(|p| {
                             p.id == m.id
                                 && p.account.is_some()
                                 && crate::expenses::MONEY_METHODS.contains(&p.method.as_str())
@@ -3537,6 +3539,7 @@ impl Sources {
                     {
                         out.bill_payments.entry(m.account).or_default().push((
                             m.id,
+                            p.by,
                             e.data.currency.clone(),
                             m.day,
                             sign * m.amount,

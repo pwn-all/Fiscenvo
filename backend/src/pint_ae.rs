@@ -2577,6 +2577,27 @@ pub mod tests {
         assert_eq!(contact.einvoicing_status.as_deref(), Some("not_onboarded"));
         assert!(contact.peppol_endpoint.is_none());
         assert_eq!(endpoint(&offline), "0235:9900000098");
+        // An individual known only by an Emirates ID: that address says it is a business buyer, before and after the
+        // contact is saved, and with the status recorded too.
+        for status in [None, Some("not_onboarded".to_string())] {
+            let person = CustomerData {
+                kind: "individual".into(),
+                peppol_endpoint: Some("9900000098".into()),
+                einvoicing_status: status,
+                trn: None,
+                tin: None,
+                legal_id_type: Some("EID".into()),
+                legal_id: Some("784198012345678".into()),
+                ..buyer().data
+            };
+            let mut trader = doc_for(person, "00000000", s());
+            for _ in 0..2 {
+                assert!(!consumer(&trader.input, &trader.customer.as_ref().unwrap().data));
+                assert_eq!(endpoint(&trader), "0235:9900000098");
+                assert!(refused(&trader).is_empty(), "{:?}", refused(&trader));
+                trader.customer.as_mut().unwrap().data.normalize();
+            }
+        }
         let mut legacy = doc_for(
             CustomerData {
                 peppol_endpoint: Some("9900000099".into()),

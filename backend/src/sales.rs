@@ -2376,24 +2376,32 @@ fn recurring_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Recur
 
 /// What recurring invoices and bills will bring in or pay out up to `to`, for the cash-flow forecast (B152): each run
 /// of a schedule not paused, from its next one, with its total in AED (an invoice's paid on its terms after the run, a
-/// bill's on the run's day; signed: money in positive) and the schedule's name.
+/// bill's on the run's day; signed: money in positive), the schedule's name and, in AED, whose it is (contact and name).
+#[allow(clippy::type_complexity)]
 pub(crate) async fn forecast(
     st: &AppState,
     ctx: &CompanyCtx,
     to: Date,
     terms: u32,
-) -> AppResult<Vec<(Date, Decimal, String)>> {
+) -> AppResult<Vec<(Date, Decimal, String, Option<(Option<Uuid>, String)>)>> {
     let mut out = Vec::new();
+    let names: HashMap<Uuid, String> =
+        customers::load_all(&st.db, ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
     for kind in ["invoice", "bill"] {
         for r in load_recurring(st, ctx, None, kind).await?.into_iter().filter(|r| !r.paused) {
             let done = runs_done(st, r.id).await?;
-            let (amount, days) = match (&r.data.bill, kind) {
-                (Some(b), "bill") => (-calc::round2(b.totals().total_aed), 0),
+            let (amount, days, party) = match (&r.data.bill, kind) {
+                (Some(b), "bill") => {
+                    let party = (b.currency == "AED").then(|| (b.supplier_id, b.supplier_name.clone()));
+                    (-calc::round2(b.totals().total_aed), 0, party)
+                }
                 (_, "invoice") => {
                     let t = &r.data.template;
                     let fx = if t.currency == "AED" { Decimal::ONE } else { t.exchange_rate.unwrap_or(Decimal::ONE) };
                     let totals = calc::compute_doc(&t.lines, &t.adjustments, &[], fx);
-                    (totals.tax_inclusive_aed, r.data.due_days.unwrap_or(terms))
+                    let name = t.customer_id.and_then(|c| names.get(&c)).cloned().unwrap_or_default();
+                    let party = (t.currency == "AED").then_some((t.customer_id, name));
+                    (totals.tax_inclusive_aed, r.data.due_days.unwrap_or(terms), party)
                 }
                 _ => continue,
             };
@@ -2411,7 +2419,7 @@ pub(crate) async fn forecast(
                     }
                     _ => amount,
                 };
-                out.push((date + Duration::days(days.into()), amount, r.data.name.clone()));
+                out.push((date + Duration::days(days.into()), amount, r.data.name.clone(), party.clone()));
             }
         }
     }

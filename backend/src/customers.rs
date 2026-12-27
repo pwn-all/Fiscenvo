@@ -291,6 +291,11 @@ impl CustomerData {
 
     // Reporting addresses are transaction-specific, never participant identifiers.
     pub(crate) fn discard_predefined(&mut self) {
+        // Only its address tells an individual without a TRN or TIN from a consumer (`pint_ae::consumer`): cleared, its
+        // e-invoices would silently become simplified tax invoices.
+        if self.kind == "individual" && self.trn.is_none() && self.tin.is_none() {
+            return;
+        }
         if crate::pint_ae::legacy_not_onboarded(self) {
             self.einvoicing_status = Some("not_onboarded".into());
             self.einvoicing_from = None;
@@ -696,7 +701,8 @@ async fn peppol_check(
     }
     let mut data = c.data;
     data.discard_predefined();
-    let participant = match (data.peppol_endpoint.as_deref().map(crate::pint_ae::participant), &data.tin) {
+    let own = data.peppol_endpoint.as_deref().filter(|e| !crate::pint_ae::predefined(e));
+    let participant = match (own.map(crate::pint_ae::participant), &data.tin) {
         (Some((scheme, v)), _) => format!("{scheme}:{v}"),
         (None, Some(tin)) => format!("{}:{tin}", crate::pint_ae::EAS_UAE_TIN),
         (None, None) => return Err(AppError::field("tin", "required")),

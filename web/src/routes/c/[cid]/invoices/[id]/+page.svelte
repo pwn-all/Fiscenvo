@@ -463,7 +463,8 @@
 			!has(inv.einvoice.exchange, ['delivered', 'accepted']) &&
 			!has(inv.einvoice.reporting, ['reported'])
 	);
-	/** The buyer has it: corrected by a credit note, and re-issued. */
+	/** The buyer has it: corrected by a credit note, and re-issued. So is an excluded one issued without what sending it
+	 * voluntarily needs (`409 reissue_required`). */
 	const reissuable = $derived(
 		!!inv &&
 			inv.kind === 'invoice' &&
@@ -471,7 +472,9 @@
 			!inv.reissued_as &&
 			!inv.reissue_blocked &&
 			(inv.einvoice.env ?? 'live') === 'live' &&
-			(inv.einvoice.status === 'accepted' || !!inv.einvoice.accepted_at)
+			(inv.einvoice.status === 'accepted' ||
+				!!inv.einvoice.accepted_at ||
+				(!inv.einvoice_voluntary && ['non_taxable_individual', 'board_duties'].includes(inv.einvoice_excluded ?? '')))
 	);
 	/** Sent 48 hours ago or more, and the FTA's receipt of its tax data still not confirmed. */
 	const unconfirmed = $derived(
