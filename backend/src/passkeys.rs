@@ -110,7 +110,7 @@ struct TokenIn {
 }
 
 async fn verify_email(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<TokenIn>) -> AppResult<StatusCode> {
-    st.guard.hit(&format!("verify-email:{}", meta.ip), 20, 3600).await?;
+    st.guard.hit(&format!("verify-email:{}", meta.network()), 20, 3600).await?;
     let token =
         crypto::b64u_decode(&req.token).filter(|t| t.len() == 32).ok_or_else(|| AppError::field("token", "invalid"))?;
     let user: Uuid = sqlx::query_scalar(
@@ -515,7 +515,7 @@ async fn remove(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) ->
 // ---------------------------------------------------------------------------
 
 async fn login_options(State(st): State<AppState>, meta: ReqMeta) -> AppResult<Json<Value>> {
-    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900).await?;
+    st.guard.hit(&format!("passkey-login-ip:{}", meta.network()), 30, 900).await?;
     let challenge = new_challenge(&st, "login", None).await?;
     Ok(Json(json!({
         "challenge": challenge,
@@ -540,7 +540,7 @@ struct LoginIn {
 }
 
 async fn login(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<LoginIn>) -> AppResult<Response> {
-    st.guard.hit(&format!("passkey-login-ip:{}", meta.ip), 30, 900).await?;
+    st.guard.hit(&format!("passkey-login-ip:{}", meta.network()), 30, 900).await?;
     let mut e = Errors::default();
     let device_key = req.device.check(&mut e);
     let credential_id = decode_field(&mut e, "credential_id", &req.credential_id);

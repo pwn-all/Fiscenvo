@@ -3653,26 +3653,41 @@ fn settlement_request(input: &Value, employee: Uuid) -> AppResult<settlement::Se
     })
 }
 
-/// What the confirmation card says of a settlement the assistant prepared.
-pub(crate) fn describe_settlement(input: &Value) -> String {
-    let r = match settlement_request(input, Uuid::nil()) {
-        Ok(r) => r,
-        Err(_) => return "Final settlement: check the values given".into(),
-    };
-    let who: String = input["employee"].as_str().unwrap_or_default().chars().take(80).collect();
-    let mut out = format!("Final settlement: {who}, last day {}, {}", r.last_day, r.reason.replace('_', " "));
+/// The employee a tool names, by id or part of the name, when it is only one.
+fn one_employee<'a>(employees: &'a [Employee], who: &str) -> AppResult<&'a Employee> {
+    let who = who.trim().to_lowercase();
+    let mut found = employees.iter().filter(|e| e.id.to_string() == who || e.data.name.to_lowercase().contains(&who));
+    match (found.next(), found.next()) {
+        (Some(e), None) => Ok(e),
+        _ => Err(AppError::field("employee", if who.is_empty() { "required" } else { "ambiguous_or_unknown" })),
+    }
+}
+
+/// The card of `approve_payroll_run`.
+pub(crate) async fn describe_approval(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<String> {
+    let run = find_run_by_month(st, ctx, input["month"].as_str().unwrap_or_default()).await?;
+    let net = totals(&run.data.lines).2;
+    Ok(format!("Approve payroll run: {}, {} employees, net AED {net}", month_key(run.month), run.data.lines.len()))
+}
+
+/// The card of a settlement the assistant prepared; the employee it names is written into the input.
+pub(crate) async fn describe_settlement(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
+    let employees = load_employees(st, ctx).await?;
+    let e = one_employee(&employees, input["employee"].as_str().unwrap_or_default())?;
+    input["employee"] = json!(e.id);
+    let r = settlement_request(input, e.id)?;
+    let mut out = format!("Final settlement: {}, last day {}, {}", e.data.name, r.last_day, r.reason.replace('_', " "));
     if r.notice_days > 0 {
         let by = if r.notice_by_worker { "deducted" } else { "paid" };
         out += &format!(", {} days' notice {by}", r.notice_days);
     }
-    if let Some(days) = r.leave_days {
-        out += &format!(", {days} leave days");
-    }
+    out +=
+        &r.leave_days.map_or(", leave days from the attendance balance".into(), |days| format!(", {days} leave days"));
     if !r.ticket.is_zero() {
         out += &format!(", ticket AED {}", r.ticket);
     }
     out += &format!(", {} salary days", r.salary_days);
-    out + if r.without_timesheets { ", approved timesheets left out" } else { ", approved timesheets included" }
+    Ok(out + if r.without_timesheets { ", approved timesheets left out" } else { ", approved timesheets included" })
 }
 
 async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> AppResult<ToolOutput> {
@@ -3711,16 +3726,8 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             Ok((run.to_json(), card(format!("Payroll {} approved", month_key(run.month)))))
         }
         "get_final_settlement" | "create_final_settlement" => {
-            let who = s("employee").unwrap_or_default().to_lowercase();
             let employees = load_employees(st, ctx).await?;
-            let mut found =
-                employees.iter().filter(|e| e.id.to_string() == who || e.data.name.to_lowercase().contains(&who));
-            let (Some(e), None) = (found.next(), found.next()) else {
-                return Err(AppError::field(
-                    "employee",
-                    if who.is_empty() { "required" } else { "ambiguous_or_unknown" },
-                ));
-            };
+            let e = one_employee(&employees, &s("employee").unwrap_or_default())?;
             if name == "get_final_settlement" {
                 let runs = load_runs(st, ctx).await?;
                 let run = runs.iter().find(|r| r.data.settlement.as_ref().is_some_and(|x| x.employee_id == e.id));

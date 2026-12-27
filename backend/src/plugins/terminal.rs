@@ -131,7 +131,7 @@ fn money_args(i: &Install, amount: Decimal, currency: &str, reference: &str) -> 
 /// Runs a terminal export and checks its answer. Actions (not polling) are audited: ids and status only.
 async fn run(st: &AppState, ctx: &CompanyCtx, i: &Install, export: &str, input: Value) -> AppResult<TerminalTx> {
     let action = export != "terminal_status";
-    let trigger = if action { Trigger::Member { confirmed: false } } else { Trigger::View };
+    let trigger = if action { Trigger::Member } else { Trigger::View };
     let out = runtime::call(st, ctx, i, export, &input, trigger, None).await.and_then(|o| match o.confirm {
         Some(_) => Err(failed("The terminal plugin tried to change the books")),
         None => tx(&o.value).ok_or_else(|| failed("The terminal plugin returned no valid answer")),

@@ -682,6 +682,11 @@
 		color: var(--warn);
 		flex: none;
 	}
+	/* Everything a confirmation does is readable: a long address or text wraps, never runs out of the card. */
+	.action.confirm > .grow {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.action.confirm.done {
 		background: none;
 		border-color: var(--border);

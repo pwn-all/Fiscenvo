@@ -6,9 +6,11 @@
 mod common;
 
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use common::{Browser, fake_ai, fake_smtp, test_config, verify_email, wait_mail};
 use fiscenvo::filings::{self, Settings};
 use fiscenvo::{AppState, app};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use time::Duration;
@@ -878,4 +880,45 @@ async fn a_new_integrator_address_drops_the_saved_key() {
     assert_eq!(b.ok("PUT", &provider, Some(moved)).await["has_api_key"], false);
     b.ok("POST", &format!("{path}/submit"), None).await;
     assert_eq!(*seen.lock().unwrap(), vec![None], "no bearer token sent to the new host");
+}
+
+/// The integrator's address is any admin's choice: an answer longer than 1 MiB is refused without being read to its
+/// end, and of a shorter one only the known status and short texts are kept.
+#[tokio::test]
+async fn an_integrators_long_answer_is_refused_and_a_wordy_one_cut() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let Some((mut b, base, path, _, _)) = approved_return_with_bridge().await else { return };
+    let (flood, sent) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+    let (on, count) = (flood.clone(), sent.clone());
+    let router = axum::Router::new().route(
+        "/returns",
+        axum::routing::post(move || async move {
+            if !on.load(Ordering::SeqCst) {
+                let body = json!({ "status": "x".repeat(5000), "id": "i".repeat(5000), "message": "m".repeat(5000) });
+                return axum::Json(body).into_response();
+            }
+            // 64 MiB of one text, as fast as it is taken.
+            let chunk = axum::body::Bytes::from(vec![b'a'; 1 << 20]);
+            let parts = futures_util::stream::iter(0..64).map(move |i| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let start = axum::body::Bytes::from_static(br#"{"status":"submitted","message":""#);
+                Ok::<_, std::io::Error>(if i == 0 { start } else { chunk.clone() })
+            });
+            axum::body::Body::from_stream(parts).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    b.ok("PUT", &format!("{base}/filing-provider"), Some(json!({ "provider": "http", "endpoint_url": endpoint })))
+        .await;
+    let (status, err) = b.call("POST", &format!("{path}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("integrator_error")), "{err}");
+    assert!(sent.load(Ordering::SeqCst) < 64, "not read to its end");
+    assert_eq!(b.ok("GET", &path, None).await["status"], "approved");
+    flood.store(false, Ordering::SeqCst);
+    let out = b.ok("POST", &format!("{path}/submit"), None).await;
+    assert_eq!(out["status"], "submitted", "an unknown status is only a receipt");
+    assert_eq!(out["filing"]["message"].as_str().map(str::len), Some(500));
+    assert_eq!(out["filing"]["reference"].as_str().map(str::len), Some(100));
 }

@@ -6,7 +6,8 @@
 //! - **Signed.** `Fiscenvo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`. The
 //!   secret is shown once and stored encrypted under the operator's `WEBHOOK_KEY` (HKDF per endpoint),
 //!   so the background worker can sign without a company key; a leaked `WEBHOOK_KEY` only lets someone
-//!   forge deliveries to these endpoints.
+//!   forge deliveries to these endpoints. The endpoint's address is encrypted the same way: those of Zapier,
+//!   Make and Slack are the receiving flow's only credential.
 //! - **Outbox.** Each event and endpoint is a row claimed with `FOR UPDATE SKIP LOCKED` and a lease:
 //!   every instance can deliver, each row at least once, and a crash only delays it. Failures retry with
 //!   exponential backoff for about three days; an endpoint failing again and again is paused and the
@@ -119,6 +120,39 @@ fn secret_key(key: &Secret32, endpoint: Uuid) -> Secret32 {
 
 fn aad(endpoint: Uuid) -> Vec<u8> {
     format!("webhook:{endpoint}").into_bytes()
+}
+
+fn seal_url(key: &Secret32, endpoint: Uuid, url: &str) -> Vec<u8> {
+    crypto::encrypt(&secret_key(key, endpoint), format!("webhook-url:{endpoint}").as_bytes(), url.trim().as_bytes())
+}
+
+/// The address in a row's `id`, `url` (saved before addresses were encrypted) and `url_enc`; `None` when WEBHOOK_KEY is
+/// not the one it was saved under.
+fn open_url(key: Option<&Secret32>, r: &sqlx::postgres::PgRow) -> Option<String> {
+    let id: Uuid = r.get("id");
+    match r.get::<Option<Vec<u8>>, _>("url_enc") {
+        None => r.get("url"),
+        Some(enc) => {
+            let url = crypto::decrypt(&secret_key(key?, id), format!("webhook-url:{id}").as_bytes(), &enc).ok()?;
+            Some(String::from_utf8_lossy(&url).into_owned())
+        }
+    }
+}
+
+/// Encrypts the addresses saved before they were.
+pub async fn seal_urls(st: &AppState) -> AppResult<()> {
+    let Some(key) = &st.cfg.webhooks.key else { return Ok(()) };
+    let plain: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, url FROM webhook_endpoints WHERE url IS NOT NULL").fetch_all(&st.db).await?;
+    for (id, url) in plain {
+        sqlx::query("UPDATE webhook_endpoints SET url_enc = $2, url = NULL WHERE id = $1 AND url = $3")
+            .bind(id)
+            .bind(seal_url(key, id, &url))
+            .bind(url)
+            .execute(&st.db)
+            .await?;
+    }
+    Ok(())
 }
 
 /// `t=<ts>,v1=<hex>` for a body sent at `ts`.
@@ -253,10 +287,12 @@ async fn deliver_one(
     event: Uuid,
     attempts: i32,
 ) -> AppResult<()> {
-    let e = sqlx::query("SELECT company_id, url, wrapped_secret, token_id FROM webhook_endpoints WHERE id = $1")
-        .bind(endpoint)
-        .fetch_one(&st.db)
-        .await?;
+    let e = sqlx::query(
+        "SELECT id, company_id, url, url_enc, wrapped_secret, token_id FROM webhook_endpoints WHERE id = $1",
+    )
+    .bind(endpoint)
+    .fetch_one(&st.db)
+    .await?;
     let ev = sqlx::query("SELECT type, data::text AS data, created_at FROM webhook_events WHERE id = $1")
         .bind(event)
         .fetch_one(&st.db)
@@ -272,7 +308,8 @@ async fn deliver_one(
         .map_err(|_| AppError::internal("webhook secret does not open: WEBHOOK_KEY changed?"))?;
     let secret = String::from_utf8_lossy(&secret).to_string();
     let started = Instant::now();
-    let url: String = e.get("url");
+    let url = open_url(Some(key), &e)
+        .ok_or_else(|| AppError::internal("webhook address does not open: WEBHOOK_KEY changed?"))?;
     let outcome: Result<u16, String> = match check_url(st, &url).await {
         Err(code) => Err(code.to_string()),
         Ok(url) => {
@@ -327,12 +364,16 @@ async fn deliver_one(
                 // to its deliveries), so two of these or an API delete cannot deadlock. A worker that took the
                 // delivery over meanwhile wins.
                 let mut tx = st.db.begin().await?;
-                let target: Option<i32> =
-                    sqlx::query_scalar("SELECT 1 FROM webhook_endpoints WHERE id = $1 AND url = $2 FOR UPDATE")
-                        .bind(endpoint)
-                        .bind(&url)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                // Encrypted anew at every change, so the same bytes are the same address.
+                let same = "id = $1 AND url IS NOT DISTINCT FROM $2 AND url_enc IS NOT DISTINCT FROM $3";
+                let target: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT 1 FROM webhook_endpoints WHERE {same} FOR UPDATE"
+                )))
+                .bind(endpoint)
+                .bind(e.get::<Option<String>, _>("url"))
+                .bind(e.get::<Option<Vec<u8>>, _>("url_enc"))
+                .fetch_optional(&mut *tx)
+                .await?;
                 let current: Option<i32> =
                     match target {
                         Some(_) => sqlx::query_scalar(
@@ -344,9 +385,9 @@ async fn deliver_one(
                         None => None,
                     };
                 let deleted = if current == Some(attempts) {
-                    sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1 AND url = $2")
+                    // Still the row locked above.
+                    sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1")
                         .bind(endpoint)
-                        .bind(&url)
                         .execute(&mut *tx)
                         .await?
                         .rows_affected()
@@ -405,6 +446,9 @@ pub async fn worker(st: AppState) {
             tracing::warn!("webhook delivery failed: {e:?}");
         }
         if round % 1200 == 0 {
+            if let Err(e) = seal_urls(&st).await {
+                tracing::warn!("webhook addresses not encrypted: {e:?}");
+            }
             let _ = sqlx::query("DELETE FROM webhook_events WHERE created_at < now() - interval '30 days'")
                 .execute(&st.db)
                 .await;
@@ -454,9 +498,9 @@ fn admin_session(ctx: &CompanyCtx) -> AppResult<()> {
     ctx.require(Role::Admin)
 }
 
-fn endpoint_json(r: &sqlx::postgres::PgRow) -> Value {
+fn endpoint_json(st: &AppState, r: &sqlx::postgres::PgRow) -> Value {
     json!({
-        "id": r.get::<Uuid, _>("id"), "url": r.get::<String, _>("url"), "description": r.get::<String, _>("description"),
+        "id": r.get::<Uuid, _>("id"), "url": open_url(st.cfg.webhooks.key.as_ref(), r).unwrap_or_default(), "description": r.get::<String, _>("description"),
         "events": r.get::<Vec<String>, _>("events"), "active": r.get::<bool, _>("active"),
         "paused_reason": r.get::<Option<String>, _>("paused_reason"), "failures": r.get::<i32, _>("failures"),
         "created_at": rfc3339(r.get("created_at")),
@@ -466,7 +510,7 @@ fn endpoint_json(r: &sqlx::postgres::PgRow) -> Value {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     admin_session(&ctx)?;
     let rows = sqlx::query(
-        "SELECT id, url, description, events, active, paused_reason, failures, created_at FROM webhook_endpoints \
+        "SELECT id, url, url_enc, description, events, active, paused_reason, failures, created_at FROM webhook_endpoints \
          WHERE company_id = $1 ORDER BY created_at",
     )
     .bind(ctx.id)
@@ -475,7 +519,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Val
     Ok(Json(json!({
         "enabled": st.cfg.webhooks.key.is_some(),
         "events": EVENTS,
-        "endpoints": rows.iter().map(endpoint_json).collect::<Vec<_>>(),
+        "endpoints": rows.iter().map(|r| endpoint_json(&st, r)).collect::<Vec<_>>(),
     })))
 }
 
@@ -515,7 +559,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<E
     validate(&st, &req, true).await?;
     let (row, secret) = insert_endpoint(&st, &ctx, &key, req, None).await?;
     // The secret is shown once.
-    Ok((StatusCode::CREATED, Json(json!({ "endpoint": endpoint_json(&row), "secret": secret }))).into_response())
+    Ok((StatusCode::CREATED, Json(json!({ "endpoint": endpoint_json(&st, &row), "secret": secret }))).into_response())
 }
 
 fn enabled_key(st: &AppState) -> AppResult<Secret32> {
@@ -547,13 +591,13 @@ async fn insert_endpoint(
     events.sort();
     events.dedup();
     let row = sqlx::query(
-        "INSERT INTO webhook_endpoints (id, company_id, url, description, events, wrapped_secret, created_by, token_id) \
+        "INSERT INTO webhook_endpoints (id, company_id, url_enc, description, events, wrapped_secret, created_by, token_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         RETURNING id, url, description, events, active, paused_reason, failures, created_at",
+         RETURNING id, url, url_enc, description, events, active, paused_reason, failures, created_at",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(req.url.unwrap_or_default().trim())
+    .bind(seal_url(key, id, &req.url.unwrap_or_default()))
     .bind(req.description.unwrap_or_default().trim())
     .bind(&events)
     .bind(crypto::encrypt(&secret_key(key, id), &aad(id), secret.as_bytes()))
@@ -578,18 +622,22 @@ async fn update(
         ev.sort();
         ev.dedup();
     }
+    let url = match &req.url {
+        Some(url) => Some(seal_url(&enabled_key(&st)?, id, url)),
+        None => None,
+    };
     // Resuming clears the failure count and the pause reason.
     let row = sqlx::query(
-        "UPDATE webhook_endpoints SET url = COALESCE($3, url), description = COALESCE($4, description), \
+        "UPDATE webhook_endpoints SET url_enc = COALESCE($3, url_enc), url = CASE WHEN $3 IS NULL THEN url END, description = COALESCE($4, description), \
                 events = COALESCE($5, events), active = COALESCE($6, active), \
                 failures = CASE WHEN $6 THEN 0 ELSE failures END, \
                 paused_reason = CASE WHEN $6 IS NULL THEN paused_reason WHEN $6 THEN NULL ELSE 'paused' END \
          WHERE id = $1 AND company_id = $2 \
-         RETURNING id, url, description, events, active, paused_reason, failures, created_at",
+         RETURNING id, url, url_enc, description, events, active, paused_reason, failures, created_at",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(req.url.as_deref().map(str::trim))
+    .bind(url)
     .bind(req.description.as_deref().map(str::trim))
     .bind(events)
     .bind(req.active)
@@ -602,7 +650,7 @@ async fn update(
         None => "webhook.updated",
     };
     ctx.audit(&st.db, action, json!({ "endpoint_id": id })).await;
-    Ok(Json(endpoint_json(&row)))
+    Ok(Json(endpoint_json(&st, &row)))
 }
 
 async fn remove(
@@ -770,7 +818,7 @@ async fn subscribe(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
     let (row, secret) = insert_endpoint(&st, &ctx, &key, req, token.map(|t| t.id)).await.map_err(renamed)?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "id": row.get::<Uuid, _>("id"), "target_url": row.get::<String, _>("url"),
+        Json(json!({ "id": row.get::<Uuid, _>("id"), "target_url": open_url(Some(&key), &row),
                      "event": row.get::<Vec<String>, _>("events")[0], "secret": secret })),
     )
         .into_response())

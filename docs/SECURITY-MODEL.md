@@ -22,7 +22,9 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   observe data of users who log in during that time.
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
   draft/issued status, membership roles, expense dates, expense claim numbers, statuses and claimants, document file types and sizes, trash timestamps,
-  the tax calendar (VAT period length, period start, financial year end), filing statuses, the date the
+  the tax calendar (VAT period length, period start, financial year end), filing statuses, the kinds and dates of
+  the FTA account's entries with the day each return was settled and the last day a credit can be claimed (never an
+  amount or an FTA reference), the labels and events of webhooks, the date the
   books are closed up to (the period lock is checked before a company key is at hand), and the next
   send day and delivery history (status, period, recipient count) of management packs, and the
   first-setup checklist (which setup steps were marked done or skipped). Reminders
@@ -418,8 +420,9 @@ data or keys.
 
 ## Other controls
 
-- **Brute force:** per-IP and per-account rate limits on login, registration, recovery, TOTP, emailed
-  codes and password confirmation. Argon2id runs on a bounded blocking pool. Unknown emails still cost one KDF
+- **Brute force:** per-address and per-account rate limits on login, registration, recovery, TOTP, emailed
+  codes and password confirmation. Every limit per address counts an IPv6 network of 64 bits, what one home or server
+  line has, as one address; the audit log and the session binding keep the full address. Argon2id runs on a bounded blocking pool. Unknown emails still cost one KDF
   run, so timing does not reveal which accounts exist.
 - **Re-authentication** (password) for TOTP changes and for issuing a new recovery key.
 - **Input validation at the trust boundary:** every write is validated server-side, including TRN, TIN,
@@ -439,8 +442,8 @@ data or keys.
   the hosting's service, so it is set by the operator, not in a company's Settings: a company admin could otherwise
   point the server at internal hosts. The active-content check of PDFs stays on either way.
 - **Resource limits on what others send.** An MCP request carries at most 20 JSON-RPC messages. A
-  response from an endpoint an admin configured is read up to a cap (an e-invoicing provider 1 MiB, the
-  bank bridge 16 MiB); one IMAP command of the outreach mailbox collects at most 8 MiB, and UIDs above
+  response from an endpoint an admin configured is read up to a cap (an e-invoicing provider or a filing integrator
+  1 MiB, the bank bridge 16 MiB); one IMAP command of the outreach mailbox collects at most 8 MiB, and UIDs above
   32 bits are ignored. An API token is refused (`403 token_not_allowed`) on any path with a `%` escape, as
   its scope rules read the raw path while the routes see it decoded. Plugin modules: see [Plugins](#plugins).
 - **Concurrent account changes:** changing the password, enabling TOTP and adding a passkey write only over
@@ -449,8 +452,16 @@ data or keys.
   recovery re-opens each company key under the company lock, and removing a member locks the company first,
   so a token the member is creating meanwhile never receives the rotated key.
 - **SSRF:** admin-configured e-invoicing endpoints must be public `https` URLs. The outgoing client
-  resolves DNS through a filter that drops private, loopback, link-local, CGNAT and multicast
-  addresses, so DNS rebinding cannot reach internal services. Redirects are disabled.
+  resolves DNS through a filter that drops private, loopback, link-local, CGNAT, multicast and other special
+  addresses (IETF protocol assignments 192.0.0.0/24, benchmark networks 198.18.0.0/15, 6to4), so DNS rebinding cannot
+  reach internal services. Redirects are disabled.
+- **Letters through the operator's server** cannot be used for bulk mail: a company sends at most 200 invitations a
+  day, one mailbox gets at most 10 invitation letters a day from all companies together (above that the invitation is
+  made and its link shown, without a letter), and letters to customers and applicants stop at 200 an hour per company,
+  to suppliers at 200 an hour. The server log names a letter that failed by its place in the code and the kind of failure,
+  never the recipient or the mail server's text.
+- **Spreadsheets:** a text that a spreadsheet would run as a formula gets a leading `'` in every CSV, made by the server
+  or in the browser.
 - **HTTP headers:** a strict CSP (the SPA bootstrap script is allowed by SHA-256 hash, computed at
   start-up), `frame-ancestors 'none'`, HSTS, `nosniff`, `Referrer-Policy: no-referrer`, COOP/CORP,
   a restrictive `Permissions-Policy`, and `Cache-Control: no-store` on every API response.
@@ -563,7 +574,7 @@ the only exceptions to goal 2.
   one at a time across instances; one interrupted by a restart is not run again (its actions may be
   done), the chat is told instead. Each link is rate-limited, before any voice note is downloaded.
 - **Critical actions** always wait for a Confirm button pressed in the same chat, whatever the company's
-  autonomy setting. Every message re-checks the membership, role and both switches.
+  autonomy setting. One whose card is longer than a chat shows (1,000 characters) is confirmed in the app only. Every message re-checks the membership, role and both switches.
 - Messages to bots pass through Telegram's or Meta's servers without end-to-end encryption, and with
   `DATA_RESIDENCY=ae` the bots are blocked unless their hosts are explicitly allowed.
 
@@ -607,14 +618,18 @@ in by the host, not trusted:
   instantiates a module before it starts the clock and the memory limit, so instructions are metered too
   (10^8 for start-up code, 5×10^10 a call), and a module that could run or allocate in that gap is refused
   before it loads: a start function or `_initialize` export, garbage-collected types, more than one memory
-  or one above 32 MiB, tables without a maximum or above 100,000 elements ([PLUGINS.md](PLUGINS.md)).
+  or one above 32 MiB, tables without a maximum or above 100,000 elements ([PLUGINS.md](PLUGINS.md)). One company
+  cannot take the processor from the others: at most four calls of its plugins run at a time on a server, a widget has
+  two seconds and all widgets together a quarter of the cores, and modules are compiled one at a time, at most 120 an
+  hour per company, with a limit on the size and number of their functions.
 - **Host functions re-check every call:** the grant as it is now (switched off, revoked or killed takes
   effect at the next call), the permission of the function, and for a member's button that member's role
   (the effective right is the intersection; a cashier's till call reads no payments or files). Reads and
   writes go through the app's own functions, so
-  validation, roles and audit apply as for a person. Critical changes from a button need the member's
-  confirmation each time (`409 confirmation_required` with a summary), from background work they are
-  audited as `plugin.critical`.
+  validation, roles and audit apply as for a person. Each critical change from a button needs the member's
+  confirmation of that one: the host stops at it (`409 confirmation_required`) with a summary it writes itself
+  from the records, a confirmation lets through exactly the change shown, once, on the version shown, and the next one
+  stops the run again. From background work they are audited as `plugin.critical`.
 - **Internet:** https on port 443 to an exact granted host only (no wildcards, IP addresses or local
   names in manifests), data residency checked, private, loopback and metadata addresses refused when
   dialling, redirects never followed, 20 requests per call, 1 MiB out, 2 MiB in, 15 seconds each. Each
@@ -732,7 +747,11 @@ in by the host, not trusted:
   - Prompt injection: text inside customer names or receipts could try to steer the model. The blast
     radius is what the member's own role and areas allow through the tools offered. With *Prepare only* and
     *Ask before critical actions* that is the write tools (customers, drafts, expenses, recorded payments, payment
-    links): a critical action does nothing until the member confirms its card. With **Act without
+    links): a critical action does nothing until the member confirms its card. The app writes the card from the input
+    that will run, never from the model's words: the document with its amount and customer, every e-mail address (the
+    one on file too, when none was given), the whole text of the letter, the person or supplier, the month, and that a
+    paused schedule starts again with what it will send unattended. Those records, addresses and versions are what
+    runs. A tool without a card cannot be confirmed. Results of the tools reach the model marked as data. With **Act without
     asking** nobody confirms: such a text could make the assistant issue or submit an invoice, delete records or
     approve a return in that member's name. Every action appears as a card in the chat and in the audit trail.
 - **Online payments (Stripe)**: the company's Stripe key is stored encrypted with the company key. A
@@ -892,7 +911,7 @@ None of these gives the server a way to read company data on its own:
   public links (a share, a signature request, a document request) follow the portal's design, and what
   arrives through them is encrypted by the visitor's browser with the link key: an uploaded file and a
   signer's typed name stay unreadable to the server until a member's request turns them into files. A
-  share can add a password (an Argon2id verifier, rate limited per address and link). An acceptance records
+  share can add a password (an Argon2id verifier; 10 tries an hour per address and link, 200 a day per link). An acceptance records
   the IP address and browser in plaintext, as the audit log does, until that member visit seals them into
   the signed copy's evidence. Signatures are simple electronic signatures, never presented as reliable or
   qualified ones.

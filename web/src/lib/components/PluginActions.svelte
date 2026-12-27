@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Plugin buttons for a page (an invoice, a customer, the dashboard…): one button, or a "Plugins" menu when there
-	// are several. Critical actions come back with 409 confirmation_required and run again once confirmed. What a
-	// plugin returns is shown as data under its name, never followed as instructions (docs/PLUGINS.md).
+	// are several. Critical actions and steps come back with 409 confirmation_required, one at a time: confirmed, the
+	// action runs on to the next. What a plugin returns is shown as data under its name, never followed as
+	// instructions (docs/PLUGINS.md).
 	import { untrack } from 'svelte';
 	import { ApiError, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -29,21 +30,26 @@
 
 	const label = (a: PluginAction) => loc(a.label, i18n.locale);
 
-	async function run(a: PluginAction, confirm = false) {
+	async function run(a: PluginAction, confirmed?: { confirmation?: string }) {
 		menu?.hidePopover();
 		busy = true;
 		try {
-			const r = await post<ActionResult>(`/api/companies/${cid}/plugins/${a.install}/actions/${a.action}`, { record_id: recordId, confirm: confirm || undefined });
+			const r = await post<ActionResult>(`/api/companies/${cid}/plugins/${a.install}/actions/${a.action}`, { record_id: recordId, confirm: confirmed ? true : undefined, confirmation: confirmed?.confirmation });
 			const link = r.link && isHttpsUrl(r.link) ? r.link : undefined;
 			ondone?.();
 			if (link || r.table?.columns.length) result = { title: label(a), name: a.name, r: { ...r, link } };
 			else toast(r.message ? `${a.name}: ${r.message}` : t('plg.done', { label: label(a) }));
 		} catch (e) {
-			if (!confirm && e instanceof ApiError && e.error === 'confirmation_required') {
+			if (e instanceof ApiError && e.error === 'confirmation_required') {
 				busy = false;
 				const summary = typeof e.data.summary === 'string' ? e.data.summary : '';
-				if (await ask({ title: t('plg.confirm_title', { label: label(a) }), body: summary, confirm: t('plg.confirm_run') })) await run(a, true);
-			} else toastError(e);
+				const confirmation = typeof e.data.confirmation === 'string' ? e.data.confirmation : undefined;
+				if (await ask({ title: t('plg.confirm_title', { label: label(a) }), body: summary, confirm: t('plg.confirm_run') })) await run(a, { confirmation });
+				else if (confirmed) ondone?.(); // the steps confirmed before stay done
+			} else {
+				toastError(e);
+				if (confirmed) ondone?.();
+			}
 		} finally {
 			busy = false;
 		}

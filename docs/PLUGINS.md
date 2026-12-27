@@ -209,11 +209,16 @@ template grants one named site) or private network access, and acting as a membe
   `payment_status` reports is recorded by Fiscenvo itself, after its checks. So does a customer's click on
   an on-demand provider's pay link (`payment_create`), which runs on the plugin's background grant.
 - **Critical actions** (`sales.issue`, `payments.record`, `payments.refund`, `tax.file`, bulk email) from a
-  button ask the member to confirm each time; from background work they need the critical permission and are
-  logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs; any
-  other action that reaches a critical change without the member's confirmation stops there (the module is
-  stopped at once: nothing after that step runs) with `409 confirmation_required` and a summary of the
-  change, and the app asks and runs it again. Reading
+  button ask the member to confirm each one; from background work they need the critical permission and are
+  logged as such (`plugin.critical`). An action the manifest marks `critical` asks before it runs. Any action that
+  reaches a critical change the member did not confirm stops there (the module is
+  stopped at once: nothing after that step runs) with `409 confirmation_required`, a summary the host writes from
+  the records (document, amount, customer, date) and a sealed `confirmation`. The app asks, and sends that back: the
+  action runs again from its start, `write` and `notify` calls it made before answer as they did without being made
+  again, the confirmed change is made if it is still exactly what was shown (a draft edited since is shown again), and
+  the next critical change stops the run with its own summary. So a button that issues ten invoices asks ten times. A
+  confirmation works once, for 15 minutes, for the same member, action, record and plugin version (`409
+  confirmation_expired`). `http` requests and storage are not replayed: let them bear repeating. Reading
   (even payroll, a critical permission) never needs a confirmation. A plugin tool called by the AI
   assistant cannot make critical changes at all.
 - **Internet** requests go through the host: HTTPS on port 443 only, the exact host must be granted (for a
@@ -225,12 +230,18 @@ template grants one named site) or private network access, and acting as a membe
   and shown under the plugin's name.
 - **Limits** per call: 32 MiB of memory, 20 seconds (host calls included: none starts after them, and
   `http` and `ai` end at them, so a background job's 2-minute lease outlives every call), 1 MiB of output; a fresh
-  sandbox (Extism on Wasmtime, no WASI: no files, clock, environment or sockets) per call and company.
+  sandbox (Extism on Wasmtime, no WASI: no files, clock, environment or sockets) per call and company. At most four calls
+  of one company's plugins run at a time on a server; the others wait their turn up to 20 seconds (`409 plugin_busy`).
+  A **widget** has 2 seconds and 10^10 instructions, one at a time per plugin, and all widgets of the server share a
+  quarter of its cores; one that fails or finds the plugin busy shows nothing on that load, nor do the plugin's others,
+  and after three that ran out of time, none ten minutes after the last, the plugin's widgets rest for ten minutes.
   Start-up code may run 10^8 WebAssembly instructions and a call 5×10^10 (a backstop: the 20 seconds end it
   first). A module is refused before it loads ("The plugin module does not load") when it has a start
   function, exports `_initialize`, declares types other than functions (garbage-collected structs or
-  arrays), more than one memory or one above 32 MiB, or tables without a maximum or above 100,000
-  elements in all: such code would run or allocate before these limits apply. A plugin built with the SDK
+  arrays), more than one memory or one above 32 MiB, tables without a maximum or above 100,000
+  elements in all, a function above 256 KiB or more than 50,000 functions: such code would run, allocate or take the
+  compiler long before these limits apply. Modules are compiled one at a time, and at most 120 times an hour for one
+  company. A plugin built with the SDK
   for `wasm32-unknown-unknown` has none of them.
   The plugin's own storage holds 256 KiB.
 - **Background work** needs `PLUGIN_KEY` on the server: the company key is sealed for the plugin when an
@@ -502,8 +513,8 @@ this JSON).
 | POST | `/api/companies/:cid/plugins/:id/kill` | admin | stops background work: revokes the background permissions, drops queued work and webhook addresses, deletes the grant, rotates the key → `Install` |
 | DELETE | `/api/companies/:cid/plugins/:id` | admin | `204` |
 | GET | `/api/companies/:cid/plugins/actions?context=invoice` | accountant | `[{ install, plugin, name, action, context, label, critical }]` for that context (`invoice`, `customer`, `expense`, `bank_line`, `filing`, `dashboard`), from runnable plugins granted `ui.extend` |
-| POST | `/api/companies/:cid/plugins/:id/actions/:action` | accountant | `{ record_id?, confirm?: bool }` → `{ message?, link?, table?: { columns, rows } }`; `409 { error: "confirmation_required", message, summary }` for a critical action or change without `confirm`; `409 plugin_disabled` (off, revoked or not allowed by the policy), `409 plugin_busy` (another action or background job of this install is running: one at a time per install, until its module has stopped, even if the request that started it was cancelled; a due job waits its turn), `502 plugin_failed` |
-| GET | `/api/companies/:cid/plugins/widgets` | viewer | `[{ install, plugin, name, widget, title, data }]` (`data` as the `widget` export above, `null` when it failed) |
+| POST | `/api/companies/:cid/plugins/:id/actions/:action` | accountant | `{ record_id?, confirm?: bool, confirmation?: string }` → `{ message?, link?, table?: { columns, rows } }`; `409 { error: "confirmation_required", message, summary }` for an action the manifest marks critical without `confirm`; the same with `confirmation` for a critical change: send that string back to confirm exactly this change; `409 confirmation_expired` when it was used, is older than 15 minutes or belongs to another member, action, record or version; `409 plugin_disabled` (off, revoked or not allowed by the policy), `409 plugin_busy` (another action or background job of this install is running: one at a time per install, until its module has stopped, even if the request that started it was cancelled; a due job waits its turn), `502 plugin_failed` |
+| GET | `/api/companies/:cid/plugins/widgets` | viewer | `[{ install, plugin, name, widget, title, data }]` (`data` as the `widget` export above, `null` when it failed, ran out of its 2 seconds or found the plugin busy) |
 | GET | `/api/companies/:cid/plugins/providers?kind=payment` | accountant | `[{ install, plugin, name, currencies }]`; `kind=filing` → `[{ install, plugin, name }]` |
 | POST | `/api/plugin-hooks/:install/:name/:secret` | public | queued for the plugin's `on_webhook`; `202`; `404` for an unknown address or a plugin without background work; 256 KiB, 120 a minute |
 | GET, POST | `/api/pay/:install/:invoice/:token` | public | an on-demand provider's pay page: what is due, and a fresh session ([API.md](API.md#online-payments-stripe)) |

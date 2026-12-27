@@ -312,6 +312,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::suppliers::ROTATED,
     crate::verification::ROTATED,
     crate::disclosures::ROTATED,
+    crate::tax_account::ROTATED,
     crate::closing::ROTATED,
     crate::supplier_portal::ROTATED,
     crate::supplier_payments::ROTATED,
@@ -390,6 +391,7 @@ pub async fn paused(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<bool> {
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
     crate::sanctions::catch_up(st, ctx).await?;
+    crate::tax_account::seal_existing(st, ctx).await?;
     if paused(&st.db, ctx.id).await? {
         crate::direct_debits::index_forms(st, ctx).await?;
         return Ok(json!({ "skipped": "restored" }));
@@ -579,6 +581,18 @@ mod tests {
         assert_eq!(effective_access(tool, &json!({ "name": "Retainer" })), Access::Write);
         assert_eq!(effective_access(tool, &json!({ "auto_issue": true })), Access::Critical);
         assert_eq!(effective_access(tool, &json!({ "auto_send": "true" })), Access::Critical);
+    }
+
+    /// The card is what a person confirms: a tool that can be critical, always or by its input, has one of its own.
+    #[test]
+    fn every_critical_tool_has_a_confirmation_card() {
+        let raised = json!({ "auto_issue": true, "auto_send": true, "paused": false, "links": [{ "book_gap": "1" }] });
+        let critical: Vec<&str> =
+            tools().filter(|t| effective_access(t, &raised) == Access::Critical).map(|t| t.name).collect();
+        assert!(critical.len() > 14 && critical.contains(&"pause_recurring"), "{critical:?}");
+        for name in critical {
+            assert!(agent::Card::of(name).is_some(), "{name}: add its card to agent::Card");
+        }
     }
 
     #[test]

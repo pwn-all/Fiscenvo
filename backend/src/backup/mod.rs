@@ -1238,6 +1238,8 @@ async fn apply_rows(
     // Read the remapped receipts before committing. A supplied flag cannot
     // release their evidence and an ordinary file stays eligible for purge.
     crate::excise::index_declarations(&mut tx, ctx).await?;
+    // A backup made before the FTA account was sealed carries its amounts as they were: sealed here.
+    crate::tax_account::restored(&mut tx, ctx).await?;
     if old_excise.contains(&true) {
         // Apply the original upgrades (migrations 0521, 0097, 0230 and 0190) at restore time only to fields absent from
         // the archive. An explicit NULL is already a decision for this company.

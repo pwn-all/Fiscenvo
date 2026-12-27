@@ -20,13 +20,14 @@ pub mod terminal;
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -893,7 +894,28 @@ async fn list_actions(
 struct ActionIn {
     /// The record the button sits on: a UUID, or `<kind>/<period_start>` for a tax return.
     record_id: Option<String>,
+    /// Starts an action the manifest marks critical.
     confirm: bool,
+    /// Confirms the critical step a `confirmation_required` answer named: its `confirmation`, sent back.
+    confirmation: Option<String>,
+}
+
+/// One press of a button waiting for the member to confirm a critical step, sealed with the company key and held by the
+/// app: good once, for fifteen minutes, for the same member, plugin version, action and record.
+#[derive(Serialize, Deserialize)]
+struct Press {
+    id: Uuid,
+    until: i64,
+    user: Uuid,
+    package: String,
+    action: String,
+    record_id: Option<String>,
+    steps: runtime::Steps,
+}
+const PRESS_SECS: i64 = 900;
+
+fn press_over() -> AppError {
+    AppError::conflict("confirmation_expired", "This confirmation is no longer valid: start the action again")
 }
 
 /// One run (an action or a background job) of an install at a time: a plugin's storage has no
@@ -902,12 +924,12 @@ pub(crate) async fn run_lock(st: &AppState, install: Uuid) -> AppResult<Option<c
     crate::try_lock(&st.db, &format!("plugin-run:{install}")).await
 }
 
-fn confirmation_required(summary: String) -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({ "error": "confirmation_required", "message": "Confirm to continue", "summary": summary })),
-    )
-        .into_response()
+fn confirmation_required(summary: String, confirmation: Option<String>) -> Response {
+    let mut body = json!({ "error": "confirmation_required", "message": "Confirm to continue", "summary": summary });
+    if let Some(c) = confirmation {
+        body["confirmation"] = json!(c);
+    }
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 async fn run_action(
@@ -926,9 +948,22 @@ async fn run_action(
     if req.record_id.as_ref().is_some_and(|r| r.chars().count() > 100) {
         return Err(AppError::field("record_id", "invalid"));
     }
-    if a.critical && !req.confirm {
-        return Ok(confirmation_required(format!("{}: {}", i.manifest.name, a.label.en)));
-    }
+    let press = match &req.confirmation {
+        None if a.critical && !req.confirm => {
+            return Ok(confirmation_required(format!("{}: {}", i.manifest.name, a.label.en), None));
+        }
+        None => None,
+        Some(sealed) => {
+            let sealed = crate::crypto::b64u_decode(sealed).ok_or_else(press_over)?;
+            let p: Press = open_doc(&ctx.dek, "plugin-press", i.id, &sealed).map_err(|_| press_over())?;
+            let same =
+                p.user == ctx.auth.user_id && p.package == i.hash && p.action == a.id && p.record_id == req.record_id;
+            if !same || p.until < OffsetDateTime::now_utc().unix_timestamp() {
+                return Err(press_over());
+            }
+            Some(p)
+        }
+    };
     let input = json!({ "action": a.id, "context": a.context, "record_id": req.record_id, "role": ctx.role.as_str() });
     let lease = run_lock(&st, i.id).await?.ok_or_else(|| {
         AppError::conflict(
@@ -936,8 +971,15 @@ async fn run_action(
             "The plugin is already running (a sync or a background job): try again shortly",
         )
     })?;
-    let trigger = Trigger::Member { confirmed: req.confirm };
-    let out = runtime::call(&st, &ctx, &i, "action", &input, trigger, Some(lease)).await;
+    // Once: a repeated request must not make the confirmed change twice.
+    if let Some(p) = &press
+        && st.guard.hit(&format!("plugin-press:{}", p.id), 1, PRESS_SECS).await.is_err()
+    {
+        lease.release().await;
+        return Err(press_over());
+    }
+    let steps = Arc::new(Mutex::new(press.map(|p| p.steps).unwrap_or_default()));
+    let out = runtime::call(&st, &ctx, &i, "action", &input, Trigger::Action(steps.clone()), Some(lease)).await;
     let outcome = match &out {
         Ok(o) if o.confirm.is_some() => "confirmation_required",
         Ok(_) => "ok",
@@ -946,11 +988,21 @@ async fn run_action(
     let mut d = audit_ids(&i);
     d["action"] = json!(a.id);
     d["outcome"] = json!(outcome);
-    d["confirmed"] = json!(req.confirm);
+    d["confirmed"] = json!(req.confirm || req.confirmation.is_some());
     ctx.audit(&st.db, "plugin.action", d).await;
     let out = out?;
     if let Some(summary) = out.confirm {
-        return Ok(confirmation_required(summary));
+        let press = Press {
+            id: Uuid::new_v4(),
+            until: OffsetDateTime::now_utc().unix_timestamp() + PRESS_SECS,
+            user: ctx.auth.user_id,
+            package: i.hash,
+            action,
+            record_id: req.record_id,
+            steps: std::mem::take(&mut *steps.lock().expect("steps")),
+        };
+        let sealed = seal_doc(&ctx.dek, "plugin-press", i.id, &press);
+        return Ok(confirmation_required(summary, Some(crate::crypto::b64u(&sealed))));
     }
     Ok(Json(runtime::action_output(&out.value)).into_response())
 }
@@ -959,15 +1011,22 @@ async fn widgets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     session(&ctx)?;
     let mut out = Vec::new();
     for i in runnable(&st, ctx.id).await?.into_iter().filter(|i| i.has("ui.extend")) {
+        let mut failed = false;
         for w in &i.manifest.widgets {
             let input = json!({ "widget": w.id });
-            let data = match runtime::call(&st, &ctx, &i, "widget", &input, Trigger::View, None).await {
-                Ok(o) if o.confirm.is_none() => runtime::widget_output(&o.value),
-                Ok(_) => Value::Null,
-                Err(e) => {
+            // One that failed or found the plugin busy speaks for the plugin's others on this load.
+            let shown = match failed {
+                true => None,
+                false => Some(runtime::call(&st, &ctx, &i, "widget", &input, Trigger::View, None).await),
+            };
+            let data = match shown {
+                Some(Ok(o)) if o.confirm.is_none() => runtime::widget_output(&o.value),
+                Some(Err(e)) => {
                     tracing::warn!("plugin {} widget {} failed: {e:?}", i.plugin_id, w.id);
+                    failed = true;
                     Value::Null
                 }
+                _ => Value::Null,
             };
             out.push(json!({ "install": i.id, "plugin": i.plugin_id, "name": i.manifest.name, "widget": w.id,
                              "title": w.title, "data": data }));
@@ -1076,7 +1135,7 @@ pub async fn payment_create(
             input["lang"] = json!(s.lang);
             Trigger::Public
         }
-        None => Trigger::Member { confirmed: false },
+        None => Trigger::Member,
     };
     let out = runtime::call(st, ctx, &i, "payment_create", &input, trigger, None).await?;
     let (reference, url) =
@@ -1154,7 +1213,7 @@ pub async fn payment_refund(
 ) -> AppResult<(String, Option<String>, Option<String>)> {
     let i = refund_provider(st, ctx, install).await?;
     // The member asked for this refund, not for other critical changes the plugin might try meanwhile.
-    let trigger = if poll { Trigger::View } else { Trigger::Member { confirmed: false } };
+    let trigger = if poll { Trigger::View } else { Trigger::Member };
     let out = runtime::call(st, ctx, &i, "payment_refund", input, trigger, None).await?;
     let v = &out.value;
     let status = v["status"].as_str().filter(|s| ["refunded", "pending", "failed"].contains(s));
@@ -1174,7 +1233,7 @@ pub async fn filing_provider(st: &AppState, ctx: &CompanyCtx, install: &str) -> 
 pub async fn filing_submit(st: &AppState, ctx: &CompanyCtx, install: &str, body: &Value) -> AppResult<Value> {
     let i = provider(st, ctx, install, "tax.file").await?;
     // The admin confirmed the submission, not other critical changes the plugin might try meanwhile.
-    let out = runtime::call(st, ctx, &i, "filing_submit", body, Trigger::Member { confirmed: false }, None).await?;
+    let out = runtime::call(st, ctx, &i, "filing_submit", body, Trigger::Member, None).await?;
     filing_answer(&out.value)
 }
 
@@ -1188,8 +1247,13 @@ pub async fn filing_status(st: &AppState, ctx: &CompanyCtx, install: &str, id: &
 fn filing_answer(v: &Value) -> AppResult<Value> {
     let status = v["status"].as_str().filter(|s| ["submitted", "filed", "rejected"].contains(s));
     let status = status.ok_or_else(|| runtime_failed("The filing plugin returned no status"))?;
+    Ok(filing_texts(status, v))
+}
+
+/// What is kept of an integrator's answer (a plugin's or an HTTP bridge's): the known status and short texts.
+pub(crate) fn filing_texts(status: &str, v: &Value) -> Value {
     let s = |k: &str, max: usize| v[k].as_str().map(|x| x.chars().take(max).collect::<String>());
-    Ok(json!({ "status": status, "id": s("id", 100), "reference": s("reference", 60), "message": s("message", 500) }))
+    json!({ "status": status, "id": s("id", 100), "reference": s("reference", 60), "message": s("message", 500) })
 }
 
 /// A tool a plugin offers the in-app assistant.
@@ -1227,16 +1291,8 @@ pub async fn ai_tools(st: &AppState, ctx: &CompanyCtx) -> Vec<AiTool> {
 pub async fn run_ai_tool(st: &AppState, ctx: &CompanyCtx, tool: &AiTool, input: Value) -> Value {
     let out = match load(st, ctx.id, tool.install).await {
         Ok(i) => {
-            runtime::call(
-                st,
-                ctx,
-                &i,
-                "ai_tool",
-                &json!({ "tool": tool.tool, "input": input }),
-                Trigger::Member { confirmed: false },
-                None,
-            )
-            .await
+            runtime::call(st, ctx, &i, "ai_tool", &json!({ "tool": tool.tool, "input": input }), Trigger::Member, None)
+                .await
         }
         Err(e) => Err(e),
     };

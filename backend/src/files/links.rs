@@ -1301,7 +1301,7 @@ fn private(body: Value) -> Response {
 /// The link behind a public request, once the page proved it holds the key (and gave the password, if any).
 /// Unknown ids and wrong proofs answer alike (404); revoked or expired links answer 410.
 async fn authorize(st: &AppState, meta: &ReqMeta, headers: &HeaderMap, id: Uuid) -> AppResult<sqlx::postgres::PgRow> {
-    st.guard.hit(&format!("file-link:{}", meta.ip), 300, 3600).await?;
+    st.guard.hit(&format!("file-link:{}", meta.network()), 300, 3600).await?;
     let proof = headers
         .get("x-link-proof")
         .and_then(|h| h.to_str().ok())
@@ -1327,14 +1327,18 @@ async fn authorize(st: &AppState, meta: &ReqMeta, headers: &HeaderMap, id: Uuid)
         if given.is_empty() {
             return Err(AppError::unauthorized("password_required"));
         }
-        // Per address and link: guessing is slow, and a stranger cannot lock the recipient out. The page sends
+        // Per network and link: guessing is slow, and a stranger on one network cannot lock the recipient out. The page sends
         // the password with every file it fetches, so a right one clears the count.
-        let tries = format!("file-link-pw:{}:{id}", meta.ip);
+        let tries = format!("file-link-pw:{}:{id}", meta.network());
         st.guard.hit(&tries, 10, 3600).await?;
+        // Many networks together: slow as well.
+        let all = format!("file-link-pw:{id}");
+        st.guard.hit(&all, 200, 86_400).await?;
         if given.chars().count() > 200 || !password_ok(st, &stored, given).await? {
             return Err(AppError::unauthorized("wrong_password"));
         }
         st.guard.reset(&tries).await;
+        st.guard.reset(&all).await;
     }
     Ok(r)
 }
@@ -1510,7 +1514,7 @@ async fn public_upload(
     if r.get::<String, _>("kind") != "request" {
         return Err(AppError::not_found());
     }
-    st.guard.hit(&format!("file-link-upload:{}", meta.ip), 60, 3600).await?;
+    st.guard.hit(&format!("file-link-upload:{}", meta.network()), 60, 3600).await?;
     let (nonce, data) = req.bytes(super::FILE_MAX + 1024)?;
     let mut tx = st.db.begin().await?;
     let uses: i32 = sqlx::query_scalar(

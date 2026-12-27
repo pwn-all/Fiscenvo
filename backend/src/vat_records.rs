@@ -199,17 +199,22 @@ async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored, date: Date
     .ok_or_else(not_reported)?;
     // Art. 64(1)(a): settlement (including offsets or nothing payable) by the claim date.
     let cutoff = date.min(crate::filings::today());
-    let mut entries = crate::tax_account::load(&st.db, filer).await?;
+    let settled = if filer == ctx.id {
+        let mut entries = crate::tax_account::load(&st.db, ctx).await?;
+        let assessed = |e: &crate::tax_account::Entry| {
+            e.entry == "assessed" && e.kind == "vat" && e.period_start == Some(start) && e.disclosure_id.is_none()
+        };
+        entries.iter().any(assessed).then(|| {
+            entries.retain(|e| e.on_date <= cutoff);
+            let account = crate::tax_account::compute(&entries, cutoff);
+            account.obligation("vat", start).is_some_and(|o| o.outstanding.is_zero())
+        })
+    } else {
+        // The representative's amounts are sealed with its own key: its account says when the return was settled.
+        crate::tax_account::settled_by(&st.db, filer, "vat", start, cutoff).await?
+    };
     // A return filed before the FTA account was kept has no assessment to settle: being filed is all it shows.
-    if !entries
-        .iter()
-        .any(|e| e.entry == "assessed" && e.kind == "vat" && e.period_start == Some(start) && e.disclosure_id.is_none())
-    {
-        return Ok(());
-    }
-    entries.retain(|e| e.on_date <= cutoff);
-    let account = crate::tax_account::compute(&entries, cutoff);
-    if account.obligation("vat", start).is_some_and(|o| o.outstanding.is_zero()) {
+    if settled.unwrap_or(true) {
         Ok(())
     } else {
         Err(AppError::conflict(

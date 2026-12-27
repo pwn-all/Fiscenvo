@@ -760,7 +760,11 @@ async fn actions_widgets_and_a_payment_provider() {
     let paid = |v: &Value| v["payments"].as_array().unwrap().len();
     assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await), 0);
     assert_eq!((made().await, w.fake.hits.load(Ordering::SeqCst)), ((1, 0), 0), "the module stopped at the refusal");
-    let out = w.owner.ok("POST", &format!("{base}/plugins/{id}/actions/run"), Some(json!({ "confirm": true }))).await;
+    // "Yes" to the run alone confirms no step of it: the member sends back what the answer named.
+    let run = format!("{base}/plugins/{id}/actions/run");
+    let (status, blanket) = w.owner.call("POST", &run, Some(json!({ "confirm": true }))).await;
+    assert_eq!((status, &blanket["summary"]), (StatusCode::CONFLICT, &err["summary"]), "{blanket}");
+    let out = w.owner.ok("POST", &run, Some(json!({ "confirmation": err["confirmation"] }))).await;
     assert_eq!(out["link"], "https://pay.probe.test/receipt");
     assert_eq!(
         out["table"],
@@ -769,6 +773,9 @@ async fn actions_widgets_and_a_payment_provider() {
     let after = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!((paid(&after), after["totals"]["due"].as_str()), (1, Some("950.00")));
     assert_eq!((made().await, w.fake.hits.load(Ordering::SeqCst)), ((2, 1), 1));
+
+    let (status, again) = w.owner.call("POST", &run, Some(json!({ "confirmation": err["confirmation"] }))).await;
+    assert_eq!((status, again["error"].as_str()), (StatusCode::CONFLICT, Some("confirmation_expired")), "good once");
 
     // --- Widgets: data only, under the plugin's name; showing one changes nothing -------------------
     let widgets = w.owner.ok("GET", &format!("{base}/plugins/widgets"), None).await;
@@ -854,6 +861,146 @@ async fn actions_widgets_and_a_payment_provider() {
     .await
     .unwrap();
     assert_eq!(skipped, 3, "left to the audit log for reconciliation");
+}
+
+/// A button that issues two drafts and records a payment: each step is confirmed by its own summary, on the version it
+/// showed; what was done before a confirmation is not done again, and nobody else's or an edited one passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_critical_step_is_confirmed_by_its_own_summary() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let base = w.base.clone();
+    let perms = ["sales.issue", "payments.record", "customers.write"];
+    let id = w
+        .install(
+            &probe("1.0.0", &perms),
+            PROBE,
+            &TRUSTED,
+            &["ui.extend", "sales.issue", "payments.record", "customers.write"],
+        )
+        .await;
+    let customer = w.customer().await;
+    let paid = w.invoice(&customer).await; // AED 1,050 due
+    let mut drafts = Vec::new();
+    for price in ["10", "90000"] {
+        let body = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000",
+                           "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                       "unit_price": price, "tax_category": "S" }] });
+        let d = w.owner.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+        drafts.push(d["id"].as_str().unwrap().to_string());
+    }
+    let walk_in =
+        json!({ "kind": "individual", "name": "Walk-in", "street": "SZR", "city": "Dubai", "emirate": "DXB" });
+    let write = |op: &str, input: Value| json!({ "fn": "write", "arg": { "op": op, "input": input } });
+    let payment =
+        json!({ "invoice": paid, "amount": "100", "date": "2026-12-02", "method": "30", "reference": "TT-9" });
+    w.script(
+        &id,
+        json!([
+            write("create_customer", walk_in),
+            write("issue_invoice", json!({ "invoice": drafts[0] })),
+            write("record_payment", payment),
+            write("issue_invoice", json!({ "invoice": drafts[1] })),
+        ]),
+    )
+    .await;
+    let run = format!("{base}/plugins/{id}/actions/run");
+    let mut owner = w.owner.clone();
+    let mut press = async |confirmation: &Value| {
+        let (status, v) = owner.call("POST", &run, Some(json!({ "confirmation": confirmation }))).await;
+        (status, v["summary"].as_str().unwrap_or_default().to_string(), v["confirmation"].clone(), v)
+    };
+    let status = async |w: &mut World, id: &str| -> Value {
+        w.owner.ok("GET", &format!("{}/invoices/{id}", w.base), None).await
+    };
+
+    let (code, first, c1, _) = press(&Value::Null).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(first, "Probe: Issue invoice: draft 2026-12-01 AED 10.50, Oasis Retail");
+    // The draft is edited before the member confirms: they see the new amount instead.
+    let path = format!("{base}/invoices/{}", drafts[0]);
+    let mut edit = w.owner.ok("GET", &path, None).await;
+    edit["lines"][0]["unit_price"] = json!("20");
+    w.owner.ok("PUT", &path, Some(edit)).await;
+    let (code, edited, c2, _) = press(&c1).await;
+    assert_eq!(
+        (code, edited.as_str()),
+        (StatusCode::CONFLICT, "Probe: Issue invoice: draft 2026-12-01 AED 21.00, Oasis Retail")
+    );
+    // Another member, or another action, cannot use it.
+    let mut accountant = w.member("accountant").await;
+    let (code, err) = accountant.call("POST", &run, Some(json!({ "confirmation": c2 }))).await;
+    assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("confirmation_expired")));
+    let (code, err) = w.owner.call("POST", &run.replace("/run", "/pay"), Some(json!({ "confirmation": c2 }))).await;
+    assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("confirmation_expired")));
+
+    let (code, second, c3, _) = press(&c2).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(second.starts_with("Probe: Record payment: AED 100 on 2026-12-02 for INV-"), "{second}");
+    assert!(second.ends_with(", AED 1050.00, Oasis Retail, reference TT-9"), "{second}");
+    assert_eq!(status(&mut w, &drafts[0]).await["status"], "issued");
+    assert_eq!(status(&mut w, &paid).await["payments"], json!([]), "not confirmed yet");
+    assert_eq!(status(&mut w, &drafts[1]).await["status"], "draft");
+
+    let (code, third, c4, _) = press(&c3).await;
+    assert_eq!(
+        (code, third.as_str()),
+        (StatusCode::CONFLICT, "Probe: Issue invoice: draft 2026-12-01 AED 94500.00, Oasis Retail")
+    );
+    assert_eq!(status(&mut w, &paid).await["totals"]["due"], "950.00");
+    assert_eq!(status(&mut w, &drafts[1]).await["status"], "draft", "the member never saw AED 94,500 before");
+
+    let (code, .., done) = press(&c4).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(status(&mut w, &drafts[1]).await["status"], "issued");
+    let after = status(&mut w, &paid).await;
+    assert_eq!((after["payments"].as_array().unwrap().len(), after["totals"]["due"].as_str()), (1, Some("950.00")));
+    let customers = w.owner.ok("GET", &format!("{base}/customers"), None).await;
+    let walk_ins = customers.as_array().unwrap().iter().filter(|c| c["name"] == "Walk-in").count();
+    assert_eq!(walk_ins, 1, "five runs of the button, one customer");
+}
+
+/// Widgets that never end, loaded again and again: one run of the plugin at a time, two seconds each, and none for a
+/// while after three. Other plugins of the company are not held up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_looping_widget_cannot_occupy_the_server() {
+    // (module (memory (export "memory") 1 512) (func (export "widget") (result i32) (loop (br 0)) …))
+    const LOOP: &[u8] = &[
+        0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 5, 1, 0x60, 0, 1, 0x7f, 3, 2, 1, 0, 5, 5, 1, 1, 1, 0x80, 4, 7, 0x13, 2, 6,
+        0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 2, 0, 6, 0x77, 0x69, 0x64, 0x67, 0x65, 0x74, 0, 0, 0x0a, 0x14, 1, 0x12, 1,
+        1, 0x7f, 3, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x21, 0, 0x0c, 0, 0x0b, 0x41, 0, 0x0b,
+    ];
+    let Some(mut w) = world(|_| {}).await else { return };
+    let mut burn = probe("1.0.0", &[]);
+    burn["id"] = json!("test.fiscenvo.burn");
+    burn["widgets"] =
+        json!((0..10).map(|n| json!({ "id": format!("w{n}"), "title": { "en": "W" } })).collect::<Vec<_>>());
+    w.install(&burn, LOOP, &TRUSTED, &["ui.extend"]).await;
+    let honest = w.install(&probe("1.0.0", &[]), PROBE, &TRUSTED, &["ui.extend"]).await;
+    let path = format!("{}/plugins/widgets", w.base);
+    let started = std::time::Instant::now();
+    let loads: Vec<_> = (0..8)
+        .map(|_| {
+            let (mut b, path) = (w.owner.clone(), path.clone());
+            tokio::spawn(async move { b.call("GET", &path, None).await })
+        })
+        .collect();
+    for load in loads {
+        let (status, _) = load.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+    // Eighty widgets asked for; without limits each took seven seconds of a core or more.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    for _ in 0..3 {
+        w.owner.ok("GET", &path, None).await;
+    }
+    let started = std::time::Instant::now();
+    let shown = w.owner.ok("GET", &path, None).await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500), "paused by now: {:?}", started.elapsed());
+    let data =
+        |install: &str| shown.as_array().unwrap().iter().find(|x| x["install"] == install).unwrap()["data"].clone();
+    assert_eq!(data(&honest)["value"], 42);
+    assert!(shown.as_array().unwrap().iter().filter(|x| x["install"] != honest.as_str()).all(|x| x["data"].is_null()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

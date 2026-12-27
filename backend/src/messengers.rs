@@ -1013,6 +1013,11 @@ async fn turn_limit(st: &AppState, link: &Link) -> AppResult<()> {
     st.guard.hit(&format!("messenger:{}", link.id), 30, 600).await
 }
 
+/// The longest action confirmed in a chat (WhatsApp's limit for a text with buttons, and room for its markup).
+const MAX_CARD: usize = 1000;
+const TOO_LONG: &str = "This action is too long to show here in full. Open the assistant in Fiscenvo to read and confirm it.\n\
+    هذا الإجراء أطول من أن يُعرض هنا كاملًا. افتح المساعد في Fiscenvo لقراءته وتأكيده.";
+
 /// One turn with the in-app agent, in the link's own chat (kept 90 days like any chat). Callers hold
 /// the link's lease (see `process`), so a chat is created or looked up by one turn at a time.
 async fn talk(st: &AppState, ctx: &CompanyCtx, link: &Link, text: String) -> AppResult<Vec<Out>> {
@@ -1039,7 +1044,13 @@ async fn talk(st: &AppState, ctx: &CompanyCtx, link: &Link, text: String) -> App
         out.push(Out::Text(last.text.clone()));
     }
     for p in last.pending.iter().filter(|p| p.state == "pending") {
-        out.push(Out::Confirm { action: p.id, text: p.summary.clone() });
+        // WhatsApp shows 1,024 characters beside a button: nobody confirms what they cannot read to its end.
+        if p.summary.chars().count() > MAX_CARD {
+            let start: String = p.summary.chars().take(300).collect();
+            out.push(Out::Text(format!("{start}…\n\n{TOO_LONG}")));
+        } else {
+            out.push(Out::Confirm { action: p.id, text: p.summary.clone() });
+        }
     }
     Ok(out)
 }

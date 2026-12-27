@@ -240,12 +240,13 @@ follow n8n's current releases; adjust them if your n8n differs.
   rebinding cannot point it inside your network), redirects not followed, and the
   [data residency](SECURITY-MODEL.md#data-residency) allow-list applies.
   `ALLOW_PRIVATE_WEBHOOKS=true` relaxes the first two for a tool on the same network.
-- **Secrets.** Each endpoint's signing secret is shown once. The server stores it encrypted under a key
-  derived from the operator's `WEBHOOK_KEY` and the endpoint id, so the worker can sign without a company
+- **Secrets.** Each endpoint's signing secret is shown once. The server stores it, and the endpoint's address (the
+  only credential of a Zapier, Make or Slack address), encrypted under a key derived from the operator's
+  `WEBHOOK_KEY` and the endpoint id, so the worker can sign and deliver without a company
   key. A leaked `WEBHOOK_KEY` (with the database) lets someone forge deliveries to these endpoints; it
   opens no company data. Changing `WEBHOOK_KEY` makes existing endpoints undeliverable: delete and recreate
   them.
-- **Metadata at rest.** Endpoint URLs, chosen events and the thin event data (ids, numbers, statuses) are
+- **Metadata at rest.** Endpoint descriptions, chosen events and the thin event data (ids, numbers, statuses) are
   stored in plaintext, like other metadata (see [SECURITY-MODEL.md](SECURITY-MODEL.md)). Events are
   deleted after 30 days.
 - **Who.** Owners and admins, in a browser session; API tokens and messengers cannot manage webhooks.
@@ -257,5 +258,5 @@ follow n8n's current releases; adjust them if your n8n differs.
 
 | Variable | Default | |
 | -------- | ------- | - |
-| `WEBHOOK_KEY` | – (off) | 64 hex characters (`openssl rand -hex 32`); turns webhooks on and encrypts signing secrets |
+| `WEBHOOK_KEY` | – (off) | 64 hex characters (`openssl rand -hex 32`); turns webhooks on and encrypts signing secrets and addresses |
 | `ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow http and private addresses, e.g. n8n on the same host |

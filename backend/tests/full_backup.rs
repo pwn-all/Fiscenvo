@@ -1872,7 +1872,7 @@ async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let mut b = Browser::new(&app(AppState::new(db, test_config(url))));
+    let mut b = Browser::new(&app(AppState::new(db.clone(), test_config(url))));
     b.register("Aisha", &format!("refund-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let company = vat_company(&mut b, "Falcon Trading LLC", "100123456700003", false).await;
     let entries = format!("{company}/tax-account/entries");
@@ -1892,6 +1892,37 @@ async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
     assert_eq!(acc["refunds"][0]["status"], "paid");
     assert_eq!(acc["lots"][0]["refund_by"], "2027-11-20");
     assert_eq!(acc["lots"][0]["remaining"], "250.00");
+    // A backup of before the account was sealed holds its amounts in columns of their own: sealed as it is restored.
+    let old = resign(&parts, &entry(&parts, "data/tax_account_entries/"), |bytes| {
+        let rows = String::from_utf8(bytes).unwrap();
+        let rows = rows.lines().map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            let sealed = row["data"]["json"].clone();
+            (row["amount"], row["reference"]) =
+                (json!(sealed["amount"].as_str().unwrap().parse::<f64>().unwrap()), json!("OLD-1"));
+            for column in ["data", "settled_on", "credit_until"] {
+                assert!(row.as_object_mut().unwrap().remove(column).is_some(), "{column}");
+            }
+            row.to_string() + "\n"
+        });
+        rows.collect::<String>().into_bytes()
+    });
+    let target = new_company(&mut b, "Falcon Older LLC").await;
+    assert_eq!(restore(&mut b, &target, &old, ZIP_PW, true).await["status"], "restored");
+    let acc = b.ok("GET", &format!("{target}/tax-account"), None).await;
+    assert_eq!(
+        (acc["lots"][0]["remaining"].as_str(), acc["entries"][0]["reference"].as_str()),
+        (Some("250.00"), Some("OLD-1"))
+    );
+    let (rows, plain, marked): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE amount IS NOT NULL OR reference IS NOT NULL), count(credit_until) \
+         FROM tax_account_entries WHERE company_id = $1::uuid",
+    )
+    .bind(target.rsplit('/').next().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((rows, plain, marked), (3, 0, 1));
 }
 
 /// A backup of schema 81 has no Excise cutoffs for laboratory evidence and paid duty. A filed return of drinks whose sugar

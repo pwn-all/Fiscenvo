@@ -788,7 +788,7 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
     let on = d.submitted_on.or(on).unwrap_or_else(filings::today);
     let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
     let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed);
-    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today());
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx).await?, filings::today());
     let last = last_day(d, end, difference, &account);
     let deadline = deadline(&h, d.aware_on, last, on);
     // Out of time (Tax Procedures Law Art. 46(6)) it has no route left; an approval covers the route its figures take,
@@ -1425,7 +1425,7 @@ async fn submit(
     // serialises this read with every account writer. Test the actual submission date.
     let mut last = crate::tax_account::expiry(end);
     if on > last && on >= time::macros::date!(2026 - 01 - 01) && d.data.refund_id.is_some() {
-        let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, on);
+        let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, &ctx).await?, on);
         last = last_day(&d, end, difference, &account);
     }
     check_limit(on, last)?;

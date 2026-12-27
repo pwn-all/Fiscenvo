@@ -38,6 +38,9 @@ const INTERNAL: &[&str] = &[
     "[fe80::1]",
     "[::]",
     "[64:ff9b::7f00:1]",
+    "192.0.0.1",
+    "192.88.99.1",
+    "198.18.0.1",
     "224.0.0.1",
     "255.255.255.255",
     "metadata.google.internal",
@@ -167,6 +170,17 @@ async fn ssrf_einvoicing_endpoint() {
         );
     }
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "none" }))).await;
+}
+
+/// Endpoints an admin sets can answer anything: their replies are read with `json_capped` / `body_capped`, never whole.
+#[test]
+fn admin_set_endpoints_are_read_with_a_limit() {
+    for file in ["asp.rs", "bankfeeds.rs", "filings.rs", "fx.rs", "uaepass.rs"] {
+        let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap();
+        for unbounded in [".json().await", ".text().await", ".bytes().await"] {
+            assert!(!source.contains(unbounded), "{file} reads a reply of any length ({unbounded})");
+        }
+    }
 }
 
 /// UAE PASS: only its two hosts. A plain http address on this machine (a test double) needs the development

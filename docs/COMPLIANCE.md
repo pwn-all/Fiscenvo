@@ -52,7 +52,8 @@ Design: [SECURITY-MODEL.md → Key hierarchy](SECURITY-MODEL.md#key-hierarchy).
 - **Backups:** database backups contain only ciphertext for business data. The JSON export is a
   decrypted copy for portability: only an admin can make it, after re-entering the password.
 - **Plaintext metadata** (needed to run the service): user emails and names, document numbers,
-  statuses and dates, the tax calendar, and IP addresses (kept for security logs). The operator
+  statuses and dates, the tax calendar and the dates (not the amounts) of the FTA account, and IP addresses (kept for
+  security logs). The operator
   encrypts the database volume and backups to cover it.
 - **Evidence:** `backend/tests/smtp.rs` (no plaintext in the raw column, readable after rotation),
   `backend/tests/ai_scope.rs`, `registry::rotated_columns` schema guard test.

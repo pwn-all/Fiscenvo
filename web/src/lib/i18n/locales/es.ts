@@ -12907,4 +12907,5 @@ export const es: Record<string, string> = {
   "chk.expense_dated_ahead": "Compras con fecha posterior a hoy (un año mal escrito las deja fuera de todas las declaraciones)",
   "v.not_a_statement": "Es un PDF, un libro de Excel, una imagen u otro archivo, no un extracto. Descargue el extracto de su banco en CSV, MT940, CAMT.053, OFX o QIF.",
   "err.same_person": "En esta nómina hay dos empleados con el mismo número de tarjeta laboral o Emirates ID en los mismos días: se pagaría dos veces a la misma persona. Indique una fecha de baja en el registro sobrante o elimínelo y vuelva a crear la nómina.",
+  "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",
 };

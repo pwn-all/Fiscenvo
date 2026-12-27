@@ -12334,4 +12334,5 @@ export const zh: Record<string, string> = {
   "chk.expense_dated_ahead": "日期晚于今天的采购（年份输错会使其不计入任何申报表）",
   "v.not_a_statement": "这是 PDF、Excel 工作簿、图片或其他文件，不是对账单。请从银行下载 CSV、MT940、CAMT.053、OFX 或 QIF 格式的对账单。",
   "err.same_person": "本次工资批次中有两名员工在相同日期使用相同的劳工卡号或 Emirates ID，同一人会被支付两次。请为多余的记录设置离职日期或将其删除，然后重新创建工资批次。",
+  "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",
 };

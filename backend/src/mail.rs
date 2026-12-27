@@ -64,11 +64,13 @@ impl Mailer {
         Self { transport: Transport::Company(server), from, reply_to }
     }
 
-    /// A company server's failures come back as a category (`connect_failed`, `tls_failed`,
-    /// `auth_failed`, `rejected`), never as the server's own text.
+    /// Failures come back as a category (`connect_failed`, `tls_failed`, `auth_failed`, `rejected`), never as the
+    /// server's own text: it can name the recipient, and the caller logs it.
     async fn deliver(&self, message: Message) -> Result<(), String> {
         match &self.transport {
-            Transport::Instance(t) => t.send(message).await.map(|_| ()).map_err(|e| e.to_string()),
+            Transport::Instance(t) => {
+                t.send(message).await.map(|_| ()).map_err(|e| crate::smtp::category(&e).to_string())
+            }
             Transport::Company(s) => s.send(message).await.map_err(String::from),
         }
     }
@@ -270,17 +272,21 @@ pub(crate) async fn send_reminder(
 
 /// Sends system mail in the background through the instance server; failures are logged, never
 /// block the request that triggered them.
+#[track_caller]
 pub fn send_later(st: &AppState, to: Vec<String>, subject: String, body: String) -> bool {
     send_later_with(st.mailer.clone(), to, subject, body)
 }
 
-/// Like `send_later`, through a given mailer (a company's: see `smtp::mailer`).
+/// Like `send_later`, through a given mailer (a company's: see `smtp::mailer`). A failure is logged by the letter's
+/// place in the code: the address can be that of an employee, an applicant or a customer, which the database keeps sealed.
+#[track_caller]
 pub fn send_later_with(mailer: Option<Arc<Mailer>>, to: Vec<String>, subject: String, body: String) -> bool {
     let Some(mailer) = mailer else { return false };
+    let letter = std::panic::Location::caller();
     tokio::spawn(async move {
-        for addr in to {
-            if let Err(e) = mailer.send(&addr, &subject, body.clone()).await {
-                tracing::warn!("email to {addr} failed: {e}");
+        for (n, addr) in to.iter().enumerate() {
+            if let Err(e) = mailer.send(addr, &subject, body.clone()).await {
+                tracing::warn!("email from {letter} to recipient {} of {} failed: {e}", n + 1, to.len());
             }
         }
     });
@@ -403,38 +409,29 @@ pub fn reminder(kind: &str, stage: &str, start: &str, end: &str, due: &str, link
 }
 
 /// A filed return or a disclosure still unpaid after its due date (`tax_account::send_reminders`).
-pub fn tax_unpaid(
-    kind: &str,
-    period_end: time::Date,
-    due: time::Date,
-    outstanding: rust_decimal::Decimal,
-) -> (String, String) {
+pub fn tax_unpaid(kind: &str, period_end: time::Date, due: time::Date) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
         format!("UNPAID: {en} for the period ending {period_end} / غير مدفوعة"),
         format!(
-            "AED {outstanding} of the {en} for the period ending {period_end} was due on {due} and is not paid. Late payment \
-             is charged at 14% a year, monthly. Record the payment in the FTA account once made.\n\n\
-             كان مبلغ {outstanding} درهم إماراتي من {ar} للفترة المنتهية في {period_end} مستحقًا في {due} ولم يتم سداده. يُفرض على المدفوعات المتأخرة فائدة بنسبة 14% سنويًا، تُحتسب شهريًّا. قم بتسجيل الدفعة في حساب FTA فور سدادها."
+            "The {en} for the period ending {period_end} was due on {due} and is not paid in full. The FTA account shows \
+             what is outstanding. Late payment is charged at 14% a year, monthly. Record the payment in the FTA account \
+             once made.\n\n\
+             كان {ar} للفترة المنتهية في {period_end} مستحقًا في {due} ولم يتم سداده بالكامل. يعرض حساب الهيئة الاتحادية للضرائب المبلغ المتبقي. تُفرض على السداد المتأخر غرامة بنسبة 14% سنويًا تُحتسب شهريًا. سجّل الدفعة في حساب الهيئة فور سدادها."
         ),
     )
 }
 
 /// A credit (excess recoverable tax) that lapses soon (Decree-Law 8/2017 Art. 74(3)).
-pub fn credit_lapses(
-    kind: &str,
-    origin_end: time::Date,
-    expires: time::Date,
-    remaining: rust_decimal::Decimal,
-) -> (String, String) {
+pub fn credit_lapses(kind: &str, origin_end: time::Date, expires: time::Date) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
         format!("Tax credit lapses on {expires} / انقضاء مدة سريان الائتمان الضريبي"),
         format!(
-            "AED {remaining} of credit from the {en} for the period ending {period} can be claimed for refund until {expires}. \
-             After that day the right to it lapses. Apply for a refund on EmaraTax before then.\n\n\
-             يمكن طلب استرداد رصيد بقيمة {remaining} درهم إماراتي من {ar} للفترة المنتهية في {period} حتى {expires}؛ وبعد ذلك التاريخ يسقط الحق في ذلك. تقدم بطلب استرداد المبلغ على EmaraTax قبل ذلك التاريخ.",
-            period = origin_end
+            "What is left of the credit from the {en} for the period ending {origin_end} can be claimed for refund until \
+             {expires}; the FTA account shows the amount. After that day the right to it lapses. Apply for a refund on \
+             EmaraTax before then.\n\n\
+             يمكن طلب استرداد ما تبقى من الرصيد الناشئ عن {ar} للفترة المنتهية في {origin_end} حتى {expires}، ويعرض حساب الهيئة الاتحادية للضرائب المبلغ. بعد ذلك التاريخ يسقط الحق فيه. قدّم طلب الاسترداد عبر EmaraTax قبل ذلك."
         ),
     )
 }

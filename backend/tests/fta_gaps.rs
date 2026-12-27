@@ -2140,7 +2140,8 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
     let mail = mail_to(&inbox, &to).await;
-    assert!(mail.contains("AED 7000.00 of the VAT return for the period ending 2026-09-30"), "{mail}");
+    let unpaid = "The VAT return for the period ending 2026-09-30 was due on 2026-10-28 and is not paid in full";
+    assert!(mail.contains(unpaid) && !mail.contains("7000"), "without the company key, so without the amount: {mail}");
     let before = inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).count();
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2205,6 +2206,92 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
     let mut stray = entry("payment", "10", "2026-11-01");
     stray["period_start"] = json!("2026-10-01");
     assert_eq!(refused(b.call("POST", &entries, Some(stray)).await, "period_start").1.as_deref(), Some("not_filed"));
+}
+
+/// What a company owes the FTA is sealed with its key; the daily reminders, which have no key, still go out. Entries of
+/// before that are read as they are, remind as well, and are sealed by the next visit, once.
+#[tokio::test]
+async fn the_fta_account_is_sealed_and_entries_made_before_with_it() {
+    let Some((_, mut b, base, run)) = setup(true).await else { return };
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let acc = format!("{base}/tax-account");
+    let entries = format!("{acc}/entries");
+    sell(&mut b, &base, "2026-01-10", None, "20000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await; // 1,000 to pay by 28 April 2026
+    let today = fiscenvo::filings::today();
+    let opening = json!({ "entry": "opening", "kind": "ct", "on_date": today.to_string(), "amount": "71234567.89",
+                          "reference": format!("REF-{run}"), "origin_end": (today - time::Duration::days(1810)).to_string() });
+    b.ok("POST", &entries, Some(opening)).await;
+    let before = b.ok("GET", &acc, None).await;
+    let sealed = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE data IS NOT NULL AND amount IS NULL AND reference IS NULL) \
+             FROM tax_account_entries WHERE company_id = $1",
+        )
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(sealed().await, (2, 2));
+    // What the reminders read: still owed, and the credit's last day (the end of 2026 at the earliest).
+    let marks = async || -> Vec<(String, Option<time::Date>, Option<time::Date>)> {
+        sqlx::query_as(
+            "SELECT entry, settled_on, credit_until FROM tax_account_entries WHERE company_id = $1 ORDER BY entry",
+        )
+        .bind(cid)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let lot = &before["lots"][0];
+    let until = fiscenvo::validate::parse_date(lot["refund_by"].as_str().unwrap());
+    let marked = vec![("assessed".to_string(), None, None), ("opening".to_string(), None, until)];
+    assert_eq!(marks().await, marked);
+
+    // As an older version left them.
+    for e in before["entries"].as_array().unwrap() {
+        sqlx::query(
+            "UPDATE tax_account_entries SET data = NULL, amount = $2::numeric, reference = $3, settled_on = NULL, \
+             credit_until = NULL WHERE id = $1::uuid",
+        )
+        .bind(e["id"].as_str().unwrap())
+        .bind(e["amount"].as_str().unwrap())
+        .bind(e["reference"].as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    assert_eq!(b.ok("GET", &acc, None).await, before, "read as they are");
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = test_config(url.clone());
+    cfg.smtp_url = Some(smtp);
+    let mailing = AppState::new(db.clone(), cfg);
+    fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
+    let to = format!("To: owner-{run}@falcon.ae");
+    let mails: Vec<String> =
+        inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).map(|m| common::decode_mail(m)).collect();
+    let days = (until.unwrap() - today).whole_days();
+    assert!(mails.iter().any(|m| m.contains("is not paid in full")), "{mails:?}");
+    assert_eq!(mails.iter().any(|m| m.contains("can be claimed for refund until")), days <= 90, "{mails:?}");
+    assert!(mails.iter().all(|m| !m.contains("71234567") && !m.contains("1000.00")), "{mails:?}");
+    assert_eq!((sealed().await, marks().await), ((2, 0), marked.clone()), "no key, nothing sealed");
+
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!((sealed().await, marks().await), ((2, 2), marked));
+    assert_eq!(b.ok("GET", &acc, None).await, before);
+    b.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(b.ok("GET", &acc, None).await, before, "readable under the new key");
+    // Paid: the return is marked settled on that day, and owed again when the payment is taken back.
+    let payment = json!({ "entry": "payment", "kind": "vat", "amount": "1000", "on_date": "2026-05-04", "period_start": "2026-01-01" });
+    let paid = b.ok("POST", &entries, Some(payment)).await;
+    let settled = marks().await.into_iter().find(|m| m.0 == "assessed").unwrap().1;
+    assert_eq!(settled, Some(time::macros::date!(2026 - 05 - 04)));
+    let payment = paid["entries"].as_array().unwrap().iter().find(|e| e["entry"] == "payment").unwrap().clone();
+    b.ok("DELETE", &format!("{entries}/{}", id(&payment)), None).await;
+    assert_eq!(marks().await.into_iter().find(|m| m.0 == "assessed").unwrap().1, None);
 }
 
 /// The refund side of the FTA account: box 15 asks for the return's credit when it is filed; a refund is decided once
@@ -2369,7 +2456,8 @@ async fn fta_refunds_by_bank_line_and_their_guards() {
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
     let mail = mail_to(&inbox, &to).await;
-    assert!(mail.contains("750.00"), "{mail}");
+    let refund_by = lot["refund_by"].as_str().unwrap();
+    assert!(mail.contains(&format!("can be claimed for refund until {refund_by}")) && !mail.contains("750"), "{mail}");
     // Without a mail server nothing is sent (or logged as sent).
     let silent = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), test_config(url.clone()));
     assert_eq!(fiscenvo::tax_account::send_reminders(&silent).await.unwrap(), 0);
