@@ -416,6 +416,8 @@ export type Totals = {
 	words?: { en: string; ar: string };
 	/** Retention withheld upfront, not yet released: not in `due`. */
 	retention_held?: string;
+	/** What a credit note's VAT is more or less than 5% of its net, crediting an invoice in parts: in `tax_total`. */
+	vat_rounding?: string;
 };
 
 export type EinvoiceStatus = 'not_sent' | 'queued' | 'submitted' | 'accepted' | 'rejected' | 'failed';

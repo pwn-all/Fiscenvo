@@ -993,7 +993,7 @@ issued elsewhere, enter its value in AED after earlier credits, excluding VAT. T
 the previous value, the corrected value, the difference and the VAT on that difference.
 
 When you credit an invoice in parts, the last credit note takes exactly the VAT that is left, so its VAT can differ
-from 5% by a fils or two and the invoice ends at zero.
+from 5% by a fils or two and the invoice ends at zero. The note prints it as *VAT rounding difference*.
 
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
@@ -1106,7 +1106,8 @@ A **supplier payment batch** can pay by cheque: one cheque per supplier, issued 
 Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
 program calls the automation); missed dates are caught up then, and no date is ever billed twice.
 Deleting a schedule keeps the invoices it created. When invoices need approval (5.4), an invoice a schedule
-issues on its own waits for it too.
+issues on its own waits for it too. A schedule never repeats the customs details of one shipment: an import
+invoice excluded from e-invoicing stays a draft until you enter its own clearance.
 
 The **Bills** and **Journals** tabs of the same page repeat supplier bills (5.5) and journal entries: a journal
 schedule posts its entry on each date (a monthly accrual: start on a month's last day) and, with **Reverse it on the
@@ -1225,7 +1226,7 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    progress certificate block (contract value, certified to date, previously certified, this certificate).
 3. **Add variation** adds an approved variation's lines to the confirmed order.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
-   VAT due from that day (no VAT again); for retention invoiced when released, **Invoice the release** drafts its tax
+   VAT due from that day (no VAT again; with a later date, the customer is asked for it from then); for retention invoiced when released, **Invoice the release** drafts its tax
    invoice with VAT. **Write off** books what will never be paid as a bad debt.
 
 Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work

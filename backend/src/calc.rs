@@ -140,6 +140,9 @@ pub struct Totals {
     /// Retention withheld upfront and not yet released or written off: not in `due` (B151, `InvoiceDoc::totals`).
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub retention_held: Decimal,
+    /// What a credit note's VAT is more or less than 5% of its net (`InvoiceDoc::credited_vat`), in `tax_total`.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub vat_rounding: Decimal,
 }
 
 /// VAT on the profit margin of one margin-scheme line: the margin is the selling price less the purchase price
@@ -256,6 +259,7 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
         on_behalf: round2(on_behalf),
         on_behalf_aed: aed(on_behalf),
         retention_held: Decimal::ZERO,
+        vat_rounding: Decimal::ZERO,
     }
 }
 

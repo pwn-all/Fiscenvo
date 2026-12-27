@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { automaticAdjustment, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -290,6 +290,15 @@ test('document discounts and charges change their category before its VAT (calc:
 	const retained = [line({ quantity: '1', unit_price: '1000' }), line({ quantity: '-1', unit_price: '100', retention: true })];
 	const off = computeTotals(retained, [], undefined, 'AED', [{ charge: false, percent: '10', tax_category: 'S', before_retention: true }]);
 	assert.deepEqual([off.allowance_total, off.adjustments?.[0]?.base, off.tax_exclusive, off.tax_total], ['100.00', '1000.00', '800.00', '40.00']);
+	// The credit note of an invoice issued with 10% of the 900: 90 off, 810 taxed 40.50, whatever new documents do.
+	const saved = (kind: string, marked: boolean) => ({ kind, lines: retained, adjustments: [{ charge: false, percent: '10', tax_category: 'S' as const, before_retention: marked || undefined }] });
+	const legacy = saved('credit_note', false);
+	const note = computeTotals(retained, [], undefined, 'AED', legacy.adjustments.map((a) => ({ ...a, before_retention: beforeRetention(legacy) })));
+	assert.deepEqual([note.allowance_total, note.tax_total, note.tax_inclusive], ['90.00', '40.50', '850.50']);
+	assert.deepEqual([saved('credit_note', true), saved('invoice', false), null].map(beforeRetention), [true, true, true]);
+	// The last of two notes for 10.50 has VAT 0.52: 0.53 as its line, less 0.01.
+	const s = { category: 'S' as const, rate: '5', taxable: '10.50', tax: '0.52' };
+	assert.deepEqual([categoryVat(s, '-0.01'), categoryVat(s), categoryVat({ ...s, category: 'Z', tax: '0.00' }, '-0.01')], ['0.53', '0.52', '0.00']);
 	// 10% of 100.01 (3 × 33.335) is 10.00: 90.01 taxed 4.50, as the server rounds it.
 	const edge = computeTotals([line({ quantity: '3', unit_price: '33.335' })], [], undefined, 'AED', [{ charge: false, percent: '10', tax_category: 'S' }]);
 	assert.deepEqual([edge.tax_exclusive, edge.tax_total], ['90.01', '4.50']);

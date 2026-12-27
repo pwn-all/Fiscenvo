@@ -13,7 +13,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 
 	let snap = $state<Snapshot | null>(null);
-	let problem = $state<'gone' | 'bad' | 'error' | null>(null);
+	let problem = $state<'gone' | 'updating' | 'bad' | 'error' | null>(null);
 
 	onMount(async () => {
 		const key = location.hash.slice(1);
@@ -75,7 +75,7 @@
 		<main class="center">
 			<div class="card stack tight">
 				<Icon name="alert" size={24} />
-				<p>{problem === 'gone' ? t('pub.gone') : problem === 'bad' ? t('pub.bad') : t('err.unknown')}</p>
+				<p>{problem === 'gone' ? t('pub.gone') : problem === 'updating' ? t('pub.updating') : problem === 'bad' ? t('pub.bad') : t('err.unknown')}</p>
 			</div>
 		</main>
 	{:else}

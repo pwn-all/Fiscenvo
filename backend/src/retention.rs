@@ -261,7 +261,7 @@ pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     }
     for id in &credits {
         let held = docs.iter().find(|o| o.id == *id && o.kind == "invoice");
-        if held.is_some_and(|o| !o.doc.retention_unreleased(&o.doc.totals(), Date::MAX).is_zero()) {
+        if held.is_some_and(|o| !o.doc.retention_unreleased(&o.doc.totals(), invoices::today()).is_zero()) {
             return Err(AppError::conflict(
                 "retention_held",
                 "Release the invoice's retention first (undo a write-off of it to release it): a credit note cannot \
@@ -503,7 +503,7 @@ async fn cancel(
     let e = s.doc.retention_events.iter().find(|e| e.id == event).ok_or_else(AppError::not_found)?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.date).unwrap_or(Date::MIN)).await?;
     // What a release made due may be paid already: it stays due rather than leave more paid than owed.
-    if e.kind == "release" && s.doc.totals().due < e.amount {
+    if e.kind == "release" && s.doc.totals_on(Date::MAX).due < e.amount {
         return Err(AppError::conflict("retention_paid", "Payments already settle what this release made due"));
     }
     let before = s.doc.bad_debts().events;

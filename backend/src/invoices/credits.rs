@@ -108,8 +108,9 @@ pub(crate) fn restored_values(doc: &InvoiceDoc) -> AppResult<()> {
         return Err(AppError::field("credit_note.values", "invalid"));
     }
     if let Some(vat) = doc.credited_vat {
-        let own = calc::compute_doc(&i.lines, &i.adjustments, &[], doc.fx()).tax_total;
-        if !i.credit() || !money(vat) || (vat - own).abs() > ROUNDING {
+        let own = calc::compute_doc(&i.lines, &i.adjustments, &[], doc.fx());
+        let standard = own.breakdown.iter().any(|b| b.category == "S");
+        if !i.credit() || !standard || !money(vat) || (vat - own.tax_total).abs() > ROUNDING {
             return Err(AppError::field("credited_vat", "invalid"));
         }
     }
@@ -187,7 +188,7 @@ pub(crate) fn references(s: &Stored) -> Vec<Uuid> {
 type Balances = HashMap<Uuid, Balance>;
 
 /// How far a note's VAT may be from 5% of its net: the rounding PINT AE accepts (aligned-ibrp-s-09).
-const ROUNDING: Decimal = Decimal::from_parts(2, 0, 0, false, 2);
+pub(super) const ROUNDING: Decimal = Decimal::from_parts(2, 0, 0, false, 2);
 
 /// The VAT a note takes of the VAT `left` on what it credits: its `own` 5%, unless the VAT then left would be more than
 /// a fils away from `after`, the 5% of the net it leaves. The note that leaves no net (`last`) takes all of it.
@@ -201,10 +202,13 @@ fn vat_share(own: Decimal, left: Decimal, after: Decimal, last: bool) -> Decimal
 /// a fils more or less than its VAT: 21.00 with 1.05 credited as 10.50 + 0.53 twice. Each note takes what keeps the
 /// rest right (`vat_share`), and the last what is left. A note the buyer raised keeps the figures it was raised with.
 fn settle_vat(note: &mut Stored, balances: &Balances, debits: &Debits) {
+    if note.doc.raised_by_buyer.is_some() {
+        return;
+    }
     note.doc.credited_vat = None;
     let (t, fx) = (note.doc.totals(), note.doc.fx());
     let net = t.breakdown.iter().find(|b| b.category == "S").map_or(Decimal::ZERO, |b| b.taxable);
-    if net <= Decimal::ZERO || note.doc.raised_by_buyer.is_some() {
+    if net <= Decimal::ZERO {
         return;
     }
     let mut ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
@@ -482,6 +486,17 @@ fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     Ok(())
 }
 
+/// The VAT a draft note would take as the books stand (`settle_vat`), for the approval rules; issuing settles it under lock.
+pub(super) async fn preview(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    if references(s).is_empty() {
+        return Ok(());
+    }
+    let docs = load_kinds(&st.db, ctx, false).await?;
+    let debits = debit_notes(&docs);
+    settle_vat(s, &history(&docs, s.doc.input.customer_id, &debits), &debits);
+    Ok(())
+}
+
 /// Called in the issuing transaction for ordinary, self-billed and buyer-issued notes.
 pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
     let ids = references(s);
@@ -525,6 +540,7 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
     }
     // Freeze the adjusted values under the same row locks as the credit limit. Reprinting this
     // note must not deduct a later one (Executive Regulation Art. 60(1)(e)).
+    let vat_aed = s.doc.totals().tax_total_aed;
     if let Some(note) = &mut s.doc.input.credit_note {
         note.values = ids
             .iter()
@@ -534,6 +550,14 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
                 CreditValue { before_aed, corrected_aed, vat_aed: tax - remaining }
             })
             .collect();
+        // The VAT on the difference is the VAT the note states in AED (IBT-111, its own at the invoice's rate), so a fils
+        // of conversion beyond what the invoices have left is in it too, on the last of them.
+        let rest = vat_aed - note.values.iter().map(|v| v.vat_aed).sum::<Decimal>();
+        if rest > Decimal::ZERO
+            && let Some(last) = note.values.last_mut()
+        {
+            last.vat_aed += rest;
+        }
     }
     Ok(())
 }

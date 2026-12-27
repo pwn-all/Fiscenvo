@@ -1612,6 +1612,41 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         let original = ceo.ok("GET", &format!("{copper}/invoices/{id}"), None).await;
         assert_eq!(num(&original["totals"]["due"]), dec(due));
     }
+
+    // Two units at 10.50 with VAT 1.05, credited one by one: the buyer states VAT 0.53, then the 0.52 left. Nothing stays
+    // open. A VAT three fils off 5%, or a total that is not the net and the VAT, is no rounding.
+    let put = |xml: &str, pairs: &[(&str, &str)]| {
+        pairs.iter().fold(xml.to_string(), |x, (a, b)| x.replace(&format!(">{a}<"), &format!(">{b}<")))
+    };
+    let small = xml.replace("SB-00001", "SB-L");
+    let small = put(&small, &[("12000.00", "21.00"), ("12000", "21"), ("12600.00", "22.05"), ("600.00", "1.05")]);
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":small}))).await;
+    let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let sale = ceo.ok("POST", &url, Some(json!({"allow_duplicate":true}))).await["invoice"]["id"].clone();
+    let sale = format!("{copper}/invoices/{}", sale.as_str().unwrap());
+    assert_eq!(num(&ceo.ok("GET", &sale, None).await["totals"]["due"]), dec("22.05"));
+    for (n, (vat, total, booked)) in
+        [("0.53", "11.03", true), ("0.56", "11.06", false), ("0.52", "11.03", false), ("0.52", "11.02", true)]
+            .into_iter()
+            .enumerate()
+    {
+        let unit = cn_xml.replace("SBCN-00001", &format!("SBCN-L{n}")).replace("SB-00001", "SB-L");
+        let unit = put(&unit, &[("3000.00", "10.50"), ("3150.00", total), ("150.00", vat)]);
+        let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":unit}))).await;
+        let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+        let body = json!({"confirm":"Agreement extended","allow_duplicate":true});
+        let (status, out) = ceo.call("POST", &url, Some(body)).await;
+        if booked {
+            assert!(status.is_success(), "{status}: {out}");
+            let credit =
+                ceo.ok("GET", &format!("{copper}/invoices/{}", out["invoice"]["id"].as_str().unwrap()), None).await;
+            assert_eq!(num(&credit["totals"]["tax_total"]), dec(vat));
+            assert_eq!(num(&credit["credit_note"]["values"][0]["vat_aed"]), dec(vat));
+        } else {
+            assert_eq!((status, out["error"].as_str()), (StatusCode::CONFLICT, Some("totals_differ")), "{vat} {total}");
+        }
+    }
+    assert_eq!(num(&ceo.ok("GET", &sale, None).await["totals"]["due"]), dec("0"));
 }
 
 /// A VAT group member books the sales its customer raised for it under the group's TRN (Decree-Law Art. 14), and a

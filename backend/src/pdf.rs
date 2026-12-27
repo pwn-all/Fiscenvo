@@ -711,11 +711,16 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
             } else {
                 String::new()
             };
+            // 5% of the category, as on the lines; what a credit note's VAT differs by has its own row.
+            let tax = if b.category == "S" { b.tax - t.vat_rounding } else { b.tax };
             sums.push((
                 format!("{}{rate_s} ({}) · {}", category(&b.category), b.category, grouped(b.taxable)),
-                grouped(b.tax),
+                grouped(tax),
                 false,
             ));
+        }
+        if !t.vat_rounding.is_zero() {
+            sums.push((bi("VAT rounding difference", "فرق تقريب الضريبة"), grouped(t.vat_rounding), false));
         }
         sums.push((bi("VAT", "ضريبة القيمة المضافة"), grouped(t.tax_total), false));
     }
@@ -2839,6 +2844,53 @@ mod tests {
         }
         assert_eq!(printed, serials);
         assert_eq!(quantities, 1);
+    }
+
+    /// The last credit note of a sale of two at 10.50 takes the 0.52 left of its VAT: the line keeps its 0.53, and the
+    /// difference is printed.
+    #[test]
+    fn a_credit_note_prints_its_vat_rounding() {
+        let lines = vec![Line {
+            description: "Lamp".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: Decimal::new(1050, 2),
+            tax_category: "S".into(),
+            ..Default::default()
+        }];
+        let input = InvoiceInput { kind: "credit_note".into(), currency: "AED".into(), lines, ..Default::default() };
+        let doc = crate::invoices::InvoiceDoc { credited_vat: Some(Decimal::new(52, 2)), input, ..Default::default() };
+        let print = Doc {
+            kind: "credit_note".into(),
+            draft: false,
+            number: "CN-002".into(),
+            type_code: Some("381".into()),
+            totals: doc.totals(),
+            input: doc.input,
+            seller: CompanyProfile::default(),
+            buyer: None,
+            pay_url: None,
+            uuid: None,
+            simplified: false,
+            principal: None,
+            fields: Vec::new(),
+            proforma: false,
+        };
+        let (layout, _) = invoice_layout(&print);
+        let text: Vec<&str> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let count = |s: &str| text.iter().filter(|t| **t == s).count();
+        assert!(text.iter().any(|t| t.contains("VAT rounding difference")), "{text:?}");
+        // 0.53 on the line and in the category, −0.01, then VAT 0.52 and a total of 11.02.
+        assert_eq!((count("0.53"), count("-0.01"), count("0.52")), (2, 1, 1), "{text:?}");
+        assert!(text.iter().any(|t| t.ends_with("11.02")), "{text:?}");
     }
 
     #[test]

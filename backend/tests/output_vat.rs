@@ -781,7 +781,9 @@ async fn a_sale_cannot_be_credited_twice() {
 }
 
 /// VAT is rounded per document, so two halves of a sale can round to a fils more or less than its VAT: the note that
-/// returns the rest carries the VAT that is left, and nothing stays open on the invoice.
+/// returns the rest carries the VAT that is left, and nothing stays open on the invoice. The line keeps its 5% and the
+/// difference is stated. In dollars each note's VAT in AED is its own at the invoice's rate (USD 0.50 at 3.6725 is 1.84),
+/// the same on the note and on the value it corrects, so the two take a fils more than the invoice's 3.67.
 #[tokio::test]
 async fn a_sale_returned_in_parts_is_credited_to_the_last_fils() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };
@@ -798,7 +800,12 @@ async fn a_sale_returned_in_parts_is_credited_to_the_last_fils() {
             body["exchange_rate"] = json!("3.6725");
         }
         let sale = id(&issued(&mut b, &base, body).await);
-        for vat in vat {
+        let (own, rounding) = match price {
+            "10.50" => ("0.53", [None, Some("-0.01")]),
+            "25.05" => ("1.25", [None, Some("0.01")]),
+            _ => ("0.50", [None, None]),
+        };
+        for (vat, rounding) in vat.into_iter().zip(rounding) {
             let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
             let path = format!("{base}/invoices/{}", id(&note));
             note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
@@ -807,12 +814,40 @@ async fn a_sale_returned_in_parts_is_credited_to_the_last_fils() {
             let note = b.ok("POST", &format!("{path}/issue"), None).await;
             assert_eq!(note["totals"]["tax_total"], vat, "{currency} {price}: {}", note["totals"]);
             assert_eq!(note["totals"]["breakdown"][0]["tax"], vat);
+            assert_eq!(
+                (note["totals"]["lines"][0]["tax"].as_str(), note["totals"]["vat_rounding"].as_str()),
+                (Some(own), rounding)
+            );
+            let aed = if currency == "USD" { "1.84" } else { vat };
+            assert_eq!(
+                (note["totals"]["tax_total_aed"].as_str(), note["credit_note"]["values"][0]["vat_aed"].as_str()),
+                (Some(aed), Some(aed)),
+                "one VAT in AED: {note}"
+            );
             let xml = b.call("GET", &format!("{path}/xml"), None).await.1;
-            assert!(xml.as_str().unwrap().contains(&format!("currencyID=\"{currency}\">{vat}</cbc:TaxAmount>")));
+            let xml = xml.as_str().unwrap();
+            // Twice as the document's VAT: its total and its category. The line's VAT (BTAE-08) is 5% of the line in AED.
+            let stated = |c: &str, v: &str| xml.matches(&format!("currencyID=\"{c}\">{v}</cbc:TaxAmount>")).count();
+            let line = if currency == "USD" { "1.84" } else { own };
+            match (currency, vat == own) {
+                ("USD", _) => assert_eq!((stated("USD", vat), stated("AED", line)), (2, 2), "IBT-111 and the line"),
+                (_, true) => assert_eq!(stated("AED", vat), 3),
+                _ => assert_eq!((stated("AED", vat), stated("AED", line)), (2, 1)),
+            }
         }
         let sale = b.ok("GET", &format!("{base}/invoices/{sale}"), None).await;
         assert_eq!(sale["totals"]["due"], "0.00", "{currency} {price}");
     }
+    // The books have the VAT each document states: 3.67 less twice 1.84 leaves 0.01 in 2100, and nothing in 1100
+    // (77.12 less twice 38.56).
+    let day = fiscenvo::invoices::today();
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    let net = |code: &str| {
+        let n = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+        row.map_or(rust_decimal::Decimal::ZERO, |r| n(&r["debit"]) - n(&r["credit"]))
+    };
+    assert_eq!((net("2100"), net("1100")), (rust_decimal::Decimal::new(1, 2), rust_decimal::Decimal::ZERO), "{tb}");
 }
 
 /// 5% off work of 100,000 with 10% retention invoiced when released: 5,000 of the work, so 85,000 is taxed now, and the
@@ -833,6 +868,119 @@ async fn a_discount_is_of_the_work_not_of_what_retention_leaves() {
     );
     let note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
     assert_eq!(note["totals"]["tax_inclusive"], "89250.00", "{}", note["totals"]);
+    b.ok("DELETE", &format!("{base}/invoices/{}", id(&note)), None).await;
+    // A recurring invoice on the same terms lists what each run bills.
+    let mut template = invoice(&buyer, "2026-01-10", json!([line("Fit-out", "S", "100000", "S")]));
+    template["retention"] = json!({ "percent": "10", "vat": "on_release" });
+    template["adjustments"] = sale["adjustments"].clone();
+    let schedule = json!({ "template": template, "frequency": "yearly", "start_date": "2090-01-10" });
+    b.ok("POST", &format!("{base}/recurring"), Some(schedule)).await;
+    assert_eq!(b.ok("GET", &format!("{base}/recurring"), None).await[0]["total"], "89250.00");
+
+    // An invoice issued when the discount was of what the retention left: 5% of 90,000 is 4,500, so 85,500 + 4,275. Its
+    // credit note takes back the same from the first draft on.
+    let mut backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    let row = backup["invoices"].as_array_mut().unwrap().iter_mut().find(|r| r["id"] == sale["id"]).unwrap();
+    assert!(row["doc"]["adjustments"][0].as_object_mut().unwrap().remove("before_retention").is_some());
+    let (other, report) = restore_documents(&mut b, backup).await;
+    assert_eq!(report["created"]["invoices"], 1, "{}", report["errors"]);
+    let old = b.ok("GET", &format!("{other}/invoices"), None).await[0].clone();
+    assert_eq!(old["total"], "89775.00", "{old}");
+    let note = b.ok("POST", &format!("{other}/invoices/{}/credit-note", id(&old)), None).await;
+    let path = format!("{other}/invoices/{}", id(&note));
+    assert_eq!(note["totals"]["tax_inclusive"], "89775.00", "the first draft: {}", note["totals"]);
+    let saved = b.ok("PUT", &path, Some(note)).await;
+    assert_eq!(saved["totals"]["tax_inclusive"], "89775.00", "saved: {}", saved["totals"]);
+    let done = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(done["totals"]["tax_inclusive"], "89775.00", "issued: {}", done["totals"]);
+}
+
+/// A draft saved when a percentage was of what the retention left is checked again with the figures issuing gives it: 95%
+/// off 100,000 with 10,000 left off would tax −5,000.
+#[tokio::test]
+async fn a_repriced_draft_is_refused_like_a_new_one() {
+    let Some((_, mut b, first)) = setup(json!({})).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut profile = b.ok("GET", &first, None).await["profile"].clone();
+    profile["legal_name"] = json!("Falcon Works LLC");
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", id(&made["company"]));
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Fit-out", "S", "100000", "S")]));
+    body["retention"] = json!({ "percent": "10", "vat": "on_release" });
+    body["adjustments"] = json!([{ "charge": false, "percent": "90", "reason": "Waived", "tax_category": "S" }]);
+    let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body.clone())).await);
+    common::edit_sealed(&db, &base, made["recovery_key"].as_str().unwrap(), "invoices", &draft, |doc| {
+        let a = doc["adjustments"][0].as_object_mut().unwrap();
+        assert!(a.remove("before_retention").is_some());
+        a.insert("percent".into(), json!("95"));
+    })
+    .await;
+    let path = format!("{base}/invoices/{draft}");
+    // As it was saved: 95% of the 90,000 left is 85,500, and 4,500 is taxed.
+    assert_eq!(b.ok("GET", &path, None).await["totals"]["tax_exclusive"], "4500.00");
+    body["adjustments"][0]["percent"] = json!("95");
+    let entered = b.call("POST", &format!("{base}/invoices"), Some(body)).await;
+    let issued = b.call("POST", &format!("{path}/issue"), None).await;
+    for res in [&entered, &issued] {
+        assert_eq!(field(res, "adjustments.0.amount").as_deref(), Some("out_of_range"), "{}", res.1);
+    }
+    assert_eq!(b.ok("GET", &path, None).await["status"], "draft");
+}
+
+/// The VAT a credit note was issued with is no draft's: whatever a backup says, a draft is charged 5% of its net. The
+/// issued notes of a sale credited in parts keep theirs.
+#[tokio::test]
+async fn a_restored_draft_takes_no_vat_from_its_file() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let mut two = line("Lamp", "G", "10.50", "S");
+    two["quantity"] = json!("2");
+    let sale = id(&issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([two]))).await);
+    for _ in 0..2 {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["lines"][0]["quantity"] = json!("1");
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    let work = || json!([line("Work", "S", "1000", "S")]);
+    let sold = id(&issued(&mut b, &base, invoice(&buyer, "2026-01-11", work())).await);
+    b.ok("POST", &format!("{base}/invoices"), Some(invoice(&buyer, "2026-01-12", work()))).await;
+    b.ok("POST", &format!("{base}/invoices/{sold}/credit-note"), None).await;
+    let mut external = invoice(&buyer, "2026-01-13", work());
+    external["kind"] = json!("credit_note");
+    external["credit_note"] = json!({ "original_number": "EXT-103", "original_issue_date": "2025-12-10",
+                                      "reason_code": "DL8.61.1.C", "previous_aed": "5000" });
+    b.ok("POST", &format!("{base}/invoices"), Some(external)).await;
+
+    let mut backup = b.ok("POST", &format!("{base}/export"), Some(json!({ "password": PW }))).await;
+    for row in backup["invoices"].as_array_mut().unwrap().iter_mut().filter(|r| r["status"] == "draft") {
+        row["doc"]["credited_vat"] = json!("0.00");
+        row["doc"]["raised_by_buyer"] = json!({ "number": "X", "inbound_id": uuid::Uuid::nil() });
+    }
+    let (other, report) = restore_documents(&mut b, backup).await;
+    assert_eq!(report["created"]["invoices"], 7, "{}", report["errors"]);
+    let docs = b.ok("GET", &format!("{other}/invoices"), None).await;
+    let docs = docs.as_array().unwrap();
+    let drafts: Vec<&Value> = docs.iter().filter(|d| d["status"] == "draft").collect();
+    assert_eq!(drafts.len(), 3);
+    for draft in drafts {
+        let path = format!("{other}/invoices/{}", id(draft));
+        let doc = b.ok("GET", &path, None).await;
+        assert_eq!(doc["totals"]["tax_total"], "50.00", "{doc}");
+        b.ok("PUT", &path, Some(doc)).await;
+        let done = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!((done["totals"]["tax_total"].as_str(), done.get("credited_vat")), (Some("50.00"), None), "{done}");
+    }
+    let mut kept: Vec<&str> = docs
+        .iter()
+        .filter(|d| d["kind"] == "credit_note" && d["status"] == "issued")
+        .map(|d| d["total"].as_str().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["11.02", "11.03"]);
 }
 
 #[tokio::test]

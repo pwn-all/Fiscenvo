@@ -1432,6 +1432,15 @@ async fn import_backup(
                     return Ok((existing, None));
                 }
                 sources.insert(source, id);
+                // What issuing sets is no draft's, whatever the file says.
+                doc = InvoiceDoc {
+                    input: doc.input,
+                    payments: doc.payments,
+                    created_by: doc.created_by,
+                    fx_source: doc.fx_source,
+                    replaces: doc.replaces,
+                    ..Default::default()
+                };
             }
             Ok((id, Some(doc)))
         })();

@@ -633,7 +633,7 @@ fn meta_sql(o: &Object) -> String {
 fn invoice_json(s: &crate::invoices::Stored, today: time::Date) -> Value {
     let t = s.doc.totals();
     let mut j = s.to_json(None);
-    let late = s.doc.due_on(t.due, time::Date::MAX).filter(|_| s.overdue(&t, today));
+    let late = s.doc.due_on(t.due, today).filter(|_| s.overdue(&t, today));
     j["kind"] = json!(s.kind);
     j["days_overdue"] = json!(late.map_or(0, |d| (today - d).whole_days()));
     j

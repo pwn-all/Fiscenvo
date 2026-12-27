@@ -978,8 +978,11 @@ Set on issue and returned with the invoice: `advances` (`[{ invoice_id, number, 
 invoices a final invoice references), `prepaid` (what was paid when it was issued: the e-invoice's `PrepaidAmount`),
 `embedded` (`[{ file_id, version_id, filename, mime, size, sha256 }]`) and, on a sale a customer raised for us,
 `raised_by_buyer: { number, inbound_id }` (submitting it: `409 self_billed_by_buyer`; its XML is the one received).
-`totals` adds `allowance_total`, `charge_total`, `adjustments: [{ amount, base }]`, `on_behalf`, `on_behalf_aed`;
-the invoice list's summaries `raised_by_buyer`.
+`totals` adds `allowance_total`, `charge_total`, `adjustments: [{ amount, base }]`, `on_behalf`, `on_behalf_aed`,
+`retention_held` (withheld upfront and not released by today: outside `due`) and `vat_rounding` (what a credit note's VAT
+differs by from 5% of its net, when the notes of an invoice credited in parts add up to its VAT; in `tax_total`);
+the invoice list's summaries `raised_by_buyer`. A summary's `due_date` is the day what the invoice still asks for fell due:
+its own, or that of the oldest unsettled release once only released retention is open.
 
 Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods before the date of
 supply (metal scrap: `rc_declared_on`) and its TRN verified by then: `422 lines.N.tax_category: rc_conditions_unmet`,

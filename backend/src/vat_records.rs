@@ -1219,10 +1219,11 @@ mod tests {
             ..Default::default()
         };
         s.doc.retention_events = vec![release];
-        assert_eq!(s.doc.totals().due, d("100"));
+        assert_eq!(s.doc.totals_on(date!(2027 - 09 - 30)).due, d("0"), "released later");
+        assert_eq!(s.doc.totals_on(date!(2027 - 10 - 01)).due, d("100"));
         s.doc.payments.push(paid("2027-10-05", "100"));
         let b = s.doc.bad_debts();
-        assert_eq!((b.events.len(), b.unrecovered, s.doc.totals().due), (2, d("850"), d("0")));
+        assert_eq!((b.events.len(), b.unrecovered, s.doc.totals_on(date!(2027 - 10 - 05)).due), (2, d("850"), d("0")));
         // Released before the write-off, the retention is written off with the rest; the day before, it was not owed.
         s.doc.payments.clear();
         s.doc.write_offs = vec![off("2027-10-02", "1050")];
