@@ -11,8 +11,10 @@ export type ReadResult = ReceiptSuggestion & { engine: Engine; text: string; raw
 export type Progress = (stage: 'loading' | 'reading' | 'understanding', ratio: number) => void;
 
 export class ReceiptError extends Error {
-	constructor(public code: 'pdf_unsupported' | 'not_image' | 'ocr_failed') {
+	code: 'pdf_unsupported' | 'not_image' | 'ocr_failed';
+	constructor(code: 'pdf_unsupported' | 'not_image' | 'ocr_failed') {
 		super(code);
+		this.code = code;
 	}
 }
 
@@ -35,7 +37,10 @@ function getWorker(): Promise<TWorker> {
 			logger: (m: { status: string; progress: number }) =>
 				onProgress?.(m.status === 'recognizing text' ? 'reading' : 'loading', m.progress ?? 0)
 		})
-	);
+	).catch((e) => {
+		worker = null; // the next receipt tries again
+		throw e;
+	});
 	return worker;
 }
 
@@ -122,15 +127,17 @@ export async function readWithNano(image: Blob, ocrText: string): Promise<Partia
 	try {
 		if ((await LM.availability(options)) !== 'available') return null;
 		const session = await LM.create(options);
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const answer = session.prompt(
 				[{ role: 'user', content: [{ type: 'text', value: `${NANO_PROMPT}\n\nOCR text:\n${ocrText.slice(0, 4000)}` }, { type: 'image', value: image }] }],
 				{ responseConstraint: NANO_SCHEMA, omitResponseConstraintInput: true }
 			);
-			const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 60_000));
+			const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), 60_000)));
 			const parsed = JSON.parse(await Promise.race([answer, timeout])) as Record<string, string>;
 			return Object.fromEntries(Object.entries(parsed).filter(([, v]) => typeof v === 'string' && v.trim() !== '')) as Partial<RawReceipt>;
 		} finally {
+			clearTimeout(timer);
 			session.destroy?.();
 		}
 	} catch {

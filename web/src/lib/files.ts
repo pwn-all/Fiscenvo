@@ -304,8 +304,10 @@ export type OpenLink = { page: LinkPage; status: PublicLink['status']; expires_a
 export type Link = { id: string; key: Uint8Array<ArrayBuffer>; proof: string; password?: string };
 
 export class LinkError extends Error {
-	constructor(public code: 'gone' | 'bad' | 'password' | 'wrong_password' | 'busy' | 'full' | 'signed') {
+	code: 'gone' | 'bad' | 'password' | 'wrong_password' | 'busy' | 'full' | 'signed';
+	constructor(code: 'gone' | 'bad' | 'password' | 'wrong_password' | 'busy' | 'full' | 'signed') {
 		super(code);
+		this.code = code;
 	}
 }
 

@@ -11,9 +11,10 @@ export const KINDS = ['sales', 'purchases', 'journals', 'bank'] as const;
 
 const cache = new Map<string, Promise<Dimension[]>>();
 
-/** The company's dimensions, loaded once per company (`fresh` after they change). */
+/** The company's dimensions, loaded once per company (`fresh` after they change). None when they cannot be loaded, asked
+ * for again the next time. */
 export function dimensionsOf(cid: string, fresh = false): Promise<Dimension[]> {
-	if (fresh || !cache.has(cid)) cache.set(cid, get<Dimension[]>(`/api/companies/${cid}/dimensions`).catch(() => []));
+	if (fresh || !cache.has(cid)) cache.set(cid, get<Dimension[]>(`/api/companies/${cid}/dimensions`).catch(() => (cache.delete(cid), [])));
 	return cache.get(cid)!;
 }
 

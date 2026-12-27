@@ -67,8 +67,10 @@ export type Portal = { page: PortalPage; refreshed_at: string; expires_at: strin
 export type Link = { id: string; key: Uint8Array<ArrayBuffer>; proof: string };
 
 export class PortalError extends Error {
-	constructor(public code: 'gone' | 'bad' | 'closed' | 'changed') {
+	code: 'gone' | 'bad' | 'closed' | 'changed';
+	constructor(code: 'gone' | 'bad' | 'closed' | 'changed') {
 		super(code);
+		this.code = code;
 	}
 }
 

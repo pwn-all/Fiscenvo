@@ -30,8 +30,10 @@ const b64u = (buf: ArrayBuffer | Uint8Array): string =>
 const prfOf = (cred: PublicKeyCredential) => (cred.getClientExtensionResults() as Prf).prf;
 
 export class PasskeyError extends Error {
-	constructor(public code: 'unsupported' | 'no_prf' | 'cancelled') {
+	code: 'unsupported' | 'no_prf' | 'cancelled';
+	constructor(code: 'unsupported' | 'no_prf' | 'cancelled') {
 		super(code);
+		this.code = code;
 	}
 }
 

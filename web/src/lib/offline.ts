@@ -268,11 +268,14 @@ export type LogEntry = { at: string; number: string; status: 'queued' | 'synced'
 const pad = (n: number) => String(n).padStart(6, '0');
 
 export class Till {
-	constructor(
-		private store: Store,
-		private key: CryptoKey,
-		private session: string
-	) {}
+	private store: Store;
+	private key: CryptoKey;
+	private session: string;
+	constructor(store: Store, key: CryptoKey, session: string) {
+		this.store = store;
+		this.key = key;
+		this.session = session;
+	}
 
 	static async open(store: Store, session: string) {
 		return new Till(store, await sessionKey(store, session), session);
