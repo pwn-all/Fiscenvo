@@ -2,11 +2,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { automaticAdjustment, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
-import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
+import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, purchaseLineInput, receiptQuantities, supplierCategory } from './purchasing.ts';
+
+test('Foreign tax IDs can identify private buyers and sole traders', () => {
+	const c = { kind: 'individual', foreign_tax_id: 'TIN12345' };
+	assert.equal(consumerContact(c), true);
+	assert.equal(consumerContact({ ...c, kind: 'business' }), false);
+	assert.equal(consumerContact({ ...c, tin: '1001234567' }), false);
+});
 
 test('Foreign orders exclude reverse charge from the amount to pay', () => {
 	const total = (country: string) => computeTotals([line({ quantity: '1', unit_price: '1000', tax_category: supplierCategory('S', country) })]).tax_inclusive;

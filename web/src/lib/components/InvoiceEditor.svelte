@@ -9,7 +9,7 @@
 	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
+	import { clean, consumerContact, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
 	import {
 		BILLING_FREQUENCIES,
 		CREDIT_REASONS,
@@ -86,7 +86,7 @@
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
 				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
-				'einvoice_excluded', 'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag',
+				'einvoice_excluded', 'exclusion_evidence', 'customs_value_aed', 'customs_cleared_on', 'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag',
 				'adjustments', 'attachments', 'embed_pdf', 'issue_date_reason', 'retention', 'advance_recovery', 'certificate',
 				'billing_frequency', 'contract'
 			];
@@ -117,7 +117,7 @@
 	let customers = $state<Customer[]>([]);
 	const consumerBuyer = $derived.by(() => {
 		const c = customers.find((x) => x.id === inv.customer_id);
-		return !!c && c.kind === 'individual' && !c.trn && !c.tin && !c.peppol_endpoint && !c.foreign_tax_id && inv.transaction_flags?.[1] !== '1';
+		return !!c && consumerContact(c) && inv.transaction_flags?.[1] !== '1';
 	});
 	const buyer = $derived(customers.find((x) => x.id === inv.customer_id));
 	let catalogue = $state<Item[]>([]);
@@ -656,6 +656,9 @@
 			delivery: deliveryPayload(inv.delivery),
 			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined,
 			einvoice_excluded: inv.einvoice_excluded || undefined,
+			exclusion_evidence: opt(inv.exclusion_evidence ?? ''),
+			customs_value_aed: inv.einvoice_excluded === 'import_agent' ? opt(decimalInput(inv.customs_value_aed ?? '')) : undefined,
+			customs_cleared_on: inv.einvoice_excluded === 'import_agent' ? opt(inv.customs_cleared_on ?? '') : undefined,
 			rc_declared_on: scrap ? opt(inv.rc_declared_on) : undefined,
 			customs_declaration: exporting ? opt(inv.customs_declaration) : undefined,
 			incoterms: exporting ? inv.incoterms || undefined : undefined,
@@ -1342,11 +1345,18 @@
 						<Field
 							id="inv-excl"
 							label={t('mnd.excl_label')}
-							bind:value={() => inv.einvoice_excluded ?? '', (v) => (inv.einvoice_excluded = (v || null) as EinvoiceExclusion | null)}
+							bind:value={() => inv.einvoice_excluded ?? '', (v) => { inv.einvoice_excluded = (v || null) as EinvoiceExclusion | null; inv.exclusion_evidence = null; }}
 							options={[{ value: '', label: t('mnd.excl_none') }, ...EINVOICE_EXCLUSIONS.map((x) => ({ value: x, label: tc('mnd.excl', x) }))]}
 							hint={t('mnd.excl_hint')}
 							error={errors.einvoice_excluded}
 						/>
+						{#if inv.einvoice_excluded === 'import_agent'}
+							<Field id="inv-cv" label={t('mnd.customs_value')} bind:value={inv.customs_value_aed} inputmode="decimal" dir="ltr" error={errors.customs_value_aed} />
+							<Field id="inv-clear" type="date" label={t('mnd.cleared')} bind:value={inv.customs_cleared_on} error={errors.customs_cleared_on} />
+						{/if}
+						{#if inv.einvoice_excluded === 'import_agent' || inv.einvoice_excluded === 'board_duties' || inv.einvoice_excluded === 'non_taxable_individual'}
+							<Field id="inv-evidence" label={t('mnd.excl_evidence')} hint={t('mnd.evidence_hint_269')} bind:value={inv.exclusion_evidence} error={errors.exclusion_evidence} />
+						{/if}
 					</div>
 				{/if}
 				{#if flags[3] || flags[4]}

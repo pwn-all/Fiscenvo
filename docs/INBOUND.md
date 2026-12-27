@@ -31,7 +31,12 @@ Transmission](E-INVOICING.md#transmission)).
   plaintext: a provider token) and acknowledged on the next fetch, after what it gave was stored. Another
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
-- The received time is the provider's when it says (Flick), else the time it was stored.
+- A bridge page with a missing, blank or oversized reference (over 1,024 bytes), or missing or blank XML,
+  fails as a whole (`424 asp_error`). The cursor stays put for retry.
+- The received time is the provider's when supplied (Flick or bridge), else the time it was stored.
+  Matching a new reference to an upload keeps the earliest known receipt. Conversion retries if that date
+  changes while booking. Earlier evidence after booking raises `earlier_receipt` for VAT review and leaves
+  the purchase and any filed return intact.
 - Each fetch takes up to 100 new documents, 64 MB of XML and ten pages. For A-Cube the next fetch
   resumes the invoice or credit-note list where it stopped, including partway through a page. After
   scanning both lists it starts again at the front. Known references are skipped throughout.
@@ -52,7 +57,8 @@ Transmission](E-INVOICING.md#transmission)).
 - **Fields read:**
   - invoice number, issue date, due date, type code and currency;
   - supplier and buyer: name, TRN (the `VAT` `PartyTaxScheme`), TIN, country and endpoint; an identifier under the
-    `TIN` scheme (IBT-032 of a party not registered for VAT) is its TIN, never a TRN;
+    `TIN` scheme (IBT-032 of a party not registered for VAT) is its TIN, never a TRN. For a UAE buyer,
+    IBT-046 can also give a valid 10-digit TIN without a scheme. An explicit 0235 identifier takes precedence.
   - lines: name, quantity, unit, price, net amount, VAT category and rate;
   - the VAT breakdown and the monetary totals.
 - **Unreadable figures.** An amount beyond 10^13, a VAT rate outside 0–100% and an exchange rate outside
@@ -104,15 +110,18 @@ Transmission](E-INVOICING.md#transmission)).
   in its own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and
   rate (its `TaxSubtotal`) is shared out over that category's lines by net, rounded on the running total: the shares
   add up to it and none has the opposite sign of its line (a purchase refuses that). A
-  document of one line is stored as a one-line purchase. Past 200 lines, lines of the same category
-  and rate are summed (the purchase limit). The preview updates when you change the category or treatment.
+  document of one line is stored as a one-line purchase. Adjustments share the purchase categories
+  of their VAT category and rate in proportion to positive net amounts. A discount on a blocked vehicle
+  also has zero recovery. Past 200 lines, sums keep purchase category, VAT category and rate separate. The preview updates when you change the category or treatment.
   Ready invoices stored without allowance details recover them from their original XML. A payable the supplier
   rounded (`PayableRoundingAmount`, IBT-114; MoF e-invoicing guidelines §12.2(21)) adds a *Rounding* line, out of
   scope whatever treatment is chosen, so the bill owes exactly the supplier's amount payable (a ready document stored
   before this is read again from its XML). Before booking, the lines must match the net and gross totals
   (with that rounding) in document currency, excluding recipient VAT from the gross.
 - **Reverse charge.** On an `AE` line the supplier shows no VAT: the line carries the VAT the company accounts
-  for as the recipient, at the line's rate (5% when none or 0% is stated) on its net (Decree-Law Art. 48(1)). An AED 10,000
+  for as the recipient, at 5% on its net, retaining the precision needed for AED conversion.
+  An unexpected nonzero rate on an AE line is flagged for review (`tax_rate`). Even with confirmation
+  the UAE calculation uses 5% (Decree-Law Art. 48(1)). An AED 10,000
   reverse-charge invoice showing VAT 0 puts 10,000 and 500.00 in box 3, recovers 500.00 in box 10 (300.00 at 60%
   recovery), and leaves 10,000 to pay. Purchases converted before this release kept the supplier's 0: the VAT
   return lists them (`expense_reverse_charge_no_vat`) so open periods can be corrected.
@@ -170,11 +179,22 @@ the buyer's lines, discounts and charges, dates, rate and number (scoped to the 
 against the buyer's totals, and marks the received document converted (`invoice_id`) in one commit. Details,
 refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). A document in another
 currency that states no rate (no `TaxExchangeRate` and no VAT in AED to derive it from) takes the `exchange_rate`
-given (*Book as a sale* then asks for it). A linked credit in the same currency must use the sale's original
+given (*Book as a sale* then asks for it). Stated AED tax and gross must agree with the rate to the fils.
+  For PINT AE with a rate, both are required (`409 totals_differ`). A credit naming several sales links
+  the buyer's numbers in order, and applies the credit against the outstanding balances in that order.
+  An unresolved additional reference blocks booking. A linked credit in the same currency must use the sale's original
 rate so it reverses the same AED VAT (`409 exchange_rate_mismatch`). The reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
 notes, which are printed. The assistant's
 `import_inbound_invoice` tool refuses such a document (`409 self_billed_by_buyer`): it is booked from Incoming
 e-invoices.
+
+## Matching purchase orders
+
+A supplier invoice's `OrderReference/ID` (IBT-013, `parsed.order_reference`) selects an open order with the
+same supplier and currency. An unmatched reference or conflict with the portal order leaves the suggestion
+empty. Conversion refuses a conflicting order ID. Only invoices without a named order use the nearest amount.
+A positive document charge such as freight is checked as an unordered amount, even when every goods line
+matches. See [Purchasing](PURCHASING.md).
 
 ## The sealed company inbox
 

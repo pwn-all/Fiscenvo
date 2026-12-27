@@ -286,6 +286,9 @@ fn reporting_only(s: &Stored) -> bool {
 /// one cannot be checked here). A state recorded before they were kept went to the simulator when its reference
 /// says so, else to a provider of the company's: checked with the one set up now, as before.
 fn same_service(e: &EInvoiceState, settings: &AspSettings) -> bool {
+    if e.service.as_ref().is_some_and(|k| k != &asp::feed(settings)) {
+        return false;
+    }
     match &e.environment {
         Some(env) => e.provider.as_deref().is_none_or(|p| p == settings.provider) && env == asp::environment(settings),
         None => (e.env() == "sandbox") == (settings.provider == "sandbox"),
@@ -307,6 +310,7 @@ fn merge(
 ) -> EInvoiceState {
     let now = now();
     let same = !submitted && same_service(before, settings);
+    a.service = Some(asp::feed(settings));
     a.provider = Some(settings.provider.clone());
     a.environment = Some(asp::environment(settings).into());
     a.updated_at = Some(now.clone());
@@ -351,6 +355,7 @@ fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInv
         updated_at: Some(now()),
         provider: Some(settings.provider.clone()),
         environment: Some(asp::environment(settings).into()),
+        service: Some(asp::feed(settings)),
         attempts: before.attempts.clone(),
         ..Default::default()
     };
@@ -524,7 +529,9 @@ async fn earlier_version(
     }
     let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
     let earlier = entries(st, ctx, s.id, &["status"], None).await?.into_iter().any(|(.., e)| {
-        e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)
+        e.uuid != s.doc.uuid
+            && e.state.as_ref().filter(|x| same_service(x, settings)).and_then(|x| x.asp_ref.as_deref()).map(str::trim)
+                == Some(r)
     });
     Ok(earlier.then(|| r.to_string()))
 }
@@ -554,13 +561,13 @@ async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspS
         ));
     }
     let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
-    let (answer, tdd) = asp::status(st, settings, &asp_ref, !reported).await?;
+    let (answer, tdd) = asp::status(st, settings, &asp_ref, s.doc.uuid, !reported).await?;
     record(st, ctx, &mut s, answer, settings, false, tdd).await?;
     Ok(s)
 }
 
 /// Documents handed over when issued: e-invoices only, never a consumer's simplified tax invoice, a document
-/// brought over from another app or a transaction MD 197/2026 excludes (`mandate::EXCLUSIONS`).
+/// brought over from another app or a transaction MD 243/2025 Art. 4(1)(a)-(j) as replaced by MD 269/2026 excludes.
 pub fn auto(s: &Stored) -> bool {
     !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none()
 }
@@ -829,17 +836,28 @@ async fn correct_held(
     }
     invoices::payment_fields(input); // as on issue: a deemed supply is paid by no means, and the UAE list's codes
     invoices::validate(input)?;
-    let customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
+    let mut customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
     let mut seller = invoices::seller(st, ctx, &s).await?;
+    let group = crate::vat_group::load(st, ctx).await?;
+    let original = invoices::linked_original(st, ctx, &mut s.doc.input, true).await?;
+    if invoices::group_sale(group.as_ref(), &seller, ctx.id, &s.doc.input, original.as_ref(), &mut customer)?
+        != s.doc.intra_group
+    {
+        return Err(AppError::conflict(
+            "group_treatment_changed",
+            "The VAT group treatment changed. Credit and reissue the invoice.",
+        ));
+    }
     let payee = invoices::pay_into_virtual_account(st, ctx, &s, &mut seller).await?;
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
     // The release the company now chooses: often why the provider refused it.
     s.doc.pint_version = Some(crate::mandate::pint_version(st, ctx).await?.into());
+    invoices::rc_refused(st, ctx, &s).await?;
     pint_ae::check(&s.doc)?;
     if json!(s.doc.totals()) != json!(before) {
         return Err(AppError::internal(format!("correcting {id} changed its totals")));
@@ -1349,6 +1367,10 @@ mod tests {
         assert_eq!((tested.env(), tested.sent()), ("test", false));
         let sent = merge(&sandbox, answer("submitted", Some("F-1")), &live, true, false);
         assert_eq!((sent.env(), sent.sent(), sent.attempts.len()), ("live", true, 2));
+        assert!(!same_service(&sent, &settings("flick", Some("https://other.example"))));
+        let mut moved = live.clone();
+        moved.account = Some("different".into());
+        assert!(!same_service(&sent, &moved));
         // States written before the environment was kept: the simulator's reference says sandbox.
         let old = EInvoiceState { status: "accepted".into(), asp_ref: Some("SANDBOX-x".into()), ..Default::default() };
         assert_eq!((old.env(), old.sent()), ("sandbox", false));

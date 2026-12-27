@@ -117,10 +117,14 @@ pub struct Parsed {
     pub uuid: Option<String>,
     pub flags: Option<String>,
     pub number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_reference: Option<String>,
     /// The earlier invoice it refers to (IBG-03): what a credit note corrects or a debit note adds to; its date.
     pub preceding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preceding_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_references: Vec<invoices::InvoiceRef>,
     /// A credit note's reason (BTAE-03) and an invoice's date of supply (IBT-007).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_reason: Option<String>,
@@ -161,7 +165,7 @@ pub struct Parsed {
 }
 
 /// Raised whenever `parse_ubl` reads more: a ready document read before is read again once (`InboundDoc::refresh`).
-const PARSER: u16 = 1;
+const PARSER: u16 = 2;
 
 impl Parsed {
     /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
@@ -210,7 +214,7 @@ fn exchange_rate_ok(d: Decimal) -> Option<Decimal> {
     (d >= Decimal::new(1, 6) && d <= Decimal::from(100_000)).then_some(d)
 }
 
-fn party(n: Option<Node>) -> PartyInfo {
+fn party(n: Option<Node>, buyer: bool) -> PartyInfo {
     let Some(p) = n else { return PartyInfo::default() };
     let scheme_of = |t: Node| text(at(t, "cac:TaxScheme/cbc:ID"));
     // Only the VAT scheme (or an unnamed scheme on generic UBL) carries a TRN; `TIN` (IBT-032 on a non-VAT UAE party)
@@ -225,14 +229,26 @@ fn party(n: Option<Node>) -> PartyInfo {
     let uae = |n: Option<Node>| n.filter(|n| n.attribute("schemeID") == Some("0235")).and_then(|n| text(Some(n)));
     // A predefined endpoint (9900000097-99) names no buyer (docs/E-INVOICING.md "Buyers not on Peppol").
     let endpoint_tin = uae(at(p, "cbc:EndpointID")).filter(|t| !t.starts_with("99000000"));
-    let tin = els(p, CAC, "PartyIdentification").find_map(|i| uae(at(i, "cbc:ID"))).or(scheme_tin).or(endpoint_tin);
+    let country = text(at(p, "cac:PostalAddress/cac:Country/cbc:IdentificationCode")).map(|c| c.to_ascii_uppercase());
+    // IBT-046-1 is optional for UAE buyers (MoF Guidelines §18.2.1).
+    let ids = || els(p, CAC, "PartyIdentification").filter_map(|i| at(i, "cbc:ID"));
+    let tin = ids()
+        .find_map(|i| uae(Some(i)))
+        .or_else(|| {
+            if !buyer || country.as_deref() != Some("AE") {
+                return None;
+            }
+            ids().filter(|i| i.attribute("schemeID").is_none()).filter_map(|i| text(Some(i))).find(|s| v::is_tin(s))
+        })
+        .or(scheme_tin)
+        .or(endpoint_tin);
     PartyInfo {
         name: text(at(p, "cac:PartyLegalEntity/cbc:RegistrationName"))
             .or_else(|| text(at(p, "cac:PartyName/cbc:Name")))
             .unwrap_or_default(),
         trn: vat_id.map(|t| v::compact_upper(&t)),
         tin: tin.map(|t| v::compact_upper(&t)),
-        country: text(at(p, "cac:PostalAddress/cac:Country/cbc:IdentificationCode")).map(|c| c.to_ascii_uppercase()),
+        country,
         endpoint: text(at(p, "cbc:EndpointID")),
     }
 }
@@ -280,11 +296,11 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         .ok_or("The issue date is missing or invalid")?;
     let currency =
         text(at(root, "cbc:DocumentCurrencyCode")).map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AED".into());
-    let supplier = party(at(root, "cac:AccountingSupplierParty/cac:Party"));
+    let supplier = party(at(root, "cac:AccountingSupplierParty/cac:Party"), false);
     if supplier.name.is_empty() {
         return Err("The supplier name is missing".into());
     }
-    let buyer = party(at(root, "cac:AccountingCustomerParty/cac:Party"));
+    let buyer = party(at(root, "cac:AccountingCustomerParty/cac:Party"), true);
     let lines: Vec<ParsedLine> = els(root, CAC, line_tag)
         .map(|l| {
             let tax = at(l, "cac:Item/cac:ClassifiedTaxCategory");
@@ -377,11 +393,17 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     flag(!taxes.is_empty() && off(taxes.iter().map(|t| t.tax).sum(), tax), "tax_subtotals");
     // Reverse charge (AE) states the recipient's rate with no supplier VAT, and profit margin scheme (N) states the
     // rate on the supplier's margin with no VAT shown (Executive Regulation Art. 29(7)): neither is a rate mismatch.
+    let foreign_rate = |cat: Option<&str>, rate: Option<Decimal>| {
+        cat == Some("AE") && rate.is_some_and(|r| !r.is_zero() && r != Decimal::from(5))
+    };
     flag(
-        taxes.iter().any(|t| {
-            !matches!(t.category.as_str(), "AE" | "N")
-                && t.percent.is_some_and(|p| off(round2(t.taxable * p / Decimal::ONE_HUNDRED), t.tax))
-        }),
+        lines.iter().any(|l| foreign_rate(l.tax_category.as_deref(), l.tax_percent))
+            || allowance_charges.iter().any(|a| foreign_rate(a.tax_category.as_deref(), a.tax_percent))
+            || taxes.iter().any(|t| {
+                foreign_rate(Some(&t.category), t.percent)
+                    || (!matches!(t.category.as_str(), "AE" | "N")
+                        && t.percent.is_some_and(|p| off(round2(t.taxable * p / Decimal::ONE_HUNDRED), t.tax)))
+            }),
         "tax_rate",
     );
     flag(off(tax_exclusive + tax, tax_inclusive), "tax_inclusive");
@@ -405,8 +427,17 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         uuid: text(at(root, "cbc:UUID")),
         flags: text(at(root, "cbc:ProfileExecutionID")),
         number,
+        order_reference: text(at(root, "cac:OrderReference/cbc:ID")),
         preceding: text(at(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID")),
         preceding_date: text(at(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:IssueDate")),
+        additional_references: els(root, CAC, "BillingReference")
+            .skip(1)
+            .map(|r| invoices::InvoiceRef {
+                invoice_id: None,
+                number: text(at(r, "cac:InvoiceDocumentReference/cbc:ID")).unwrap_or_default(),
+                issue_date: text(at(r, "cac:InvoiceDocumentReference/cbc:IssueDate")).unwrap_or_default(),
+            })
+            .collect(),
         credit_reason: text(at(root, "cac:DiscrepancyResponse/cbc:ResponseCode")),
         tax_point: text(at(root, "cbc:TaxPointDate")),
         issue_date,
@@ -632,6 +663,7 @@ fn treatment_of(cat: Option<&str>, p: &Parsed) -> &'static str {
 }
 
 struct Part {
+    category: &'static str,
     description: String,
     net: Decimal,
     cat: Option<String>,
@@ -647,6 +679,7 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
         .iter()
         .enumerate()
         .map(|(i, l)| Part {
+            category: category_of(&l.description),
             description: Some(l.description.trim())
                 .filter(|d| !d.is_empty())
                 .map_or(format!("Line {}", i + 1), str::to_string),
@@ -656,17 +689,50 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
             rounding: false,
         })
         .collect();
-    parts.extend(p.allowance_charges.iter().map(|a| Part {
-        description: a.reason.clone().unwrap_or_else(|| if a.charge { "Charge" } else { "Allowance" }.into()),
-        net: round2(if a.charge { a.amount } else { -a.amount }),
-        cat: a.tax_category.clone(),
-        percent: a.tax_percent,
-        rounding: false,
-    }));
+    // A header adjustment shares its underlying purchases' input-tax restrictions (ER Art. 53).
+    if !p.allowance_charges.is_empty() {
+        let mut bases = std::collections::BTreeMap::new();
+        for part in &parts {
+            let weights = bases.entry((part.cat.clone(), part.percent)).or_insert_with(std::collections::BTreeMap::new);
+            *weights.entry(part.category).or_insert(Decimal::ZERO) += part.net;
+        }
+        for a in &p.allowance_charges {
+            let description = a.reason.clone().unwrap_or_else(|| if a.charge { "Charge" } else { "Allowance" }.into());
+            let total = round2(if a.charge { a.amount } else { -a.amount });
+            let weights = bases
+                .get(&(a.tax_category.clone(), a.tax_percent))
+                .into_iter()
+                .flatten()
+                .filter(|(_, net)| **net > Decimal::ZERO);
+            let whole: Decimal = weights.clone().map(|(_, net)| *net).sum();
+            let mut add = |category, net| {
+                parts.push(Part {
+                    category,
+                    description: description.clone(),
+                    net,
+                    cat: a.tax_category.clone(),
+                    percent: a.tax_percent,
+                    rounding: false,
+                })
+            };
+            if whole.is_zero() {
+                add(category_of(&description), total);
+            } else {
+                let mut share = crate::calc::running_shares(total, whole);
+                for (&category, &net) in weights {
+                    let amount = share(net);
+                    if !amount.is_zero() {
+                        add(category, amount);
+                    }
+                }
+            }
+        }
+    }
     // The payable's rounding is owed with the bill but bears no VAT: a line of its own, out of scope.
     if !round2(p.rounding).is_zero() {
         let o = Some("O".to_string());
         parts.push(Part {
+            category: "other",
             description: "Rounding".into(),
             net: round2(p.rounding),
             cat: o,
@@ -680,7 +746,9 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
     let mut summed: Vec<Part> = Vec::new();
     let mut positions = Vec::with_capacity(p.lines.len());
     for x in parts {
-        let i = match summed.iter().position(|s| s.cat == x.cat && s.percent == x.percent && s.rounding == x.rounding) {
+        let i = match summed.iter().position(|s| {
+            s.cat == x.cat && s.percent == x.percent && s.category == x.category && s.rounding == x.rounding
+        }) {
             Some(i) => {
                 summed[i].net += x.net;
                 i
@@ -718,15 +786,7 @@ fn purchase_lines(
             .collect();
         let net: Decimal = members.iter().map(|i| parts[*i].net).sum();
         let tax = match cat.as_deref() {
-            Some("AE") => {
-                // A supplier that states 0% (EN 16931's habit for AE) or no rate: the UAE's rate, 5% (Decree-Law Art. 3).
-                let rate = percent.filter(|r| !r.is_zero()).unwrap_or(Decimal::from(5));
-                for i in &members {
-                    vat[*i] = round2(parts[*i].net * rate / Decimal::ONE_HUNDRED);
-                }
-                continue;
-            }
-            Some("Z" | "E" | "O" | "N") => continue,
+            Some("AE" | "Z" | "E" | "O" | "N") => continue,
             // The category's VAT as the supplier states it, else the whole VAT of a document with one taxable rate.
             _ => p
                 .taxes
@@ -778,7 +838,7 @@ fn purchase_lines(
                 Some(t) => t.to_string(),
                 None => treatment_of(x.cat.as_deref(), p).to_string(),
             };
-            let category = category.map_or_else(|| category_of(&x.description).to_string(), str::to_string);
+            let category = category.unwrap_or(x.category).to_string();
             let blocked = expenses::BLOCKED_CATEGORIES.contains(&category.as_str());
             let mut line = expenses::PurchaseLine {
                 description: x.description.chars().take(500).collect(),
@@ -788,7 +848,7 @@ fn purchase_lines(
                 // imported service the supplier invoiced out of scope), and a line the supplier reverse-charged and the
                 // person books otherwise carries none, as the supplier charged none.
                 vat_amount: match (treatment == "reverse_charge", x.cat.as_deref() == Some("AE")) {
-                    (true, false) => round2(x.net * Decimal::from(5) / Decimal::ONE_HUNDRED),
+                    (true, _) => expenses::self_assessed_vat(x.net, &p.currency),
                     (false, true) => Decimal::ZERO,
                     _ => vat,
                 },
@@ -883,20 +943,21 @@ pub fn expense_from(
     data
 }
 
+pub(crate) fn matches_aed(p: &Parsed, fx: Decimal, require: bool) -> bool {
+    // IBR-175-AE requires both IBT-111 and BTAE-20. Other UBL profiles can omit them.
+    let mandatory = require && p.profile.as_deref().is_some_and(|c| c.contains("@ae-1"));
+    let matches = |stated: Option<Decimal>, amount: Decimal| {
+        stated.map_or(!mandatory, |aed| amount.checked_mul(fx).map(round2) == Some(aed))
+    };
+    p.currency == "AED" || (matches(p.tax_aed, p.tax) && matches(p.tax_inclusive_aed, p.tax_inclusive))
+}
+
 pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
     // Recipient VAT on a reverse charge is not part of the supplier's gross; the payable's rounding is a line of it.
     let rounding = round2(p.rounding);
-    // PINT AE IBR-175-AE requires both IBT-111 and BTAE-20. Other UBL profiles can omit them.
-    let matches_aed = |stated: Option<Decimal>, amount: Decimal| {
-        stated.map_or_else(
-            || !p.profile.as_deref().is_some_and(|c| c.contains("@ae-1")),
-            |aed| amount.checked_mul(data.fx()).map(round2) == Some(aed),
-        )
-    };
     if data.net_amount != round2(p.tax_exclusive) + rounding
         || data.gross() != round2(p.tax_inclusive) + rounding
-        || (p.currency != "AED"
-            && (!matches_aed(p.tax_aed, p.tax) || !matches_aed(p.tax_inclusive_aed, p.tax_inclusive)))
+        || !matches_aed(p, data.fx(), true)
     {
         return Err(AppError::conflict(
             "totals_mismatch",
@@ -1159,7 +1220,21 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
 }
 
 async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
-    Ok((load_all(st, ctx).await?, expenses::load_range(st, ctx, None, None).await?))
+    let mut docs = load_all(st, ctx).await?;
+    let expenses = expenses::load_range(st, ctx, None, None).await?;
+    // Earlier delivery evidence can arrive after posting. Keep the booked period intact.
+    let booked: std::collections::HashMap<_, _> =
+        expenses.iter().filter_map(|e| Some((e.id, v::parse_date(e.data.received_on.as_deref()?)?))).collect();
+    for doc in &mut docs {
+        if let Some(day) = doc.expense_id.and_then(|id| booked.get(&id))
+            && let Some(p) = &mut doc.doc.parsed
+            && doc.received_at.to_offset(time::macros::offset!(+4)).date() < *day
+            && v::parse_date(&p.issue_date).is_some_and(|issue| issue < *day)
+        {
+            p.checks.push("earlier_receipt".into());
+        }
+    }
+    Ok((docs, expenses))
 }
 
 fn inbox_aad(cid: Uuid) -> Vec<u8> {
@@ -1345,10 +1420,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     let all = load_all(st, ctx).await?;
     // The existing unique index covers the scoped reference. Unscoped legacy
     // references are learned again by sender/UUID (or identical XML).
-    let feed = |s: &crate::company::AspSettings| {
-        let identity = json!([s.provider, s.endpoint_url, s.account]).to_string();
-        format!("feed:{}:", crypto::hex(&crypto::sha256(identity.as_bytes())))
-    };
+    use crate::asp::feed;
     let prefix = feed(settings);
     let known: std::collections::HashSet<String> =
         sqlx::query_scalar("SELECT unnest(array_append(asp_aliases, asp_ref)) FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL")
@@ -1404,13 +1476,14 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         let identity = doc.identity();
         if let Some(same) = seen.get(&identity) {
             sqlx::query(
-                "UPDATE inbound_invoices SET asp_ref = coalesce(asp_ref, $3), \
+                "UPDATE inbound_invoices SET asp_ref = coalesce(asp_ref, $3), received_at = LEAST(received_at, $4), \
                  asp_aliases = CASE WHEN asp_ref IS NULL THEN asp_aliases ELSE array_append(asp_aliases, $3) END \
                  WHERE id = $1 AND company_id = $2",
             )
             .bind(same)
             .bind(ctx.id)
             .bind(&scoped)
+            .bind(d.received_at)
             .execute(&mut *tx)
             .await?;
             continue;
@@ -1506,8 +1579,12 @@ async fn convert(
             "A customer raised this for you: it is booked as your sale",
         ));
     }
-    if po.is_some() && p.kind != "invoice" {
-        return Err(AppError::field("purchase_order_id", "invalid")); // a credit note bills no order
+    if let Some(po) = &po
+        && (p.kind != "invoice"
+            || item.doc.purchase_order_id.is_some_and(|id| id != po.id)
+            || !crate::purchasing::matches_invoice(po, p))
+    {
+        return Err(AppError::field("purchase_order_id", "invalid"));
     }
     let mut blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
@@ -1556,7 +1633,11 @@ async fn convert(
                     (l.order_line.clone(), i.map(|i| i.id), l.description.clone(), l.quantity, l.unit_price, l.net)
                 })
                 .collect();
-            let (mut bill, unordered) = crate::purchasing::map_lines(&po.doc, &lines);
+            let (mut bill, mut unordered) = crate::purchasing::map_lines(&po.doc, &lines);
+            // A header charge has no ordered line to authorise it, just like a separate freight line.
+            unordered.extend(
+                p.allowance_charges.iter().filter(|a| a.charge && a.amount > Decimal::ZERO).map(|a| round2(a.amount)),
+            );
             let (_, positions) = purchase_parts(p);
             for b in &mut bill {
                 b.purchase_line = b.purchase_line.map(|i| positions[i]);
@@ -1585,11 +1666,12 @@ async fn convert(
     }
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status = 'ready'",
+         WHERE id = $1 AND company_id = $2 AND status = 'ready' AND received_at = $4",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(expense.id)
+    .bind(item.received_at)
     .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
@@ -1725,30 +1807,19 @@ async fn read(
             );
         }
     }
-    // Only an invoice bills an order (a credit note is converted on its own).
-    let invoice = s.doc.parsed.as_ref().is_some_and(|p| p.kind == "invoice");
-    let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready" && invoice) {
-        Some(po) => {
-            crate::purchasing::load(&st, &ctx, po).await.ok().filter(|p| crate::purchasing::allowed(&p.status, "bill"))
-        }
-        None => None,
-    };
-    if let Some(p) = named {
-        // The order the supplier named in its portal (it was one of its own open orders then).
-        out["purchase_order"] =
-            json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status });
-    } else if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready" && invoice) {
-        out["purchase_order"] = json!(
-            crate::purchasing::match_for(
-                &st,
-                &ctx,
-                p.supplier.trn.as_deref(),
-                &p.supplier.name,
-                &p.currency,
-                p.tax_exclusive
-            )
-            .await?
-        );
+    // Never silently substitute another order when the portal and XML disagree.
+    if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
+        out["purchase_order"] = match s.doc.purchase_order_id {
+            Some(id) => crate::purchasing::load(&st, &ctx, id)
+                .await
+                .ok()
+                .filter(|po| crate::purchasing::matches_invoice(po, p))
+                .map_or(
+                    Value::Null,
+                    |po| json!({"id": po.id, "number": po.number, "total": po.doc.totals().total, "status": po.status}),
+                ),
+            None => json!(crate::purchasing::match_for(&st, &ctx, p).await?),
+        };
     }
     if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
         // The expected bill of a recurring schedule it most likely is (B090): converting it with `replaces` books it
@@ -2472,6 +2543,14 @@ mod tests {
         // A reverse-charge line stated at 0% (EN 16931's convention) still carries the UAE's 5%.
         let zero = parse_ubl(&invoice_of(&[("10000.00", "AE", "0")], "")).unwrap();
         assert_eq!(expense_from(&zero, None, None, None, None).vat_amount, dec("500.00"));
+        let mut usd = parse_ubl(&invoice_of(&[("100.09", "AE", "5")], "")).unwrap();
+        usd.currency = "USD".into();
+        let bill = expense_from(&usd, None, None, None, Some(dec("3.6725")));
+        assert!(bill.validate().is_ok());
+        assert_eq!(bill.totals().vat_aed, dec("18.38"));
+        let foreign = parse_ubl(&invoice_of(&[("10000.00", "AE", "20")], "")).unwrap();
+        assert_eq!(blocking(&foreign.checks), ["tax_rate"]);
+        assert_eq!(expense_from(&foreign, None, None, None, None).vat_amount, dec("500.00"));
         // A treatment chosen for the whole document applies to every line.
         let all = expense_from(&p, Some("standard".into()), Some("rent".into()), None, None);
         assert!(all.parts().iter().all(|l| l.treatment == "standard" && l.category == "rent"));
@@ -2492,6 +2571,21 @@ mod tests {
         let got: Vec<(Decimal, Decimal)> = parts.iter().map(|l| (l.net_amount, l.vat_amount)).collect();
         assert_eq!(got, [(dec("1200.00"), dec("60.00")), (dec("-200.00"), dec("-10.00"))]);
         assert_eq!(parts[1].description, "Discount");
+        let mut vehicle = p.clone();
+        vehicle.lines[0].description = "Passenger vehicle".into();
+        let bill = expense_from(&vehicle, None, None, None, None);
+        assert!(bill.validate().is_ok());
+        assert_eq!(bill.gross(), dec("1050"));
+        assert!(bill.parts().iter().all(|l| l.category == "vehicles" && l.claimable_vat_aed().is_zero()));
+        vehicle.lines[0].net = dec("900");
+        vehicle.lines.push(ParsedLine {
+            net: dec("300"),
+            description: "Office supplies".into(),
+            ..vehicle.lines[0].clone()
+        });
+        let mixed = expense_from(&vehicle, None, None, None, None);
+        assert_eq!(mixed.totals().recoverable_vat_aed, dec("12.50"));
+        assert_eq!(mixed.gross(), dec("1050"));
         let mut old = json!(InboundDoc::new(xml, None));
         for field in ["allowance_charges", "parser"] {
             old["parsed"].as_object_mut().unwrap().remove(field);
@@ -2502,6 +2596,22 @@ mod tests {
         let mut wrong = p.clone();
         wrong.allowance_charges.clear();
         assert!(reconcile(&wrong, &expense_from(&wrong, None, None, None, None)).is_err());
+    }
+
+    #[test]
+    fn large_invoices_keep_blocked_costs_separate() {
+        let mut lines = vec![("100.00", "S", "5"); 200];
+        lines.push(("100000.00", "S", "5"));
+        let mut p = parse_ubl(&invoice_of(&lines, "")).unwrap();
+        p.lines[200].description = "Passenger vehicle".into();
+        for _ in 0..2 {
+            let bill = expense_from(&p, None, None, None, None);
+            assert!(bill.validate().is_ok());
+            assert_eq!(bill.totals().recoverable_vat_aed, dec("1000"));
+            assert_eq!(bill.gross(), dec("126000"));
+            assert_eq!(bill.lines.len(), 2);
+            p.lines.reverse();
+        }
     }
 
     #[test]
@@ -2528,6 +2638,15 @@ mod tests {
         assert_eq!(blocking(&checks(&other, &us)), ["buyer_not_us"]);
         other.buyer.trn = us.trn.clone();
         assert!(checks(&other, &us).is_empty());
+        let xml = invoice_of(&[("1000", "S", "5")], "")
+            .replace("1007654321</cbc:EndpointID>", "9900000098</cbc:EndpointID>")
+            .replace("1007654321</cbc:ID>", "1002222222</cbc:ID>")
+            .replace("</cac:PartyIdentification>", "</cac:PartyIdentification><cac:PostalAddress><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>");
+        for scheme in ["", " schemeID=\"0235\""] {
+            let p = parse_ubl(&xml.replace("cbc:ID schemeID=\"0235\"", &format!("cbc:ID{scheme}"))).unwrap();
+            assert_eq!(p.buyer.tin.as_deref(), Some("1002222222"));
+            assert_eq!(blocking(&checks(&p, &us)), ["buyer_not_us"]);
+        }
         // A Peppol delivery as received, in its Standard Business Document.
         let body = SAMPLE.split_once("?>").unwrap().1;
         let sbd = format!(

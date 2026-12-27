@@ -1,7 +1,7 @@
 //! The e-invoicing mandate as it applies to this company (docs/E-INVOICING.md "Your phase and go-live"): its phase and
 //! go-live (MD 244/2025 as amended by MD 66/2026), voluntary adoption, the onboarding readiness (MoF E-invoicing
 //! Guidelines App. 2), the deadlines of its e-invoices (MD 243/2025 Art. 6(4)-(5) as amended by MD 197/2026) and the
-//! penalties they risk (Cabinet Decision 173/2026), the transactions MD 197/2026 excludes, and the changes of
+//! penalties they risk (Cabinet Decision 173/2026), the transactions MD 269/2026 excludes, and the changes of
 //! registered data to report to the FTA and to the provider (TPL Executive Regulation Art. 6(4), MD 243/2025 Art. 5(3)).
 //!
 //! The profile is sealed in `companies.einvoicing_enc`; without one a company is a Person phased by the Revenue in its
@@ -33,7 +33,7 @@ const DECIDED_ON: Date = date!(2026 - 10 - 30);
 /// Voluntary adoption and the Pilot Programme start on 1 July 2026 (MD 244/2025 Arts. 3(4) and 4).
 const VOLUNTARY_FROM: Date = date!(2026 - 07 - 01);
 /// Transactions within a Tax Group are excluded for 24 months from 1 January 2027 (MD 243/2025 Art. 4(1)(f) as
-/// replaced by MD 197/2026).
+/// replaced by MD 269/2026).
 const TAX_GROUP_UNTIL: Date = date!(2028 - 12 - 31);
 pub(crate) fn tax_group_window(on: Date) -> bool {
     (date!(2027 - 01 - 01)..=TAX_GROUP_UNTIL).contains(&on)
@@ -41,12 +41,15 @@ pub(crate) fn tax_group_window(on: Date) -> bool {
 /// `auto`: a Person, phased by its Revenue; `government`: a Government Entity (Art. 5(1)(c)); `b2c_only`: only
 /// consumers as customers, not subject (Art. 5(2)).
 pub const PHASES: [&str; 3] = ["auto", "government", "b2c_only"];
-/// Excluded Transactions (MD 243/2025 Art. 4(1)(a)-(f) as replaced by MD 197/2026): a Government Entity's sovereign
+/// Excluded Transactions (MD 243/2025 Art. 4(1)(a)-(j) as replaced by MD 269/2026): a Government Entity's sovereign
 /// activity; an airline's international passenger transport with an e-ticket, its ancillary services with an EMD, and
 /// (24 months from the go-live) its cargo with an airway bill; financial services exempt or zero-rated under Executive
-/// Regulation Art. 42; members of the same Tax Group until 31 December 2028.
+/// Regulation Art. 42; members of the same Tax Group until 31 December 2028. The next three exclusions require
+/// separate evidence (g-i); (j) reserves further determinations to the Minister.
 pub const EXCLUSIONS: [&str; 6] =
     ["sovereign", "airline_ticket", "airline_ancillary", "airway_bill", "financial_services", "tax_group"];
+pub const EVIDENCED: [&str; 3] = ["board_duties", "non_taxable_individual", "import_agent"];
+const MD_269_ISSUED: Date = date!(2026 - 12 - 10);
 /// CD 173/2026 items 2-3: AED 100 for each e-invoice or e-credit note not issued and transmitted, at most AED 5,000 a
 /// calendar month for each; item 4: AED 250 a day for not telling the provider of a change, at most AED 5,000 a month.
 const PER_DOCUMENT: i64 = 100;
@@ -69,6 +72,11 @@ pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
 pub struct Profile {
     /// `PHASES`.
     pub phase: String,
+    /// Art. 4(1)(h): the owner confirms the Gazette commencement and the period without a VAT obligation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_taxable_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vat_due_from: Option<String>,
     /// The Revenue of the most recent Accounting Period as its financial statements (or other documents the FTA
     /// accepts) give it, for a company whose books here do not hold that period: it decides the phase instead.
     pub revenue_aed: Option<Decimal>,
@@ -96,6 +104,8 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             phase: "auto".into(),
+            non_taxable_from: None,
+            vat_due_from: None,
             revenue_aed: None,
             revenue_year_end: None,
             evidence: None,
@@ -126,6 +136,12 @@ pub struct DataChange {
 }
 
 impl Profile {
+    fn non_taxable(&self, on: Date) -> bool {
+        self.phase == "auto"
+            && day(&self.non_taxable_from).is_some_and(|from| on >= from)
+            && day(&self.vat_due_from).is_none_or(|end| on < end)
+    }
+
     fn normalize(&mut self) {
         self.phase = self.phase.trim().to_ascii_lowercase();
         self.pint_rules = self.pint_rules.trim().to_ascii_lowercase();
@@ -149,6 +165,8 @@ impl Profile {
             }
         }
         for (field, value) in [
+            ("non_taxable_from", &self.non_taxable_from),
+            ("vat_due_from", &self.vat_due_from),
             ("revenue_year_end", &self.revenue_year_end),
             ("voluntary_from", &self.voluntary_from),
             ("asp_appointed_on", &self.asp_appointed_on),
@@ -160,6 +178,16 @@ impl Profile {
         }
         if self.voluntary_from.as_deref().and_then(v::parse_date).is_some_and(|d| d < VOLUNTARY_FROM) {
             e.add("voluntary_from", "out_of_range");
+        }
+        if let Some(from) = day(&self.non_taxable_from) {
+            if self.phase != "auto" || from < MD_269_ISSUED || from > invoices::today() {
+                e.add("non_taxable_from", "invalid");
+            }
+            if day(&self.vat_due_from).is_some_and(|end| end <= from) {
+                e.add("vat_due_from", "invalid_date");
+            }
+        } else if self.vat_due_from.is_some() {
+            e.add("non_taxable_from", "required");
         }
         if self.pilot && self.voluntary_from.is_none() {
             e.add("voluntary_from", "required");
@@ -174,10 +202,23 @@ pub async fn pint_version(st: &AppState, ctx: &CompanyCtx) -> AppResult<&'static
     Ok(crate::pint_ae::version(&saved_profile(st, ctx).await?.pint_rules))
 }
 
+fn natural_form(seller: &CompanyProfile) -> bool {
+    matches!(seller.legal_form.as_str(), "sole_establishment" | "other")
+}
+
 async fn saved_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT einvoicing_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;
-    enc.map(|d| open_doc(&ctx.dek, "companies-einvoicing", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+    let mut p: Profile =
+        enc.map(|d| open_doc(&ctx.dek, "companies-einvoicing", ctx.id, &d)).transpose()?.unwrap_or_default();
+    if p.non_taxable_from.is_some() {
+        let seller = ctx.profile(&st.db).await?;
+        if !natural_form(&seller) || (seller.vat_registered && p.non_taxable(invoices::today())) {
+            p.non_taxable_from = None;
+            p.vat_due_from = None;
+        }
+    }
+    Ok(p)
 }
 
 // Exclusively consumer sales (MD 244/2025 Art. 5(2)). A pre-rollout supply does not
@@ -263,7 +304,7 @@ pub struct Revenue {
 /// The mandate as it applies to the company.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Scope {
-    /// `large` (Revenue of AED 50M or more), `standard`, `government` or `b2c_only` (not subject).
+    /// `large`, `standard`, `government`, `b2c_only` or `non_taxable_individual`.
     pub phase: &'static str,
     pub revenue: Option<Revenue>,
     /// The day to appoint a provider by and the day e-invoicing becomes mandatory (`None`: not subject).
@@ -291,6 +332,14 @@ pub fn decide(p: &Profile, revenue: Option<Revenue>) -> Scope {
         "b2c_only" => ("b2c_only", None, None),
         _ if large => ("large", Some(date!(2026 - 10 - 30)), Some(date!(2027 - 01 - 01))),
         _ => ("standard", Some(date!(2027 - 03 - 31)), Some(date!(2027 - 07 - 01))),
+    };
+    let (phase, asp_by, mandatory_from) = if p.phase == "auto" && p.non_taxable_from.is_some() {
+        match day(&p.vat_due_from) {
+            None => ("non_taxable_individual", None, None),
+            Some(due) => (phase, asp_by.filter(|d| *d >= due), mandatory_from.map(|d| d.max(due))),
+        }
+    } else {
+        (phase, asp_by, mandatory_from)
     };
     let live_from = [day(&p.voluntary_from), mandatory_from].into_iter().flatten().min();
     Scope { phase, revenue: revenue.filter(|_| p.phase == "auto"), asp_by, mandatory_from, live_from }
@@ -537,11 +586,26 @@ pub async fn on_issue(
             s.doc.einvoice_voluntary = true;
             None
         }
+        (None, None) if p.non_taxable(on) && !s.doc.b2c && s.kind != "self_billed" && !s.doc.input.agent() => {
+            Some("non_taxable_individual".into())
+        }
         (None, None) => found_exclusion(s, customer, on).map(str::to_string),
     };
     s.doc.issued_late_days = issued_late(s);
+    set_deadline(st, ctx, s, &p, on).await
+}
+
+pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    let p = saved_profile(st, ctx).await?;
+    let on = filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    s.doc.einvoice_voluntary = true;
+    pint_ae::check(&s.doc)?;
+    set_deadline(st, ctx, s, &p, on).await
+}
+
+async fn set_deadline(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, p: &Profile, on: Date) -> AppResult<()> {
     s.doc.einvoice_due = None;
-    if !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none() && on >= live_for(st, ctx, &p, on, on).await? {
+    if !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none() && on >= live_for(st, ctx, p, on, on).await? {
         let h = filings::holidays(&st.db, ctx.id).await?;
         s.doc.einvoice_due = deadline(s, &h).map(|d| d.to_string());
     }
@@ -580,6 +644,32 @@ async fn check_exclusion(
 ) -> AppResult<String> {
     let field = |code: &'static str| Err(AppError::field("einvoice_excluded", code));
     match reason {
+        "board_duties" | "non_taxable_individual" | "import_agent" => {
+            // The consolidated decision dates MD 269 to 10 December. Art. 4 makes Gazette
+            // publication decisive. Require confirmation it applied on this supply date.
+            let input = &s.doc.input;
+            if on < MD_269_ISSUED || s.kind == "self_billed" || input.agent() {
+                return field("invalid");
+            }
+            if input.exclusion_evidence.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                return Err(AppError::field("exclusion_evidence", "required"));
+            }
+            let Some(seller) = s.doc.seller.as_ref() else { return field("invalid") };
+            if reason == "import_agent" {
+                let cleared =
+                    day(&input.customs_cleared_on).ok_or_else(|| AppError::field("customs_cleared_on", "required"))?;
+                if cleared > date!(2027 - 06 - 30) {
+                    return field("expired");
+                }
+                if input.customs_value_aed.is_none() {
+                    return Err(AppError::field("customs_value_aed", "required"));
+                }
+            } else if !natural_form(seller)
+                || (reason == "non_taxable_individual" && (seller.vat_registered || !p.non_taxable(on)))
+            {
+                return field("invalid");
+            }
+        }
         "sovereign" if p.phase != "government" => return field("invalid"),
         "financial_services"
             if !s.doc.input.lines.iter().all(|l| {
@@ -592,7 +682,7 @@ async fn check_exclusion(
         "tax_group" if !tax_group_window(on) || !customer.same_vat_group => return field("invalid"),
         "airway_bill" => {
             let live = scope(st, ctx).await?.1.mandatory_from;
-            if live.is_some_and(|l| on >= l.replace_year(l.year() + 2).expect("valid date")) {
+            if live.is_some_and(|l| on >= crate::expenses::add_months(l, 24)) {
                 return field("expired");
             }
         }
@@ -888,6 +978,12 @@ async fn put_profile(
     ctx.require(Role::Admin)?;
     new.normalize();
     new.validate()?;
+    if new.non_taxable_from.is_some() {
+        let seller = ctx.profile(&st.db).await?;
+        if !natural_form(&seller) || (seller.vat_registered && new.non_taxable(invoices::today())) {
+            return Err(AppError::field("non_taxable_from", "invalid"));
+        }
+    }
     // Hold off issuance until a retail-only claim has been checked and saved.
     let mut tx = if new.phase == "b2c_only" {
         let mut tx = ctx.begin_exclusive(&st.db).await?;
@@ -934,7 +1030,7 @@ async fn readiness(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     // known once its Revenue is entered.
     let books_empty = scope.revenue.as_ref().is_some_and(|r| r.source != "entered" && r.amount_aed.is_zero());
     let checklist = json!([
-        { "item": "phase_known", "done": (scope.mandatory_from.is_some() && !books_empty) || scope.phase == "b2c_only" },
+        { "item": "phase_known", "done": (scope.mandatory_from.is_some() && !books_empty) || matches!(scope.phase, "b2c_only" | "non_taxable_individual") },
         { "item": "asp_appointed", "done": p.asp_appointed_on.is_some() },
         { "item": "tin", "done": tin_ok },
         { "item": "emaratax_onboarded", "done": p.emaratax_onboarded_on.is_some() },
@@ -1078,7 +1174,7 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<
             let (code, due) = match c.fta_confirmed_on {
                 None => ("einvoicing_fta_update", &v["fta_due"]),
                 // Only consumers as customers: not subject, so no provider to tell (MD 244/2025 Art. 5(2)).
-                Some(_) if p.phase == "b2c_only" => continue,
+                Some(_) if p.phase == "b2c_only" || p.non_taxable(today) => continue,
                 Some(_) => ("einvoicing_asp_update", &v["asp_due"]),
             };
             out.push(json!({ "code": code, "date": due, "tone": "warn" }));

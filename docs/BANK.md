@@ -276,7 +276,8 @@ Income booked from a bank line as **zero-rated** and dated on or after the compa
 ([E-INVOICING.md](E-INVOICING.md)) needs an e-invoice (MD 243/2025 Art. 3 and 6(1); a zero-rated supply needs a tax
 invoice anyway, Decree-Law Art. 65(1)): categorising it is refused with `422 vat: needs_einvoice` unless
 `einvoice_reason` says why there is none: `consumer` (a sale to a consumer, MD 244/2025 Art. 5(2)) or an exclusion of
-MD 243/2025 Art. 4(1) (`financial_services`, `sovereign`, `airline_ticket`, `airline_ancillary`, `airway_bill`,
+MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026. Use the invoice editor for (g)–(i)
+so the supporting details are kept. The bank line accepts the first six (`financial_services`, `sovereign`, `airline_ticket`, `airline_ancillary`, `airway_bill`,
 `tax_group` from 1 January 2027 through 31 December 2028). The line keeps it and the audit log has `bank.zero_rated_without_einvoice`. Exempt income (deposit
 interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
 /transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one

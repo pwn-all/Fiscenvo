@@ -5,7 +5,7 @@ Fiscenvo produces structured e-invoices in the format mandated by the UAE Minist
 validates it ([PINT AE versions](#pint-ae-versions)). It hands them to an Accredited Service Provider (ASP)
 for exchange and tax reporting.
 
-> Facts below were checked against primary sources on 9 December 2026. Regulations change, so re-check
+> For the current rules and the list of accredited providers, check
 > the [MoF e-invoicing page](https://mof.gov.ae/en/about-us/initiatives/einvoicing/) before relying on
 > dates or penalties. This document is not tax advice; see the [disclaimer](DISCLAIMER.md).
 
@@ -18,7 +18,7 @@ for exchange and tax reporting.
 | 2 | Revenue < AED 50 M | 31 Mar 2027 | **1 Jul 2027** |
 | 3 | Government entities | 31 Mar 2027 | 1 Oct 2027 |
 
-Legal basis: Ministerial Decision 243/2025 on the system, amended by MD 197/2026 (in force 1 Oct 2026); MD
+Legal basis: Ministerial Decision 243/2025 on the system, amended by MD 197/2026 (in force 1 Oct 2026) and MD 269/2026 (on Gazette publication). MD
 244/2025 on the roll-out, Art. 5(1)(a) replaced by MD 66/2026 (30 October 2026; the October guidelines show 31
 October, the decision wins); ASP accreditation under MD 168/2026; penalties under Cabinet Decision 173/2026.
 "Revenue" is the gross income of the most recent Accounting Period in the financial statements, or other
@@ -40,13 +40,17 @@ must implement the system, never to voluntary e-invoicing:
 The tax invoice and tax credit note deadlines of the VAT law carry their own penalty: AED 2,500 a case
 (Cabinet Decision 40/2017 Table 3 items 4-5).
 
-**What MD 197/2026 changed (from 1 October 2026):**
-- Excluded Transactions (MD 243/2025 Art. 4(1) as replaced): (a) a Government Entity's sovereign activity not
+**Scope, timing and records under MD 197/2026 and MD 269/2026**
+- Excluded Transactions (MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026): (a) a Government Entity's sovereign activity not
   in competition with the private sector; (b) an airline's international passenger transport with an
   electronic ticket; (c) its ancillary services with an Electronic Miscellaneous Document; (d) its
   international cargo with an airway bill, for 24 months from the go-live; (e) financial services exempt or
   zero-rated under VAT Executive Regulation Art. 42; (f) transactions between members of the same Tax Group,
-  for 24 months from 1 January 2027; (g) others the Minister determines. Excluded Persons are named by a
+  for 24 months from 1 January 2027, (g) a natural person's board and board subcommittee duties,
+  (h) business transactions of a natural person neither registered nor required to register for VAT,
+  (i) imports under VAT Executive Regulation Art. 50 including the related agent's charges and fees when
+  cleared by a VAT-registered import agent through 30 June 2027 at customs value up to AED 1,000,
+  (j) further transactions the Minister determines. Excluded Persons are named by a
   Minister's decision (Art. 4(2)). Anyone may still send them voluntarily (Art. 4(3)). See [Excluded
   transactions and VAT groups](#excluded-transactions-and-vat-groups).
 - A person who is not a VAT registrant issues and transmits within **14 Business Days** of the Date of
@@ -62,6 +66,12 @@ Predefined endpoints, where nobody receives the document over Peppol and it is o
 `0235:9900000097` deemed supplies, `9900000098` buyers not on Peppol (yet), `9900000099` exports ([Buyers
 not on Peppol](#buyers-not-on-peppol-and-buyers-abroad), [Deemed supplies](#deemed-supplies)).
 
+[MD 168/2026](https://mof.gov.ae/wp-content/uploads/2026/10/Ministerial-Decision-No-168-of-2026-on-Eligibility-criteria-and-Accreditation-Procedure-EN-FINAL.pdf) Art. 9(4) and Schedule 1 provide 100 free exchanges
+and reports per end user each year from signing the provider agreement. Accreditation lasts two years
+from grant (Art. 13(3)). Check the MoF list at appointment and renewal. Cancellation can revoke customer
+links on expiry (Art. 15(7)). A provider whose accreditation ends must notify users within five Business
+Days (Art. 16(3)–(4)).
+
 ## Your phase and go-live
 
 **Settings → E-invoicing → Your e-invoicing obligations** (owner/admin; also in the onboarding step) holds the
@@ -73,6 +83,15 @@ key). It decides when the checks, deadlines and notices of this page start:
   (MD 244/2025 Art. 5(2)). Reassess the phase before a business sale from 1 January 2027, or earlier
   voluntary adoption. Existing business sales from that date prevent the retail-only choice. If an older
   profile contradicts them, the worklist and VAT checks use the Revenue phase.
+- **Natural person.** Under the Revenue option, enter the first day the Art. 4(1)(h) exclusion applies
+  (`non_taxable_from`). This confirms both the legal status and commencement. Only a sole establishment
+  or a natural person recorded as Other can use this. An LLC cannot. Enter the earlier of effective VAT
+  registration and the date registration is required (`vat_due_from`), even if registration is pending.
+  Without an end date there is no compulsory start, ASP deadline or exposure. The Revenue phase applies
+  from that end date at the earliest. The company profile's VAT registration overrides an open claim.
+  An excluded commercial sale by a board member or qualifying natural person needs no seller TIN.
+  Voluntary transmission and XML generation still require complete PINT details. The exclusion concerns
+  the seller's business, never a customer's status. B2C rules remain separate.
 - **Revenue.** Unless entered, the phase follows the income in the books (sales and other income on the
   accrual basis, as financial statements show it: a fixed asset sold counts only its gain) of the financial
   year that had ended by 30 October 2026, the day first-phase persons had to appoint their ASP: a calendar
@@ -190,7 +209,10 @@ customer as it was when the document was issued, so changing the status later ne
 (a customer *outside UAE e-invoicing* stays so). Flick answers with its lookup
 (`GET /v1/peppol/lookup/{scheme:value}`), a bridge with `GET /participants/{scheme:value}` (below); the sandbox and
 A-Cube cannot (`409 no_lookup`): set the status by hand. The participant id goes to the company's own provider
-only, which receives every e-invoice anyway.
+only, which receives every e-invoice anyway. A negative answer clears an expected start date that has
+arrived and retains a future date. Saved contact identifiers omit 9900000097–99. New issues and
+corrections derive these addresses from the transaction and participation. Issued copies keep their routing.
+A foreign personal tax number alone does not turn a private purchase into a business sale.
 
 **Buyers abroad.** A foreign buyer's own Peppol participant id is recorded as `scheme:value` in any scheme of the
 Peppol EAS list (`9930:DE123456789`, `0088:5790000435951`; a GLN's check digit is checked). Without one, a sale
@@ -519,8 +541,9 @@ arrangements with customers".
   buyer stated them (`409 totals_differ`: record it by hand), and what it owes is its total: a payable the buyer
   rounded (`PayableRoundingAmount`, IBT-114) or reduced by an amount paid (`PrepaidAmount`, IBT-113) is refused
   (`409 unsupported`: record it by hand and apply the payment). It books receivables, revenue and output VAT (VAT 201
-  box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
-  to it. One commit books the sale and marks the received document converted; the number refuses the same
+  box 1, or 4 and 5) on its date. Foreign currency AED totals are checked against the exchange rate.
+  A credit naming several sales links them by customer and buyer-issued number and settles in reference order.
+  An unresolved additional number blocks conversion. One commit books the sale and marks the received document converted; the number refuses the same
   document twice (`409 duplicate`). The full buyer number stays in `raised_by_buyer.number` and the XML.
   Above 100 characters the indexed number uses the first 40 characters and a SHA-256 digest of the complete
   buyer number before the customer suffix, so neither side books a transaction twice: the buyer has its purchase, you your
@@ -969,8 +992,8 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "received_at": "optional RFC 3339" }],
 "next": "cursor" }`, oldest first, a page of at most 64 MB, each document at most 10 MB (a larger one is listed as not
 brought in); an empty list means up to date. Fiscenvo
-sends the last `next` it stored, so the bridge may forget what it gave before it. An `id` or `next` longer than
-1 KB is ignored.
+sends the last `next` it stored, so the bridge may forget what it gave before it. An invalid or missing `id` (including one over 1,024 bytes)
+or absent or blank XML stops the fetch without advancing the cursor. A `next` over 1,024 bytes is ignored.
 
 Submit and status return JSON:
 
@@ -986,6 +1009,12 @@ submit is about the version its `Idempotency-Key` names. A bridge that still hol
 version and did not take this one answers that version's `uuid`; a `uuid` other than the one submitted records the
 document as refused ("credit and re-issue"), and nothing is archived as sent. A-Cube's and Flick's references are
 their own per document, so for them a reference an earlier version was answered with says the same.
+
+A status reply naming another reference or UUID fails with `424 asp_error`. The current state and archive
+stay intact. Refresh checks the provider URL and account as well as environment and provider for transmissions
+with a saved service identifier. Earlier records without that identifier use the provider information they hold.
+A correction checks the buyer's reverse-charge declarations and verification again. A change to whether
+the supply was internal to a VAT group requires credit and reissue (`409 group_treatment_changed`).
 
 The three optional fields tell the delivery to the buyer and the reporting to the FTA apart; a bridge that
 leaves them out still works, and its documents show both as not stated.
@@ -1205,21 +1234,33 @@ approval_required`): the credit note is then made and issued for approval on its
 ## Excluded transactions and VAT groups
 
 An invoice can carry the reason it is excluded from e-invoicing (**More options → E-invoicing** in the editor,
-`einvoice_excluded`; MD 243/2025 Art. 4(1) as replaced by MD 197/2026): `sovereign`, `airline_ticket`,
-`airline_ancillary`, `airway_bill`, `financial_services` or `tax_group`. Issuing checks what the app can:
+`einvoice_excluded`; MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026): `sovereign`, `airline_ticket`,
+`airline_ancillary`, `airway_bill`, `financial_services`, `tax_group`, `board_duties`, `non_taxable_individual`
+or `import_agent`. There is no general override for (j). For (g)–(i), give the supporting record
+(`exclusion_evidence`) and confirm the conditions applied on the supply date. The automatic (h) choice
+uses the natural person's profile declaration. Board work excludes separate consulting. For (i) give
+`customs_value_aed` and `customs_cleared_on` for the goods, including when invoicing only the agent's fee.
+The clearance date controls the cut-off, even for an invoice dated later.
+
+[MD 269/2026](https://mof.gov.ae/wp-content/uploads/2026/12/Ministerial-Decision-No.-269-of-2026-amending-MD-No.-243-of-2025-En.pdf)
+Art. 4 takes effect on Official Gazette publication. Confirm publication before applying the exclusion.
+10 December 2026 is the issue date and a lower bound. The exact publication date is unverified.
+
+Issuing checks the original six cases too. For example,
 a sovereign activity needs the company to be a Government Entity (its [profile](#your-phase-and-go-live));
 financial services only exempt (`DL8.46.1`) or zero-rated (an export of them) lines; an airway bill within 24
 months of the company's go-live; a sale to a member of the same Tax Group from 1 January 2027 through 31 December 2028 (`422
-einvoice_excluded: invalid | expired`). Without a reason chosen, issuing finds two: an invoice of only exempt
+einvoice_excluded: invalid | expired`). Alongside (h), issuing identifies an invoice of only exempt
 financial services (`DL8.46.1`; residential rent, `DL8.46.2`, stays in scope), and a sale to a customer marked
-**Member of the same VAT group as us** in that same window. A recorded VAT group registration on the supply date takes precedence over the checkbox. Changing customer clears the draft's Tax Group choice. A credit or debit note follows the invoice
+**Member of the same VAT group as us** in that same window. A recorded VAT group registration on the supply date takes precedence over the checkbox. Without a
+registration, a checked box inconsistent with the group TRN blocks issue (`customer_id: group_trn_mismatch`). Changing customer clears the draft's Tax Group choice. A credit or debit note follows the invoice
 it corrects: excluded for the invoice's reason, not checked again (a 2029 credit note for an intra-group sale of
 2028 stays out, as the sale did), and an e-invoice when that invoice was sent voluntarily.
 
 An excluded document is not handed over on issue, in bulk or by the retry queue (`409 excluded`; one already
 queued leaves the queue), and is not in the VAT return's `einvoice_not_sent`, the deadlines or the worklist.
 **Send voluntarily** (`POST …/submit?voluntary=true`, audited `einvoice.voluntary`) sends it all the same: from
-then on it is an e-invoice like any other (Art. 4(3)).
+then on the transmission deadline also feeds the invoice list and bell for supplies from go-live, without penalty exposure (Art. 4(3)).
 
 **A member of a VAT group** (company profile, **We are a member of a VAT group**): its VAT TRN is the
 group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its own Corporate Tax TRN, not the

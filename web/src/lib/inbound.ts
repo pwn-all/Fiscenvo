@@ -30,6 +30,7 @@ export type InboundSummary = {
 };
 export type Party = { name: string; trn?: string; country?: string; endpoint?: string };
 export type InboundParsed = {
+	order_reference?: string;
 	kind: 'invoice' | 'credit_note';
 	number: string;
 	issue_date: string;
