@@ -873,7 +873,8 @@ mod tests {
             let (name, text) = (p.file_name().unwrap().to_str().unwrap(), std::fs::read_to_string(&p).unwrap());
             for call in [".audit(", "crate::audit("].iter().flat_map(|c| text.split(c).skip(1)) {
                 let args = call.split(".await").next().unwrap();
-                let action = args.split('"').nth(1).filter(|a| {
+                // The first text that looks like one: a column's name may come before it.
+                let action = args.split('"').skip(1).step_by(2).find(|a| {
                     a.contains('.') && a.bytes().all(|b| matches!(b, b'a'..=b'z' | b'_' | b'.' | b'{' | b'}'))
                 });
                 let Some(action) = action else {
