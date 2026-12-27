@@ -425,7 +425,7 @@ fn worksheet(s: &Sheet) -> String {
         for (i, (numeric, value)) in cells.into_iter().enumerate() {
             let at = format!("{}{r}", column_name(i));
             if numeric && value.parse::<rust_decimal::Decimal>().is_ok() {
-                xml += &format!("<c r=\"{at}\"{style}><v>{value}</v></c>");
+                xml += &format!("<c r=\"{at}\"{style}><v>{}</v></c>", crate::calc::plain_zero(value));
             } else if !value.is_empty() {
                 // Inline strings are never evaluated: a cell cannot become a formula.
                 xml += &format!("<c r=\"{at}\"{style} t=\"inlineStr\"><is><t>{}</t></is></c>", xml_text(value));

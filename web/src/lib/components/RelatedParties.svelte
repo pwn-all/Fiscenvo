@@ -289,6 +289,9 @@
 				{#if Number(schedule.upward ?? 0) || Number(schedule.downward ?? 0) || Number(schedule.downward_pending ?? 0)}
 					<p class="small">{t('ctx.tp_adjustments', { up: money(schedule.upward ?? '0'), down: money(schedule.downward ?? '0'), pending: money(schedule.downward_pending ?? '0') })}</p>
 				{/if}
+				{#if Number(schedule.applied?.upward ?? 0) || Number(schedule.applied?.downward ?? 0)}
+					<p class="small">{t('ctx.tp_applied', { up: money(schedule.applied!.upward), down: money(schedule.applied!.downward) })}</p>
+				{/if}
 				<div class="alert {documentation ? 'warn' : ''} stack tight">
 					<span>{documentation ? tc('ctx.tp_doc', documentation) : t('ctx.tp_doc_none')}</span>
 					<span class="row">

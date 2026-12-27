@@ -15,9 +15,9 @@
 //!
 //! Each schedule row can carry its transfer pricing method and arm's length (or Market) value with the evidence
 //! ([`TpValue`]): the difference is an upward adjustment of taxable income, or a disclosed decrease
-//! (Art. 34(1), CTP011). A master file and a local file are required above the thresholds of MD 97/2023 Art. 2(1)
+//! (Art. 34(1), CTP011), in the Tax Periods whose profit holds the cost or the income ([`Gaps`]). A master file and a local file are required above the thresholds of MD 97/2023 Art. 2(1)
 //! ([`documentation_required`]); the local file covers only the parties of Art. 2(2)-(3) ([`in_local_file`]).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -490,22 +490,21 @@ pub struct Schedule {
     pub downward: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub downward_pending: Decimal,
+    /// What the return's Taxable Income holds of the adjustments. Absent on returns approved when the whole difference
+    /// of the period's documents was taxed at once: later periods add nothing for those documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
+}
+
+/// The adjustments in a period's Taxable Income: of its own documents and of earlier ones, as far as its profit holds
+/// their costs and income.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Applied {
+    pub upward: Decimal,
+    pub downward: Decimal,
 }
 
 impl Schedule {
-    /// Directive 9/2026 clauses 1 and 3. Exclude financing principal and dividends.
-    pub(crate) fn revenue_gaps(&self, start: Date) -> impl Iterator<Item = (&Row, Decimal)> {
-        self.rows
-            .iter()
-            .filter(move |r| start.year() >= 2026 && !matches!(r.kind.as_str(), "liabilities" | "dividends"))
-            .filter_map(|r| Some((r, r.recorded.as_ref()?.market_income? - r.income)))
-            .filter(|(_, gap)| !gap.is_zero())
-    }
-
-    pub(crate) fn revenue_change(&self, start: Date) -> Decimal {
-        self.revenue_gaps(start).map(|(_, gap)| gap).sum()
-    }
-
     /// A person Art. 36(6) takes out of Clause 1 (`Profile::connected_limit_exempt`): what it pays a Connected Person is
     /// not limited to Market Value, so nothing is added back; the payments are still disclosed (16.2).
     pub fn without_connected_limit(&mut self) {
@@ -646,7 +645,139 @@ pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpVal
         upward: round2(upward),
         downward: round2(downward),
         downward_pending: round2(downward_pending),
+        applied: None,
     }
+}
+
+/// A difference from the arm's length or Market Value, as an amount or as a share of what was booked: what raises
+/// Taxable Income, what lowers it, and the change of revenue (signed).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gap {
+    pub up: Decimal,
+    pub down: Decimal,
+    pub revenue: Decimal,
+    /// The share above market value an earlier return already taxed: only the rest is left for the tags.
+    pub taxed: Decimal,
+}
+
+impl Gap {
+    pub fn add(&mut self, share: &Gap, of: Decimal) {
+        self.up += share.up * of;
+        self.down += share.down * of;
+        self.revenue += share.revenue * of;
+    }
+}
+
+/// The recorded values as shares of each document, so that a period's adjustment is that share of what its profit and
+/// loss holds of the document: the depreciation of an asset (MD 134/2023 Art. 3(1)), the months of a service, the part
+/// paid on the cash basis. Art. 36(1) and Art. 34(1) limit what is deducted, so nothing is added before the deduction.
+#[derive(Clone, Debug, Default)]
+pub struct Gaps {
+    /// Purchase → the share of its cost above (`up`) or below (`down`) market value.
+    pub cost: HashMap<Uuid, Gap>,
+    /// Sale → the share its income is below (`up`) or above (`down`) market value.
+    pub income: HashMap<Uuid, Gap>,
+    /// Amounts no document carries (manual lines, a row that nets to nothing): in their own period.
+    pub at_once: Gap,
+    /// The user's own figure for payments to Connected Persons above Market Value, and the purchases it is about.
+    pub typed_excess: Decimal,
+    pub connected: HashSet<Uuid>,
+    /// Purchases a Tax Group eliminates: no payment to a Connected Person of the group's.
+    pub internal: HashSet<Uuid>,
+    /// The return was approved with the whole difference taxed at once and with each add-back on the whole cost.
+    pub whole: bool,
+}
+
+impl Gaps {
+    /// Adds the documents of earlier periods.
+    pub fn extend(&mut self, earlier: &Gaps) {
+        self.cost.extend(&earlier.cost);
+        self.income.extend(&earlier.income);
+    }
+
+    /// The same documents once a return has taxed their whole difference: nothing is left to add.
+    pub fn taxed(mut self) -> Self {
+        for g in self.cost.values_mut() {
+            *g = Gap { taxed: g.up, ..Default::default() };
+        }
+        self.income.clear();
+        self
+    }
+
+    /// The same values with the whole difference in the period of the documents.
+    pub fn at_once(mut self, s: &Schedule) -> Self {
+        self.cost.clear();
+        for g in self.income.values_mut() {
+            (g.up, g.down) = (Decimal::ZERO, Decimal::ZERO);
+        }
+        (self.at_once.up, self.at_once.down) = (s.upward, s.downward);
+        self.whole = true;
+        self
+    }
+}
+
+/// The shares a schedule's rows put on the documents behind them. A cost above market value under both Art. 34 and
+/// Art. 36 counts once: the Connected Person row holds only what the other leaves.
+pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
+    let zero = Decimal::ZERO;
+    let mut out = Gaps::default();
+    let mut shares: HashMap<(Uuid, &str, bool), Gap> = HashMap::new();
+    for r in &s.rows {
+        let Some(v) = &r.recorded else { continue };
+        for (income, market, booked) in
+            [(true, v.market_income, r.income), (false, v.market_expenditure, r.expenditure)]
+        {
+            let Some(market) = market else { continue };
+            let more = if income { market - booked } else { booked - market };
+            // Directive 9/2026 clauses 1 and 3: financing principal is no revenue.
+            let revenue = if income && r.kind != "liabilities" { more } else { zero };
+            let gap = Gap { up: more.max(zero), down: (-more).max(zero), revenue, taxed: zero };
+            if booked > zero {
+                shares.entry((r.party, &r.kind, income)).or_default().add(&gap, Decimal::ONE / booked);
+            } else {
+                out.at_once.add(&gap, Decimal::ONE);
+            }
+        }
+    }
+    let connected: HashMap<(Uuid, Option<&str>), Decimal> = s
+        .connected
+        .iter()
+        .filter(|c| c.upward > zero)
+        .map(|c| ((c.party, c.kind.as_deref()), c.upward / c.own_payment.unwrap_or(c.value)))
+        .collect();
+    // An invoice can hold several transaction types: its share is on all of its income.
+    let mut documents: HashMap<(Uuid, bool), (Gap, Decimal)> = HashMap::new();
+    for t in txns {
+        let mut share = shares.get(&(t.party, t.kind.as_str(), t.income)).copied().unwrap_or_default();
+        if !t.income && t.kind != "dividends" {
+            let of = |kind| connected.get(&(t.party, kind)).copied().unwrap_or_default();
+            share.up += of(None) + of(Some(t.kind.as_str()));
+        }
+        match t.id {
+            None => out.at_once.add(&share, t.amount),
+            Some(id) => {
+                let x = documents.entry((id, t.income)).or_default();
+                x.0.add(&share, t.amount);
+                x.1 += t.amount;
+            }
+        }
+    }
+    for ((id, income), (gap, booked)) in documents.into_iter().filter(|(_, (g, _))| *g != Gap::default()) {
+        if booked.is_zero() {
+            out.at_once.add(&gap, Decimal::ONE);
+            continue;
+        }
+        let mut share = Gap::default();
+        share.add(&gap, Decimal::ONE / booked);
+        if income { &mut out.income } else { &mut out.cost }.insert(id, share);
+    }
+    out
+}
+
+/// The purchases paid to a Connected Person: flagged on the purchase or from a tagged one.
+pub fn connected_purchases(parties: &[Party], expenses: &[StoredExpense]) -> HashSet<Uuid> {
+    let tagged = |e: &StoredExpense| matches!(purchase_party(parties, e), Ok(Some(p)) if p.connected_person);
+    expenses.iter().filter(|e| e.data.connected_person || tagged(e)).map(|e| e.id).collect()
 }
 
 /// MD 97/2023 Art. 2(1): a master file and a local file are kept when the period's revenue is AED 200m or more, or for
@@ -791,9 +922,15 @@ pub fn table(
     let label = format!("Connected Person schedule required (one person above AED {})", s.connected_threshold);
     rows.push(line(label, 7, yes(s.connected_required)));
     if !(s.upward.is_zero() && s.downward.is_zero() && s.downward_pending.is_zero()) {
-        rows.push(line("Upward adjustments (added to taxable income)".into(), 10, s.upward.to_string()));
-        rows.push(line("Downward adjustments deducted".into(), 11, s.downward.to_string()));
+        rows.push(line("Upward adjustments of the period's documents".into(), 10, s.upward.to_string()));
+        rows.push(line("Downward adjustments of the period's documents".into(), 11, s.downward.to_string()));
         rows.push(line("Decreases with evidence unconfirmed".into(), 11, s.downward_pending.to_string()));
+    }
+    if let Some(a) = s.applied.as_ref().filter(|a| !(a.upward.is_zero() && a.downward.is_zero())) {
+        let label = "In this period's taxable income, with documents of earlier periods";
+        let mut r = line(label.into(), 11, a.downward.to_string());
+        r[10] = a.upward.to_string();
+        rows.push(r);
     }
     (header, rows)
 }
@@ -816,6 +953,39 @@ mod tests {
             basis: "ownership".into(),
             ..Default::default()
         }
+    }
+
+    /// An invoice of 300 in services (market value 450: half more) and 700 in goods (at market value) is 15% short on all
+    /// of its 1,000. A purchase of 1,000 worth 900 to the related party and 600 to the owner is 10% and 30% above, and one
+    /// worth 1,200 is 20% below. A manual line has no document.
+    #[test]
+    fn recorded_values_are_shares_of_the_documents() {
+        let p = party(true, true);
+        let seller = party(true, false);
+        let (sale, bill, cheap) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let of = |id: Uuid, t: Txn| Txn { id: Some(id), ..t };
+        let txns = [
+            of(sale, txn(&p, "services", true, "300")),
+            of(sale, txn(&p, "goods", true, "700")),
+            of(bill, txn(&p, "services", false, "1000")),
+            of(cheap, txn(&seller, "assets", false, "1000")),
+            txn(&seller, "interest", false, "200"),
+        ];
+        let income = |x: &str| TpValue { market_income: Some(d(x)), ..Default::default() };
+        let cost = |x: &str| TpValue { market_expenditure: Some(d(x)), ..Default::default() };
+        let values = BTreeMap::from([
+            (value_key(p.id, "services"), TpValue { market_expenditure: Some(d("900")), ..income("450") }),
+            (value_key(p.id, "goods"), income("700")),
+            (format!("{}:connected", p.id), cost("600")),
+            (value_key(seller.id, "assets"), cost("1200")),
+            (value_key(seller.id, "interest"), cost("150")),
+        ]);
+        let g = gaps(&schedule(&[p, seller], &txns, &values), &txns);
+        let share = |g: &Gap| (round2(g.up), round2(g.down), round2(g.revenue));
+        assert_eq!(share(&g.income[&sale]), (d("0.15"), d("0"), d("0.15")));
+        assert_eq!(share(&g.cost[&bill]), (d("0.40"), d("0"), d("0")));
+        assert_eq!(share(&g.cost[&cheap]), (d("0"), d("0.20"), d("0")));
+        assert_eq!(share(&g.at_once), (d("50"), d("0"), d("0")));
     }
 
     fn txn(p: &Party, kind: &str, income: bool, amount: &str) -> Txn {

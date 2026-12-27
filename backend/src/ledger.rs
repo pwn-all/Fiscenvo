@@ -32,6 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::transfer_pricing::{Gap, Gaps};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, registry};
 
@@ -376,6 +377,11 @@ impl PostLine {
     }
     fn cleared_by(mut self, line: Uuid) -> Self {
         self.bank_line = Some(line);
+        self
+    }
+    /// The Corporate Tax tag (`expenses::DEDUCTIBILITY`) of this line.
+    pub(crate) fn tagged(mut self, tag: &str) -> Self {
+        self.deductibility = Some(tag.into());
         self
     }
     /// The same line in these dimension values.
@@ -2187,6 +2193,9 @@ pub struct ExpenseTax {
     pub connected_person: bool,
     /// The tag of each line's account where it differs (a bill with a client dinner on one line).
     pub by_account: Vec<(String, String)>,
+    /// The accounts its cost is booked to, but for a fixed asset's and an advance's: one outside the profit and loss (a
+    /// lease liability) never reaches it through the purchase.
+    booked_to: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3805,6 +3814,10 @@ fn tags(src: &Sources) -> HashMap<Uuid, ExpenseTax> {
                 private_percent: e.data.private_percent,
                 connected_person: e.data.connected_person,
                 by_account,
+                booked_to: (e.data.parts().iter())
+                    .filter(|p| !e.data.capitalize && p.category != "supplier_advance")
+                    .map(|p| p.cost_account())
+                    .collect(),
             };
             (e.id, tax)
         })
@@ -3917,32 +3930,132 @@ pub struct TaxSummary {
     pub private_use: Decimal,
     /// Costs paid to connected persons.
     pub connected_persons: Decimal,
+    /// What the values recorded in the returns change (`transfer_pricing::Gaps`), before rounding. The tags and the
+    /// private share are on what it leaves of a cost.
+    #[serde(skip)]
+    pub market: Gap,
+}
+
+/// The cost a purchase's entry takes to the profit and loss. A disposal's is the net book value it writes out: the
+/// books hold only the difference to the proceeds (MD 134/2023 Art. 3(1)(a)(2)). A cost booked outside the profit and
+/// loss and not kept as a fixed asset counts with the purchase.
+fn deducted(p: &Posting, chart: &Chart, tag: &ExpenseTax, before_tax: impl Fn(&&PostLine) -> bool) -> Decimal {
+    let net = |l: &PostLine| l.debit - l.credit;
+    if p.source == "disposal" {
+        let written_out = |l: &&PostLine| l.account != acct::BANK && chart.get(&l.account).kind == AccountType::Asset;
+        return -p.lines.iter().filter(written_out).map(net).sum::<Decimal>();
+    }
+    // shortcut: goods still in stock, and a lease's payments, count when billed; follow the stock layers and the lease
+    // schedule once related parties' goods are held over a year end in size.
+    let elsewhere = |l: &&PostLine| {
+        p.source == "expense" && pl_group(&chart.get(&l.account)).is_none() && tag.booked_to.contains(&l.account)
+    };
+    p.lines.iter().filter(|l| before_tax(l) || elsewhere(l)).map(net).sum()
+}
+
+/// Of each entry of a fixed asset (by its place in `postings`), what is the difference between the price and the market
+/// value: above it and below it (MD 134/2023 Art. 3(1); FTA guide CTGACS1, examples 9 and 10). Bought above market
+/// value, its depreciation and write-downs are no deduction until the net book value is down to the market value, and a
+/// sale leaves out what the book value still holds above it. Bought below it, only a sale counts the difference.
+fn asset_gaps(
+    postings: &[Posting],
+    chart: &Chart,
+    tags: &HashMap<Uuid, ExpenseTax>,
+    gaps: &Gaps,
+    costs: &HashMap<Uuid, Decimal>,
+    before_tax: impl Fn(&&PostLine) -> bool + Copy,
+) -> HashMap<usize, (Decimal, Decimal)> {
+    let zero = Decimal::ZERO;
+    // On one day the month's depreciation comes first, then a write-down, then what leaves the books (`Asset::schedule`).
+    let order = |s: &str| ["depreciation", "impairment", "partial_disposal", "disposal"].iter().position(|x| *x == s);
+    let mut entries: Vec<(Uuid, Date, usize, usize)> = postings
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((p.source_id.filter(|id| costs.contains_key(id))?, p.date, order(p.source)?, i)))
+        .collect();
+    entries.sort_unstable();
+    let mut out = HashMap::new();
+    for of_one in entries.chunk_by(|a, b| a.0 == b.0) {
+        let id = &of_one[0].0;
+        let (Some(share), Some(tag)) = (gaps.cost.get(id), tags.get(id)) else { continue };
+        let mut book = costs[id];
+        let (mut above, mut below, mut sold) = ((share.up + share.taxed) * book, share.down * book, (zero, zero));
+        for (_, _, kind, i) in of_one {
+            let of = deducted(&postings[*i], chart, tag, before_tax);
+            let part = match kind {
+                0 | 1 if above > zero => (of.min(above), zero), // a write-down taken back returns its part
+                0 | 1 => (zero, zero),
+                _ if of < zero => (-sold.0, -sold.1), // the sale taken back by a credit note
+                _ if book > zero => (above * of / book, below * of / book),
+                _ => (zero, zero),
+            };
+            if *kind > 1 {
+                sold = part;
+            }
+            (book, above, below) = (book - of, above - part.0, below - part.1);
+            out.insert(*i, part);
+        }
+    }
+    out
+}
+
+/// Of an entry's untagged `cost`, the Corporate Tax: set against the liability (2600), it is no more deductible on
+/// another expense account than on 8000 (CT Law Art. 33(6)). An entry with income or equity is balances brought over.
+fn untagged_corporate_tax(p: &Posting, chart: &Chart, cost: Decimal) -> Decimal {
+    let balances = |l: &PostLine| matches!(chart.get(&l.account).kind, AccountType::Income | AccountType::Equity);
+    if p.lines.iter().any(balances) {
+        return Decimal::ZERO;
+    }
+    let owed: Decimal =
+        p.lines.iter().filter(|l| l.account == acct::CORPORATE_TAX_PAYABLE).map(|l| l.credit - l.debit).sum();
+    if cost > Decimal::ZERO { cost.min(owed.max(Decimal::ZERO)) } else { cost.max(owed.min(Decimal::ZERO)) }
 }
 
 fn tax_summary(
     postings: &[Posting],
     chart: &Chart,
     tags: &HashMap<Uuid, ExpenseTax>,
+    (gaps, asset_costs): (&Gaps, &HashMap<Uuid, Decimal>),
     keep: impl Fn(&Uuid) -> bool,
     from: Date,
     to: Date,
 ) -> TaxSummary {
-    let mut out = TaxSummary::default();
+    let mut out = TaxSummary { market: gaps.at_once, ..Default::default() };
+    // Per entry and tag: the cost left after the excess over market value, its private share and whether the user's own
+    // figure of the excess is about it.
+    let mut costs: Vec<(&str, Decimal, Decimal, bool)> = Vec::new();
     // CT Law Arts. 20, 33. Only expenses included in profit before tax
     // can require an add-back, irrespective of the purchase's tag.
     let before_tax =
         |l: &&PostLine| matches!(pl_group(&chart.get(&l.account)), Some("cost_of_sales" | "operating_expenses"));
-    for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
+    let assets = asset_gaps(postings, chart, tags, gaps, asset_costs, before_tax);
+    for (i, p) in postings.iter().enumerate().filter(|(_, p)| p.date >= from && p.date <= to) {
         if !p.source_id.as_ref().is_some_and(&keep) {
             continue;
+        }
+        if let Some(share) = p.source_id.and_then(|id| gaps.income.get(&id)) {
+            let earned = |l: &&PostLine| chart.get(&l.account).kind == AccountType::Income;
+            out.market.add(share, p.lines.iter().filter(earned).map(|l| l.credit - l.debit).sum());
         }
         // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
         // 33(2); a purchase keeps its own tag.
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
-            for l in
-                p.lines.iter().filter(before_tax).filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES))
-            {
-                *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
+            let mut cost = Decimal::ZERO;
+            for l in p.lines.iter().filter(before_tax) {
+                // A reversed purchase's lines keep their tags too, but left the books with their add-backs.
+                let tag = match l.deductibility.as_deref().filter(|_| p.source == "disclosure") {
+                    None if chart.get(&l.account).role == Some(acct::TAX_PENALTIES) => "fine_penalty",
+                    None => {
+                        cost += l.debit - l.credit;
+                        continue;
+                    }
+                    Some(tag) => tag,
+                };
+                *out.by_deductibility.entry(tag.into()).or_default() += l.debit - l.credit;
+            }
+            let tax = untagged_corporate_tax(p, chart, cost);
+            if !tax.is_zero() {
+                *out.by_deductibility.entry("corporate_tax".into()).or_default() += tax;
             }
             continue;
         };
@@ -3956,15 +4069,48 @@ fn tax_summary(
                 None => by_tag.push((t, l.debit - l.credit)),
             }
         }
+        let id = p.source_id.unwrap_or_default();
+        // The excess in this entry, and the deduction it is part of.
+        let excess = gaps.cost.get(&id).map(|share| {
+            let of = deducted(p, chart, tag, before_tax);
+            let Some((above, below)) = assets.get(&i) else {
+                out.market.add(share, of);
+                return ((share.up + share.taxed) * of, of);
+            };
+            if share.taxed.is_zero() {
+                out.market.up += above;
+            }
+            out.market.down += below;
+            (*above, of)
+        });
         for (deductibility, cost) in by_tag.into_iter().filter(|(_, c)| !c.is_zero()) {
-            // The private share is added back whole; only the business share follows its category's rule.
-            let private = round2(cost * tag.private_percent / Decimal::ONE_HUNDRED);
-            *out.by_deductibility.entry(deductibility.to_string()).or_default() += cost - private;
-            out.private_use += private;
             if tag.connected_person {
                 out.connected_persons += cost;
             }
+            let left = match excess {
+                None => cost,
+                // The loss on a disposal is less than what it writes out: the excess may take all of it.
+                Some((above, _)) if p.source == "disposal" && cost > Decimal::ZERO => (cost - above).max(Decimal::ZERO),
+                Some((above, _)) if p.source == "disposal" => (cost - above).min(Decimal::ZERO),
+                Some((_, of)) if of.is_zero() => cost,
+                Some((above, of)) => cost - cost * above / of,
+            };
+            costs.push((deductibility, left, tag.private_percent, gaps.connected.contains(&id)));
         }
+    }
+    // The user's own figure of the excess is taken off the Connected Persons' costs in proportion.
+    let connected: Decimal = costs.iter().filter(|c| c.3).map(|c| c.1).sum();
+    let typed = if connected > Decimal::ZERO {
+        (gaps.typed_excess.max(Decimal::ZERO) / connected).min(Decimal::ONE)
+    } else {
+        Decimal::ZERO
+    };
+    for (deductibility, left, private_percent, paid_to_connected) in costs {
+        let cost = if paid_to_connected { left - left * typed } else { left };
+        // The private share is added back whole; only the business share follows its category's rule.
+        let private = round2(cost * private_percent / Decimal::ONE_HUNDRED);
+        *out.by_deductibility.entry(deductibility.to_string()).or_default() += cost - private;
+        out.private_use += private;
     }
     out
 }
@@ -4021,6 +4167,10 @@ impl Books {
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
         profit_and_loss_of(&self.src, &self.chart, from, to, basis, None)
     }
+    /// The same with what the values recorded in the returns change in `tax` (`TaxSummary::market`).
+    pub fn profit_and_loss_at_market(&self, from: Date, to: Date, basis: Basis, gaps: &Gaps) -> ProfitAndLoss {
+        profit_and_loss_with(&self.src, &self.chart, from, to, basis, None, gaps)
+    }
 }
 
 /// Building blocks for reports over many periods or companies (budgets, consolidation).
@@ -4075,7 +4225,7 @@ impl Books {
     }
     /// The tax tags of the expenses `keep` selects, from postings already derived.
     pub fn tax_summary(&self, postings: &[Posting], from: Date, to: Date, keep: impl Fn(&Uuid) -> bool) -> TaxSummary {
-        tax_summary(postings, &self.chart, &tags(&self.src), keep, from, to)
+        tax_summary(postings, &self.chart, &tags(&self.src), (&Gaps::default(), &HashMap::new()), keep, from, to)
     }
     pub fn invoices(&self) -> &[Stored] {
         &self.src.invoices
@@ -4198,6 +4348,18 @@ fn profit_and_loss_of(
     basis: Basis,
     filter: Option<&crate::dimensions::Filter>,
 ) -> ProfitAndLoss {
+    profit_and_loss_with(src, chart, from, to, basis, filter, &Gaps::default())
+}
+
+fn profit_and_loss_with(
+    src: &Sources,
+    chart: &Chart,
+    from: Date,
+    to: Date,
+    basis: Basis,
+    filter: Option<&crate::dimensions::Filter>,
+    gaps: &Gaps,
+) -> ProfitAndLoss {
     let of = |b: Basis| filter.map_or_else(|| derive(src, b), |f| f.apply(derive(src, b)));
     let postings = of(basis);
     let other = of(if basis == Basis::Cash { Basis::Accrual } else { Basis::Cash });
@@ -4217,7 +4379,9 @@ fn profit_and_loss_of(
             _ => Decimal::ZERO,
         })
         .sum();
-    pl.tax = tax_summary(&postings, chart, &tags(src), |_| true, from, to);
+    let assets = if gaps.cost.is_empty() { Vec::new() } else { register(src) };
+    let costs = assets.iter().filter(|a| gaps.cost.contains_key(&a.id)).map(|a| (a.id, a.cost)).collect();
+    pl.tax = tax_summary(&postings, chart, &tags(src), (gaps, &costs), |_| true, from, to);
     pl
 }
 
@@ -4690,7 +4854,7 @@ async fn accounts(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<R
             .into_iter()
             .map(|a| {
                 let b = balances.get(&a.code).copied().unwrap_or_default();
-                let natural = if matches!(a.kind, AccountType::Asset | AccountType::Expense) { b } else { -b };
+                let natural = if matches!(a.kind, AccountType::Asset | AccountType::Expense) { b } else { nz(-b) };
                 json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "role": a.role,
                         "subtype": a.subtype, "balance": natural })
             })
@@ -7010,6 +7174,187 @@ mod tests {
         }
     }
 
+    /// AED 100,000 worth 40,000 on the market: 60,000 first, then half of what is left as private use or client
+    /// entertainment. The same when the 60,000 is the user's own figure.
+    #[test]
+    fn the_excess_over_market_value_goes_before_private_use_and_tags() {
+        // Taxed whole by an earlier return, the 60,000 is not added again and only the 40,000 left has a private half.
+        let taxed = expense("2026-05-01", "100000", "other", |x| {
+            (x.vat_amount, x.private_percent) = (Decimal::ZERO, d("50"));
+        });
+        let gaps = Gaps {
+            cost: HashMap::from([(taxed.id, Gap { up: d("0.6"), ..Default::default() })]),
+            ..Default::default()
+        };
+        let src = sources_of(vec![], vec![taxed]);
+        let (from, to) = (day("2026-01-01"), day("2026-12-31"));
+        let pl = profit_and_loss_with(&src, &chart0(), from, to, Basis::Accrual, None, &gaps.taxed());
+        assert_eq!(crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::new()).total(), d("20000.00"));
+        for (tag, private, total) in [
+            ("client_entertainment", "0", "80000.00"),
+            ("normal", "50", "80000.00"),
+            ("normal", "0", "60000.00"),
+            ("client_entertainment", "50", "90000.00"),
+        ] {
+            let e = expense("2026-05-01", "100000", "other", |x| {
+                x.vat_amount = Decimal::ZERO;
+                x.private_percent = d(private);
+                x.deductibility = Some(tag.into());
+            });
+            let share = Gap { up: d("0.6"), ..Default::default() };
+            let recorded = Gaps { cost: HashMap::from([(e.id, share)]), ..Default::default() };
+            let typed = Gaps { typed_excess: d("60000"), connected: [e.id].into(), ..Default::default() };
+            let src = sources_of(vec![], vec![e]);
+            let added = |gaps: &Gaps, adj: &str| {
+                let (from, to) = (day("2026-01-01"), day("2026-12-31"));
+                let pl = profit_and_loss_with(&src, &chart0(), from, to, Basis::Accrual, None, gaps);
+                crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::from([("connected_excess".into(), d(adj))])).total()
+            };
+            assert_eq!((added(&recorded, "0"), added(&typed, "60000")), (d(total), d(total)), "{tag} {private}%");
+        }
+    }
+
+    /// An asset bought for AED 1,000,000, depreciated over ten years (8,333.33 a month), with a market value of
+    /// `share` less or more, what happened to it, and what the return adds and takes off in a period.
+    fn asset_market(share: Gap, data: AssetData) -> impl Fn(&str, &str, Basis) -> (Decimal, Decimal, Decimal) {
+        let e = expense("2026-01-01", "1000000", "other", |x| {
+            x.vat_amount = Decimal::ZERO;
+            x.capitalize = true;
+            x.useful_life_months = Some(120);
+        });
+        let gaps = Gaps { cost: HashMap::from([(e.id, share)]), ..Default::default() };
+        let asset = StoredAsset { id: Uuid::now_v7(), expense_id: Some(e.id), data };
+        let src = Sources { assets: vec![asset], ..sources_of(vec![], vec![e]) };
+        move |from, to, basis| {
+            let t = profit_and_loss_with(&src, &chart0(), day(from), day(to), basis, None, &gaps).tax;
+            (
+                round2(t.market.up),
+                round2(t.market.down),
+                round2(t.by_deductibility.get("normal").copied().unwrap_or_default()),
+            )
+        }
+    }
+
+    /// Worth 600,000 (MD 134/2023 Art. 3(1)(a) and 3(3); guide CTGACS1, example 9): no depreciation is deducted while
+    /// the book value is above 600,000, that is for 48 months of 8,333.33 and 0.16 of the 49th; after that all of it is.
+    #[test]
+    fn an_asset_above_market_value_deducts_nothing_until_it_is_down_to_it() {
+        let above = Gap { up: d("0.4"), ..Default::default() };
+        let of = asset_market(above, AssetData::default());
+        let (zero, year) = (d("0.00"), d("99999.96"));
+        assert_eq!(of("2026-01-01", "2026-01-31", Basis::Accrual), (d("8333.33"), zero, zero));
+        assert_eq!(of("2026-01-01", "2026-12-31", Basis::Accrual), (year, zero, zero));
+        assert_eq!(of("2030-01-01", "2030-01-31", Basis::Accrual), (d("0.16"), zero, d("8333.17")));
+        assert_eq!(of("2031-01-01", "2031-12-31", Basis::Accrual), (zero, zero, year));
+        assert_eq!(of("2026-01-01", "2035-12-31", Basis::Accrual), (d("400000.00"), zero, d("600000.00")));
+        // Bought in cash books it is all a cost when paid.
+        assert_eq!(of("2026-01-01", "2026-12-31", Basis::Cash), (d("400000.00"), zero, d("600000.00")));
+    }
+
+    /// The same asset sold on 30 June for 900,000: 49,999.98 of depreciation and 350,000.02 of the 950,000.02 written
+    /// out, so the gain is 900,000 - 600,000; of the loss in the books nothing is left for the tag. Half of it retired
+    /// that day takes half of what is left, 175,000.01, with it. A write-down of 250,000.02 to 700,000 is no deduction, and
+    /// 100,000 of it taken back a month later no income.
+    #[test]
+    fn the_excess_in_an_asset_goes_with_what_leaves_the_books() {
+        let above = || Gap { up: d("0.4"), ..Default::default() };
+        let zero = d("0.00");
+        let sold = AssetData { disposed: Some("2026-06-30".into()), proceeds: Some(d("900000")), ..Default::default() };
+        let of = asset_market(above(), sold);
+        assert_eq!(of("2026-06-01", "2026-06-30", Basis::Accrual), (d("358333.35"), zero, zero));
+        assert_eq!(of("2026-01-01", "2026-12-31", Basis::Accrual), (d("400000.00"), zero, zero));
+        let change = |date: &str, amount: &str| assets::Change { date: date.into(), amount: d(amount) };
+        let half = assets::Terms { partial_disposals: vec![change("2026-06-30", "500000")], ..Default::default() };
+        let of = asset_market(above(), AssetData { terms: half, ..Default::default() });
+        assert_eq!(of("2026-06-01", "2026-06-30", Basis::Accrual).0, d("183333.34"));
+        assert_eq!(of("2026-01-01", "2035-12-31", Basis::Accrual), (d("400000.00"), zero, d("600000.00")));
+        let moved = vec![change("2026-06-30", "250000.02"), change("2026-07-31", "-100000")];
+        let of = asset_market(
+            above(),
+            AssetData { terms: assets::Terms { impairments: moved, ..Default::default() }, ..Default::default() },
+        );
+        assert_eq!(of("2026-01-01", "2026-06-30", Basis::Accrual), (d("300000.00"), zero, zero));
+        assert_eq!(of("2026-01-01", "2035-12-31", Basis::Accrual), (d("400000.00"), zero, d("600000.00")));
+    }
+
+    /// Bought for 1,000,000 and worth 1,250,000 (Art. 3(1)(b); example 10): its depreciation stays what the books say,
+    /// and a sale is measured from the 250,000 more.
+    #[test]
+    fn an_asset_below_market_value_counts_the_difference_when_it_is_sold() {
+        let below = Gap { down: d("0.25"), ..Default::default() };
+        let sold =
+            AssetData { disposed: Some("2026-06-30".into()), proceeds: Some(d("1300000")), ..Default::default() };
+        let of = asset_market(below, sold);
+        let zero = d("0.00");
+        assert_eq!(of("2026-01-01", "2026-05-31", Basis::Accrual), (zero, zero, d("41666.65")));
+        assert_eq!(of("2026-06-01", "2026-06-30", Basis::Accrual), (zero, d("250000.00"), d("8333.33")));
+    }
+
+    /// A lease's payments are booked to its liability: the excess of a payment counts with it.
+    #[test]
+    fn the_excess_in_a_lease_payment_counts_with_the_payment() {
+        let mut e = expense("2026-03-31", "1000", "rent", |x| {
+            x.vat_amount = Decimal::ZERO;
+            x.lease_id = Some(Uuid::now_v7());
+        });
+        e.data.account = Some("2630".into());
+        let share = Gap { up: d("0.4"), ..Default::default() };
+        let gaps = Gaps { cost: HashMap::from([(e.id, share)]), ..Default::default() };
+        let src = sources_of(vec![], vec![e]);
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let (from, to) = (day("2026-01-01"), day("2026-12-31"));
+            let pl = profit_and_loss_with(&src, &chart0(), from, to, basis, None, &gaps);
+            assert_eq!(round2(pl.tax.market.up), d("400.00"), "{basis:?}");
+        }
+    }
+
+    /// AED 12,000 billed on 15 December for the next year, worth 15,000: the 3,000 is earned with the year's months, and
+    /// on the cash basis with the money (12,600 with VAT on 20 December).
+    #[test]
+    fn income_below_market_value_counts_as_it_is_earned() {
+        let inv =
+            invoice("invoice", "2026-12-15", "12000", Some(("2027-01-01", "2027-12-31")), &[("2026-12-20", "12600")]);
+        let share = Gap { up: d("0.25"), down: Decimal::ZERO, revenue: d("0.25"), taxed: Decimal::ZERO };
+        let gaps = Gaps { income: HashMap::from([(inv.id, share)]), ..Default::default() };
+        let src = sources_of(vec![inv], vec![]);
+        let of = |year: &str, basis| {
+            let (from, to) = (day(&format!("{year}-01-01")), day(&format!("{year}-12-31")));
+            let m = profit_and_loss_with(&src, &chart0(), from, to, basis, None, &gaps).tax.market;
+            (round2(m.up), round2(m.revenue))
+        };
+        let (none, all) = ((d("0.00"), d("0.00")), (d("3000.00"), d("3000.00")));
+        assert_eq!([of("2026", Basis::Accrual), of("2027", Basis::Accrual)], [none, all]);
+        assert_eq!([of("2026", Basis::Cash), of("2027", Basis::Cash)], [all, none]);
+    }
+
+    /// Corporate Tax set against 2600 on a cost account by a journal is added back, and a refund of it not taxed; bank
+    /// charges paid with the tax are a cost, and balances brought over from another app are no tax of the period.
+    #[test]
+    fn corporate_tax_on_a_cost_account_is_not_deducted() {
+        let books = Books { src: sources_of(vec![], vec![]), chart: chart0() };
+        let post = |lines: Vec<PostLine>| Posting {
+            date: day("2026-05-01"),
+            source: "journal",
+            source_id: Some(Uuid::now_v7()),
+            reference: String::new(),
+            memo: String::new(),
+            lines,
+        };
+        let (debit, credit) = (PostLine::debit, PostLine::credit);
+        let of = |lines: Vec<PostLine>| {
+            let t = books.tax_summary(&[post(lines)], day("2026-01-01"), day("2026-12-31"), |_| true);
+            t.by_deductibility.get("corporate_tax").copied().unwrap_or_default()
+        };
+        let (fees, bank, owed) = (acct::PROFESSIONAL_FEES, acct::BANK, acct::CORPORATE_TAX_PAYABLE);
+        assert_eq!(of(vec![debit(fees, d("18000")), credit(owed, d("18000"))]), d("18000"));
+        assert_eq!(of(vec![debit(owed, d("9000")), credit(fees, d("9000"))]), d("-9000"));
+        let paid = vec![debit(owed, d("18000")), debit(acct::BANK_CHARGES, d("50")), credit(bank, d("18050"))];
+        assert_eq!(of(paid), Decimal::ZERO);
+        let opening =
+            vec![debit(fees, d("50000")), credit(owed, d("18000")), credit(acct::RETAINED_EARNINGS, d("32000"))];
+        assert_eq!(of(opening), Decimal::ZERO);
+    }
+
     /// A normal cost of AED 1,000 and a regulatory fine of AED 2,000 on one account (7900): the fine stays a fine (CT
     /// Law Art. 33(2)) on both bases, paid in thirds on the cash basis (the shares add up to each line's cost) and taken
     /// back by a credit note.
@@ -7120,6 +7465,7 @@ mod tests {
                 false,
                 &Default::default(),
                 &no_adj,
+                Gaps::default(),
                 false,
                 vec![],
                 vec![],

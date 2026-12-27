@@ -1473,7 +1473,7 @@ are *previously declared*; the rows say what each box changes by; the corrected 
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
   account, or an asset account other than cash and bank, such as 1310 Input VAT suspended when it recovers deferred
   input tax; none when the books already hold the right figures, as after filing approved figures that differed from
-  the books) with 2100, 2150 or 2600, and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
+  the books) with 2100, 2150 or 2600 (a Corporate Tax difference is added back for Corporate Tax on any expense account), and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
 - **Before submission.** If a later return, even a draft, already corrects this period and box, submission stops with
   `409 already_corrected`. Remove the conflicting draft correction first. For Corporate Tax this holds for any error of

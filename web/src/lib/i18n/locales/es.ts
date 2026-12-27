@@ -12908,4 +12908,5 @@ export const es: Record<string, string> = {
   "v.not_a_statement": "Es un PDF, un libro de Excel, una imagen u otro archivo, no un extracto. Descargue el extracto de su banco en CSV, MT940, CAMT.053, OFX o QIF.",
   "err.same_person": "En esta nómina hay dos empleados con el mismo número de tarjeta laboral o Emirates ID en los mismos días: se pagaría dos veces a la misma persona. Indique una fecha de baja en el registro sobrante o elimínelo y vuelva a crear la nómina.",
   "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",
+  "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
 };

@@ -16,7 +16,19 @@ const HUNDRED: Decimal = Decimal::ONE_HUNDRED;
 pub fn round2(d: Decimal) -> Decimal {
     let mut r = d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     r.rescale(2);
+    // A negated or cancelled zero keeps its sign in `Decimal` and would be written "-0.00".
+    if r.is_zero() {
+        r.set_sign_positive(true);
+    }
     r
+}
+
+/// A written amount without the minus sign of a zero ("-0.00"): the cells of exports and PDFs, figures saved earlier.
+pub(crate) fn plain_zero(s: &str) -> &str {
+    match s.strip_prefix('-') {
+        Some(rest) if rest.starts_with('0') && rest.bytes().all(|b| matches!(b, b'0' | b'.')) => rest,
+        _ => s,
+    }
 }
 
 /// Distribute a rounded total over positive weights. Round the cumulative amount
@@ -266,6 +278,14 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rounded_zero_has_no_sign() {
+        for x in [-Decimal::ZERO, Decimal::new(-4, 3), Decimal::ONE - Decimal::ONE, -Decimal::new(0, 2)] {
+            assert_eq!(round2(x).to_string(), "0.00");
+        }
+        assert_eq!(round2(Decimal::new(-5, 3)).to_string(), "-0.01");
+    }
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {

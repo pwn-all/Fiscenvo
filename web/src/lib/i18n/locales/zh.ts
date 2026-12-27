@@ -12335,4 +12335,5 @@ export const zh: Record<string, string> = {
   "v.not_a_statement": "这是 PDF、Excel 工作簿、图片或其他文件，不是对账单。请从银行下载 CSV、MT940、CAMT.053、OFX 或 QIF 格式的对账单。",
   "err.same_person": "本次工资批次中有两名员工在相同日期使用相同的劳工卡号或 Emirates ID，同一人会被支付两次。请为多余的记录设置离职日期或将其删除，然后重新创建工资批次。",
   "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",
+  "ctx.tp_applied": "计入本期应纳税所得额（包括以前期间的单据）：调增 {up} · 调减 {down}。以高于市场价值购入的资产，在账面价值降至市场价值之前，折旧不得扣除。服务按所属月份计入，收付实现制下账单在付款时计入。",
 };

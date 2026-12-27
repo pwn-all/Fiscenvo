@@ -2965,3 +2965,202 @@ async fn legacy_loss_survives_two_disclosures() {
     assert_eq!(vd["after"]["taxable_income"], "860000.00");
     assert_eq!(vd["after"]["tax_due"], "43650.00");
 }
+
+/// A company of its own with AED `revenue` a year (from 2026), its owner Omar tagged and one bill of his for
+/// AED `net`; returns the API base path, the party and the bill.
+async fn paid_to_the_owner(
+    b: &mut Browser,
+    revenue: [&str; 2],
+    bill: Value,
+    related: bool,
+) -> (String, String, String) {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(b, "Falcon Trading LLC", calendar).await;
+    for (year, amount) in ["2026", "2027"].into_iter().zip(revenue) {
+        let sale = journal(&format!("{year}-02-01"), "1010", "4000", amount);
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(sale)).await;
+    }
+    let mut e = json!({ "date": "2026-12-20", "supplier_name": "Omar", "supplier_country": "AE", "description": "Cost",
+                        "category": "professional_fees", "currency": "AED", "net_amount": "1000000", "vat_amount": "0",
+                        "treatment": "zero", "recoverable_percent": "100" });
+    e.as_object_mut().unwrap().extend(bill.as_object().unwrap().clone());
+    let bill = b.ok("POST", &format!("{base}/expenses"), Some(e)).await["id"].as_str().unwrap().to_string();
+    let parties = json!({ "parties": [{ "name": "Omar", "country": "AE", "basis": "owner", "related_party": related,
+                                        "connected_person": !related }] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    (base, p["related_parties"][0]["id"].as_str().unwrap().to_string(), bill)
+}
+
+/// A cost of AED 100,000 worth 40,000, with revenue of 1,000,000: the 60,000 above market value is added back first, then
+/// half of the 40,000 left as client entertainment or private use (CT Law Arts. 32(1), 36(1)). The same with the market
+/// value recorded on the schedule and with the 60,000 entered by the user.
+#[tokio::test]
+async fn a_cost_above_market_value_is_added_back_once() {
+    let Some(mut b) = owner("ct-excess").await else { return };
+    for (extra, added, taxable, tax) in [
+        (json!({ "deductibility": "client_entertainment" }), "80000.00", "980000.00", "54450.00"),
+        (json!({ "private_percent": "50" }), "80000.00", "980000.00", "54450.00"),
+        (json!({}), "60000.00", "960000.00", "52650.00"),
+    ] {
+        let mut bill = json!({ "date": "2026-05-01", "net_amount": "100000" });
+        bill.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (base, party, _) = paid_to_the_owner(&mut b, ["1000000", "1000000"], bill, false).await;
+        let ct = format!("{base}/filings/ct/2026-01-01");
+        let seen = |f: &Value| {
+            let c = &f["ct"];
+            [&c["add_backs"]["total"], &c["taxable_income"], &c["tax_due"]].map(|x| x.as_str().unwrap().to_string())
+        };
+        let right = [added, taxable, tax].map(String::from);
+        let typed = json!({ "adjustments": { "connected_excess": "60000" }, "ct": {} });
+        assert_eq!(seen(&b.ok("PUT", &ct, Some(typed)).await), right, "entered, {extra}");
+        b.ok("PUT", &ct, Some(json!({ "adjustments": {}, "ct": {} }))).await;
+        let values = json!({ "tp_values": { format!("{party}:connected"): { "market_expenditure": "40000" } } });
+        b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+        assert_eq!(seen(&b.ok("GET", &ct, None).await), right, "recorded, {extra}");
+    }
+}
+
+/// AED 1,000,000 billed by the owner or a related party in December 2026 and worth 600,000: the excess is added back
+/// with what each period deducts (CT Law Art. 36(1)). The schedule of 2026 shows the whole 400,000.
+/// a) an asset of two years deducts nothing until its book value is down to 600,000 (MD 134/2023 Art. 3(1)(a), 3(3)):
+///    the 41,666.67 of December and 358,333.33 of the 500,000.04 of 2027 are added back;
+/// b) the rent of 2027: nothing in 2026, 400,000 in 2027;
+/// c) the same with 2026 filed under Small Business Relief: 2027 still reads the share from that return;
+/// d) on the cash basis, paid in January 2027: nothing in 2026, 400,000 in 2027.
+#[tokio::test]
+async fn the_excess_over_market_value_follows_the_deduction() {
+    let Some(mut b) = owner("ct-timing").await else { return };
+    let rent = json!({ "category": "rent", "service_start": "2027-01-01", "service_end": "2027-12-31" });
+    let asset = json!({ "date": "2026-12-01", "capitalize": true, "useful_life_months": 24 });
+    let unpaid = json!({ "due_date": "2027-01-31" });
+    let nil = json!({ "adjustments": {}, "ct": {} });
+    let relief = json!({ "adjustments": {}, "ct": {}, "sbr_elected": true });
+    let cash = json!({ "adjustments": {}, "ct": { "basis": "cash" } });
+    for (case, bill, related, revenue, options, before, taxable, tax) in [
+        // 1,000,000 - 41,666.67 + 41,666.67; 1,000,000 - 500,000.04 + 358,333.33
+        (
+            "asset",
+            &asset,
+            true,
+            ["1000000", "1000000"],
+            [&nil, &nil],
+            ["1000000.00", "858333.29"],
+            "858333.29",
+            "43500.00",
+        ),
+        (
+            "rent",
+            &rent,
+            false,
+            ["2000000", "2000000"],
+            [&nil, &nil],
+            ["2000000.00", "1400000.00"],
+            "1400000.00",
+            "92250.00",
+        ),
+        (
+            "relief",
+            &rent,
+            false,
+            ["2000000", "3000000"],
+            [&relief, &nil],
+            ["2000000.00", "2400000.00"],
+            "2400000.00",
+            "182250.00",
+        ),
+        (
+            "cash",
+            &unpaid,
+            false,
+            ["2000000", "2000000"],
+            [&cash, &cash],
+            ["2000000.00", "1400000.00"],
+            "1400000.00",
+            "92250.00",
+        ),
+    ] {
+        let (base, party, bill) = paid_to_the_owner(&mut b, revenue, bill.clone(), related).await;
+        let [first, second] = ["2026", "2027"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
+        let key = if related { format!("{party}:assets") } else { format!("{party}:connected") };
+        let values = json!({ "tp_values": { key: { "method": "cup", "market_expenditure": "600000" } } });
+        b.ok("PUT", &format!("{first}/classification"), Some(values)).await;
+        for (ct, body) in [&first, &second].into_iter().zip(options) {
+            b.ok("PUT", ct, Some(body.clone())).await;
+        }
+        if case == "cash" {
+            let paid = json!({ "date": "2027-01-15", "amount": "1000000", "method": "bank_transfer" });
+            b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(paid)).await;
+        }
+        let f = b.ok("GET", &first, None).await;
+        assert_eq!(f["ct"]["transfer_pricing"]["upward"], "400000.00", "{case}: the disclosure stays on the document");
+        assert_eq!(f["ct"]["income_before_losses"], before[0], "{case} 2026: {}", f["ct"]["add_backs"]);
+        if case == "asset" {
+            assert_eq!(f["ct"]["add_backs"]["transfer_pricing"], "41666.67");
+            assert_eq!(f["ct"]["tax_due"], "56250.00");
+        }
+        let check = |f: &Value, when: &str| {
+            let c = &f["ct"];
+            assert_eq!(c["income_before_losses"], before[1], "{case} 2027 {when}: {}", c["add_backs"]);
+            assert_eq!(
+                (c["taxable_income"].as_str(), c["tax_due"].as_str()),
+                (Some(taxable), Some(tax)),
+                "{case} {when}"
+            );
+        };
+        check(&b.ok("GET", &second, None).await, "after an open return");
+        file(&mut b, &first, "2027-01-20").await;
+        let f = b.ok("GET", &second, None).await;
+        check(&f, "after a filed return");
+        let added = if case == "asset" { "358333.33" } else { "400000.00" };
+        assert_eq!(f["ct"]["transfer_pricing"]["applied"], json!({ "upward": added, "downward": "0.00" }), "{case}");
+        assert_eq!(b.ok("GET", &first, None).await["changed_since_approval"], false, "{case}");
+    }
+}
+
+/// Corporate Tax is not deductible whatever expense account holds it (CT Law Art. 33(6)): 2026 filed on 1,000,000 and
+/// corrected by +200,000 books 18,000 on 6700; then by -100,000, 9,000 back; a journal sets 5,000 more against 2600.
+/// 2027 earns 1,000,000: its profit is 986,000 and its taxable income 1,000,000.
+#[tokio::test]
+async fn corporate_tax_booked_to_another_account_is_added_back() {
+    let Some(mut b) = owner("ct-booked").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut b, "Falcon Trading LLC", calendar).await;
+    for entry in [
+        journal("2026-02-01", "1010", "4000", "1000000"),
+        journal("2027-02-01", "1010", "4000", "1000000"),
+        journal("2027-03-01", "6700", "2600", "5000"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(entry)).await;
+    }
+    let [ct26, ct27] = ["2026", "2027"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
+    file(&mut b, &ct26, "2027-01-05").await;
+    for (amount, on) in [("200000", "2027-01-10"), ("-100000", "2027-01-11")] {
+        let body = json!({ "rows": [{ "box": "taxable_income", "amount": amount }], "reason": "Left out",
+                           "aware_on": on, "book_to": "6700" });
+        let vd = b.ok("POST", &format!("{ct26}/disclosures"), Some(body)).await;
+        let path = format!("{base}/disclosures/{}", vd["id"].as_str().unwrap());
+        b.ok("POST", &format!("{path}/approve"), None).await;
+        let sent =
+            json!({ "reference": format!("VD-{on}"), "submitted_on": on, "tax_assessment": { "issued": false } });
+        b.ok("POST", &format!("{path}/submit"), Some(sent)).await;
+    }
+    let f = b.ok("GET", &ct27, None).await;
+    assert_eq!(f["ct"]["accounting_profit"], "986000.00", "{}", f["ct"]["pnl"]);
+    assert_eq!(f["ct"]["add_backs"]["corporate_tax"], "14000.00", "{}", f["ct"]["add_backs"]);
+    assert_eq!(f["ct"]["taxable_income"], "1000000.00");
+}
+
+/// A Qualifying Free Zone Person with nothing taxable makes no tax loss: 0.00, on the return and in its file.
+#[tokio::test]
+async fn a_loss_of_nothing_has_no_sign() {
+    let Some(mut b) = owner("fz-zero").await else { return };
+    let (base, fz, _) = free_zone(&mut b).await;
+    sell(&mut b, &base, &fz, "2024-03-01", "100000").await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2024-06-30", "6300", "1010", "400000"))).await;
+    let ct = format!("{base}/filings/ct/2024-01-01");
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!((&f["ct"]["accounting_profit"], &f["ct"]["losses"]["created"]), (&json!("-300000.00"), &json!("0.00")));
+    assert!(!f.to_string().contains("\"-0.00\""), "{f}");
+    let csv = String::from_utf8(download(&b, &format!("{ct}/export?format=csv")).await).unwrap();
+    assert!(csv.contains("\"losses.created\",\"0.00\"") && !csv.contains("\"-0.00\""), "{csv}");
+}
