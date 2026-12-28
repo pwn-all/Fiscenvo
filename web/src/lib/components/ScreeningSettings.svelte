@@ -89,7 +89,7 @@
 		<Field id="scr-reason" label={t('scr.reason')} bind:value={reason} />
 		<ul class="list">
 			{#each hits as h (h.id)}
-				<li class="row between wrap">
+				<li class="row between wrap hit">
 					<span class="stack tiny">
 						<span><strong>{h.name ?? '—'}</strong> · {tc('scr.kind', h.kind)} · {tc('scr.status', h.status)}{#if h.deadline}{' · '}<bdi>{date(h.deadline)}</bdi>{/if}</span>
 						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}{#if h.listed_born}{' · '}{t('scr.born', { when: h.listed_born })}{/if}{#if h.alias}{' · '}{t(h.alias_low ? 'scr.alias_low' : 'scr.alias', { name: h.alias })}{/if}</span>{/if}
@@ -104,3 +104,9 @@
 		</ul>
 	{/if}
 </section>
+
+<style>
+	.hit {
+		padding-block: 12px;
+	}
+</style>

@@ -2721,7 +2721,7 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     let (status, _) = owner.call("POST", &counted(&list[0].0), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "once");
     let left = list[1].clone();
-    assert_eq!(listed(&mut owner).await, [left.clone()], "the other one may have gone the same way");
+    assert_eq!(listed(&mut owner).await, std::slice::from_ref(&left), "the other one may have gone the same way");
     let mut noted = owner.ok("GET", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), None).await;
     noted["notes"] = json!("Paid at the exchange house");
     owner.ok("PUT", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), Some(noted)).await;

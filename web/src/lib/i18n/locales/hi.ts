@@ -11305,7 +11305,7 @@ export const hi: Record<string, string> = {
   "rev.empty": "समीक्षा के लिए कुछ भी प्रतीक्षा नहीं कर रहा है।",
   "rev.note": "आंतरिक नोट",
   "rev.mark": "समीक्षा किया हुआ चिह्नित करें",
-  "rev.open": "खोलें",
+  "rev.open": "खुले",
   "rev.closed": "समीक्षित",
   "aml.nav": "एएमएल",
   "aml.title": "एएमएल",

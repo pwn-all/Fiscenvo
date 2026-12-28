@@ -136,7 +136,7 @@
 
 <svelte:head><title>{t('aml.title')} · {t('app.name')}</title></svelte:head>
 
-<div class="page">
+<div class="page stack">
 	<div class="page-head">
 		<div class="stack tight">
 			<h1>{t('aml.title')}</h1>
@@ -166,7 +166,7 @@
 		{:else}
 			<ul class="list">
 				{#each cases as c (c.id)}
-					<li class="stack tight">
+					<li class="stack tight entry">
 						<div class="row between wrap">
 							<span>{#if c.name}<strong>{c.name}</strong>{' · '}{/if}{tc('aml.kind', c.report_kind)} · {tc('aml.status', c.status)}</span>
 							<span>{date(c.due_on)}</span>
@@ -211,7 +211,7 @@
 			<p class="small muted">{t('aml.transfers_hint')} <a href={FIU} target="_blank" rel="noreferrer">{t('aml.fiu')}</a></p>
 			<ul class="list">
 				{#each transfers as x (x.id)}
-					<li class="row between wrap">
+					<li class="row between wrap entry">
 						<span>{#if x.name}<strong><bdi>{x.name}</bdi></strong>{' · '}{/if}{date(x.date)}{' · '}<bdi>{money(x.amount)}</bdi></span>
 						{#if isAdmin()}<button class="btn sm" type="button" disabled={busy} onclick={() => count(x)}>{t('aml.transfer_count')}</button>{/if}
 					</li>
@@ -220,3 +220,9 @@
 		</section>
 	{/if}
 </div>
+
+<style>
+	.entry {
+		padding-block: 12px;
+	}
+</style>

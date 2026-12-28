@@ -65,7 +65,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'va.live_note': 'يقوم البنك بفتح حساب حقيقي لهذا العميل.',
 	'va.go': 'فتح الحساب في البنك',
 	'va.status.pending': 'قيد الفتح',
-	'va.status.active': 'فتح',
+	'va.status.active': 'مفتوح',
 	'va.status.closing': 'قيد الإغلاق',
 	'va.status.rejected': 'مرفوض من قبل البنك',
 	'va.status.closed': 'مغلق',
