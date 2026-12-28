@@ -331,6 +331,15 @@ pub enum NotBrought {
     Left,
 }
 
+/// What one fetch read of a provider's received documents.
+pub struct Inbox {
+    pub docs: Vec<Incoming>,
+    /// Where the next one goes on.
+    pub next: Option<String>,
+    /// It read to the end of the provider's list: what the list no longer names is not to be had there any more.
+    pub complete: bool,
+}
+
 /// Pages of a provider's received documents, and new documents, one fetch reads at most (the rest comes next time).
 const INBOX_PAGES: u32 = 10;
 const INBOX_DOCS: usize = 100;
@@ -386,12 +395,12 @@ pub async fn incoming(
     tin: Option<&str>,
     cursor: Option<&str>,
     known: &HashSet<String>,
-) -> AppResult<(Vec<Incoming>, Option<String>)> {
+) -> AppResult<Inbox> {
     match s.provider.as_str() {
         "acube" => acube::incoming(st, s, tin, cursor, known).await,
         "flick" => flick::incoming(st, s, cursor, known).await,
         "http" => bridge_incoming(st, s, cursor, known).await,
-        _ => Ok((Vec::new(), cursor.map(str::to_string))),
+        _ => Ok(Inbox { docs: Vec::new(), next: cursor.map(str::to_string), complete: false }),
     }
 }
 
@@ -404,7 +413,7 @@ async fn bridge_incoming(
     s: &AspSettings,
     cursor: Option<&str>,
     known: &HashSet<String>,
-) -> AppResult<(Vec<Incoming>, Option<String>)> {
+) -> AppResult<Inbox> {
     let start = cursor;
     let (mut out, mut cursor) = (Vec::<Incoming>::new(), start.map(str::to_string));
     let mut again: Option<Option<String>> = None;
@@ -431,7 +440,7 @@ async fn bridge_incoming(
             Ok(body) => body,
             // What was read before a later page failed is kept; the failure is told once there is nothing else to tell.
             Err(e) if !out.iter().any(|x| x.xml.is_ok()) => return Err(e),
-            Err(_) => return Ok((out, again.unwrap_or(cursor))),
+            Err(_) => return Ok(Inbox { docs: out, next: again.unwrap_or(cursor), complete: false }),
         };
         let docs = body["documents"].as_array().map_or(&[][..], Vec::as_slice);
         for d in docs {
@@ -451,13 +460,14 @@ async fn bridge_incoming(
             out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
         }
         let next = reference(&body["next"]).map(str::to_string);
-        if docs.is_empty() || next.is_none() || next == cursor || full(&out) {
-            return Ok((out, again.unwrap_or(next.or(cursor))));
+        let complete = docs.is_empty() || next.is_none() || next == cursor;
+        if complete || full(&out) {
+            return Ok(Inbox { docs: out, next: again.unwrap_or(next.or(cursor)), complete });
         }
         cursor = next;
     }
     let next = resume(start, again, cursor, &mut out);
-    Ok((out, next))
+    Ok(Inbox { docs: out, next, complete: false })
 }
 
 /// Where the next fetch starts once this one read all its pages, up to `at`: before the first incomplete document
@@ -892,7 +902,7 @@ mod acube {
         tin: Option<&str>,
         cursor: Option<&str>,
         known: &HashSet<String>,
-    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
+    ) -> AppResult<Inbox> {
         let tin = tin.ok_or_else(|| asp_error("The company has no TIN, by which A-Cube lists its documents"))?;
         with_session(st, s, |token| incoming_as(st, s, tin, cursor, known, token)).await
     }
@@ -904,7 +914,7 @@ mod acube {
         cursor: Option<&str>,
         known: &HashSet<String>,
         token: String,
-    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
+    ) -> AppResult<Inbox> {
         let tin = url::form_urlencoded::byte_serialize(tin.as_bytes()).collect::<String>();
         let mut out: Vec<Incoming> = Vec::new();
         let paths = ["/invoices", "/credit-notes"];
@@ -917,7 +927,7 @@ mod acube {
         for (i, path) in paths.iter().enumerate().skip(start) {
             loop {
                 if left == 0 || full(&out) {
-                    return Ok((out, Some(format!("{i}:{page}"))));
+                    return Ok(Inbox { docs: out, next: Some(format!("{i}:{page}")), complete: false });
                 }
                 left -= 1;
                 let asked = format!("{path}?direction=incoming&itemsPerPage=100&page={page}&tin={tin}");
@@ -929,7 +939,7 @@ mod acube {
                     if full(&out) {
                         // The byte cap can fall in the middle of a page. Resume here and skip
                         // the references committed with this batch.
-                        return Ok((out, Some(format!("{i}:{page}"))));
+                        return Ok(Inbox { docs: out, next: Some(format!("{i}:{page}")), complete: false });
                     }
                     let Ok(id_path) = segment(id) else { continue };
                     let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id_path}/source"))?;
@@ -948,7 +958,7 @@ mod acube {
             }
             page = 1;
         }
-        Ok((out, None))
+        Ok(Inbox { docs: out, next: None, complete: true })
     }
 
     /// The company's legal entity at A-Cube (`GET /legal-entities`, the account's, read until the one of `tin`): its
@@ -1126,7 +1136,7 @@ mod flick {
         s: &AspSettings,
         cursor: Option<&str>,
         known: &HashSet<String>,
-    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
+    ) -> AppResult<Inbox> {
         let (mut out, mut at): (Vec<Incoming>, Option<String>) = (Vec::new(), cursor.map(str::to_string));
         let mut again: Option<Option<String>> = None;
         for page in 0..INBOX_PAGES {
@@ -1160,7 +1170,7 @@ mod flick {
                     continue;
                 }
                 if full(&out) {
-                    return Ok((out, again.unwrap_or(at)));
+                    return Ok(Inbox { docs: out, next: again.unwrap_or(at), complete: false });
                 }
                 let mut key = HeaderValue::from_str(s.api_key.as_deref().unwrap_or_default())
                     .map_err(|_| asp_error("The Flick API key is not valid"))?;
@@ -1185,11 +1195,11 @@ mod flick {
                 at = Some(next.to_string());
             }
             if p["has_more"] != true {
-                return Ok((out, again.unwrap_or(at)));
+                return Ok(Inbox { docs: out, next: again.unwrap_or(at), complete: true });
             }
         }
         let next = super::resume(cursor, again, at, &mut out);
-        Ok((out, next))
+        Ok(Inbox { docs: out, next, complete: false })
     }
 
     /// `GET /v1/peppol/lookup/{scheme:value}`: `data.is_registered`, false being an answer, not an error.

@@ -1101,3 +1101,118 @@ async fn a_fixed_link_is_not_offered_for_another_amount() {
     let sent = ceo.ok("POST", &format!("{path}/whatsapp"), None).await;
     assert_eq!(sent["pay_url"], "https://buy.stripe.com/test_3");
 }
+
+/// The sanctions list naming `name`, loaded by an owner; the match with it, to be decided.
+async fn listed(b: &mut Browser, base: &str, name: &str) -> Value {
+    let xml = format!("<CONSOLIDATED_LIST><ENTITY><FIRST_NAME>{name}</FIRST_NAME></ENTITY></CONSOLIDATED_LIST>");
+    let file = format!("data:application/xml;base64,{}", data_encoding::BASE64.encode(xml.as_bytes()));
+    let list = json!({ "version": "2026-12-20", "filename": "un.xml", "file": file });
+    b.ok("POST", &format!("{base}/screening/lists"), Some(list)).await;
+    b.ok("GET", &format!("{base}/screening/hits"), None).await[0].clone()
+}
+
+/// A customer matched on a list loaded after its invoices were issued: no cheque of it is taken or presented, nothing is
+/// refunded, sold at the till or asked for online. What it paid all the same is recorded, and the invoice names the hold.
+#[tokio::test]
+async fn a_hold_stops_money_in_and_out() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let (stripe_url, stripe) = fake_stripe().await;
+    let mut cfg = test_config(url);
+    cfg.stripe_api_url = stripe_url;
+    cfg.plugins.key = None; // fixed links
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("hold-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    let settings = json!({ "provider": "stripe", "secret_key": "rk_test_123" });
+    ceo.ok("PUT", &format!("{base}/payment-settings"), Some(settings)).await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let bank = id(&ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Current" }))).await);
+    let beans = json!({ "name": "Beans", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED", "tax_category": "S" });
+    let beans = id(&ceo.ok("POST", &format!("{base}/items"), Some(beans)).await);
+    ceo.ok("POST", &format!("{base}/pos/sessions"), Some(json!({ "float": "0", "device": "d1" }))).await;
+
+    // Before the list: one invoice paid by card with a credit note, one with a link out, one with a cheque in hand.
+    let mut invoices = Vec::new();
+    for _ in 0..4 {
+        invoices.push(id(&issue(&mut ceo, &base, &customer).await));
+    }
+    let card = |n: u32| {
+        json!({ "id": format!("cs_{n}"), "payment_link": format!("plink_{n}"), "payment_status": "paid", "currency": "aed",
+                "amount_total": 105000, "payment_intent": format!("pi_{n}"), "created": 1_796_000_000 })
+    };
+    for i in &invoices[..2] {
+        ceo.ok("POST", &format!("{base}/invoices/{i}/payment-link"), None).await;
+    }
+    stripe.lock().unwrap().paid.push(card(1));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{}", invoices[0]), None).await;
+    assert!(paid.get("sanctions_hold").is_none());
+    let note = id(&ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", invoices[0]), None).await);
+    ceo.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    let cheque = |number: &str, invoice: &str| {
+        json!({ "direction": "in", "number": number, "bank": "ENBD", "contact_id": customer["id"], "amount": "1050", "date": "2026-11-30",
+                "cheque_date": "2026-11-30", "links": [{ "kind": "invoice", "id": invoice, "amount": "1050" }] })
+    };
+    let mut held = Vec::new();
+    for (number, invoice) in [("000101", &invoices[2]), ("000102", &invoices[3])] {
+        held.push(id(&ceo.ok("POST", &format!("{base}/cheques"), Some(cheque(number, invoice))).await));
+    }
+    ceo.ok("POST", &format!("{base}/cheques/{}/deposit", held[0]), Some(json!({ "account_id": bank }))).await;
+
+    let hit = listed(&mut ceo, &base, "OASIS LLC").await;
+    assert_eq!(hit["status"], "potential");
+    let refund = json!({ "payment_id": paid["payments"][0]["id"], "amount": "1050" });
+    let sale = |customer: Value| {
+        json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "customer_id": customer, "device": "d1",
+                "payments": [{ "method": "cash", "amount": "105" }], "client_id": uuid::Uuid::new_v4() })
+    };
+    let money = json!({ "date": "2026-11-30", "amount": "10", "method": "30" });
+    for (path, body) in [
+        ("cheques".to_string(), cheque("000103", &invoices[1])),
+        (format!("cheques/{}/deposit", held[1]), json!({ "account_id": bank })),
+        (format!("invoices/{note}/refunds"), refund.clone()),
+        (format!("invoices/{}/payment-link", invoices[1]), Value::Null),
+        (format!("invoices/{}/payments", invoices[1]), money),
+        ("pos/sales".into(), sale(customer["id"].clone())),
+    ] {
+        let (status, e) = ceo.call("POST", &format!("{base}/{path}"), (!body.is_null()).then_some(body)).await;
+        assert_eq!((status, e["error"].as_str()), (StatusCode::CONFLICT, Some("sanctions_hold")), "{path}: {e}");
+    }
+    assert!(!stripe.lock().unwrap().requests.iter().any(|r| r.0 == "/v1/refunds"), "the provider was not asked");
+    ceo.ok("POST", &format!("{base}/pos/sales"), Some(sale(Value::Null))).await; // anybody else
+
+    // The link sent before is paid, and the bank pays the cheque presented before: recorded, with the hold beside them.
+    stripe.lock().unwrap().paid.push(card(2));
+    assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    ceo.ok("POST", &format!("{base}/cheques/{}/clear", held[0]), Some(json!({ "account_id": bank }))).await;
+    for i in &invoices[1..3] {
+        let shown = ceo.ok("GET", &format!("{base}/invoices/{i}"), None).await;
+        assert_eq!(
+            (shown["totals"]["due"].as_str(), &shown["sanctions_hold"]),
+            (Some("0.00"), &json!(true)),
+            "{shown}"
+        );
+    }
+
+    // Cleared, the refund goes.
+    let decision = json!({ "decision": "false_positive", "reason": "Another company", "revision": hit["revision"] });
+    ceo.ok("PUT", &format!("{base}/screening/hits/{}", hit["id"].as_str().unwrap()), Some(decision)).await;
+    let done = ceo.ok("POST", &format!("{base}/invoices/{note}/refunds"), Some(refund)).await;
+    assert_eq!(done["online_refunds"][0]["status"], "refunded", "{done}");
+}

@@ -1248,6 +1248,26 @@ async fn a_match_checked_before_the_debit_was_recorded_records_nothing() {
     assert_eq!(line["items"][0]["status"], "unmatched", "{line}");
 }
 
+/// A debit sent before its customer was matched on a sanctions list and paid by the bank afterwards is recorded, or its
+/// invoice would still ask for the money; the invoice names the hold, and nothing new is collected.
+#[tokio::test]
+async fn a_debit_paid_after_the_hold_is_recorded_beside_it() {
+    let Some(mut w) = Dd::new("dd-hold").await else { return };
+    let inv = invoice(&mut w.ceo, &w.base, &w.customer, "100").await;
+    let (c, key) = w.sent(&inv, json!([{ "date": day(0), "amount": "105" }])).await;
+    let xml = "<CONSOLIDATED_LIST><ENTITY><FIRST_NAME>OASIS RETAIL LLC</FIRST_NAME></ENTITY></CONSOLIDATED_LIST>";
+    let file = format!("data:application/xml;base64,{}", data_encoding::BASE64.encode(xml.as_bytes()));
+    let list = json!({ "version": "2026-12-20", "filename": "un.xml", "file": file });
+    w.ceo.ok("POST", &format!("{}/screening/lists", w.base), Some(list)).await;
+    w.fake.lock().unwrap().held.insert(key, "paid");
+    let checked = w.acc.ok("POST", &w.dd(&format!("collections/{c}/status")), None).await;
+    assert!(checked["instalments"][0]["payment_id"].is_string(), "{checked}");
+    let doc = w.acc.ok("GET", &format!("{}/invoices/{inv}", w.base), None).await;
+    assert_eq!((doc["totals"]["due"].as_str(), &doc["sanctions_hold"]), (Some("0.00"), &json!(true)), "{doc}");
+    let (status, e) = w.adm.call("POST", &w.dd("mandates"), Some(mandate(&w.customer, IBAN))).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::CONFLICT, Some("sanctions_hold")), "{e}");
+}
+
 /// A transaction a test holds open, with its backend's pid.
 type Held = (i32, sqlx::Transaction<'static, sqlx::Postgres>);
 

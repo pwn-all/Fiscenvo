@@ -615,6 +615,8 @@ export type Invoice = InvoiceInput & {
 	online_payment?: OnlinePayment;
 	/** Refunds of its online payments through their provider; on a credit note (GET), its own. */
 	online_refunds?: OnlineRefund[];
+	/** The customer has a sanctions match nobody cleared, or a confirmed one. */
+	sanctions_hold?: true;
 	/** Paid beyond the total and not refunded: a credit on the customer. */
 	overpaid?: string;
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
@@ -1659,6 +1661,8 @@ export type ImportResult = {
 	duplicates?: { row: number; date?: string; of_row?: number }[];
 	/** The Central Bank's rate a foreign-currency purchase without one of its own is brought in at. */
 	rates?: { row: number; currency: string; rate: string; date: string }[];
+	/** What an advance, a credit note, a loan or an open cheque had settled of a bill: owed again here. */
+	applied?: { row: number; amount: string; currency: string }[];
 	errors: { section?: string; row: number; fields: Record<string, string> }[];
 };
 

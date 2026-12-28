@@ -2255,10 +2255,26 @@ async fn failing_background_work_shows_on_the_plugins_page_and_in_the_bell() {
     }
     let rung = bell(&mut w.owner).await;
     assert_eq!((rung.len(), rung[0]["title"].as_str()), (1, Some("Probe")), "{rung:?}");
+    // A job made eight days ago that failed today is kept for a week from its failure, as a weekly schedule's is.
+    let db = w.db.clone();
+    let failed = async |sql: &'static str| {
+        sqlx::query(sql).bind(&id).execute(&db).await.unwrap();
+        fiscenvo::plugins::jobs::prune(&db).await.unwrap();
+        let left = "SELECT count(*) FROM plugin_jobs WHERE install_id = $1::uuid AND state = 'failed'";
+        sqlx::query_scalar::<_, i64>(left).bind(&id).fetch_one(&db).await.unwrap()
+    };
+    let old = "UPDATE plugin_jobs SET created_at = now() - interval '8 days' WHERE install_id = $1::uuid";
+    assert_eq!(failed(old).await, 1);
     assert_eq!(bell(&mut w.owner).await, rung, "the same notice, not another");
     assert!(bell(&mut w.member("accountant").await).await.is_empty(), "owners and admins manage plugins");
-    w.owner.ok("PUT", &format!("{page}/enabled"), Some(json!({ "enabled": false }))).await;
-    assert!(bell(&mut w.owner).await.is_empty());
+    for (enabled, rings) in [(false, 0), (true, 1)] {
+        w.owner.ok("PUT", &format!("{page}/enabled"), Some(json!({ "enabled": enabled }))).await;
+        assert_eq!(bell(&mut w.owner).await.len(), rings);
+    }
+    let past =
+        "UPDATE plugin_jobs SET error_at = now() - interval '8 days' WHERE install_id = $1::uuid AND state = 'failed'";
+    assert_eq!(failed(past).await, 0);
+    assert!(bell(&mut w.owner).await.is_empty(), "gone with the job");
 }
 
 /// Uninstalling a plugin with a background grant rotates the key. Two uninstalls at once (a double click) both

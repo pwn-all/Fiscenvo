@@ -37,7 +37,13 @@ Transmission](E-INVOICING.md#transmission)).
   says so. One without a usable reference (none, or over 1,024 bytes) can only be counted. For Flick and the bridge the feed position stays before the first such document. Once a fetch that
   started there has read ten pages from it on, the position moves on: the notice then says that the document is no longer
   asked for (`error_code: left`), and the bell keeps it (`einvoice_in_left`) until its XML is uploaded or it is dismissed.
-  A notice of another provider's document says the same after the first fetch from the new one. An upload that names the notice (`notice`) takes its place, received when the notice was. An answer of 401 or 429, or no
+  A notice says the same once the provider's list was read to its end, over several fetches if it is long, without naming the
+  document; each document counts by itself, whatever others are still missing. So does a notice of another provider's document
+  after the first fetch from the new one.
+- **Uploading a missing one.** An upload that names the notice (`notice`) is shown in its place, received when the notice was.
+  The provider goes on being asked. When it gives the same document, the two are one; when it gives another one, that one comes in
+  with the day of the notice, and the upload stays as a document received the day it was uploaded (unless it is booked).
+  Dismissing the upload brings the notice back. An answer of 401 or 429, or no
   connection, fails the fetch: the whole of it is tried again.
 - **What the last fetch could not bring in** is kept for the company (`companies.einvoice_inbound_problem`: the error's
   code, or how many documents came incomplete, and when) and shown on Purchases → Incoming e-invoices and in the bell

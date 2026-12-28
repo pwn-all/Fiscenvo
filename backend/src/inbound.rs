@@ -1178,6 +1178,13 @@ struct InboundDoc {
     /// Why a blocking check was overridden when booked as a sale (kept here because the sale's notes are printed).
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmed: Option<String>,
+    /// On the notice of a document the provider did not give: the one a member uploaded as it. The notice is out of sight
+    /// while that one is there, and the provider goes on being asked: what it gives is what the document is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uploaded: Option<Uuid>,
+    /// On such a notice: the provider listed it since its list was last read to the end (`leave_unlisted`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    listed: bool,
 }
 
 impl InboundDoc {
@@ -1390,6 +1397,14 @@ macro_rules! freed {
 }
 
 async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let mut all = load_kept(st, ctx).await?;
+    let there: std::collections::HashSet<Uuid> = all.iter().filter(|s| s.status != "dismissed").map(|s| s.id).collect();
+    all.retain(|s| s.doc.uploaded.is_none_or(|by| !there.contains(&by)));
+    Ok(all)
+}
+
+/// Every document kept, with the notices an upload stands in for (`InboundDoc::uploaded`).
+async fn load_kept(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
     open_pending(st, ctx).await?;
     let rows = sqlx::query(concat!(
         "SELECT id, source, CASE WHEN ",
@@ -1431,6 +1446,14 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
         });
     }
     Ok(out)
+}
+
+/// Whether the document a member uploaded for a notice (`InboundDoc::uploaded`) is still there.
+async fn stands_in(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, by: Option<Uuid>) -> AppResult<bool> {
+    let Some(by) = by else { return Ok(false) };
+    let there =
+        "SELECT EXISTS (SELECT 1 FROM inbound_invoices WHERE id = $1 AND company_id = $2 AND status <> 'dismissed')";
+    Ok(sqlx::query_scalar(there).bind(by).bind(ctx.id).fetch_one(db).await?)
 }
 
 async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
@@ -1574,16 +1597,16 @@ pub(crate) async fn mirrored(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
         .collect())
 }
 
-/// `notice`: the provider's document this is the XML of, which could not be brought in. A readable one takes its place,
-/// known by the provider's reference and received when the notice was.
+/// `notice`: the provider's document this is the XML of, as a member says, which could not be brought in. A readable one is
+/// shown in its place, received when the notice was, until it is dismissed or the provider gives another one.
 async fn store_doc(st: &AppState, ctx: &CompanyCtx, doc: InboundDoc, notice: Option<Uuid>) -> AppResult<Stored> {
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    let (mut asp_ref, mut first): (Option<String>, Option<time::OffsetDateTime>) = (None, None);
+    let mut first: Option<time::OffsetDateTime> = None;
     if let Some(notice) = notice.filter(|_| doc.parsed.is_some()) {
         let row = sqlx::query(
-            "DELETE FROM inbound_invoices WHERE id = $1 AND company_id = $2 AND source = 'asp' AND status = 'invalid' \
-             AND data IS NOT NULL RETURNING asp_ref, received_at, data",
+            "SELECT received_at, data FROM inbound_invoices WHERE id = $1 AND company_id = $2 AND source = 'asp' \
+             AND status = 'invalid' AND data IS NOT NULL FOR UPDATE",
         )
         .bind(notice)
         .bind(ctx.id)
@@ -1591,20 +1614,25 @@ async fn store_doc(st: &AppState, ctx: &CompanyCtx, doc: InboundDoc, notice: Opt
         .await?
         .ok_or_else(|| AppError::field("notice", "invalid"))?;
         let was: InboundDoc = open_doc(&ctx.dek, "inbound_invoices", notice, &row.get::<Vec<u8>, _>("data"))?;
-        if !was.xml.is_empty() {
+        if !was.xml.is_empty() || stands_in(&mut tx, ctx, was.uploaded).await? {
             return Err(AppError::field("notice", "invalid"));
         }
-        (asp_ref, first) = (row.get("asp_ref"), Some(row.get("received_at")));
+        first = Some(row.get("received_at"));
+        let now = InboundDoc { uploaded: Some(id), ..was };
+        sqlx::query("UPDATE inbound_invoices SET data = $2 WHERE id = $1")
+            .bind(notice)
+            .bind(seal_doc(&ctx.dek, "inbound_invoices", notice, &now))
+            .execute(&mut *tx)
+            .await?;
     }
     let received_at: time::OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO inbound_invoices (id, company_id, source, status, data, asp_ref, received_at) \
-         VALUES ($1, $2, 'upload', $3, $4, $5, coalesce($6, now())) RETURNING received_at",
+        "INSERT INTO inbound_invoices (id, company_id, source, status, data, received_at) \
+         VALUES ($1, $2, 'upload', $3, $4, coalesce($5, now())) RETURNING received_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(doc.status())
     .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
-    .bind(asp_ref)
     .bind(first)
     .fetch_one(&mut *tx)
     .await?;
@@ -1662,7 +1690,8 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
     let mut left = Vec::new();
     for (id, data) in rows {
         let doc: InboundDoc = open_doc(&ctx.dek, "inbound_invoices", id, &data)?;
-        if doc.error.is_some_and(|e| e.starts_with(LEFT)) {
+        let said = doc.error.is_some_and(|e| e.starts_with(LEFT));
+        if said && !stands_in(&mut *st.db.acquire().await?, ctx, doc.uploaded).await? {
             left.push(id);
         }
     }
@@ -1708,7 +1737,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 }
 
 async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::AspSettings) -> AppResult<Value> {
-    let all = load_all(st, ctx).await?;
+    let all = load_kept(st, ctx).await?;
     // The existing unique index covers the scoped reference. Unscoped legacy
     // references are learned again by sender/UUID (or identical XML).
     use crate::asp::feed;
@@ -1733,24 +1762,26 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         return Err(changed());
     }
     let tin = ctx.profile(&st.db).await?.tin;
-    let (docs, next) = match crate::asp::incoming(st, settings, tin.as_deref(), cursor.as_deref(), &known).await {
-        Ok(x) => x,
-        Err(AppError::Api { code: "asp_cursor", .. }) => {
-            // The provider's feed starts over: documents stored already are skipped by their reference.
-            sqlx::query("UPDATE companies SET einvoice_inbound_cursor = NULL WHERE id = $1 AND asp_enc=$2")
-                .bind(ctx.id)
-                .bind(&enc)
-                .execute(&st.db)
-                .await?;
-            return Ok(json!({ "fetched": 0, "restarted": true }));
-        }
-        Err(e) => return Err(e),
-    };
+    let crate::asp::Inbox { docs, next, complete } =
+        match crate::asp::incoming(st, settings, tin.as_deref(), cursor.as_deref(), &known).await {
+            Ok(x) => x,
+            Err(AppError::Api { code: "asp_cursor", .. }) => {
+                // The provider's feed starts over: documents stored already are skipped by their reference.
+                sqlx::query("UPDATE companies SET einvoice_inbound_cursor = NULL WHERE id = $1 AND asp_enc=$2")
+                    .bind(ctx.id)
+                    .bind(&enc)
+                    .execute(&st.db)
+                    .await?;
+                return Ok(json!({ "fetched": 0, "restarted": true }));
+            }
+            Err(e) => return Err(e),
+        };
     let mut seen: std::collections::HashMap<_, _> = all.iter().map(|s| (s.doc.identity(), s.id)).collect();
     let mut tx = ctx.begin(&st.db).await?;
     let (mut stored, mut incomplete) = (0, 0);
     let listed: std::collections::HashSet<String> = docs.iter().map(|d| format!("{prefix}{}", d.asp_ref)).collect();
-    leave_unlisted(&mut tx, ctx, &all, &listed, (settings.provider == "acube").then_some(&prefix)).await?;
+    leave_unlisted(&mut tx, ctx, &awaited, &listed, &prefix, complete).await?;
+    let there = |by: &Uuid| all.iter().any(|s| s.id == *by && s.status != "dismissed");
     for d in docs {
         let scoped = format!("{prefix}{}", d.asp_ref);
         // Not brought in (`asp::NotBrought`): recorded by the provider's reference with the reason. A too large one is
@@ -1760,8 +1791,8 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             Err(why) => {
                 use crate::asp::NotBrought::{Left, Missing, TooLarge};
                 let missing = matches!(why, Missing(_));
-                incomplete += u32::from(missing || d.asp_ref.is_empty());
                 if d.asp_ref.is_empty() {
+                    incomplete += 1;
                     continue; // nothing to list it by: only counted
                 }
                 let reference = format!("(reference {})", d.asp_ref);
@@ -1777,17 +1808,25 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
                         crate::asp::INBOX_XML_MAX / (1024 * 1024),
                     ),
                 };
-                let doc = InboundDoc { error: Some(error), filename: Some(d.asp_ref.clone()), ..Default::default() };
+                let mut doc = InboundDoc {
+                    error: Some(error),
+                    filename: Some(d.asp_ref.clone()),
+                    listed: !complete,
+                    ..Default::default()
+                };
                 // Its notice from an earlier fetch says what holds now.
-                let notice: Option<Uuid> = sqlx::query_scalar(
-                    "SELECT id FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3) FOR UPDATE",
+                let notice: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+                    "SELECT id, data FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3) FOR UPDATE",
                 )
                 .bind(ctx.id)
                 .bind(&scoped)
                 .bind(&awaited)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if let Some(id) = notice {
+                if let Some((id, was)) = notice {
+                    doc.uploaded = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &was)?.uploaded;
+                    // A member uploaded it: nothing is missing.
+                    incomplete += u32::from(missing && !doc.uploaded.as_ref().is_some_and(there));
                     sqlx::query("UPDATE inbound_invoices SET data = $2 WHERE id = $1")
                         .bind(id)
                         .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
@@ -1795,6 +1834,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
                         .await?;
                     continue;
                 }
+                incomplete += u32::from(missing);
                 let new = insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await?.is_some();
                 stored += u32::from(new && why == TooLarge);
                 continue;
@@ -1803,19 +1843,34 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         // The document takes the place of its notice and was received when that first came, at the latest: its input tax
         // counts from then.
         let mut received = d.received_at;
+        let doc = InboundDoc::new(xml, None);
+        let identity = doc.identity();
         if !awaited.is_empty() {
-            let first: Option<time::OffsetDateTime> = sqlx::query_scalar(
-                "DELETE FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3) RETURNING received_at",
+            let notice: Option<(Uuid, time::OffsetDateTime, Vec<u8>)> = sqlx::query_as(
+                "DELETE FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3) \
+                 RETURNING id, received_at, data",
             )
             .bind(ctx.id)
             .bind(&scoped)
             .bind(&awaited)
             .fetch_optional(&mut *tx)
             .await?;
-            received = received.into_iter().chain(first).min();
+            received = received.into_iter().chain(notice.as_ref().map(|n| n.1)).min();
+            // Another document was uploaded as this one: that one came on the day it was uploaded.
+            if let Some((id, _, was)) = notice
+                && let Some(by) = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &was)?.uploaded
+                && seen.get(&identity) != Some(&by)
+            {
+                sqlx::query(
+                    "UPDATE inbound_invoices SET received_at = updated_at WHERE id = $1 AND company_id = $2 \
+                     AND status = 'ready'",
+                )
+                .bind(by)
+                .bind(ctx.id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
-        let doc = InboundDoc::new(xml, None);
-        let identity = doc.identity();
         if let Some(same) = seen.get(&identity) {
             sqlx::query(
                 "UPDATE inbound_invoices SET asp_ref = coalesce(asp_ref, $3), received_at = LEAST(received_at, $4), \
@@ -1858,40 +1913,36 @@ fn left(asp_ref: &str) -> String {
     format!("{LEFT} (reference {asp_ref}): upload its XML here, or ask your provider for it.")
 }
 
-/// Notices of documents that are still said to be asked for, once a fetch lists none of them: the feed starts before the
-/// first such document, so it has moved on past them, or they are another provider's. `scan`: A-Cube's own documents,
-/// which every scan lists again.
+/// Notices (`awaited`) that still say their document is asked for, although nothing asks for it any more: another provider's,
+/// and, once the list was read to its end (`complete`; a long one takes several fetches), those the list named nowhere
+/// (`listed`: now, `InboundDoc::listed`: in an earlier fetch of the same reading).
 async fn leave_unlisted(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    all: &[Stored],
+    awaited: &[Uuid],
     listed: &std::collections::HashSet<String>,
-    scan: Option<&String>,
+    prefix: &str,
+    complete: bool,
 ) -> AppResult<()> {
-    let asked = |s: &&Stored| {
-        s.status == "invalid" && s.doc.awaited() && !s.doc.error.as_deref().is_some_and(|e| e.starts_with(LEFT))
-    };
-    let ids: Vec<Uuid> = all.iter().filter(asked).map(|s| s.id).collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, asp_ref FROM inbound_invoices WHERE company_id = $1 AND id = ANY($2) AND asp_ref IS NOT NULL FOR UPDATE",
+    let rows: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, asp_ref, data FROM inbound_invoices WHERE company_id = $1 AND id = ANY($2) AND status = 'invalid' \
+         AND asp_ref IS NOT NULL ORDER BY id FOR UPDATE",
     )
     .bind(ctx.id)
-    .bind(&ids)
+    .bind(awaited)
     .fetch_all(&mut *tx)
     .await?;
-    if rows.iter().any(|(_, asp_ref)| listed.contains(asp_ref)) {
-        return Ok(());
-    }
-    for (id, asp_ref) in rows {
-        let Some(s) = all.iter().find(|s| s.id == id) else { continue };
-        if scan.is_some_and(|own| asp_ref.starts_with(own.as_str())) {
-            continue;
+    for (id, asp_ref, data) in rows {
+        let was: InboundDoc = open_doc(&ctx.dek, "inbound_invoices", id, &data)?;
+        let gone = was.error.as_deref().is_some_and(|e| e.starts_with(LEFT));
+        if gone || listed.contains(&asp_ref) || (asp_ref.starts_with(prefix) && !complete) {
+            continue; // said already, or said again below
         }
-        let reference = s.doc.filename.as_deref().unwrap_or_default();
-        let doc = InboundDoc { error: Some(left(reference)), ..s.doc.clone() };
+        let doc = if was.listed && asp_ref.starts_with(prefix) {
+            InboundDoc { listed: false, ..was } // the next reading starts from the front
+        } else {
+            InboundDoc { error: Some(left(was.filename.as_deref().unwrap_or_default())), listed: false, ..was }
+        };
         sqlx::query("UPDATE inbound_invoices SET data = $2 WHERE id = $1")
             .bind(id)
             .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))

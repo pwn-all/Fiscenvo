@@ -722,6 +722,9 @@
 				</ul>
 			</div>
 		{/if}
+		{#if inv.sanctions_hold}
+			<p class="alert danger no-print" role="status" style="margin-bottom: 16px">{t('scr.invoice_hold')}</p>
+		{/if}
 		{#if inv.raised_by_buyer}
 			<p class="alert info no-print" style="margin-bottom: 16px">{t('ei.raised_note')}</p>
 		{/if}

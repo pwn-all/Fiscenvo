@@ -1503,8 +1503,11 @@ matter is pending. Clear it only after confirming that the hold has been lifted.
 company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). A customer is checked by its
 display name, legal name and Arabic name, against every name and alias on the list and all dates of birth. A match with an
 alias the list calls weak says so: look twice before you decide. When the page asks you to load the list again, do: the
-one in use misses some of the names. Matching runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
-until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
+one in use misses some of the names. Matching runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and money
+until an admin clears it as a false positive with a reason: no payment, cheque, direct debit, payment link, till sale or
+refund goes through meanwhile. Money that arrives anyway (a link you sent earlier, a cheque the bank had taken) is recorded, and the
+invoice says that the customer is on hold. A decision is about one listed person: when the contact is like a second one, that
+match comes up next and the hold goes on. A confirmed match also blocks paying that
 supplier in a payment batch. Imported contacts are screened like those you type in, and a screening that was
 interrupted finishes on its own at your next visit. A company restored from a
 backup keeps its matches, but asks you to load the list again before it screens anyone new. A new name or date of birth on a cleared contact asks the admin again; editing a
@@ -1890,7 +1893,8 @@ amounts are in another one, you choose it first. A received e-invoice larger tha
 supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
 provider's portal; the e-invoices after it still arrive. So is one your provider lists without its content or answers with an
 error: Fiscenvo asks for it again at every check and shows it once it comes. When it is no longer asked for, the page and
-the bell say so: open it and choose **Upload its XML**, or dismiss it. When a check fails or something did not come in, this page and the
+the bell say so: open it and choose **Upload its XML**, or dismiss it. If you uploaded the wrong file, dismiss it: the
+missing document is listed again. When a check fails or something did not come in, this page and the
 bell say so.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or

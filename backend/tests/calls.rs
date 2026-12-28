@@ -33,6 +33,8 @@ const END: &str = "RU5EIQ==";
 const PHONE: &str = "+971501234567";
 /// The fake Twilio refuses to call this number.
 const REFUSED: &str = "+971502220400";
+/// Its gateway times out when this number is called: whether it rang is not known.
+const TIMED_OUT: &str = "+971502220504";
 /// A company's own Twilio account, set in Settings (the operator's is AC0001).
 const OWN_SID: &str = concat!("AC", "0123456789abcdef0123456789abcdef");
 const OWN_TOKEN: &str = "f00dfeedf00dfeedf00dfeedf00dfeed";
@@ -187,12 +189,16 @@ async fn fakes() -> Fakes {
             "/2010-04-01/Accounts/{sid}/Calls.json",
             post(move |Path(sid): Path<String>, body: String| {
                 let form = form(&body);
-                let refused = form.iter().any(|(k, v)| k == "To" && v == REFUSED);
+                let to = |number: &str| form.iter().any(|(k, v)| k == "To" && v == number);
+                let (refused, timed_out) = (to(REFUSED), to(TIMED_OUT));
                 t1.lock().unwrap().push(json!({ "create": sid, "form": form }));
                 async move {
                     if refused {
                         let e = json!({ "code": 21215, "message": "Account not authorized to call +97150" });
                         return (StatusCode::BAD_REQUEST, Json(e));
+                    }
+                    if timed_out {
+                        return (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "message": "upstream timed out" })));
                     }
                     (StatusCode::OK, Json(json!({ "sid": "CA0001", "status": "queued" })))
                 }
@@ -742,6 +748,18 @@ async fn a_call_the_provider_refused_is_no_attempt() {
     .await
     .unwrap();
     assert_eq!(done.rows_affected(), 1);
+    let (status, err) = s.ceo.call("POST", &path, Some(call)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attempt_limit")), "{err}");
+}
+
+/// A gateway's 504 says nothing about the call Twilio may have taken: it counts, and is not placed a second time at once.
+#[tokio::test]
+async fn a_call_behind_a_gateway_error_is_an_attempt() {
+    let Some(mut s) = setup(|_| {}).await else { return };
+    let path = format!("{}/calls", s.base);
+    let call = json!({ "customer_id": s.customer, "goal": "Say hello", "phone": TIMED_OUT });
+    let (status, err) = s.ceo.call("POST", &path, Some(call.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("telephony_unavailable")), "{err}");
     let (status, err) = s.ceo.call("POST", &path, Some(call)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attempt_limit")), "{err}");
 }

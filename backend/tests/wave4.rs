@@ -1552,7 +1552,7 @@ async fn sanctions_hold_until_a_false_positive_and_a_confirmed_supplier() {
         .ok(
             "PUT",
             &format!("{base}/screening/hits/{hid}"),
-            Some(json!({ "decision": "false_positive", "reason": "Different person" })),
+            Some(json!({ "decision": "false_positive", "reason": "Different person", "revision": hit["revision"] })),
         )
         .await;
     owner.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
@@ -1580,7 +1580,7 @@ async fn sanctions_hold_until_a_false_positive_and_a_confirmed_supplier() {
         .ok(
             "PUT",
             &format!("{base}/screening/hits/{}", shit["id"].as_str().unwrap()),
-            Some(json!({ "decision": "confirmed", "reason": "Same person" })),
+            Some(json!({ "decision": "confirmed", "reason": "Same person", "revision": shit["revision"] })),
         )
         .await;
     let bill = owner
@@ -1689,7 +1689,7 @@ async fn sanctions_decisions_follow_the_contact_and_the_list() {
         hits.as_array().unwrap().iter().find(|h| h["contact_id"] == c["id"]).cloned().unwrap_or(Value::Null)
     };
     let decide = async |b: &mut Browser, h: &Value, decision: &str| {
-        let body = json!({ "decision": decision, "reason": "Checked the documents" });
+        let body = json!({ "decision": decision, "reason": "Checked the documents", "revision": h["revision"] });
         b.ok("PUT", &format!("{base}/screening/hits/{}", h["id"].as_str().unwrap()), Some(body)).await;
     };
     let edit = async |b: &mut Browser, c: &Value, patch: Value| {
@@ -1835,7 +1835,7 @@ async fn sanctions_lists_belong_to_the_company_and_hits_hold_without_them() {
     };
     for (name, decision) in [("Ivan Petrov", "confirmed"), ("Omar Haddad", "false_positive")] {
         let h = hit(&mut owner, name).await;
-        let body = json!({ "decision": decision, "reason": "Checked the documents" });
+        let body = json!({ "decision": decision, "reason": "Checked the documents", "revision": h["revision"] });
         owner.ok("PUT", &format!("{base}/screening/hits/{}", h["id"].as_str().unwrap()), Some(body)).await;
     }
     // The same file again, as after an interrupted screening.
@@ -1924,6 +1924,20 @@ async fn legal_names_are_screened_against_every_listed_name() {
         assert_eq!(status == StatusCode::CONFLICT && err(&e) == Some("sanctions_hold"), held, "{status} {e}");
     }
 
+    // Written to a file and read into another company that screens, the Arabic name is held there too.
+    let other = format!("/api/companies/{}", company(&mut owner, "Screen Five Copy LLC").await);
+    owner.ok("POST", &format!("{other}/screening/lists"), Some(list("v1"))).await;
+    let (_, _, csv) = raw(&owner, &format!("{base}/export/customers.csv")).await;
+    let csv = String::from_utf8(csv).unwrap();
+    let cells = |l: &str| l.split(',').map(|c| c.trim_matches('"').to_string()).collect::<Vec<_>>();
+    let head = cells(csv.trim_start_matches('\u{feff}').lines().next().unwrap());
+    let row = cells(csv.lines().find(|l| l.contains("Client 52")).unwrap());
+    let get = |k: &str| row[head.iter().position(|h| h == k).unwrap()].clone();
+    let read = customer(&get("name"), json!(get("legal_name")), json!(get("legal_name_ar")));
+    owner.ok("POST", &format!("{other}/import/customers"), Some(json!({ "rows": [read] }))).await;
+    let there = owner.ok("GET", &format!("{other}/screening/hits"), None).await;
+    assert_eq!((there.as_array().unwrap().len(), there[0]["name"].as_str()), (1, Some("Client 52")), "{there}");
+
     let asked = async |b: &mut Browser| {
         let bell = b.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
         let all = bell["notices"].as_array().unwrap().clone();
@@ -1943,6 +1957,79 @@ async fn legal_names_are_screened_against_every_listed_name() {
     assert_eq!((first.len(), &asked(&mut owner).await), (1, &first), "one notice, the same each time");
     owner.ok("POST", &format!("{base}/screening/lists"), Some(list("v2"))).await;
     assert!(asked(&mut owner).await.is_empty());
+}
+
+/// Two people on the list go by one alias: clearing one leaves the hold about the other. A decision taken on a page opened
+/// before the contact changed is refused: it was about somebody else.
+#[tokio::test]
+async fn a_decision_is_about_one_listed_person_as_it_was_seen() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr6-{run}@books.test")).await;
+    let base = format!("/api/companies/{}", company(&mut owner, "Screen Six LLC").await);
+    let xml: String = ["Khalfan Ghailani", "Fuad Qalaf"]
+        .map(|name| {
+            format!("<INDIVIDUAL><FIRST_NAME>{name}</FIRST_NAME><INDIVIDUAL_ALIAS><QUALITY>Good</QUALITY><ALIAS_NAME>Abubakar Ahmed</ALIAS_NAME></INDIVIDUAL_ALIAS></INDIVIDUAL>")
+        })
+        .concat();
+    let file = data_url("application/xml", format!("<CONSOLIDATED_LIST>{xml}</CONSOLIDATED_LIST>").as_bytes());
+    let list = json!({ "version": format!("v1 {run}"), "filename": "un.xml", "file": file });
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list)).await;
+    let customer = async |b: &mut Browser, name: &str| {
+        let body = json!({ "kind": "individual", "name": name,
+                           "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+        b.ok("POST", &format!("{base}/customers"), Some(body)).await
+    };
+    let hit = async |b: &mut Browser, c: &Value| {
+        let hits = b.ok("GET", &format!("{base}/screening/hits"), None).await;
+        hits.as_array().unwrap().iter().find(|h| h["contact_id"] == c["id"]).cloned().unwrap()
+    };
+    let clear = async |b: &mut Browser, h: &Value, why: &str| {
+        let body = json!({ "decision": "false_positive", "reason": why, "revision": h["revision"] });
+        b.call("PUT", &format!("{base}/screening/hits/{}", h["id"].as_str().unwrap()), Some(body)).await
+    };
+    let issue = async |b: &mut Browser, c: &Value| {
+        let draft = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": fiscenvo::invoices::today().to_string(),
+                            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                            "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] });
+        let d = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+        b.call("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await.0
+    };
+
+    let a = customer(&mut owner, "Abubakar Ahmed").await;
+    let first = hit(&mut owner, &a).await;
+    let (status, after) = clear(&mut owner, &first, "Another passport").await;
+    assert_eq!((status, after["status"].as_str()), (StatusCode::OK, Some("potential")), "{after}");
+    let second = hit(&mut owner, &a).await;
+    assert_ne!(second["listed_name"], first["listed_name"]);
+    let decided = json!([{ "listed_name": first["listed_name"], "reason": "Another passport" }]);
+    assert_eq!((&second["cleared"], &second["reason"]), (&decided, &Value::Null));
+    assert_eq!(issue(&mut owner, &a).await, StatusCode::CONFLICT, "the second was not looked at");
+    let (status, e) = clear(&mut owner, &first, "Clicked twice").await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("screening_changed")));
+    let (_, after) = clear(&mut owner, &second, "Another date of birth").await;
+    assert_eq!(after["status"], "false_positive");
+    assert!(issue(&mut owner, &a).await.is_success());
+
+    // Renamed to somebody else listed while the page with the first match is open.
+    let b = customer(&mut owner, "Khalfan Ghailani").await;
+    let seen = hit(&mut owner, &b).await;
+    let path = format!("{base}/customers/{}", b["id"].as_str().unwrap());
+    let mut renamed = owner.ok("GET", &path, None).await;
+    renamed["name"] = json!("Fuad Qalaf");
+    owner.ok("PUT", &path, Some(renamed)).await;
+    let (status, e) = clear(&mut owner, &seen, "Not him").await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("screening_changed")));
+    let now = hit(&mut owner, &b).await;
+    assert_eq!((now["status"].as_str(), now["listed_name"].as_str()), (Some("potential"), Some("Fuad Qalaf")));
+    let (status, e) = owner
+        .call(
+            "PUT",
+            &format!("{base}/screening/hits/{}", now["id"].as_str().unwrap()),
+            Some(json!({ "decision": "confirmed", "reason": "Him" })),
+        )
+        .await;
+    assert_eq!((status, e["fields"]["revision"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
 }
 
 /// Copying a template needs each part's area in both companies, and leaves out the folders closed to the member.

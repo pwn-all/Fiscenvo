@@ -2057,6 +2057,10 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if req.offline.is_some() && req.customer_id.is_some() {
         e.add("customer_id", "invalid");
     }
+    // Before any money is taken; what a card terminal took already is recorded.
+    if let Some(c) = req.customer_id.filter(|_| !req.payments.iter().any(|t| t.terminal.is_some())) {
+        crate::sanctions::hold_customer(&st, &ctx, c).await?;
+    }
     let customer_id = match req.customer_id {
         Some(id) => id,
         None => walk_in(&st, &ctx, &mut settings).await?,
@@ -2669,6 +2673,10 @@ async fn refund(
     }
     e.opt_text("reason", &req.reason, 500);
     e.finish()?;
+    // Before any money is given back; what a terminal gave back already is recorded.
+    if let Some(c) = orig.doc.input.customer_id.filter(|_| req.terminal.is_none() && req.terminals.is_empty()) {
+        crate::sanctions::hold_customer(&st, &ctx, c).await?;
+    }
     let locations = inventory::load_locations(&st, &ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
     lock_refunds(&mut tx, id).await?;
@@ -3228,6 +3236,9 @@ async fn terminal_refund(
     let orig = invoices::load(&st, &ctx, sale).await?;
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
+    }
+    if let Some(c) = orig.doc.input.customer_id {
+        crate::sanctions::hold_customer(&st, &ctx, c).await?;
     }
     // One card refund of a sale at a time at every register: under the sale's lock, nothing it paid back moves while the
     // refunds of it still open at the other registers and those recorded are read (`lock_refunds`).

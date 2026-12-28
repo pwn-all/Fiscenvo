@@ -162,6 +162,59 @@ pub(crate) fn csv<S: AsRef<str>>(header: &[S], rows: impl Iterator<Item = Vec<Va
     out
 }
 
+/// In a purchase file: more than one treatment, or means of payment, for what one cell can say.
+const MIXED: &str = "mixed";
+
+/// Whether all its lines have one VAT treatment and recovery.
+fn taxed_alike(d: &ExpenseData) -> bool {
+    let tax = |l: &expenses::PurchaseLine| {
+        (l.treatment.clone(), l.customs.clone(), l.recoverable_percent.normalize(), l.attribution.clone())
+    };
+    d.lines.first().map(tax).is_none_or(|first| d.lines.iter().all(|l| tax(l) == first))
+}
+
+/// How a purchase was settled, as its row of a purchase file says it.
+struct Settled {
+    /// The money that moved, in the purchase's currency.
+    paid: Decimal,
+    /// The day of the last payment.
+    on: Option<Date>,
+    /// AED per unit of a foreign currency when a bill was paid; of several payments, what makes their AED.
+    rate: Option<Decimal>,
+    method: Option<String>,
+    /// What settled a bill without money: an advance or a credit note applied, a loan, a marketplace's payout, a cheque the
+    /// bank has not paid yet. Retention held back is still owed.
+    applied: Decimal,
+}
+
+impl Settled {
+    fn of(e: &expenses::StoredExpense) -> Self {
+        let d = &e.data;
+        if !e.is_bill() {
+            let (paid, on, method) = (d.gross(), d.paid_date(), d.payment_method.clone());
+            return Self { paid, on, rate: None, method, applied: Decimal::ZERO };
+        }
+        let mut out = Self { paid: Decimal::ZERO, on: None, rate: None, method: None, applied: Decimal::ZERO };
+        let mut worth = Decimal::ZERO;
+        for p in d.paid().iter().filter(|p| p.method != "retention") {
+            let money = p.applied_with.is_none() && expenses::MONEY_METHODS.contains(&p.method.as_str());
+            let Some(day) = p.money_day().filter(|_| money) else {
+                out.applied += p.amount;
+                continue;
+            };
+            out.paid += p.amount;
+            worth += p.amount * p.rate.unwrap_or_else(|| d.fx());
+            out.on = out.on.max(Some(day));
+            out.method = match out.method {
+                Some(m) if m != p.method => Some(MIXED.into()),
+                _ => Some(p.method.clone()),
+            };
+        }
+        out.rate = worth.checked_div(out.paid).filter(|_| d.currency != "AED").map(|r| r.round_dp(6).normalize());
+        out
+    }
+}
+
 async fn export_csv(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -201,6 +254,8 @@ async fn export_csv(
                         "designated_zone",
                         "trn_verified_on",
                         "rc_declarations",
+                        "legal_name_ar",
+                        "foreign_tax_id",
                     ],
                     &extra,
                 ),
@@ -234,6 +289,8 @@ async fn export_csv(
                             json!(d.designated_zone),
                             json!(d.trn_verified_on),
                             json!(declarations.join("; ")),
+                            json!(d.legal_name_ar),
+                            json!(d.foreign_tax_id),
                         ],
                         more,
                     ]
@@ -328,18 +385,18 @@ async fn export_csv(
                         "due_date",
                         "paid",
                         "paid_at",
+                        "paid_rate",
+                        "payment_method",
+                        "applied",
+                        "received_on",
+                        "vat_date",
+                        "attribution",
                     ],
                     &extra,
                 ),
                 rows.into_iter().map(|e| {
                     let t = e.data.totals();
-                    // What was paid in its currency and the day of the last payment; retention held back is still owed.
-                    let (paid, paid_at) = if e.is_bill() {
-                        let paid = || e.data.paid().iter().filter(|p| p.method != "retention");
-                        (paid().map(|p| p.amount).sum(), paid().filter_map(|p| v::parse_date(&p.date)).max())
-                    } else {
-                        (e.data.gross(), e.data.paid_date())
-                    };
+                    let settled = Settled::of(&e);
                     let d = e.data;
                     let more = cells(&extra, &d.custom_fields);
                     [
@@ -351,7 +408,8 @@ async fn export_csv(
                             json!(d.document_number),
                             json!(d.description),
                             json!(d.category),
-                            json!(d.treatment),
+                            // One line stands for all: where their VAT is not alike it says so, and is not read back.
+                            json!(if taxed_alike(&d) { d.treatment.as_str() } else { MIXED }),
                             json!(d.currency),
                             json!(d.net_amount),
                             json!(d.vat_amount),
@@ -360,7 +418,9 @@ async fn export_csv(
                             json!(t.recoverable_vat_aed),
                             json!(t.total_aed),
                             json!(d.supply_date),
-                            json!((d.treatment == "import_goods").then_some(&d.customs)),
+                            json!((d.treatment == "import_goods").then(|| {
+                                if d.customs_release { "released".to_string() } else { d.customs.clone() }
+                            })),
                             json!(d.permit_no),
                             json!(d.import_value),
                             json!(if d.credit_note {
@@ -373,8 +433,14 @@ async fn export_csv(
                             json!(d.original_document),
                             json!(d.exchange_rate),
                             json!(d.due_date),
-                            json!(paid),
-                            json!(paid_at.map(|d| d.to_string())),
+                            json!(settled.paid),
+                            json!(settled.on.map(|d| d.to_string())),
+                            json!(settled.rate),
+                            json!(settled.method),
+                            json!((!settled.applied.is_zero()).then_some(settled.applied)),
+                            json!(d.received_on),
+                            json!(d.vat_date),
+                            json!(d.attribution),
                         ],
                         more,
                     ]
@@ -626,6 +692,8 @@ struct Known {
     trn: Option<String>,
     /// Its own TIN, when it is not the first digits of its TRN.
     tin: Option<String>,
+    /// The tax number of its own country, with the country.
+    foreign: Option<(String, String)>,
     names: [String; 2],
     /// Planned by this import, not here yet.
     new: bool,
@@ -633,6 +701,15 @@ struct Known {
 
 fn member_tin(d: &CustomerData) -> Option<&str> {
     d.tin.as_deref().filter(|tin| d.trn.as_deref().is_none_or(|trn| !trn.starts_with(tin)))
+}
+
+/// The tax number a business has abroad, however it is written: with or without its country (DE 811 234 567, 811234567).
+fn foreign_number(d: &CustomerData) -> Option<(String, String)> {
+    let country = d.address.country.to_ascii_uppercase();
+    let number: String = d.foreign_tax_id.as_deref()?.chars().filter(char::is_ascii_alphanumeric).collect();
+    let number = number.to_ascii_uppercase();
+    let own = number.strip_prefix(&country).unwrap_or(&number).to_string();
+    (!own.is_empty()).then_some((country, own))
 }
 
 impl CustomerIndex {
@@ -647,7 +724,8 @@ impl CustomerIndex {
 
     pub(crate) fn add(&mut self, d: &CustomerData, id: Uuid) {
         let names = [v::fold(&d.name), v::fold(d.legal_name())];
-        self.0.push(Known { id, trn: d.trn.clone(), tin: member_tin(d).map(str::to_string), names, new: true });
+        let tin = member_tin(d).map(str::to_string);
+        self.0.push(Known { id, trn: d.trn.clone(), tin, foreign: foreign_number(d), names, new: true });
     }
 
     /// The customer `d` is: by its TIN, else by its name among those of its TRN, else (a registration known once, as a
@@ -685,10 +763,11 @@ impl CustomerIndex {
         }
         // By the name it goes by here first: a legal name can be another customer's trading name. One with another number
         // is another company, and the one found takes the numbers, so that a later row with others is another one too.
-        let tin = member_tin(d);
+        let (tin, foreign) = (member_tin(d), foreign_number(d));
         let mut shown = self.0.iter_mut().filter(|c| {
             c.names[0] == name
                 && (c.trn.is_none() || d.trn.is_none())
+                && (c.foreign.is_none() || foreign.is_none() || c.foreign == foreign)
                 && (c.tin.is_none() || tin.is_none() || c.tin.as_deref() == tin)
         });
         let Some(found) = shown.next() else { return Ok(None) };
@@ -697,6 +776,7 @@ impl CustomerIndex {
         }
         found.trn = found.trn.take().or_else(|| d.trn.clone());
         found.tin = found.tin.take().or_else(|| tin.map(str::to_string));
+        found.foreign = found.foreign.take().or(foreign);
         Ok(Some(found.id))
     }
 
@@ -760,6 +840,54 @@ fn waiting(row: &Value) -> bool {
     row["approval"].as_str().is_some_and(|a| ["pending", "rejected"].contains(&a))
 }
 
+/// An amount a row of a file gives beside the purchase's own fields.
+fn amount_in(row: &Value, key: &str) -> AppResult<Option<Decimal>> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => serde_json::from_value(x.clone()).map(Some).map_err(|_| AppError::field(key, "invalid")),
+    }
+}
+
+/// What a purchase file says was paid, against what the purchase comes to: all its lines together, with the VAT the file left
+/// out. `paid` is the money, or `open` what is still owed of the total; `owed` is what a person said of a purchase that
+/// says neither. One not paid in full is a bill, due on its own date when the file names no other day; its payment is
+/// of `paid_at`, at `paid_rate`, by `payment_method`.
+fn paid_in_file(row: &Value, d: &mut ExpenseData) -> AppResult<()> {
+    let (paid, open, rate) = (amount_in(row, "paid")?, amount_in(row, "open")?, amount_in(row, "paid_rate")?);
+    if paid.is_none() && open.is_none() && !row["owed"].is_boolean() {
+        return Ok(()); // nothing said: `due_date` and `payments` as they are
+    }
+    let mut whole = d.clone();
+    whole.normalize();
+    whole.validate()?;
+    let gross = whole.gross();
+    let paid = match (paid, open) {
+        (None, Some(open)) => Some(gross.checked_sub(open).ok_or_else(|| AppError::field("open", "out_of_range"))?),
+        (paid, _) => paid,
+    };
+    let rate = rate.filter(|_| whole.currency != "AED");
+    // Paid when bought, a purchase has no other rate than its own.
+    let at_once = paid.map_or(row["owed"] != true, |p| p == gross && rate.is_none_or(|r| r == whole.fx()));
+    if d.due_date.is_none() && !at_once && d.category != "supplier_advance" {
+        d.due_date = Some(d.date.clone());
+    }
+    if d.due_date.is_none() {
+        return Ok(());
+    }
+    let (day, method) = (d.paid_at.take(), d.payment_method.take());
+    let Some(amount) = paid.filter(|p| !p.is_zero()) else { return Ok(()) };
+    let method = method.unwrap_or_else(|| "bank_transfer".into());
+    if !expenses::MONEY_METHODS.contains(&method.as_str()) {
+        return Err(AppError::field("payment_method", "invalid"));
+    }
+    if amount < Decimal::ZERO || amount > gross {
+        return Err(AppError::field(if row["paid"].is_null() { "open" } else { "paid" }, "out_of_range"));
+    }
+    let date = day.unwrap_or_else(|| d.date.clone());
+    d.payments = Some(vec![expenses::BillPayment { date, amount, rate, method, ..Default::default() }]);
+    Ok(())
+}
+
 /// `restore`: a row of a legacy JSON backup, which must keep its notice, its checks and its settlements or be refused; a
 /// purchase file's row says what a person can type on the form (`ExpenseData::drop_marks`), and its payments are checked
 /// as typed ones by `typed_payments`.
@@ -771,7 +899,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
     }
     let row = lift_custom(row);
     // A purchase file may leave VAT and recovery out, as the purchase form does; a backup says what was booked.
-    let read = if restore { serde_json::from_value(row) } else { ExpenseData::asked(&row) };
+    let read = if restore { serde_json::from_value(row.clone()) } else { ExpenseData::asked(&row) };
     let mut d: ExpenseData = read.map_err(|_| AppError::field("_", "invalid"))?;
     // A row-by-row merge cannot substantiate the supplier notice (VAT Decree-Law
     // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
@@ -780,6 +908,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
     }
     if !restore {
         d.drop_marks();
+        paid_in_file(&row, &mut d)?;
     }
     if d.paid().iter().any(|p| p.applied_with.is_some() || !expenses::MONEY_METHODS.contains(&p.method.as_str())) {
         return Err(AppError::field("payments", "full_backup_required"));
@@ -1215,6 +1344,8 @@ async fn import_expenses(
     // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
     // which saves waiting for that lock may hold.
     let (mut rows, mut rates, mut published) = (Vec::new(), Vec::new(), HashMap::new());
+    // Bills another advance, credit note or loan had settled: they owe it here, until it is applied again.
+    let mut applied = Vec::new();
     for (i, row) in group_lines(req.rows) {
         let row = match row {
             Ok(row) => row,
@@ -1229,7 +1360,12 @@ async fn import_expenses(
             used["row"] = json!(i);
             rates.push(used);
         }
-        let parsed = match expense_row(row, &filed, false) {
+        let otherwise = amount_in(&row, "applied");
+        let parsed = match otherwise
+            .as_ref()
+            .map_err(|_| AppError::field("applied", "invalid"))
+            .and(expense_row(row, &filed, false))
+        {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
                 Ok(()) => match crate::ledger::check_accounts(&st, &ctx, &mut d, None).await {
@@ -1254,6 +1390,13 @@ async fn import_expenses(
             report.skipped += 1;
             continue;
         }
+        applied.extend(
+            otherwise
+                .ok()
+                .flatten()
+                .filter(|a| !a.is_zero())
+                .map(|amount| json!({ "row": i, "amount": amount, "currency": d.currency })),
+        );
         rows.push((i, d, date));
     }
     let (tx, existing) = purchase_import(&st, &ctx, req.dry_run).await?;
@@ -1296,7 +1439,7 @@ async fn import_expenses(
         tx.commit().await?;
     }
     Ok(Json(json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped,
-                    "duplicates": duplicates, "rates": rates, "errors": report.errors })))
+                    "duplicates": duplicates, "rates": rates, "applied": applied, "errors": report.errors })))
 }
 
 #[derive(Deserialize, Default)]

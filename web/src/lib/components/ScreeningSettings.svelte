@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { get, post, put } from '#lib/api.ts';
+	import { ApiError, get, post, put } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
 
-	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; alias: string | null; alias_low: boolean; status: string; deadline: string | null; reason: string | null };
+	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; alias: string | null; alias_low: boolean; status: string; deadline: string | null; reason: string | null; revision: string; cleared: { listed_name: string; reason: string | null }[] };
 
 	let { cid }: { cid: string } = $props();
 	let version = $state('');
@@ -53,14 +53,16 @@
 		}
 	}
 
-	async function decide(id: string, decision: 'false_positive' | 'confirmed') {
+	async function decide({ id, revision }: Hit, decision: 'false_positive' | 'confirmed') {
 		busy = true;
 		try {
-			await put(`/api/companies/${cid}/screening/hits/${id}`, { decision, reason: reason.trim() });
+			const { status } = await put<{ status: string | null }>(`/api/companies/${cid}/screening/hits/${id}`, { decision, reason: reason.trim(), revision });
 			reason = '';
 			await load();
+			if (status === 'potential') toast(t('scr.next'));
 		} catch (err) {
 			toastError(err);
+			if (err instanceof ApiError && err.error === 'screening_changed') await load().catch(toastError);
 		} finally {
 			busy = false;
 		}
@@ -91,10 +93,11 @@
 					<span class="stack tiny">
 						<span><strong>{h.name ?? '—'}</strong> · {tc('scr.kind', h.kind)} · {tc('scr.status', h.status)}{#if h.deadline}{' · '}<bdi>{date(h.deadline)}</bdi>{/if}</span>
 						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}{#if h.alias}{' · '}{t(h.alias_low ? 'scr.alias_low' : 'scr.alias', { name: h.alias })}{/if}</span>{/if}
+						{#each h.cleared as c (c.listed_name)}<span class="small muted">{t('scr.cleared', { name: c.listed_name, reason: c.reason ?? '' })}</span>{/each}
 					</span>
 					<span class="row">
-						<button class="btn sm" type="button" disabled={busy} onclick={() => decide(h.id, 'false_positive')}>{t('scr.clear')}</button>
-						<button class="btn sm danger" type="button" disabled={busy} onclick={() => decide(h.id, 'confirmed')}>{t('scr.confirm')}</button>
+						<button class="btn sm" type="button" disabled={busy} onclick={() => decide(h, 'false_positive')}>{t('scr.clear')}</button>
+						<button class="btn sm danger" type="button" disabled={busy} onclick={() => decide(h, 'confirmed')}>{t('scr.confirm')}</button>
 					</span>
 				</li>
 			{/each}

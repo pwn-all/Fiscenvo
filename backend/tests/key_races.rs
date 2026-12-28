@@ -403,26 +403,20 @@ async fn an_invoice_waits_only_for_the_screening_of_its_own_customer() {
     for name in ["Ivan Petrov", "Maryam Saleh", "Omar Haddad", "Ivan Petrov"] {
         contacts.push(ceo.ok("POST", &format!("{base}/customers"), Some(person(name))).await["id"].clone());
     }
-    // As left by a version that did not screen imports: the last one without his match, the screening not complete.
-    sqlx::query("DELETE FROM screening_hits WHERE company_id = $1 AND contact_id = $2::uuid")
-        .bind(cid)
-        .bind(contacts[3].as_str().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
+    // As left by a version that did not screen imports: without their matches, the screening not complete.
+    sqlx::query("DELETE FROM screening_hits WHERE company_id = $1").bind(cid).execute(&db).await.unwrap();
     sqlx::query("UPDATE screening_settings SET screened = false WHERE company_id = $1")
         .bind(cid)
         .execute(&db)
         .await
         .unwrap();
-    // The pass waits at the first one's match.
+    // The pass waits at the first one, whom somebody else is changing.
     let mut hold = db.begin().await.unwrap();
-    let holder: i32 =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM screening_hits WHERE company_id = $1 FOR UPDATE")
-            .bind(cid)
-            .fetch_one(&mut *hold)
-            .await
-            .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM customers WHERE id = $1::uuid FOR UPDATE")
+        .bind(contacts[0].as_str().unwrap())
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
     let (mut visit, run) = (ceo.clone(), format!("{base}/automation/run"));
     let pass = tokio::spawn(async move { visit.call("POST", &run, None).await.0 });
     common::wait_behind(&db, holder, 1).await;
@@ -450,6 +444,78 @@ async fn an_invoice_waits_only_for_the_screening_of_its_own_customer() {
         .unwrap();
     assert!(screened);
     assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await.as_array().unwrap().len(), 2);
+}
+
+/// A customer renamed while everybody is screened: the pass had read the old name, and screens the new one.
+#[tokio::test]
+async fn a_screening_under_way_does_not_bring_an_old_name_back() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let path = format!("{base}/customers");
+    let mut ivan = ceo.ok("POST", &path, Some(person("Ivan Petrov"))).await;
+    ceo.ok("POST", &format!("{base}/screening/lists"), Some(list("2026-12-20", "Ivan"))).await;
+    for sql in [
+        "DELETE FROM screening_hits WHERE company_id = $1",
+        "UPDATE screening_settings SET screened = false WHERE company_id = $1",
+    ] {
+        sqlx::query(sql).bind(cid).execute(&db).await.unwrap();
+    }
+    // The pass has read the contacts and waits for the matches; so does the edit, its new name already written.
+    let mut hold = db.begin().await.unwrap();
+    common::lock_table(&mut hold, "LOCK TABLE screening_hits IN ACCESS EXCLUSIVE MODE").await;
+    let (mut visit, run) = (ceo.clone(), format!("{base}/automation/run"));
+    let pass = tokio::spawn(async move { visit.call("POST", &run, None).await.0 });
+    common::wait_blocked(&db, 1, "FROM screening_hits").await;
+    ivan["name"] = json!("Maryam Saleh");
+    let (mut tab, own) = (ceo.clone(), format!("{path}/{}", ivan["id"].as_str().unwrap()));
+    let edit = tokio::spawn(async move { tab.call("PUT", &own, Some(ivan)).await.0 });
+    common::wait_blocked(&db, 2, "FROM screening_hits").await;
+    hold.commit().await.unwrap();
+    assert_eq!((pass.await.unwrap(), edit.await.unwrap()), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await, json!([]));
+}
+
+/// A screening of many contacts that is cut off goes on from there at the next visit: those done are not gone through again.
+#[tokio::test]
+async fn a_screening_goes_on_where_it_stopped() {
+    let Some((db, mut ceo, base, list)) = screening_company().await else { return };
+    let cid: Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let first = ceo.ok("POST", &format!("{base}/customers"), Some(person("Ivan Petrov"))).await["id"].clone();
+    let rows: Vec<Value> = (0..600).map(|n| person(&format!("Contact {n}"))).collect();
+    let made = ceo.ok("POST", &format!("{base}/import/customers"), Some(json!({ "rows": rows }))).await;
+    assert_eq!(made["created"]["customers"], 600, "{made}");
+    let last = ceo.ok("POST", &format!("{base}/customers"), Some(person("Ivan Petrov"))).await["id"].clone();
+    ceo.ok("POST", &format!("{base}/screening/lists"), Some(list("2026-12-20", "Ivan"))).await;
+    let held = async |b: &mut Browser| -> Vec<Value> {
+        let hits = b.ok("GET", &format!("{base}/screening/hits"), None).await;
+        hits.as_array().unwrap().iter().map(|h| h["contact_id"].clone()).collect()
+    };
+    assert_eq!(held(&mut ceo).await.len(), 2);
+    let forget = "DELETE FROM screening_hits WHERE company_id = $1";
+    for sql in [forget, "UPDATE screening_settings SET screened = false WHERE company_id = $1"] {
+        sqlx::query(sql).bind(cid).execute(&db).await.unwrap();
+    }
+    // Somebody else holds the last contact longer than a visit waits.
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM customers WHERE id = $1::uuid FOR UPDATE")
+        .bind(last.as_str().unwrap())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let run = format!("{base}/automation/run");
+    assert!(!ceo.call("POST", &run, None).await.0.is_success());
+    hold.commit().await.unwrap();
+    assert_eq!(held(&mut ceo).await, std::slice::from_ref(&first), "the first five hundred are done");
+    // Without the first one's match again, the next visit shows whom it goes through.
+    sqlx::query(forget).bind(cid).execute(&db).await.unwrap();
+    ceo.ok("POST", &run, None).await;
+    assert_eq!(held(&mut ceo).await, [last]);
+    let screened: bool = sqlx::query_scalar("SELECT screened FROM screening_settings WHERE company_id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(screened);
 }
 
 /// A list loaded while an import is still writing its contacts waits for it, then screens them: also the first list of the
