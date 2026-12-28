@@ -1,7 +1,7 @@
 //! When pay is due (docs/PAYROLL.md "WPS payday and the 85% rule"). Ministerial Resolution No. 340 of 2026 on the
 //! Wage Protection System (in force from 1 June 2026): a month's wages are due on the 1st of the next month, without
 //! a grace period, and a worker transferred less than 85% of the wage due counts as unpaid; a final settlement is
-//! due within 14 days of the contract's end (Federal Decree-Law No. 33 of 2021, Art. 53). Reminders in the bell
+//! due within 14 days of the contract's end, 10 for a death (Federal Decree-Law No. 33 of 2021, Arts. 53, 15). Reminders in the bell
 //! (owners and admins who reach payroll) and by email from the hourly housekeeping, which holds no company key:
 //! those are built from the runs' plaintext month, kind, status and due date, and name no one and no amount.
 use std::collections::BTreeMap;
@@ -167,7 +167,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 /// Emails owners and admins (unless payroll is closed to them) once per stage: three days before payday and on
 /// payday while the month's regular run is not paid, for companies that ran payroll in the last three months; and
-/// once for each final settlement not paid three days before its Art. 53 date. Counts and dates only.
+/// once for each final settlement not paid three days before its due date. Counts and dates only.
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     let today = crate::invoices::today();
     let mut due: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
@@ -217,8 +217,8 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     for r in &settlements {
         let (id, on): (Uuid, Date) = (r.get("id"), r.get("due_on"));
         let text = format!(
-            "A final settlement is due by {on} (Federal Decree-Law No. 33 of 2021, Art. 53) and is not marked as paid yet.\n\
-             التسوية النهائية مستحقة بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 53) ولم يتم وضع علامة «مدفوع» عليها بعد."
+            "A final settlement is due by {on} (Federal Decree-Law No. 33 of 2021, Arts. 15 and 53) and is not marked as paid yet.\n\
+             التسوية النهائية مستحقة بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادتان 15 و53) ولم يتم وضع علامة «مدفوع» عليها بعد."
         );
         due.entry(r.get("company_id")).or_default().push((format!("settlement:{id}"), text));
     }

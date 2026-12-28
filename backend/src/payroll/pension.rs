@@ -85,6 +85,29 @@ pub struct Contribution {
     pub typed: bool,
 }
 
+impl Contribution {
+    /// What of these contributions of a month, booked by its run, a service that ended on `last` within it does not owe,
+    /// below 0; `None`: nothing. Under Law 7/1999 Art. 10(b) the partial final month does not count at all, under Decree-Law
+    /// 57/2023 Art. 11(3) it counts in full, and the other funds count its days (`for_salary`).
+    pub(super) fn not_owed(
+        &self,
+        insurance: Pension,
+        data: &EmployeeData,
+        from: Date,
+        last: Date,
+    ) -> Option<Contribution> {
+        insurance.rates().filter(|r| r.scheme == self.scheme)?;
+        let due = insurance.counting(Some(self)).for_salary(data, from, last, last).unwrap_or_default();
+        let back = Contribution {
+            employee: due.employee - self.employee,
+            employer: due.employer - self.employer,
+            government: due.government - self.government,
+            ..self.clone()
+        };
+        (![back.employee, back.employer, back.government].iter().all(Decimal::is_zero)).then_some(back)
+    }
+}
+
 struct Rates {
     scheme: String,
     employee: Decimal,
@@ -487,6 +510,21 @@ mod tests {
             (a.employee + b.employee, a.employer + b.employer, a.government + b.government),
             (d("1100"), d("1250"), d("250"))
         );
+    }
+
+    /// November booked in full on 10,000, the last day then the 20th: under the 1999 law the partial final month does not
+    /// count, under the 2023 one it counts in full, and the ADPF counts 20 of its 30 days.
+    #[test]
+    fn a_month_booked_past_the_last_day_is_put_right() {
+        let data = EmployeeData { joining_date: "2022-01-01".into(), ..pay("10000") };
+        let back = |fund: &str, since: &str| {
+            let p = scheme(fund, since);
+            let booked = p.contribution(&data, 30, 30).unwrap();
+            booked.not_owed(p, &data, date!(2026 - 11 - 01), date!(2026 - 11 - 20)).map(|c| shares(&c))
+        };
+        assert_eq!(back("gpssa", "2020-01-01"), Some((d("-500"), d("-1250"), d("-250"))));
+        assert_eq!(back("gpssa", "2024-01-01"), None);
+        assert_eq!(back("adpf", "2020-01-01"), Some((d("-166.67"), d("-500"), d("0"))));
     }
 
     #[test]

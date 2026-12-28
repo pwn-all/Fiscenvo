@@ -258,32 +258,36 @@ before joining or after leaving are left out.
 Decree-Law 33/2021:
 - **Overtime** (Art. 19(2)): the hourly wage plus at least 25%.
 - **Night** (Art. 19(3)): between 22:00 and 04:00, plus at least 50%.
-- **Rest day** (Art. 19(4)): another day off, or the day's wage plus at least 50% of the basic wage.
-- **Public holiday** (Art. 28(2)): another day off, or the day's wage plus at least 50% of the basic
-  wage.
+- **Rest day** (Art. 19(4)): another day off, or "the Remuneration of that day according to the Remuneration prescribed for
+  normal Working Days, plus an increase of not less than (50%) fifty percent of the Basic Salary for that day".
+- **Public holiday** (Art. 28(2)): the same.
 
 **The hourly wage** is the monthly wage / 30 (Art. 67: a month is 30 days) / the normal hours of the
 schedule's average working day.
 - The law gives no formula; basic ÷ 30 ÷ 8 is common practice.
-- **Basic or fixed wage.** By default it is the basic wage (Art. 19(2) bases both the hourly wage and the
-  premium on it). Art. 19(4) and 28(2) say "the wage of that day", which may mean the full wage, so a
-  company can choose **basic plus fixed allowances** (more generous, and safe under either reading).
+- **Which wage.** Overtime and night work are on the basic wage, the hour and its increase (Art. 19(2) and (3) say so). Work
+  on a rest day or a public holiday is worth the wage of the day, which includes the fixed allowances (Art. 1 defines the
+  Remuneration as the basic wage with the allowances), and only the increase is on the basic wage. That is the minimum and
+  the default. A company can choose **basic plus fixed allowances** instead: everything, the increases included, is then on
+  the full wage.
 - **Company rates.** The company sets its own multiples, never below the law: 1.25, 1.5, 1.5 and 1.5
-  (`422 policy.rates.*: out_of_range`).
+  (`422 policy.rates.*: out_of_range`). For a rest day or a public holiday 1 is the day's wage and the rest the increase.
 - **Time off instead of pay.** The company can give rest-day and holiday work back as another day off;
   record that day off in the calendar.
 - **Overtime-exempt employees.** Executive Regulation Art. 15(4) exempts supervisors with the
   employer's authority (and others) from the maximum hours. Whether overtime pay falls away too is a
   reading the app does not make: it is a per-person setting (**Overtime not paid**), off by default.
-- **Worked example** (unit test `overtime_pay_follows_article_19`), basic AED 6,000 and an 8-hour day,
-  so the hourly wage is AED 25:
+- **Worked example** (unit test `overtime_pay_follows_article_19`), basic AED 6,000, fixed allowances
+  AED 3,000 and an 8-hour day, so the hourly basic wage is AED 25 and a day's wage AED 300:
 
   | Work | Pay |
   | ---- | --- |
   | 2 h overtime × 1.25 | 62.50 |
   | 2 h at night × 1.5 | 75 |
-  | An 8-hour rest day × 1.5 | 300 |
-  | An 8-hour public holiday × 1.5 | 300 |
+  | An 8-hour rest day | 300 + 50% × 200 = 400 |
+  | An 8-hour public holiday | 300 + 50% × 200 = 400 |
+
+  On basic plus fixed allowances the rest day is 300 × 1.5 = 450.
 
 ## Payroll
 
@@ -323,7 +327,8 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.
   - Deductions come off variable pay first ([PAYROLL.md](PAYROLL.md#wps-salary-information-file-sif)).
   - The gratuity counts the unpaid days as for any payroll run.
-- **Unpaid sick days** beyond 45 count as unpaid leave days.
+- **Unpaid sick days** beyond 45 count as unpaid leave days. They stay contribution time for a pension
+  ([PAYROLL.md](PAYROLL.md#pensions)).
 
 ## Reports and exports
 

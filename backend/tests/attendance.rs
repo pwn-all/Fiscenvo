@@ -459,12 +459,13 @@ async fn time_and_attendance_end_to_end() {
     let suggestions = run["attendance"].as_array().unwrap();
     assert_eq!(suggestions.len(), 1, "only Karim's month is approved: {suggestions:?}");
     // Decree-Law Art. 19 and 28 on a basic of 6,000 (hourly 6,000 / 30 / 8 = 25): 10h20 × 1.25, 1h night ×
-    // 1.5, 4h rest day × 1.5 and 4h holiday × 1.5 = 660.42; one unpaid leave day and one absence.
+    // 1.5; 4h on a rest day and 4h on a holiday at the day's wage, 9,000 / 30 / 8 = 37.50 an hour, and half the basic: 760.42
+    // in all; one unpaid leave day and one absence.
     let s = &suggestions[0]["suggested"];
     let dec = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
     assert_eq!(
         (dec(&s["overtime"]), s["unpaid_days"].as_u64(), dec(&s["deductions"])),
-        (dec(&json!("660.42")), Some(2), 0.into()),
+        (dec(&json!("760.42")), Some(2), 0.into()),
         "{s}"
     );
     let line = |run: &Value| {
@@ -478,7 +479,7 @@ async fn time_and_attendance_end_to_end() {
     // 19 days employed less 2 unpaid: 9,000 × 17 / 30 = 5,100.
     assert_eq!(
         (k["variable"].as_str(), k["leave_days"].as_u64(), k["fixed_paid"].as_str(), k["net"].as_str()),
-        (Some("660.42"), Some(2), Some("5100.00"), Some("5760.42")),
+        (Some("760.42"), Some(2), Some("5100.00"), Some("5860.42")),
         "applied twice, counted once"
     );
     let run =
@@ -492,7 +493,7 @@ async fn time_and_attendance_end_to_end() {
     let sif = ceo.ok("GET", &format!("{runp}/sif"), None).await["content"].as_str().unwrap().to_string();
     assert!(
         sif.contains(
-            "EDR,00000000001004,803320101,AE070331234567890123456,2026-11-01,2026-11-19,19,5100.00,660.42,2\r\n"
+            "EDR,00000000001004,803320101,AE070331234567890123456,2026-11-01,2026-11-19,19,5100.00,760.42,2\r\n"
         ),
         "{sif}"
     );
@@ -500,10 +501,10 @@ async fn time_and_attendance_end_to_end() {
     // --- The report and its exports -------------------------------------------------------------
     let report = ceo.ok("GET", &format!("{att}/report?from=2026-11&to=2026-11"), None).await;
     let karim = report["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Karim").unwrap();
-    assert_eq!((karim["overtime_cost"].as_str(), karim["status"].as_str()), (Some("660.42"), Some("approved")));
+    assert_eq!((karim["overtime_cost"].as_str(), karim["status"].as_str()), (Some("760.42"), Some("approved")));
     assert_eq!(report["departments"][0]["department"], "Operations");
     let (status, csv) = ceo.call("GET", &format!("{att}/report?from=2026-11&to=2026-11&format=csv"), None).await;
-    assert!(status.is_success() && csv.as_str().unwrap().contains("Karim") && csv.as_str().unwrap().contains("660.42"));
+    assert!(status.is_success() && csv.as_str().unwrap().contains("Karim") && csv.as_str().unwrap().contains("760.42"));
     let (status, xlsx) = ceo.call("GET", &format!("{att}/report?from=2026-11&to=2026-11&format=xlsx"), None).await;
     assert!(status.is_success() && xlsx.as_str().unwrap().starts_with("PK"));
     // Without payroll, an admin sees hours but no cost.

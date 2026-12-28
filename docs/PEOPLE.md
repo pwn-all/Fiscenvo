@@ -229,7 +229,7 @@ Each profile has two light checklists, onboarding and offboarding, of free-text 
 
 The **final settlement** step opens Payroll's final settlement for this employee and the last working day
 (`/payroll?tab=runs&settle=<id>&last_day=`), where the gratuity (Art. 51), unused leave, notice pay, ticket and
-loans are worked out and paid within 14 days (Art. 53): [PAYROLL.md](PAYROLL.md#final-settlement). People does
+loans are worked out and paid within 14 days (Art. 53; 10 for a death, Art. 15): [PAYROLL.md](PAYROLL.md#final-settlement). People does
 not calculate gratuity again.
 
 The **experience certificate** of Decree-Law 33/2021 Art. 13(11) is issued once the settlement is approved
