@@ -80,6 +80,7 @@ pub(super) async fn lines(
     for l in &mut lines {
         // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
         l.deduction_items = loans::due(&loans, runs, l.employee_id, start);
+        l.offered.clone_from(&l.deduction_items);
         if let Some(s) = settled(runs, l.employee_id).and_then(|r| r.data.settlement.as_ref()) {
             let (from, to) = l.period();
             l.settled_on = s.unpaid_dates(from, to);
@@ -154,15 +155,60 @@ fn left_half_pay(d: &Deduction) -> bool {
     d.note.as_deref() == Some(settlement::HALF_PAY_NOTE)
 }
 
-/// Takes what was typed on `was` into the line made again: variable pay, deductions (instalments skipped included),
-/// unpaid days, encashed leave and the ticket. Its timesheets are added again by the caller.
+/// Where the instalments of a draft are not those due now (`runs`: the others): `loan` (due and not on the line) or
+/// `loan_amount`, with the amount due. An admin can skip or change one, so approval lets them be.
+pub(super) fn instalments<'a>(
+    run: &'a Run,
+    runs: &[Run],
+    loans: &[loans::Loan],
+) -> Vec<(&'a RunLine, &'static str, Decimal)> {
+    let differs = |l: &'a RunLine| {
+        loans::due(loans, runs, l.employee_id, run.month).into_iter().filter_map(move |d| {
+            let taken = l.deduction_items.iter().filter(|x| x.loan_id == d.loan_id).map(|x| x.amount).sum::<Decimal>();
+            let why = if taken.is_zero() { "loan" } else { "loan_amount" };
+            (taken != d.amount).then_some((l, why, d.amount))
+        })
+    };
+    run.data.lines.iter().flat_map(differs).collect()
+}
+
+/// The deductions of a line made again. `due`: its instalments of now; `was`: the line before. An instalment left as it was
+/// offered then is the one of now, and a loan not offered then is added; one changed or taken out by hand stays so, as do
+/// the other deductions.
+fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> Vec<Deduction> {
+    let of = |items: &[Deduction], loan: Option<Uuid>| -> Vec<Deduction> {
+        items.iter().filter(|d| d.loan_id.is_some() && d.loan_id == loan).cloned().collect()
+    };
+    let amount = |items: &[Deduction]| items.iter().map(|d| d.amount).sum::<Decimal>();
+    let untouched = |loan: Option<Uuid>| {
+        let offered = of(&was.offered, loan);
+        !offered.is_empty() && amount(&of(&was.deduction_items, loan)) == amount(&offered)
+    };
+    let mut out = Vec::new();
+    for d in &due {
+        let taken = of(&was.deduction_items, d.loan_id);
+        let new = taken.is_empty() && of(&was.offered, d.loan_id).is_empty();
+        if new || untouched(d.loan_id) {
+            out.push(d.clone());
+        } else {
+            out.extend(taken);
+        }
+    }
+    let rest = was.deduction_items.iter().filter(|d| !left_half_pay(d) && !untouched(d.loan_id));
+    out.extend(rest.filter(|d| of(&due, d.loan_id).is_empty()).cloned());
+    out
+}
+
+/// Takes what was typed on `was` into the line made again: variable pay, deductions (`typed_deductions`), unpaid days,
+/// encashed leave and the ticket. Its timesheets are added again by the caller.
 fn keep_typed(l: &mut RunLine, was: &RunLine) {
     let mut was = was.clone();
     was.itemise();
     was.take_attendance();
     l.variable = was.variable;
-    let left = l.deduction_items.iter().find(|d| left_half_pay(d)).cloned();
-    l.deduction_items = was.deduction_items.into_iter().filter(|d| !left_half_pay(d)).chain(left).collect();
+    let (left, due): (Vec<_>, Vec<_>) = std::mem::take(&mut l.deduction_items).into_iter().partition(left_half_pay);
+    l.deduction_items = typed_deductions(due, &was);
+    l.deduction_items.extend(left);
     // Nor are the unpaid days a settlement had left to it; without them, days typed before it can be the ones it dates.
     l.leave_days = match was.settled_on.len() as u32 {
         0 => l.leave_days.max(was.leave_days),
@@ -339,6 +385,34 @@ mod tests {
         assert_eq!((&l.deduction_items, l.air_ticket), (&was.deduction_items, hundred));
         assert_eq!(l.leave_encashment.map(|x| (x.days, x.amount)), Some((Decimal::TWO, Decimal::from(1000))));
         assert!(l.attendance.is_none(), "its timesheets are added again");
+    }
+
+    /// The instalments of a line made again, by loan (1 to 6) and amount. Offered at 1,000 each: the first, left so, takes the
+    /// 500 of now; the second, changed to 700, and the third, taken out, stay so; the fourth, not due any more, goes, unless
+    /// changed by hand (the sixth). The fifth was recorded since. Of a line without the record of what was offered nobody
+    /// knows whether 1,000 was typed: it stays, and is named.
+    #[test]
+    fn a_line_made_again_takes_the_instalments_of_now() {
+        let of = |items: &[(u128, i64)]| -> Vec<Deduction> {
+            let item = |&(loan, amount): &(u128, i64)| Deduction {
+                kind: "loan".into(),
+                amount: Decimal::from(amount),
+                loan_id: Some(Uuid::from_u128(loan)),
+                note: None,
+            };
+            items.iter().map(item).collect()
+        };
+        let other = Deduction { kind: "other".into(), amount: Decimal::from(50), ..Default::default() };
+        let mut was = RunLine {
+            offered: of(&[(1, 1000), (2, 1000), (3, 1000), (4, 1000), (6, 1000)]),
+            deduction_items: [of(&[(1, 1000), (2, 700), (4, 1000), (6, 300)]), vec![other.clone()]].concat(),
+            ..Default::default()
+        };
+        let due = of(&[(1, 500), (2, 1000), (3, 1000), (5, 200)]);
+        let made = typed_deductions(due.clone(), &was);
+        assert_eq!(made, [of(&[(1, 500), (2, 700), (5, 200), (6, 300)]), vec![other]].concat());
+        (was.offered, was.deduction_items) = (Vec::new(), of(&[(1, 1000)]));
+        assert_eq!(typed_deductions(of(&[(1, 500), (5, 200)]), &was), of(&[(1, 1000), (5, 200)]));
     }
 
     /// Two unpaid days a settlement had left to the run and one typed beside them: with the settlement there are three

@@ -13518,4 +13518,10 @@ export const es: Record<string, string> = {
   "sp.advance": "Anticipo",
   "sp.unused": "Sin aplicar",
   "lot.credit_hint": "Sin IVA. Reduce el coste de las recepciones elegidas; lo ya vendido reduce el coste de ventas. Nota de crédito {cost}, ya asignado {allocated}.",
+  "err.employee_changed": "Otra persona ha modificado este empleado después de que usted lo abriera. Ciérrelo y vuelva a abrirlo para ver los cambios realizados, y a continuación realice los suyos.",
+  "prl.outdated_loan": "Las cuotas de préstamos que vencen este mes no son las de esta nómina. Vuelva a crear el borrador para incluir las nuevas y las corregidas. Una cuota que usted cambió o quitó se queda como la dejó.",
+  "prl.out_loan": "{name}: vence una cuota de {amount} que no está en esta nómina",
+  "prl.out_loan_amount": "{name}: la cuota que vence es de {amount}; esta nómina tiene otro importe",
+  "stl.without_consent": "{kind}: {amount} sigue pendiente y no se ha deducido, porque falta el consentimiento firmado del empleado.",
+  "stl.without_consent_hint": "Para deducirlo, adjunte el consentimiento en «Préstamos y anticipos», luego elimine este borrador y vuelva a crear la liquidación.",
 };

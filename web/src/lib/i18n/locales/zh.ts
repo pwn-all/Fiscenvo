@@ -12946,4 +12946,10 @@ export const zh: Record<string, string> = {
   "sp.advance": "预付款",
   "sp.unused": "尚未使用",
   "lot.credit_hint": "不含增值税。降低所选收货的成本；已售部分降低销售成本。贷项通知单 {cost}，已分配 {allocated}。",
+  "err.employee_changed": "在您打开此员工记录后，其他人对其进行了修改。请先关闭该记录并重新打开以查看对方的修改内容，然后进行您的修改。",
+  "prl.outdated_loan": "本月到期的贷款分期与本批次中的不一致。重新生成草稿即可计入新增和更正的分期。您修改或移除的分期保持不变。",
+  "prl.out_loan": "{name}：有一笔 {amount} 的分期到期，但不在本批次中",
+  "prl.out_loan_amount": "{name}：到期分期为 {amount}，本批次中的金额不同",
+  "stl.without_consent": "{kind}：仍欠 {amount}，因缺少员工签署的同意书而未扣除。",
+  "stl.without_consent_hint": "如需扣除，请在“贷款与预付款”中附上同意书，然后删除此草稿并重新创建结算。",
 };

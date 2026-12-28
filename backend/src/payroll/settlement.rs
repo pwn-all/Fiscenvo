@@ -82,6 +82,9 @@ pub struct Settlement {
     /// Of loans, notice pay, overpaid salary and pension shares, what the settlement could not cover: still owed.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub unrecovered: Decimal,
+    /// Loans and advances still owed and not deducted: the worker's signed consent is missing (Art. 25(1)(a)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without_consent: Vec<Deduction>,
     /// Pension shares the company had paid for the worker (`RunLine.pension_carried`) at drafting.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub pension_owed: Decimal,
@@ -541,9 +544,11 @@ async fn draft(
         return Err(AppError::field("deductions", "exceeds_legal_limit"));
     }
     take(&mut line, &mut s, item("overpayment", overpaid, HALF_PAY_NOTE));
-    for d in loans::outstanding(&loans::load(st, ctx, Some(id)).await?, runs, id, last) {
+    let lent = loans::load(st, ctx, Some(id)).await?;
+    for d in loans::outstanding(&lent, runs, id, last, true) {
         take(&mut line, &mut s, d);
     }
+    s.without_consent = loans::outstanding(&lent, runs, id, last, false);
     if s.notice_by_worker {
         let note = format!("Notice not served: {} days (Art. 43)", s.notice_days);
         take(&mut line, &mut s, item("other", days_of(at_end.data.fixed(), req.notice_days.into()), &note));
@@ -927,6 +932,19 @@ async fn statement(
             bi("Still owed by the employee, not covered by this settlement", "المتبقي على الموظف ولم تغطه هذه التسوية"),
             aed(s.unrecovered),
         ));
+    }
+    for d in &s.without_consent {
+        let what = match d.kind.as_str() {
+            "advance" => bi(
+                "Salary advance still owed, not deducted without a signed consent",
+                "سلفة راتب ما زالت مستحقة ولم تُخصم لعدم وجود موافقة موقعة",
+            ),
+            _ => bi(
+                "Loan still owed, not deducted without a signed consent",
+                "قرض ما زال مستحقًا ولم يُخصم لعدم وجود موافقة موقعة",
+            ),
+        };
+        rows.push((what, aed(d.amount)));
     }
     let outro = [
         "I received the amount above in full and final settlement of my end-of-service entitlements.".to_string(),

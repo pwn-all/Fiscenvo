@@ -1408,7 +1408,9 @@ async fn call_tool(
             };
             // Awaited: the model tells the person the link was sent only once the mail server took it.
             let subject = format!("Payment link for {number}");
-            match tokio::time::timeout(Duration::from_secs(20), mailer.send(&to, &subject, body)).await {
+            let company = ctx.profile(&st.db).await?;
+            let letter = crate::mail::Outgoing::from_company(ctx, &company, to.clone(), subject, body);
+            match tokio::time::timeout(Duration::from_secs(20), mailer.send_full(&letter)).await {
                 Ok(Ok(())) => Ok(json!({ "sent_to": mask_email(&to) })),
                 failed => {
                     tracing::warn!("call {}: payment link email failed: {failed:?}", live.id);

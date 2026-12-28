@@ -264,9 +264,9 @@ simultaneous data editing)?"**
 
 - **Answer: Yes.** Writes to invoices and credit notes (edit, issue, payments, applied credit),
   quotes, VAT returns, expense claims and pay runs succeed only if the record is unchanged since it was
-  read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses, customers and items
+  read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses, customers, items and employees
   are edited the same way: the form sends back the version it opened (`updated_at`), and a save after
-  someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`)
+  someone else changed the record is refused (`409 expense_changed`, `customer_changed`, `item_changed`, `employee_changed`)
   with a message to reopen it and see their change. The invoice confirmation, quote editor and Peppol
   lookup all use the revision originally displayed. A changed draft must be checked again before issue
   or approval. API clients should also send `updated_at`. A versionless write can overwrite an earlier

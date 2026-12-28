@@ -214,7 +214,8 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
             let company = ctx.profile(&st.db).await?;
             let link = format!("{}/invite#{}", st.cfg.public_url, crypto::b64u(&token));
             let (subject, body) = crate::mail::invitation(company.display_name(), &ctx.auth.name, role.as_str(), &link);
-            crate::mail::send_later(&st, vec![email.clone()], subject, body)
+            let letter = crate::mail::Outgoing::from_company(&ctx, &company, email.clone(), subject, body);
+            crate::mail::send_later_full(st.mailer.clone(), letter)
         };
     Ok((
         StatusCode::CREATED,

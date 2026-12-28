@@ -324,7 +324,9 @@ Automation rules hear an applicant's `stage_changed` (people area).
   can also be added by hand, with an optional CV.
 - **Interviews** have a date and time (UAE time), a length, a place and interviewers chosen from the
   members. With **email**, the applicant gets an invitation and the interviewers a note, sent through the
-  company's mail server ([SMTP](API.md#company-email-server-smtp)), else the instance's. Both are bilingual.
+  company's mail server ([SMTP](API.md#company-email-server-smtp)), else the instance's. Both are bilingual. Letters to
+  applicants have the company's name as the sender, and an answer goes to the company's email address (else to whoever
+  sent them).
 - **Reject.** Optionally emails a short, polite bilingual note, with an optional personal message.
 - **Hire.** Opens a form prefilled from the application and the offer: name, personal email and phone, start
   date, and the position's title, department and contract type, with the pay step of
@@ -389,7 +391,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | Method and path | What |
 | --------------- | ---- |
 | `GET`, `POST /people` | Profiles, without pay (`payroll_ready`, `off_payroll`). Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login; `custom_fields` (employee fields, required ones enforced); optional pay terms `pay: {basic, housing?, transport?, other_allowances?, routing_code?, iban?, hours_per_week?}` or `off_payroll: true`, from members with full Payroll access only (`403 area_restricted` otherwise; [Adding an employee](#adding-an-employee)). |
-| `GET`, `PUT`, `DELETE /people/:id` | A profile with its `documents`; `DELETE` as Payroll's (refused with payroll history). |
+| `GET`, `PUT`, `DELETE /people/:id` | A profile with its `documents`; `PUT` with the `updated_at` it was read with is refused when the person changed since, here, in Payroll or by linking their login in Time (`409 employee_changed`, nothing saved; left out, the last write wins); `DELETE` as Payroll's (refused with payroll history). |
 | `GET /people/org-chart` | `{roots: [{id, name, designation, department, reports: […]}]}` |
 | `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}], emiratisation: {band: large \| small \| null, listed_sector, fine}}` |
 | `GET /people/emiratisation?as_of=` | `{as_of, employees, skilled, band, applies, deadline, rate, target, emiratis, counted, not_counted: [{employee_id, name, reason}], shortfall, fine_per_emirati, fine}`; needs the payroll area too. |

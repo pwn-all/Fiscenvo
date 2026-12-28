@@ -2179,6 +2179,7 @@ test('a new employee\'s pay terms and who a pay run would refuse', () => {
 	const e = (id: string, joining_date: string, more: Partial<Employee> = {}) => ({ id, name: id, joining_date, payroll_ready: false, ...more }) as Employee;
 	const list = [e('ready', '2026-01-01', { payroll_ready: true }), e('joiner', '2026-11-30'), e('later', '2026-12-01'), e('gone', '2026-01-01', { end_date: '2026-10-31' }), e('partner', '2026-01-01', { off_payroll: true }), e('leaver', '2026-01-01', { end_date: '2026-11-01' })];
 	assert.deepEqual(needsPay(list, '2026-11').map((x) => x.id), ['joiner', 'leaver']);
+	assert.equal(payFirstDay(e('raised', '2026-01-01', { basic: '10000', next_pay_from: '2027-01-01' }), { basic: '12000', housing: '', transport: '', other_allowances: '' }), '2027-01-01', 'after December was approved');
 });
 
 import { folderOption, folderRetention, linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, previewRequests, recordHref, retentionPresets, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';

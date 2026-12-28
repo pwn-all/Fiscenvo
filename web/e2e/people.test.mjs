@@ -1,5 +1,5 @@
 // The staff: records, pay runs and settlements, loans, the register import, attendance, their own page, and hiring.
-import { agree, assert, card, closed, company, day, dismiss, download, everyControl, everyPress, everyShape, fill, fits, go, join, mail, month, open, pick, press, sees, settle, signUp, submit, test, year } from './lib.mjs';
+import { agree, assert, card, closed, company, confirm, day, dismiss, download, everyControl, everyPress, everyShape, fill, fits, go, join, mail, month, open, pick, press, sees, settle, signUp, submit, test, year } from './lib.mjs';
 import { IBAN, PDF, employee, iban } from './seed.mjs';
 
 const p = await signUp('Layla Al Marri');
@@ -106,6 +106,43 @@ test('a pay run is made, corrected, approved, paid and sent to the staff', async
 	await fill(p, { '#prl-asof': day() });
 	await submit(p, form);
 	await sees(p, 'Rajesh Kumar', 'main');
+});
+
+test('right after the WPS file is downloaded the approval is taken back; the next raise starts after the month approved', async () => {
+	await go(p, co.at('/payroll'));
+	await tab('Employees'); // the staff as they were before the approval
+	await tab('Pay runs');
+	await fill(p, { '#prl-month': month().slice(0, 7) });
+	await press(p, 'New pay run', 'main');
+	await press(p, /^Approve$/);
+	await agree(p);
+	await dismiss(p);
+	await tab('Employees');
+	await main.locator('button').filter({ hasText: 'Rajesh Kumar' }).click();
+	await settle(p);
+	await fill(p, { '#emp-basic': '5500' });
+	assert.equal(await p.locator('#emp-payfrom').inputValue(), month(1));
+	// Someone else sets the last working day meanwhile: this form does not undo it.
+	const rajesh = (await co('GET', 'employees')).find((e) => e.name === 'Rajesh Kumar');
+	const theirs = await co('PUT', `employees/${rajesh.id}`, { ...rajesh, end_date: month(3) });
+	await submit(p);
+	await sees(p, 'Someone else changed this employee');
+	assert.deepEqual((await co('GET', `employees/${rajesh.id}`)).end_date, month(3));
+	await co('PUT', `employees/${rajesh.id}`, { ...theirs, end_date: null });
+	await dismiss(p);
+	const { id } = (await co('GET', 'payroll/runs')).find((r) => r.month === month().slice(0, 7) && r.kind === 'regular');
+	await tab('Pay runs');
+	await main.locator('ul.list button').first().click();
+	await settle(p);
+	await download(p, () => press(p, 'Download WPS file'));
+	await settle(p);
+	await press(p, 'Take back the approval');
+	await confirm(p, 'Basic pay typed wrong');
+	await agree(p); // the file was downloaded: not given to the bank
+	const run = await co('GET', `payroll/runs/${id}`);
+	assert.equal(run.status, 'draft');
+	await dismiss(p);
+	await co('DELETE', `payroll/runs/${id}?updated_at=${encodeURIComponent(run.updated_at)}`);
 });
 
 test('a register of another payroll system is imported', async () => {

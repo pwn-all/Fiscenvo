@@ -1175,7 +1175,9 @@ async fn receive(
 async fn send(st: &AppState, ctx: &CompanyCtx, to: String, subject: String, body: String) -> AppResult<bool> {
     st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
     let mailer = crate::smtp::mailer(st, ctx).await?;
-    Ok(crate::mail::send_later_with(mailer, vec![to], subject, format!("{body}{}", crate::mail::FOOTER)))
+    let body = format!("{body}{}", crate::mail::FOOTER);
+    let letter = crate::mail::Outgoing::from_company(ctx, &ctx.profile(&st.db).await?, to, subject, body);
+    Ok(crate::mail::send_later_full(mailer, letter))
 }
 
 fn mail_sign(company: &str, doc: &str, url: &str) -> (String, String) {

@@ -210,6 +210,7 @@ pub(crate) struct Person {
     pub data: EmployeeData,
     pub hr: HrData,
     pub user_id: Option<Uuid>,
+    pub updated_at: OffsetDateTime,
 }
 
 impl Person {
@@ -252,6 +253,8 @@ pub(crate) struct ProfileIn {
     /// employee"); on create only, later changes are Payroll's.
     pub pay: Option<PayIn>,
     pub off_payroll: bool,
+    /// Of an edit: the version it started from (`payroll::unchanged`).
+    pub updated_at: Option<String>,
     #[serde(flatten)]
     pub hr: HrData,
 }
@@ -512,11 +515,12 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Person> {
         data: open_doc(&ctx.dek, "employees", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         hr: hr.map(|h| open_doc(&ctx.dek, "employees-hr", id, &h)).transpose()?.unwrap_or_default(),
         user_id: r.get("user_id"),
+        updated_at: r.get("updated_at"),
     })
 }
 
 pub(crate) async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Person>> {
-    let rows = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE company_id = $1")
+    let rows = sqlx::query("SELECT id, data, hr_enc, user_id, updated_at FROM employees WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_all(&st.db)
         .await?;
@@ -526,23 +530,26 @@ pub(crate) async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<P
 }
 
 async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Person> {
-    let r = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(AppError::not_found)?;
+    let r =
+        sqlx::query("SELECT id, data, hr_enc, user_id, updated_at FROM employees WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
     decode(ctx, &r)
 }
 
 /// The employee record linked to this member's login.
 async fn load_mine(st: &AppState, ctx: &CompanyCtx) -> AppResult<Person> {
-    let r = sqlx::query("SELECT id, data, hr_enc, user_id FROM employees WHERE company_id = $1 AND user_id = $2")
-        .bind(ctx.id)
-        .bind(ctx.auth.user_id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no_profile", "No employee profile is linked to you"))?;
+    let r = sqlx::query(
+        "SELECT id, data, hr_enc, user_id, updated_at FROM employees WHERE company_id = $1 AND user_id = $2",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no_profile", "No employee profile is linked to you"))?;
     decode(ctx, &r)
 }
 
@@ -623,7 +630,8 @@ pub(crate) async fn check_profile(st: &AppState, ctx: &CompanyCtx, id: Option<Uu
 }
 
 /// Writes a checked profile: a new employee (no pay yet), or the person and HR profile of an existing one,
-/// whose pay is kept from the row as locked here. A leaver's documents stop reminding (`reminded = 0`).
+/// whose pay is kept from the row as locked here, unless it was changed since `p` was read. A leaver's documents stop
+/// reminding (`reminded = 0`).
 pub(crate) async fn store_profile(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -658,6 +666,7 @@ pub(crate) async fn store_profile(
     let existing = id.is_some();
     let (id, mut data) = match id {
         Some(id) => {
+            crate::payroll::unchanged(&mut *conn, ctx, id, &p.updated_at).await?;
             let enc: Vec<u8> =
                 sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
                     .bind(id)
@@ -678,24 +687,24 @@ pub(crate) async fn store_profile(
         // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).
         crate::revisions::track(&mut *conn, ctx, "employees", id, &data).await?;
     }
-    sqlx::query(
+    let updated_at = sqlx::query_scalar(
         "INSERT INTO employees (id, company_id, data, hr_enc, user_id) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, hr_enc = EXCLUDED.hr_enc, user_id = EXCLUDED.user_id, \
-         updated_at = now()",
+         updated_at = now() RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "employees", id, &data))
     .bind(seal_doc(&ctx.dek, "employees-hr", id, &p.hr))
     .bind(p.user_id)
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(d) if d.constraint() == Some("employees_user_idx") => AppError::field("user_id", "taken"),
         _ => e.into(),
     })?;
     sync_leaver(conn, id, data.end_date.is_some()).await?;
-    Ok(Person { id, data, hr: p.hr.clone(), user_id: p.user_id })
+    Ok(Person { id, data, hr: p.hr.clone(), user_id: p.user_id, updated_at })
 }
 
 /// A leaver's documents stop reminding (`reminded = 0`), and start again when the end date is cleared; pending
@@ -1591,9 +1600,11 @@ async fn get_emiratisation(
 }
 
 /// A profile as People shows it to this member: to who reaches payroll also the first day of a change of pay still to
-/// come, never its amounts. An employee's own profile (`read_me`) says nothing of it.
+/// come, never its amounts. An employee's own profile (`read_me`) says nothing of it. `updated_at`: the version an edit
+/// sends back.
 fn shown(ctx: &CompanyCtx, p: &Person) -> Value {
     let mut o = p.to_json();
+    o["updated_at"] = json!(crate::rfc3339(p.updated_at));
     if ctx.reaches(crate::access::Area::Payroll, false) {
         o["pay_changes_on"] = json!(p.data.coming(crate::invoices::today()).map(|d| d.to_string()));
     }
@@ -1647,7 +1658,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut p): Input
     tx.commit().await?;
     ctx.audit(&st.db, "people.profile_created", json!({ "employee_id": person.id, "pay": p.pay_audit() })).await;
     emit(&st, &ctx, person.id, "created", &[]).await;
-    Ok((StatusCode::CREATED, Json(person.to_json())).into_response())
+    Ok((StatusCode::CREATED, Json(shown(&ctx, &person))).into_response())
 }
 
 async fn update(
@@ -2223,6 +2234,7 @@ mod tests {
                 ..Default::default()
             },
             user_id: None,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
         };
         let early = date!(2026 - 09 - 01);
         assert!(short_temporary_on(&worker(None), early), "still under a year of service");
