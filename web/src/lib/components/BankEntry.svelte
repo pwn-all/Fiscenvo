@@ -8,6 +8,7 @@
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { today } from '#lib/format.ts';
 	import { entryAmount, type BankAccount, type BankTx, type LedgerAccount } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
 
@@ -28,7 +29,7 @@
 	const transfer = $derived(kind === 'top_up' || kind === 'move_out');
 	const out = $derived(kind === 'spend' || kind === 'move_out');
 	const others = $derived(accounts.filter((a) => a.id !== account.id && !a.archived && a.currency === account.currency));
-	const targets = $derived(ledger.filter((a) => a.code !== account.ledger_code && !/^10\d\d$|^20[2-4]\d$/.test(a.code)).map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` })));
+	const targets = $derived(ledger.filter((a) => a.code !== account.ledger_code && !/^10\d\d$|^20[2-4]\d$/.test(a.code)).map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` })));
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();

@@ -204,7 +204,8 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
   its name. One that several suppliers of one name could be is in no portal until you say which: on a draft next to the
   supplier's name, on a sent order at the top of its page;
 - its **bills** (approved purchases linked to its profile) with their payment state: unpaid (with the due
-  date), payment in progress (in a batch sent to the bank) or paid (with the date). The supplier profile and
+  date), partly paid (money or an advance of yours covers part of it; a credit note does not count), payment in progress
+  (in a batch sent to the bank) or paid (with the date). The supplier profile and
   portal show the original supplier amount and outstanding balance separately, even after settlement. For
   existing links the next refresh adds the original amount;
 - its **credit notes and advances not used yet**, and per currency what is **still to be paid**: the closing balance of our own
@@ -212,6 +213,8 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
   `the_supplier_page_says_what_the_statement_does`);
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
+- the **payments** made outside a batch: recorded by hand, matched from a bank line, by cheque or paid when bought, each
+  with its date, amount and invoice (a cheque returned unpaid with a minus). Your own payment reference is not shown;
 - **Send invoice** on an open order (sent, partly or fully received, or partly billed: the invoice for the rest; not
   billed in full): a PDF or a PINT AE XML
   invoice, at most 5 MB (XML 2 MB).
@@ -475,9 +478,10 @@ Public (header `X-Portal-Proof`):
 The decrypted page: `{ v: 1, generated_at, logo, buyer: { name, legal_name_ar, trn, email, phone, website,
 brand_color }, supplier: { name }, orders: { id, number, status, issue_date, expected_date, currency, net, vat,
 total, notes, lines: { description, quantity, unit_code, unit_price, tax_category }[], answer, version }[],
-bills: { id, number, date, due_date, currency, amount, original_amount, outstanding, state: "unpaid" | "in_progress" | "paid", paid_at }[],
+bills: { id, number, date, due_date, currency, amount, original_amount, outstanding, state: "unpaid" | "partly_paid" | "in_progress" | "paid", paid_at }[],
 remittances: { number, reference, execution_date, sent_at, currency, amount, status, bills: { number, date,
-amount }[] }[] }`.
+amount }[] }[], payments: { date, currency, amount, number, bill_date }[] }`: `payments` are those no remittance advice
+of the page tells of, the latest first, `number` and `bill_date` their bill's.
 
 Payment batches (viewer reads; accountant makes, sends and cancels; admin approves and sets the CSV layout;
 owner sets the approval amount; the bank area must be visible; tokens need `full` to approve, email or change

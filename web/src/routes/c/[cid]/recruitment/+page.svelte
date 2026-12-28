@@ -11,7 +11,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
-	import { dataUrl } from '#lib/crm.ts';
+	import { dataUrl, stageName } from '#lib/crm.ts';
 	import { blankPay, byStage, CONTRACT_TYPES, payBody, stageId, type Applicant, type Careers, type Job, type PeopleSettings, type Person } from '#lib/people.ts';
 	import type { Member } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -330,7 +330,7 @@
 	}
 
 	const jobOptions = $derived([{ value: '', label: t('rcr.no_job') }, ...(jobs ?? []).map((j) => ({ value: j.id!, label: j.title }))]);
-	const stageOptions = $derived((settings?.stages ?? []).map((s) => ({ value: s.id, label: s.name })));
+	const stageOptions = $derived((settings?.stages ?? []).map((s) => ({ value: s.id, label: stageName(s, 'rcr') })));
 	const contractOptions = $derived([{ value: '', label: '—' }, ...CONTRACT_TYPES.map((c) => ({ value: c, label: tc('hrct', c) }))]);
 	const statusTone = { active: 'info', hired: 'ok', rejected: '' } as const;
 </script>
@@ -373,7 +373,7 @@
 					{#each settings.stages as s (s.id)}
 						{@const list = columns.get(s.id) ?? []}
 						<section class="column" role="listitem" aria-labelledby="col-{s.id}">
-							<header><h2 id="col-{s.id}" class="strong">{s.name}</h2><span class="small muted">{list.length}</span></header>
+							<header><h2 id="col-{s.id}" class="strong">{stageName(s, 'rcr')}</h2><span class="small muted">{list.length}</span></header>
 							<ul class="cards">
 								{#each list as a (a.id)}
 									<li>
@@ -456,7 +456,7 @@
 							{#each settings.stages as s, i (s.id)}
 								<li class="row">
 									<span class="muted num">{i + 1}</span>
-									<input class="grow" aria-label={t('rcr.stage_name')} bind:value={s.name} />
+									<input class="grow" aria-label={t('rcr.stage_name')} value={stageName(s, 'rcr')} onchange={(e) => (s.name = e.currentTarget.value)} />
 									<button type="button" class="btn sm ghost icon" aria-label={t('rcr.move_up')} disabled={i === 0} onclick={() => moveStage(i, -1)}>↑</button>
 									<button type="button" class="btn sm ghost icon" aria-label={t('rcr.move_down')} disabled={i === settings.stages.length - 1} onclick={() => moveStage(i, 1)}>↓</button>
 									<button type="button" class="btn sm ghost icon" aria-label={t('common.delete')} disabled={settings.stages.length <= 2} onclick={() => settings && (settings.stages = settings.stages.filter((x) => x.id !== s.id))}><Icon name="x" size={16} /></button>

@@ -5,6 +5,7 @@
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { returnedRefunds } from '#lib/sales.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { askDuplicate } from '#lib/duplicate.ts';
 	import { problemLabel } from '#lib/problems.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
@@ -1117,7 +1118,7 @@
 					id="pay-into"
 					label={credit ? t('mny.into_refund') : t('mny.into')}
 					bind:value={pay.account}
-					options={[{ value: '', label: t('mny.into_default') }, ...deposits.map((d) => ({ value: d.code, label: `${d.code} · ${d.name}` }))]}
+					options={[{ value: '', label: t('mny.into_default') }, ...deposits.map((d) => ({ value: d.code, label: `${d.code} · ${accountName(d)}` }))]}
 				/>
 				{#if inv && inv.currency !== 'AED'}
 					<FxRate {cid} id="pay-rate" label={t('mny.rate', { currency: inv.currency })} currency={inv.currency} date={pay.date} vat={false} bind:value={pay.rate} />

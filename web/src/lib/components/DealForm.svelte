@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { CURRENCIES } from '#lib/types.ts';
-	import { people, type CrmSettings, type Deal, type Member } from '#lib/crm.ts';
+	import { people, stageName, type CrmSettings, type Deal, type Member } from '#lib/crm.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
@@ -131,7 +131,7 @@
 		}
 	}
 
-	const stageName = (id: string) => settings.stages.find((x) => x.id === id)?.name ?? id;
+	const nameOf = (id: string) => stageName(settings.stages.find((x) => x.id === id) ?? { id, name: id });
 </script>
 
 <form class="stack" onsubmit={submit} novalidate>
@@ -146,7 +146,7 @@
 				error={errors.customer_id}
 				options={[{ value: '', label: t('crm.no_customer') }, ...customers.map((c) => ({ value: c.id, label: c.name }))]}
 			/>
-			<Field id="deal-stage" label={t('crm.f_stage')} bind:value={d.stage} error={errors.stage} options={settings.stages.map((x) => ({ value: x.id, label: x.name }))} />
+			<Field id="deal-stage" label={t('crm.f_stage')} bind:value={d.stage} error={errors.stage} options={settings.stages.map((x) => ({ value: x.id, label: stageName(x) }))} />
 			<Field id="deal-value" label={t('crm.f_value')} bind:value={d.value} inputmode="decimal" dir="ltr" error={errors.value} />
 			<Field id="deal-currency" label={t('crm.f_currency')} bind:value={d.currency} error={errors.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} />
 			<Field
@@ -208,7 +208,7 @@
 				<summary class="small">{t('crm.history')}</summary>
 				<ol class="history small muted">
 					{#each deal.history.toReversed() as h (h.at + h.stage)}
-						<li>{t('crm.history_line', { stage: stageName(h.stage), when: dateTime(h.at), by: h.by_name ?? '—' })}</li>
+						<li>{t('crm.history_line', { stage: nameOf(h.stage), when: dateTime(h.at), by: h.by_name ?? '—' })}</li>
 					{/each}
 				</ol>
 			</details>

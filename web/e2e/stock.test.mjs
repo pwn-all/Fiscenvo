@@ -356,6 +356,11 @@ test('the till opens, sells for cash, card and points, takes a return and closes
 	await fill(p, { '#pos-prefix': 'POS-', '#pos-max': '10' });
 	await press(p, 'Add a currency', 'main');
 	await fill(p, { 'main input[aria-label=Currency]': 'USD', 'main input[aria-label="Rate (AED)"]': '3.6725' });
+	for (const width of [390, 768, 1280, 1920]) {
+		await p.setViewportSize({ width, height: 1000 });
+		assert.ok(await main.locator('input[aria-label="Rate (AED)"]').first().evaluate((i) => i.scrollWidth <= i.clientWidth), `the rate is readable at ${width} px`);
+	}
+	await p.setViewportSize({ width: 1440, height: 1000 });
 	await press(p, 'Add a register', 'main');
 	await fill(p, { 'main input[aria-label="Register name"]': 'Front counter' });
 	await main.locator('label').filter({ hasText: 'Loyalty points' }).locator('input').check();

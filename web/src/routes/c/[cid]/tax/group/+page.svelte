@@ -969,14 +969,18 @@
 		font-weight: 650;
 		border-block-start: 2px solid var(--border-strong);
 	}
+	/* A long word of a label breaks before a figure leaves the box. */
 	.ct {
 		display: grid;
-		grid-template-columns: 1fr auto;
+		grid-template-columns: minmax(0, 1fr) fit-content(65%);
 		gap: 8px var(--s2);
 		margin: 0;
 		padding: var(--s2);
 		border-radius: var(--radius);
 		background: var(--surface-2);
+	}
+	.ct :global(dt) {
+		overflow-wrap: anywhere;
 	}
 	.ct :global(dd) {
 		margin: 0;

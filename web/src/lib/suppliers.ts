@@ -328,7 +328,7 @@ export type SupplierOrder = {
 	answer: 'accepted' | 'rejected' | null;
 	version: string;
 };
-export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; original_amount?: string; outstanding?: string; state: 'unpaid' | 'in_progress' | 'paid'; paid_at: string | null };
+export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; original_amount?: string; outstanding?: string; state: 'unpaid' | 'partly_paid' | 'in_progress' | 'paid'; paid_at: string | null };
 export type Remittance = {
 	number: string;
 	reference: string;
@@ -352,6 +352,8 @@ export type SupplierPage = {
 	/** What the buyer's own statement says is still to be paid, per currency. */
 	balances?: { currency: string; amount: string }[];
 	remittances: Remittance[];
+	/** Paid outside a payment batch, the latest first; a cheque returned is negative. Pages made before them have none. */
+	payments?: { date: string; currency: string; amount: string; number: string | null; bill_date: string }[];
 };
 
 /** What a buyer still pays per currency: its statement's balance, else (a page made before it) its open bills. */

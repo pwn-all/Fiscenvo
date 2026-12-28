@@ -8,7 +8,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { neighbour, totals, type Contract, type CrmSettings, type Deal, type Member, type Stage, type Task } from '#lib/crm.ts';
+	import { dealStage, neighbour, stageName, storedName, totals, type Contract, type CrmSettings, type Deal, type Member, type Stage, type Task } from '#lib/crm.ts';
 	import DealForm from '#lib/components/DealForm.svelte';
 	import TaskForm from '#lib/components/TaskForm.svelte';
 	import ContractForm from '#lib/components/ContractForm.svelte';
@@ -163,7 +163,7 @@
 		const before = deals[i];
 		if (!before || before.stage === stage.id) return;
 		deals = deals.with(i, { ...before, stage: stage.id, stage_name: stage.name, stage_kind: stage.kind });
-		announce = t('crm.deal_moved', { stage: stage.name });
+		announce = t('crm.deal_moved', { stage: stageName(stage) });
 		if (refocus) {
 			await tick();
 			document.getElementById(`deal-${id}`)?.focus();
@@ -230,7 +230,7 @@
 	}
 
 	function editStages() {
-		draft = $state.snapshot(settings);
+		draft = settings && { ...settings, stages: settings.stages.map((s) => ({ ...s, name: stageName(s) })) };
 		stageErrors = {};
 		stagesOpen = true;
 	}
@@ -251,7 +251,7 @@
 		e.preventDefault();
 		if (!draft) return;
 		try {
-			settings = await put<CrmSettings>(`/api/companies/${cid}/crm/settings`, { ...draft, stages: draft.stages.map((s) => ({ ...s, probability: Number(s.probability) })) });
+			settings = await put<CrmSettings>(`/api/companies/${cid}/crm/settings`, { ...draft, stages: draft.stages.map((s) => ({ ...s, name: storedName(s), probability: Number(s.probability) })) });
 			stagesOpen = false;
 			toast(t('crm.settings_saved'));
 			await load(cid);
@@ -344,7 +344,7 @@
 						ondrop={(e) => drop(e, s)}
 					>
 						<header>
-							<h2 id="col-{s.id}" class="strong">{s.name}</h2>
+							<h2 id="col-{s.id}" class="strong">{stageName(s)}</h2>
 							<span class="small muted">{list.length} · {sum(list, 'value')}</span>
 						</header>
 						<ul class="cards">
@@ -357,7 +357,7 @@
 										class:dragging={dragging === d.id}
 										draggable={canWrite()}
 										aria-describedby={canWrite() ? 'board-hint' : undefined}
-										aria-label="{d.title}, {d.stage_name}"
+										aria-label="{d.title}, {dealStage(d)}"
 										ondragstart={(e) => {
 											dragging = d.id;
 											e.dataTransfer?.setData('text/plain', d.id);
@@ -388,35 +388,37 @@
 			<p class="sr-only" aria-live="polite">{announce}</p>
 		{:else}
 			<div class="row filters">
-				<Field id="deal-stage-filter" label={t('crm.f_stage')} bind:value={stageFilter} options={[{ value: '', label: t('common.all') }, ...settings.stages.map((s) => ({ value: s.id, label: s.name }))]} />
+				<Field id="deal-stage-filter" label={t('crm.f_stage')} bind:value={stageFilter} options={[{ value: '', label: t('common.all') }, ...settings.stages.map((s) => ({ value: s.id, label: stageName(s) }))]} />
 			</div>
-			<div class="card flush table-wrap">
-				<table class="table">
-					<thead>
-						<tr>
-							<th>{t('crm.f_title')}</th>
-							<th>{t('crm.f_customer')}</th>
-							<th>{t('crm.f_stage')}</th>
-							<th class="num">{t('crm.f_value')}</th>
-							<th class="num">{t('crm.weighted')}</th>
-							<th>{t('crm.f_expected_close')}</th>
-							<th>{t('crm.f_owner')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each listed as d (d.id)}
-							<tr class="link" onclick={() => openDeal(d)}>
-								<td><button type="button" class="linkish strong" onclick={(e) => (e.stopPropagation(), openDeal(d))}>{d.title}</button></td>
-								<td>{d.customer_name ?? ''}</td>
-								<td><span class="badge" class:ok={d.stage_kind === 'won'} class:danger={d.stage_kind === 'lost'}>{d.stage_name}</span></td>
-								<td class="num">{money(d.value, d.currency)}</td>
-								<td class="num">{money(d.weighted_value, d.currency)}</td>
-								<td>{date(d.expected_close)}</td>
-								<td>{d.owner_name ?? ''}</td>
+			<div class="card flush">
+				<div class="table-wrap">
+					<table class="table">
+						<thead>
+							<tr>
+								<th>{t('crm.f_title')}</th>
+								<th>{t('crm.f_customer')}</th>
+								<th>{t('crm.f_stage')}</th>
+								<th class="num">{t('crm.f_value')}</th>
+								<th class="num">{t('crm.weighted')}</th>
+								<th>{t('crm.f_expected_close')}</th>
+								<th>{t('crm.f_owner')}</th>
 							</tr>
-						{/each}
-					</tbody>
-				</table>
+						</thead>
+						<tbody>
+							{#each listed as d (d.id)}
+								<tr class="link" onclick={() => openDeal(d)}>
+									<td><button type="button" class="linkish strong" onclick={(e) => (e.stopPropagation(), openDeal(d))}>{d.title}</button></td>
+									<td>{d.customer_name ?? ''}</td>
+									<td><span class="badge" class:ok={d.stage_kind === 'won'} class:danger={d.stage_kind === 'lost'}>{dealStage(d)}</span></td>
+									<td class="num">{money(d.value, d.currency)}</td>
+									<td class="num">{money(d.weighted_value, d.currency)}</td>
+									<td>{date(d.expected_close)}</td>
+									<td>{d.owner_name ?? ''}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			</div>
 		{/if}
 	{:else if tab === 'tasks'}

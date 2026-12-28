@@ -9,6 +9,7 @@
 	import { date, money } from '#lib/format.ts';
 	import type { Expense, ExpenseInput } from '#lib/types.ts';
 	import type { AiBankSuggestion, BankAccount, BankLink, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import ExpenseForm from './ExpenseForm.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -73,8 +74,11 @@
 	const options = $derived([
 		...ledger.filter((a) => QUICK.includes(a.code) || /^10[1-9]\d$/.test(a.code)).filter((a) => a.code !== account.ledger_code),
 		...ledger.filter((a) => !QUICK.includes(a.code) && !/^10[1-9]\d$/.test(a.code))
-	].map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` })));
-	const accountName = (code?: string | null) => ledger.find((a) => a.code === code)?.name ?? code ?? '';
+	].map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` })));
+	const nameOf = (code?: string | null) => {
+		const a = ledger.find((x) => x.code === code);
+		return a ? accountName(a) : (code ?? '');
+	};
 
 	onMount(() => {
 		if (tx.status === 'unmatched') loadSuggestions();
@@ -203,7 +207,7 @@
 		try {
 			const updated = await post<BankTx>(`${base}/categorise`, { ...body, einvoice_reason: reason || undefined });
 			onchange(updated);
-			toast(split ? t('tr.split_saved') : t('bank.categorised_to', { account: accountName(target) }));
+			toast(split ? t('tr.split_saved') : t('bank.categorised_to', { account: nameOf(target) }));
 			// The rule on its own: refused, the line is posted all the same.
 			if (rule)
 				await post(`/api/companies/${cid}/bank/rules`, rule).then(
@@ -302,16 +306,16 @@
 					</a>
 				{/each}
 				{#if tx.difference}
-					<span class="small">{t('tr.difference_posted', { amount: money(String(-Number(tx.difference.amount)), account.currency), account: `${tx.difference.account} · ${accountName(tx.difference.account)}` })}</span>
+					<span class="small">{t('tr.difference_posted', { amount: money(String(-Number(tx.difference.amount)), account.currency), account: `${tx.difference.account} · ${nameOf(tx.difference.account)}` })}</span>
 				{/if}
 			{:else if tx.status === 'categorised' && tx.splits?.length}
 				<span class="label">{t('tr.split_to')}</span>
 				{#each tx.splits as x, i (i)}
-					<span class="row between small"><span>{x.account} · {accountName(x.account)}{#if x.vat}{' · '}{tc('bank.income_vat', x.vat)}{/if}</span><Amount value={x.amount} currency={account.currency} /></span>
+					<span class="row between small"><span>{x.account} · {nameOf(x.account)}{#if x.vat}{' · '}{tc('bank.income_vat', x.vat)}{/if}</span><Amount value={x.amount} currency={account.currency} /></span>
 				{/each}
 				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}
 			{:else if tx.status === 'categorised'}
-				<span>{t('bank.categorised_to', { account: `${tx.account} · ${accountName(tx.account)}` })}</span>
+				<span>{t('bank.categorised_to', { account: `${tx.account} · ${nameOf(tx.account)}` })}</span>
 				{#if /^4/.test(tx.account ?? '')}<span class="small muted">{tc('bank.income_vat', tx.vat ?? 'exempt')}</span>{/if}
 				{#if tx.einvoice_reason}<span class="small muted">{tc('tr.reason', tx.einvoice_reason)}</span>{/if}
 				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { dialog } from '#lib/dialog.svelte.ts';
+	import { giveFocusBack } from '#lib/focus.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import Modal from './Modal.svelte';
 
@@ -36,6 +37,7 @@
 		if (dialog.current) finish(false);
 		answer?.();
 		answer = null;
+		giveFocusBack();
 	}
 
 	function submit(e: SubmitEvent) {

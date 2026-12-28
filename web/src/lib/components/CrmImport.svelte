@@ -8,6 +8,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { app, errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
+	import { stageName } from '#lib/crm.ts';
 	import { API_SOURCES, CRM_NAME, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, TOO_BIG, bundleDates, counts, crmFile, mapColumns, readFile, toBundle, type CrmFile, type CrmSource, type FileKind, type ImportJob, type ImportOverview, type ImportReport } from '#lib/crmimport.ts';
 	import { dateOrder, type DateFormat } from '#lib/importers.ts';
 	import DateOrder from './DateOrder.svelte';
@@ -235,7 +236,7 @@
 			badge: overview?.imported[s] ? t('crmi.imported_n', { n: overview.imported[s] }) : undefined
 		}))
 	);
-	const pipelineOptions = $derived((report?.pipeline ?? []).map((s) => ({ value: s.id, label: s.name })));
+	const pipelineOptions = $derived((report?.pipeline ?? []).map((s) => ({ value: s.id, label: stageName(s) })));
 	const memberOptions = $derived((report?.members ?? []).map((m) => ({ value: m.id, label: m.email ? `${m.name} · ${m.email}` : m.name })));
 	const hostField = $derived(source === 'pipedrive' || source === 'freshsales' || source === 'kommo');
 </script>

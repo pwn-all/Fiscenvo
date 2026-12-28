@@ -927,6 +927,12 @@ async fn every_critical_step_is_confirmed_by_its_own_summary() {
     assert_eq!(ask().await, (code, asked.clone()));
     let (first, c1) = (asked["summary"].as_str().unwrap().to_string(), asked["confirmation"].clone());
     assert_eq!(first, "Probe: Issue invoice: draft 2026-12-01 AED 10.50, Oasis Retail");
+    // The same by name, for an app that says it in the member's language.
+    assert_eq!(
+        asked["step"],
+        json!({ "op": "issue_invoice", "plugin": "Probe", "document": { "number": null, "date": "2026-12-01" },
+                "currency": "AED", "total": "10.50", "party": "Oasis Retail" })
+    );
     // The draft is edited before the member confirms: they see the new amount instead.
     let path = format!("{base}/invoices/{}", drafts[0]);
     let mut edit = w.owner.ok("GET", &path, None).await;
@@ -944,10 +950,16 @@ async fn every_critical_step_is_confirmed_by_its_own_summary() {
     let (code, err) = w.owner.call("POST", &run.replace("/run", "/pay"), Some(json!({ "confirmation": c2 }))).await;
     assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("confirmation_expired")));
 
-    let (code, second, c3, _) = press(&c2).await;
+    let (code, second, c3, said) = press(&c2).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert!(second.starts_with("Probe: Record payment: AED 100 on 2026-12-02 for INV-"), "{second}");
     assert!(second.ends_with(", AED 1050.00, Oasis Retail, reference TT-9"), "{second}");
+    let step = &said["step"];
+    assert_eq!(
+        [&step["op"], &step["amount"], &step["date"], &step["total"], &step["party"], &step["reference"]],
+        ["record_payment", "100", "2026-12-02", "1050.00", "Oasis Retail", "TT-9"]
+    );
+    assert!(second.contains(step["document"]["number"].as_str().unwrap()), "{said}");
     assert_eq!(status(&mut w, &drafts[0]).await["status"], "issued");
     assert_eq!(status(&mut w, &paid).await["payments"], json!([]), "not confirmed yet");
     assert_eq!(status(&mut w, &drafts[1]).await["status"], "draft");

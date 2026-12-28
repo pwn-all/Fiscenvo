@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { get } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { DEDUCTIBILITY, EXPENSE_ATTRIBUTIONS, EXPENSE_CATEGORIES } from '#lib/types.ts';
 	import type { Kept } from '#lib/inbound.ts';
 	import type { ProjectList } from '#lib/projects.ts';
@@ -17,7 +18,7 @@
 	let projects = $state<{ value: string; label: string }[]>([]);
 	onMount(() => {
 		get<{ accounts: { code: string; name: string; type: string }[] }>(`/api/companies/${cid}/ledger/settings`).then(
-			(s) => (accounts = s.accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} ${a.name}` }))),
+			(s) => (accounts = s.accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} ${accountName(a)}` }))),
 			() => {} // a member without the ledger keeps the account as it is
 		);
 		get<ProjectList>(`/api/companies/${cid}/projects`).then(

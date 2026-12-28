@@ -91,6 +91,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'auth.recovered': 'تمت إعادة تعيين كلمة المرور واستعادة الوصول إلى شركتك.',
 
 	'err.bad_request': 'تعذّر فهم الطلب.',
+	'err.invalid_decimal': 'أدخل رقمًا صالحًا.',
 	'err.unauthenticated': 'يرجى تسجيل الدخول للمتابعة.',
 	'err.invalid_credentials': 'البريد الإلكتروني أو كلمة المرور غير صحيحة.',
 	'err.totp_required': 'أدخل رمز التحقق.',

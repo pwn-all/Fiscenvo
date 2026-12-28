@@ -20,6 +20,7 @@
 	import PensionFields from '#lib/components/PensionFields.svelte';
 	import PayrollLoans from '#lib/components/PayrollLoans.svelte';
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
+	import { badAmounts } from '#lib/calc.ts';
 	import { lacking } from '#lib/validators.ts';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
@@ -465,6 +466,7 @@
 		emp.eos = v ? { scheme: v as 'dews' | 'savings', from: emp.eos?.from ?? (v === 'dews' ? '2020-02-01' : today()), basic: v === 'savings' ? (emp.eos?.basic ?? null) : null } : null;
 	}
 
+	const PAY_AMOUNTS = ['basic', 'housing', 'transport', 'other_allowances', 'amount', 'salary', 'hours_per_week', 'employee_rate', 'employer_rate', 'government_rate'];
 	async function saveEmployee(ev: SubmitEvent) {
 		ev.preventDefault();
 		busy = 'emp';
@@ -476,6 +478,8 @@
 			delete body.iloe;
 			body.air_ticket = ticket.amount.trim() ? { amount: ticket.amount.trim(), every_months: Number(ticket.every) || 12 } : null;
 			body.hours_per_week = body.hours_per_week || null;
+			empErrors = badAmounts({ ...body, custom_fields: null }, PAY_AMOUNTS);
+			if (Object.keys(empErrors).length) return void toastError(new ApiError(422, 'validation_failed', '', empErrors));
 			const saved = id ? await put<Employee>(`${base}/employees/${id}`, body) : await post<Employee>(`${base}/employees`, body);
 			const list = employees ?? [];
 			const i = list.findIndex((x) => x.id === saved.id);
@@ -922,7 +926,7 @@
 								{#if editable}
 									<td class="num"><input class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} /></td>
 									<td class="num">{amt(l.fixed)}</td>
-									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if p && extrasOf(p)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(p))}</span>{/if}</td>
+									<td class="num"><input class="cell amount" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if p && extrasOf(p)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(p))}</span>{/if}</td>
 									<td class="num">
 										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{p ? amt(p.deductions) : '…'}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
 									</td>
@@ -1253,6 +1257,9 @@
 		min-height: 38px;
 		padding: 6px 10px;
 		text-align: end;
+	}
+	.cell.amount {
+		width: 112px;
 	}
 	@media (min-width: 800px) {
 		.mobile-net {

@@ -11,7 +11,7 @@
 	import { uaeToday } from '#lib/dates.ts';
 	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { badAmounts, decimalInput } from '#lib/calc.ts';
 	import { ctAdjustmentEntries, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
@@ -328,6 +328,12 @@
 		last = next.catch(() => {});
 		return next;
 	}
+	/** The amounts of `body` by their names, but for the adjustment column (`validateAdj`) and R&D (`rdErrors`). */
+	const AMOUNTS = ['amount', 'vat', 'previous_duty', 'excluded', 'increase', 'revenue', 'turnover', 'mne_prior_revenue', 'income', 'tax_paid', 'issuer_deduction', 'overall_income', 'qualifying_expenditure', 'overall_expenditure', 'qfzp_opex', 'qfzp_capex'];
+	/** The errors of the sections with fields of their own (corrections, the previous app's figures…). */
+	const ofSections = (fields: Record<string, string>) => Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|previous_app|box7|ct_errors)/.test(k)));
+	/** The errors by the names the rest of the form knows: the adjustment column's by their box, the stockpile's for all its rows. */
+	const ofColumn = (fields: Record<string, string>) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, '').replace(/^stockpile\.\d+\./, 'stockpile.'), v]));
 	/** Saves the form: `true` when saved. */
 	const save = () => inTurn(store);
 	async function store() {
@@ -337,7 +343,10 @@
 			ctIn.participation_income = ctIn.participation_income?.filter(typed.income);
 			ctIn.ip_assets = ctIn.ip_assets?.filter(typed.ip);
 		}
+		const bad = badAmounts(body(), AMOUNTS);
+		corrErrors = ofSections(bad);
 		adjErrors = {
+			...ofColumn(bad),
 			...validateAdj(),
 			...(kind === 'excise' && stockpile.some((r) => !r.item_id) ? { 'stockpile.item_id': 'required' } : {}),
 			...(kind === 'ct'
@@ -353,7 +362,6 @@
 			return false;
 		}
 		busy = 'save';
-		corrErrors = {};
 		try {
 			// With the version shown: a return another member saved since is not overwritten (`409 filing_changed`).
 			const sent = body();
@@ -362,8 +370,8 @@
 			return true;
 		} catch (e) {
 			const fields = fieldErrors(e);
-			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|previous_app|box7|ct_errors)/.test(k)));
-			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
+			corrErrors = ofSections(fields);
+			adjErrors = ofColumn(fields);
 			refused(e);
 			return false;
 		} finally {

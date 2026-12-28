@@ -13,6 +13,7 @@
 	import { trueUpNotes, trueUpShare } from '#lib/ct.ts';
 	import type { TrueUp } from '#lib/types.ts';
 	import type { BankAccount, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
@@ -42,7 +43,7 @@
 	const offAccounts = $derived(
 		ledger
 			.filter((a) => !bankCode(a.code) && !a.code.startsWith('4') && !['1100', '1160', '2000', '1300', '1310', '2100'].includes(a.code))
-			.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
+			.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))
 	);
 	const KINDS = $derived(incoming ? ['invoice', 'payment', 'expense', 'facility'] : ['expense', 'claim', 'batch', 'payment', 'facility']);
 	// A guarantee waits for its margin and its commission: one facility, two parts.

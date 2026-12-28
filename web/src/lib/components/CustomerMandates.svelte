@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { canWrite, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { badAmounts, decimalInput } from '#lib/calc.ts';
 	import { readDataUrl } from '#lib/files.ts';
 	import { FREQUENCIES, ID_TYPES, type DdOverview, type Mandate } from '#lib/directdebits.ts';
 	import { uaeToday } from '#lib/dates.ts';
@@ -88,6 +88,7 @@
 		} else if (n === 2) {
 			need('max_amount', f.max_amount);
 			need('start_date', f.start_date);
+			Object.assign(e, badAmounts({ max_amount: f.max_amount, min_amount: f.amount_type === 'variable' ? f.min_amount : '' }, ['max_amount', 'min_amount']));
 		}
 		return e;
 	}

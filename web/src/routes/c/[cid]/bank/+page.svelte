@@ -10,6 +10,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { bankPage } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { equalDecimals } from '#lib/calc.ts';
 	import { paginate } from '#lib/paging.ts';
 	import { CURRENCIES, type AiSettings } from '#lib/types.ts';
@@ -310,7 +311,7 @@
 
 	const ledgerName = (code?: string | null) => {
 		const a = overview?.ledger_accounts.find((x) => x.code === code);
-		return a ? `${a.code} · ${a.name}` : (code ?? '');
+		return a ? `${a.code} · ${accountName(a)}` : (code ?? '');
 	};
 
 	// --- Reconcile ----------------------------------------------------------------------------

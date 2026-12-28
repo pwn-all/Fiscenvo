@@ -13,7 +13,8 @@
 	import AccountBanner from '#lib/components/AccountBanner.svelte';
 	import SignInAgain from '#lib/components/SignInAgain.svelte';
 	import { signedInElsewhere } from '#lib/auth.ts';
-	import { signedOut } from '#lib/dialog.svelte.ts';
+	import { dialog, signedOut } from '#lib/dialog.svelte.ts';
+	import { noteFocus } from '#lib/focus.ts';
 	import { askBeforeLeaving, noteEdit } from '#lib/unsaved.ts';
 	import { amountReadings, asTyped, decimalInput, unclearAmount } from '#lib/calc.ts';
 
@@ -71,7 +72,7 @@
 </script>
 
 <svelte:window onstorage={signedInElsewhere} />
-<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} oninputcapture={edited} onchangecapture={(e) => (commitDecimal(e), noteEdit(e))} />
+<svelte:document onfocusincapture={(e) => noteFocus(e, !!(dialog.current || signedOut.reason))} onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} oninputcapture={edited} onchangecapture={(e) => (commitDecimal(e), noteEdit(e))} />
 
 <!-- The till sells without the network and says so itself: the banner would cover its buttons. -->
 {#if !app.online && page.route.id !== '/c/[cid]/pos'}

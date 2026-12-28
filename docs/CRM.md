@@ -29,6 +29,8 @@ and `Bell.svelte` (notifications, logic in `web/src/lib/notify.ts`), strings
 Stages are per company (`GET|PUT /crm/settings`, admin to change). The default pipeline is
 Lead (10 %) → Qualified (25 %) → Proposal (50 %) → Negotiation (75 %) → Won (100 %) / Lost (0 %).
 Each stage has an `id`, a `name`, a default `probability` and a `kind`: `open`, `won` or `lost`.
+The six stages a company starts with are shown in each reader's language until an admin renames them; the API gives their
+English names.
 A pipeline needs 2–20 stages and at least one stage of each kind (`needs_open_won_lost`); a stage
 that still holds deals cannot be removed (`stage_in_use`: move the deals first). A deal restored from the trash whose
 stage was removed meanwhile comes back into the first open stage.

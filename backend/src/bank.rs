@@ -3172,6 +3172,23 @@ pub(crate) async fn batch_links(
     Ok(result)
 }
 
+/// The payments bank lines `lines` recorded on the bills of a payment batch, each with its batch.
+pub(crate) async fn batch_payments(st: &AppState, ctx: &CompanyCtx, lines: &[Uuid]) -> AppResult<HashMap<Uuid, Uuid>> {
+    let rows = sqlx::query(
+        "SELECT id, account_id, import_id, date, data, provisional, updated_at FROM bank_transactions \
+         WHERE company_id = $1 AND id = ANY($2)",
+    )
+    .bind(ctx.id)
+    .bind(lines)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = HashMap::new();
+    for r in &rows {
+        out.extend(decode_tx(ctx, r)?.data.links.iter().filter_map(|l| l.payment_id.zip(l.batch)));
+    }
+    Ok(out)
+}
+
 /// A bill a batch line settled before its link kept the payment's id: paid by that line (an imported bill's payment
 /// under the bill's own id), or still paid the old way, by its paid date (`ExpenseData::upgrade`).
 fn legacy_settled(e: &expenses::StoredExpense, line: Uuid) -> bool {
@@ -6453,29 +6470,35 @@ async fn match_facility(
 }
 
 /// What the user confirms of a match that books what a loan's final settlement leaves of its principal against interest
-/// (`registry::effective_access`): the line, the loan and the amount; `None` when no link does.
-pub(crate) async fn describe_gap(st: &AppState, ctx: &CompanyCtx, input: &Value) -> Option<String> {
-    let mut loans = Vec::new();
+/// (`registry::effective_access`): the line, the loan and the amount, in words and by name (`agent::described`); `None`
+/// when no link does.
+pub(crate) async fn describe_gap(st: &AppState, ctx: &CompanyCtx, input: &Value) -> Option<(String, Value)> {
+    let (mut loans, mut facts) = (Vec::new(), Vec::new());
     for l in input["links"].as_array()?.iter().filter(|l| !l["book_gap"].is_null()) {
         let id = str_arg(l, "id").unwrap_or_default();
         let name = match id.parse() {
             Ok(id) => crate::facilities::label(st, ctx, id).await.unwrap_or_default(),
             Err(_) => String::new(),
         };
-        let gap = decimal_arg(&l["book_gap"]).map_or_else(|| l["book_gap"].to_string(), |g| g.to_string());
-        loans.push(format!(
-            "{}: AED {gap} of principal booked against interest",
-            if name.is_empty() { &id } else { &name }
-        ));
+        let amount = decimal_arg(&l["book_gap"]);
+        let gap = amount.map_or_else(|| l["book_gap"].to_string(), |g| g.to_string());
+        let name = if name.is_empty() { &id } else { &name };
+        loans.push(format!("{name}: AED {gap} of principal booked against interest"));
+        facts.extend(amount.map(|a| json!({ "name": name, "amount": a })));
     }
     if loans.is_empty() {
         return None;
     }
     let line = match str_arg(input, "transaction_id").and_then(|s| s.parse().ok()) {
-        Some(id) => load_tx(st, ctx, id).await.map(|t| format!(" by bank line {} {}", t.date, t.data.amount)).ok(),
+        Some(id) => load_tx(st, ctx, id).await.ok(),
         None => None,
     };
-    Some(format!("Final settlement of a loan{}. {}", line.unwrap_or_default(), loans.join("; ")))
+    let by = line.as_ref().map(|t| format!(" by bank line {} {}", t.date, t.data.amount)).unwrap_or_default();
+    let line = line.map(|t| json!({ "date": t.date.to_string(), "amount": t.data.amount }));
+    let text = format!("Final settlement of a loan{by}. {}", loans.join("; "));
+    // A difference that is no number is only quoted.
+    let facts = if facts.len() == loans.len() { json!({ "line": line, "loans": facts }) } else { Value::Null };
+    Some((text, facts))
 }
 
 /// The bank lines linked to a facility, whose schedule counts them (`facility_lines`).

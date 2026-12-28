@@ -164,16 +164,16 @@
 						<span class="label">{t('pos.currencies')}</span>
 						<span class="hint">{t('pos.currencies_hint')}</span>
 						{#each currencies as c, i (i)}
-							<div class="row fx">
+							<div class="row">
 								<input class="code" bind:value={c.code} maxlength={3} dir="ltr" aria-label={t('pos.currency')} aria-invalid={!!errors[`currencies.${i}.code`]} />
-								<input class="grow" bind:value={c.rate} inputmode="decimal" dir="ltr" placeholder="3.6725" aria-label={t('pos.rate')} aria-invalid={!!errors[`currencies.${i}.rate`]} />
-								<input type="date" bind:value={c.date} aria-label={t('pos.rate_date')} aria-invalid={!!errors[`currencies.${i}.date`]} />
+								<input class="rate" bind:value={c.rate} inputmode="decimal" dir="ltr" placeholder="3.6725" aria-label={t('pos.rate')} aria-invalid={!!errors[`currencies.${i}.rate`]} />
+								<input class="day" type="date" bind:value={c.date} aria-label={t('pos.rate_date')} aria-invalid={!!errors[`currencies.${i}.date`]} />
 								<button type="button" class="btn ghost sm icon" onclick={() => currencies.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
 							</div>
 						{/each}
 						<div class="row">
 							<button type="button" class="btn sm" onclick={() => currencies.push({ code: '', rate: '', date: today() })}><Icon name="plus" size={16} />{t('pos.add_currency')}</button>
-							{#if currencies.length}<button type="button" class="btn sm ghost" onclick={fillRates} disabled={busy}><Icon name="refresh" size={16} />{t('fx.pos_fill')}</button>{/if}
+							{#if currencies.length}<button type="button" class="btn sm ghost fill" onclick={fillRates} disabled={busy}><Icon name="refresh" size={16} />{t('fx.pos_fill')}</button>{/if}
 						</div>
 					</div>
 					{#if locations.length}
@@ -257,9 +257,22 @@
 		padding-block-start: var(--s2);
 		border-block-start: 1px solid var(--border);
 	}
-	.fx .code {
+	/* Code and rate stay readable: the day goes to a second line where the card is narrow. */
+	.code {
 		width: 76px;
 		text-transform: uppercase;
+	}
+	.rate {
+		flex: 1 0 7rem;
+		width: auto;
+	}
+	.day {
+		flex: 1 0 10rem;
+		width: auto;
+	}
+	.fill {
+		padding-block: 6px;
+		white-space: normal;
 	}
 	.end {
 		align-items: flex-end;

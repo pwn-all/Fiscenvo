@@ -89,6 +89,7 @@ export const en = {
 	'auth.recovered': 'Password reset. Access to your company was restored.',
 
 	'err.bad_request': 'The request was not understood.',
+	'err.invalid_decimal': 'Enter a valid number.',
 	'err.unauthenticated': 'Please sign in to continue.',
 	'err.invalid_credentials': 'Email or password is incorrect.',
 	'err.totp_required': 'Enter your authentication code.',

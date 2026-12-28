@@ -389,7 +389,15 @@ test('a supplier’s e-invoice is uploaded, read and recorded once', async () =>
 test('bills and journals that repeat are scheduled', async () => {
 	await go(p, co.at('/recurring?kind=bill'));
 	await press(p, 'New recurring bill', 'main');
-	await fill(p, { '#rs-supplier': 'du Telecom', '#rs-trn': '100111222333003', '#rs-desc': 'Office internet', '#rs-cat': 'utilities', '#rs-net': '799', '#rs-vat': '39.95', '#rs-freq': 'monthly', '#rs-name': 'Internet', '#rs-start': day() });
+	await fill(p, { '#rs-supplier': 'du Telecom', '#rs-trn': '100111222333003', '#rs-desc': 'Office internet', '#rs-cat': 'utilities', '#rs-net': '799', '#rs-vat': '39.95', '#rs-freq': 'monthly', '#rs-name': 'Internet', '#rs-start': day(-70) });
+	// Bills of past dates are asked about, by name; Esc goes back to the button that asked.
+	await submit(p);
+	const asked = await p.locator('dialog[open] h2').last().innerText();
+	assert.equal(await p.getByRole('dialog', { name: asked, exact: true }).count(), 1, asked);
+	await p.keyboard.press('Escape');
+	await settle(p);
+	assert.equal(await p.evaluate(() => document.activeElement?.getAttribute('type')), 'submit');
+	await fill(p, { '#rs-start': day() });
 	await submit(p);
 	await co('POST', 'automation/run', {});
 	await go(p, co.at('/recurring?kind=bill'));

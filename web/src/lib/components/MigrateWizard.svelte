@@ -6,6 +6,7 @@
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { readText } from '#lib/importers.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -244,7 +245,7 @@
 								<td>
 									<select aria-label={t('mig.col.target')} bind:value={accounts[a.id]}>
 										<option value="new">{t('mig.new_account')}</option>
-										{#each report.chart as c (c.code)}<option value={c.code}>{c.code} · {c.name}</option>{/each}
+										{#each report.chart as c (c.code)}<option value={c.code}>{c.code} · {accountName(c)}</option>{/each}
 									</select>
 								</td>
 							</tr>

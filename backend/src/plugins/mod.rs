@@ -924,10 +924,12 @@ pub(crate) async fn run_lock(st: &AppState, install: Uuid) -> AppResult<Option<c
     crate::try_lock(&st.db, &format!("plugin-run:{install}")).await
 }
 
-fn confirmation_required(summary: String, confirmation: Option<String>) -> Response {
+/// `step`: a critical change the plugin came to, and the string that confirms it.
+fn confirmation_required(summary: String, step: Option<(Value, String)>) -> Response {
     let mut body = json!({ "error": "confirmation_required", "message": "Confirm to continue", "summary": summary });
-    if let Some(c) = confirmation {
-        body["confirmation"] = json!(c);
+    if let Some((step, confirmation)) = step {
+        body["step"] = step;
+        body["confirmation"] = json!(confirmation);
     }
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
@@ -991,7 +993,7 @@ async fn run_action(
     d["confirmed"] = json!(req.confirm || req.confirmation.is_some());
     ctx.audit(&st.db, "plugin.action", d).await;
     let out = out?;
-    if let Some(summary) = out.confirm {
+    if let Some(runtime::Confirm { summary, step }) = out.confirm {
         let press = Press {
             id: Uuid::new_v4(),
             until: OffsetDateTime::now_utc().unix_timestamp() + PRESS_SECS,
@@ -1002,7 +1004,7 @@ async fn run_action(
             steps: std::mem::take(&mut *steps.lock().expect("steps")),
         };
         let sealed = seal_doc(&ctx.dek, "plugin-press", i.id, &press);
-        return Ok(confirmation_required(summary, Some(crate::crypto::b64u(&sealed))));
+        return Ok(confirmation_required(summary, Some((step, crate::crypto::b64u(&sealed)))));
     }
     Ok(Json(runtime::action_output(&out.value)).into_response())
 }

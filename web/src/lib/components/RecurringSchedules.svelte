@@ -253,7 +253,7 @@
 									<span class="num strong">{money(r.total, r.currency)}</span>
 								</div>
 								<div class="row between small muted">
-									<span>{repeats(r)}{r.next_run ? ` · ${t('rec.next')}: ${date(r.next_run)}` : ''} · {t('rec.runs', { n: r.runs })}</span>
+									<span>{repeats(r)}{r.next_run ? ` · ${t('wf.rec.next', { date: date(r.next_run) })}` : ''} · {t('rec.runs', { n: r.runs })}</span>
 									<span class="row">
 										{#if kind === 'bill'}<span class="badge {r.book ? 'info' : ''}">{r.book ? t('wf.status.booked') : t('wf.status.expected')}</span>{/if}
 										{#if kind === 'journal' && r.reverse}<span class="badge info">{t('lg.reversal')}</span>{/if}

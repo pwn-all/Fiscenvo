@@ -181,7 +181,14 @@ fn step_key(name: &str, input: &Value, summary: &str) -> String {
 /// What a call returned, or the critical operation it stopped at for want of a confirmation.
 pub struct Outcome {
     pub value: Value,
-    pub confirm: Option<String>,
+    pub confirm: Option<Confirm>,
+}
+
+/// A critical step as a member is asked about it: the host's words in English, and what it does (`op`, for `plugin`)
+/// with the facts by name, for an app in another language.
+pub struct Confirm {
+    pub summary: String,
+    pub step: Value,
 }
 
 /// Per-call state the host functions see (Extism host context).
@@ -195,7 +202,7 @@ struct Host {
     /// A card-terminal export (`terminal_*`): the till's member, often a cashier, drives the terminal.
     terminal: bool,
     rt: tokio::runtime::Handle,
-    confirm: Mutex<Option<String>>,
+    confirm: Mutex<Option<Confirm>>,
     http_calls: AtomicU32,
     deadline: Instant,
 }
@@ -831,14 +838,18 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
         crate::agent::before_confirm(&h.st, ctx, name, &mut input)
             .await
             .map_err(|why| AppError::conflict("not_confirmable", why.to_string()))?;
-        let summary = format!("{}: {}", h.name, crate::agent::describe(&h.st, ctx, name, &mut input).await?);
+        let (said, mut step) = crate::agent::described(&h.st, ctx, name, &mut input).await?;
+        let summary = format!("{}: {said}", h.name);
         let key = step_key(name, &input, &summary);
         let confirmed = match &h.trigger {
             Trigger::Action(steps) => steps.lock().expect("steps").confirmed(key),
             _ => false,
         };
         if !confirmed {
-            *h.confirm.lock().expect("confirm") = Some(summary);
+            if step.is_object() {
+                (step["op"], step["plugin"]) = (json!(name), json!(h.name));
+            }
+            *h.confirm.lock().expect("confirm") = Some(Confirm { summary, step });
             return Err(AppError::conflict("confirmation_required", "A member must confirm this action"));
         }
     }
