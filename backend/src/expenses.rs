@@ -3908,6 +3908,10 @@ async fn ensure_removable(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) ->
 
 /// Moves `e`, still the version checked (`ensure_removable`), to the trash in the caller's transaction.
 async fn trash_in(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    // As a reversal: landed costs took part of its cost into stock and are cancelled first. Before its row is locked, as a
+    // landed cost being created locks them (`assembly::reserve_cost`).
+    let out_of_books = StoredExpense { approval: Some("deleted".into()), ..e.clone() };
+    crate::assembly::ensure_cost_kept(st, ctx, &mut *tx, &out_of_books, None).await?;
     let current = load_locked(&mut *tx, ctx, e.id, false).await?;
     ensure_no_payments(&current)?;
     if e.updated_at != current.updated_at {

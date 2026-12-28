@@ -86,7 +86,7 @@ the order is billed (turned into a purchase).
     releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
   - goods of an order in another currency come in at the order's price and the Central Bank's rate of the day they are
     received (IAS 21.21-22; the order's rate on its own day, and when none can be had), kept on the receipt
-    (`exchange_rate`). When their bill comes later, what the rate moved in between is an exchange difference on 7300 on the
+    (`exchange_rate`) with the line's amount in that currency (`foreign`), which is converted and rounded once. When their bill comes later, what the rate moved in between is an exchange difference on 7300 on the
     bill's day (IAS 21.28), never a price of the goods: EUR 1,000 received at 4.00 and billed at 4.108401 stays 4,000.00 in
     stock and books 108.40 to 7300. Goods billed before they arrive cost what the bill booked. Receipts recorded without a
     rate keep the bill's whole difference as price;

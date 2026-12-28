@@ -547,6 +547,14 @@ async fn costing_landed_costs_kits_assembly_and_locks() {
     ceo.ok("POST", &format!("{tr_url}/receive"), Some(json!({ "date": "2026-11-10" }))).await;
     let val = books_agree(&mut ceo, "2026-11-30").await;
     assert_eq!(val["total_value"], "411.33", "a transfer changes no value: {val}");
+    // On the way: 3 of the 10 worth 153.33 took 46.00 along, 15.3333 each, not the company's 411.33 / 19.
+    let val = books_agree(&mut ceo, "2026-11-09").await;
+    let way = val["rows"].as_array().unwrap().iter().find(|r| r["location_id"].is_null()).unwrap();
+    assert_eq!(["quantity", "average", "value"].map(|k| num(&way[k])), [d("3"), d("15.3333"), d("46")], "{val}");
+    let (status, csv) = ceo.call("GET", &format!("{stock}/valuation?date=2026-11-09&format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    let way = csv.lines().find(|l| l.contains("In transit"));
+    assert!(status == StatusCode::OK && way.is_some_and(|l| l.contains("15.3333")), "{csv}");
     // Cancelling the duty takes it back out of stock and the sale's cost.
     ceo.ok("POST", &format!("{lc}/{}/cancel", duty_lc["id"].as_str().unwrap()), None).await;
     let pl = ceo.ok("GET", &format!("{reports}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
@@ -851,10 +859,19 @@ async fn landed_cost_after_sales_and_its_purchase() {
     let mut edit = purchase.clone();
     edit["notes"] = json!("Invoice 77");
     ceo.ok("PUT", &url, Some(edit)).await;
+    // Nor be deleted: its freight would stay in stock, owed to nobody.
+    let r = ceo.call("DELETE", &url, None).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("landed_cost")), "{r:?}");
+    let worth = async |ceo: &mut Browser| {
+        num(&ceo.ok("GET", &format!("{stock}/valuation?date=2026-11-30"), None).await["total_value"])
+    };
+    assert_eq!(worth(&mut ceo).await, d("1020"));
     ceo.ok("POST", &format!("{stock}/landed-costs/{}/cancel", lc["id"].as_str().unwrap()), None).await;
     let mut edit = purchase;
     edit["net_amount"] = json!("60");
     ceo.ok("PUT", &url, Some(edit)).await;
+    assert_eq!(ceo.call("DELETE", &url, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(worth(&mut ceo).await, d("1010"), "101 units at 10");
 }
 
 /// A landed cost is split once, on its date (IAS 2.10–11, 2.34): units oversold and given back are the receipt's
@@ -1166,4 +1183,167 @@ async fn a_backdated_sale_does_not_block_later_write_downs() {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_writedown")),
         "the entry itself is still checked"
     );
+}
+
+/// 1200 Inventory and 5000 Cost of sales from 1 to `day` November 2026; 1200 is the stock valuation.
+async fn stock_and_cost(ceo: &mut Browser, base: &str, day: &str) -> (Decimal, Decimal) {
+    let reports = format!("{base}/ledger/reports");
+    let bs = ceo.ok("GET", &format!("{reports}/balance-sheet?as_of={day}"), None).await;
+    let pl = ceo.ok("GET", &format!("{reports}/profit-and-loss?from=2026-11-01&to={day}"), None).await;
+    let val = ceo.ok("GET", &format!("{base}/stock/valuation?date={day}"), None).await;
+    assert_eq!(line(&bs["assets"], "1200"), num(&val["total_value"]), "1200 is the valuation on {day}: {val}");
+    (line(&bs["assets"], "1200"), line(&pl["lines"], "5000"))
+}
+
+async fn main_location(ceo: &mut Browser, base: &str) -> String {
+    let list = ceo.ok("GET", &format!("{base}/stock/locations"), None).await;
+    list["locations"][0]["id"].as_str().unwrap().to_string()
+}
+
+async fn stock_item(ceo: &mut Browser, base: &str, name: &str) -> String {
+    let body = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721", "track_stock": true });
+    ceo.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string()
+}
+
+/// 100 boards received at 10 are made into 100 desks before their bill (12 each) and 150 of freight arrive: the desks
+/// carry both (IAS 2.10, 2.12), those in stock and those sold, and desks that come back bring their cost along.
+#[tokio::test]
+async fn finished_goods_carry_the_later_cost_of_their_components() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "desks").await;
+    let stock = format!("{base}/stock");
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let (board, desk) = (stock_item(&mut ceo, &base, "Board").await, stock_item(&mut ceo, &base, "Desk").await);
+    let order = json!({ "supplier": { "name": "Gulf Timber LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+        "currency": "AED", "lines": [{ "item_id": board, "description": "Board", "quantity": "100", "unit_code": "H87",
+        "unit_price": "10", "tax_category": "S" }] });
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+    let arrived = json!({ "date": "2026-11-05", "receive_all": true });
+    let arrived = ceo.ok("POST", &format!("{po}/receive"), Some(arrived)).await;
+    let receipt = arrived["receipts"][0]["movements"][0].clone();
+    let made = json!({ "item_id": desk, "quantity": "100", "date": "2026-11-06", "location_id": main,
+                       "components": [{ "item_id": board, "quantity": "100" }] });
+    ceo.ok("POST", &format!("{stock}/assemblies"), Some(made)).await;
+    let sold = draft(&mut ceo, &base, &cust, "2026-11-07", &main, (&desk, "50", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sold}/issue"), None).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("500"), d("500")));
+    let bill = json!({ "date": "2026-11-10", "document_number": "GT-1",
+                       "lines": [{ "line": 0, "quantity": "100", "unit_price": "12" }] });
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("600"), d("600")), "half of the 200 each");
+    let freight = json!({ "date": "2026-11-12", "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                          "category": "other", "currency": "AED", "net_amount": "150", "vat_amount": "7.50",
+                          "treatment": "standard", "recoverable_percent": "100" });
+    let freight = ceo.ok("POST", &format!("{base}/expenses"), Some(freight)).await;
+    let landed = json!({ "expense_id": freight["id"], "charge": "freight", "method": "quantity", "movement_ids": [receipt],
+                         "date": "2026-11-12" });
+    ceo.ok("POST", &format!("{stock}/landed-costs"), Some(landed)).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("675"), d("675")), "and of the 150");
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-09").await, (d("500"), d("500")), "not before their day");
+    // One item read alone is valued with what its components brought.
+    let alone = ceo.ok("GET", &format!("{base}/items/{desk}"), None).await;
+    assert_eq!(num(&alone["stock"]["value"]), d("675"), "{alone}");
+    returned(&mut ceo, &base, &sold, "2026-11-20", "20", json!([])).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("945"), d("405")), "20 of the 50 at 13.50");
+    returned(&mut ceo, &base, &sold, "2026-11-21", "30", json!([])).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("1350"), d("0")));
+    // Days closed when the company was upgraded to these rules keep their figures: the desks at the 10 they were made at,
+    // the 200 and 150 in cost of sales, and the 50 back at the average of 10.
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query("UPDATE companies SET ledger_rules2_from = $2::text::date WHERE id = $1::text::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .bind("2026-12-01")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("1000"), d("350")));
+}
+
+/// Goods of an order left stock with their delivery note: credited, they come back at what they cost that day.
+#[tokio::test]
+async fn delivered_goods_come_back_at_the_cost_of_their_delivery() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "dncost").await;
+    let cust = customer(&mut ceo, &base).await;
+    let tiles = stock_item(&mut ceo, &base, "Tiles").await;
+    let moves = format!("{base}/items/{tiles}/movements");
+    let receipt = |date: &str, qty: &str, cost: &str| json!({ "kind": "receipt", "date": date, "quantity": qty, "unit_cost": cost });
+    ceo.ok("POST", &moves, Some(receipt("2026-11-01", "10", "10"))).await;
+    let order = json!({ "customer_id": cust, "issue_date": "2026-11-02", "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "item_id": tiles, "description": "Tiles", "item_type": "G", "hs_code": "690721",
+        "quantity": "10", "unit_code": "H87", "unit_price": "50", "tax_category": "S" }] });
+    let order = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order)).await;
+    let order = format!("{base}/sales-orders/{}", order["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let deliver =
+        |date: &str, qty: &str| json!({ "date": date, "deliver": true, "lines": [{ "line": 0, "quantity": qty }] });
+    ceo.ok("POST", &format!("{order}/deliver"), Some(deliver("2026-11-03", "6"))).await;
+    let invoice = ceo.ok("POST", &format!("{order}/invoice"), Some(json!({}))).await["invoice_id"].clone();
+    let invoice = invoice.as_str().unwrap();
+    let url = format!("{base}/invoices/{invoice}");
+    let mut dated = ceo.ok("GET", &url, None).await;
+    (dated["issue_date"], dated["due_date"]) = (json!("2026-11-03"), json!("2026-12-03"));
+    ceo.ok("PUT", &url, Some(dated)).await;
+    ceo.ok("POST", &format!("{url}/issue"), None).await;
+    // 4 left at 10 and 4 more at 20: the next 4 leave at 15.
+    ceo.ok("POST", &moves, Some(receipt("2026-11-04", "4", "20"))).await;
+    ceo.ok("POST", &format!("{order}/deliver"), Some(deliver("2026-11-05", "4"))).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("60"), d("120")));
+    returned(&mut ceo, &base, invoice, "2026-11-10", "6", json!([])).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("120"), d("60")), "6 at 10, not at 15");
+}
+
+/// A transfer decides which units a landed cost finds in stock, also with one average for the company: none is sent,
+/// received or cancelled on a day the books are closed for.
+#[tokio::test]
+async fn a_transfer_never_changes_closed_books() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "trlock").await;
+    let stock = format!("{base}/stock");
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let shop = ceo.ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Shop" }))).await["id"].clone();
+    let tiles = stock_item(&mut ceo, &base, "Tiles").await;
+    let mut receipts = Vec::new();
+    for date in ["2026-11-01", "2026-11-03"] {
+        let body = json!({ "kind": "receipt", "date": date, "quantity": "10", "unit_cost": "10", "location_id": main });
+        let item = ceo.ok("POST", &format!("{base}/items/{tiles}/movements"), Some(body)).await;
+        receipts.push(item["movements"][0]["source_id"].clone());
+    }
+    let sold = draft(&mut ceo, &base, &cust, "2026-11-04", &main, (&tiles, "10", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sold}/issue"), None).await;
+    let freight = json!({ "date": "2026-11-05", "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                          "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+                          "recoverable_percent": "100" });
+    let freight = ceo.ok("POST", &format!("{base}/expenses"), Some(freight)).await;
+    let landed = json!({ "expense_id": freight["id"], "charge": "freight", "method": "quantity", "movement_ids": [receipts[0]],
+                         "date": "2026-11-05" });
+    ceo.ok("POST", &format!("{stock}/landed-costs"), Some(landed)).await;
+    let mut transfers = Vec::new();
+    for quantity in ["1", "10"] {
+        let body = json!({ "from_location_id": main, "to_location_id": shop, "lines": [{ "item_id": tiles, "quantity": quantity }] });
+        let t = ceo.ok("POST", &format!("{stock}/transfers"), Some(body)).await;
+        transfers.push(format!("{stock}/transfers/{}", t["id"].as_str().unwrap()));
+    }
+    let (sent, new) = (&transfers[0], &transfers[1]);
+    ceo.ok("POST", &format!("{sent}/send"), Some(json!({ "date": "2026-11-29" }))).await;
+    // The first receipt's 10 are sold with all its freight.
+    let closed = (d("100"), d("200"));
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    for (url, body) in [
+        (format!("{new}/send"), json!({ "date": "2026-11-02" })),
+        (format!("{sent}/receive"), json!({ "date": "2026-11-30" })),
+        (format!("{sent}/cancel"), json!({})),
+    ] {
+        let r = ceo.call("POST", &url, Some(body)).await;
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{url}: {r:?}");
+    }
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
+    ceo.ok("POST", &format!("{sent}/receive"), Some(json!({ "date": "2026-12-01" }))).await;
+    ceo.ok("POST", &format!("{new}/send"), Some(json!({ "date": "2026-12-01" }))).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
 }

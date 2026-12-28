@@ -2091,11 +2091,14 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   VAT, import VAT included, is never added. Manual receipts and landed costs share the available cost in the
   first line's account and dimensions. A bill received before delivery reserves the cost of goods still
   expected on the order. Close a short delivery to release the unused amount. An edit must still cover
-  linked receipts, expected goods and landed costs.
+  linked receipts, expected goods and landed costs. To delete the bill, cancel its landed cost first.
+- **Returns.** Goods that come back on a credit note or a refund return to stock at the cost they left at, not at
+  today's average: a sale credited in full leaves no cost of sales.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
   components out of stock. If you change the kit between deliveries, a return restores the components
   actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components
-  and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.
+  and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse. If the
+  supplier's bill or the freight of the components comes later, the finished goods take the difference.
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
   for the company (Inventory → Locations → Settings). The date cannot be in a closed period. Record each
   transfer’s dispatch and arrival in the order they happen so the right cost follows the stock on the same day.
@@ -2104,7 +2107,8 @@ If you use the cash basis, each part payment of a supplier bill clears the same 
 or landed cost. The unpaid share stays in payables. When several receipts share a payment, the first
 receipt takes its rounded share and the next takes its share of what remains.
 
-Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
+Stock movements, transfers, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
+To end a transfer sent before the period closed, receive it in the open period and send the goods back.
 
 ### 5.11 Branches, cost centres and income accounts
 
@@ -3277,7 +3281,7 @@ refuses:
 - posting a journal entry, or reversing one, dated in the period;
 - recording or removing a payment, an applied credit note or a refund dated in the period;
 - matching, categorising or resetting a bank line dated in the period;
-- stock movements, stock counts, landed costs and assembly orders dated in the period (and transfers, when costs are kept per location);
+- stock movements, stock counts, landed costs, assembly orders and transfers dated in the period;
 - adding a fixed asset acquired in the period, and any change to an asset (cost, useful life, residual
   value, acquisition or disposal date) that would change its acquisition, depreciation or disposal
   entries in the period;

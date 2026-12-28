@@ -1139,7 +1139,8 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             }
             e => e,
         })?;
-        m.exchange_rate = foreign.then_some(fx);
+        (m.exchange_rate, m.foreign) =
+            (foreign.then_some(fx), foreign.then(|| line.net(line.received + r.quantity) - line.net(line.received)));
         checked.push((i, item, m));
     }
     // The stock and the order change together: a second receipt of the same units at once (or a retry
@@ -1745,7 +1746,7 @@ pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult
             let expected = line.billed.min(line.quantity) - line.received;
             if expected > Decimal::ZERO {
                 receipt_shares(&mut queue, line.received, Decimal::ZERO);
-                let cost = line.stock_unit_cost(po.doc.input.fx());
+                let cost = line.unit_price * po.doc.input.fx();
                 pending.push((item, receipt_shares(&mut queue, expected, cost)));
             }
         }
@@ -1798,7 +1799,7 @@ async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill
         for r in &receipt.lines {
             let item = po.doc.input.lines[r.line].item_id;
             let movement = moves.peek().and_then(|id| stock.get(*id)).filter(|(id, _)| Some(*id) == item);
-            let unit_cost = movement.and_then(|(_, m)| m.unit_cost).unwrap_or_default();
+            let unit_cost = movement.and_then(|(_, m)| m.unit_worth()).unwrap_or_default();
             let shares = receipt_shares(&mut queues[r.line], r.quantity, unit_cost);
             if movement.is_none() {
                 continue;

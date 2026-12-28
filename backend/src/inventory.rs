@@ -852,11 +852,9 @@ async fn transfer_action(
     };
     if let Some(d) = day {
         crate::excise::ensure_open(&st, &ctx, d, &ids).await?;
-        // With averages per location a transfer carries cost between them: from its date (or the switch to
-        // per-location costing, if later) it changes cost of sales, which a closed period must not see.
-        if let Some(from) = settings(&st, &ctx).await?.location_costing_from.as_deref().and_then(v::parse_date) {
-            items::ensure_after_locked(&st, &ctx, d.max(from)).await?;
-        }
+        // It moves cost between averages kept per location, and decides which units a landed cost finds in stock
+        // (`items::Fifo`): either changes a cost of sales, which a closed period must not see.
+        items::ensure_after_locked(&st, &ctx, d).await?;
     }
     let mut tx = ctx.begin(&st.db).await?;
     if t.status == "sent" {
@@ -1706,9 +1704,15 @@ pub async fn valuation(st: &AppState, ctx: &CompanyCtx, date: Date, location: Op
                 continue;
             }
             *by_location.entry(loc).or_default() += value;
+            // With averages per location, units in transit keep the cost they left with.
+            let average = match loc {
+                Some(l) => val.average_at(l),
+                None if val.per_location && !quantity.is_zero() => (value / quantity).round_dp(4),
+                None => val.average,
+            };
             rows.push(json!({ "item_id": item.id, "name": item.data.name, "sku": item.data.sku,
                               "unit_code": item.data.unit_code, "location_id": loc, "quantity": quantity,
-                              "average": loc.map_or(val.average, |l| val.average_at(l)), "value": value }));
+                              "average": average, "value": value }));
         }
     }
     let summary: Vec<Value> = locations

@@ -3384,7 +3384,7 @@ pub(crate) struct Rules {
     /// Migration 0540: settlements, chargebacks, provisions paid and leases.
     pub settled: Option<Date>,
     /// Migration 0990: credit notes and advances on the cash basis, the currency of documents brought over, purchases paid
-    /// on a later day, input VAT deferred by a VAT group's periods.
+    /// on a later day, input VAT deferred by a VAT group's periods, and what stock is worth (`items::Links`).
     pub credited: Option<Date>,
 }
 

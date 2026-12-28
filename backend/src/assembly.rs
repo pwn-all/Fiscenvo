@@ -5,12 +5,13 @@
 //!   them (`items::valuations_at`).
 //! - An **assembly order** consumes components and produces a finished stock item at the components' cost
 //!   plus optional labour and overhead (IAS 2.10, 2.12); a **disassembly** does the reverse, sharing the
-//!   finished units' cost over the components. The cost is frozen when the order is recorded; whatever a
-//!   back-dated movement later changes in the components' cost goes to cost of sales on the order's date.
+//!   finished units' cost over the components. The finished units cost what the valuation says the components do, so a
+//!   later price or freight of theirs follows them (`carrying`). What a back-dated movement changes in the cost of units
+//!   taken apart goes to cost of sales on the order's date: a disassembly keeps the cost it was recorded with.
 //! - A **landed cost** adds freight, duty, insurance or clearing charges from a purchase to the cost of
 //!   received goods (IAS 2.10–11), shared by quantity, value or weight. Only what the purchase booked as
 //!   cost can be added: recoverable VAT (import VAT included) is never part of it.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -594,7 +595,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
             e.add(format!("movement_ids.{i}"), "invalid");
             continue;
         };
-        let value = round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
+        let value = m.data.worth();
         let item = catalogue.iter().find(|x| x.id == m.item_id);
         let weight = match req.method.as_str() {
             "quantity" => Some(m.data.quantity),
@@ -709,8 +710,38 @@ async fn cancel_landed(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
 // Valuation and ledger
 // ---------------------------------------------------------------------------
 
-/// Stock events of assembly orders and landed costs for the valuation (`items::valuations_at`).
-pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
+/// The assembly orders whose finished units carry what their components cost. One that makes an item out of something
+/// made of that item carries nothing, so an item's value never depends on itself: its cost stays as recorded, and what
+/// changes in its components' cost is cost of sales. Oldest first, so an order never changes what an earlier one carries.
+fn carrying(mut list: Vec<Stored<AssemblyDoc>>) -> Vec<Stored<AssemblyDoc>> {
+    list.retain(|a| a.status == "done" && a.doc.kind != "disassembly");
+    list.sort_by(|a, b| (&a.doc.date, a.id).cmp(&(&b.doc.date, b.id)));
+    // Per item, everything in it.
+    let mut inside: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    list.retain(|a| {
+        let item = a.doc.item_id;
+        let mut parts: HashSet<Uuid> = a.doc.components.iter().map(|c| c.item_id).collect();
+        for c in &a.doc.components {
+            parts.extend(inside.get(&c.item_id).into_iter().flatten());
+        }
+        if parts.contains(&item) {
+            return false;
+        }
+        for (_, of) in inside.iter_mut().filter(|(_, of)| of.contains(&item)) {
+            of.extend(&parts);
+        }
+        inside.entry(item).or_default().extend(parts);
+        true
+    });
+    list
+}
+
+/// Stock events of assembly orders and landed costs for the valuation (`items::valuations_at`), and the orders whose
+/// finished units carry their components' cost.
+pub(crate) async fn events(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<(Vec<(Uuid, Event)>, Vec<Stored<AssemblyDoc>>)> {
     let mut out = Vec::new();
     let assemblies: Vec<Stored<AssemblyDoc>> = inventory::load_all(st, ctx, ASSEMBLIES, None).await?;
     for a in assemblies.iter().filter(|a| a.status == "done") {
@@ -768,12 +799,12 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
             out.push((x.item_id, e));
         }
     }
-    Ok(out)
+    Ok((out, carrying(assemblies)))
 }
 
 /// One entry per assembly order: the net change of 1200 Inventory against 5180 Production costs absorbed
-/// (labour and overhead, IAS 2.12) and, for what back-dated movements changed in the components' cost since
-/// it was recorded, 5000 Cost of sales. And per landed cost: the purchase's cost moves out of its expense
+/// (labour and overhead, IAS 2.12) and, for what the units it made do not carry (a disassembly's changes since it was
+/// recorded, roundings), 5000 Cost of sales. And per landed cost: the purchase's cost moves out of its expense
 /// account and clears the amount owed (Dr 2000 / Cr the account) when the purchase posts, never before the
 /// landed cost's date (`items::clearings`).
 pub(crate) async fn postings(
@@ -953,7 +984,7 @@ async fn receipts(
             }
             Some(json!({ "movement_id": m.id, "item_id": item.id, "name": item.data.name, "sku": item.data.sku,
                          "date": m.data.date, "quantity": m.data.quantity, "unit_cost": m.data.unit_cost,
-                         "value": round2(m.data.quantity * m.data.unit_cost.unwrap_or_default()),
+                         "value": m.data.worth(),
                          "location_id": m.data.location_id.unwrap_or(main), "reference": reference }))
         })
         .take(500)
@@ -981,6 +1012,39 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn an_item_never_carries_its_own_cost() {
+        let [board, desk, office] = [1, 2, 3].map(Uuid::from_u128);
+        let order = |n: u128, day: &str, kind: &str, item: Uuid, part: Uuid| Stored {
+            id: Uuid::from_u128(n),
+            number: String::new(),
+            status: "done".into(),
+            doc: AssemblyDoc {
+                kind: kind.into(),
+                item_id: item,
+                quantity: Decimal::ONE,
+                date: day.into(),
+                components: vec![AssemblyLine { item_id: part, quantity: Decimal::ONE, ..Default::default() }],
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let kept = |list: Vec<Stored<AssemblyDoc>>| carrying(list).iter().map(|a| a.id.as_u128()).collect::<Vec<_>>();
+        // 14 makes a board out of an office, which has desks made of boards in it.
+        let list = |day: &str| {
+            vec![
+                order(14, day, "assembly", board, office),
+                order(12, "2026-03-02", "assembly", office, desk),
+                order(11, "2026-03-01", "assembly", desk, board),
+                order(13, "2026-03-03", "disassembly", desk, board),
+                order(15, "2026-03-05", "assembly", desk, board),
+            ]
+        };
+        assert_eq!(kept(list("2026-03-04")), [11, 12, 15], "the order that closes the circle carries nothing");
+        assert_eq!(kept(list("2026-02-01")), [14, 11, 15], "dated before the others it carries, and 12 closes it");
     }
 
     #[test]
