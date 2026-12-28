@@ -481,7 +481,8 @@ fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal)
 /// - investing: money for non-current assets, all the money paid for a capitalised purchase (its VAT and realised exchange
 ///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets. An advance is operating when paid and
 ///   moves here on the day it is applied to such a purchase, so the period it was paid in stays as reported;
-/// - financing: equity, borrowings and lease liabilities, per account.
+/// - financing: equity, borrowings and lease liabilities, per account. A dividend declared first (equity to a liability,
+///   without money) is financing on the equity account when it is paid, as one paid at once (IAS 7.17, 7.31).
 ///
 /// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
 /// operating profit; interest received and dividends received are investing, interest paid (finance costs with the
@@ -540,6 +541,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
     let accrued_interest = |a: &Account| ifrs18 && a.role == Some(acct::ACCRUED_INTEREST);
     // Interest or dividends accrued and not yet received, and those received, by the current asset that holds them.
     let mut accrued_on: HashMap<String, (Decimal, Decimal)> = HashMap::new();
+    // Distributions declared and not yet paid, and those paid, by the liability that holds them, with the equity account.
+    let mut declared: HashMap<String, (Decimal, Decimal, String)> = HashMap::new();
+    let owed = |a: &Account| a.kind == AccountType::Liability && !financed(a) && !tax(a) && !accrued_interest(a);
     let mut settled = HashMap::<Uuid, Decimal>::new();
     let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
     // Month-end interest is accrued before any settlement on the same day.
@@ -593,6 +597,26 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             {
                 collected[i] = (l.credit - l.debit).min(*open).max(-*got);
                 (*open, *got) = (*open - collected[i], *got + collected[i]);
+            }
+        }
+        // Money that later clears such a liability by journal or bank line pays the distribution first, signed as above.
+        let mut distributed = vec![Decimal::ZERO; p.lines.len()];
+        if !has_cash && accounts.iter().all(|a| a.kind == AccountType::Equity || owed(a)) {
+            // Retained earnings against an account of the default chart can correct an earlier year's cost: no dividend.
+            let drawn = accounts.iter().any(|a| a.code == acct::OWNER_DRAWINGS);
+            if let Some(equity) = accounts.iter().find(|a| a.kind == AccountType::Equity) {
+                for (l, a) in p.lines.iter().zip(&accounts).filter(|(_, a)| owed(a) && (a.custom || drawn)) {
+                    let (open, _, from) = declared.entry(a.code.clone()).or_default();
+                    *open = (*open + l.credit - l.debit).max(Decimal::ZERO);
+                    from.clone_from(&equity.code);
+                }
+            }
+        } else if has_cash && ["journal", "bank"].contains(&p.source) {
+            for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
+                if let Some((open, paid, _)) = declared.get_mut(&a.code) {
+                    distributed[i] = (l.debit - l.credit).min(*open).max(-*paid);
+                    (*open, *paid) = (*open - distributed[i], *paid + distributed[i]);
+                }
             }
         }
         let lease = p.source_id.and_then(|id| docs.leases.get(&id));
@@ -760,6 +784,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             } else if !collected[i].is_zero() {
                 f.received += collected[i];
                 *f.working.entry(a.code.clone()).or_default() += v - collected[i];
+            } else if let Some((_, _, equity)) = declared.get(&a.code).filter(|_| !distributed[i].is_zero()) {
+                *f.financing.entry(equity.clone()).or_default() -= distributed[i];
+                *f.working.entry(a.code.clone()).or_default() += v + distributed[i];
             } else if tax(a) {
                 f.tax_paid += v;
             } else if pnl(a) {
@@ -1768,6 +1795,42 @@ mod tests {
         let full = cash_flow(&c, &later, &q2, &CashDocuments::default(), true);
         let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
         assert_eq!(got, (d("100"), d("1000")), "{full:?}");
+    }
+
+    /// 9,000 declared on 10 December (3200 to dividends payable) and paid on the 20th, 4,000 paid at once on the 21st:
+    /// financing is -13,000 and operating nil, also when the payment falls in the next year. A correction of retained
+    /// earnings against accrued expenses is no dividend.
+    #[test]
+    fn a_dividend_declared_first_is_financing_when_paid() {
+        let own = |code: &str, name: &str, kind| CustomAccount { code: code.into(), name: name.into(), kind };
+        let c = Chart::of(crate::ledger::chart_of(&[own("2700", "Dividends payable", AccountType::Liability)]));
+        let postings = vec![
+            post("2026-01-05", "journal", &[("1010", "100000"), ("3000", "-100000")]),
+            post("2026-12-10", "journal", &[("3200", "9000"), ("2700", "-9000")]),
+            post("2026-12-20", "bank", &[("2700", "9000"), ("1010", "-9000")]),
+            post("2026-12-21", "journal", &[("3200", "4000"), ("1010", "-4000")]),
+        ];
+        let of = |postings: &[Posting], from: &str, to: &str| {
+            let rows = cash_flow(&c, postings, &[(day(from), day(to))], &CashDocuments::default(), false);
+            ["operating_activities", "2700", "3200", "financing_activities"].map(|k| amount(&rows, k, 0))
+        };
+        assert_eq!(of(&postings, "2026-12-01", "2026-12-31"), ["0", "0", "-13000", "-13000"].map(d));
+        // Paid over the year end, by 9,500 on an account that also owes something else; 1,000 of it comes back.
+        let mut later = postings.clone();
+        later[2] = post("2027-01-20", "bank", &[("2700", "9500"), ("1010", "-9500")]);
+        assert_eq!(of(&later, "2026-12-01", "2026-12-31"), ["0", "0", "-4000", "-4000"].map(d));
+        assert_eq!(of(&later, "2027-01-01", "2027-01-31"), ["-500", "-500", "-9000", "-9000"].map(d));
+        later.push(post("2027-02-02", "bank", &[("1010", "1000"), ("2700", "-1000")]));
+        assert_eq!(of(&later, "2027-02-01", "2027-02-28"), ["0", "0", "1000", "1000"].map(d));
+        // The declaration reversed: what is paid on the account is no dividend.
+        later.insert(2, post("2026-12-15", "journal", &[("2700", "9000"), ("3200", "-9000")]));
+        assert_eq!(of(&later, "2027-01-01", "2027-01-31"), ["-9500", "-9500", "0", "0"].map(d));
+        let error = vec![
+            post("2026-12-10", "journal", &[("3100", "700"), ("2500", "-700")]),
+            post("2026-12-20", "bank", &[("2500", "700"), ("1010", "-700")]),
+        ];
+        let rows = cash_flow(&c, &error, &[(day("2026-12-01"), day("2026-12-31"))], &CashDocuments::default(), false);
+        assert_eq!(amount(&rows, "operating_activities", 0), d("-700"));
     }
 
     /// A lease under IFRS 18 (IAS 7.17(e), 34A-34D as amended): the interest accrued on its liability each month and the

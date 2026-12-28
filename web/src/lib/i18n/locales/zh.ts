@@ -7722,7 +7722,7 @@ export const zh: Record<string, string> = {
   "vc.note": "问题出在哪里",
   "vc.add": "添加更正",
   "vc.remove": "删除",
-  "v.vat_account": "增值税账户仅通过发票和采购凭证进行记账（1300、2100）；向阿联酋联邦税务局（FTA）缴纳的增值税则作为2100账户下的银行往来明细。",
+  "v.vat_account": "增值税账户仅通过发票和采购凭证进行记账（1300、2100）；向阿联酋联邦税务局（FTA）缴纳的增值税则作为2100账户下的银行往来明细。一笔期初分录（日期早于您自己的第一张单据或第一笔银行明细）可以结转以前期间的增值税。",
   "spay.credit_note": "贷项通知单",
   "spay.credits_hint": "这些供应商的未结贷项通知单将按“先到先结”的原则抵扣其账单（前提是尚有未付余额）：批量处理功能会显示这些凭证并支付剩余款项。",
   "lg.assets.proceeds_hint": "以特定价格出售？请改在发票上开具，以便销售金额包含相应的增值税。若为报废或注销的资产，请填写0。",
@@ -12378,4 +12378,7 @@ export const zh: Record<string, string> = {
   "notice_cta.archive_differs": "打开档案",
   "ctx.tp_seller_taxed": "卖方已将该资产与市场价值之间的差额计入其应纳税所得额",
   "ctx.tp_unconfirmed": "低于市场价值 {amount}，未调减：请确认卖方已就差额纳税",
+  "fc.src.booked": "已预先录入",
+  "vacc.opening": "期初结转",
+  "vacc.opening_hint": "期初结转：期初分录计入这些账户的以前期间增值税。此处的任何申报表均不包含该金额，账簿一栏也不计入。",
 };

@@ -3158,7 +3158,7 @@ impl JournalData {
 
     /// A manual journal may not post to the VAT accounts (1300, 2100): the VAT return reads documents, so VAT booked
     /// by a journal would be in the books and in no return (docs/LEDGER.md "Journals"). Reversing an older journal
-    /// stays possible.
+    /// stays possible, and one opening journal may bring over the VAT of earlier periods (`post_journal`).
     pub(crate) fn refuse_vat_accounts(&self) -> AppResult<()> {
         let mut e = Errors::default();
         for (i, l) in self.lines.iter().enumerate() {
@@ -3260,6 +3260,46 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
             })
             .collect(),
     })
+}
+
+/// A member's journal, checked and inserted. The VAT accounts are refused but in the company's opening journal: dated on
+/// the cut-over, before any document, booked bank line or return of its own, and once (until that one is reversed).
+async fn post_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> AppResult<(Uuid, bool)> {
+    let date = data.validate(&Chart::load(st, ctx).await?)?;
+    let vat = data.refuse_vat_accounts();
+    data.check_dims(st, ctx).await?;
+    let Err(refused) = vat else { return insert_journal(st, ctx, data, None).await };
+    // Held through the insert: a second one at once would pass the check too.
+    let lease = crate::try_lock(&st.db, &format!("opening-vat:{}", ctx.id))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "Another opening journal is being posted"))?;
+    let done = match may_bring_vat(st, ctx, date).await {
+        Ok(true) => insert_journal(st, ctx, data, None).await,
+        Ok(false) => Err(refused),
+        Err(e) => Err(e),
+    };
+    lease.release().await;
+    done
+}
+
+/// Whether an opening journal dated `date` may still bring over VAT (`post_journal`).
+async fn may_bring_vat(st: &AppState, ctx: &CompanyCtx, date: Date) -> AppResult<bool> {
+    let banked = crate::bank::postings(st, ctx).await?.iter().any(|p| p.date <= date);
+    Ok(!banked && crate::opening::refused(st, ctx, date).await.is_ok() && !vat_journal(st, ctx).await?)
+}
+
+/// Whether a journal holds VAT on 1300 or 2100: one in the books or waiting for approval, and not reversed.
+async fn vat_journal(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    let requests = crate::approvals::latest(st, ctx, &["journal"]).await?;
+    let mut all = all_journals(&st.db, ctx).await?;
+    all.retain(|j| requests.get(&j.id).is_none_or(|r| r.status != "rejected"));
+    let reversed: std::collections::HashSet<Uuid> = all
+        .iter()
+        .filter(|j| requests.get(&j.id).is_none_or(|r| r.status == "approved"))
+        .filter_map(|j| j.data.reverses)
+        .collect();
+    let holds = |j: &Journal| j.data.reverses.is_none() && j.data.refuse_vat_accounts().is_err();
+    Ok(all.iter().any(|j| holds(j) && !reversed.contains(&j.id)))
 }
 
 /// Inserts a journal (with its automatic reversal, a recurring accrual's). `(id, true)`: it waits for approval
@@ -5476,10 +5516,7 @@ async fn create_journal(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     (data.reverses, data.auto_reversal) = (None, false);
-    data.validate(&Chart::load(&st, &ctx).await?)?;
-    data.refuse_vat_accounts()?;
-    data.check_dims(&st, &ctx).await?;
-    let (id, pending) = insert_journal(&st, &ctx, &data, None).await?;
+    let (id, pending) = post_journal(&st, &ctx, &data).await?;
     let status = if pending { StatusCode::ACCEPTED } else { StatusCode::CREATED };
     Ok((status, Json(json!({ "id": id, "approval": if pending { Some("pending") } else { None } }))).into_response())
 }

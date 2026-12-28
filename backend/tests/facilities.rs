@@ -125,6 +125,55 @@ async fn loan_repayments_are_matched_in_date_order() {
     assert_eq!(balance(&mut b, &base, "2026-03-31", "2610").await, dec("0"));
 }
 
+/// A loan of 12,000 repaid 1,000 a month. The next instalment entered ahead takes the place of the planned one; a payment
+/// of 30,000 by hand and a dividend of 20,000 by journal, both dated ahead, leave the forecast that much lower; a second
+/// instalment by journal takes the place of the plan too.
+#[tokio::test]
+async fn the_forecast_holds_what_is_entered_for_a_coming_day_once() {
+    let Some((_, _, mut b, base, acc)) = setup("ahead").await else { return };
+    let today = fiscenvo::invoices::today();
+    let on = |days: i64| (today + time::Duration::days(days)).to_string();
+    let entries = format!("{base}/bank/accounts/{acc}/entries");
+    let journal = |date: &str, account: &str, amount: &str| json!({ "date": date, "memo": "Journal", "lines": [{ "account": account, "debit": amount }, { "account": "1010", "credit": amount }] });
+    let capital = json!({ "date": on(0), "memo": "Capital", "lines": [{ "account": "1010", "debit": "100000" }, { "account": "3000", "credit": "100000" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(capital)).await;
+    let loan = b
+        .ok(
+            "POST",
+            &format!("{base}/bank/facilities"),
+            Some(json!({ "kind": "loan", "name": "Van", "bank": "ADCB", "account_id": acc, "amount": "12000", "start": on(0),
+                         "expiry": fiscenvo::expenses::add_months(today, 12).to_string(),
+                         "loan": { "rate": "0", "method": "equal", "every": 1, "day_count": "30/360" } })),
+        )
+        .await;
+    let part = |date: &str, amount: &str, part: &str| json!({ "date": date, "amount": amount, "description": "Loan", "facility": { "kind": "facility", "id": loan["id"], "part": part } });
+    b.ok("POST", &entries, Some(part(&on(0), "12000", "drawdown"))).await;
+    let forecast = async |b: &mut Browser| {
+        let f = b.ok("GET", &format!("{base}/ledger/reports/cash-forecast?weeks=13"), None).await;
+        let last = f["periods"].as_array().unwrap().last().unwrap()["closing"].as_str().unwrap().parse().unwrap();
+        let of = |source: &str| {
+            f["flows"].as_array().unwrap().iter().filter(|x| x["source"] == source).cloned().collect::<Vec<Value>>()
+        };
+        (last, of("loan"), of("booked"))
+    };
+    let (start, planned, booked): (rust_decimal::Decimal, _, _) = forecast(&mut b).await;
+    assert_eq!(start, dec("112000") - dec("1000") * rust_decimal::Decimal::from(planned.len()));
+    assert!(planned.len() >= 2 && booked.is_empty(), "{planned:?}");
+    let next = planned[0]["date"].as_str().unwrap();
+    b.ok("POST", &entries, Some(part(next, "-1000", "instalment"))).await;
+    let (last, left, booked) = forecast(&mut b).await;
+    assert_eq!((last, left.len(), booked.len()), (start, planned.len() - 1, 1));
+    assert_eq!(booked[0]["date"], next);
+    let second = journal(planned[1]["date"].as_str().unwrap(), "2610", "1000");
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(second)).await;
+    let (last, left, _) = forecast(&mut b).await;
+    assert_eq!((last, left.len()), (start, planned.len() - 2));
+    let deposit = json!({ "date": on(18), "amount": "-30000", "description": "Rent deposit", "account": "7000" });
+    b.ok("POST", &entries, Some(deposit)).await;
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal(&on(23), "3200", "20000"))).await;
+    assert_eq!(forecast(&mut b).await.0, start - dec("50000"));
+}
+
 #[tokio::test]
 async fn a_trust_receipt_only_finances_what_the_credit_presented() {
     let Some((_, _, mut b, base, acc)) = setup("trust-limit").await else { return };

@@ -3321,6 +3321,12 @@ async fn input_vat_deferred_until_verified() {
     assert!(off["vat"].get("input_vat").is_none() && off["deferred_input_tax"].is_null());
     // On: 400.00 out of box 9 and in 1310; the purchase of 30 September 2026 is never deferred.
     let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    // Not while its day is closed: the input tax of the 5th would leave 1300 in closed books.
+    let ledger = format!("{base}/ledger/settings");
+    b.ok("PUT", &ledger, Some(json!({ "books_closed_until": format!("{}05", &q[..8]) }))).await;
+    let (status, err) = b.call("PUT", &format!("{base}/tax-settings"), Some(settings.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    b.ok("PUT", &ledger, Some(json!({ "books_closed_until": null, "reason": "Deferring from this quarter" }))).await;
     assert_eq!(b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await["defer_unverified_vat"], true);
     let on = b.ok("GET", &q4, None).await;
     assert_eq!(box9(&on), ("400.00".to_string(), "-400.00".to_string()), "{}", on["vat"]);

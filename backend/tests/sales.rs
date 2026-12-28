@@ -584,6 +584,77 @@ async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust
         .map_or(rust_decimal::Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
 }
 
+/// A visit that stopped between making a run's draft and issuing it: the next one issues it, once. A draft a person
+/// changed since, one with an approval request and one of a paused schedule stay as they are.
+#[tokio::test]
+async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
+    let Some((_, db, _, mut ceo, base, _)) = company("cutoff").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let template = |price: &str| {
+        json!({ "kind": "invoice", "customer_id": buyer, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000",
+                "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
+    };
+    let schedule = |auto: bool| json!({ "template": template("1000"), "frequency": "yearly", "start_date": day(0), "auto_issue": auto });
+    let run = format!("{base}/automation/run");
+    let mut paths = Vec::new();
+    for _ in 0..4 {
+        let made = ceo.ok("POST", &format!("{base}/recurring"), Some(schedule(false))).await;
+        paths.push(format!("{base}/recurring/{}", made["id"].as_str().unwrap()));
+    }
+    let ran = ceo.ok("POST", &run, None).await;
+    assert_eq!((&ran["sales"]["recurring"]["created"], &ran["sales"]["recurring"]["issued"]), (&json!(4), &json!(0)));
+    // As a server that stopped right after the drafts were saved leaves them.
+    for path in &paths {
+        ceo.ok("PUT", path, Some(schedule(true))).await;
+    }
+    sqlx::query(
+        "UPDATE recurring_runs r SET issuing = i.updated_at FROM invoices i WHERE i.id = r.invoice_id AND i.company_id = $1::text::uuid",
+    )
+    .bind(base.strip_prefix("/api/companies/").unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut drafts = Vec::new();
+    for path in &paths {
+        let detail = ceo.ok("GET", path, None).await;
+        drafts.push(detail["history"][0]["invoice_id"].as_str().unwrap().to_string());
+    }
+    let [_, edited, waiting, paused] = [0, 1, 2, 3];
+    ceo.ok("PUT", &format!("{base}/invoices/{}", drafts[edited]), Some(template("900"))).await;
+    sqlx::query(
+        "INSERT INTO approval_requests (id, company_id, kind, record_id, data) \
+         SELECT gen_random_uuid(), company_id, 'invoice', id, '\\x00' FROM invoices WHERE id = $1::text::uuid",
+    )
+    .bind(&drafts[waiting])
+    .execute(&db)
+    .await
+    .unwrap();
+    ceo.ok("POST", &format!("{}/pause", paths[paused]), Some(json!({ "paused": true }))).await;
+    for (step, issued, want) in [
+        ("the next visit", 1, ["issued", "draft", "draft", "draft"]),
+        ("once", 0, ["issued", "draft", "draft", "draft"]),
+        ("resumed", 1, ["issued", "draft", "draft", "issued"]),
+    ] {
+        if step == "resumed" {
+            ceo.ok("POST", &format!("{}/pause", paths[paused]), Some(json!({ "paused": false }))).await;
+        }
+        let ran = ceo.ok("POST", &run, None).await;
+        let r = &ran["sales"]["recurring"];
+        assert_eq!(
+            (&r["created"], &r["issued"], &r["failed"]),
+            (&json!(0), &json!(issued), &json!(0)),
+            "{step}: {ran}"
+        );
+        let mut found = Vec::new();
+        for path in &paths {
+            found.push(ceo.ok("GET", path, None).await["history"][0]["status"].as_str().unwrap().to_string());
+        }
+        assert_eq!(found, want, "{step}");
+    }
+}
+
 #[tokio::test]
 async fn pre_issue_receipts_are_customer_credits() {
     let Some((_, _, _, mut ceo, base, _)) = company("early").await else { return };

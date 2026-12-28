@@ -1153,12 +1153,25 @@ pub(crate) async fn deferrals(
     ctx: &CompanyCtx,
     group: Option<Filer<'_>>,
 ) -> AppResult<std::collections::HashMap<Uuid, expenses::Deferral>> {
+    deferrals_with(st, ctx, group, None).await
+}
+
+/// `deferrals`, with the company's own setting as saved or (`setting`) as it would be.
+async fn deferrals_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    group: Option<Filer<'_>>,
+    setting: Option<bool>,
+) -> AppResult<std::collections::HashMap<Uuid, expenses::Deferral>> {
     let mut out = std::collections::HashMap::new();
-    let (own_on, own_since): (bool, Option<Date>) =
+    let (mut own_on, mut own_since): (bool, Option<Date>) =
         sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
             .bind(ctx.id)
             .fetch_one(&st.db)
             .await?;
+    if let Some(on) = setting {
+        (own_on, own_since) = (on, own_since.or_else(|| Some(today())));
+    }
     // The representative's setting is plaintext: a member's own books follow it for its days in the group too, without
     // the representative's key; its filed returns are read only with it (`group`).
     let membership = match group {
@@ -2589,9 +2602,9 @@ pub(crate) fn entered(
 
 /// The VAT accounts of the books against boxes 12 and 13 (RD 3.2.3: the returns reconcile with the accounting records).
 /// The books' side (`books`, on the company's basis): what entries dated in `[start, end]` credit to 2100 and debit to
-/// 1300, VAT paid to or refunded by the FTA (bank lines on 2100) left out; residual input tax moved to 7260 at the
-/// period's end stays in, so 1300 holds what is recovered. The difference is split by cause: `entered` (figures of the
-/// return that book nothing) and `timing`: the VAT of the return's documents (`in_return`, as the accrual entries carry
+/// 1300, VAT paid to or refunded by the FTA (bank lines on 2100) and what an opening journal brought over (`opening`: no
+/// return's here) left out; residual input tax moved to 7260 at the period's end stays in, so 1300 holds what is
+/// recovered. The difference is split by cause: `entered` (figures of the return that book nothing) and `timing`: the VAT of the return's documents (`in_return`, as the accrual entries carry
 /// it) not in the books of the period (a date of supply in another period; on the cash basis, not paid yet), less
 /// other returns' documents in them, and of a period the dates cut the part of its last day's entry that belongs to the
 /// other side (`cut`: `PeriodCut::timing`). `unexplained` is what is left.
@@ -2615,7 +2628,10 @@ pub(crate) fn vat_accounts(
     // VAT moves out of 1300 only as the purchase is paid, possibly in a later period.
     let recovery = |p: &ledger::Posting| matches!(p.source, "vat_recovery" | "capital_vat");
     // Payments to the FTA (bank lines) and voluntary disclosures (another return's tax) are not this return's.
-    let settlement = |p: &ledger::Posting| p.source == "bank" || p.source == "disclosure";
+    let settlement = |p: &ledger::Posting| matches!(p.source, "bank" | "disclosure" | "journal");
+    // Only an opening journal and the reversal of a journal reach the VAT accounts (`ledger::post_journal`).
+    let journals = books.iter().filter(|p| p.source == "journal" && start <= p.date && p.date <= end);
+    let opening = journals.map(vat).fold((Decimal::ZERO, Decimal::ZERO), |a, x| (a.0 + x.0, a.1 + x.1));
     for p in books.iter().filter(|p| !settlement(p) && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
@@ -2637,14 +2653,14 @@ pub(crate) fn vat_accounts(
     timing.1 += cut;
     // Sums that cancel out can be a negative zero: shown as 0.00.
     let aed = |d: Decimal| if d.is_zero() { zero() } else { round2(d) };
-    let side = |ret: Decimal, books: Decimal, entered: Decimal, timing: Decimal| {
+    let side = |ret: Decimal, books: Decimal, entered: Decimal, timing: Decimal, opening: Decimal| {
         let left = aed(ret - books - entered - timing);
         let row = json!({ "books": aed(books), "return": aed(ret), "entered": aed(entered), "timing": aed(timing),
-                          "unexplained": left });
+                          "opening": aed(opening), "unexplained": left });
         (row, left.is_zero())
     };
-    let (output, out_ok) = side(box_value(figures, "12", "vat"), held.0, entered.0, timing.0);
-    let (input, in_ok) = side(box_value(figures, "13", "vat"), held.1, entered.1, timing.1);
+    let (output, out_ok) = side(box_value(figures, "12", "vat"), held.0, entered.0, timing.0, opening.0);
+    let (input, in_ok) = side(box_value(figures, "13", "vat"), held.1, entered.1, timing.1, opening.1);
     json!({ "basis": basis, "output": output, "input": input, "ok": out_ok && in_ok })
 }
 
@@ -5800,6 +5816,15 @@ async fn put_settings(
                 .fetch_one(&mut *tx)
                 .await?;
         if before != on {
+            // It moves the input VAT of purchases not checked yet between 1300 and 1310 on their own days.
+            let mut days = Vec::new();
+            for setting in [before, on] {
+                let windows = Box::pin(deferrals_with(&st, &ctx, None, Some(setting))).await?;
+                let each = windows.into_iter().flat_map(|(id, d)| [(id, Some(d.from)), (id, d.until)]);
+                days.push(each.filter_map(|(id, d)| Some((id, d?))).collect::<std::collections::HashSet<_>>());
+            }
+            let moved: Vec<Date> = days[0].symmetric_difference(&days[1]).map(|x| x.1).collect();
+            ensure_unlocked_all(&st.db, ctx.id, moved).await?;
             sqlx::query(
                 "UPDATE companies SET defer_unverified_vat = $2, defer_unverified_vat_since = coalesce(defer_unverified_vat_since, $3) \
                  WHERE id = $1",
@@ -9389,6 +9414,13 @@ mod tests {
                 Uuid::now_v7(),
                 vec![L::debit("2100", d("45")), L::credit("1000", d("45"))],
             ),
+            // The opening journal of 30 April: VAT of earlier periods, no return's here.
+            post(
+                date!(2026 - 04 - 30),
+                "journal",
+                Uuid::now_v7(),
+                vec![L::debit("1010", d("2300")), L::debit("1300", d("200")), L::credit("2100", d("2500"))],
+            ),
         ];
         let ids: std::collections::HashSet<Uuid> = [sale, early, buy].into();
         let (period, none) = ((date!(2026 - 04 - 01), date!(2026 - 06 - 30)), (Decimal::ZERO, Decimal::ZERO));
@@ -9400,6 +9432,7 @@ mod tests {
             (&json!(true), &json!("50.00"), &json!("10.00"), &json!("5.00")),
             "{ok}"
         );
+        assert_eq!((&ok["output"]["opening"], &ok["input"]["opening"]), (&json!("2500.00"), &json!("200.00")), "{ok}");
         // A return that says 0.01 more than its documents book.
         let off = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none, zero());
         assert_eq!((&off["ok"], &off["output"]["unexplained"]), (&json!(false), &json!("0.01")), "{off}");

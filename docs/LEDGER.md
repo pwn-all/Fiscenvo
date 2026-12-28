@@ -550,6 +550,13 @@ and in no return. VAT comes from invoices and purchases, payments to the FTA are
 correction of a filed return is entered on a later return ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)).
 Reversing an older journal that touched them stays possible.
 
+One journal per company may touch them: the **opening journal** of a move, which brings over the VAT owed (2100) or to
+be recovered (1300) of earlier periods. It is dated on the cut-over, before any invoice, purchase, booked bank line or
+filed return of the company, and on the cut-over of the open items when they are already here. Another is refused until
+that one is reversed. It is entered in the app or through the API, never by the assistant. The VAT is in no return here;
+each return's reconciliation shows it apart ([TAX-FILING.md](TAX-FILING.md#reconciliation-with-the-books)), and a bank
+line on 2100 clears it (test `an_opening_journal_brings_over_the_vat_owed`).
+
 When the company's rules ask for it ([PURCHASING.md](PURCHASING.md#approvals): accountants always, admins above an
 amount, the owner never), a new journal or reversal waits for an admin or the owner other than its maker (`202 {
 id, approval: "pending" }`): it is listed (`posted: false`, `approval`) but is in no report, trial balance or return
@@ -717,6 +724,13 @@ one stays open until its own return is filed, so a late return can still be comp
 in plaintext (`companies.books_closed_until`), like the filed periods, because the lock is checked where
 no company key is at hand.
 
+Settings the entries of a closed day read are closed with it. A foreign-currency bank account keeps the opening balance,
+opening date and currency a [revaluation](FX-RATES.md#revaluation) of a closed day restated, and no account that would
+have been part of it is opened (`409 period_locked`); a rate changed later leaves the entries of closed days alone. Input
+VAT deferral is not switched on or off while that moves input VAT on a closed day. The VAT calendar, recovery settings,
+excise registration, stock tracking and location costing, facility terms and lease schedules are checked the same way.
+How an account is classified in the statements is presentation, and applies to all periods shown.
+
 Closing waits for the writes already under way, and a write whose request started before the books were
 closed is refused at its transaction (`409 conflict`; retrying it checks the new date); moving a record to
 the trash and restoring one are such writes, and restoring an expense checks its payment date and spread
@@ -880,7 +894,10 @@ change in cash to the fils (`ledger::statements::flows`):
   -40,000 in operating, January -105,000 in investing and 40,000 back in operating; within one period all 105,000 is
   investing. An advance applied before `ledger_rules2_from` stays in operating;
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
-  repaid, lease principal). A linked rent bill moves to cash flows on settlement, proportionately for instalments.
+  repaid, lease principal). A dividend declared first (a journal from equity to a liability, such as Dr 3200, Cr an account
+  of your own "Dividends payable") is shown on the equity account when a journal or bank line pays it, also in a later
+  period, as one paid at once is (IAS 7.17, 7.31); what the account owes beyond it stays operating. Against an account of
+  the default chart only a journal from 3200 counts as a dividend: one from retained earnings can correct an earlier year. A linked rent bill moves to cash flows on settlement, proportionately for instalments.
   VAT remains operating. Interest counts when paid against accrued charges, first on the linked lease or oldest
   first for a direct liability payment (IFRS 16.50). Reversing the payment makes the interest it settled unpaid again.
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
@@ -928,7 +945,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null; `subtype`, [Account sub-types](#account-sub-types)) with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`, `posted`, `approval`, `auto_reversal`) |
-| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit, dims? }] }` (`dims`: tracking dimension values, [DIMENSIONS.md](DIMENSIONS.md)) → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit, dims? }] }` (`dims`: tracking dimension values, [DIMENSIONS.md](DIMENSIONS.md)) → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100, but in the opening journal ([Journals](#journals)) |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in a closed period (also on create); `409 not_posted` for a journal not approved |
 | POST | `/journals/:id/approve`, `/journals/:id/reject` | admin | `{ comment?, updated_at? }` (a reason to reject) |
 | GET / POST | `/recurring-journals` | viewer / accountant | `{ name?, frequency, interval, start_date, end_date?, max_runs?, reverse, journal: { memo, reference?, lines } }` |

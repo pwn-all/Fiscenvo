@@ -561,11 +561,11 @@ amount or the collection date plus 31 days.
 19 November). Invoice the full consideration once, using the earliest of registration, receipt of
 payment and invoice issue. Treat an unregistered agreement as a real estate lease.
 
-VAT reaches the return only through documents, so the VAT accounts take no other entry: a manual journal on
-1300 or 2100 is refused (`422 lines.N.account: vat_account`, [LEDGER.md](LEDGER.md#journals)), and a bank line
+VAT reaches the return only through documents, so the VAT accounts take no other entry but the opening journal's: any
+other manual journal on 1300 or 2100 is refused (`422 lines.N.account: vat_account`, [LEDGER.md](LEDGER.md#journals)), and a bank line
 cannot be categorised to 1300 (`422 account: vat_account`). VAT paid to or refunded by the FTA is a bank line
-categorised to 2100. A VAT balance brought over from before the company used Fiscenvo goes on an account of its
-own (for example a custom liability "VAT of earlier periods"), not on 2100.
+categorised to 2100. A VAT balance brought over from before the company used Fiscenvo stands on 2100 or 1300 in the
+[opening journal](LEDGER.md#journals): it is in no return here, and paying the FTA clears it.
 
 Income booked by a manual journal to an income account (a member's, the assistant's or MCP's) reaches no box. It is
 not refused, since opening balances, accruals and reclassifications credit income legitimately, but the return
@@ -576,7 +576,8 @@ lists those journals (`income_outside_documents`): a standard-rated sale needs a
 Each VAT return shows its VAT against the books (`vat_accounts`; FTA RD 3.2.2-3.2.3, "reconcile the information in
 the tax and returns with the accounting records"): what entries dated in the period credit to **2100** (output VAT)
 against box 12, and debit to **1300** (input VAT) against box 13, on the company's accounting basis. VAT paid to or
-refunded by the FTA (bank lines on 2100) is left out; the move of residual input tax to 7260 at the period's end
+refunded by the FTA (bank lines on 2100) is left out, and so is what the opening journal of the period brought over, shown
+in a column of its own (*Brought over*, `opening`; also VAT an older journal booked, or a reversal took back); the move of residual input tax to 7260 at the period's end
 stays in, so 1300 holds what is recovered. The difference is split by cause:
 
 | Column | What it holds |
@@ -1636,6 +1637,8 @@ should have known of tax evasion in the supply chain. The checks under Decision 
   (`expense.late_recovery_reopened`).
 - Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
+- Switching it on or off is refused (`409 period_locked`) while that would move the input VAT of a purchase on a day of
+  closed books. In a VAT group the representative's own closed days are checked, not the members'.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.
 - A purchase's share of its tax year's [wash-up and actual-use adjustment](#partial-exemption) is input tax of that
   purchase: while the purchase is still deferred on the day the wash-up is reported, its share waits with it. The
