@@ -161,7 +161,8 @@ pub(crate) struct TxData {
     /// when the account's rate is changed later.
     #[serde(skip_serializing_if = "Option::is_none")]
     rate: Option<Decimal>,
-    /// The VAT treatment of income categorised to an income account (`INCOME_TREATMENTS`); `None` is exempt.
+    /// The VAT treatment of income categorised to an income account (`INCOME_TREATMENTS`); `None`: exempt because nobody
+    /// chose (`Income::unchosen`).
     #[serde(skip_serializing_if = "Option::is_none")]
     vat: Option<String>,
     /// The accounts a line is split across (B077: a loan's principal and interest, a settlement's receipts and fees),
@@ -213,11 +214,12 @@ pub struct Split {
     pub dims: crate::dimensions::Dims,
 }
 
-/// How income booked straight from a bank line is reported (docs/TAX-FILING.md "Income outside invoices"): exempt
-/// (box 5; the default, as for deposit interest, an exempt financial service: Executive Regulation Art. 42), zero-rated
-/// (box 4) or out of scope (no box, e.g. dividends or an insurance payout). A standard-rated supply needs a tax
-/// invoice (Decree-Law Art. 65): issue one and match the line to it.
-pub const INCOME_TREATMENTS: [&str; 3] = ["exempt", "zero", "out_of_scope"];
+/// How income booked straight from a bank line is reported (docs/TAX-FILING.md "Income outside invoices"): out of scope
+/// (no box; the default: interest a bank pays on a deposit or account and dividends are no consideration for a supply,
+/// FTA public clarification VATP010), exempt (box 5: interest on loans the company gives, Executive Regulation Art. 42)
+/// or zero-rated (box 4). A standard-rated supply needs a tax invoice (Decree-Law Art. 65): issue one and match the line
+/// to it.
+pub const INCOME_TREATMENTS: [&str; 3] = ["out_of_scope", "exempt", "zero"];
 
 /// Whether `code` is an income account of the chart (standard, kept for a role, or the company's own).
 fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
@@ -242,6 +244,8 @@ pub struct Income {
     pub description: String,
     /// Zero-rated income booked on or after the e-invoicing go-live without an e-invoice: why (B065).
     pub einvoice_reason: Option<String>,
+    /// Nobody chose the treatment: booked as exempt by the default of its day.
+    pub unchosen: bool,
 }
 
 /// Round each share at the posting rate. Prefer the usual last share for the residual,
@@ -311,6 +315,7 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
                 amount: if t.data.amount < Decimal::ZERO { -*amount } else { *amount },
                 currency: a.currency.clone(),
                 treatment: vat.unwrap_or("exempt").to_string(),
+                unchosen: vat.is_none(),
                 counterparty: t.data.counterparty.clone().unwrap_or_default(),
                 reference: t.data.reference.clone().unwrap_or_default(),
                 description: t.data.description.clone(),
@@ -455,6 +460,10 @@ pub(crate) struct RuleData {
     treatment: Option<String>,
     /// Apply without asking.
     auto: bool,
+    /// Saved with the VAT treatment of its income chosen (or left out: out of scope). Older rules booked it as exempt by
+    /// default: what they still book so counts as not chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    vat_chosen: bool,
 }
 
 /// What a rule tests (B079): text fields, or the amount without its sign.
@@ -553,8 +562,9 @@ impl RuleData {
         if total.is_zero() {
             return None;
         }
+        let vat = |v: &Option<String>| v.clone().filter(|v| self.vat_chosen || v != "exempt");
         if self.splits.is_empty() {
-            let mut whole = one(self.account.as_deref()?, self.vat.clone());
+            let mut whole = one(self.account.as_deref()?, vat(&self.vat));
             (whole[0].amount, whole[0].dims) = (total, self.dims.clone());
             return Some(whole);
         }
@@ -572,7 +582,7 @@ impl RuleData {
             out.push(Split {
                 account: x.account.clone(),
                 amount: share,
-                vat: x.vat.clone(),
+                vat: vat(&x.vat),
                 dims: x.dims.clone(),
                 ..Default::default()
             });
@@ -5406,7 +5416,7 @@ async fn payroll_candidates(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &Account
 struct CategoriseIn {
     account: String,
     note: Option<String>,
-    /// For an income account: its VAT treatment (`INCOME_TREATMENTS`, exempt when left out).
+    /// For an income account: its VAT treatment (`INCOME_TREATMENTS`, out of scope when left out).
     vat: Option<String>,
     /// Money out to 2100, 2150 or 2600: the first day of the filed return it pays (`tax_account::link_bank_line`).
     #[serde(default)]
@@ -5497,7 +5507,10 @@ async fn categorise_tx(
         if x.vat.as_deref().is_some_and(|v| !income || !INCOME_TREATMENTS.contains(&v)) {
             e.add(field(i, "vat"), "invalid");
         }
-        x.vat = x.vat.take().filter(|v| v != "exempt");
+        // A rule saved before the choice was kept books as it always did, for the return to list (`RuleData::parts`).
+        if income && rule.is_none() {
+            x.vat.get_or_insert_with(|| "out_of_scope".into());
+        }
         if single {
             x.amount = t.data.amount.abs();
         } else if t.data.facility.is_none() || x.amount >= Decimal::ZERO {
@@ -6551,6 +6564,7 @@ pub(crate) fn rule_errors(
         r.treatment = Some("standard".into());
     }
     r.contains = r.contains.trim().to_string();
+    r.vat_chosen = true;
     let mut e = Errors::default();
     if !r.contains.is_empty() || r.conditions.is_empty() {
         e.text("contains", &r.contains, 2, 100);
@@ -6603,6 +6617,9 @@ pub(crate) fn rule_errors(
         if !vat_ok(code, &r.vat) {
             e.add("vat", "invalid");
         }
+        if income(code) {
+            r.vat.get_or_insert_with(|| "out_of_scope".into());
+        }
         r.splits.clear();
     } else if !r.splits.is_empty() {
         r.vat = None;
@@ -6610,7 +6627,7 @@ pub(crate) fn rule_errors(
             e.add("splits", "out_of_range");
         }
         let mut rest = 0;
-        for (i, x) in r.splits.iter().enumerate() {
+        for (i, x) in r.splits.iter_mut().enumerate() {
             if !chart.iter().any(|(c, _)| *c == x.account)
                 || module_code(&x.account, custom)
                 || [acct::VAT_INPUT, acct::MARKETPLACE].contains(&x.account.as_str())
@@ -6619,6 +6636,9 @@ pub(crate) fn rule_errors(
             }
             if !vat_ok(&x.account, &x.vat) {
                 e.add(format!("splits.{i}.vat"), "invalid");
+            }
+            if income(&x.account) {
+                x.vat.get_or_insert_with(|| "out_of_scope".into());
             }
             match (x.percent, x.amount) {
                 (Some(_), Some(_)) => e.add(format!("splits.{i}.amount"), "one_of"),
@@ -7199,7 +7219,7 @@ pub const TOOLS: &[Tool] = &[
         name: "categorise_bank_transaction",
         description: "Post a bank line straight to a ledger account: 7100 bank charges, 3200 owner drawings, 3000 capital paid in, \
                       2100 VAT paid to or refunded by the FTA, 2600 Corporate Tax paid, 4100 other income, or another own bank account's code for a transfer. \
-                      For an income account give vat: 'exempt' (the default, e.g. deposit interest), 'zero' or 'out_of_scope' (e.g. dividends).",
+                      For an income account give vat: 'out_of_scope' (the default: interest a bank pays on a deposit or account, dividends), 'exempt' (interest on loans the company gives) or 'zero'.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -7881,6 +7901,18 @@ mod tests {
             old.matches(&line("-26.25", "MONTHLY ACCOUNT FEE"), acc) && !old.matches(&line("-26.25", "SALIK"), acc)
         );
         assert_eq!(old.parts(d("-26.25")).unwrap()[0].account, "7100");
+        // An older rule books its income as exempt because nobody chose: the lines it makes say so, whatever it was saved
+        // with. One saved now keeps its choice.
+        for (vat_chosen, vat) in [(false, None), (true, Some("exempt"))] {
+            let interest = RuleData {
+                account: Some("4150".into()),
+                vat: Some("exempt".into()),
+                splits: Vec::new(),
+                vat_chosen,
+                ..Default::default()
+            };
+            assert_eq!(interest.parts(d("50")).unwrap()[0].vat.as_deref(), vat);
+        }
         // Its dimension values go with the line it categorises (B115), a split's with that split.
         let branch: crate::dimensions::Dims = [(Uuid::now_v7(), d("100"))].into();
         let tagged = RuleData { dims: branch.clone(), ..old.clone() };
@@ -8076,6 +8108,7 @@ mod tests {
             description: "COFFEE".into(),
             batch_identity: None,
             fitid: None,
+            corrects: None,
             reference: None,
             counterparty: None,
             balance: None,

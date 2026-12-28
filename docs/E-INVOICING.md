@@ -634,7 +634,8 @@ contract takes, on issue, the contract's title as its reference and its value wh
 period from its run to the day before the next and the frequency of the schedule (weekly `WKY`, monthly `MTH`, every
 3 months `QTR`, 6 `HYR`, 12 or yearly `YRL`; other intervals none). When it is a summary invoice too, each period must
 fall within one calendar month. The period stays as entered for VAT: the date of
-supply of a continuous supply is still the earliest of its invoice, payment or due date (Decree-Law Art. 26).
+supply of a continuous supply is still the earliest of its invoice, payment or due date (Decree-Law Art. 26). Issued
+later than planned, its invoice is dated and taxed on the day it is issued, not on the planned day.
 
 **Summary tax invoice** (flag 4): it covers the supplies to one person in one calendar month (the PINT AE
 transaction-type list, Executive Regulation Art. 59(6)) and is issued within 14 days after that month (Art.
@@ -661,11 +662,13 @@ An e-invoice's issue date (IBT-002) is the day it is issued; the day of the supp
 (IBT-007 `TaxPointDate`, MoF guidelines §12.2(23)), which keeps the VAT period and the deadline (MD 243/2025 Art.
 6(4)-(5)) where they belong. From the company's **mandatory** go-live (when lateness is penalised, Cabinet
 Decision 173/2026) an e-invoice dated another day is refused (`422 issue_date: must_be_today`); the invoice page
-offers **Date it today** (the draft's date becomes its date of supply, its due date follows the terms again) or,
+offers **Date it today** (the draft's date becomes its date of supply, but for a continuous supply, taxed on its invoice's
+day; its due date follows the terms again) or,
 for a tax invoice issued on paper while the e-invoicing system was down (MoF guidelines App. 3 §15.3), keeping the
 date with its reason (`issue_date_reason`). A voluntary adopter is not held to it before its mandatory date;
 consumers' simplified tax invoices and excluded transactions are no e-invoices. A recurring invoice issued by
-automation after its day is issued today with its day as the date of supply when the rule refuses it.
+automation after its day is issued today when the rule refuses it, with its day as the date of supply, or today's for a
+continuous supply.
 
 The issue time (IBT-168) is written only when the moment it was issued falls on its issue date in Gulf time, so no
 document states a moment that never existed; a sale a till made without the network keeps the moment it was made

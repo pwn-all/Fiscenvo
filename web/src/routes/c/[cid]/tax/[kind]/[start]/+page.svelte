@@ -23,6 +23,7 @@
 	import VatBoxEntries from '#lib/components/VatBoxEntries.svelte';
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
 	import PreviousAppFigures from '#lib/components/PreviousAppFigures.svelte';
+	import UnregisteredSales from '#lib/components/UnregisteredSales.svelte';
 	import { previousBody, previousForm, type PreviousForm } from '#lib/previousapp.ts';
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
@@ -41,6 +42,7 @@
 		type FilingProvider,
 		type ImportAdjustment,
 		type TaxSettings,
+		type UnregisteredSale,
 		type VatBox,
 		type VatBoxId,
 		type VatCorrection
@@ -353,6 +355,11 @@
 			busy = false;
 		}
 	}
+
+	/** Of the sales billed before the registration, those outside the scope of VAT: recorded with the form. */
+	const outside = (ids: string[]) =>
+		act('outside', () => put<Filing>(base, { ...body(), out_of_scope_sales: [...(f?.out_of_scope_sales ?? []), ...ids], revision: f?.revision }), t('common.saved'));
+	const unregistered = $derived((f?.checks.find((c) => c.code === 'sales_before_registration')?.detail ?? []) as unknown as UnregisteredSale[]);
 
 	function openConfirm(item: string) {
 		confirming = item;
@@ -681,6 +688,10 @@
 						</table>
 					</div>
 				</section>
+			{/if}
+
+			{#if editable && unregistered.length}
+				<UnregisteredSales sales={unregistered} company={source} onoutside={outside} ondone={() => act('charged', () => get<Filing>(base), t('urs.done'))} />
 			{/if}
 
 			{#if f.vat && ((editable && f.previous_app_days?.length) || f.vat.previous_app?.length)}

@@ -1,6 +1,7 @@
 //! Invoices and credit notes: drafts, issuing (numbering + immutable snapshot), payments,
 //! e-invoice submission, the dashboard and the VAT return helper.
 
+pub(crate) mod charge;
 pub(crate) mod credits;
 
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +32,20 @@ pub const EXEMPTION_CODES: [&str; 4] = ["DL8.46.1", "DL8.46.2", "DL8.46.3", "DL8
 pub const RC_GOODS: [&str; 6] = ["DL8.48.3.1", "DL8.48.3.2", "DL8.48.3.3", "DL8.48.8.1", "DL8.48.8.2", "DL8.48.8.3"];
 /// Metal scrap (Cabinet Decision 153/2025): its buyer declares for each supply (FTA VATP047).
 pub const RC_SCRAP: &str = "DL8.48.8.3";
+
+/// The first day the domestic reverse charge applies to supplies of `goods` (`RC_GOODS`): gold and diamonds from 1 June
+/// 2018 (Cabinet Decision 25/2018), other precious metals and stones, under the same code, from 26 February 2025 (Cabinet
+/// Decision 127/2024); electronic devices from 30 October 2023 (Cabinet Decision 91/2023, VATP034); metal scrap from 14
+/// January 2026 (Cabinet Decision 153/2025, VATP047); oil, gas and hydrocarbons since VAT began (Decree-Law Art. 48(3)).
+fn rc_since(goods: &str) -> Date {
+    match goods {
+        "DL8.48.8.1" => time::macros::date!(2018 - 06 - 01),
+        "DL8.48.8.2" => time::macros::date!(2023 - 10 - 30),
+        RC_SCRAP => time::macros::date!(2026 - 01 - 14),
+        _ => time::macros::date!(2018 - 01 - 01),
+    }
+}
+
 /// The Incoterms 2020 rules, BTAE-22's codes.
 pub const INCOTERMS: [&str; 11] = ["EXW", "FCA", "CPT", "CIP", "DAP", "DPU", "DDP", "FAS", "FOB", "CFR", "CIF"];
 pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.D", "DL8.61.1.E", "VD"];
@@ -1077,6 +1092,10 @@ pub struct InvoiceDoc {
     /// Set on issue only. Earlier debit notes keep their original tax point, even if they had an unused event date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debit_tax_date: Option<String>,
+    /// The date of supply of a sale billed before the company was registered, on the debit note charging its VAT
+    /// (`charge`): the tax belongs in the return of that day, the revenue the credit note gave back is of the note's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retaxed_on: Option<String>,
     /// Set on issue: the tax invoices for the advances its deduction lines take back (`Line::deposit_id`), which its
     /// e-invoice references (MoF e-invoicing guidelines App. 5 §17.1, §12.2(9)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1264,8 +1283,9 @@ impl InvoiceDoc {
     }
 
     fn freeze_posting_dates(&mut self) {
-        self.booked_on_supply = true;
-        self.debit_tax_date = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
+        self.booked_on_supply = self.retaxed_on.is_none();
+        let event = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
+        self.debit_tax_date = event.or_else(|| self.retaxed_on.clone());
         self.period_is_reference =
             self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
     }
@@ -2312,7 +2332,11 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if !input.credit() && input.debit_note.is_none() {
             match input.supply_date.as_deref().and_then(v::parse_date) {
                 None if input.supply_date.is_none() => e.add("supply_date", "required"),
-                Some(day) if start.is_some_and(|s| day < s) || end.is_some_and(|en| day > en) => {
+                // A continuous supply is taxed on its invoice's day, also after the days it bills (Decree-Law Art. 26(1)).
+                Some(day)
+                    if start.is_some_and(|s| day < s)
+                        || (!input.flag(pint_ae::FLAG_CONTINUOUS) && end.is_some_and(|en| day > en)) =>
+                {
                     e.add("supply_date", "out_of_range");
                 }
                 _ => {}
@@ -2683,6 +2707,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/issue", post(issue))
         .route("/api/companies/{cid}/invoices/{id}/credit-note", post(credit_note))
         .route("/api/companies/{cid}/invoices/{id}/debit-note", post(debit_note))
+        .route("/api/companies/{cid}/invoices/{id}/charge-vat", post(charge::charge_vat))
         .route("/api/companies/{cid}/invoices/{id}/payments", post(add_payment))
         .route("/api/companies/{cid}/invoices/{id}/payments/{pid}", delete(remove_payment))
         .route("/api/companies/{cid}/invoices/{id}/apply-credit", post(apply))
@@ -3420,7 +3445,14 @@ pub(crate) async fn issue_loaded(
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
+    let mut dates = posting_dates(&s);
+    if let Some(day) = s.doc.retaxed_on.as_deref().and_then(v::parse_date).filter(|_| s.doc.input.debit_note.is_some())
+    {
+        // Its tax is in the return of that day; it posts on its own.
+        crate::filings::ensure_vat_unfiled(&st.db, ctx.id, day).await?;
+        dates = v::parse_date(&s.doc.input.issue_date).into_iter().collect();
+    }
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
     // A registered VAT group (docs/TAX-FILING.md "VAT groups"): a member's documents carry the group TRN, and a supply
     // to another member is disregarded (Decree-Law Art. 14(4)): out of scope. A note follows the invoice it corrects.
     let g = crate::vat_group::load(st, ctx).await?;
@@ -4093,7 +4125,9 @@ pub(crate) async fn issued_json(
 /// to be warned in its VAT return instead.
 pub(crate) async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
     let unmet = rc_unmet(&s.doc, crate::filings::tax_date(s), None);
-    if !unmet.is_empty() && crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse" {
+    // Before its Cabinet decision applied no evidence makes a supply reverse charged, so no company chooses to be warned.
+    let early = unmet.iter().any(|(_, code)| *code == "rc_not_in_force");
+    if !unmet.is_empty() && (early || crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse") {
         let mut e = Errors::default();
         for (field, code) in unmet {
             e.add(field, code);
@@ -4104,7 +4138,8 @@ pub(crate) async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> A
 }
 
 /// What a reverse-charge supply supplied on `date` still lacks to be one (docs/TAX-FILING.md "Domestic reverse
-/// charge"), as field errors: the buyer's written declarations received before the date of supply (metal scrap:
+/// charge"), as field errors: a date of supply from which its goods are reverse charged (`rc_since`; a debit note's supply
+/// is its invoice's, made by the day that was issued), the buyer's written declarations received before the date of supply (metal scrap:
 /// those of this supply, VATP047) and its registration verified by then with the FTA's tool (Cabinet Decisions
 /// 127/2024 and 153/2025 Art. 2(3)). A note changes no supply: nothing.
 pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>) -> Vec<(String, &'static str)> {
@@ -4116,12 +4151,22 @@ pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>
         current.filter(|c| buyer.is_some_and(|b| b.id == c.id && b.data.trn.is_some() && b.data.trn == c.data.trn));
     let evidence = || buyer.into_iter().chain(current).map(|c| &c.data);
     let before = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d < date);
+    let invoiced = doc.input.debit_note.as_ref().and_then(|n| v::parse_date(n.original_issue_date.as_deref()?));
+    let supplied = invoiced.map_or(date, |d| d.min(date));
     let mut out: Vec<(String, &'static str)> = reverse()
-        .filter(|(_, l)| match l.rc_goods_type.as_deref().unwrap_or_default() {
-            RC_SCRAP => !before(doc.input.rc_declared_on.as_deref()),
-            goods => !evidence().any(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
+        .filter_map(|(i, l)| {
+            let goods = l.rc_goods_type.as_deref().unwrap_or_default();
+            let declared = match goods {
+                RC_SCRAP => before(doc.input.rc_declared_on.as_deref()),
+                goods => evidence().any(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
+            };
+            let code = match (supplied < rc_since(goods), declared) {
+                (true, _) => "rc_not_in_force",
+                (false, false) => "rc_conditions_unmet",
+                (false, true) => return None,
+            };
+            Some((format!("lines.{i}.tax_category"), code))
         })
-        .map(|(i, _)| (format!("lines.{i}.tax_category"), "rc_conditions_unmet"))
         .collect();
     if !evidence().any(|b| before(b.trn_verified_on.as_deref())) {
         out.push(("customer.trn_verified_on".into(), "required"));

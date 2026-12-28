@@ -1247,8 +1247,8 @@ async fn standard_rated_supplies_go_in_the_emirate_of_the_establishment() {
     assert_eq!(check["supplies"]["ok"], true, "{check}");
 }
 
-/// RD crosswalk D4: income booked straight from a bank line reaches the return by its VAT treatment (box 5 exempt by
-/// default, box 4 zero-rated, out of scope in no box) and the FAF supply listing; VAT accounts take no manual journal.
+/// RD crosswalk D4: income booked straight from a bank line reaches the return by its VAT treatment (out of scope in no
+/// box by default, as deposit interest is under VATP010; box 5 exempt, box 4 zero-rated) and the FAF supply listing; VAT accounts take no manual journal.
 #[tokio::test]
 async fn income_from_bank_lines_reaches_the_return() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
@@ -1258,7 +1258,8 @@ async fn income_from_bank_lines_reaches_the_return() {
         .await;
     let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
                10/02/2026;DEPOSIT INTEREST;I1;;1000.00;1000.00\n11/02/2026;DIVIDEND;D1;;500.00;1500.00\n\
-               12/02/2026;EXPORT COMMISSION;Z1;;300.00;1800.00\n13/02/2026;INTEREST REVERSAL;I2;100.00;;1700.00\n";
+               12/02/2026;EXPORT COMMISSION;Z1;;300.00;1800.00\n13/02/2026;INTEREST REVERSAL;I2;100.00;;1700.00\n\
+               14/02/2026;INTEREST ON A LOAN GIVEN;L1;;200.00;1900.00\n";
     let import = format!("{bank}/accounts/{}/import", id(&account));
     b.ok("POST", &import, Some(json!({ "content": csv, "filename": "s" }))).await;
     let lines = b.ok("GET", &format!("{bank}/transactions"), None).await;
@@ -1273,7 +1274,9 @@ async fn income_from_bank_lines_reaches_the_return() {
         let (status, err) = b.call("POST", &categorise("I1"), Some(body)).await;
         assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(want)), "{err}");
     }
-    for (r, vat) in [("I1", None), ("D1", Some("out_of_scope")), ("Z1", Some("zero")), ("I2", None)] {
+    for (r, vat) in
+        [("I1", None), ("D1", Some("out_of_scope")), ("Z1", Some("zero")), ("I2", None), ("L1", Some("exempt"))]
+    {
         b.ok("POST", &categorise(r), Some(json!({ "account": "4100", "vat": vat }))).await;
     }
     let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
@@ -1283,17 +1286,23 @@ async fn income_from_bank_lines_reaches_the_return() {
             .unwrap()
             .to_string()
     };
-    assert_eq!((amount("5"), amount("4")), ("900.00".to_string(), "300.00".to_string()), "interest less its reversal");
+    assert_eq!(
+        (amount("5"), amount("4")),
+        ("200.00".to_string(), "300.00".to_string()),
+        "deposit interest is in no box"
+    );
+    assert!(has_check(&q1, "bank_income_treatment_unchosen").is_none(), "each says what it is");
     let check = q1["checks"].as_array().unwrap().iter().find(|c| c["code"] == "bank_income").unwrap();
-    assert_eq!(check["count"], 3, "the dividend is out of scope: {check}");
+    assert_eq!(check["count"], 2, "deposit interest and the dividend are out of scope: {check}");
     // The FAF lists them and still reconciles with the return.
     let faf = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
     assert_eq!(faf["summary"]["supplies"]["ok"], true, "{}", faf["summary"]);
     let content = faf["content"].as_str().unwrap();
     for row in [
-        ",10-02-2026,I1,1,DEPOSIT INTEREST,1000.00,0.00,EX,",
+        ",10-02-2026,I1,1,DEPOSIT INTEREST,1000.00,0.00,OS,",
         ",12-02-2026,Z1,1,EXPORT COMMISSION,300.00,0.00,ZR,",
-        ",13-02-2026,I2,1,INTEREST REVERSAL,-100.00,0.00,EX,",
+        ",13-02-2026,I2,1,INTEREST REVERSAL,-100.00,0.00,OS,",
+        ",14-02-2026,L1,1,INTEREST ON A LOAN GIVEN,200.00,0.00,EX,",
         ",11-02-2026,D1,1,DIVIDEND,500.00,0.00,OS,",
     ] {
         assert!(content.contains(row), "{row}");
@@ -2887,15 +2896,15 @@ async fn voluntary_disclosures_from_the_filed_return() {
     assert_eq!(balance(&mut b, &base, "2026-08-31", "7900").await, "12000.00");
     let ct = b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
     assert_eq!(ct["ct"]["add_backs"]["fines"], "480.00", "{}", ct["ct"]["add_backs"]);
-    // Q3 may not correct box 1b of Q1 again; another box it may.
+    // Q3 may not make the same correction again; another error of the same box it may.
     let q3 = format!("{base}/filings/vat/2026-07-01");
-    let again = json!([{ "period": "2026-01-01", "box": "1b", "amount": "100", "vat": "5", "note": "x" }]);
+    let again = json!([{ "period": "2026-01-01", "box": "1b", "amount": "240000", "vat": "12000", "note": "x" }]);
     let got = refused(
         b.call("PUT", &q3, Some(json!({ "adjustments": {}, "corrections": again }))).await,
         "corrections.0.box",
     );
     assert_eq!(got.1.as_deref(), Some("already_disclosed"));
-    let other = json!([{ "period": "2026-01-01", "box": "1a", "amount": "100", "vat": "5", "note": "x" }]);
+    let other = json!([{ "period": "2026-01-01", "box": "1b", "amount": "100", "vat": "5", "note": "x" }]);
     b.ok("PUT", &q3, Some(json!({ "adjustments": {}, "corrections": other }))).await;
     // The audit file of the submission's dates lists the disclosure's row on its day.
     let faf = b.ok("GET", &format!("{base}/faf?from=2026-08-01&to=2026-08-31"), None).await;
@@ -3324,15 +3333,16 @@ async fn registration_thresholds_and_the_exempt_person_deadline() {
     let overview = b.ok("GET", &format!("{base}/filings"), None).await;
     let reg = &overview["registration"];
     let end = month_start(0).previous_day().unwrap();
+    let h = fiscenvo::filings::holidays(&db, cid.parse().unwrap()).await.unwrap();
+    let by = fiscenvo::filings::business_day(&h, end + time::Duration::days(30));
     assert_eq!(
         (reg["status"].as_str(), reg["since"].as_str(), reg["apply_by"].as_str()),
-        (Some("required"), Some(end.to_string().as_str()), Some((end + time::Duration::days(30)).to_string().as_str()))
+        (Some("required"), Some(end.to_string().as_str()), Some(by.to_string().as_str()))
     );
     assert!(overview["notices"].as_array().unwrap().iter().any(|n| n["code"] == "vat_registration_required"));
 
     // An Exempt Person of category (f) that has not applied: 90 Business Days after its Tax Period.
     b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "exempt": true, "exemption": { "category": "f" } }))).await;
-    let h = fiscenvo::filings::holidays(&db, cid.parse().unwrap()).await.unwrap();
     // The year just ended while its 90 Business Days run (January to May), else this one.
     let today = fiscenvo::filings::today();
     let dec31 = |y: i32| time::Date::from_calendar_date(y, time::Month::December, 31).unwrap();
@@ -5673,4 +5683,129 @@ async fn a_first_close_covers_the_year_and_reopening_ends_its_sign_off() {
         (c["signed"]["by"].as_str(), c["signed_before"].as_array().map(Vec::len)),
         (Some("Aisha Owner"), Some(1))
     );
+}
+
+/// A sale of 20,000 left out of Q1 is corrected in Q2, filed; another of 240,000 is found in August. The errors are
+/// independent and add up (Tax Procedures Executive Regulation Art. 10(1)): 1,000 leaves room for 9,000 more in a return,
+/// the 12,000 is disclosed from what the first one left, 13,000 in all, and the return that took the first stays filed.
+#[tokio::test]
+async fn another_error_of_a_corrected_box_is_disclosed() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let row = |amount: &str, vat: &str| {
+        json!({ "adjustments": {}, "corrections": [
+            { "period": "2026-01-01", "box": "1b", "amount": amount, "vat": vat, "note": "Invoice left out" }] })
+    };
+    b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(row("20000", "1000"))).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    let code_ = "correction_needs_voluntary_disclosure";
+    let r = b.ok("PUT", &q3, Some(row("180000", "9000"))).await;
+    assert!(has_check(&r, code_).is_none(), "10,000 together: {}", r["checks"]);
+    let r = b.ok("PUT", &q3, Some(row("190000", "9500"))).await;
+    assert!(has_check(&r, code_).is_some(), "10,500 together: {}", r["checks"]);
+    b.ok("PUT", &q3, Some(json!({ "adjustments": {}, "corrections": [] }))).await;
+
+    let body = json!({ "rows": [{ "box": "1b", "amount": "240000", "vat": "12000", "note": "Second invoice" }],
+                       "reason": "Another invoice was left out", "aware_on": "2026-08-03" });
+    let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+    let vat = |f: &Value| {
+        f["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap()["vat"].as_str().unwrap().to_string()
+    };
+    let figures = |vd: &Value| (vat(&vd["before"]), vat(&vd["after"]), vd["difference"].as_str().unwrap().to_string());
+    let want = ("51000.00".to_string(), "63000.00".to_string(), "12000.00".to_string());
+    assert_eq!(figures(&vd), want, "{vd}");
+    assert_eq!(vd["route"], "required");
+    assert_eq!(vd["before"]["corrected_in_returns"], "1000.00");
+    let held = &vd["before"]["corrections_in_returns"][0];
+    assert_eq!((&held["return_end"], &held["vat"]), (&json!("2026-06-30"), &json!("1000.00")));
+    let path = format!("{base}/disclosures/{}", id(&vd));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = json!({ "reference": "VD-1", "submitted_on": "2026-08-20" });
+    b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+    assert_eq!(figures(&b.ok("GET", &path, None).await), want, "as submitted");
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    let owed = account["obligations"].as_array().unwrap().iter().find(|o| o["disclosure_id"] == vd["id"]).unwrap();
+    assert_eq!(owed["assessed"], "12000.00", "the 1,000 was paid with Q2");
+    // The disclosure restated the return with both: an error found later is measured on its own.
+    let r = b.ok("PUT", &q3, Some(row("190000", "9500"))).await;
+    assert!(has_check(&r, code_).is_none(), "{}", r["checks"]);
+    let back = json!({ "reason": "Marked by mistake" });
+    let (status, err) = code(b.call("POST", &format!("{base}/filings/vat/2026-04-01/take-back"), Some(back)).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("return_disclosed")));
+}
+
+/// Registered in September with effect from 1 August: two invoices of August were issued out of scope. The first return
+/// asks what each was; the sale of 105,000 was taxable with its price holding the VAT (Executive Regulation Art. 7(4),
+/// (7)): 100,000 and 5,000 in August's return, the customer owing what it owed. The other was made abroad.
+#[tokio::test]
+async fn sales_made_before_a_backdated_registration_are_declared() {
+    let Some((_, mut b, base, _)) = setup(false).await else { return };
+    let buyer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                        "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let mut sold = Vec::new();
+    for (date, price) in [("2026-07-31", "50"), ("2026-08-10", "105000"), ("2026-08-20", "1000")] {
+        let body = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": date, "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+            "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "O" }] });
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        sold.push(draft);
+    }
+    let charge = |n: usize| format!("{base}/invoices/{}/charge-vat", sold[n]);
+    let included = json!({ "price": "included" });
+    let refused_ = code(b.call("POST", &charge(1), Some(included.clone())).await);
+    assert_eq!(refused_, (StatusCode::CONFLICT, Some("nothing_to_charge".into())), "not registered yet");
+    let mut profile = b.ok("GET", &base, None).await["profile"].clone();
+    (profile["vat_registered"], profile["trn"]) = (json!(true), json!("100123456700003"));
+    b.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-08-01",
+                           "vat_first_period_end": "2026-10-31", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+
+    let ret = format!("{base}/filings/vat/2026-08-01");
+    let open =
+        |r: &Value| has_check(r, "sales_before_registration").map(|c| (c["severity"].clone(), c["refs"].clone()));
+    let r = b.ok("GET", &ret, None).await;
+    assert_eq!(open(&r), Some((json!("error"), json!([sold[1], sold[2]]))), "{}", r["checks"]);
+    assert_eq!(vat_box(&r, "1b"), ("0.00".into(), "0.00".into()));
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{ret}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (status, err) = code(b.call("POST", &format!("{ret}/approve"), None).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("unregistered_sales")));
+    let answer = |n: usize| json!({ "adjustments": {}, "out_of_scope_sales": [sold[n]] });
+    let bad = refused(b.call("PUT", &ret, Some(answer(0))).await, "out_of_scope_sales");
+    assert_eq!(bad.1.as_deref(), Some("invalid"), "July is before the registration");
+    let r = b.ok("PUT", &ret, Some(answer(2))).await;
+    assert_eq!(open(&r), Some((json!("error"), json!([sold[1]]))));
+
+    assert_eq!(refused(b.call("POST", &charge(1), Some(json!({}))).await, "price").1.as_deref(), Some("required"));
+    // The books of August may be closed: nothing posts there.
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-08-31" }))).await;
+    let done = b.ok("POST", &charge(1), Some(included.clone())).await;
+    assert_eq!(done["credit_note"]["totals"]["tax_inclusive"], "105000.00", "{done}");
+    let t = &done["invoice"]["totals"];
+    assert_eq!(
+        (&t["tax_exclusive"], &t["tax_total"], &t["due"]),
+        (&json!("100000.00"), &json!("5000.00"), &json!("105000.00"))
+    );
+    let r = b.ok("GET", &ret, None).await;
+    assert_eq!(open(&r), None, "{}", r["checks"]);
+    assert_eq!(vat_box(&r, "1b"), ("100000.00".into(), "5000.00".into()));
+    assert_eq!(r["vat_accounts"]["ok"], true, "{}", r["vat_accounts"]);
+    // Once: 50 + 1,000 + 100,000 sold, 5,000 of VAT, 106,050 owed.
+    let today = fiscenvo::filings::today().to_string();
+    let mut held = Vec::new();
+    for account in ["4000", "2100", "1100"] {
+        held.push(balance(&mut b, &base, &today, account).await);
+    }
+    assert_eq!(held, ["-101050.00", "-5000.00", "106050.00"]);
+    // August keeps the sale it had until the credit note of today.
+    assert_eq!(balance(&mut b, &base, "2026-08-31", "4000").await, "-106050.00");
+    let again = code(b.call("POST", &charge(1), Some(included)).await);
+    assert_eq!(again, (StatusCode::CONFLICT, Some("charge_by_hand".into())));
+    b.ok("POST", &format!("{ret}/approve"), None).await;
 }

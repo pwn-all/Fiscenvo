@@ -44,8 +44,8 @@
 	let ai = $state<AiBankSuggestion | null>(null);
 	let target = $state('');
 	let note = $state('');
-	// Income accounts (4xxx) carry a VAT treatment: exempt (box 5) unless chosen otherwise (docs/TAX-FILING.md).
-	let incomeVat = $state('exempt');
+	// Income accounts (4xxx) carry a VAT treatment: out of scope unless chosen otherwise (docs/TAX-FILING.md).
+	let incomeVat = $state('out_of_scope');
 	const income = $derived(/^4/.test(target));
 	let alsoRule = $state(false);
 	let ruleText = $state('');
@@ -148,8 +148,8 @@
 	function startSplit() {
 		split = true;
 		rows = [
-			{ account: target, amount: '', vat: 'exempt' },
-			{ account: '', amount: '', vat: 'exempt' }
+			{ account: target, amount: '', vat: 'out_of_scope' },
+			{ account: '', amount: '', vat: 'out_of_scope' }
 		];
 	}
 
@@ -405,7 +405,7 @@
 								id="br-income-vat"
 								label={t('bank.income_vat')}
 								bind:value={incomeVat}
-								options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
+								options={(['out_of_scope', 'exempt', 'zero'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
 								hint={t('bank.income_vat_hint')}
 							/>
 						{/if}
@@ -416,14 +416,14 @@
 								<Field id="br-split-{i}" label={t('bank.account')} bind:value={r.account} options={[{ value: '', label: t('common.select') }, ...options]} />
 								<Field id="br-split-amt-{i}" label={t('tr.amount')} bind:value={r.amount} inputmode="decimal" dir="ltr" />
 								{#if isIncome(r.account)}
-									<Field id="br-split-vat-{i}" label={t('bank.income_vat')} bind:value={r.vat} options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} />
+									<Field id="br-split-vat-{i}" label={t('bank.income_vat')} bind:value={r.vat} options={(['out_of_scope', 'exempt', 'zero'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} />
 								{/if}
 								{#if rows.length > 2}<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => rows.splice(i, 1)}><Icon name="trash" size={16} /></button>{/if}
 							</div>
 							{#if isPl(r.account)}<div class="dims"><DimsPicker {cid} id="br-split-dims-{i}" bind:value={r.dims} required="bank" error={dimErrs[`lines.${i}.dims`]} /></div>{/if}
 						{/each}
 						<div class="row between">
-							<button type="button" class="btn sm ghost" disabled={rows.length >= 20} onclick={() => rows.push({ account: '', amount: '', vat: 'exempt' })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
+							<button type="button" class="btn sm ghost" disabled={rows.length >= 20} onclick={() => rows.push({ account: '', amount: '', vat: 'out_of_scope' })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
 							<span class="small" class:err={splitTotal !== lineTotal}>{t('tr.split_total', { total: money(splitTotal, account.currency), line: money(lineTotal, account.currency) })}</span>
 						</div>
 					{/if}

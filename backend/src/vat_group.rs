@@ -202,6 +202,21 @@ impl Membership {
         }
     }
 
+    /// Whose return of VAT period `p` the company files: its own (`Some(None)`), its VAT group's as the representative (the
+    /// first day of its run of days in it), or none (`None`: its representative's return reports all of them). The group is
+    /// a taxable person of its own (Decree-Law Art. 14(4)): an error of its returns is corrected in its returns or by a
+    /// disclosure of them, never in the company's own, and the other way round.
+    pub(crate) fn filer(&self, p: &filings::Period) -> Option<Option<Date>> {
+        let run = self.days.iter().find(|(a, b)| *a <= p.end && p.start <= *b);
+        match run {
+            Some((a, _)) if !self.theirs(p.start.max(*a)) => Some(Some(*a)),
+            _ => match self.own(p, &filings::Holidays::default()) {
+                Ok(None) => None,
+                _ => Some(None),
+            },
+        }
+    }
+
     /// The tax years its days in a group end (Executive Regulation Art. 55(4)(b)-(c)): the day before each run and its
     /// last day.
     pub fn year_ends(&self) -> Vec<recovery::YearEnd> {
@@ -810,6 +825,16 @@ mod tests {
             assert!(m.days[0].0 == date!(2026 - 04 - 01) && !m.theirs(date!(2026 - 05 - 01)));
             assert_eq!(ends(&m)[0], cut("2026-03-31", "tax_group_joined"));
         }
+        // Whose return each files: East its own up to March and from the period it left within, none in between; the
+        // representative its own until March, then the group's.
+        let q = |start, end| filings::Period { start, end, due: end };
+        let (q1, q2) =
+            (q(date!(2026 - 01 - 01), date!(2026 - 03 - 31)), q(date!(2026 - 04 - 01), date!(2026 - 06 - 30)));
+        let theirs = Membership::of(&filed, Some(&leaving), east);
+        assert_eq!([q1, q2, q3].map(|p| theirs.filer(&p)), [Some(None), None, Some(None)]);
+        let ours = Membership::of(&[], Some(&leaving), rep);
+        let run = Some(Some(q2.start));
+        assert_eq!([q1, q2, q3].map(|p| ours.filer(&p)), [Some(None), run, run]);
         // The representative's audit files of the period split where a member joined or left within it.
         assert_eq!(faf_ranges(&leaving, &q3), [(q3.start, date!(2026 - 08 - 15)), (date!(2026 - 08 - 16), q3.end)]);
     }

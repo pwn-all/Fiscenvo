@@ -256,7 +256,7 @@ or permit and check any catalogue suggestions before saving.
 | 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`); a figure entered while the setting was on stays on its return. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
-| 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
+| 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (interest on loans the company gives). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. The suggestion updates as you edit box 6, even before saving. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
 | 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable; one that recovers any VAT is in the amount column at its full net value, box 10 too), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column, the only input one: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point, reverse-charge and import bills included ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
@@ -321,6 +321,26 @@ follow here in September. Box 1b of July to September: 102,000.00 and 5,100.00.
 An **Excise** return is a calendar month of the movements recorded here: with a cut-over within the month, the check
 `excise_cut_over_in_period` (warning) asks to record the movements before it with their own dates. Corporate Tax reads the
 books, whose opening journal holds the income and expenses of the year up to the cut-over.
+
+### Sales before a backdated registration
+
+A registration often takes effect on a day before it is granted (Executive Regulation Art. 7(4): the first day of the
+month after the threshold was passed), and tax is due on the taxable supplies made since then (Art. 7(7)). Sales billed
+meanwhile carry no VAT (`O`). The return lists each one supplied since the registration took effect
+(`sales_before_registration`) and asks what it was; it cannot be approved while one is open:
+
+- **Taxable at 5%**, with the price including the VAT (105,000 is 100,000 and 5,000) or the VAT on top of it (105,000 and
+  5,250), **zero-rated**, or **exempt** with its reason: `POST /invoices/:id/charge-vat` takes the sale back with a credit
+  note and bills it again with a debit note, both issued today. The tax counts in the return of the original date of
+  supply (`retaxed_on`); the revenue moves on the day of the two notes, so days already closed in the books keep
+  theirs. Once that return is filed (`409 period_locked`), a later return or a disclosure corrects it.
+- **Outside the scope**: recorded in the return (`out_of_scope_sales`), nothing is issued. An invoice line marked
+  *Supply made outside the UAE that would be taxable here* needs no answer.
+- A sale a credit note took back in full needs none either. One billing an advance, retention or an asset is credited and
+  billed again by hand, with its date of supply (`409 charge_by_hand`).
+
+Income booked from bank lines in those days is not listed: check its treatment. Test
+`sales_made_before_a_backdated_registration_are_declared`.
 
 ### Credit and debit notes: their own period
 
@@ -563,8 +583,11 @@ with box 1 as a whole.
 | `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
 | `bank_income` | Income booked straight from bank lines is in box 4 or 5: check its treatment (information). |
+| `bank_income_treatment_unchosen` | Bank lines in box 5 because nobody chose a treatment (booked while exempt was the default, or by a rule saved then). Interest a bank pays on a deposit or account is outside the scope; undo the line and book it with its treatment, exempt included, or save the rule again ([Income outside invoices](#income-outside-invoices); warning; the references are the lines). |
 | `bank_income_zero_rated` | Zero-rated income on bank lines dated from the company's e-invoicing go-live with no recorded reason for having no e-invoice (a consumer, an excluded transaction): lines categorised before that was refused (`422 vat: needs_einvoice`). Each needs an e-invoice (MD 243/2025 Art. 3, 6(1); [Income outside invoices](#income-outside-invoices); warning). |
-| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise or lower its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
+| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise or lower its payable tax by more than AED 10,000, what filed returns raised it by already counted with an increase: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
+| `correction_other_taxable_person` | Corrections of a return another taxable person filed: a VAT group's in a company's own return, or the other way round (error: approval is refused; the references are the periods). |
+| `sales_before_registration` | Sales billed out of scope because the company was not registered then, supplied since its registration took effect ([Sales before a backdated registration](#sales-before-a-backdated-registration)): an error until each is answered (approval is refused, `409 unregistered_sales`), a warning on a return approved or filed already; `detail`: `[{id, number, date, customer, currency, amount}]`. |
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
@@ -578,16 +601,16 @@ with box 1 as a whole.
 ### Income outside invoices
 
 Income can be booked straight from a bank line to an income account (4100 Other income, or any income
-account): deposit interest, a dividend, an insurance payout. Such a line carries a VAT treatment (`vat` on
+account): deposit interest, a dividend, an insurance payout, interest on a loan given. Such a line carries a VAT treatment (`vat` on
 `POST /bank/transactions/:id/categorise`, also offered in the app when the account is an income account):
 
 | Treatment | Box | FAF code | Use for |
 | --------- | --- | -------- | ------- |
-| `exempt` (default) | 5, amount | `EX` | Interest on deposits and other margin-free financial services, exempt under Executive Regulation Art. 42 |
+| `out_of_scope` (default) | none | `OS` | Interest a bank pays on a deposit or account and dividends (FTA public clarification VATP010: no consideration for a supply), insurance payouts, grants |
+| `exempt` | 5, amount | `EX` | Interest on loans the company gives and other margin-free financial services, exempt under Executive Regulation Art. 42 |
 | `zero` | 4, amount | `ZR` | A zero-rated supply paid without an invoice |
-| `out_of_scope` | none | `OS` | Dividends, insurance payouts, grants: not a supply |
 
-The amount is the line's AED posting, money out negative (a reversed interest credit reduces box 5). A
+The amount is the line's AED posting, money out negative (reversed interest on a loan given reduces box 5). A
 standard-rated supply generally needs a tax invoice (Decree-Law Art. 65): issue the invoice and match the line to it, so it
 is not offered here. A zero-rated supply needs one too: from the company's e-invoicing go-live, zero-rated income
 on a line is refused unless the line records why there is no e-invoice (a consumer, an excluded transaction), and
@@ -595,8 +618,9 @@ on a line is refused unless the line records why there is no e-invoice (a consum
 the return lists such lines that record no reason, booked before this guard (`bank_income_zero_rated`, warning). A line split across several income accounts
 reports each part with its own treatment. The lines are in the FTA Audit File's supply listing (customer = the counterparty,
 invoice number = the bank reference) and, from tax years using the supplies-based partial exemption percentage,
-in that percentage. Lines categorised before this treatment existed count as exempt; a return approved before
-keeps its approved figures.
+in that percentage. Lines booked without a choice while exempt was the default stay exempt, and
+so do the lines a rule saved then books: the return lists them once (`bank_income_treatment_unchosen`), as they lower the
+supplies-based recovery percentage. A return approved before keeps its approved figures.
 
 **Vending machines.** FTA Directive 8/2026 (19 November) waives the tax invoice requirement if the
 seller keeps sufficient records. Keep the description, total consideration, tax and supply date.
@@ -681,17 +705,25 @@ Payable Tax determined by an FTA Tax Assessment for that return (Tax Procedures 
 by Federal Decree-Law 15/2026). Check the assessment review route below.
 
 A correction of AED 10,000.00 exactly stays in the return, more or less tax alike; AED 10,000.01 goes to a voluntary
-disclosure. The limit is the error found (Art. 10(1): "the amount"; the guide: "the tax value of the error you have
-discovered"), added up over the rows of one return: an error of the same period found later is a new one, tested on its
-own in the return of the period it is found in. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
+disclosure. "The amount" of Art. 10(1) is what the return's payable tax is less than it should have been, so the errors
+of one return that raise it add up: the rows of this return and what returns filed since corrected already. After
+AED 1,000 in a filed return, another AED 9,000 goes in a return and AED 9,000.01 in a disclosure (test
+`another_error_of_a_corrected_box_is_disclosed`). A lowering is measured on its own, and what a submitted disclosure
+holds no longer counts: it restated the return. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
 another day, which would split one return's corrections under the limit and slip past its disclosures); rows saved
 before 14 December 2026 are added up by the return their day falls in. Boxes 2 and 6 are prefilled on EmaraTax and
 cannot take corrections here (`422 corrections.N.box: invalid`): import adjustments go in box 7 (`box7`), or in a
 voluntary disclosure above AED 10,000. A box 4 or 5
 correction that comes with a tax difference (a standard-rated sale reported as zero-rated) is an ordinary correction.
-Returns approved before 14 December 2026 keep their approval. A box a submitted [voluntary
-disclosure](#voluntary-disclosures) corrected cannot be corrected again in a later return (`422
-corrections.N.box: already_disclosed`).
+Returns approved before 14 December 2026 keep their approval. A correction a submitted [voluntary
+disclosure](#voluntary-disclosures) made (the same box, amount and VAT) is refused in a later return (`422
+corrections.N.box: already_disclosed`); another error of that box is not.
+
+A VAT group is a taxable person of its own (Decree-Law Art. 14(4)): an error of its returns goes in a return of the group
+or a disclosure of the group's return, never in a company's own return, the former representative's included; an error of
+a company's own return goes in its own returns or a disclosure, never in the group's (`422 corrections.N.period:
+other_taxable_person`; saved before, `correction_other_taxable_person` stops the approval). With no return of the same
+taxable person left, a disclosure is the route whatever the amount (Art. 10(1)(b)(2)).
 
 ### Bad debt relief
 
@@ -761,6 +793,14 @@ to resell or to use in production is reverse charged: the supplier "shall not re
 as information (`reverse_charge_sales`, check `domestic_reverse_charge_sales`) and the FTA Audit File lists it as `RC`
 with no VAT. This is point D3 of the FTA pack ([fta/requirements.md](fta/requirements.md#detailed-points)).
 
+Each applies to supplies from its first day, by the date of supply (a debit note's supply is its invoice's): gold and
+diamonds from 1 June 2018 (Cabinet Decision 25/2018), the other precious metals and stones from 26 February 2025 (Cabinet
+Decision 127/2024; the goods code is the same, so an earlier supply of them is for you to charge at 5%), electronic
+devices from 30 October 2023 (Cabinet Decision 91/2023; VATP034), metal scrap from 14 January 2026, oil, gas and
+hydrocarbons since VAT began. An `AE` line supplied earlier is refused whatever the evidence and the setting below (`422
+lines.N.tax_category: rc_not_in_force`); one issued before this check is flagged in its return
+(`domestic_reverse_charge_conditions`).
+
 It applies only when, **before the date of supply**, the buyer gave its written declarations that it is registered and
 buys for those purposes, and the supplier verified the registration with the FTA's TRN verification tool (Art. 2(3));
 otherwise the supply is standard rated and reported in box 1 (Art. 2(4); VATP047). The customer records:
@@ -797,9 +837,17 @@ documents are files linked to the invoice. It changes no figure, so it is record
 and kept in the record's history. Its deadline is the date of supply plus 90 days (supplied on 10 January 2027: by 10
 April), or the extension. Evidence counts when it is complete and the goods left by the deadline: goods that left later
 are taxed all the same (30(9)). The bell reminds from day 60 (and more urgently from day 80) while evidence is missing;
-the return flags exports past their deadline (`export_evidence_missing`) until such evidence is recorded or a debit note
-charges the VAT (*Charge 5%* on the invoice drafts one). The standard-rated goods on issued debit notes
-must cover each exported product's quantity and full value by the check date. For goods entered by hand,
+the return flags exports past their deadline (`export_evidence_missing`) until such evidence is recorded or the VAT is charged.
+
+**Charge 5%** on the invoice (`POST /invoices/:id/charge-vat`) does it in one step: a credit note takes the zero-rated
+goods back (box 4) and a debit note bills them at the same price with 5% (box 1), both issued today and linked to the
+invoice. The turnover counts once and the customer owes the VAT more; what it paid already is applied to the debit
+note, which is left as a draft if it cannot be issued (a customer on credit hold). Services on the invoice stay as they were. A sale corrected already, or one
+billing an advance, retention or an asset, is corrected by hand (`409 charge_by_hand`). Example (test
+`charging_an_overdue_export_adds_the_vat_only`): 10,000 exported and never evidenced: box 4 −10,000, box 1 10,000 and
+500; the customer owes 10,500, or 500 where it had paid.
+
+The standard-rated goods on issued debit notes must cover each exported product's quantity and full value by the check date. For goods entered by hand,
 match the description, HS code and unit. Delivery services and other products do not clear the warning.
 The same evidence decides the **excise** deduction of exported
 excise goods ([EXCISE.md](EXCISE.md)). The export's customs declaration, Incoterms rule and the goods' origin can also be
@@ -863,7 +911,7 @@ the goods, the consideration and the seller's signature) is printed from the pur
 
 A retailer in the Tax Refunds for Tourists Scheme (the setting above) records the tourist's **tax-free tag** on the
 sale (`tax_free_tag`, on invoices and at the point of sale). A tagged sale needs at least AED 250 of standard-rated
-goods excluding VAT (Cabinet Decision 41/2018; FTA): `422 tax_free_tag: below_minimum`; a catalogue item marked
+goods excluding VAT, after the document's discounts and charges (Cabinet Decision 41/2018; FTA): `422 tax_free_tag: below_minimum`; a catalogue item marked
 *outside the scheme* (`tourist_refund_excluded`, a motor vehicle for example) does not count; a company not in the scheme
 cannot tag (`not_in_scheme`). Box 2 takes the refunds as EmaraTax shows them (above); the register `tax_free` lists the
 tagged sales and their VAT to reconcile with the operator's statement. The refunds the operator is reimbursed are a
@@ -908,7 +956,8 @@ sees no change: every purchase stays "taxable".
   supplies of capital assets (invoice lines selling a fixed asset, and disposal proceeds recorded in the fixed asset
   register alone) and reverse-charge receipts, rounded the same way. Register-only proceeds appear in the excluded
   value without reducing other supplies. Out-of-scope sales count
-  for nothing, except a line marked *Supply made outside the UAE that would be taxable here* (`would_be_taxable`,
+  for nothing, except a line marked *Supply made outside the UAE that would be taxable here* (`would_be_taxable`, at its
+  value after the document's discounts and charges of its category;
   Decree-Law Art. 54(1)(b): input tax on such supplies is recoverable), which counts as a taxable supply; tax years on
   the input-tax method never read it. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
   are standard-rated supplies (Decree-Law Art. 43) at their box 1 value, the price less the VAT on the margin
@@ -924,6 +973,10 @@ the amount column and 25,000 in the VAT column; box 9 asks for "the total net va
 which you're seeking to recover VAT"). Returns approved or filed before this rule keep the amounts they were approved with, and that difference alone is
 no change since approval. A purchase marked "Both" that
 carries no input tax (zero-rated, out of scope, margin goods) has nothing to apportion and adds nothing.
+
+**Approvals over time.** Each approval holds for its own days. A new one with a later first day keeps the one before it
+until the day before (`earlier_special`, also shown in the settings), so the returns filed under it stay as they are and
+a renewal is not refused for them. One from the same day or an earlier one replaces it, which a filed period refuses.
 
 **The tax year (Art. 55(1)-(5)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
 March end the tax year then (the stagger); monthly periods make up the calendar year. A tax year is whole VAT periods
@@ -1330,7 +1383,7 @@ excise only; VAT on the same goods is recorded here, and the two taxes stay sepa
 
 | Method | Path | Who | Body / result |
 | ------ | ---- | --- | ------------- |
-| GET | `/api/companies/:cid/tax-settings/recovery` | members with Tax access | `{ exempt_supplies, special: null \| { kind: "specified" \| "alternative", reference, percent, from, until }, year_ends: [{ date, reason: "deregistration" \| "tax_group_joined" \| "tax_group_left" \| "business_transfer" \| "fta" }], actual_use: [{ year_end, method: "outputs" \| "transaction_count" \| "floorspace" \| "sectoral", percent? }] }` |
+| GET | `/api/companies/:cid/tax-settings/recovery` | members with Tax access | `{ exempt_supplies, special: null \| { kind: "specified" \| "alternative", reference, percent, from, until }, earlier_special?: [the same, each with its `until`], year_ends: [{ date, reason: "deregistration" \| "tax_group_joined" \| "tax_group_left" \| "business_transfer" \| "fta" }], actual_use: [{ year_end, method: "outputs" \| "transaction_count" \| "floorspace" \| "sectoral", percent? }] }` |
 | PUT | `/api/companies/:cid/tax-settings/recovery` | admin (API tokens: `full`) | the same; `422` field errors (`special.percent` a whole number 0-100, `special.from` the 1st of a month, `year_ends.N.date: not_period_end \| duplicate`, `actual_use.N.year_end: not_year_end \| duplicate`, `actual_use.N.percent` a whole number 0-100, required unless `outputs`; `year_ends` / `actual_use: too_many` above 50; `special.from`, `year_ends` or `actual_use: period_locked` when the change would alter a filed VAT period or closed books); `409 not_configured` for year ends or actual use without a VAT calendar; the change is kept in the tax settings history and audited as `tax.recovery_updated` |
 
 ## Review workflow
@@ -1533,7 +1586,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
   error was found; for Corporate Tax, a Tax Group's return covers the period the error was found in and no return of the
-  company's own for a period before is still to be filed and not due), when it is *required* too (test
+  company's own for a period before is still to be filed and not due; for VAT also when the company is in a VAT group and
+  has no return of its own left), when it is *required* too (test
   `a_grouped_companys_small_error_needs_a_disclosure`).
 - **Tax Assessment.** For VAT, Excise and Corporate Tax including groups, a reduction submitted from
   10 November 2026 requires confirmation of any FTA Tax Assessment for that return and its Payable Tax.
@@ -1588,15 +1642,17 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   input tax; none when the books already hold the right figures, as after filing approved figures that differed from
   the books) with 2100, 2150 or 2600 (a Corporate Tax difference is added back for Corporate Tax on any expense account), and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
-- **Before submission.** If a later return, even a draft, already corrects this period and box, submission stops with
-  `409 already_corrected`. Remove the conflicting draft correction first. For Corporate Tax this holds for any error of
+- **Before submission.** If a later return not filed yet corrects this period and box, submission stops with
+  `409 already_corrected`. Remove the draft correction first. For Corporate Tax this holds for any error of
   this period in a return not filed yet. The errors filed returns corrected stay there: the disclosure starts from the
-  period with them (`filings::ct_with_errors`), counts them for the AED 10,000 limit (`before.corrected_in_returns`)
-  and hands on the losses those returns were already taxed on.
+  period with them (`filings::ct_with_errors`, `disclosures::with_returns`), lists them for VAT and Excise
+  (`before.corrections_in_returns`), counts them for the AED 10,000 limit (`before.corrected_in_returns`)
+  and, for Corporate Tax, hands on the losses those returns were already taxed on. Such a return cannot have its filed
+  mark taken back (`409 return_disclosed`).
   Successive disclosures of one return are submitted in order: each starts from the one submitted before it, so none
   may be dated before it (on the same day, the one recorded first goes first, so one recorded earlier cannot follow it
   that day): `409 disclosure_order`.
-- **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
+- **Afterwards.** A later return cannot make the same correction again (another error of the box it can), and the FTA Audit File lists a
   VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
   releases and deductions with the supplies, as corrections of earlier months).
 - **Export.** The previously declared and corrected figures, the reason, the dates and the penalty, as sealed JSON, CSV,
@@ -1657,6 +1713,12 @@ Qualifying turnover includes document charges and deducts allowances in AED (VAT
 and 39). If only part of a category counts, the adjustment follows that share by net value. Charges collected
 for someone else are excluded.
 
+A VAT group is one taxable person (Decree-Law Art. 14(4); Executive Regulation Art. 12): its representative's card and
+notices count every member's supplies to outsiders and purchases from them in its days in the group, supplies between
+members left out (test `registration_thresholds_count_the_whole_vat_group`). A member gets no conclusion of its own
+(`registration.group: "member"`), nor the representative while a member's books cannot be read (`"unread"`: an owner of
+every member, or each member's grant, reads them).
+
 The Tax page compares the last 12 complete months with the VAT thresholds (Decree-Law 8/2017 Art. 13, 17, 19-22;
 Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table 1 items 3-4):
 
@@ -1672,7 +1734,8 @@ Sales (including drafts) and concerned imports count from the day first recorded
 bank income counts from categorisation. Goods under suspension count on release.
 The clock keeps running after the supply date. **Company settings → Tax** lets you record earlier grounds,
 such as a signed contract. Keep that date if a draft is later changed or removed. The earliest trigger sets
-the 30-day deadline (Executive Regulation Art. 7(2),(5)).
+the 30-day deadline (Executive Regulation Art. 7(2),(5)). A deadline that falls on a weekend or an official holiday moves
+to the next business day (Tax Procedures Law Art. 49).
 
 Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
 notes netted, capital assets sold left out: Art. 20), zero-rated bank income net of refunds, and the services and goods received from abroad (reverse charge

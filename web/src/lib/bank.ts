@@ -74,8 +74,8 @@ export type BankTx = {
 	account?: string | null;
 	by?: 'auto' | 'rule' | null;
 	note?: string | null;
-	/** VAT treatment of income on an income account (exempt when absent). */
-	vat?: 'zero' | 'out_of_scope' | null;
+	/** VAT treatment of income on an income account (absent: exempt because nobody chose, on lines booked before). */
+	vat?: 'zero' | 'out_of_scope' | 'exempt' | null;
 	/** Several accounts the line is split across (`account` is then empty). */
 	splits?: BankSplit[];
 	/** What a match wrote off, signed as it moved the bank. */

@@ -42,3 +42,11 @@ export function quarterStart(ymd: string): string {
 	const month = Math.floor((Number(ymd.slice(5, 7)) - 1) / 3) * 3 + 1;
 	return `${ymd.slice(0, 4)}-${String(month).padStart(2, '0')}-01`;
 }
+
+/** The date of supply of a draft dated today after its own day: that day, which its VAT period follows; none for a
+ * continuous supply (transaction flag 5), taxed on its invoice's day (VAT Decree-Law Art. 26(1)), but for a summary
+ * invoice (flag 4), which must state one. */
+export function redatedSupply(inv: { issue_date: string; supply_date?: string | null; transaction_flags: string }, today: string): string | undefined {
+	if (inv.transaction_flags[4] === '1') return inv.transaction_flags[3] === '1' ? today : undefined;
+	return inv.supply_date || (inv.issue_date < today ? inv.issue_date : undefined);
+}

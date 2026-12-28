@@ -134,7 +134,9 @@ A check is valid for 12 months: one of 1 October 2026 covers purchases up to 30 
 after a purchase, before its input tax is deducted, covers it too ("before deduction", Art. 2). The supplier's list
 shows *Checked* (amber in its last 30 days), *Bank confirmation needed* (a standard check of a supplier above AED
 375,000), *Check expired* or *Check needed* (when its supplies call for checks of every purchase). Attach the evidence to the check (its card, Files; link kind `supplier_check`). A correction keeps
-the earlier answers in the check's history; checks are never deleted and outlive a deleted profile (with the name and
+the earlier answers in the check's history. A check belongs to the legal supplier it was made of (its name and TRN then):
+when a profile's TRN is changed, the bills of the old TRN keep its checks and the new one needs a check of its own. A name
+changed under the same TRN, or a TRN added to a profile that had none, needs no new check. Checks are never deleted and outlive a deleted profile (with the name and
 TRN as checked), still covering the purchases linked to it.
 
 Owners and admins with Purchases access see a bell notice when the check a supplier's cover ends with (the one its

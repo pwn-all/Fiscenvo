@@ -3477,3 +3477,12 @@ test('Only hourly work bills its hours', () => {
 test('A line of a purchase order shows what its total counts', () => {
 	assert.equal(fmtCents(lineNet({ quantity: '1', unit_price: '1.005' })), '1.01', 'half a fils up, as the server');
 });
+
+test('an e-invoice dated today keeps its date of supply, but for a continuous supply', () => {
+	const inv = (transaction_flags: string, supply_date?: string) => ({ issue_date: '2027-09-30', supply_date, transaction_flags });
+	assert.equal(calendar.redatedSupply(inv('00000000'), '2027-10-01'), '2027-09-30');
+	assert.equal(calendar.redatedSupply(inv('00000000', '2027-09-20'), '2027-10-01'), '2027-09-20');
+	assert.equal(calendar.redatedSupply(inv('00001000'), '2027-10-01'), undefined);
+	assert.equal(calendar.redatedSupply(inv('00011000', '2027-09-30'), '2027-10-01'), '2027-10-01');
+	assert.equal(calendar.redatedSupply(inv('00000000'), '2027-09-30'), undefined);
+});

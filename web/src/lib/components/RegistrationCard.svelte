@@ -11,23 +11,26 @@
 <section class="card stack">
 	<div class="row between wrap">
 		<h2>{t('regt.title')}</h2>
-		<span class="badge {r.status ? tone[r.status] : 'ok'}">{r.status ? t(`reg.st.${r.status}`, { date: date(r.apply_by ?? '') }) : t('reg.st.none')}</span>
+		<span class="badge {r.status ? tone[r.status] : 'ok'}">{r.status ? t(`reg.st.${r.status}`, { date: date(r.apply_by ?? '') }) : t(r.supplies ? 'reg.st.none' : 'reg.st.group')}</span>
 	</div>
 	<p class="small muted">{t('reg.hint')}</p>
-	<dl class="facts">
-		<dt>{t('reg.supplies', { from: date(r.from), to: date(r.to) })}</dt>
-		<dd class="num">{money(r.supplies)}</dd>
-		<dt>{t('reg.expenses')}</dt>
-		<dd class="num">{money(r.expenses)}</dd>
-		{#if !r.registered && r.since}
-			<dt>{t('reg.since')}</dt>
-			<dd>{date(r.since)}</dd>
-		{/if}
-		<dt>{t('reg.upcoming')}</dt>
-		<dd class="num">{money(r.upcoming)}</dd>
-		<dt>{t('reg.upcoming_expenses')}</dt>
-		<dd class="num">{money(r.upcoming_expenses)}</dd>
-	</dl>
+	{#if r.group}<p class="small">{t(`reg.group.${r.group}`)}</p>{/if}
+	{#if r.supplies}
+		<dl class="facts">
+			<dt>{t('reg.supplies', { from: date(r.from ?? ''), to: date(r.to ?? '') })}</dt>
+			<dd class="num">{money(r.supplies)}</dd>
+			<dt>{t('reg.expenses')}</dt>
+			<dd class="num">{money(r.expenses ?? '')}</dd>
+			{#if !r.registered && r.since}
+				<dt>{t('reg.since')}</dt>
+				<dd>{date(r.since)}</dd>
+			{/if}
+			<dt>{t('reg.upcoming')}</dt>
+			<dd class="num">{money(r.upcoming ?? '')}</dd>
+			<dt>{t('reg.upcoming_expenses')}</dt>
+			<dd class="num">{money(r.upcoming_expenses ?? '')}</dd>
+		</dl>
+	{/if}
 	{#if r.status === 'required' || r.status === 'deregistration_due'}<p class="small">{t('reg.penalty')}</p>{/if}
 </section>
 

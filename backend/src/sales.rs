@@ -3117,6 +3117,18 @@ async fn cut_off(st: &AppState, ctx: &CompanyCtx, rid: Uuid) -> AppResult<Vec<(U
     .await?)
 }
 
+/// An invoice planned for `date` and issued late, on `today`: its own day stays the date of supply (Decree-Law Art. 25).
+/// A continuous supply is taxed on the earliest of its invoice, the due date that names and a payment (Art. 26(1)): today,
+/// as what the customer paid before has a tax invoice of its own, deducted here.
+fn dated_today(i: &mut InvoiceInput, date: Date, today: Date, due: Date) {
+    if i.flag(crate::pint_ae::FLAG_CONTINUOUS) {
+        i.supply_date = i.flag(crate::pint_ae::FLAG_SUMMARY).then(|| today.to_string()); // a summary invoice states it
+    } else if i.supply_date.is_none() {
+        i.supply_date = Some(date.to_string());
+    }
+    (i.issue_date, i.due_date) = (today.to_string(), Some(due.to_string()));
+}
+
 /// Issues the draft `inv` a run made for `date`, when its schedule issues by itself.
 async fn issue_run(
     st: &AppState,
@@ -3147,18 +3159,14 @@ async fn issue_run(
         Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued())
     };
     // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
-    // issued today, its own day the date of supply (the VAT period stays the schedule's), due by the terms from today.
+    // issued today (`dated_today`), due by the terms from today.
     if let Err(AppError::Validation(f)) = &attempt
         && f.iter().any(|(field, code)| field == "issue_date" && *code == "must_be_today")
         && date < today
     {
         let due = due_day(st, ctx, data, terms, today).await;
         let mut draft = invoices::load(st, ctx, inv).await?;
-        let i = &mut draft.doc.input;
-        if i.supply_date.is_none() {
-            i.supply_date = Some(date.to_string());
-        }
-        (i.issue_date, i.due_date) = (today.to_string(), Some(due.to_string()));
+        dated_today(&mut draft.doc.input, date, today, due);
         let mut tx = ctx.begin(&st.db).await?;
         invoices::save_in(&mut tx, ctx, &mut [&mut draft]).await?;
         sqlx::query("UPDATE recurring_runs SET issuing = $3 WHERE recurring_id = $1 AND run_date = $2")
@@ -4516,6 +4524,27 @@ mod tests {
         assert_eq!(next_after(&w, Some(date!(2026 - 12 - 28)), 1), Some(date!(2027 - 01 - 04)));
         let y = schedule("yearly", "2024-02-29");
         assert_eq!(next_after(&y, Some(date!(2024 - 02 - 29)), 1), Some(date!(2025 - 02 - 28)));
+    }
+
+    /// Planned for 30 September 2027 and issued on 1 October, due on the 31st: a continuous supply is October's, an
+    /// ordinary one September's (Decree-Law Arts. 25, 26(1)).
+    #[test]
+    fn a_late_run_of_a_continuous_supply_is_taxed_on_its_invoice() {
+        use time::macros::date;
+        let taxed = |flags: &str| {
+            let mut i = InvoiceInput {
+                issue_date: "2027-09-30".into(),
+                supply_date: flags.starts_with("0001").then(|| "2027-09-30".into()),
+                transaction_flags: flags.into(),
+                ..Default::default()
+            };
+            dated_today(&mut i, date!(2027 - 09 - 30), date!(2027 - 10 - 01), date!(2027 - 10 - 31));
+            assert_eq!((i.issue_date.as_str(), i.due_date.as_deref()), ("2027-10-01", Some("2027-10-31")));
+            i.supply_date.unwrap_or(i.issue_date)
+        };
+        assert_eq!(taxed("00001000"), "2027-10-01");
+        assert_eq!(taxed("00011000"), "2027-10-01", "a summary invoice of one");
+        assert_eq!(taxed("00000000"), "2027-09-30");
     }
 
     /// A continuous supply billed by summary invoices: each run's period is within one calendar month, or the schedule

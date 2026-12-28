@@ -12,7 +12,7 @@
 	import { uaeToday } from '#lib/dates.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Account } from '#lib/ledger.ts';
-	import type { Disclosure, DisclosureRow, Filing } from '#lib/types.ts';
+	import type { Disclosure, DisclosureRow, Filing, ReturnCorrection } from '#lib/types.ts';
 	import DisclosureAssessment from '#lib/components/DisclosureAssessment.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -280,6 +280,16 @@
 					{/if}
 					{#if d.relief_lost?.length}<div class="alert warn" role="status">{t('vd.relief_lost', { periods: d.relief_lost.map((x) => date(x)).join(', ') })}</div>{/if}
 					{#if d.before.corrected_in_returns && d.status !== 'submitted'}<p class="small muted">{t('vd.in_returns', { amount: money(String(d.before.corrected_in_returns)) })}</p>{/if}
+					{#if Array.isArray(d.before.corrections_in_returns)}
+						<div class="stack tight">
+							<span class="small strong">{t('vd.corrected_before')}</span>
+							<ul class="small">
+								{#each d.before.corrections_in_returns as ReturnCorrection[] as x, i (i)}
+									<li>{t('vd.corrected_row', { end: date(x.return_end), box: x.box, amount: money(x.amount), vat: money(x.vat) })}{#if x.note}{' · '}<bdi>{x.note}</bdi>{/if}</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
 					{#if d.transfers_reduced?.length}
 						<div class="alert warn stack tight" role="status">
 							<span>{t('vd.transfers_reduced')}</span>

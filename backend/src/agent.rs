@@ -516,7 +516,7 @@ fn line_props() -> Value {
         "unit_price": { "type": "string", "description": "excluding VAT" },
         "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O", "AE", "N"], "description": "S 5% (default when VAT registered), Z zero, E exempt (needs exemption_code), O out of scope, AE domestic reverse charge (needs rc_goods_type), N margin scheme" },
         "exemption_code": { "type": "string", "enum": invoices::EXEMPTION_CODES, "description": "tax_category E: DL8.46.1 financial services, .2 residential property, .3 bare land, .4 local passenger transport" },
-        "rc_goods_type": { "type": "string", "description": "tax_category AE: the kind of goods, e.g. DL8.48.3.1 precious metals" },
+        "rc_goods_type": { "type": "string", "description": "tax_category AE: the kind of goods, DL8.48.3.1 crude or refined oil, .3.2 natural gas, .3.3 pure hydrocarbons, DL8.48.8.1 precious metals and stones, .8.2 electronic devices, .8.3 metal scrap" },
         "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services (default), both; goods need hs_code" },
         "hs_code": { "type": "string" },
         "service_code": { "type": "string", "description": "service accounting code; needed only when the company's e-invoices follow the legacy PINT AE release" },

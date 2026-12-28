@@ -344,6 +344,18 @@ async fn special_method_approved_by_the_fta() {
     b.ok("PUT", &rec, Some(special("alternative", "40", "2026-07-01"))).await;
     let q3 = &b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await["vat"]["recovery"];
     assert_eq!((q3["method"].as_str(), n(&q3["recoverable"])), (Some("alternative"), "40".into()));
+    // Renewed from October at 70%: the periods of the old approval, closed, keep it.
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-09-30" }))).await;
+    let saved = b.ok("PUT", &rec, Some(special("specified", "70", "2026-10-01"))).await;
+    assert_eq!(
+        (&saved["earlier_special"][0]["percent"], &saved["earlier_special"][0]["until"]),
+        (&json!("40"), &json!("2026-09-30"))
+    );
+    post(&mut b, &base, purchase("2026-10-12", "2000", "100", "residual", json!({}))).await;
+    for (start, recovered) in [("2026-07-01", "40"), ("2026-10-01", "70")] {
+        let r = &b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await["vat"]["recovery"];
+        assert_eq!(n(&r["recoverable"]), recovered, "{start}");
+    }
     let history = b.ok("GET", &format!("{base}/history/tax_settings/{}", base.rsplit('/').next().unwrap()), None).await;
     let fields: Vec<&str> = history
         .as_array()

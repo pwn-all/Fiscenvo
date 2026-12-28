@@ -4497,6 +4497,12 @@ async fn a_group_that_ends_washes_its_last_year_up_in_its_final_return() {
     let body = json!({ "rows": rows, "reason": "A sale left out", "aware_on": "2026-11-02" });
     let vd = b.ok("POST", &format!("{q3}/disclosures"), Some(body)).await;
     assert_eq!((vd["difference"].as_str(), vd["route"].as_str()), (Some("500.00"), Some("required")), "{vd}");
+    // Never in the representative's own return (the group was another taxable person), nor its own error in the group's.
+    for (ret, corrected) in [("2025-10-01", "2025-07-01"), ("2025-04-01", "2025-01-01")] {
+        let row = json!({ "corrections": [{ "period": corrected, "box": "1b", "amount": "10000", "vat": "500", "note": "Left out" }] });
+        let f = refused(&mut b, &format!("/api/companies/{a}/filings/vat/{ret}"), row).await;
+        assert_eq!(f["corrections.0.period"], "other_taxable_person", "{ret}");
+    }
     let export = format!("/api/companies/{a}/disclosures/{}/export?format=json", vd["id"].as_str().unwrap());
     let sealed = b.ok("GET", &export, None).await;
     assert_eq!(sealed["taxpayer"]["trn"], "100444444400003", "{}", sealed["taxpayer"]);
@@ -12150,5 +12156,42 @@ async fn a_grouped_companys_small_error_needs_a_disclosure() {
                          "aware_on": aware });
         let vd = b.ok("POST", &format!("{ct}/disclosures"), Some(vd)).await;
         assert_eq!((&vd["difference"], vd["route"].as_str()), (&json!("9000.00"), Some(route)), "{aware}");
+    }
+}
+
+/// The thresholds of a VAT group count the group (Decree-Law Art. 14(4), Executive Regulation Art. 12): 10,000 a month
+/// sold by the representative and 100,000 by a member are 1,320,000 over twelve months, supplies between them left out,
+/// so nobody is told to deregister. The member's own card refers to the group.
+#[tokio::test]
+async fn registration_thresholds_count_the_whole_vat_group() {
+    let Some((mut b, _)) = owner("vg-thresholds").await else { return };
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    vat_group(&mut b, &a, &c, "2025-04-01").await;
+    let outsider = customer(&mut b, &a, "Oasis LLC", "100999888700003").await;
+    let theirs = customer(&mut b, &c, "Oasis LLC", "100999888700003").await;
+    let sister = customer(&mut b, &a, "Falcon East LLC", "100765432100003").await;
+    let mut month = fiscenvo::filings::today().replace_day(1).unwrap();
+    for _ in 0..12 {
+        month = month.previous_day().unwrap().replace_day(1).unwrap();
+        let day = month.to_string();
+        sell(&mut b, &a, &outsider, &day, &[("S", "10000")]).await;
+        sell(&mut b, &c, &theirs, &day, &[("S", "100000")]).await;
+    }
+    sell(&mut b, &a, &sister, &month.to_string(), &[("S", "5000")]).await;
+    let of = async |b: &mut Browser, id: &str| b.ok("GET", &format!("/api/companies/{id}/filings"), None).await;
+    let whole = of(&mut b, &a).await;
+    let reg = &whole["registration"];
+    assert_eq!(
+        (&reg["supplies"], &reg["status"], &reg["group"]),
+        (&json!("1320000.00"), &Value::Null, &json!("representative"))
+    );
+    let member = of(&mut b, &c).await;
+    assert_eq!((&member["registration"]["status"], &member["registration"]["group"]), (&Value::Null, &json!("member")));
+    for r in [&whole, &member] {
+        let told = |n: &Value| {
+            n["code"].as_str().is_some_and(|c| c.starts_with("vat_registration") || c == "vat_deregistration_due")
+        };
+        assert!(!r["notices"].as_array().unwrap().iter().any(told), "{}", r["notices"]);
     }
 }

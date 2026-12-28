@@ -241,7 +241,7 @@ undoing the line takes back the payments and the difference.
 A line can be posted to several accounts at once (`POST /transactions/:id/categorise { lines: [{ account, amount, vat?,
 note? }] }`): a loan's principal and interest, a settlement's sales and fees, salary and a bank fee. The amounts
 are in the line's currency, positive, and must add up to it (`422 lines: allocations_must_equal_amount`); each income
-part has its own VAT treatment (exempt, zero-rated, out of scope) and reaches the VAT return and the FTA Audit File on
+part has its own VAT treatment (out of scope, exempt, zero-rated) and reaches the VAT return and the FTA Audit File on
 its own (`part` numbers the lines). Transfers and marketplace payouts stay whole-line (`422 lines.N.account:
 transfer`). One entry posts the total to the bank and each share to its account in AED. The last share normally
 takes the rounding. If that would reverse its sign, larger shares absorb the difference without crossing zero.
@@ -319,8 +319,8 @@ invoice anyway, Decree-Law Art. 65(1)): categorising it is refused with `422 vat
 `einvoice_reason` says why there is none: `consumer` (a sale to a consumer, MD 244/2025 Art. 5(2)) or an exclusion of
 MD 243/2025 Art. 4(1)(a)–(j) as replaced by MD 269/2026. Use the invoice editor for (g)–(i)
 so the supporting details are kept. The bank line accepts the first six (`financial_services`, `sovereign`, `airline_ticket`, `airline_ancillary`, `airway_bill`,
-`tax_group` from 1 January 2027 through 31 December 2028). The line keeps it and the audit log has `bank.zero_rated_without_einvoice`. Exempt income (deposit
-interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
+`tax_group` from 1 January 2027 through 31 December 2028). The line keeps it and the audit log has `bank.zero_rated_without_einvoice`. Exempt income
+(interest on loans the company gives, Executive Regulation Art. 42) and out-of-scope income (deposit interest) need none. **Create invoice from this line** (`POST
 /transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one
 zero-rated service line for the amount received (credit transfer when the profile has an IBAN). It uses today's
 issue date and the bank date for the payment and any earlier supply (VAT Decree-Law Art. 25). For a foreign
@@ -599,9 +599,9 @@ payment money in), and its lines are reconciled the same way:
 
 Only categorised lines (and a match's difference) post from the bank module (matched documents post themselves): money in
 debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
-money out the other way round. A line on an income account also carries its VAT treatment and lands in box 5
-(exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
-([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). A line of an account in another currency converts at the
+money out the other way round. A line on an income account also carries its VAT treatment and lands in no box
+(out of scope, the default: deposit interest, dividends), box 5 (exempt) or box 4 (zero-rated) of the VAT return
+([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). A rule keeps the treatment it was saved with. A line of an account in another currency converts at the
 Central Bank's rate of the line's date, as an invoice does (IAS 21.21; VAT Decree-Law Art. 69 for the boxes its income
 reaches), frozen when it is categorised; only when no rate was published in the week up to that date does it take the
 account's own AED rate. Lines categorised before this rule keep the rate they were posted at, and changing the
@@ -670,7 +670,7 @@ All under `/api/companies/:cid/bank`.
 | GET | `/transactions?account_id&status&q&line&limit&offset` | – | `{ total, items }`, newest first. Search text, counterparty, reference and amount before paging (zero-based offset, default limit 1,000, maximum 5,000). `line` looks up one UUID including archived accounts. `provisional: true` on a line from the bank's notification that its statement has not brought yet; `booked_on`: the bank's booking day of a line reconciled on its notified day, which a reset moves it to ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
-| POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
+| POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `out_of_scope` (default), `exempt` or `zero`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | paid expense fields in the line's currency (`409 duplicate` for a repeated supplier document, `allow_duplicate: true` after confirmation, also within `expense` on manual entries), no `pay_later` or `due_date` (`422 bank_payment_required`) | `{ transaction, expense }` |
 | GET | `/transactions/:id/candidates?q&kind` | – | open documents for [Find and match](#find-and-match) |
 | POST | `/transactions/:id/invoice/issue` | `{ customer_id, description }` | `{ invoice_id, number, transaction }` ([zero-rated income](#zero-rated-income-after-the-e-invoicing-go-live)) |

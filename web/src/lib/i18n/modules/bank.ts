@@ -192,9 +192,9 @@ export const en = {
 	'bank.account_archived': 'Bank account archived',
 	'bank.account_unarchived': 'Bank account unarchived',
 	'bank.income_vat': 'VAT treatment of this income',
-	'bank.income_vat.exempt': 'Exempt (box 5), e.g. deposit interest',
+	'bank.income_vat.exempt': 'Exempt (box 5), e.g. interest on loans you give',
 	'bank.income_vat.zero': 'Zero-rated (box 4)',
-	'bank.income_vat.out_of_scope': 'Out of scope (not in the return), e.g. dividends',
+	'bank.income_vat.out_of_scope': 'Out of scope (not in the return): interest from your bank, dividends',
 	'bank.income_vat_hint': 'A standard-rated supply needs a tax invoice: issue one and match this line to it.',
 	'v.not_a_statement': 'This is a PDF, an Excel workbook, a picture or another file, not a statement. Download the statement from your bank as CSV, MT940, CAMT.053, OFX or QIF.',
 	'bank.created_expense': 'This line created the purchase {label}, {amount}, {date}. Undo the line and take the purchase out of the books too?',
@@ -207,6 +207,7 @@ export const en = {
 	'bank.undone_delete': 'Reconciliation undone and the purchase {label} moved to the trash',
 	'bank.undone_reverse': 'Reconciliation undone and the purchase {label} reversed',
 	'bank.undone_credit': 'Reconciliation undone and the invoice {label} credited in full',
+	'chk.bank_income_treatment_unchosen': 'Bank lines counted as exempt income (box 5) because no VAT treatment was chosen. Interest your bank pays on a deposit or account is outside the scope of VAT (FTA clarification VATP010) and lowers the input VAT you recover if it stays here. Open each line, undo it and book it again with its treatment.',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -398,9 +399,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.account_archived': 'تمت أرشفة الحساب البنكي',
 	'bank.account_unarchived': 'تم إلغاء أرشفة الحساب البنكي',
 	'bank.income_vat': 'معاملة ضريبة القيمة المضافة لهذا الدخل',
-	'bank.income_vat.exempt': 'معفاة (الخانة 5)، على سبيل المثال: فوائد الودائع',
+	'bank.income_vat.exempt': 'معفاة (الخانة 5)، على سبيل المثال: فوائد القروض التي تمنحها',
 	'bank.income_vat.zero': 'خاضع لنسبة الصفر (الخانة 4)',
-	'bank.income_vat.out_of_scope': 'خارج النطاق (غير مدرجة في الإقرار)، على سبيل المثال: توزيعات الأرباح',
+	'bank.income_vat.out_of_scope': 'خارج النطاق (غير مدرجة في الإقرار): فوائد البنك، توزيعات الأرباح',
 	'bank.income_vat_hint': 'تتطلب التوريدات الخاضعة للمعدل القياسي فاتورة ضريبية: قم بإصدار فاتورة ضريبية وقم بمطابقة هذا البند معها.',
 	'v.not_a_statement': 'هذا ملف PDF أو مصنف Excel أو صورة أو ملف آخر، وليس كشف حساب. نزّل كشف الحساب من البنك بصيغة CSV أو MT940 أو CAMT.053 أو OFX أو QIF.',
 	'bank.created_expense': 'أنشأ هذا البند المشتريات {label}، {amount}، {date}. هل تريد التراجع عن البند وإخراج المشتريات من السجلات أيضًا؟',
@@ -413,4 +414,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.undone_delete': 'تم التراجع عن المطابقة ونُقلت المشتريات {label} إلى سلة المحذوفات',
 	'bank.undone_reverse': 'تم التراجع عن المطابقة وعُكس قيد المشتريات {label}',
 	'bank.undone_credit': 'تم التراجع عن المطابقة وصدر إشعار دائن بكامل الفاتورة {label}',
+	'chk.bank_income_treatment_unchosen': 'بنود بنكية احتُسبت دخلاً معفى (الخانة 5) لأنه لم تُختر لها معاملة ضريبية. الفوائد التي يدفعها البنك على وديعة أو حساب تقع خارج نطاق ضريبة القيمة المضافة (التوضيح العام VATP010)، وبقاؤها هنا يخفض ضريبة المدخلات التي تستردها. افتح كل بند، وألغِ قيده، ثم سجّله من جديد مع معاملته.',
 };
