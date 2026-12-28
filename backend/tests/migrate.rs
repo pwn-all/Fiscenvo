@@ -1543,6 +1543,17 @@ async fn a_tally_bill_falls_due_by_its_terms() {
     let changes = q3["vat"]["input_vat"]["changes"].as_array().unwrap();
     let days: Vec<_> = changes.iter().map(|c| c["date"].as_str().unwrap()).collect();
     assert_eq!(days, ["2026-08-01", "2026-08-10"], "{changes:?}");
+    // The supplier wrote P-1 off on 15 August: a cut-over of 31 August would put that before the move.
+    let p1 = list.as_array().unwrap().iter().find(|e| e["document_number"] == "P-1").unwrap();
+    let notice = json!({ "date": "2026-08-15", "amount": "1050" });
+    ceo.ok("POST", &format!("{base}/expenses/{}/bad-debt-notice", p1["id"].as_str().unwrap()), Some(notice)).await;
+    let later = json!({ "cutover": "2026-08-31", "reason": "Typed the wrong day" });
+    let (status, err) = ceo.call("POST", &format!("{base}/opening-items/cutover"), Some(later)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_documents")), "{err}");
+    assert!(err["message"].as_str().unwrap().ends_with(": P-1"), "{err}");
+    let after = ceo.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    let nine = after["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap();
+    assert_eq!(nine["adjustment"], "-100.00", "given back once: {}", after["vat"]);
 }
 
 /// Two bills brought over with each other's amounts, and an invoice of the wrong customer: deleted with a reason and
@@ -1622,6 +1633,27 @@ async fn what_was_brought_over_wrongly_is_deleted_and_imported_right() {
     let change = |to: &str| json!({ "cutover": to, "reason": "Typed the wrong day" });
     let (status, err) = ceo.call("POST", &format!("{items}/cutover"), Some(change(&day(-121)))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_documents")), "{err}");
+    // The accountant asked for a reversal of the opening journal: while it waits, the journal is not reversed here as well.
+    let mut rules = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    rules["journals"] = json!({ "enabled": true, "threshold_aed": null });
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
+    let email = format!("omar-{run}@migrate.ae");
+    let invite = json!({ "email": email, "role": "accountant" });
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(invite)).await;
+    let mut omar = Browser::new(&app);
+    omar.register("Omar", &email, PW).await;
+    omar.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let journals = format!("{base}/ledger/journals");
+    let entered = ceo.ok("GET", &journals, None).await;
+    let entered = entered.as_array().unwrap().iter().find(|j| j["memo"] == "Opening balances").unwrap()["id"].clone();
+    let reverse = format!("{journals}/{}/reverse", entered.as_str().unwrap());
+    let (status, waiting) = omar.call("POST", &reverse, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{waiting}");
+    let (status, err) = ceo.call("POST", &format!("{items}/cutover"), Some(change(&right_cut))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_reversal")), "{err}");
+    assert!(err["message"].as_str().unwrap().ends_with(": Opening balances"), "{err}");
+    let reject = format!("{journals}/{}/reject", waiting["id"].as_str().unwrap());
+    ceo.ok("POST", &reject, Some(json!({ "comment": "The day is wrong, not the journal" }))).await;
     let moved = ceo.ok("POST", &format!("{items}/cutover"), Some(change(&right_cut))).await;
     assert_eq!((moved["documents"].as_u64(), moved["journals"].as_u64()), (Some(3), Some(1)), "{moved}");
     assert_eq!(books(&mut ceo, &right_cut).await, opening);

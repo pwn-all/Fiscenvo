@@ -1768,19 +1768,27 @@ impl Stock {
             }
         }
         if ic.values().any(|(_, sale)| *sale) {
+            // Goods billed again on a copy cost what the invoice that sent them took out of stock.
+            let mut copies = HashMap::<Uuid, Vec<Uuid>>::new();
+            for (copy, sent) in invoices::dispatches(books.invoices()) {
+                copies.entry(sent).or_default().push(copy);
+            }
             let mut delivered = HashMap::<(Uuid, Uuid), Sold>::new();
             for (&id, val) in &stock.values {
                 // A seller that sold the stock before the Tax Group formed already
                 // recognised the profit. No margin is deferred in that case.
                 for a in val.history.iter().filter(|a| since.is_none_or(|d| a.date >= d)) {
-                    let sold = match a.kind {
-                        EventKind::Sale if ic.contains_key(&a.source_id) => {
-                            stock.sold.entry(a.source_id).or_default().entry(id).or_default()
+                    let (units, cost) = (-a.quantity, a.variance - a.value);
+                    match a.kind {
+                        EventKind::Sale => {
+                            let billed = copies.get(&a.source_id).into_iter().flatten().chain([&a.source_id]);
+                            for sale in billed.filter(|x| ic.contains_key(x)) {
+                                stock.sold.entry(*sale).or_default().entry(id).or_default().add(units, cost);
+                            }
                         }
-                        EventKind::Delivery => delivered.entry((a.source_id, id)).or_default(),
-                        _ => continue,
-                    };
-                    sold.add(-a.quantity, a.variance - a.value);
+                        EventKind::Delivery => delivered.entry((a.source_id, id)).or_default().add(units, cost),
+                        _ => {}
+                    }
                 }
             }
             if !delivered.is_empty() {

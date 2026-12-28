@@ -929,9 +929,7 @@ async fn change_cutover(
     if filings::books_closed_until(&mut *tx, ctx.id).await?.is_some_and(|c| c >= first) {
         return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));
     }
-    for day in [from, to] {
-        filings::ensure_ct_open(&st, &ctx, day).await?;
-    }
+    filings::ensure_ct_open(&st, &ctx, &[(from, from), (to, to)]).await?;
     ensure_nothing_before(&st, &ctx, to).await?;
 
     let mut sales = invoices::load_all(&st, &ctx).await?;
@@ -948,7 +946,9 @@ async fn change_cutover(
         }
     }
     for b in &bills {
-        if after(&b.data.date) || b.data.paid().iter().any(|p| !after(&p.date)) {
+        // A supplier's notice is of a day after the cut-over: the input tax it takes back is in the return of its own day.
+        let written_off = b.data.bad_debt_notice.as_ref().is_some_and(|n| !after(&n.date));
+        if after(&b.data.date) || written_off || b.data.paid().iter().any(|p| !after(&p.date)) {
             wrong.push(b.data.document_number.as_deref().unwrap_or(&b.data.supplier_name));
         }
     }
@@ -956,7 +956,7 @@ async fn change_cutover(
         wrong.truncate(20);
         return Err(AppError::conflict(
             "cutover_documents",
-            format!("Dated after the new cut-over, or paid on or before it: {}", wrong.join(", ")),
+            format!("Dated after the new cut-over, or paid or written off on or before it: {}", wrong.join(", ")),
         ));
     }
     let documents = sales.len() + bills.len();

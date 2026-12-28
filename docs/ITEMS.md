@@ -195,7 +195,7 @@ formula; the Inventory account always equals the valuation):
   only change the price or the tax (`B`, `C`, `E`, volume discount) move no goods and post no cost of
   sales. The answer is decided once when the document is issued and kept on it (`moves_goods`, shared
   with excise); credit notes issued before it was recorded keep restocking as they did, so past
-  periods never change. The credit note form says so when a stock item's credit note has another
+  periods never change. An invoice [credited and re-issued](E-INVOICING.md#credit-and-re-issue) with the same goods took them out once. The credit note form says so when a stock item's credit note has another
   reason. Drafts never move stock.
 - Transfers move units between locations and change neither the company's stock nor its value.
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
@@ -250,12 +250,18 @@ assemblies after it: they are worked out from the movements that remain. Opening
 - **Later sales** may then stand at less than zero until the right entry is in, and take its cost, as when a receipt is
   entered late. A batch or serial number is never short: when units the entry names were sold or moved since, taking it back
   is refused (`409 stock_lot_used`), and a replacement names the same ones.
+- **A stock count** approved since the entry was made, for a later day or the same one, has counted its units and booked the
+  difference: their quantity, place, batch and serial number stay, and so does a date on or before the count's (`409
+  stock_counted`, the message ends with the count's number), here and for goods received on an order. A replacement that changes only the price is taken.
+- **The purchase of a receipt** goes on paying a replacement that names the same purchase and unit cost and no more units: they
+  cost what that purchase charges for them, also after it was corrected.
 - **What stays visible.** The item lists it under `taken_back: (Movement & { taken_back: { at, by, reason } })[]`, the
   audit log has `stock.movement_taken_back` (ids and kind only). It is in no figure, list of movements or export.
 - **The books.** The entry leaves them. With [corrections by adjusting entries only](LEDGER.md#corrections-by-adjusting-entries)
   on when it is taken back, they keep it with its reversal, both on its day.
-- **Refused** with the reason (`409`): `period_locked` (dated in or before a closed VAT or excise period or closed books:
-  adjust the stock today), `ct_return_approved`, `stock_landed` (cancel the landed cost first), `stock_written_down` (a later
+- **Refused** with the reason (`409`): `period_locked` (the entry or its replacement is dated in or before a closed VAT or
+  excise period or closed books: adjust the stock today), `ct_return_approved` (a Corporate Tax return with a day from either on
+  is approved or filed), `stock_landed` (cancel the landed cost first), `stock_written_down` (a later
   write-down or its reversal was worked out on it: take that back first), `stock_stamps` (digital tax stamps are recorded for
   the batch), `already_taken_back`, and `stock_document` for what belongs to a document, whose number the message ends with:
   goods received on a purchase order are taken back there
@@ -272,7 +278,7 @@ receipt.
 its purchase was deleted, reversed or rejected, which leaves the goods owed. The receipt takes its own cost from it; a purchase of a single line that costs less, with
 nothing taken yet, gives the goods its cost (as a bill's price below). `422 expense_id: out_of_range` when the purchase
 has less cost left otherwise, `409 receipt_billed` when a purchase pays the receipt already, `409 period_locked` when an
-entry would land in a closed period.
+entry would land in a closed period, `409 ct_return_approved` when an approved Corporate Tax return counted such a day.
 
 ## Ledger postings (`items::postings`)
 
@@ -336,7 +342,7 @@ A receipt over that limit returns `422 expense_id: out_of_range`.
 A correction of the purchase (an edit, or a corrected copy) changes the cost of the receipts linked to it, up or down, as it does for an order's
 bill (the `price` rows above), when a receipt took the whole of the line that changes: 10 received at 60 and billed 600, the bill
 corrected to 500, are worth 500. Several receipts of one item at one price share their line by units. When the lines do not
-say which receipt a change is for (one line paid for two items; the line covers other costs too; two lines cost the same), the receipts keep their
+say which receipt a change is for (no line of the receipt's cost account and dimensions costs what it does; one line paid for two items; the line covers other costs too; two lines cost the same), the receipts keep their
 price. A correction that would then leave them uncovered returns `409 landed_cost`: take the receipt back and enter it again at the
 right cost. A bill that is already below what its receipts took can still be edited while the gap does not grow.
 

@@ -175,7 +175,7 @@ An admin or the owner takes back an approval given by mistake with a reason (**T
 - it is `rejected` with the reason, the claimant is emailed, corrects it and submits it again.
 
 Every day the purchases post on must be open (`409 period_locked`), and no approved or filed Corporate Tax return may have
-counted them (`409 ct_return_approved`). A claim already reimbursed stays: undo the bank match first (`409
+counted one of those days (`409 ct_return_approved`), the months a cost is spread over included. A claim already reimbursed stays: undo the bank match first (`409
 claim_paid_by_bank`, with the day) or the payment and the approval of the pay run (`409 claim_paid_by_run`). So does one in an
 approved pay run (`409 claim_in_run`, with the month): take that approval back first. A purchase linked to something else, such
 as a landed cost, is refused as its deletion would be.

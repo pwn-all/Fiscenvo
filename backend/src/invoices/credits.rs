@@ -33,7 +33,8 @@ impl Balance {
                 *available.entry(Limit::Release(from)).or_default() += lt.net;
             }
             // A fixed asset sold comes back by value, once credits reach its proceeds (`ledger::sell_assets`).
-            if crate::excise::moves_goods(s)
+            // A copy that bills the same goods again takes them over from the invoice it replaces.
+            if (crate::excise::moves_goods(s) || s.doc.dispatched_by.is_some())
                 && l.quantity > Decimal::ZERO
                 && l.asset_id.is_none()
                 && !l.summary

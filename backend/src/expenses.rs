@@ -4434,10 +4434,8 @@ async fn ensure_out(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppRe
 /// Corporate Tax return that counted it must be open too, as for the approval of a pay run.
 pub(crate) async fn ensure_claim_taken_back(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
     ensure_out(st, ctx, e).await?;
-    if let Some(day) = e.data.tax_point() {
-        filings::ensure_ct_open(st, ctx, day).await?;
-    }
-    Ok(())
+    let days: Vec<_> = posting_dates(&e.data, e.imported).into_iter().map(|d| (d, d)).collect();
+    filings::ensure_ct_open(st, ctx, &days).await
 }
 
 /// Takes purchase `e` out of the books in the transaction that undoes the bank line which created it: to the trash, or

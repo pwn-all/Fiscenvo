@@ -2254,7 +2254,12 @@ async fn a_receipt_that_never_came_is_taken_back() {
     ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
     assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "5", "-1005"]));
     let url = format!("{po}/receipts/take-back");
-    let back = |order: &Value, lines: Value| json!({ "receipt": 0, "at": order["receipts"][0]["at"], "reason": "10 came, not 100", "lines": lines });
+    let back = |order: &Value, lines: Value| json!({ "updated_at": order["updated_at"], "receipt": 0, "at": order["receipts"][0]["at"], "reason": "10 came, not 100", "lines": lines });
+    let order = ceo.ok("GET", &po, None).await;
+    let mut unseen = back(&order, json!([]));
+    unseen["updated_at"] = Value::Null;
+    let r = ceo.call("POST", &url, Some(unseen)).await;
+    assert_eq!((r.0, &r.1["fields"]["updated_at"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("required")));
     let r = ceo.call("POST", &url, Some(back(&order, json!([{ "line": 0, "quantity": "91" }])))).await;
     assert_eq!(
         (r.0, r.1["fields"]["lines.0.quantity"].as_str()),
@@ -2283,13 +2288,40 @@ async fn a_receipt_that_never_came_is_taken_back() {
     let (po, _) = received(&mut ceo, &base).await;
     let url = format!("{po}/receipts/take-back");
     let order = ceo.ok("GET", &po, None).await;
-    let order = ceo.ok("POST", &url, Some(back(&order, json!([{ "line": 0, "quantity": "60" }])))).await;
+    let sixty = back(&order, json!([{ "line": 0, "quantity": "60" }]));
+    let order = ceo.ok("POST", &url, Some(sixty.clone())).await;
     assert_eq!(order["status"], "partially_received");
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1400", "0", "5", "-1405"]));
+    // A second person with the order as it was before takes back no other 60 of the 40.
+    let few = back(&order, json!([{ "line": 0, "quantity": "10" }]));
+    let mut few = few.as_object().unwrap().clone();
+    few["updated_at"] = sixty["updated_at"].clone();
+    for stale in [sixty, Value::Object(few)] {
+        let r = ceo.call("POST", &url, Some(stale)).await;
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("record_changed")), "{}", r.1);
+    }
     assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1400", "0", "5", "-1405"]));
     let order = ceo.ok("POST", &url, Some(back(&order, json!([])))).await;
     assert_eq!((&order["status"], &order["receipts"]), (&json!("sent"), &json!([])));
     assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "5", "-1005"]));
     assert_eq!(ceo.ok("POST", &format!("{po}/cancel"), None).await["status"], "cancelled");
+
+    // A third, whose 100 a count of 20 November found to be 98: the count has counted them.
+    let (po, item) = received(&mut ceo, &base).await;
+    let main = ceo.ok("GET", &format!("{base}/stock/locations"), None).await["default_location_id"].clone();
+    let counts = format!("{base}/stock/counts");
+    let new = json!({ "location_id": main, "date": "2026-11-20", "item_ids": [item] });
+    let count = ceo.ok("POST", &counts, Some(new)).await;
+    let path = format!("{counts}/{}", count["id"].as_str().unwrap());
+    ceo.ok("PUT", &path, Some(json!({ "lines": [{ "item_id": item, "counted": "98" }] }))).await;
+    for step in ["submit", "approve"] {
+        ceo.ok("POST", &format!("{path}/{step}"), None).await;
+    }
+    let order = ceo.ok("GET", &po, None).await;
+    let two = back(&order, json!([{ "line": 0, "quantity": "2" }]));
+    let r = ceo.call("POST", &format!("{po}/receipts/take-back"), Some(two)).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("stock_counted")), "{}", r.1);
+    assert!(r.1["message"].as_str().unwrap().ends_with(count["number"].as_str().unwrap()), "{}", r.1);
 }
 
 /// Stock costs what the supplier charges, not the order's price: a cheaper bill lowers it and can still be edited, a

@@ -823,6 +823,20 @@ async fn an_approval_given_by_mistake_is_taken_back() {
     let expense = c["receipts"][0]["expense_id"].as_str().unwrap().to_string();
     let back = |c: &Value, why: &str| json!({ "updated_at": c["updated_at"], "comment": why });
     let reopen = format!("{claim}/reopen");
+    // For services of last December, its cost is in last year's books: their approved Corporate Tax return holds it.
+    let last = fiscenvo::invoices::today().year() - 1;
+    let purchase = format!("{base}/expenses/{expense}");
+    let mut december = ceo.ok("GET", &purchase, None).await;
+    december["service_start"] = json!(format!("{last}-12-01"));
+    december["service_end"] = json!(format!("{last}-12-31"));
+    ceo.ok("PUT", &purchase, Some(december)).await;
+    let approved = "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) \
+                    VALUES ($1::uuid, 'ct', make_date($2, 1, 1), make_date($2, 12, 31), make_date($2 + 1, 9, 30), 'approved', '\\x')";
+    let cid = base.rsplit('/').next().unwrap();
+    sqlx::query(approved).bind(cid).bind(last).execute(&db).await.unwrap();
+    let (status, err) = ceo.call("POST", &reopen, Some(back(&c, "525, not 5,250"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("ct_return_approved")), "{err}");
+    sqlx::query("DELETE FROM filings WHERE company_id = $1::uuid").bind(cid).execute(&db).await.unwrap();
     let (status, err) = ceo.call("POST", &reopen, Some(back(&c, " "))).await;
     assert_eq!((status, err["fields"]["comment"].is_string()), (StatusCode::UNPROCESSABLE_ENTITY, true), "{err}");
     // In an approved pay run it stays, and the run is named; a draft lets it go.

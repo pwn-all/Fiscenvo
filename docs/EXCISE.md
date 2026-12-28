@@ -189,6 +189,8 @@ Notes:
   goods (VAT Law Art. 61(1)(a) and (d)). Debit notes and credit notes that only change the price or the
   tax are no release, deduction, zone movement or stamp need. This is decided once when the document
   is issued and kept on it (`moves_goods`), and stock uses the same answer ([ITEMS.md](ITEMS.md#valuation)).
+  An invoice credited and re-issued with the same goods released them once: the copy releases nothing
+  ([E-INVOICING.md](E-INVOICING.md#credit-and-re-issue)).
   Documents issued before it was recorded keep their old meaning (every credit note took goods back), so
   filed periods never change.
 - A goods return restores the original receipt, batch and remaining paid duty from the invoices named

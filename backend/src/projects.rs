@@ -1338,7 +1338,20 @@ async fn project_stock(
     purchases: &[expenses::StoredExpense],
 ) -> AppResult<HashMap<Uuid, Decimal>> {
     let mut taken = Taken::new();
+    // Goods billed again on a copy left with the invoice that sent them; what they cost is for the projects that the last
+    // such copy names.
+    let sent = invoices::dispatches(invoices);
+    let last: HashMap<Uuid, Uuid> = invoices
+        .iter()
+        .filter_map(|s| Some((*sent.get(&s.id)?, s)))
+        .filter(|(first, s)| s.doc.reissued_as.and_then(|next| sent.get(&next)) != Some(first))
+        .map(|(first, s)| (first, s.id))
+        .collect();
     for s in invoices.iter().filter(|s| s.issued()) {
+        let first = sent.get(&s.id).unwrap_or(&s.id);
+        if last.get(first).is_some_and(|x| *x != s.id) {
+            continue;
+        }
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
             if l.order_line.is_some() && s.kind != "credit_note" {
@@ -1346,10 +1359,10 @@ async fn project_stock(
             }
             for (quantity, components) in l.kit_units() {
                 for c in components {
-                    taken.entry((s.id, c.item_id)).or_default().push((l.project_id, quantity * c.quantity));
+                    taken.entry((*first, c.item_id)).or_default().push((l.project_id, quantity * c.quantity));
                 }
             }
-            taken.entry((s.id, item)).or_default().push((l.project_id, l.quantity));
+            taken.entry((*first, item)).or_default().push((l.project_id, l.quantity));
         }
     }
     for (note, item, project, units) in crate::orders::delivered_projects(st, ctx, invoices).await? {

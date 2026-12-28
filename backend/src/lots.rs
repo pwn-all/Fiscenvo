@@ -23,7 +23,7 @@ use crate::items::{self, EventKind, Item, LotInfo, LotLine, Valuation};
 use crate::validate as v;
 use crate::{AppState, inventory, invoices};
 
-type Key = (Option<String>, Option<String>);
+pub(crate) type Key = (Option<String>, Option<String>);
 
 /// What each (bin, lot) at `location` can still give on `date`: the least it holds from the end of that day
 /// on, so a back-dated document never takes units a later one already took.
@@ -45,6 +45,17 @@ pub fn availability(val: &Valuation, location: Uuid, date: Date) -> BTreeMap<Key
         }
     }
     low.unwrap_or(bal)
+}
+
+/// Units of each (bin, lot) at `location` at the end of `date`.
+pub(crate) fn held_at(val: &Valuation, location: Uuid, date: Date) -> BTreeMap<Key, Decimal> {
+    let mut out: BTreeMap<Key, Decimal> = BTreeMap::new();
+    for a in val.history.iter().filter(|a| a.location_id == location && a.date <= date) {
+        for (bin, lot, q) in a.parts() {
+            *out.entry((bin.map(str::to_string), lot.map(str::to_string))).or_default() += q;
+        }
+    }
+    out
 }
 
 /// Units of one lot the company holds (all locations and transit), at the end of every day from `date` on:
@@ -483,15 +494,16 @@ async fn kits_left(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]
     if sold.is_empty() {
         return Ok(sold);
     }
-    let issued = "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices \
-        WHERE company_id = $1 AND deleted_at IS NULL AND status = 'issued' \
-        AND CASE WHEN $2::uuid[] IS NULL THEN kind = 'credit_note' ELSE id = ANY($2) END";
-    let rows = sqlx::query(issued).bind(ctx.id).bind(None::<Vec<Uuid>>).fetch_all(&mut *conn).await?;
-    let notes = rows.iter().map(|r| invoices::decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
-    let mut notes: Vec<_> = notes
-        .into_iter()
-        .filter(crate::excise::moves_goods)
-        .map(|n| (n.doc.issued_at.clone(), n.id, invoices::credits::references(&n), n.doc.input.lines))
+    let mut docs = invoices::load_kinds(&mut *conn, ctx, false).await?;
+    docs.retain(|s| s.issued());
+    let sent = invoices::dispatches(&docs);
+    let from = |n: &invoices::Stored| -> Vec<Uuid> {
+        invoices::credits::references(n).into_iter().map(|id| sent.get(&id).copied().unwrap_or(id)).collect()
+    };
+    let mut notes: Vec<_> = docs
+        .iter()
+        .filter(|n| n.kind == "credit_note" && crate::excise::moves_goods(n))
+        .map(|n| (n.doc.issued_at.clone(), n.id, from(n), &n.doc.input.lines))
         .collect();
     notes.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     // Which of its invoices an earlier note took a kit from can depend on others that note, or one before it, names.
@@ -509,12 +521,11 @@ async fn kits_left(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]
         }
         known.extend(more);
     }
-    let others = sqlx::query(issued).bind(ctx.id).bind(&known[ids.len()..]).fetch_all(conn).await?;
-    for r in &others {
-        sold.extend(SoldKit::of(&invoices::decode(ctx, r)?));
+    for s in docs.iter().filter(|s| known[ids.len()..].contains(&s.id)) {
+        sold.extend(SoldKit::of(s));
     }
     for (_, _, from, lines) in &notes {
-        for l in lines {
+        for l in lines.iter() {
             let Some(item) = l.item_id else { continue };
             for (units, components) in l.kit_units() {
                 take_kits(&mut sold, from, item, l.order_line, units, Some(components), &mut Vec::new());
@@ -535,6 +546,56 @@ pub(crate) fn movement_day(s: &invoices::Stored, catalogue: &[Item]) -> Option<D
     v::parse_date(invoices::stock_day(s)).filter(|_| moves)
 }
 
+/// Units per item and batch or serial number that `s` moves, or would; the bin within the location does not matter here.
+fn goods(s: &invoices::Stored, catalogue: &[Item]) -> BTreeMap<(Uuid, Option<String>), Decimal> {
+    let kept = |i: &Item| i.data.track_stock || i.data.is_kit() || i.data.excise.is_some();
+    let mut out = BTreeMap::new();
+    for l in s.doc.input.lines.iter().filter(|l| !(s.kind == "invoice" && l.order_line.is_some())) {
+        let Some(item) = l.item_id.filter(|id| catalogue.iter().any(|i| i.id == *id && kept(i))) else { continue };
+        let named = l.lots.iter().filter(|x| x.lot.is_some());
+        let rest = l.quantity - named.clone().map(|x| x.quantity).sum::<Decimal>();
+        for (lot, quantity) in named.map(|x| (x.lot.clone(), x.quantity)).chain([(None, rest)]) {
+            *out.entry((item, lot)).or_default() += quantity;
+        }
+    }
+    out.retain(|_, q: &mut Decimal| !q.is_zero());
+    out
+}
+
+/// "Credit and re-issue" with the same goods is a correction on paper: for the copy `s` of a re-issued invoice, being
+/// issued, that bills the items, units, batches and serial numbers its credit note takes back, at the same location, that
+/// credit note and the invoice whose dispatch stands. `None`: other goods, which come back and leave again.
+pub(crate) async fn on_paper(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    s: &invoices::Stored,
+) -> AppResult<Option<(invoices::Stored, Uuid)>> {
+    let Some(old) = s.doc.replaces.filter(|_| s.kind == "invoice" && s.doc.input.debit_note.is_none()) else {
+        return Ok(None);
+    };
+    let docs = invoices::load_kinds(&mut *conn, ctx, false).await?;
+    if !docs.iter().any(|d| d.id == old && d.doc.reissued_as == Some(s.id)) {
+        return Ok(None);
+    }
+    let sent = invoices::dispatches(&docs).remove(&old).unwrap_or(old);
+    // The last one credited all that was left of the invoice (`einvoices::reissue`).
+    let note = docs
+        .into_iter()
+        .filter(|n| n.issued() && n.kind == "credit_note" && invoices::credits::references(n) == [old])
+        .max_by_key(crate::orders::issued_in_order);
+    let catalogue = items::load_items(st, ctx).await?;
+    Ok(note.filter(|n| same_goods(n, s, &catalogue)).map(|n| (n, sent)))
+}
+
+fn same_goods(note: &invoices::Stored, copy: &invoices::Stored, catalogue: &[Item]) -> bool {
+    let back = goods(note, catalogue);
+    crate::excise::moves_goods(note)
+        && !back.is_empty()
+        && note.doc.input.location_id == copy.doc.input.location_id
+        && back == goods(copy, catalogue)
+}
+
 /// The lots of an invoice or credit note being issued (`invoices::issue_in_series`): a sale takes its units
 /// from the document's location (first expiry first out where none are named), a credit note that takes
 /// goods back names what comes back; a kit line freezes its components (a credit note takes those of the
@@ -549,7 +610,15 @@ pub async fn resolve_invoice(
         return Ok(());
     }
     let catalogue = items::load_items(st, ctx).await?;
-    let originals = if s.kind == "credit_note" { invoices::credits::references(s) } else { Vec::new() };
+    let mut originals = Vec::new();
+    for id in if s.kind == "credit_note" { invoices::credits::references(s) } else { Vec::new() } {
+        // Billed again on a copy: they left with the invoice that sent them.
+        let sale = invoices::load_in(&mut *conn, ctx, id).await?;
+        let id = invoices::dispatches(std::slice::from_ref(&sale)).remove(&id).unwrap_or(id);
+        if !originals.contains(&id) {
+            originals.push(id);
+        }
+    }
     let mut sold = kits_left(conn, ctx, &originals).await?;
     // Delivered goods an invoice bills left with their delivery note, which froze their lots and components
     // (`orders::check_invoice`): the invoice moves nothing.
@@ -1058,6 +1127,64 @@ mod tests {
         let mut late = came(&["A"]);
         late.date = day(5);
         assert_eq!(without(vec![late, sold]).as_deref(), Some("A"));
+    }
+
+    /// Ten lamps and an hour of work credited and billed again: another price or more hours are no other goods; nine lamps,
+    /// another location or serial number are.
+    #[test]
+    fn a_copy_bills_the_same_goods_or_others() {
+        let (lamp, work, shop) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let item = |id: Uuid, track_stock: bool| Item {
+            id,
+            data: items::ItemData { track_stock, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let catalogue = [item(lamp, true), item(work, false)];
+        let doc = |kind: &str, lamps: serde_json::Value, hours: &str| {
+            let line = |item: Uuid, quantity: &serde_json::Value| {
+                serde_json::json!({ "description": "x", "item_type": "G", "quantity": quantity, "unit_code": "H87",
+                    "unit_price": "1", "tax_category": "S", "item_id": item })
+            };
+            let mut lines = Vec::new();
+            for part in lamps.as_array().unwrap() {
+                let mut l = line(lamp, &part[0]);
+                if part[1].is_string() {
+                    l["lots"] = serde_json::json!([{ "lot": part[1], "quantity": part[0] }]);
+                }
+                lines.push(serde_json::from_value(l).unwrap());
+            }
+            lines.push(serde_json::from_value(line(work, &serde_json::json!(hours))).unwrap());
+            let mut doc = invoices::InvoiceDoc { moves_goods: Some(true), ..Default::default() };
+            (doc.input.kind, doc.input.lines, doc.input.location_id) = (kind.into(), lines, Some(shop));
+            invoices::Stored {
+                id: Uuid::now_v7(),
+                kind: kind.into(),
+                status: "issued".into(),
+                number: None,
+                doc,
+                imported: None,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            }
+        };
+        let note = doc("credit_note", serde_json::json!([["10", null]]), "1");
+        let same = |copy: &invoices::Stored| same_goods(&note, copy, &catalogue);
+        assert!(same(&doc("invoice", serde_json::json!([["4", null], ["6", null]]), "3")));
+        assert!(!same(&doc("invoice", serde_json::json!([["9", null]]), "1")));
+        assert!(!same(&doc("invoice", serde_json::json!([]), "1")));
+        let mut elsewhere = doc("invoice", serde_json::json!([["10", null]]), "1");
+        elsewhere.doc.input.location_id = Some(Uuid::now_v7());
+        assert!(!same(&elsewhere));
+        let serials = |a: &str, b: &str, kind: &str| doc(kind, serde_json::json!([["1", a], ["1", b]]), "1");
+        let note = serials("S1", "S2", "credit_note");
+        assert!(same_goods(&note, &serials("S2", "S1", "invoice"), &catalogue));
+        assert!(!same_goods(&note, &serials("S1", "S3", "invoice"), &catalogue));
+        let mut price = serials("S1", "S2", "credit_note");
+        price.doc.moves_goods = Some(false);
+        assert!(!same_goods(&price, &serials("S1", "S2", "invoice"), &catalogue), "nothing came back with it");
+        let services = doc("credit_note", serde_json::json!([]), "1");
+        assert!(!same_goods(&services, &doc("invoice", serde_json::json!([]), "1"), &catalogue), "no goods at all");
     }
 
     #[test]

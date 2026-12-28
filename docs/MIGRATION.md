@@ -225,8 +225,10 @@ reversed on that day and entered again on the new one. Amounts stay: they are th
 - `409 cutover_declared`: a VAT or Corporate Tax return ending on or after either day is approved or filed;
 - `409 ct_return_approved`, `409 period_locked`: a Tax Group's return counted one of the days, or the books are closed over one;
 - `409 documents_before_cutover`: the company has a document of its own on or before the new day;
-- `409 cutover_documents`: documents brought over are dated after the new day or were paid on or before it (the first 20 are
-  named).
+- `409 cutover_documents`: documents brought over are dated after the new day, or were paid or, by a supplier's notice of a bad
+  debt, written off on or before it (the first 20 are named). Remove such a notice first and record it again afterwards;
+- `409 cutover_reversal`: a reversal of an opening journal, which the message names, waits for approval. Approve or reject it
+  first.
 
 Both are audited with the reason (`opening_items.deleted`, `opening_items.cutover_changed`).
 

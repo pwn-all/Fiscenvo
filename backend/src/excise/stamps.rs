@@ -112,13 +112,15 @@ pub(super) fn shortage(
         Some((_, Pending::Invoice(s))) => Some(*s),
         _ => None,
     };
+    let sent = crate::invoices::dispatches(&books.invoices);
     for s in books.invoices.iter().chain(invoice).filter(|s| moves_goods(s)) {
         let doc = &s.doc.input;
         // The day the goods physically left, as every excise event dates a sale (`stock_release_date`).
         let Some(day) = parse_date(crate::invoices::stock_day(s)) else { continue };
         let loc = doc.location_id.unwrap_or(main);
         let returned = s.kind == "credit_note";
-        let sales = crate::invoices::credits::references(s);
+        let sales = crate::invoices::credits::references(s).into_iter().map(|id| sent.get(&id).copied().unwrap_or(id));
+        let sales: Vec<Uuid> = sales.collect();
         for line in doc.lines.iter().filter(|l| l.item_id == Some(item)) {
             for l in parts(&line.lots, line.quantity) {
                 let at = (loc, l.bin, l.lot.clone());

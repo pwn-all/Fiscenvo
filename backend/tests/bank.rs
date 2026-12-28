@@ -1062,16 +1062,19 @@ async fn falcon(app: &axum::Router, who: &str) -> (Browser, String, Value, Strin
 /// on its own day either way, without a second VAT, and the books end as if it had been right at once.
 #[tokio::test]
 async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
-    for (closed, monthly) in [(false, false), (true, false), (false, true)] {
+    // The months of a VAT return; none set: each month counts as one.
+    for (closed, months) in [(false, Some(12)), (true, Some(12)), (false, Some(1)), (false, None)] {
         let Some((_db, mut b, base, wrong, acc)) = bank_fixture("replaced").await else { return };
         let right = json!({ "kind": "business", "name": "Desert Rose", "legal_name": "Desert Rose LLC", "trn": "100222333400003",
             "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
         let right = b.ok("POST", &format!("{base}/customers"), Some(right)).await;
         let (supplied, paid) = (ahead(-60), ahead(-40));
-        if monthly {
-            let calendar =
-                json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
-            b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+        let calendar = |months: i32| {
+            json!({ "vat_period_months": months, "vat_first_period_start": format!("{}-01", &supplied[..7]),
+                    "ct_year_end_month": 12 })
+        };
+        if let Some(months) = months {
+            b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(months))).await;
         }
         let csv = {
             let d: Vec<&str> = paid.split('-').collect();
@@ -1090,7 +1093,7 @@ async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
         let mut draft = b.ok("POST", &format!("{first}/reissue"), Some(json!({}))).await["draft"].clone();
         let said = (draft["supply_date"].as_str(), draft["supply_dropped"].as_str());
         let day = Some(supplied.as_str());
-        assert_eq!(said, if closed || monthly { (None, day) } else { (day, None) }, "{draft}");
+        assert_eq!(said, if closed || months != Some(12) { (None, day) } else { (day, None) }, "{draft}");
         draft["customer_id"] = right["id"].clone();
         // Twice as much sold in the closed case: only what the first invoice declared was paid before it.
         draft["lines"][0]["quantity"] = json!(if closed { "2" } else { "1" });
@@ -1107,6 +1110,18 @@ async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
         for (code, want) in ["1010", "4000", "2100", "1100"].into_iter().zip(twice) {
             assert_eq!(balance(&mut b, &base, &ahead(0), code).await, dec(want), "{code}, closed: {closed}");
         }
+        if months.is_none() {
+            // A calendar set afterwards finds the VAT in the month of the supply, and none in this one: -50 and 50.
+            b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(1))).await;
+            for (day, vat) in [(&supplied, "50"), (&ahead(0), "0")] {
+                let r = b.ok("GET", &format!("{base}/filings/vat/{}-01", &day[..7]), None).await;
+                let boxes = r["vat"]["boxes"].as_array().unwrap().iter();
+                // Boxes 1a to 1g.
+                let sales = boxes.filter(|x| matches!(x["box"].as_str().unwrap().as_bytes(), [b'1', b'a'..=b'g']));
+                let sum: rust_decimal::Decimal = sales.filter_map(|x| x["vat"].as_str()).map(dec).sum();
+                assert_eq!(sum, dec(vat), "{day}: {}", r["vat"]["boxes"]);
+            }
+        }
         if closed {
             // A receipt beyond the first invoice's 1,050 before the new one is an advance.
             let more = json!({ "date": paid, "amount": "1", "method": "30" });
@@ -1116,6 +1131,34 @@ async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
                 (StatusCode::UNPROCESSABLE_ENTITY, Some("advance_required"))
             );
         }
+    }
+}
+
+/// The summary invoice of a month whose VAT return came before, credited and re-issued: the copy keeps the month as what it was
+/// for, is no summary invoice and says which day it left off. It is issued, and all of the 1,000 stays in that month, the
+/// credit note and the copy cancelling out today.
+#[tokio::test]
+async fn a_summary_invoice_of_an_earlier_return_is_re_issued() {
+    let Some((_db, mut b, base, customer, _)) = bank_fixture("summary").await else { return };
+    let this = fiscenvo::invoices::today().replace_day(1).unwrap();
+    let last = this.previous_day().unwrap();
+    let first = last.replace_day(1).unwrap().to_string();
+    let last = last.to_string();
+    let sale = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": last, "supply_date": last,
+        "period_start": first, "period_end": last, "currency": "AED", "payment_means": "30", "transaction_flags": "00010000",
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(sale)).await;
+    let sale = format!("{base}/invoices/{}", sale["id"].as_str().unwrap());
+    b.ok("POST", &format!("{sale}/issue"), None).await;
+    let draft = b.ok("POST", &format!("{sale}/reissue"), Some(json!({}))).await["draft"].clone();
+    assert_eq!(
+        (&draft["transaction_flags"], &draft["supply_date"], &draft["supply_dropped"], &draft["period_end"]),
+        (&json!("00000000"), &Value::Null, &json!(last), &json!(last))
+    );
+    b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    for day in [&last, &ahead(0)] {
+        assert_eq!(balance(&mut b, &base, day, "4000").await, dec("-1000"), "{day}");
+        assert_eq!(balance(&mut b, &base, day, "2100").await, dec("-50"), "{day}");
     }
 }
 

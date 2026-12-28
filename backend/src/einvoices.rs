@@ -935,7 +935,8 @@ async fn correct_held(
 #[serde(default)]
 struct ReissueIn {
     /// Art. 61(1) of the VAT law; default A: the supply as invoiced is cancelled and invoiced anew, so goods return
-    /// to stock with the credit note and leave again with the new invoice. Default C for goods that left on a delivery
+    /// to stock with the credit note. Issued with the same goods, the new invoice takes over their first dispatch
+    /// (`lots::on_paper`); with others they leave again with it. Default C for goods that left on a delivery
     /// note: they stay with the customer.
     reason_code: Option<String>,
     reason: Option<String>,
@@ -980,10 +981,11 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     if delivered && ["DL8.61.1.A", "DL8.61.1.D"].contains(&reason_code.as_str()) {
         return Err(AppError::field("reason_code", "invalid"));
     }
-    // Goods the invoice itself took out of stock leave again with the copy, so the credit note must bring them back:
+    // The copy bills the goods the invoice itself took out of stock, so the credit note must bring them back:
     // beside goods of a delivery note, which stay with the customer, one credit note cannot do both.
     if !["DL8.61.1.A", "DL8.61.1.D"].contains(&reason_code.as_str())
-        && crate::lots::movement_day(&orig, &crate::items::load_items(st, ctx).await?).is_some()
+        && (orig.doc.dispatched_by.is_some()
+            || crate::lots::movement_day(&orig, &crate::items::load_items(st, ctx).await?).is_some())
     {
         return Err(if delivered {
             AppError::conflict(
@@ -1024,14 +1026,23 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     // or where nothing can be booked any more. The draft then says which day it left off.
     let supplied = crate::validate::parse_date(rated_on).filter(|d| *d < today);
     let returns = crate::filings::settings(&st.db, ctx.id).await?;
-    let returns = returns.filter(|_| orig.doc.seller.as_ref().is_some_and(|s| s.vat_registered));
-    let earlier = returns.zip(supplied).is_some_and(|(s, d)| crate::filings::vat_period(&s, d).end < today);
+    let registered = orig.doc.seller.as_ref().is_some_and(|s| s.vat_registered);
+    // Without a filing calendar each month counts as a return of its own.
+    let end = |d| match &returns {
+        Some(s) => crate::filings::vat_period(s, d).end,
+        None => crate::filings::last_of(crate::filings::month_index(d)),
+    };
+    let earlier = registered && supplied.is_some_and(|d| end(d) < today);
     let closed = earlier
         || crate::filings::is_locked(&st.db, ctx.id, supplied).await?
         || crate::filings::in_vat_return(&st.db, ctx.id, supplied.as_slice()).await?;
     let dropped = supplied.filter(|_| closed).map(|d| d.to_string());
     input.supply_date = supplied.filter(|_| !closed).map(|d| d.to_string());
-    // Its goods came back with today's credit note: where the day they first left is closed, they leave again today.
+    if input.supply_date.is_none() {
+        // A summary invoice states its date of supply; the period it was for stays on the copy, for the reader.
+        input.set_flag(pint_ae::FLAG_SUMMARY, false);
+    }
+    // Its goods came back with today's credit note: other ones, where the day they first left is closed, leave today.
     let left = crate::validate::parse_date(invoices::stock_day(&orig));
     let shut = crate::filings::locked_until(&st.db, ctx.id).await?;
     if input.lines.iter().any(|l| l.item_id.is_some()) && left.is_some_and(|day| shut.is_some_and(|until| day <= until))
