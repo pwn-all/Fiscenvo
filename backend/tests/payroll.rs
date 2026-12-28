@@ -4000,6 +4000,43 @@ async fn one_person_is_employed_once() {
     w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()))).await;
 }
 
+/// Mariam leaves on 10 November and is hired again on the 20th at 10,000. Her month owes the fund 1,100 and 1,250 once: on
+/// the first record while it has pay; with its ten days unpaid, on the new one, whose eleven days, 3,666.67, then pay
+/// 2,566.67; and back again. The approved run books it once.
+#[tokio::test]
+async fn a_month_hired_again_in_owes_its_pension_on_the_paid_record() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut before = person("Mariam", "621", "AE", "2024-03-01", "10000", "0", gpssa("2024-03-01"));
+    before["end_date"] = json!("2026-11-10");
+    let before = w.ceo.ok("POST", &p("employees"), Some(before)).await;
+    let back = person("Mariam", "621", "AE", "2026-11-20", "10000", "0", gpssa("2024-03-01"));
+    let back = w.ceo.ok("POST", &p("employees"), Some(back)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let run = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let whole = Some((d("1100"), d("1250")));
+    for (unpaid, right, net) in [
+        (0, [whole, None], "3666.67"),
+        (10, [None, whole], "2566.67"),
+        (9, [whole, None], "3666.67"),
+        (10, [None, whole], "2566.67"),
+    ] {
+        // Only the first record is sent: the other one follows.
+        let edit = json!({ "lines": [{ "employee_id": before["id"], "leave_days": unpaid }] });
+        let saved = w.ceo.ok("PUT", &run, Some(edit)).await;
+        let share = |e: &Value| {
+            let c = line_of(&saved, e).1["pension"].clone();
+            (!c.is_null()).then(|| (dec(&c["employee"]), dec(&c["employer"])))
+        };
+        assert_eq!([share(&before), share(&back)], right, "{unpaid} unpaid days: {saved}");
+        assert_eq!(dec(&line_of(&saved, &back).1["net"]), d(net), "{unpaid} unpaid days");
+    }
+    w.ceo.approve_payroll(&run).await;
+    let books = tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await;
+    assert_eq!((books["2310"], books["6305"]), (d("-2350"), d("1250")));
+}
+
 /// The books brought in hold 34,438.36 of gratuity for Ravi, who joined on 1 December 2021 on a basic of 10,000 and has
 /// earned 35,027.40 on 30 November 2026: the first run books the 589.04 between them, and his settlement on 10 December
 /// (35,301.37) empties the account.

@@ -216,7 +216,7 @@ const ZEROS: [u32; 36] = [
     0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
 ];
 
-/// Digits of any script as 0-9, and the Arabic decimal and thousands marks as "." and ",": how a file's numbers, dates and
+/// Digits of any script as 0-9, and the Arabic and full-width decimal and thousands marks as "." and ",": how a file's numbers, dates and
 /// tax numbers are read (`normalizeDigits` on the web).
 pub fn latin_digits(s: &str) -> String {
     let digit = |c: char| {
@@ -226,8 +226,8 @@ pub fn latin_digits(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             _ if c.is_ascii() => c,
-            '٫' => '.',
-            '٬' => ',',
+            '٫' | '．' => '.',
+            '٬' | '，' => ',',
             c => digit(c).unwrap_or(c),
         })
         .collect()
@@ -440,6 +440,7 @@ mod tests {
             assert_eq!(trn_in(trn), Ok(Some("100222333400003".into())), "{trn}");
         }
         assert_eq!(latin_digits("١٬٠٥٠٫٧٥ AED"), "1,050.75 AED");
+        assert_eq!(latin_digits("１，０５０．７５"), "1,050.75");
         assert_eq!((trn_in("  "), trn_in("N/A")), (Ok(None), Err("N/A".into())));
         assert!(trn_in("100222333").is_err());
     }

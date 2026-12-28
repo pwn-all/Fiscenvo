@@ -55,7 +55,7 @@ async fn due(u: &mut User, base: &str, invoice: &str) -> String {
 /// Receivables by document equal 1100 on the day.
 async fn receivables_match(u: &mut User, base: &str, as_of: &str) {
     let t = tb(u, base, as_of).await;
-    assert_eq!(receivables(u, base).await, t.get("1100"), "receivables = 1100 at {as_of}");
+    assert_eq!(receivables(u, base, as_of).await, t.get("1100"), "receivables = 1100 at {as_of}");
 }
 
 #[tokio::test]

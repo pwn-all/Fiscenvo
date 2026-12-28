@@ -59,6 +59,13 @@ pub const ROTATED: &[Rotated] = &[
         update: "UPDATE recurring SET data = $2 WHERE id = $1",
     },
     Rotated {
+        column: "recurring_runs.plan_enc",
+        aad: "recurring_runs",
+        select: "SELECT invoice_id AS id, plan_enc AS data FROM recurring_runs WHERE plan_enc IS NOT NULL \
+                 AND recurring_id IN (SELECT id FROM recurring WHERE company_id = $1)",
+        update: "UPDATE recurring_runs SET plan_enc = $2 WHERE invoice_id = $1",
+    },
+    Rotated {
         column: "sales_emails.data",
         aad: "sales_emails",
         select: "SELECT id, data FROM sales_emails WHERE company_id = $1",
@@ -2877,7 +2884,8 @@ enum RunOutcome {
     Created {
         invoice: Uuid,
         issued: bool,
-        send: Option<SendReq>,
+        /// With the run's date: `run_done` follows once it was tried.
+        send: Option<(Date, SendReq)>,
     },
     Failed,
 }
@@ -3064,16 +3072,23 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             .execute(&mut *tx)
             .await?;
     }
-    // Issuing follows in its own transactions: until it was tried, the next visit takes it up again (`cut_off`).
-    sqlx::query(
-        "UPDATE recurring_runs SET invoice_id = $3, issuing = (SELECT updated_at FROM invoices WHERE id = $3 AND $4) \
-         WHERE recurring_id = $1 AND run_date = $2",
+    // Issuing and sending follow in their own transactions: until they were tried, the next visit takes the run up again as
+    // it was going to be, whatever the schedule says by then (`cut_off`).
+    let plan = (kind == "invoice" && data.auto_issue).then(|| {
+        let template = InvoiceInput { customer_id: data.template.customer_id, ..Default::default() };
+        let plan = RecurringData { template, subscription: None, ..data.clone() };
+        seal_doc(&ctx.dek, "recurring_runs", doc, &plan)
+    });
+    let version: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE recurring_runs SET invoice_id = $3, plan_enc = $4, \
+         issuing = (SELECT updated_at FROM invoices WHERE id = $3 AND $4::bytea IS NOT NULL) \
+         WHERE recurring_id = $1 AND run_date = $2 RETURNING issuing",
     )
     .bind(rid)
     .bind(date)
     .bind(doc)
-    .bind(kind == "invoice" && data.auto_issue)
-    .execute(&mut *tx)
+    .bind(plan)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     let made = json!({ "recurring_id": rid, "document_id": doc, "kind": kind, "run_date": date.to_string() });
@@ -3112,22 +3127,57 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         json!({ "recurring_id": rid, "invoice_id": inv, "run_date": date.to_string() }),
     )
     .await;
-    issue_run(st, ctx, rid, &data, (inv, date), today, terms).await
+    let Some(version) = version else { return Ok(RunOutcome::Created { invoice: inv, issued: false, send: None }) };
+    issue_run(st, ctx, rid, &data, (inv, date, version), today, terms).await
 }
 
-/// The drafts of a schedule's runs cut off before they were issued: as the run left them, not waiting for an approval nor
-/// refused one, with the run's date.
-async fn cut_off(st: &AppState, ctx: &CompanyCtx, rid: Uuid) -> AppResult<Vec<(Uuid, Date)>> {
-    Ok(sqlx::query_as(
-        "SELECT i.id, rr.run_date FROM recurring_runs rr JOIN invoices i ON i.id = rr.invoice_id AND i.updated_at = rr.issuing \
-         WHERE rr.recurring_id = $1 AND i.company_id = $2 AND i.status = 'draft' AND i.deleted_at IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM approval_requests a WHERE a.company_id = $2 AND a.record_id = i.id) \
-         ORDER BY rr.run_date",
+/// The invoice a run made, the run's date, and the version of the draft it left.
+type MadeRun = (Uuid, Date, OffsetDateTime);
+
+/// The runs of a schedule (not paused) cut off before they were issued, each with what it was going to do. One that no longer
+/// fits is left to a person, and the schedule says so: its draft or the schedule's automatic steps changed since, or the
+/// invoice is issued and may not have been sent. A draft in the trash or with an approval request is somebody's already.
+async fn cut_off(st: &AppState, ctx: &CompanyCtx, rid: Uuid) -> AppResult<Vec<(RecurringData, MadeRun)>> {
+    let rows = sqlx::query(
+        "SELECT i.id, rr.run_date, rr.issuing, rr.plan_enc, r.data, i.status, i.updated_at = rr.issuing AS untouched, \
+         (i.deleted_at IS NOT NULL OR EXISTS \
+          (SELECT 1 FROM approval_requests a WHERE a.company_id = $2 AND a.record_id = i.id)) AS taken \
+         FROM recurring_runs rr JOIN recurring r ON r.id = rr.recurring_id JOIN invoices i ON i.id = rr.invoice_id \
+         WHERE r.id = $1 AND r.company_id = $2 AND NOT r.paused AND rr.issuing IS NOT NULL ORDER BY rr.run_date",
     )
     .bind(rid)
     .bind(ctx.id)
     .fetch_all(&st.db)
-    .await?)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (inv, date): (Uuid, Date) = (r.get("id"), r.get("run_date"));
+        let now: RecurringData = open_doc(&ctx.dek, "recurring", rid, &r.get::<Vec<u8>, _>("data"))?;
+        let plan: Option<RecurringData> = r
+            .get::<Option<Vec<u8>>, _>("plan_enc")
+            .map(|p| open_doc(&ctx.dek, "recurring_runs", inv, &p))
+            .transpose()?;
+        let left = match plan {
+            _ if r.get("taken") => None,
+            Some(p) if r.get::<String, _>("status") != "draft" => p
+                .auto_send
+                .then_some("the run was interrupted after its invoice was issued. Check whether the customer got it"),
+            None if r.get::<String, _>("status") != "draft" => None,
+            Some(p) if r.get("untouched") && now.auto_issue && (now.auto_send || !p.auto_send) => {
+                out.push((p, (inv, date, r.get("issuing"))));
+                continue;
+            }
+            _ => Some(
+                "the run was interrupted, and what it was going to do is not known or no longer fits its draft invoice or \
+                 the schedule. Check the draft, issue it and send it",
+            ),
+        };
+        if let Some(message) = left {
+            recurring_error(st, ctx, rid, format!("{date}: {message}"), false, None).await?;
+        }
+        run_done(st, rid, date).await?;
+    }
+    Ok(out)
 }
 
 /// An invoice planned for `date` and issued late, on `today`: its own day stays the date of supply (Decree-Law Art. 25).
@@ -3142,23 +3192,31 @@ fn dated_today(i: &mut InvoiceInput, date: Date, today: Date, due: Date) {
     (i.issue_date, i.due_date) = (today.to_string(), Some(due.to_string()));
 }
 
-/// Issues the draft `inv` a run made for `date`, when its schedule issues by itself.
+/// The run was tried, whatever came of it: what is left to do is a person's from here on.
+async fn run_done(st: &AppState, rid: Uuid, date: Date) -> AppResult<()> {
+    sqlx::query("UPDATE recurring_runs SET issuing = NULL, plan_enc = NULL WHERE recurring_id = $1 AND run_date = $2")
+        .bind(rid)
+        .bind(date)
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+/// Issues the draft a run made, as `data` said when it was made and only the version it left.
 async fn issue_run(
     st: &AppState,
     ctx: &CompanyCtx,
     rid: Uuid,
     data: &RecurringData,
-    (inv, date): (Uuid, Date),
+    (inv, date, version): MadeRun,
     today: Date,
     terms: u32,
 ) -> AppResult<RunOutcome> {
-    if !data.auto_issue {
-        return Ok(RunOutcome::Created { invoice: inv, issued: false, send: None });
-    }
+    let request = |version| invoices::IssueIn { updated_at: Some(rfc3339(version)), ..Default::default() };
     // The company's approval rules apply to a run as to the member who set the schedule up: the draft then waits.
     let ctx = &on_behalf(st, ctx, data).await?;
     // The draft's own mark: its schedule may name another currency by now.
-    let draft = invoices::load(st, ctx, inv).await?;
+    let mut draft = invoices::load(st, ctx, inv).await?;
     let unchecked = draft.doc.rate_unchecked;
     let mut attempt = if unchecked {
         // A rate nobody checked never goes to a customer by itself: the draft waits, the schedule goes on.
@@ -3169,7 +3227,7 @@ async fn issue_run(
         recurring_error(st, ctx, rid, message, false, None).await?;
         Ok(false)
     } else {
-        Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued())
+        Box::pin(invoices::issue_or_submit(st, ctx, inv, request(version))).await.map(|s| s.issued())
     };
     // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
     // issued today (`dated_today`), due by the terms from today.
@@ -3178,7 +3236,6 @@ async fn issue_run(
         && date < today
     {
         let due = due_day(st, ctx, data, terms, today).await;
-        let mut draft = invoices::load(st, ctx, inv).await?;
         dated_today(&mut draft.doc.input, date, today, due);
         let mut tx = ctx.begin(&st.db).await?;
         invoices::save_in(&mut tx, ctx, &mut [&mut draft]).await?;
@@ -3189,8 +3246,8 @@ async fn issue_run(
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let request = invoices::IssueIn { updated_at: Some(rfc3339(draft.updated_at)), ..Default::default() };
-        attempt = Box::pin(invoices::issue_or_submit(st, ctx, inv, request)).await.map(|s| s.issued());
+        attempt =
+            Box::pin(invoices::issue_or_submit(st, ctx, inv, request(draft.updated_at))).await.map(|s| s.issued());
     }
     if let Err(e) = &attempt {
         // The draft stays (linked to this run); pause so someone fixes and issues it.
@@ -3199,18 +3256,12 @@ async fn issue_run(
             credit_blocked(st, ctx, &data.name, rid, date).await;
         }
     }
-    // Tried, whatever came of it: a draft left is a person's from here on.
-    sqlx::query("UPDATE recurring_runs SET issuing = NULL WHERE recurring_id = $1 AND run_date = $2")
-        .bind(rid)
-        .bind(date)
-        .execute(&st.db)
-        .await?;
+    let send = (matches!(attempt, Ok(true)) && data.auto_send)
+        .then(|| (date, SendReq { to: data.send_to.clone(), message: data.message.clone(), ..Default::default() }));
+    if send.is_none() {
+        run_done(st, rid, date).await?;
+    }
     let Ok(issued) = attempt else { return Ok(RunOutcome::Failed) };
-    let send = (issued && data.auto_send).then(|| SendReq {
-        to: data.send_to.clone(),
-        message: data.message.clone(),
-        ..Default::default()
-    });
     Ok(RunOutcome::Created { invoice: inv, issued, send })
 }
 
@@ -3345,15 +3396,10 @@ async fn run_schedule(
     done: &mut Done,
 ) -> AppResult<()> {
     let cut = cut_off(st, ctx, rid).await?;
-    let schedule = match cut.is_empty() {
-        true => None,
-        false => load_recurring(st, ctx, Some(rid), "invoice").await?.pop().filter(|r| !r.paused),
-    };
-    let resumed = schedule.as_ref().map_or(0, |_| cut.len());
-    for n in 0..resumed + CATCH_UP_LIMIT {
-        let resume = schedule.as_ref().zip(cut.get(n));
+    for n in 0..cut.len() + CATCH_UP_LIMIT {
+        let resume = cut.get(n);
         let outcome = match resume {
-            Some((r, run)) => issue_run(st, ctx, rid, &r.data, *run, today, terms).await?,
+            Some((plan, run)) => issue_run(st, ctx, rid, plan, *run, today, terms).await?,
             None => run_once(st, ctx, rid, today, terms).await?,
         };
         match outcome {
@@ -3366,7 +3412,7 @@ async fn run_schedule(
             RunOutcome::Created { invoice, issued, send } => {
                 done.created += u32::from(resume.is_none());
                 done.issued += u32::from(issued);
-                let Some(req) = send else { continue };
+                let Some((date, req)) = send else { continue };
                 let outcome = match deliver(st, ctx, DocKind::Invoice, invoice, &req, "recurring").await {
                     Ok((log, customer, _)) => {
                         insert_log(st, ctx, "invoice", invoice, customer, None, &log).await?;
@@ -3374,6 +3420,7 @@ async fn run_schedule(
                     }
                     Err(e) => Some(describe(&e)),
                 };
+                run_done(st, rid, date).await?;
                 match outcome {
                     None => done.sent += 1,
                     Some(err) => {

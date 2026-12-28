@@ -343,6 +343,9 @@ pub struct PostLine {
     pub dims: Dims,
     #[serde(skip)]
     deductibility: Option<String>,
+    /// The bill that takes back this cost of an advance (`advance_applied`).
+    #[serde(skip)]
+    taken_by: Option<Uuid>,
 }
 
 /// An amount in another currency than AED, unsigned like the line's debit or credit.
@@ -363,6 +366,7 @@ impl PostLine {
             fcy: None,
             dims: Dims::new(),
             deductibility: None,
+            taken_by: None,
         }
     }
     pub fn credit(account: &str, amount: Decimal) -> Self {
@@ -375,6 +379,7 @@ impl PostLine {
             fcy: None,
             dims: Dims::new(),
             deductibility: None,
+            taken_by: None,
         }
     }
     fn cleared_by(mut self, line: Uuid) -> Self {
@@ -418,6 +423,14 @@ impl Posting {
     pub fn is_balanced(&self) -> bool {
         let (d, c) = self.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(d, c), l| (d + l.debit, c + l.credit));
         d == c
+    }
+
+    /// A journal called the opening balances: the opening entry whatever its day, a move's (`migrate`) or a member's.
+    pub(crate) fn opening_by_name(&self) -> bool {
+        const NAMES: [&str; 5] =
+            ["opening balance", "الأرصدة الافتتاحية", "أرصدة افتتاحية", "الرصيد الافتتاحي", "رصيد افتتاحي"];
+        let memo = self.memo.trim().to_lowercase();
+        self.source == "journal" && NAMES.iter().any(|n| memo.starts_with(n))
     }
 }
 
@@ -1927,7 +1940,7 @@ fn advance_applied(e: &StoredExpense, m: &BillMoney, credits: &Credits) -> Optio
     let a = (credits.purchase)(p.applied_with?).filter(|a| credits.expensed(a))?;
     let lines = vec![
         PostLine::debit(&m.account, m.money),
-        PostLine::credit(acct::OTHER_EXPENSES, m.money).with_dims(&a.data.dims),
+        PostLine { taken_by: Some(e.id), ..PostLine::credit(acct::OTHER_EXPENSES, m.money).with_dims(&a.data.dims) },
     ];
     let reference = a.data.document_number.clone().unwrap_or_default();
     Some(entry(m.day, "expense", a.id, &reference, &format!("Advance applied: {}", a.data.supplier_name), lines))
@@ -3377,6 +3390,7 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
                 fcy: None,
                 dims: l.dims.clone(),
                 deductibility: None,
+                taken_by: None,
             })
             .collect(),
     })
@@ -4722,7 +4736,11 @@ fn tax_summary(
         }
         let id = p.source_id.unwrap_or_default();
         // The excess in this entry, and the deduction it is part of.
-        let excess = gaps.cost.get(&id).map(|share| {
+        let share = match p.lines.iter().find_map(|l| l.taken_by) {
+            Some(bill) => gaps.taken_back(id, bill),
+            None => gaps.cost.get(&id),
+        };
+        let excess = share.map(|share| {
             let of = deducted(p, chart, tag, before_tax);
             let Some((above, below)) = assets.get(&i) else {
                 out.market.add(share, of);
@@ -4748,7 +4766,7 @@ fn tax_summary(
             };
             let worn = worn / cost;
             // What an earlier return taxed is not added back here: this period deducts it.
-            if gaps.cost.get(&id).is_some_and(|share| share.taxed.is_zero()) {
+            if share.is_some_and(|share| share.taxed.is_zero()) {
                 out.depreciation.1 += (cost - left) * worn;
             }
             costs.push((deductibility, left, tag.private_percent, gaps.connected.contains(&id), worn));

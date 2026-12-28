@@ -187,7 +187,8 @@ pub fn ratio(hours: Option<Decimal>, full_time: Decimal) -> Option<Decimal> {
 /// higher. DIFC counts at least half the monthly pay as the basic wage (Art. 66(8)(b)), and a day of a month served or
 /// covered in part as a year's basic wage / 365 (Art. 66(8)(c)). The month the rate changes in is divided by its days
 /// (Art. 66(8)(c)(i)), on the basic wage, though the words there are "Monthly Wage": the rates of Art. 66(7) are of the
-/// Monthly Basic Wage.
+/// Monthly Basic Wage. A pay that changed among the days counts for its own (`EmployeeData::pays_in`), so that a run and a
+/// settlement sharing them come to the same.
 pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribution> {
     let s = e.eos.as_ref()?;
     let from = s.from().max(start);
@@ -202,17 +203,20 @@ pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribu
     let sixth_year = if dews { anniversary.next_day()? } else { anniversary };
     let (low, high) = (Decimal::new(583, 2), Decimal::new(833, 2));
     let split = sixth_year.clamp(from, end.next_day()?);
-    let basic = if dews { e.basic.max(e.fixed() / Decimal::TWO) } else { e.basic };
+    let basic = |p: &super::pay::Pay| if dews { p.basic.max(p.fixed() / Decimal::TWO) } else { p.basic };
     // The month as it is served, also when a run and the settlement share its days.
     let until = e.end_date.as_deref().and_then(v::parse_date).map_or(end, |d| d.min(last));
     let part = joining.max(s.from()) > first || until < last;
-    let (wage, per) = if dews && part && !(first < sixth_year && sixth_year <= until) {
-        (basic * Decimal::from(12), Decimal::from(365))
+    let (times, per) = if dews && part && !(first < sixth_year && sixth_year <= until) {
+        (Decimal::from(12), Decimal::from(365))
     } else {
-        (basic, Decimal::from(last.day()))
+        (Decimal::ONE, Decimal::from(last.day()))
     };
-    let before = round2(wage * days(from, split.previous_day()?) / per);
-    let after = round2(wage * days(split, end) / per);
+    let earned = |a: Date, b: Date| match a <= b {
+        true => round2(super::pay::weigh(&e.pays_in(a, b), b, basic).0 * times / per),
+        false => Decimal::ZERO,
+    };
+    let (before, after) = (earned(from, split.previous_day()?), earned(split, end));
     let (salary, amount) = (before + after, round2((before * low + after * high) / Decimal::ONE_HUNDRED));
     let rate = match (before.is_zero(), after.is_zero()) {
         (_, true) => low,
@@ -229,8 +233,8 @@ pub(crate) struct Terms {
     pub temporary: HashSet<Uuid>,
     /// GPSSA contribution salaries kept from January, or from the month of joining (`pension::bases`).
     pub bases: HashMap<Uuid, Decimal>,
-    /// Hired again within the month they left, whose contribution is counted already (`pension::rehired`).
-    pub rehired: HashSet<Uuid>,
+    /// The records of those hired again, whose contribution a month they share owes once (`pension::rehired`).
+    pub rehired: Vec<super::Employee>,
     /// The work days of each employee's week.
     pub weeks: crate::attendance::Weeks,
 }
@@ -241,7 +245,7 @@ impl Default for Terms {
             full_time: Decimal::from(48),
             temporary: HashSet::new(),
             bases: HashMap::new(),
-            rehired: HashSet::new(),
+            rehired: Vec::new(),
             weeks: Default::default(),
         }
     }
@@ -259,12 +263,17 @@ impl Terms {
         })
     }
 
-    /// The employee's pension with the contribution salary this run counts, for a line from `start`.
-    pub(super) fn pension(&self, e: &super::Employee, start: Date) -> Option<super::pension::Pension> {
-        let joined = v::parse_date(&e.data.joining_date).map(super::month_bounds);
-        if self.rehired.contains(&e.id) && joined == Some(super::month_bounds(start)) {
-            return None;
-        }
+    /// The records of the person of `e` employed in `month`, in the order they were hired, when there are others than `e`.
+    pub(super) fn records(&self, e: &super::Employee, month: Date) -> Option<Vec<&super::Employee>> {
+        let (first, last) = super::month_bounds(month);
+        let theirs = |o: &&super::Employee| o.id == e.id || e.data.one_person(&o.data).is_some();
+        let employed = |o: &&super::Employee| o.data.active_in(first, last).is_some();
+        let all: Vec<_> = self.rehired.iter().filter(theirs).filter(employed).collect();
+        (all.len() > 1 && all.iter().any(|o| o.id == e.id)).then_some(all)
+    }
+
+    /// The employee's pension with the contribution salary this run counts.
+    pub(super) fn pension(&self, e: &super::Employee) -> Option<super::pension::Pension> {
         let p = e.data.pension.clone()?;
         Some(super::pension::Pension { salary: p.salary.or_else(|| self.bases.get(&e.id).copied()), ..p })
     }
@@ -352,10 +361,8 @@ pub(super) fn take_over(run: &mut super::Run, runs: &[super::Run], employees: &[
     let taken =
         |r: &super::Run| r.data.lines.iter().filter_map(|l| l.taken_over).fold(Amounts::default(), |a, b| a + b);
     let before = approved().map(taken).fold(Amounts::default(), |a, b| a + b);
-    let named = |of: fn(&Amounts) -> Decimal| -> Decimal {
-        let all = approved().filter(|r| !of(&taken(r)).is_zero());
-        all.filter_map(|r| r.data.left_over.as_ref().map(of)).sum()
-    };
+    let named =
+        |of: fn(&Amounts) -> Decimal| -> Decimal { approved().filter_map(|r| r.data.left_over.as_ref().map(of)).sum() };
     // What the entries still give, of one account.
     let open = |of: fn(&Amounts) -> Decimal| -> Decimal {
         let brought = |(day, named, _): &&Outside| *day <= first || (*named && *day <= booked_on);
@@ -621,6 +628,49 @@ mod tests {
         let last = contribution(&e, date!(2023 - 01 - 01), date!(2023 - 01 - 31)).unwrap();
         // 30 days at 5.83% (11,612.90 → 677.03), the 31st at 8.33% (387.10 → 32.25).
         assert_eq!((last.salary, last.amount), (d("12000.00"), d("709.28")));
+    }
+
+    /// A raise from 10,000 to 16,000 on 16 November 2026 for someone who joined in 2024. Enrolled on the 16th, the 15 days
+    /// covered earned 16,000 × 15 / 30 = 8,000: 466.40 at 5.83%, by a run of the whole month or by the settlement of those
+    /// days. Enrolled before, 5,000 of 10,000 and 8,000 of 16,000: 757.90, in one go or in two. With the fifth anniversary on
+    /// the 21st: 20 days at 5.83% on 5,000 + 2,666.67 and 10 at 8.33% on 5,333.33, 446.967 + 444.266.
+    #[test]
+    fn contributions_follow_the_pay_of_the_days_they_cover() {
+        let e = |joined: &str, from: &str| EmployeeData {
+            joining_date: joined.into(),
+            basic: d("16000"),
+            pay_from: Some("2026-11-16".into()),
+            pay_before: vec![super::super::pay::Pay { basic: d("10000"), ..Default::default() }],
+            eos: Some(Eos { scheme: "savings".into(), from: from.into(), basic: None }),
+            ..Default::default()
+        };
+        let part = |e: &EmployeeData, a: u8, b: u8| {
+            let day = |n| date!(2026 - 11 - 01).replace_day(n).unwrap();
+            contribution(e, day(a), day(b)).map(|c| (c.salary, c.amount))
+        };
+        let enrolled = e("2024-01-01", "2026-11-16");
+        let covered = Some((d("8000.00"), d("466.40")));
+        assert_eq!((part(&enrolled, 1, 30), part(&enrolled, 16, 30), part(&enrolled, 1, 15)), (covered, covered, None));
+        let before = e("2024-01-01", "2024-01-01");
+        assert_eq!(part(&before, 1, 30), Some((d("13000.00"), d("757.90"))));
+        assert_eq!((part(&before, 1, 15), part(&before, 16, 30)), (Some((d("5000.00"), d("291.50"))), covered));
+        assert_eq!(part(&e("2021-11-21", "2021-11-21"), 1, 30), Some((d("13000.00"), d("891.23"))));
+        // The run's line, which keeps the pays of its days, comes to the same.
+        let staff = super::super::Employee { id: Uuid::nil(), data: enrolled };
+        let line = super::super::new_line(&staff, date!(2026 - 11 - 01), date!(2026 - 11 - 30), &Terms::default());
+        assert_eq!(line.scheme.map(|c| (c.salary, c.amount)), covered);
+        // A pension that counts days likewise: ADPF from the 16th on 16,000, 11% and 15% for half the month.
+        let insured = EmployeeData {
+            pension: Some(super::super::pension::Pension {
+                scheme: "adpf".into(),
+                registered_on: "2026-11-16".into(),
+                ..Default::default()
+            }),
+            ..staff.data.clone()
+        };
+        let staff = super::super::Employee { id: Uuid::nil(), data: insured };
+        let line = super::super::new_line(&staff, date!(2026 - 11 - 01), date!(2026 - 11 - 30), &Terms::default());
+        assert_eq!(line.pension.map(|c| (c.salary, c.employee)), Some((d("16000.00"), d("880.00"))));
     }
 
     #[test]

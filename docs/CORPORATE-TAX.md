@@ -677,7 +677,8 @@ lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transfer
 a loss (Art. 21(2)(d)). Remove the transfer before electing relief or withdraw the election before
 setting a transfer (409 `loss_transfer_under_sbr`). Approval rechecks both returns, so the approver
 needs tax read access in the other company. If the amounts or eligibility changed, reconcile both
-returns before approval (409 `loss_transfer_changed`). A voluntary disclosure of the transferor's filed return that leaves it less to give
+returns before approval (409 `loss_transfer_changed`). A receiver is held to its own transfer in the transferor's return as
+corrected, not to the others (test `a_receiver_is_held_to_its_own_transfer`). A voluntary disclosure of the transferor's filed return that leaves it less to give
 shows schedule 17.3 as corrected (the transfers in order, up to what is left) and lists each receiver whose transfer
 shrank (`transfers_reduced`: `{ company, name, trn, filed, corrected }`; test
 `a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer`), and is submitted though no tax changes. The
@@ -1221,7 +1222,7 @@ approved without it held the whole difference at once: later periods add nothing
 tags apply there to the rest of the cost. The election of
 MD134 Art. 3(2), to recognise the excess on an asset at once, is not offered. An advance to a supplier counts for what no bill of the
 same schedule has taken up of it (AED 300,000 ahead, applied to a bill of 300,000, is one payment of 300,000, also for the
-disclosure limits); on the cash basis, which deducts it when paid, the part a bill took up has the bill's share. An advance
+disclosure limits); on the cash basis, which deducts it when paid, the part a bill took up has the bill's share and the bill takes it back at that share: 400,000 ahead, of which 300,000 for goods worth 240,000 and 100,000 worth 70,000, adds back 60,000 and 30,000. An advance
 of December for a bill of June is in both years' schedules, each with its market value (tests
 `an_advance_to_a_connected_person_counts_once`, `an_advance_billed_in_the_next_year_counts_in_its_own`). Income follows the
 same rule as costs: a fee for October to December invoiced in January is in the schedule of the year that earned it (tests

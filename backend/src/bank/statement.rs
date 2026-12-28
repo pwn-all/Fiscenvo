@@ -237,19 +237,21 @@ fn mark(word: &str) -> Result<Option<bool>, ()> {
 fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<Decimal> {
     let s: String = latin_digits(raw)
         .chars()
-        // Thousands apostrophes, a spreadsheet's `="1.00"`, and the marks that order right-to-left text.
+        // The marks that order right-to-left text.
         .filter(|c| {
-            !matches!(c, '\'' | '’' | '=' | '"' | '\u{feff}' | '\u{61c}')
+            !matches!(c, '\u{feff}' | '\u{61c}')
                 && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .map(|c| match c {
             '−' | '﹣' | '－' | '–' => '-',
             '＋' => '+',
+            '\'' | '’' | '＇' => ' ', // thousands, as a space does
             c if c.is_whitespace() => ' ',
             c => c,
         })
         .flat_map(char::to_uppercase)
         .collect();
+    let s = s.trim_matches(['=', '"', ' ']); // a spreadsheet's `="1.00"`
     let (point, group) = if decimal_comma { (',', '.') } else { ('.', ',') };
     let (mut start, mut end) = (s.find(|c: char| c.is_ascii_digit())?, s.rfind(|c: char| c.is_ascii_digit())? + 1);
     if s[..start].ends_with([point, group]) {
@@ -274,7 +276,7 @@ fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<
         }
     }
     let signs = |part: &str| part.chars().filter(|c| sign(*c)).collect::<String>();
-    let s = format!("{}{}{}", signs(&s[..start]), s[start..end].replace(' ', ""), signs(&s[end..]));
+    let s = format!("{}{}{}", signs(&s[..start]), s[start..end].replace(' ', &group.to_string()), signs(&s[end..]));
     let (digits, sign) = if let Some(n) = s.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
         (n, Some(true))
     } else if let Some(n) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
@@ -1089,12 +1091,37 @@ mod tests {
         assert_eq!(amount("1,234.56 CR", false), Some(d("1234.56")));
         assert_eq!(amount("AED 1,050.00", false), Some(d("1050.00")));
         assert_eq!(amount("1.234,56", true), Some(d("1234.56")));
-        for raw in ["١٬٢٣٤٫٥٦", "۱٬۲۳۴٫۵۶", "१,२३४.५६", "１,２３４.５６"] {
+        for raw in [
+            "١٬٢٣٤٫٥٦",
+            "۱٬۲۳۴٫۵۶",
+            "१,२३४.५६",
+            "１,２３４.５６",
+            "１，２３４．５６",
+            "＋1 234.56",
+            "1'234.56",
+            "=\"1234.56\"",
+        ] {
             assert_eq!(amount(raw, false), Some(d("1234.56")), "{raw}");
+        }
+        assert_eq!(amount("－１２３．４５", false), Some(d("-123.45")));
+        assert_eq!(amount("１．２３４，５６", true), Some(d("1234.56")));
+        // A mark between digits that is neither the decimal nor the thousands mark is never dropped.
+        for raw in ["123·45", "١٢٣،٤٥", "123/45", "123\"45", "123=45", "123 45", "123'45", "１２３。４５"]
+        {
+            assert_eq!((amount(raw, false), amount(raw, true)), (None, None), "{raw}");
         }
         assert_eq!(date("٠٥/١٢/٢٠٢٦", "dmy"), date("05/12/2026", "dmy"));
         assert_eq!(amount("", false), None);
         assert_eq!(amount("1.2.3", false), None);
+    }
+
+    /// Full-width digits with their own marks: 123.45 out, 1,234.50 in; the row with an unknown mark is an error.
+    #[test]
+    fn a_full_width_statement_keeps_its_decimals() {
+        let text = "Date,Description,Amount\n2026-11-02,Fee,－１２３．４５\n2026-11-03,Sale,１，２３４．５０\n2026-11-04,Fee,１２３。４５\n";
+        let p = parse(text, "csv", None).unwrap();
+        assert_eq!(p.lines.iter().map(|l| l.amount).collect::<Vec<_>>(), [d("-123.45"), d("1234.50")]);
+        assert_eq!(p.errors.len(), 1);
     }
 
     /// A separator that cannot be a thousands separator is never dropped: `15,00` is 15 or unreadable, never 1500.

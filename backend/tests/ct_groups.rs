@@ -4319,6 +4319,56 @@ async fn a_shrunk_loss_transfer_is_disclosed_by_both_companies() {
     );
 }
 
+/// The correction of a giver's filed return reduces one of its two transfers: 600,000 of its 2025 loss to B, owned since
+/// 2025, and the 300,000 of 2024 to C, owned throughout. +400,000 leaves a 2025 loss of 200,000: B gets 200,000, C its
+/// 300,000. C's return is approved as it is, 700,000 taxed 29,250; B's, which still takes 600,000, is not.
+#[tokio::test]
+async fn a_receiver_is_held_to_its_own_transfer() {
+    let Some((mut ceo, _)) = owner("ctg-lt-own").await else { return };
+    let a = company(&mut ceo, "Falcon Ventures LLC", "100234234200003").await;
+    let b = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let c = company(&mut ceo, "Falcon Trading LLC", "100456456400003").await;
+    for (cid, entry) in [
+        (&a, journal("2024-06-30", "6300", "1010", "300000")),
+        (&a, journal("2025-06-30", "6300", "1010", "600000")),
+        (&b, journal("2025-03-31", "1010", "4000", "1000000")),
+        (&c, journal("2025-03-31", "1010", "4000", "1000000")),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(entry)).await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [a, b, c] }))).await;
+    let transfers = format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap());
+    for (to, amount, since) in [(&b, "600000", "2025-01-01"), (&c, "300000", "2023-06-01")] {
+        let transfer = json!({ "from": a, "to": to, "period_start": "2025-01-01", "amount": amount, "ownership": "100",
+                               "owner": "Holding", "held_since": since, "confirmed": true });
+        ceo.ok("PUT", &transfers, Some(transfer)).await;
+    }
+    let ct = |id: &str| format!("/api/companies/{id}/filings/ct/2025-01-01");
+    for id in [&a, &b, &c] {
+        for item in fiscenvo::filings::CT_CHECKLIST {
+            ceo.ok("POST", &format!("{}/confirm", ct(id)), Some(json!({ "item": item }))).await;
+        }
+    }
+    ceo.ok("POST", &format!("{}/approve", ct(&a)), None).await;
+    let filed = json!({ "reference": "CT-25", "filed_at": "2026-06-30" });
+    ceo.ok("POST", &format!("{}/mark-filed", ct(&a)), Some(filed)).await;
+    let body = json!({ "rows": [{ "box": "taxable_income", "amount": "400000" }], "reason": "Sales left out",
+                       "aware_on": "2026-12-01" });
+    let vd = ceo.ok("POST", &format!("{}/disclosures", ct(&a)), Some(body)).await;
+    let reduced = &vd["transfers_reduced"];
+    assert_eq!((reduced.as_array().unwrap().len(), &reduced[0]["corrected"]), (1, &json!("200000.00")), "{reduced}");
+    let path = format!("/api/companies/{a}/disclosures/{}", vd["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{path}/approve"), None).await;
+    let sent = json!({ "reference": "VD-25", "submitted_on": "2026-12-01" });
+    ceo.ok("POST", &format!("{path}/submit"), Some(sent)).await;
+
+    let approved = ceo.ok("POST", &format!("{}/approve", ct(&c)), None).await;
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(ceo.ok("GET", &ct(&c), None).await["ct"]["tax_due"], "29250.00");
+    let (status, err) = ceo.call("POST", &format!("{}/approve", ct(&b)), None).await;
+    assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("loss_transfer_changed")), "{err}");
+}
+
 /// A group disclosure lists the group's later filed returns that used R&D credit it no longer leaves them (CD 215/2025
 /// Art. 6; MD 24/2026 Art. 13): January 2026 (a short first Tax Period set in the database, nil) claims 90,000; February
 /// (a financial year ending in February, 1,375,000, tax 90,000) uses all of it; January corrected by +1,375,000 uses it

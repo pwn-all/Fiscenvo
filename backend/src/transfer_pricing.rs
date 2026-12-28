@@ -738,6 +738,9 @@ pub struct Gaps {
     /// deduction of an asset loses the same share; MD 134/2023 Art. 3, which first excludes the whole of it until the
     /// book value is down to market value, is for transfers between Related Parties.
     pub limited: HashSet<Uuid>,
+    /// Of an advance bills took up, by the bill (none: what no bill of its schedule took up): the share of that part. `cost`
+    /// has the advance's whole payment, what a bill takes back of it has its own part's (`Gaps::taken_back`).
+    pub advances: HashMap<(Uuid, Option<Uuid>), Gap>,
     /// Sale → the share its income is below (`up`) or above (`down`) market value.
     pub income: HashMap<Uuid, Gap>,
     /// Sale of several types → the share of each type's own income that brings it to market value (`Gap::revenue`).
@@ -755,17 +758,23 @@ pub struct Gaps {
 }
 
 impl Gaps {
+    /// The share of the cost bill `by` takes back of advance `id`: what the payment counted for that part.
+    pub fn taken_back(&self, id: Uuid, by: Uuid) -> Option<&Gap> {
+        self.advances.get(&(id, Some(by))).or_else(|| self.advances.get(&(id, None))).or_else(|| self.cost.get(&id))
+    }
+
     /// Adds the documents of earlier periods.
     pub fn extend(&mut self, earlier: &Gaps) {
         self.cost.extend(&earlier.cost);
         self.limited.extend(&earlier.limited);
+        self.advances.extend(&earlier.advances);
         self.income.extend(&earlier.income);
         self.types.extend(earlier.types.iter().map(|(id, by)| (*id, by.clone())));
     }
 
     /// The same documents once a return has taxed their whole difference: nothing is left to add.
     pub fn taxed(mut self) -> Self {
-        for g in self.cost.values_mut() {
+        for g in self.cost.values_mut().chain(self.advances.values_mut()) {
             *g = Gap { taxed: g.up, ..Default::default() };
         }
         self.income.clear();
@@ -776,6 +785,7 @@ impl Gaps {
     pub fn at_once(mut self, s: &Schedule) -> Self {
         self.cost.clear();
         self.limited.clear();
+        self.advances.clear();
         for g in self.income.values_mut() {
             (g.up, g.down) = (Decimal::ZERO, Decimal::ZERO);
         }
@@ -862,6 +872,7 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
         let mut share = Gap::default();
         for (from, amount) in t.billed.iter().chain([&(id, t.amount)]) {
             share.add(&of(from), *amount / whole);
+            out.advances.insert((id, (*from != id).then_some(*from)), of(from));
         }
         if share != Gap::default() {
             out.cost.insert(id, share);
@@ -1160,6 +1171,9 @@ mod tests {
         assert_eq!((s.connected.len(), s.connected[0].value, s.upward), (2, d("400"), d("90")));
         let g = gaps(&s, &txns("100"));
         assert_eq!((share(&g, &bill), share(&g, &advance)), (d("0.2"), d("0.225")));
+        // Each bill takes back what its part was counted at: this one 20%, one of a later year the advance's own 30%.
+        let back = |by| g.taken_back(advance, by).unwrap().up.round_dp(6);
+        assert_eq!((back(bill), back(Uuid::now_v7())), (d("0.2"), d("0.3")));
 
         let s = schedule(parties, &txns("0"), &BTreeMap::from([(key("connected"), worth("240"))]));
         assert_eq!((s.connected.len(), s.connected[0].value, s.upward), (1, d("300"), d("60")));

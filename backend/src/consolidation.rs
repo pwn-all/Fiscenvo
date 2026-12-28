@@ -776,7 +776,8 @@ fn exchange(books: &[&Books], links: &[HashMap<Uuid, (usize, bool)>], to: Date) 
                 || !crate::statements::purchase_open(e, to).is_zero()
                 || !s.doc.retention_held(&t, to).is_zero()
                 || !crate::expenses::retention_held(e).is_zero();
-            // Another currency or amount, or a debt written off, is a difference to look at.
+            // Another currency, amount or split of it into net and VAT, or a debt written off, is a difference to look at:
+            // the rates explain only what is left of an equal net.
             if open
                 || s.imported.is_some()
                 || s.doc.deemed
@@ -784,6 +785,7 @@ fn exchange(books: &[&Books], links: &[HashMap<Uuid, (usize, bool)>], to: Date) 
                 || !s.doc.write_offs.is_empty()
                 || s.doc.input.currency != e.data.currency
                 || t.tax_inclusive != e.data.gross()
+                || t.tax_inclusive - t.tax_total != e.data.net_amount
             {
                 continue;
             }

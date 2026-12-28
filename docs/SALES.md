@@ -259,11 +259,14 @@ the company (and which an API token or an external scheduler can call). Sales au
    run (crash, closed tab) never skips a date. If the draft cannot be created, nothing is claimed and
    the schedule is paused with the reason; if issuing fails, the draft stays linked and the schedule
    is paused. Issuing follows the commit: when it was cut off (the server stopped), the next run issues the draft and
-   emails it as the schedule says, once. One a person changed since, one sent for approval and one of a paused schedule or
-   of one that no longer issues by itself stay drafts (test
-   `a_run_cut_off_before_issuing_is_finished_by_the_next_visit`). A schedule is worked on by one run at a time; one that
-   stopped with the server gives way after at most ten minutes. An email
-   that was cut off after its invoice was issued is sent by hand. The web app asks before it saves or resumes a schedule
+   emails it once, to the recipients and with the message the schedule had when it made the draft (kept with the run, sealed,
+   until it was tried), whatever the schedule says by then (test `an_interrupted_run_sends_to_the_customer_it_billed`). A draft
+   a person changed since, or one of a schedule that no longer issues or sends by itself, stays a draft and the schedule says
+   so (`last_error`); one sent for approval and one of a paused schedule stay as they are (test
+   `a_run_cut_off_before_issuing_is_finished_by_the_next_visit`). Every run issues only the version of the draft it made. A
+   schedule is worked on by one run at a time; one that
+   stopped with the server gives way after at most ten minutes. After a run
+   cut off between issuing and the email, the schedule asks to check whether the customer got the invoice. The web app asks before it saves or resumes a schedule
    (invoices, bills, journals) that would make two or more documents of past dates (`web/src/lib/schedules.ts`): all of
    them, or the next date as `start_date`; the API makes no such check.
 2. **Payment reminders** for issued invoices due or overdue with email or a consented WhatsApp template.

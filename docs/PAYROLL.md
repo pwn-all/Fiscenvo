@@ -298,8 +298,11 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   takes back what is not owed of its contributions: on 10,000 with a last day of 20 November, everything under Law 7/1999 (500
   to the employee, 1,250 of the employer's cost), nothing under Decree-Law 57/2023, ten of thirty days for the other funds
   (test `a_settlement_takes_back_contributions_not_owed`). Where pension details changed, approval asks to [make the draft again](#a-draft-made-again).
-- **Hired again within the month they left** (two records of one person): the GPSSA month counts in full on the first record,
-  so the new one's line has no contribution for that month (Decree-Law 57/2023 Art. 11(3): one insured person, one month).
+- **Hired again within the month they left** (two records of one person): the GPSSA month counts in full, once (Decree-Law 57/2023
+  Art. 11(3): one insured person, one month), on the first record that has pay for it. All ten days of the first record unpaid,
+  the new one's line has the whole contribution; typed as paid again, it goes back. A contribution on an approved run stays there,
+  and other lines and settlements of the month take only what it leaves (test
+  `a_month_hired_again_in_owes_its_pension_on_the_paid_record`).
   Under Law 7/1999 the partial final month is left out and the new record's joining month counts; other funds count the days of
   each.
 - **A share larger than half the pay** (a national who joins in the last days of a month, a month mostly on unpaid
@@ -565,7 +568,10 @@ the savings scheme changes on the anniversary: 15 and 15 days, 1,416.00.
 
 In any other month DIFC covers in part (joining, leaving, a scheme that starts within it) a day counts as the annual basic
 wage / 365 (Art. 66(8)(c)): leaving on 15 December with a basic of 20,000 after five years is 240,000 × 15 / 365 =
-9,863.01 × 8.33% = 821.59. The savings scheme takes the month's basic salary by its days. A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
+9,863.01 × 8.33% = 821.59. The savings scheme takes the month's basic salary by its days. A pay that changes within the
+month counts for the days it covers: raised from 10,000 to 16,000 and enrolled on 16 November, 16,000 × 15 / 30 × 5.83% = 466.40, also
+when the settlement of those days is approved before the month's run (test
+`savings_contributions_are_the_same_in_either_order`). A pension fund that counts days does the same. A final settlement that pays salary days carries the contribution for them (a contribution is pro rata in
 the last month, DIFC Employment Law Art. 66(7)). Unpaid leave does not lower or stop it (Art. 66(8)(a)(iii)): where the whole
 last month was unpaid, the settlement or the month's run carries it, whichever is approved first, 699.60 on 12,000. Where the
 month's run had contributed for days after the last one, the settlement takes the difference back. For DEWS the basic salary counts as at least half the monthly pay
@@ -931,11 +937,12 @@ are provisions already made. The next approved run counts them as held, posts on
 earned, and says in one line what it took over (`taken_over`; `lines[].taken_over` per employee).
 
 - **What counts**: what entries other than payroll's put on these accounts up to the first day of the first approved run's
-  month, and a journal whose memo begins with "Opening balance" (a move's does) whatever its date, less what later entries took
+  month, and a journal whose memo begins with "Opening balance" or الأرصدة الافتتاحية (a move's does) whatever its date, less what later entries took
   off again. Other journals after that day that add to a provision are left alone.
 - **Never more than was earned.** Gratuity and leave are worked out in full for every employee by the runs, so the entry covers
   up to all of it; an air ticket covers what the months since the joining day have earned of the current ticket. What is left over
-  is nobody's: the approval names it (`left_over`) and it stays on its account until you release it with a journal (Dr the
+  is nobody's, also when no one had earned any of it yet: the approval names it once (`left_over`), later approvals do not take it
+  over, and it stays on its account until you release it with a journal (Dr the
   provision, Cr 6310, 6330 or 6340).
 - **Afterwards** each employee's provision is what the runs hold for them, so the final settlement empties it. A settlement
   approved before any run takes the entry over for the leaver.

@@ -16,12 +16,12 @@ function digitValue(d: string): string {
 	return String(n % 10);
 }
 
-/** The digits of every script, and the Arabic separators, as ASCII (`validate::latin_digits` on the server). */
+/** The digits of every script, and the Arabic and full-width separators, as ASCII (`validate::latin_digits` on the server). */
 export function normalizeDigits(s: string): string {
 	return s
 		.replace(/(?![0-9])\p{Nd}/gu, digitValue)
-		.replace(/٫/g, '.') // Arabic decimal separator
-		.replace(/٬/g, ','); // Arabic thousands separator
+		.replace(/[٫．]/g, '.') // decimal separators
+		.replace(/[٬，]/g, ','); // thousands separators
 }
 
 /** Before an amount a person typed or a file brought: invisible, it stays with the text through every form, so "15.000" typed
