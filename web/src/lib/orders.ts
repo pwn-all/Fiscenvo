@@ -2,6 +2,7 @@
 import { decimalInput, fmtCents, lineNet, parseDec } from './calc.ts';
 import type { Customer, Invoice, Line, Totals } from './types.ts';
 import type { LotLine } from './items.ts';
+import { isDecimal } from './validators.ts';
 
 export type OrderStatus = 'draft' | 'confirmed' | 'closed' | 'cancelled';
 export type Fill = 'none' | 'partial' | 'full';
@@ -35,6 +36,15 @@ export function progressStep(p: Pick<Progress, 'ordered' | 'invoiced' | 'drafted
 	if (increment <= 0n) return null;
 	const quantity = `${increment / 10000n}.${String(increment % 10000n).padStart(4, '0')}`;
 	return { percent, cents: lineNet({ ...line, quantity }) };
+}
+
+/** Why a typed percentage bills nothing (`done`: billed so far): no number, or less than that already. Null for a line left
+ * alone or where it was. */
+export function progressError(done: number, input?: string): 'invalid_decimal' | 'out_of_range' | null {
+	const percent = decimalInput(input ?? '').trim();
+	if (!percent) return null;
+	if (!isDecimal(percent, 28)) return 'invalid_decimal';
+	return Number(percent) < done - 0.0001 ? 'out_of_range' : null;
 }
 
 export type OrderSummary = {
@@ -79,6 +89,8 @@ export type Order = Omit<Invoice, 'kind' | 'status'> & {
 	overdue: boolean;
 	deliveries: { id: string; number: string; status: DeliveryStatus; date: string; received_by: string | null }[];
 	invoices: OrderDoc[];
+	/** What its advances, drafts included, leave of its net for another one. */
+	advance_room: string;
 	/** Progress billing: the value (net), certified on issued invoices, retention held, deposits left to recover. */
 	contract: { value: string; certified: string; percent: string; to_bill: string; retention_held: string; advance_left: string };
 };
@@ -154,10 +166,11 @@ export function deadlineState(deadline: string | null, overdue: boolean, today: 
 
 /**
  * The lines of a deposit (a tax invoice for an advance) as the server makes them: one per VAT category of the
- * order, each the category's share of the advance (`percent` of its net, or `amount` spread by net). A preview:
- * the server's own split is the one issued.
+ * order, each the category's share of the advance (`percent` of its net, or `amount` spread by net). `room`: what the
+ * order's earlier advances leave of its net; percentages that make up the whole may round a fils over it in each
+ * category, and the last one takes what is left. A preview: the server's own split is the one issued.
  */
-export function depositLines(breakdown: Totals['breakdown'], opts: { percent?: string; amount?: string }): Line[] {
+export function depositLines(breakdown: Totals['breakdown'], opts: { percent?: string; amount?: string }, room?: string): Line[] {
 	const parts = breakdown.filter((b) => (parseDec(b.taxable)?.v ?? 0n) > 0n);
 	const cents = (s: string) => {
 		const d = parseDec(s);
@@ -169,16 +182,17 @@ export function depositLines(breakdown: Totals['breakdown'], opts: { percent?: s
 	if (!total || (!pct && !amount)) return [];
 	// Half away from zero, like the server.
 	const div = (n: bigint, d: bigint) => (n * 2n + d) / (d * 2n);
-	let left = amount ? cents(opts.amount!) : 0n;
+	const shares = parts.map((b) => (pct ? div(cents(b.taxable) * pct.v, 100n * 10n ** BigInt(pct.s)) : div(cents(opts.amount!) * cents(b.taxable), total)));
+	const over = pct && room !== undefined ? shares.reduce((a, s) => a + s, 0n) - cents(room) : 0n;
+	const capped = over > 0n && over <= BigInt(parts.length) && cents(room!) > 0n;
+	let left = pct ? cents(room ?? '0') : cents(opts.amount!);
 	return parts.map((b, i) => {
-		let share: bigint;
-		if (pct) share = div(cents(b.taxable) * pct.v, 100n * 10n ** BigInt(pct.s));
-		else {
-			share = i === parts.length - 1 ? left : div(cents(opts.amount!) * cents(b.taxable), total);
+		let share = shares[i]!;
+		if (!pct || capped) {
 			// Rounding several small shares up must not make the last category negative.
-			if (share > left) share = left;
+			if (i === parts.length - 1 || share > left) share = left;
+			left -= share;
 		}
-		left -= share;
 		return { description: '', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: fmtCents(share), tax_category: b.category };
 	});
 }

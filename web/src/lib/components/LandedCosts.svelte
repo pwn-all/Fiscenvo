@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { ApiError, get, post } from '#lib/api.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -194,7 +195,7 @@
 		{ label: t('lot.step_receipts'), done: step > 3 },
 		{ label: t('lot.step_preview'), done: false }
 	]);
-	const pickedValue = $derived(picked.reduce((a, r) => a + Number(r.value), 0).toFixed(2));
+	const pickedValue = $derived(sumAmounts(picked.map((r) => r.value)));
 	const perUnit = (l: LandedCost['lines'][number]) => (Number(l.quantity) ? ((Number(l.value) + Number(l.amount)) / Number(l.quantity)).toFixed(2) : '0');
 </script>
 

@@ -4,7 +4,7 @@
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { autoMap, mapPayroll, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import { autoMap, INVALID_CELL, mapPayroll, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
 	import type { ImportPreset, PayrollImportReport, PayrollSettings, Run } from '#lib/payroll.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -55,6 +55,7 @@
 		report = null;
 		file = null;
 		fixes = {};
+		createUnknown = false; // said of the people of another file
 		try {
 			const xlsx = /\.xlsx$/i.test(picked.name);
 			const parsed = xlsx ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await readText(picked));
@@ -72,6 +73,11 @@
 	const presetOpts = $derived([{ value: -1, label: t('pim.preset_auto') }, ...presets.map((p, i) => ({ value: i, label: p.name }))]);
 	const dateFmts = $derived((['DMY', 'MDY', 'YMD'] as const).map((f) => ({ value: f, label: tc('io.date', f) })));
 	const lineOf = (row: number) => file?.rows[row]?.line ?? row + 2;
+	const NUMBERS = ['basic', 'housing', 'transport', 'other_allowances', 'overtime', 'deductions', 'net', 'employer_costs', 'leave_days'];
+	/** Cells no number could be read from, named by their row before anything is sent. */
+	const unread = $derived(
+		rows.flatMap((r, i) => NUMBERS.filter((f) => (r as Record<string, unknown>)[f] === INVALID_CELL).map((f) => t(f === 'leave_days' ? 'pim.whole_days' : 'pim.no_number', { line: lineOf(i), field: fieldLabel(f) })))
+	);
 	const locked = $derived(!!report?.existing_run && !report.replaces_draft);
 	const ready = $derived(!!report && report.problems === 0 && !locked && (report.new_employees === 0 || createUnknown));
 
@@ -213,8 +219,16 @@
 				{/if}
 			{/if}
 
+			{#if unread.length}
+				<div class="alert danger" role="alert">
+					<ul class="plain">
+						{#each unread.slice(0, 20) as line (line)}<li>{line}</li>{/each}
+						{#if unread.length > 20}<li>{t('io.more_rates', { n: unread.length - 20 })}</li>{/if}
+					</ul>
+				</div>
+			{/if}
 			<div class="row end">
-				<button type="button" class="btn" onclick={check} disabled={busy || !month}>{t('io.check')}</button>
+				<button type="button" class="btn" onclick={check} disabled={busy || !month || unread.length > 0}>{t('io.check')}</button>
 				{#if report}
 					<button type="button" class="btn primary" onclick={run} disabled={busy || !ready}>{t('pim.import_n', { n: report.totals.employees })}</button>
 				{/if}

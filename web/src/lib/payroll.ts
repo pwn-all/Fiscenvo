@@ -54,6 +54,8 @@ export type Pension = {
 export type Contribution = { scheme: string; salary: string; employee: string; employer: string; government: string; gratuity?: boolean };
 export type DeductionKind = 'loan' | 'advance' | 'absence' | 'penalty' | 'overpayment' | 'damage' | 'iloe_fine' | 'other';
 export type Deduction = { kind: DeductionKind; amount: string; loan_id?: string | null; note?: string | null };
+/** The deductions someone typed: a row left as it was added goes, one with a note or a kind but no amount is asked for it. */
+export const typedDeductions = (items: Deduction[]): Deduction[] => items.filter((d) => d.amount.trim() || d.note?.trim() || d.kind !== 'other');
 /** A monthly pay with the day it applies from (none: since the employee joined). */
 export type Pay = { from?: string | null; basic: string; housing: string; transport: string; other_allowances: string };
 export const fixedPay = (p: Pay) => sumAmounts([p.basic, p.housing, p.transport, p.other_allowances]);

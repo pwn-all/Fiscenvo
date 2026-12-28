@@ -124,6 +124,19 @@ impl PriceListData {
             && date(&self.valid_to).is_none_or(|t| day <= t)
     }
 
+    /// `item`'s prices on this list, each from the quantity it starts at, as a till without the network needs them
+    /// (`price`, the largest quantity reached): the percent's from none, then its own.
+    pub fn steps(&self, item: &Item) -> Vec<PriceBreak> {
+        let base = self.percent_price(item).map(|price| PriceBreak { item_id: item.id, price, ..Default::default() });
+        base.into_iter().chain(self.items.iter().filter(|b| b.item_id == item.id).cloned()).collect()
+    }
+
+    fn percent_price(&self, item: &Item) -> Option<Decimal> {
+        let p = self.percent.filter(|_| item.data.currency == self.currency)?;
+        let price = item.data.price * (Decimal::ONE_HUNDRED + p) / Decimal::ONE_HUNDRED;
+        Some(price.round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero).normalize())
+    }
+
     /// What `item` sells at on this list for `quantity` on `day`, in the list's currency: its own price for the largest
     /// quantity break reached, else the catalogue price with the list's percent (an item priced in the list's currency
     /// only); `None` when the list does not price it then.
@@ -135,9 +148,7 @@ impl PriceListData {
         if let Some(b) = own.max_by_key(|b| b.min_quantity) {
             return Some(b.price);
         }
-        let p = self.percent.filter(|_| item.data.currency == self.currency)?;
-        let price = item.data.price * (Decimal::ONE_HUNDRED + p) / Decimal::ONE_HUNDRED;
-        Some(price.round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero).normalize())
+        self.percent_price(item)
     }
 }
 
@@ -363,6 +374,11 @@ mod tests {
         assert_eq!(markup.price(&item("33.333"), d("1"), day), Some(d("37.4996")));
         let usd = PriceListData { percent: Some(d("-10")), currency: "USD".into(), ..Default::default() };
         assert_eq!(usd.price(&item("100"), d("1"), day), None);
+        // What a till without the network is given: the percent's price from no quantity on, then each break.
+        let steps =
+            |l: &PriceListData| l.steps(&item("100")).iter().map(|b| (b.min_quantity, b.price)).collect::<Vec<_>>();
+        assert_eq!(steps(&trade), [(d("0"), d("90")), (d("10"), d("88")), (d("50"), d("85"))]);
+        assert_eq!(steps(&PriceListData { percent: None, ..trade.clone() }), [(d("10"), d("88")), (d("50"), d("85"))]);
         // Valid from 1 March to 31 March: the day before and the day after fall back to the catalogue.
         trade.valid_from = Some("2027-03-01".into());
         trade.valid_to = Some("2027-03-31".into());

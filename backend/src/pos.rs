@@ -171,6 +171,30 @@ pub struct PosCurrency {
 }
 
 impl PosSettings {
+    /// The day the rate `rate` of `code` was published, when a till on a session opened on `opened` can have it for a
+    /// sale on `day`: one entered for that day or before, and no older than the last one published before the session
+    /// opened. Not the till's word alone, which could name any rate.
+    fn published(&self, code: &str, rate: Decimal, opened: time::Date, day: time::Date) -> Option<time::Date> {
+        let entered: Vec<(time::Date, Decimal)> = self
+            .earlier_rates
+            .iter()
+            .chain(&self.currencies)
+            .filter(|c| c.code == code)
+            .filter_map(|c| crate::validate::parse_date(&c.date).filter(|d| *d <= day).map(|d| (d, c.rate)))
+            .collect();
+        let first = entered.iter().map(|(d, _)| *d).filter(|d| *d < opened).max();
+        entered.iter().filter(|(d, r)| *r == rate && first.is_none_or(|f| *d >= f)).map(|(d, _)| *d).max()
+    }
+
+    /// How the rate `rate` a till printed differs from the one of the sale's day, for the manager.
+    fn other_rate(&self, code: &str, rate: Decimal, day: time::Date) -> Option<String> {
+        match self.rate_on(code, day) {
+            Ok(now) if now == rate => None,
+            Ok(now) => Some(format!("{code}: taken at {rate}, the day's rate is {now}")),
+            Err(_) => Some(format!("{code}: taken at {rate}, no rate was entered for the day")),
+        }
+    }
+
     /// The rate of a configured currency for a supply on `day` (Decree-Law Art. 69: the date of supply): the
     /// latest one entered as published on or before that day, so an offline sale sent later keeps its own
     /// day's rate; refused once it is older than the day before (`409 rate_outdated`).
@@ -999,6 +1023,9 @@ async fn state(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Va
         "vat_first_period_end": day(cal.as_ref().and_then(|c| c.vat_first_end)),
         "vat_final_period_end": day(cal.as_ref().and_then(|c| c.vat_final)),
     });
+    // What else such a till has to refuse before it prints a receipt: a tag outside the scheme, cash of nobody named.
+    out["tourist_refunds"] = json!(cal.as_ref().is_some_and(|c| c.tourist_refunds));
+    out["cash_limit"] = json!(crate::aml::walk_in_cash_limit(&st, &ctx).await?);
     Ok(Json(out))
 }
 
@@ -1590,6 +1617,9 @@ pub struct SaleIn {
     pub quote: Option<String>,
     /// The tourist's tax-free tag (Tax Refunds for Tourists Scheme): `InvoiceInput::tax_free_tag`.
     pub tax_free_tag: Option<String>,
+    /// AED per unit the till values other currencies at (the sale's, foreign cash), by currency: the change given
+    /// follows from it. A sale made without the network keeps them; online another rate of the day refuses the sale.
+    pub rates: HashMap<String, Decimal>,
 }
 
 /// Authenticated by the company key and bound to the session and client sale id. A price list can
@@ -2027,8 +2057,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         None => walk_in(&st, &ctx, &mut settings).await?,
     };
     let day = sold_at.to_offset(time::macros::offset!(+4)).date();
+    let opened = session.opened_at.to_offset(time::macros::offset!(+4)).date();
     let currency = req.currency.as_deref().unwrap_or("AED").to_ascii_uppercase();
-    let (rate, lines, conflicts) = if let Some(quote) = &req.quote {
+    let (rate, lines, mut conflicts) = if let Some(quote) = &req.quote {
         e.finish()?;
         let bytes = crate::crypto::b64u_decode(quote).ok_or_else(quote_changed)?;
         let q: SaleQuote = open_doc(&ctx.dek, "pos_quote", id, &bytes).map_err(|_| quote_changed())?;
@@ -2047,7 +2078,16 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         }
         (q.rate, q.lines, Vec::new())
     } else {
-        let rate = sale_rate(&settings, &currency, day)?;
+        // Without the network the receipt states the tax at the rate it was printed with: kept while the law allows it
+        // for that day (Decree-Law Art. 69; VATP004: the day's, or the day before's until that is out).
+        let printed = req.rates.get(&currency).copied().filter(|r| {
+            let published = settings.published(&currency, *r, opened, day);
+            req.offline.is_some() && published.is_some_and(|d| d >= day - time::Duration::days(1))
+        });
+        let rate = match printed {
+            Some(r) => Some(r),
+            None => sale_rate(&settings, &currency, day)?,
+        };
         if req.lines.is_empty() || req.lines.len() > 200 {
             e.add("lines", if req.lines.is_empty() { "required" } else { "too_long" });
         }
@@ -2070,7 +2110,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         } else {
             HashMap::new()
         };
-        let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
+        let mut lines = Vec::new();
+        let mut conflicts: Vec<String> =
+            printed.and_then(|r| settings.other_rate(&currency, r, day)).into_iter().collect();
         for (i, l) in req.lines.iter().enumerate() {
             // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
             // were sold), at the price the till charged.
@@ -2184,11 +2226,22 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             Json(json!({"quote": quote, "total": total, "lines": q.lines, "exchange_rate": rate})).into_response()
         );
     }
-    // Foreign cash at the rate of the sale's day too, never a stale one (an unknown currency: `settle` refuses).
+    // Foreign cash at the rate of the sale's day too, never a stale one (an unknown currency: `settle` refuses). Taken
+    // without the network, it was valued and changed at the rate printed on the receipt: that one is booked, or the
+    // drawer would lack the difference, and the day's is told beside it.
     let mut cash_rates = HashMap::new();
     for c in req.payments.iter().filter_map(|t| t.currency.as_deref()).filter(|c| *c != currency) {
-        if settings.currencies.iter().any(|x| x.code == c) {
-            cash_rates.insert(c.to_string(), settings.rate_on(c, day)?);
+        let printed = req.rates.get(c).copied();
+        let kept = printed.filter(|r| req.offline.is_some() && settings.published(c, *r, opened, day).is_some());
+        if let Some(r) = kept {
+            conflicts.extend(settings.other_rate(c, r, day));
+            cash_rates.insert(c.to_string(), r);
+        } else if settings.currencies.iter().any(|x| x.code == c) {
+            let now = settings.rate_on(c, day)?;
+            if req.offline.is_none() && printed.is_some_and(|r| r != now) {
+                return Err(quote_changed()); // the change on the till's screen is not what would be booked
+            }
+            cash_rates.insert(c.to_string(), now);
         }
     }
     let Settled { mut tenders, change, foreign } =
@@ -2400,6 +2453,7 @@ async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
     let session = own_session(&st, &ctx).await?;
     let list = settings.price_list(session.as_ref().and_then(|s| s.data.register.as_deref()));
     let lists = crate::pricing::load_all(&st, &ctx).await?;
+    let used = list.and_then(|id| lists.iter().find(|l| l.id == id)).map(|l| &l.data).filter(|l| !l.archived);
     let today = crate::invoices::today();
     Ok(Json(
         all.iter()
@@ -2408,9 +2462,18 @@ async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                 let d = &i.data;
                 let (price, currency, _) = crate::pricing::price_for(&lists, list, i, Decimal::ONE, today);
                 let price = if currency == "AED" { price } else { d.price };
+                // The list's prices by quantity and its days, to price a cart without the network as `sell` does.
+                let by_quantity = used.map(|l| {
+                    let steps =
+                        l.steps(i).into_iter().map(|b| json!({ "min_quantity": b.min_quantity, "price": b.price }));
+                    json!({ "currency": l.currency, "valid_from": l.valid_from, "valid_to": l.valid_to,
+                            "prices": steps.collect::<Vec<_>>() })
+                });
                 json!({ "id": i.id, "name": d.name, "description": d.description, "sku": d.sku, "barcode": d.barcode,
                         "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": price,
                         "currency": d.currency, "tax_category": d.tax_category, "exemption_code": d.exemption_code,
+                        "catalogue_price": d.price, "list": by_quantity,
+                        "tourist_refund_excluded": d.tourist_refund_excluded,
                         "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
             })
             .collect(),
@@ -4026,5 +4089,30 @@ mod tests {
         assert_eq!(code(settings.rate_on("USD", day("2026-12-14"))), "rate_outdated");
         assert_eq!(code(settings.rate_on("USD", day("2026-12-09"))), "rate_outdated", "no rate entered for that day");
         assert!(settings.rate_on("EUR", day("2026-12-12")).is_err());
+    }
+
+    #[test]
+    fn a_till_keeps_only_a_rate_it_can_have_had() {
+        let day = |s: &str| crate::validate::parse_date(s).unwrap();
+        let eur = |rate: &str, date: &str| PosCurrency { code: "EUR".into(), rate: d(rate), date: date.into() };
+        let settings = PosSettings {
+            currencies: vec![eur("4.10", "2026-12-12"), eur("4.20", "2026-12-14")],
+            earlier_rates: vec![eur("3.90", "2026-12-10"), eur("4.00", "2026-12-11"), eur("4.05", "2026-12-12")],
+            ..Default::default()
+        };
+        // Opened on the 12th, before that day's rate was entered: the 11th's was still the last one.
+        let had = |rate: &str, on: &str| settings.published("EUR", d(rate), day("2026-12-12"), day(on));
+        assert_eq!(had("4.00", "2026-12-12"), Some(day("2026-12-11")));
+        assert_eq!(had("4.05", "2026-12-12"), Some(day("2026-12-12")), "corrected the same day");
+        assert_eq!(had("4.1", "2026-12-13"), Some(day("2026-12-12")));
+        assert_eq!(had("3.90", "2026-12-12"), None, "replaced before the register opened");
+        assert_eq!(had("4.20", "2026-12-13"), None, "of a day still to come");
+        assert_eq!(had("400", "2026-12-12"), None, "entered by nobody");
+        assert_eq!(settings.published("USD", d("4.00"), day("2026-12-12"), day("2026-12-12")), None);
+        let told = |rate: &str, on: &str| settings.other_rate("EUR", d(rate), day(on));
+        assert_eq!((told("4.10", "2026-12-12"), told("4.20", "2026-12-14")), (None, None));
+        assert_eq!(told("4.05", "2026-12-12").as_deref(), Some("EUR: taken at 4.05, the day's rate is 4.10"));
+        assert_eq!(told("4.00", "2026-12-14").as_deref(), Some("EUR: taken at 4.00, the day's rate is 4.20"));
+        assert_eq!(told("4.20", "2026-12-20").as_deref(), Some("EUR: taken at 4.20, no rate was entered for the day"));
     }
 }

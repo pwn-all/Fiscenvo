@@ -281,12 +281,14 @@ export function recordHref(cid: string, object: string, id: string | null): stri
 export const listFields = (defs: FieldDef[], record: RecordType | null) => fieldsOf(defs, record).filter((f) => f.list);
 export const filterable = (f: FieldDef) => f.type === 'choice' || f.type === 'multi_choice' || f.type === 'yes_no';
 
-/** Whether a record's values meet the list's custom filters (`yes`/`no` for yes/no fields; empty: any). */
-export function passes(values: Values | undefined, filter: Record<string, string>): boolean {
-	return Object.entries(filter).every(([k, want]) => {
+/** Whether a record's values meet the custom filters of the fields its list shows (`fields`): a filter of a field that is not
+ * there filters nothing. `yes`/`no` for yes/no fields; empty: any. */
+export function passes(values: Values | undefined, filter: Record<string, string>, fields: FieldDef[]): boolean {
+	return fields.filter(filterable).every((f) => {
+		const want = filter[f.key];
 		if (!want) return true;
-		const v = values?.[k];
-		if (want === 'yes' || want === 'no') return (v === true) === (want === 'yes');
+		const v = values?.[f.key];
+		if (f.type === 'yes_no') return (v === true) === (want === 'yes');
 		return Array.isArray(v) ? v.includes(want) : v === want;
 	});
 }

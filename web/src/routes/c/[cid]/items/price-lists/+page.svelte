@@ -9,6 +9,7 @@
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { lacking } from '#lib/validators.ts';
 	import { CURRENCIES } from '#lib/types.ts';
 	import type { Item } from '#lib/items.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -57,9 +58,10 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		if (!editing) return;
-		busy = true;
-		errors = {};
 		const l = editing;
+		errors = lacking('items', l.items, 'item_id', 'price'); // no price is not a price of zero
+		if (Object.keys(errors).length) return;
+		busy = true;
 		const body = {
 			name: l.name,
 			currency: l.currency,

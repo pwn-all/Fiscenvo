@@ -1,5 +1,8 @@
 // Strings for the point of sale (docs/POS.md). `ar` must cover every key of `en`.
 export const en = {
+	'pos.qty_invalid': 'Enter a quantity above zero with at most 4 decimals',
+	'pos.too_many_lines': 'One receipt takes at most 200 lines: ring up the rest on the next one.',
+	'pos.refund_asking': 'Working out the refund…',
 	'pos.nav': 'Point of sale',
 	'pos.title': 'Point of sale',
 	'pos.sub': 'Sell at the counter: every sale is a numbered receipt in your books, stock and VAT.',
@@ -209,6 +212,9 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'pos.qty_invalid': 'أدخل كمية أكبر من صفر وبأربع خانات عشرية كحد أقصى',
+	'pos.too_many_lines': 'يتسع الإيصال الواحد لـ 200 بند كحد أقصى: سجّل الباقي في الإيصال التالي.',
+	'pos.refund_asking': 'جارٍ حساب مبلغ الاسترداد…',
 	'pos.nav': 'نقطة البيع',
 	'pos.title': 'نقطة البيع',
 	'pos.sub': 'البيع في الكاونتر: كل عملية بيع تُسجل في دفاترك والمخزون وضريبة القيمة المضافة على شكل إيصال مرقّم.',

@@ -95,7 +95,7 @@
 			end_date: d.end_date || null,
 			notes: opt(d.notes),
 			exemption_code: d.tax_category === 'E' ? d.exemption_code || null : null,
-			members: d.members.filter((m) => m.user_id).map((m) => ({ user_id: m.user_id, rate: hourly ? opt(m.rate) : null, cost_rate: opt(m.cost_rate) })),
+			members: d.members.map((m) => ({ user_id: m.user_id, rate: hourly ? opt(m.rate) : null, cost_rate: opt(m.cost_rate) })),
 			rd: d.rd ? { council_ref: d.rd.council_ref.trim(), approved_on: d.rd.approved_on } : null
 		};
 		busy = true;

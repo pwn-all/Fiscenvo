@@ -7,7 +7,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, num, today } from '#lib/format.ts';
-	import { fixedDeductions, fixedPay, needsPay, payFirstDay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type Pay, type PayrollSettings, type Provisions, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
+	import { fixedDeductions, fixedPay, needsPay, payFirstDay, typedDeductions, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type Pay, type PayrollSettings, type Provisions, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -20,6 +20,7 @@
 	import PensionFields from '#lib/components/PensionFields.svelte';
 	import PayrollLoans from '#lib/components/PayrollLoans.svelte';
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
+	import { lacking } from '#lib/validators.ts';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
 	import DimsPicker from '#lib/components/DimsPicker.svelte';
@@ -151,7 +152,7 @@
 		updated_at: run!.updated_at,
 		lines: run!.lines.map((l) => {
 			const ed = edits[l.employee_id]!;
-			return { employee_id: l.employee_id, variable: ed.variable || '0', leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
+			return { employee_id: l.employee_id, variable: ed.variable || '0', leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount.trim()), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
 		})
 	});
 	// The run as the edits would make it, worked out by the server without saving: the pension share, the limits on
@@ -180,8 +181,18 @@
 
 	async function saveRun() {
 		if (!run) return;
-		busy = 'save';
+		// The rows shown are those sent, so an error lands on its row; one without its amount is asked for it, not left out.
 		lineErrors = {};
+		for (const [i, l] of run.lines.entries()) {
+			const ed = edits[l.employee_id]!;
+			ed.items = typedDeductions(ed.items);
+			Object.assign(lineErrors, lacking(`lines.${i}.deduction_items`, ed.items, 'amount'));
+		}
+		if (Object.keys(lineErrors).length) {
+			openItems = run.lines[Number(Object.keys(lineErrors)[0]!.split('.')[1])]!.employee_id;
+			return toast(t('common.fix_errors'), 'err');
+		}
+		busy = 'save';
 		try {
 			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, runBody()));
 			toast(t('prl.saved'));

@@ -1347,9 +1347,12 @@ async fn advances_of_an_order_stay_within_its_value() {
         "unit_code": "C62", "unit_price": "100.01", "tax_category": "S" }] });
     let odd = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(odd)).await);
     let mut nets = Vec::new();
+    let mut room = Vec::new();
     for _ in 0..2 {
+        room.push(dec(&b.ok("GET", &format!("{base}/sales-orders/{odd}"), None).await["advance_room"]));
         let half = id(&b.ok("POST", &format!("{base}/sales-orders/{odd}/deposit"), percent("50")).await);
         nets.push(dec(&b.ok("GET", &format!("{base}/invoices/{half}"), None).await["totals"]["tax_exclusive"]));
     }
     assert_eq!(nets, [d("50.01"), d("50.00")]);
+    assert_eq!(room, [d("100.01"), d("50.00")], "what a preview of the next advance has to stay within");
 }

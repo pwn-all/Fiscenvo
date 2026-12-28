@@ -7,6 +7,7 @@
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
 	import { errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { lacking } from '#lib/validators.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	type Person = {
@@ -84,6 +85,11 @@
 		}
 	}
 
+	/** Whether anything was entered for a person: a row left as it was added goes; any other is saved or asked for its name. */
+	const typed = (p: Person): boolean =>
+		Object.entries(p).some(([k, v]) => (k === 'owners' ? (v as Person[]).some(typed) : k !== 'kind' && (typeof v === 'string' ? !!v.trim() : !!v)));
+	let errors = $state<Record<string, string>>({});
+
 	const clean = (p: Person): Person => ({
 		...p,
 		id_number: p.id_number?.trim() || undefined,
@@ -92,14 +98,20 @@
 		percent: p.percent,
 		control: !!p.control,
 		senior: !!p.senior,
-		owners: p.kind === 'legal' ? (p.owners ?? []).filter((o) => o.name.trim()).map(clean) : []
+		owners: p.kind === 'legal' ? (p.owners ?? []).map(clean) : []
 	});
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		rows = rows.filter(typed);
+		for (const r of rows) r.owners = (r.owners ?? []).filter(typed);
+		const people = rows.map(clean);
+		errors = { ...lacking('people', people, 'name'), ...Object.assign({}, ...people.map((r, i) => lacking(`people.${i}.owners`, r.owners!, 'name'))) };
+		if (!rows.length) rows = [blank()];
+		if (Object.keys(errors).length) return toast(t('common.fix_errors'), 'err');
 		busy = true;
 		try {
-			const next = await put<Saved>(`${base}/shareholders`, { effective_on: effective, people: rows.filter((r) => r.name.trim()).map(clean) });
+			const next = await put<Saved>(`${base}/shareholders`, { effective_on: effective, people });
 			saved = next;
 			toast(t('reg.save'));
 			await load();
@@ -214,7 +226,7 @@
 		{#each rows as row, i (i)}
 			<fieldset class="stack tight person">
 				<div class="grid c2">
-					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} />
+					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} error={errors[`people.${i}.name`]} />
 					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} maxlength={50} dir="ltr" />
 					<Field id="reg-kind-{i}" label={t('reg.kind')} bind:value={row.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 					<Field id="reg-pct-{i}" label={t('reg.percent')} bind:value={row.percent} dir="ltr" inputmode="decimal" />
@@ -230,7 +242,7 @@
 						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
 						{#each row.owners ?? [] as o, j (j)}
 							<div class="grid c2">
-								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} />
+								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} error={errors[`people.${i}.owners.${j}.name`]} />
 								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} maxlength={50} dir="ltr" />
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />

@@ -124,14 +124,16 @@
 		errs = {};
 		editing = i ?? -1;
 	}
-	/** Picking a customer fills the name and TRN the form needs, unless already typed. */
+	/** Picking a customer fills the name and TRN the form needs, unless typed: those of a customer picked before are not. */
 	function pickCustomer() {
-		const c = customers.find((x) => x.id === customerPick);
+		const brings = (id?: string | null) => {
+			const c = customers.find((x) => x.id === id);
+			return { name: c?.legal_name || c?.name || '', trn: c?.trn ?? '' };
+		};
+		const [was, now] = [brings(draft.customer_id), brings(customerPick)];
 		draft.customer_id = customerPick || null;
-		if (c) {
-			draft.name ||= c.legal_name || c.name;
-			draft.trn ||= c.trn ?? '';
-		}
+		if (!draft.name || draft.name === was.name) draft.name = now.name;
+		if (!draft.trn || draft.trn === was.trn) draft.trn = now.trn;
 	}
 	async function saveParties(next: Party[], index: number) {
 		busy = true;

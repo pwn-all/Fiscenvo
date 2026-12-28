@@ -77,6 +77,7 @@
 	let cvFile = $state<File | null>(null);
 
 	function show(a: Applicant) {
+		if (a.id !== current?.id) note = ''; // half a note on someone else
 		current = a;
 		form = { ...a, offer: { ...(a.offer ?? {}) } };
 		errors = {};

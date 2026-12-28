@@ -1,24 +1,54 @@
 // Catalogue and inventory types (backend/src/items.rs, docs/ITEMS.md).
-import type { ItemType, TaxCategory } from './types.ts';
+import type { ItemType, Line, TaxCategory } from './types.ts';
 import type { Supplier } from './purchasing.ts';
 import type { ExciseItem } from './excise.ts';
 
-/** Quantity changes may finish out of order. Only the latest request for each line can set its price. */
-export function priceRequests() {
+/** What a picked item brings to its line. All of it, also where the item has nothing: no account, tag, code or purchase of the
+ * item picked there before it stays. */
+export const itemLine = (item: ItemData): Partial<Line> => ({
+	name: item.name,
+	description: item.description || item.name,
+	item_type: item.item_type,
+	unit_code: item.unit_code,
+	hs_code: item.item_type === 'S' ? undefined : item.hs_code,
+	service_code: item.item_type === 'G' ? undefined : item.service_code,
+	// Its sales account and dimensions (B115, B116); the server fills them too when left out.
+	account: item.sales_account ?? undefined,
+	dims: item.dims && Object.keys(item.dims).length ? { ...item.dims } : undefined,
+	gtin: undefined,
+	rc_goods_type: undefined,
+	origin_country: undefined,
+	would_be_taxable: undefined,
+	purchase_price: undefined,
+	margin_sources: undefined
+});
+
+/** Quantity changes may finish out of order. Only the latest request for each line can set its price. `failed` holds the lines
+ * whose price could not be read: they still show the one before. */
+export function priceRequests(failed: Set<object> = new Set()) {
 	type Row = { unit_price: string };
 	type Price = { price: string; currency: string };
 	const pending = new Map<Row, Promise<void>>();
 	return {
 		cancel(line: Row) {
 			pending.delete(line);
+			failed.delete(line);
 		},
 		update(line: Row, currency: string, lookup: Promise<Price | null>) {
-			const job = lookup.then((p) => {
-				if (pending.get(line) !== job) return;
-				pending.delete(line);
-				// The catalogue fallback is a price too, even when no list covers the quantity.
-				if (p) line.unit_price = p.currency === currency ? p.price : '';
-			});
+			failed.delete(line);
+			const job = lookup.then(
+				(p) => {
+					if (pending.get(line) !== job) return;
+					pending.delete(line);
+					// The catalogue fallback is a price too, even when no list covers the quantity.
+					if (p) line.unit_price = p.currency === currency ? p.price : '';
+				},
+				() => {
+					if (pending.get(line) !== job) return;
+					pending.delete(line);
+					failed.add(line);
+				}
+			);
 			pending.set(line, job);
 		},
 		async settle() {

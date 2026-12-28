@@ -2,6 +2,7 @@
 	// Manual journal entries (never deleted, only reversed) and the full list of postings.
 	import { untrack } from 'svelte';
 	import { get, post } from '#lib/api.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ACCEPT, readDataUrl, seesLink, uploadProblem } from '#lib/files.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -138,7 +139,7 @@
 			return toastError(e);
 		}
 	}
-	const total = (j: Journal) => j.lines.reduce((s, l) => s + Number(l.debit || 0), 0).toFixed(2);
+	const total = (j: Journal) => sumAmounts(j.lines.map((l) => l.debit));
 </script>
 
 <div class="stack">

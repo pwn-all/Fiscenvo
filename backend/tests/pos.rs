@@ -1075,6 +1075,105 @@ async fn foreign_cash_drawers_and_sale_day_rates() {
     assert_eq!(closed["report"]["difference"], "0.00", "no false shortage");
 }
 
+/// Without the network the till sells as the server would: it has the price list's quantity breaks and the limits a sale is
+/// refused for, and the receipt it prints keeps its exchange rate. EUR 30 taken at 4.00 against AED 105 gave 15 back; the
+/// day's 4.10 entered meanwhile would have given 18 and left the drawer 3 short of the books.
+#[tokio::test]
+async fn without_the_network_the_till_sells_as_the_server_does() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos9-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Oils LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = json!({ "name": "Olive oil", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
+        "tax_category": "S" });
+    let oil = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let today = fiscenvo::invoices::today().to_string();
+    let breaks = json!({ "name": "Shop", "valid_from": today,
+        "items": [{ "item_id": oil, "min_quantity": "10", "price": "90" }] });
+    let list = ceo.ok("POST", &format!("{base}/price-lists"), Some(breaks)).await["id"].as_str().unwrap().to_string();
+    let settings = |rate: &str| {
+        json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false, "price_list_id": list,
+                "currencies": [{ "code": "EUR", "rate": rate, "date": today }] })
+    };
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("4.00"))).await;
+    let session = ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "100", "device": "d" }))).await;
+    let sid = session["id"].as_str().unwrap().to_string();
+
+    // --- What the till keeps to sell from ------------------------------------------------------------------
+    let till = ceo.ok("GET", &format!("{pos}/items"), None).await;
+    assert_eq!((till[0]["price"].as_str(), till[0]["catalogue_price"].as_str()), (Some("100"), Some("100")));
+    assert_eq!(
+        till[0]["list"],
+        json!({ "currency": "AED", "valid_from": today, "valid_to": null,
+                "prices": [{ "min_quantity": "10", "price": "90" }] })
+    );
+    let state = ceo.ok("GET", &pos, None).await;
+    assert_eq!((state["tourist_refunds"].as_bool(), state["cash_limit"].is_null()), (Some(false), true));
+    ceo.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": today }))).await;
+    assert_eq!(ceo.ok("GET", &pos, None).await["cash_limit"], "55000");
+
+    // --- The rate changes while the till is without the network ----------------------------------------------
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings("4.10"))).await;
+    let offline = |seq: u32, quantity: &str, price: &str, payment: Value, rate: &str| {
+        json!({ "lines": [{ "item_id": oil, "quantity": quantity, "unit_price": price }], "payments": [payment],
+                "device": "d", "rates": { "EUR": rate },
+                "offline": { "seq": seq, "sold_at": fiscenvo::rfc3339(time::OffsetDateTime::now_utc()) },
+                "client_id": format!("00000000-0000-4000-8000-0000000009{seq:02}") })
+    };
+    let euros = json!({ "method": "cash", "amount": "30", "currency": "EUR" });
+    // 30 × 4.00 = 120 against 105: 15 back, as printed.
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(1, "1", "100", euros.clone(), "4.00"))).await;
+    assert_eq!((r["change"].as_str(), r["foreign"][0]["value"].as_str()), (Some("15.00"), Some("120.00")));
+    assert_eq!(r["conflicts"], json!(["EUR: taken at 4.00, the day's rate is 4.10"]));
+    // A rate nobody entered is not taken from the till: 30 × 4.10 = 123, 18 back.
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(2, "1", "100", euros.clone(), "5"))).await;
+    assert_eq!((r["change"].as_str(), r["conflicts"].clone()), (Some("18.00"), json!([])));
+    // Ten at the break: 900 and 45 of VAT, no difference to the catalogue.
+    let dirhams = json!({ "method": "cash", "amount": "945" });
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(offline(3, "10", "90", dirhams, "4.00"))).await;
+    assert_eq!(
+        (r["document"]["totals"]["tax_inclusive"].as_str(), r["change"].as_str()),
+        (Some("945.00"), Some("0.00"))
+    );
+    assert_eq!(r["conflicts"], json!([]));
+    // A receipt in euros states its VAT at the printed rate: 100 / 4.00 = 25, VAT 1.25 = AED 5.00.
+    let mut eur = offline(4, "1", "25", json!({ "method": "cash", "amount": "26.25" }), "4.00");
+    eur["currency"] = json!("EUR");
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(eur)).await;
+    let d = &r["document"];
+    assert_eq!((d["exchange_rate"].as_str(), d["totals"]["tax_total_aed"].as_str()), (Some("4.00"), Some("5.00")));
+    assert_eq!(r["conflicts"], json!(["EUR: taken at 4.00, the day's rate is 4.10"]));
+
+    // --- Online the change on the screen is what is booked, or the price is asked for again ------------------
+    let online = |rate: &str| {
+        json!({ "lines": [{ "item_id": oil, "quantity": "1" }], "payments": [euros], "device": "d",
+                "rates": { "EUR": rate } })
+    };
+    let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(online("4.00"))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("quote_changed")));
+    assert_eq!(ceo.ok("POST", &format!("{pos}/sales"), Some(online("4.10"))).await["change"], "18.00");
+
+    // The drawer: 100 − 15 − 18 + 945 − 18 = 994 dirhams; 30 × 3 + 26.25 = 116.25 euros.
+    let counted = json!({ "counted": "994", "counted_foreign": [{ "currency": "EUR", "amount": "116.25" }] });
+    let closed = ceo.ok("POST", &format!("{pos}/sessions/{sid}/close"), Some(counted)).await;
+    let z = &closed["report"];
+    assert_eq!((z["difference"].as_str(), z["conflicts"].as_u64()), (Some("0.00"), Some(2)));
+}
+
 /// What a cashier may not do through the back door: an "offline" sale priced below any price the item had in
 /// the session (beyond the discount limit), a till payment removed from the invoice alone; and a sale whose
 /// issue commits while the register closes is counted, never also listed as void.
@@ -1346,6 +1445,7 @@ async fn price_lists_price_customers_documents_and_the_till() {
         .await;
     let till = ceo.ok("GET", &format!("{base}/pos/items"), None).await;
     assert_eq!(till[0]["price"], "105", "the till shows its register's prices");
+    assert_eq!(till[0]["list"]["prices"], json!([{ "min_quantity": "0", "price": "105" }]));
     let sale = ceo
         .ok(
             "POST",

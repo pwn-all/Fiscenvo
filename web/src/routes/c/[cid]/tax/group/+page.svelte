@@ -8,7 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
 	import { memberRow, periodLoader, trueUpNotes, trueUpShare, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
@@ -459,7 +459,7 @@
 			await transfer(undefined, { from: x.from, to: x.to, period_start: period, amount: '0', ownership: x.ownership, confirmed: true });
 	}
 
-	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
+	const carried = $derived(sumAmounts((report?.result.losses_after ?? []).map((l) => l.amount)));
 </script>
 
 <svelte:head><title>{t('tg.title')} · {t('app.name')}</title></svelte:head>

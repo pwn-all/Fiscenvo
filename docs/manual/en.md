@@ -654,7 +654,9 @@ Standalone cosmetics and nutritional supplements normally carry 5% (Cabinet Deci
 the catalogue price in percent (-10 is 10% off) and prices of single items from a quantity (for example AED 9.50
 from 10 units, AED 9 from 100), valid between two dates. Choose the list in a customer's form (**Price list**): its
 quotes, orders, invoices and recurring invoices take the list's price when you pick an item or change its quantity,
-and so does the till (also per register, in **POS settings**). You can still change a price by hand. Issued documents
+and so does the till (also per register, in **POS settings**; without the network too). You can still change a price by
+hand. If the customer's price could not be read, the line says so: press **Try again**, or confirm the price shown when
+you save. Issued documents
 keep their prices; a list that has expired or is archived falls back to the catalogue. A list in use cannot be
 deleted: archive it. Details: [ITEMS.md](../ITEMS.md#price-lists).
 
@@ -1459,6 +1461,8 @@ contact never lifts a hold.
   its amount: the same sale cannot be refunded again in cash or by hand until that refund is recorded. A register
   closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
   a reason, and a card refund left that way keeps holding its sale.
+- **Without the network** the till charges the same prices and keeps the exchange rate printed on the receipt; a
+  difference to the rate entered for the day is listed with the sale. Closing the register empties the cart.
 - **Price lists** at the till are described in 4.1.1. Check the calculated total before charging a card.
   If the connection drops after payment, retry the same sale or refund. A queued receipt keeps its number and
   tax treatment. Check the sync log before closing. Offline selling requires working local storage.

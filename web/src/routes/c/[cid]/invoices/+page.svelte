@@ -48,6 +48,7 @@
 		const k = kind;
 		untrack(() => {
 			items = null;
+			listed = []; // the fields of the list before, and their filters
 			error = '';
 			load(id, k);
 		});
@@ -74,7 +75,7 @@
 			const text = q.trim().toLowerCase();
 			if (text && !`${i.number ?? ''} ${i.customer_name}`.toLowerCase().includes(text)) return false;
 			if ((from && i.issue_date < from) || (to && i.issue_date > to)) return false;
-			if (!passes(i.custom_fields, custom)) return false;
+			if (!passes(i.custom_fields, custom, listed)) return false;
 			switch (filter) {
 				case 'draft':
 					return i.status === 'draft';

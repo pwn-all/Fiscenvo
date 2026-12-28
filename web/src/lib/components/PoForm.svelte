@@ -11,7 +11,7 @@
 	import { catalogueCost, computeTotals } from '#lib/calc.ts';
 	import type { Item } from '#lib/items.ts';
 	import { UNIT_CODES, type Line } from '#lib/types.ts';
-	import { supplierCategory, type PoInput, type PoLine, type PurchaseOrder, type Supplier } from '#lib/purchasing.ts';
+	import { namedSupplier, supplierCategory, type PoInput, type PoLine, type PurchaseOrder, type Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
@@ -44,11 +44,11 @@
 		}, () => {});
 	});
 
-	// Picking a known supplier fills the rest of their details.
+	// Picking a known supplier fills the rest of their details, in place of those of the one before.
+	let named = start.supplier.name;
 	function supplierPicked() {
-		const s = suppliers.find((x) => x.name.toLowerCase() === f.supplier.name.trim().toLowerCase());
-		if (!s) return;
-		f.supplier = { ...s, trn: s.trn ?? '', email: s.email ?? f.supplier.email ?? '', address: s.address ?? '' };
+		f.supplier = namedSupplier(suppliers, named, f.supplier);
+		named = f.supplier.name;
 	}
 
 	const defaults = new WeakMap<PoLine, Item>();

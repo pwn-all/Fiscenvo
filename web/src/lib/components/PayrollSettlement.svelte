@@ -6,8 +6,9 @@
 	import { post } from '#lib/api.ts';
 	import { fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { lacking } from '#lib/validators.ts';
 	import { today } from '#lib/format.ts';
-	import type { Deduction, Employee, Run, SettlementReason } from '#lib/payroll.ts';
+	import { typedDeductions, type Deduction, type Employee, type Run, type SettlementReason } from '#lib/payroll.ts';
 	import DeductionRows from './DeductionRows.svelte';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -21,18 +22,25 @@
 		oncreated
 	}: { cid: string; employees: Employee[]; open: boolean; preset?: { employee_id: string; last_day?: string } | null; oncreated: (r: Run) => void } = $props();
 
-	let form = $state({ employee_id: '', last_day: today(), reason: 'resignation' as SettlementReason, notice_days: '0', notice_by_worker: false, leave_days: '', ticket: '', salary_days: '0', timesheets: true });
+	const blank = (employee_id = '', last_day = today()) => ({ employee_id, last_day, reason: 'resignation' as SettlementReason, notice_days: '0', notice_by_worker: false, leave_days: '', ticket: '', salary_days: '0', timesheets: true });
+	let form = $state(blank());
 	let deductions = $state<Deduction[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
-	// On opening: the leaver People's offboarding named, and their last working day.
+	// Entitlements are one leaver's own: opening the form or naming another employee starts them anew.
+	function start(e?: Employee, last_day?: string) {
+		form = blank(e?.id, last_day || e?.end_date || undefined);
+		deductions = [];
+		errors = {};
+	}
+	// On opening: the leaver People's offboarding named (once the employees are read), and their last working day.
+	let started = false;
 	$effect(() => {
-		if (!open) return;
-		const e = employees.find((x) => x.id === preset?.employee_id);
+		const [shown, e] = [open, employees.find((x) => x.id === preset?.employee_id)];
 		untrack(() => {
-			form = { ...form, employee_id: e?.id ?? form.employee_id, last_day: preset?.last_day || e?.end_date || form.last_day };
-			errors = {};
+			if (shown && (!started || (e && !form.employee_id))) start(e, preset?.last_day);
+			started = shown;
 		});
 	});
 	const reasons = $derived(
@@ -44,8 +52,10 @@
 
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
+		deductions = typedDeductions(deductions);
+		errors = lacking('deductions', deductions, 'amount');
+		if (Object.keys(errors).length) return;
 		busy = true;
-		errors = {};
 		try {
 			const body = {
 				employee_id: form.employee_id,
@@ -57,11 +67,10 @@
 				ticket: dismissed ? undefined : form.ticket || undefined,
 				salary_days: Number(form.salary_days || 0),
 				without_timesheets: !form.timesheets,
-				deductions: deductions.filter((d) => d.amount)
+				deductions
 			};
 			const run = await post<Run>(`/api/companies/${cid}/payroll/settlements`, body);
 			open = false;
-			deductions = [];
 			oncreated(run);
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -75,7 +84,7 @@
 <Modal bind:open title={t('stl.new')}>
 	<form class="stack" onsubmit={create} novalidate>
 		<p class="small muted">{t('stl.intro')}</p>
-		<Picker id="stl-emp" label={t('prl.employee')} bind:value={form.employee_id} options={people} error={errors.employee_id} />
+		<Picker id="stl-emp" label={t('prl.employee')} value={form.employee_id} options={people} onchange={(id) => id !== form.employee_id && start(employees.find((x) => x.id === id))} error={errors.employee_id} />
 		<div class="grid c2">
 			<Field id="stl-last" label={t('prl.f_end')} type="date" bind:value={form.last_day} hint={t('stl.due_hint')} error={errors.last_day} />
 			<Picker id="stl-reason" label={t('stl.reason')} value={form.reason} options={reasons} onchange={(r) => (form.reason = r as SettlementReason)} error={errors.reason} />

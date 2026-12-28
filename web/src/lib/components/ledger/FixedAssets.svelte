@@ -186,7 +186,7 @@
 <div class="stack">
 	<div class="row between">
 		<p class="small muted grow">{t('fa.hint')}</p>
-		{#if isAdmin()}<button class="btn" onclick={()=>{classOpen=true;errors={}}}>{t('fa.newClass')}</button>{/if}
+		{#if isAdmin()}<button class="btn" onclick={()=>{classOpen=true;model=newClass();errors={}}}>{t('fa.newClass')}</button>{/if}
 		<button class="btn" onclick={()=>rows?rows=null:report()}>{t('fa.roll')}</button>
 		{#if canWrite()}<button class="btn primary" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('lg.assets.new')}</button>{/if}
 	</div>

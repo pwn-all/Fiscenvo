@@ -4,7 +4,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
-	import { beforeRetention, deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
+	import { beforeRetention, deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory, sumAmounts } from '#lib/calc.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { invoiceDueDate } from '#lib/dates.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
@@ -45,7 +45,9 @@
 	import CustomerForm from './CustomerForm.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
-	import { priceRequests, trimLots, type Item } from '#lib/items.ts';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { itemLine, priceRequests, trimLots, type Item } from '#lib/items.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import type { Locations, LookupMatch } from '#lib/inventory.ts';
 	import LotsEditor from './LotsEditor.svelte';
 	import DimsPicker from './DimsPicker.svelte';
@@ -176,7 +178,9 @@
 
 	// Only a suggested price follows a change of rate. Typing a price takes the line out of this set.
 	const defaults = new WeakMap<Line, Item>();
-	const prices = priceRequests();
+	/** Lines whose customer price could not be read: the price they show is the catalogue's, or the one before. */
+	const unpriced = new SvelteSet<object>();
+	const prices = priceRequests(unpriced);
 	const savedPrices = new WeakMap(untrack(() => inv.lines.filter((l) => l.item_id).map((l) => [l, { quantity: l.quantity, price: l.unit_price }] as const)));
 	function manualPrice(line: Line) {
 		prices.cancel(line);
@@ -198,7 +202,8 @@
 		});
 	});
 
-	/** Fills a line from a catalogue item; the selling price only when the currencies match. */
+	/** Fills a line from a catalogue item, with nothing left of another item picked there before; the selling price only when
+	 * the currencies match. */
 	function pickItem(line: Line, id: string) {
 		manualPrice(line);
 		const item = catalogue.find((x) => x.id === id);
@@ -208,20 +213,12 @@
 		}
 		if (line.item_id !== item.id) line.lots = [];
 		line.item_id = item.id;
-		line.name = item.name;
-		line.description = item.description || item.name;
-		line.item_type = item.item_type;
-		line.unit_code = item.unit_code;
+		Object.assign(line, itemLine(item));
 		// A margin-scheme line stays in N with its purchase price; a self-billed one is never AE (we buy).
-		if (!flags[MARGIN] && !(selfBilled && item.tax_category === 'AE')) {
-			line.tax_category = item.tax_category;
+		if (!flags[MARGIN]) {
+			line.tax_category = selfBilled && item.tax_category === 'AE' ? 'S' : item.tax_category;
 			line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
 		}
-		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
-		line.service_code = item.item_type === 'G' ? undefined : item.service_code;
-		// Its sales account and dimensions (B115, B116); the server fills them too when left out.
-		line.account = item.sales_account ?? line.account;
-		if (item.dims && Object.keys(item.dims).length && !Object.keys(line.dims ?? {}).length) line.dims = { ...item.dims };
 		defaults.set(line, item);
 		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
 		line.unit_price = flags[DEEMED] ? deemedPrice(line.item_type, item.cost, inv.currency, inv.exchange_rate) : item.currency === inv.currency ? item.price : '';
@@ -238,9 +235,11 @@
 		const saved = savedPrices.get(line);
 		if (item) line.unit_price = item.currency === inv.currency ? item.price : '';
 		if (!customer || (!item && !saved)) return;
+		const units = (quantity: string) => decimalInput(quantity || '1').trim() || '1';
+		if (!isDecimal(units(line.quantity), 4)) return; // no quantity to price yet
 		const lookup = (quantity: string) => {
-			const q = new URLSearchParams({ customer, quantity: decimalInput(quantity || '1').trim() || '1', date: date || today() });
-			return get<{ price: string; currency: string }>(`/api/companies/${cid}/items/${line.item_id}/price?${q}`).catch(() => null);
+			const q = new URLSearchParams({ customer, quantity: units(quantity), date: date || today() });
+			return get<{ price: string; currency: string }>(`/api/companies/${cid}/items/${line.item_id}/price?${q}`);
 		};
 		// On a reopened draft, keep a custom price which differed from the price at the saved quantity.
 		const quote = lookup(line.quantity);
@@ -578,7 +577,7 @@
 				e[`retention.schedule.${i}.date`] = isDate(d.date) ? null : 'invalid_date';
 				e[`retention.schedule.${i}.percent`] = decimal(d.percent, 2) ?? (Number(d.percent) > 100 ? 'out_of_range' : null);
 			});
-			e['retention.schedule'] = (r.schedule ?? []).reduce((s, d) => s + Number(d.percent || 0), 0) > 100 ? 'out_of_range' : null;
+			e['retention.schedule'] = Number(sumAmounts((r.schedule ?? []).map((d) => d.percent))) > 100 ? 'out_of_range' : null;
 		}
 		if (mode === 'order' && inv.advance_recovery?.trim()) {
 			e.advance_recovery = decimal(inv.advance_recovery, 2) ?? (Number(inv.advance_recovery) > 100 ? 'out_of_range' : null);
@@ -719,6 +718,8 @@
 			busy = false;
 			return;
 		}
+		const failed = inv.lines.flatMap((l, i) => (unpriced.has(l) ? [i + 1] : []));
+		if (failed.length && !(await ask({ title: t('ed.price_failed_title'), body: t('ed.price_failed_body', { lines: failed.join(', ') }), confirm: t('ed.price_failed_save') }))) return void (busy = false);
 		// A template's first date has its own question (schedules.ts).
 		if (mode !== 'template' && (!(await dateIsRight(inv.issue_date, invoice?.issue_date)) || !(await dateIsRight(inv.supply_date, invoice?.supply_date)))) return void (busy = false);
 		error = '';
@@ -745,8 +746,14 @@
 	}
 
 	function selectCustomer(id: string) {
-		if (id !== inv.customer_id && inv.einvoice_excluded === 'tax_group') inv.einvoice_excluded = null;
+		const other = id !== inv.customer_id;
+		if (other && inv.einvoice_excluded === 'tax_group') inv.einvoice_excluded = null;
 		inv.customer_id = id;
+		// Goods are not sent to an address of the customer before.
+		if (other && (deliveryChoice === 'buyer' || deliveryChoice.startsWith('ship'))) {
+			if (deliveryChoice !== 'buyer' || !buyer) deliveryChoice = '';
+			chooseDelivery();
+		}
 	}
 
 	function customerCreated(c: Customer) {
@@ -1036,6 +1043,9 @@
 								<label for="l{i}-price">{t('line.unit_price')}</label>
 								<input id="l{i}-price" bind:value={line.unit_price} oninput={() => manualPrice(line)} inputmode="decimal" dir="ltr" placeholder="0.00" aria-invalid={!!lineErr(i, 'unit_price')} />
 								{#if lineErr(i, 'unit_price')}<span class="err">{tc('v', lineErr(i, 'unit_price'))}</span>{/if}
+								{#if unpriced.has(line)}
+									<span class="err" role="alert">{t('ed.price_failed')} <button type="button" class="btn sm" onclick={() => listPrice(line)}>{t('common.retry')}</button></span>
+								{/if}
 							</div>
 							<div class="field">
 								<label for="l{i}-disc">{t('line.discount')}</label>

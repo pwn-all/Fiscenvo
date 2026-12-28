@@ -7,7 +7,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, num, today } from '#lib/format.ts';
-	import { formatDuration, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
+	import { sumAmounts } from '#lib/calc.ts';
+	import { formatDuration, unbilledTime, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
 	import ProjectForm from '#lib/components/ProjectForm.svelte';
 	import ProjectTimer from '#lib/components/ProjectTimer.svelte';
 	import TimeEntryForm from '#lib/components/TimeEntryForm.svelte';
@@ -44,7 +45,7 @@
 	});
 
 	const hourly = $derived(p?.billing === 'project_rate' || p?.billing === 'member_rate');
-	const unbilled = $derived((p?.entries ?? []).filter((e) => e.billable && !e.invoice_id && !e.running_since));
+	const unbilled = $derived(p ? unbilledTime(p) : []);
 	// Supplier credit notes lower the project's cost but are not re-billed.
 	const openExpenses = $derived((p?.expenses ?? []).filter((e) => !e.invoice_id && !e.credit_note));
 	const canBill = $derived(canWrite() && !!p?.customer_id && p.billing !== 'non_billable');
@@ -71,6 +72,7 @@
 		pickTime = Object.fromEntries(unbilled.map((e) => [e.id, true]));
 		pickExp = Object.fromEntries(openExpenses.map((e) => [e.id, false]));
 		fixedAmount = p?.billing === 'fixed_fee' ? (p.figures.fee_remaining ?? '') : '';
+		[rate, issueDate] = ['', today()];
 		billErrors = {};
 		billError = '';
 		billing = true;
@@ -83,7 +85,7 @@
 		billError = '';
 		try {
 			const r = await post<{ invoice_id: string }>(`/api/companies/${cid}/projects/${id}/invoice`, {
-				entry_ids: Object.keys(pickTime).filter((k) => pickTime[k]),
+				entry_ids: unbilled.filter((e) => pickTime[e.id]).map((e) => e.id),
 				entry_versions: Object.fromEntries(unbilled.filter((e) => pickTime[e.id]).map((e) => [e.id, e.updated_at])),
 				expense_ids: Object.keys(pickExp).filter((k) => pickExp[k]),
 				fixed_amount: Number(fixedAmount) <= 0 ? null : fixedAmount.trim(),
@@ -141,7 +143,7 @@
 				<span class="small muted">{t('pj.h', { n: num(p.figures.unbilled_hours, 2) })}{#if Number(p.figures.unbilled_expenses)}{' · '}{t('pj.expenses')} {money(p.figures.unbilled_expenses)}{/if}</span>
 			</div>
 			<div class="card kpi">
-				<span class="muted small">{t('pj.expenses')} + {t('pj.time_cost').toLowerCase()}</span><span class="value">{money(String(Number(p.figures.expenses) + Number(p.figures.time_cost)))}</span>
+				<span class="muted small">{t('pj.expenses')} + {t('pj.time_cost').toLowerCase()}</span><span class="value">{money(sumAmounts([p.figures.expenses, p.figures.time_cost]))}</span>
 				<span class="small muted">{money(p.figures.expenses)} + {money(p.figures.time_cost)}</span>
 			</div>
 			<div class="card kpi">
@@ -259,7 +261,7 @@
 			<p class="small muted">{t('pj.invoice_hint')}</p>
 			{#if billError}<div class="alert danger" role="alert">{billError}</div>{/if}
 			{#if nothingToBill}<p class="muted">{t('pj.nothing_to_bill')}</p>{/if}
-			{#if unbilled.length && hourly}
+			{#if unbilled.length}
 				<fieldset class="stack tight">
 					<legend class="label">{t('pj.invoice_time')}</legend>
 					{#each unbilled as e (e.id)}

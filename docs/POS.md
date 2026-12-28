@@ -86,10 +86,13 @@ The limit applies to the **combined discount of each line**. Line and order disc
   quantities, lots and discounts to `POST /pos/sales` with `preview: true` and a `client_id`. It shows the
   priced total including quantity breaks, and sends the returned `quote` with that sale. The quote holds
   the prices, VAT and exchange rate for that cart on that Gulf calendar day, even if a price list changes
-  during a terminal payment. A different cart must be priced again. Offline checkout uses the saved shelf prices.
+  during a terminal payment. A different cart must be priced again. Without the network the till works
+  out the same prices from its own copy: the price list of its register with its quantity breaks and dates, else the
+  catalogue.
 - **Tax-free tags.** A retailer in the Tax Refunds for Tourists Scheme enters the tourist's tag when the sale is
   paid (`tax_free_tag` on `POST /pos/sales`): at least AED 250 of standard-rated goods excluding VAT, items outside
-  the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)).
+  the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)). The till checks this before payment, and clears
+  the tag with the cart.
 - **Discounts** reduce the value of the supply (Decree-Law Art. 39). The till applies an order discount to each line.
 - **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's
   address, created on first use. A taxable sale to it is a **simplified tax invoice** (Executive Regulation
@@ -142,7 +145,8 @@ The limit applies to the **combined discount of each line**. Line and order disc
   (`422 lines: refund_together`). For example, AED 0.10 at 5% carries one fil of VAT, but two credits of
   AED 0.05 would carry none (VAT Executive Regulation Art. 61). Return the remaining items in that VAT
   category together. The till asks for the amount first
-  (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal. A preview has no side
+  (`preview: true` in `RefundIn`) and pays back exactly that, by hand or on a terminal: the refund button waits for the
+  answer for the quantities chosen, and offers to ask again when none came. A preview has no side
   effects: it ignores `client_id`, never replays or issues an interrupted refund, and keeps nothing.
 
 ## Register sessions
@@ -210,7 +214,13 @@ Bank's own publication ([FX-RATES.md](FX-RATES.md)); the admin saves them each d
 in a currency, or foreign cash on an AED sale, is refused once the rate is older than the day before the
 sale (`409 rate_outdated`). The rates replaced are
 kept (the last 100), so a sale is priced at the rate of **its own day**: an offline sale sent the next day
-takes the rate entered for the day it was made, not the one entered since.
+takes the rate entered for the day it was made, not the one entered since. The till sends the rates it used (`rates`).
+Online, a rate that is not the one booked refuses the sale before it is made (`409 quote_changed`). A sale made without
+the network keeps the rate its receipt was printed with, for the change given on foreign cash and for a receipt in that
+currency, so the drawer agrees with the books; the difference to the day's rate is listed with the sale's other
+differences. Only a rate the till can have had is kept (entered since the last one before the session opened, and dated
+the sale's day or earlier; for a receipt in that currency, the sale's day or the day before): any other is replaced by the
+day's.
 
 - **A sale in another currency** is an invoice in that currency at that rate, as the engine already allows
   (`currency`, `exchange_rate`). AED catalogue prices are converted to 4 decimals (`40 / 3.6725 = 10.8918`);
@@ -253,6 +263,13 @@ sales. Sync the register before clearing any data.
   transaction). A lost reply can be retried from that reservation. A definite refusal releases an
   unprinted number only if no later sale has taken a number. Otherwise the earlier number waits for
   the manager to void it, and the later receipt keeps its number.
+- **The same limits as online**, before any money is taken, since a receipt the server refuses would hold up every later
+  one: quantities of at most 4 decimals, 200 lines, a rate published on the day or the day before, the tax-free tag's
+  scheme and minimum, and AED 55,000 of cash from nobody named where the company's AML profile looks at cash
+  ([COMPLIANCE.md](COMPLIANCE.md)).
+- **Stock.** The number on a tile is the server's stock less the sales waiting on the device, also after a reload; once
+  they are sent the till reads the stock again.
+- **Another session starts empty**: closing the register clears the cart, its price, customer and tag.
 - **The sale** is priced from the till's copy of the catalogue, computed as the engine will compute it,
   printed at once with its number and time, and queued. The till's copy of the session, catalogue and
   company and the queue are kept in IndexedDB, **encrypted** (below).
@@ -541,9 +558,9 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 
 | Method | Path | Role | Body | Returns |
 | ------ | ---- | ---- | ---- | ------- |
-| GET | `/pos` | any | – | `PosState`: settings (as `PUT /pos/settings` takes them, with `walk_in_customer_id`), this member's limits and open session (with running X figures), and `vat`: the days the company is registered for VAT |
+| GET | `/pos` | any | – | `PosState`: settings (as `PUT /pos/settings` takes them, with `walk_in_customer_id`), this member's limits and open session (with running X figures), `vat`: the days the company is registered for VAT, `tourist_refunds`: whether it is in the Tax Refunds for Tourists Scheme, and `cash_limit`: the cash (AED) refused from a walk-in customer (`null`: none) |
 | PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers: [{ name, location_id?, price_list_id? }], price_list_id?, loyalty?: { earn, value, expiry_months? } }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
-| GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand, tracking` (no cost) |
+| GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, exemption_code, on_hand, tracking` (no cost), `price` being that of one unit today; and to price a cart without the network `catalogue_price`, `list: { currency, valid_from, valid_to, prices: [{ min_quantity, price }] } \| null` (the register's price list, each price from its quantity) and `tourist_refund_excluded` |
 | GET | `/pos/scan?code=` | cashier, accountant+ | – | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }`: what a scanned code is (active AED items) |
 | GET | `/pos/customers?q=` | any | – | up to 20 `{ id, name, trn, consumer }` matching name, legal name or TRN (`q` of 2+ characters, else `[]`) |
 | GET | `/pos/loyalty?customer=` | cashier, accountant+ | – | `{ enabled, points, value, worth }`: a customer's loyalty points |
@@ -580,6 +597,7 @@ type SaleIn = {
   client_id?: string;     // the till's id for this sale (UUID), the same on every retry; required offline
   receipt_seq?: number;   // number reserved on this device before an online request, requires client_id
   offline?: { seq: number; sold_at: string };  // a sale made without the network: its number in the series, its time
+  rates?: Record<string, string>;  // AED per unit the till valued other currencies at, by code (see Other currencies)
   notes?: string;
 };
 type RefundIn = { lines: { line: number; quantity: string }[]; method: 'cash' | 'card' | 'loyalty'; reason?: string;

@@ -182,7 +182,7 @@ export const parseSchedule = (text: string): { date: string; principal: string; 
 	text
 		.split(/\r?\n/)
 		.map((l) => l.split(/[;\t]/.test(l) ? /[;\t]/ : ',').map((c) => c.trim()))
-		.filter((c) => c[0])
+		.filter((c) => c.some(Boolean)) // a line without its date is refused, not left out
 		.map(([date, principal = '', interest = '0', ...more]) => ({ date: date!, principal: more.some(Boolean) ? [principal, interest, ...more].join(',') : decimalInput(asTyped(principal)), interest: decimalInput(asTyped(interest)) }));
 
 export type DateFormat = 'DMY' | 'MDY' | 'YMD';
@@ -324,7 +324,8 @@ export type PayrollRow = Record<string, string | number | undefined>;
 export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): PayrollRow {
 	const get = cellOf(cells, map);
 	const amount = (f: string) => get(f) ? (normDecimal(get(f)) ?? INVALID_CELL) : undefined;
-	const days = amount('leave_days');
+	// Whole days only (docs/PAYROLL.md "Import"): half a day is neither none nor one.
+	const days = get('leave_days') ? Number(exactDecimal(get('leave_days')) ?? NaN) : undefined;
 	const day = (f: string) => (get(f) ? (excelDate(get(f)) ?? normDate(get(f), fmt) ?? get(f)) : undefined);
 	const row: PayrollRow = {
 		name: opt(get('name')),
@@ -339,7 +340,7 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 		deductions: amount('deductions'),
 		net: amount('net'),
 		employer_costs: amount('employer_costs'),
-		leave_days: days === undefined || days === INVALID_CELL ? days : Math.round(Number(days)),
+		leave_days: days === undefined || (Number.isInteger(days) && days >= 0) ? days : INVALID_CELL,
 		start: day('start'),
 		end: day('end'),
 		nationality: opt(countryCode(get('nationality')) ?? get('nationality')),

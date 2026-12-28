@@ -244,7 +244,8 @@ journal, or comes as a top-up.
   the bank posts Dr 1001, Cr 1010 once; when the bank's statement shows the withdrawal, categorise its line to the float
   and the transfer still posts once), a facility's movement (`facility`), or nothing yet (a line to reconcile). The entry
   is a line like an imported one (`manual: true`), reconciled at once: a failure removes it. Entries in a closed period
-  are refused (`409 period_locked`). An entry nobody reconciled can be removed (`DELETE /transactions/:id`: voided, out of
+  are refused (`409 period_locked`). In the app the amount is typed without a sign: spent, received, transfer in or out
+  decides it (the API takes money out as a negative amount). An entry nobody reconciled can be removed (`DELETE /transactions/:id`: voided, out of
   lists and balances, kept for record retention); a statement line cannot (`409 not_manual`).
 - **Purchases paid from a float**: in the purchase form, payment method cash → **Paid from** the float (`paid_account`,
   a float's code; `422 paid_account: invalid` otherwise). Its payment leaves the float's code, in cash (the AED 100,000
