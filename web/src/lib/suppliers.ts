@@ -10,6 +10,8 @@ export type Supplier = {
 	/** Tracking dimension values its bills take by default (B115). */
 	dims?: Record<string, string>;
 	trn: string | null;
+	/** Asked where transfers to companies count and no TRN, licence or legal form tells (docs/COMPLIANCE.md "AML"). */
+	kind?: 'business' | 'individual' | null;
 	email: string | null;
 	country: string;
 	iban: string | null;

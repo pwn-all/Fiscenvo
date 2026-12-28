@@ -590,7 +590,7 @@ pub(crate) async fn check_new(st: &AppState, ctx: &CompanyCtx, data: &mut Custom
         (data.credit_limit, data.credit_hold) = (None, false);
     }
     crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
-    crate::dimensions::check_default(st, ctx, &data.dims, "dims").await
+    crate::dimensions::check_default(st, ctx, &data.dims, None, "dims").await
 }
 
 /// Validates and stores a customer (used by the API, the AI agent and plugins). `allow_duplicate`: past another
@@ -704,8 +704,9 @@ pub async fn update(
         }
     }
     data.validate()?;
-    crate::pricing::check_list(&st, &ctx, data.price_list_id, "price_list_id").await?;
-    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
+    let list = v::new_refs(data.price_list_id, stored.price_list_id).pop();
+    crate::pricing::check_list(&st, &ctx, list, "price_list_id").await?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, Some(&stored.dims), "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at.or(Some(current.updated_at)))?;
     let new_trn = !body.allow_duplicate && data.trn != stored.trn;

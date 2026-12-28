@@ -20,7 +20,8 @@ Code: `backend/src/dimensions.rs` (definitions, checks, the report filter), the 
 - Owners and admins define them in `Accounting → Settings`: a name, values, and where a value is required.
 - At most **four dimensions in use** at once. A dimension or a value is never deleted: it is **archived**. An
   archived value stays on the records and postings that have it and in every report, and is refused on anything
-  saved from then on (`422 …dims: archived`), except on the lines a credit or debit note takes from its invoice. The
+  saved from then on (`422 …dims: archived`), except on the lines a credit or debit note takes from its invoice and on an
+  edit of a customer, supplier, item, employee, location, asset, bank rule or purchase that names it already. The
   copy that re-issues a corrected e-invoice is a new invoice dated today: a dimension whose value was archived since
   (a branch closed) takes the defaults instead (`dimensions::without_archived`), the others stay.
 - **Required** on lines of `sales` (invoice and credit note lines), `purchases` (purchase and bill lines),

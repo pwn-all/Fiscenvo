@@ -421,13 +421,14 @@ or name to a profile with them: admin):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
 | POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month }, einvoicing_since?, allow_duplicate? }` | `201` profile, or `200` the existing profile of that supplier (`allow_duplicate: true`: also beside another company with its TRN). `422 payment_terms.days: out_of_range` (over 365), `einvoicing_since: invalid_date` |
-| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
+| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills, ask_kind }` (`ask_kind`: the page asks for `kind`; orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile & `{ updated_at?, allow_duplicate? }` | profile / `204`. `409 supplier_changed` (someone saved the profile since the `updated_at` sent; without it the last save wins), `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
 A profile also takes `address?` (as a company address; its country is the profile's), `offices?: { label, address }[]`,
 `licence?: { number, authority?, activities?, expiry? }`, `representative?: { name, id_type: "emirates_id" \| "passport",
-id_number, id_expiry? }` and `expected_annual_aed?`; the list adds each profile's `verification: { level, valid_until,
+id_number, id_expiry? }`, `expected_annual_aed?` and `kind?: "business" \| "individual"` (asked where a dealer's transfers
+count and no TRN, licence or legal form tells: [COMPLIANCE.md](COMPLIANCE.md#aml)); the list adds each profile's `verification: { level, valid_until,
 expired, due_soon, sufficient, requirement: "from_10000" \| "every_purchase" \| "enhanced", previous_12m, next_12m }`
 (`next_12m`: recorded from today on, or the expected purchases when larger). Its history:
 `GET /api/companies/:cid/history/suppliers/:id`.

@@ -191,11 +191,42 @@ fn fill_issuers(people: &mut [&mut Person], any_name: bool) {
     }
 }
 
-/// `people` as `beneficial` reads them: the issuer one entry gives a document counts for the same person's others.
-fn with_issuers(people: &[Person]) -> Vec<Person> {
+/// `people` as `beneficial` reads them: the issuer one entry gives a document, and the document one entry gives a name,
+/// count for the same person's others (which of two documents, `check_documents` asks).
+fn joined(people: &[Person]) -> Vec<Person> {
     let mut out = people.to_vec();
     fill_issuers(&mut out.iter_mut().collect::<Vec<_>>(), false);
+    fill_ids(&mut out.iter_mut().collect::<Vec<_>>());
     out
+}
+
+/// The legal persons 25% or more of the company ends in without anybody named behind them, and how much: a natural
+/// person may own that share through them (CD 109/2023 Art. 5(1)).
+fn unexplained(people: &[Person]) -> Vec<(String, Decimal)> {
+    let mut people = joined(people);
+    let mut open: BTreeMap<Identity, Decimal> = BTreeMap::new();
+    for (id, share) in holdings(&people).into_iter().filter(|(id, _)| id.legal) {
+        *open.entry(id).or_default() += share;
+    }
+    open.retain(|_, share| *share >= dec(BO_MIN));
+    let mut out = Vec::new();
+    for p in &mut people {
+        each(p, &mut |q| {
+            if let Some(share) = open.remove(&q.identity()) {
+                out.push((q.name.trim().to_owned(), share.normalize()));
+            }
+        });
+    }
+    out
+}
+
+fn unexplained_json(people: &[Person]) -> Value {
+    json!(
+        unexplained(people)
+            .iter()
+            .map(|(name, percent)| json!({ "name": name, "percent": percent }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Beneficial owners of `people`, who together own 100% of the company. Legal persons are not listed:
@@ -203,7 +234,7 @@ fn with_issuers(people: &[Person]) -> Vec<Person> {
 /// nobody reaches 25%, nobody has control, and no senior manager was named.
 pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
     let mut owned: BTreeMap<Identity, Person> = BTreeMap::new();
-    for p in &with_issuers(people) {
+    for p in &joined(people) {
         walk(p, p.percent, &mut owned);
     }
     let senior_only = !owned.values().any(|p| p.percent >= dec(BO_MIN) || p.control);
@@ -343,7 +374,8 @@ pub fn exempt(jurisdiction: &str) -> bool {
 }
 
 /// Entries that name different people under one document number say who issued it (`id_country: required`): the same
-/// number from two issuers is two people, from one issuer one person, and which it is cannot be guessed.
+/// number from two issuers is two people, from one issuer one person, and which it is cannot be guessed. Nor can whose
+/// share an entry without a number is, when its name stands under two (`id_number: required`).
 fn check_documents(people: &[Person], e: &mut Errors) {
     fn go(p: &Person, at: String, out: &mut Vec<(String, Identity, String)>) {
         out.push((at.clone(), p.identity(), v::fold(&p.name)));
@@ -361,6 +393,15 @@ fn check_documents(people: &[Person], e: &mut Errors) {
     for (at, id, _) in all.iter().filter(|(_, id, _)| id.numbered && id.issuer.is_empty()) {
         if names[&(id.legal, id.value.clone())].len() > 1 {
             e.add(format!("{at}.id_country"), "required");
+        }
+    }
+    // An entry left without a number beside a numbered one of its name found two of them.
+    let mut all = Vec::new();
+    joined(people).iter().enumerate().for_each(|(i, p)| go(p, format!("people.{i}"), &mut all));
+    let (known, open): (Vec<_>, Vec<_>) = all.iter().partition(|(_, id, _)| id.numbered);
+    for (at, id, name) in open {
+        if known.iter().any(|(_, k, n)| k.legal == id.legal && n == name) {
+            e.add(format!("{at}.id_number"), "required");
         }
     }
 }
@@ -686,6 +727,7 @@ async fn save_shareholders(
             "due_on": due.to_string(),
             "beneficial": bos,
             "warn": warn,
+            "unexplained": unexplained_json(&req.people),
             "filing": !exempt(&cfg.jurisdiction),
         })),
     ))
@@ -696,7 +738,10 @@ async fn list_beneficial(State(st): State<AppState>, ctx: CompanyCtx, Query(q): 
     let day = as_of_date(&q)?;
     let people: Vec<Person> = rows(&st, &ctx, "shareholder", day).await?.into_iter().map(|r| r.person).collect();
     let (bos, warn) = beneficial(&people);
-    Ok(Json(json!({ "beneficial": bos, "warn": warn, "as_of": day.map(|d| d.to_string()) })))
+    let unexplained = unexplained_json(&people);
+    Ok(Json(
+        json!({ "beneficial": bos, "warn": warn, "unexplained": unexplained, "as_of": day.map(|d| d.to_string()) }),
+    ))
 }
 
 async fn remove(
@@ -786,7 +831,8 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
     ctx.require(Role::Admin)?;
     let day = as_of_date(&AsOf { as_of: q.as_of.clone() })?;
     let people = rows(&st, &ctx, "shareholder", day).await?;
-    let (bos, _) = beneficial(&people.iter().map(|r| r.person.clone()).collect::<Vec<_>>());
+    let held = people.iter().map(|r| r.person.clone()).collect::<Vec<_>>();
+    let ((bos, _), open) = (beneficial(&held), unexplained(&held));
     let stamp = day.map(|d| d.to_string()).unwrap_or_else(|| "current".into());
     let lang = if q.lang == "ar" { "ar" } else { "en" };
     let l = |en: &str, ar: &str| if lang == "ar" { ar } else { en }.to_string();
@@ -823,10 +869,17 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             };
             vec![b.name.clone(), b.percent.to_string(), basis]
         })
+        .chain(open.iter().map(|(name, percent)| {
+            let basis = l(
+                "Not explained: the owners of this legal person are not entered",
+                "غير مفسَّرة: لم يُدخَل مالكو هذا الشخص الاعتباري",
+            );
+            vec![name.clone(), percent.to_string(), basis]
+        }))
         .collect();
     let history = all_rows(&st, &ctx, "beneficial").await?;
     let mut details = Vec::new();
-    let mut incomplete = bos.is_empty();
+    let mut incomplete = bos.is_empty() || !open.is_empty();
     for (i, b) in bos.iter().enumerate() {
         let span = people.first().and_then(|r| tenure(&history, b, r.effective_on));
         let d = &b.particulars;
@@ -974,7 +1027,7 @@ pub async fn continuity_keeps(
 async fn related(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let people = rows(&st, &ctx, "shareholder", None).await?;
-    let people = with_issuers(&people.into_iter().map(|r| r.person).collect::<Vec<_>>());
+    let people = joined(&people.into_iter().map(|r| r.person).collect::<Vec<_>>());
     let (bos, _) = beneficial(&people);
     let mut seen: BTreeMap<Identity, (String, Decimal)> = BTreeMap::new();
     for p in &people {
@@ -1136,6 +1189,50 @@ mod tests {
         assert_eq!(held(doc("Ravi", 100, "P1", "India"), doc("Imran", 100, "P1", "Pakistan")), Decimal::ZERO);
         assert_eq!(held(doc("Ravi", 100, "P1", "India"), doc("Ravi Kumar", 100, "P1", "IN")), dec(100));
         assert_eq!(held(doc("Ravi", 100, "P1", ""), doc("Imran", 100, "P1", "")), Decimal::ZERO);
+    }
+
+    /// Amal holds 15% directly and half of a company with 20%: 15 + 20 × 50% = 25%, whether her number is on both entries,
+    /// one or none.
+    #[test]
+    fn a_number_typed_once_is_the_same_person() {
+        let own = |name: &str, percent: &str, id: Option<&str>| {
+            let mut p = pct(name, "natural", percent);
+            p.particulars.id_number = id.map(str::to_string);
+            p.particulars.id_country = id.map(|_| "AE".into());
+            p
+        };
+        let register = |direct: Option<&str>, through: Option<&str>| {
+            let mut holding = pct("Holding LLC", "legal", "20");
+            holding.owners = vec![own("Amal", "50", through), own("Other", "50", None)];
+            vec![own("Amal", "15", direct), holding, own("Bader", "65", Some("784-2"))]
+        };
+        for (direct, through) in
+            [(Some("784-1"), None), (None, Some("784-1")), (Some("784-1"), Some("784-1")), (None, None)]
+        {
+            let (owners, warn) = beneficial(&register(direct, through));
+            let named: Vec<(&str, Decimal)> = owners.iter().map(|b| (b.name.as_str(), b.percent)).collect();
+            assert_eq!(named, [("Amal", dec(25)), ("Bader", dec(65))], "{direct:?} {through:?}");
+            assert!(!warn);
+        }
+        // Two people of the name: which of them the entry without a number is, the register asks.
+        let mut people = register(Some("784-1"), None);
+        people[2] = own("Amal", "65", Some("784-9"));
+        let mut e = Errors::default();
+        check_documents(&people, &mut e);
+        assert_eq!(e.0, [("people.1.owners.0.id_number".to_string(), "required")]);
+    }
+
+    #[test]
+    fn a_quarter_that_ends_in_a_company_is_named_as_unexplained() {
+        assert_eq!(unexplained(&[pct("Holding", "legal", "70"), n("Bader", 30)]), [("Holding".to_string(), dec(70))]);
+        // 40% × 70% = 28% has an owner; the other 12% is under a quarter.
+        let mut b = pct("B Ltd", "legal", "40");
+        b.owners = vec![pct("C", "natural", "70")];
+        assert!(unexplained(&[n("A", 60), b]).is_empty());
+        // 50% × 50% through a second company without owners: exactly 25%.
+        let mut top = pct("Top", "legal", "50");
+        top.owners = vec![pct("Deep", "legal", "50"), n("D", 50)];
+        assert_eq!(unexplained(&[top, n("A", 50)]), [("Deep".to_string(), dec(25))]);
     }
 
     #[test]

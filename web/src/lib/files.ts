@@ -99,7 +99,11 @@ export type FileItem = {
 };
 export type Version = { id: string; filename: string; uploaded_by: string; mime: string; size: number; created_at: string; signature: Evidence | null };
 /** A signed version's evidence: the typed acceptance, or a UAE PASS signature (`uaepass::evidence`). */
-export type Evidence =
+export type Evidence = {
+	/** The version it signs, and its file name. */
+	version_id?: string;
+	document?: string;
+} & (
 	| { method?: undefined; signer: string; email: string | null; typed_name: string; accepted_at: string; ip: string | null; user_agent: string | null; sha256: string }
 	| {
 			method: 'uaepass';
@@ -112,7 +116,8 @@ export type Evidence =
 			timestamp?: string | null;
 			sha256: string;
 			signed_sha256: string;
-	  };
+	  }
+);
 /** Who signed and when: the name the signer typed, or for UAE PASS the name on its certificate and its timestamp
  * (else the signer as the requester named them and when they came back). */
 export const signedBy = (e: Evidence) =>
@@ -269,7 +274,7 @@ export function recordHref(cid: string, l: Pick<RecordLink, 'kind' | 'id'>): str
 		case 'deal':
 			return `${c}/crm?deal=${l.id}`;
 		case 'contract':
-			return `${c}/crm?tab=contracts`;
+			return `${c}/crm?tab=contracts&contract=${l.id}`;
 		case 'journal':
 			return `${c}/accounting?tab=journal`;
 		case 'fixed_asset':

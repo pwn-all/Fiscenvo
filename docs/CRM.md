@@ -30,11 +30,12 @@ Stages are per company (`GET|PUT /crm/settings`, admin to change). The default p
 Lead (10 %) → Qualified (25 %) → Proposal (50 %) → Negotiation (75 %) → Won (100 %) / Lost (0 %).
 Each stage has an `id`, a `name`, a default `probability` and a `kind`: `open`, `won` or `lost`.
 A pipeline needs 2–20 stages and at least one stage of each kind (`needs_open_won_lost`); a stage
-that still holds deals cannot be removed (`stage_in_use`: move the deals first).
+that still holds deals cannot be removed (`stage_in_use`: move the deals first). A deal restored from the trash whose
+stage was removed meanwhile comes back into the first open stage.
 
 A deal has a title, an optional customer, a value and currency, an expected close date, an owner, a
 stage and an optional probability override. Its weighted value is `value × probability`. Every stage
-change is kept in the deal's history (stage, time, who) and shown on the customer timeline. Moving a
+change is kept in the deal's history (stage, time, who: `by` and `by_name`, also of a member who left) and shown on the customer timeline. Moving a
 deal into a `won` or `lost` stage sets `closed_at`. Totals on the board are summed per currency;
 deals are not converted.
 
@@ -52,6 +53,10 @@ commit together under the deal's row lock. A stage move during preparation is ke
 customer, amount or currency cancels the draft. An edit or a stage change of the deal keeps a document linked
 meanwhile; any other change made since the edit read the deal refuses it with `409 deal_changed`. Nothing is issued
 or sent.
+
+A deal lists its documents: the quotes and invoices made from it, and the invoice (`invoice_ids`) or sales order
+(`order_ids`) its quote was converted into. A further invoice for a sale that has one of these already (deleted and
+cancelled ones aside) answers `409 deal_invoiced`; the form asks, and `another: true` makes it.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
@@ -241,7 +246,9 @@ AI calls and outreach campaigns read the customer's open invoices, so they also 
 sales access is none does not see campaigns, and a deal's quote or invoice needs full sales
 ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 
-Deal owners and task assignees must be members of the company; left empty, they default to the caller.
+Deal owners and task assignees must be members of the company; left empty, they default to the caller. A person or record
+is checked when it is chosen: a deal, task or contract that names a member who has left, or a customer, deal or purchase in
+the trash, keeps it and takes every other change.
 
 ## API
 
@@ -255,7 +262,7 @@ All paths are under `/api/companies/:cid`.
 | POST | `/crm/deals` | `{title, customer_id?, value?, currency?, expected_close?, owner_id?, stage?, probability?, notes?}` | `201 Deal` |
 | GET, PUT, DELETE | `/crm/deals/:id` | as POST, plus `updated_at?` for optimistic concurrency | `Deal`, `204` (trash) |
 | POST | `/crm/deals/:id/stage` | `{stage}` | `Deal` |
-| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?}` | `{deal, document: {kind, id}}`; `422 currency: required\|invalid`, `422 updated_at: required`, `409 deal_changed` (the deal changed since `updated_at`) |
+| POST | `/crm/deals/:id/document` | `{kind: "quote" \| "invoice", updated_at, currency, exchange_rate?, another?}` | `{deal, document: {kind, id}}`; `422 currency: required\|invalid`, `422 updated_at: required`, `409 deal_changed` (the deal changed since `updated_at`), `409 deal_invoiced` (it has an invoice or a sales order: `another: true` makes one more) |
 | POST | `/crm/notes` | `{customer_id?, deal_id?, kind?, text}` | `201 Note` |
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |

@@ -166,7 +166,8 @@ UAE PASS. If it has been replaced, open and check the new version before request
 The signer opens the link, reads the document, types their name, ticks *I have read and
 accept this document* and accepts, once. The server records the time and the IP address and browser it saw;
 the typed name and the SHA-256 of the document the signer's browser received arrive encrypted. At the next
-member visit the signed copy becomes the file's newest version: an **audit trail page** (in English and
+member visit the signed copy, named after the version and its signer (*offer (signed by Khalid Nasser)*), joins the file's
+versions ([Signed copies](#signed-copies-and-new-versions)): an **audit trail page** (in English and
 Arabic: the document's SHA-256 as sent, the hash the signer's browser computed, who asked and when, the
 signer's name as given and as typed, the time, IP address and browser, the link id and what kind of signature
 this is), then the document exactly as sent. The evidence is kept with that version, sealed with the company
@@ -174,6 +175,17 @@ key; the plaintext address and browser are cleared from the link then. An accept
 one of the document sent, or whose typed name is more than one line, is not stored: the link opens for signing
 again (`file.signature_invalid`). A PDF the signed copy could not include is refused when the signature is
 asked for (`409 file_type`). Emailing the link is optional (the company's mail server, else the instance's).
+
+#### Signed copies and new versions
+
+While the version that was signed is the current one, its signed copy becomes the current version. Several signers of one
+version make a copy each, the last of them the current one. Once another version has replaced the signed one, a copy signed
+afterwards is kept right under that newer version and never becomes the current file: previews, links and *Create expense*
+go on using the newer text. Each signed copy says which version it signs (`signature.version_id`).
+
+Uploading a new version while people are still asked to sign the old one asks whether their requests end. **End them and
+upload** closes their links (`end_signatures: true`); **Keep them and upload** leaves them open. Without `end_signatures` the
+API leaves them open.
 
 #### What the law says, and what this signature fits
 
@@ -236,7 +248,7 @@ of the [UAE PASS signature integration guide](https://docs.uaepass.ae/feature-gu
    `finished` marks the link signed once (audited `file.signature_accepted` with the address and browser), any
    other status (`failed`, `failed_documents`, `canceled`) changes nothing and the page offers to try again.
 4. A member's next visit (the server holds no company key between visits) fetches the signed PDF
-   (`GET {document}/content` with a new token) and keeps it as the file's newest version, *(signed with UAE PASS)*,
+   (`GET {document}/content` with a new token) and keeps it among the file's versions, *(signed by … with UAE PASS)*,
    only when it is the document sent with a signature added after it. A PAdES signature is an incremental update:
    the signed file starts with every byte of the original, and a signature added after it (`ETSI.CAdES.detached`;
    UAE PASS's document timestamp and validation data (`/DSS`) may follow in later revisions) must cover the file
@@ -416,7 +428,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links, custom_fields, expires_on?}` | `FileItem` (`409 retention` for a move to a shorter retention). `expires_on` absent keeps the expiry, `""` clears it; a new date or taking the file out of the archive starts the reminders again |
 | DELETE | `/files/:id` | – | `204` to the trash (`409 retention`) |
 | GET | `/files/:id/content?version=` | – | the bytes (current version by default) |
-| POST | `/files/:id/versions` | `{filename, file: dataUrl}` | `FileItem & {history}` |
+| POST | `/files/:id/versions` | `{filename, file: dataUrl, end_signatures?}` | `FileItem & {history, public_links}`; `end_signatures: true` closes the file's open signature requests |
 | POST | `/files/:id/expense` | – | the inbox `DocumentItem` (`409 file_type` unless a PDF or photo; needs full purchases) |
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |

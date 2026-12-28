@@ -17,7 +17,7 @@ use sqlx::{PgPool, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::company::{CompanyCtx, Role, open_doc};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::contracts::ContractData;
 use crate::crm;
 use crate::customers::CustomerData;
@@ -378,7 +378,15 @@ pub async fn restore(
     if kind == "deal" {
         let data: Vec<u8> =
             sqlx::query_scalar("SELECT data FROM crm_deals WHERE id = $1").bind(id).fetch_one(&mut *tx).await?;
-        crm::deal_movements(&mut tx, &ctx, id, &open_doc(&ctx.dek, "crm_deals", id, &data)?).await?;
+        let mut deal: crm::DealData = open_doc(&ctx.dek, "crm_deals", id, &data)?;
+        if crm::back_on_board(&ctx, &crm::settings(&st, &ctx).await?, &mut deal) {
+            sqlx::query("UPDATE crm_deals SET data = $2, updated_at = now() WHERE id = $1")
+                .bind(id)
+                .bind(seal_doc(&ctx.dek, "crm_deals", id, &deal))
+                .execute(&mut *tx)
+                .await?;
+        }
+        crm::deal_movements(&mut tx, &ctx, id, &deal).await?;
     }
     if kind == "customer" {
         // The sanctions list may have changed while it was in the trash.

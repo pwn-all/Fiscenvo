@@ -401,7 +401,7 @@ struct SignIn {
 }
 
 /// Asks an outside person to accept a PDF or an image: they read it, type their name and accept. A member's
-/// next visit adds the signed copy (the audit trail, then the document) as the file's newest version.
+/// next visit adds the signed copy (the audit trail, then the document) to the file's versions (`add_signed_in`).
 async fn sign(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -762,6 +762,24 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Ends the open signature requests of a file: the links ended.
+pub(super) async fn end_signatures(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, file: Uuid) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE file_links SET revoked_at = now() WHERE company_id = $1 AND file_id = $2 AND kind = 'signature' \
+         AND status = 'open' AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(ctx.id)
+    .bind(file)
+    .fetch_all(tx)
+    .await?)
+}
+
+/// The name of a signed copy says whose signature it bears: several signers of one version make a copy each.
+fn signed_name(document: &str, signer: Option<&str>, with: &str) -> String {
+    let stem = document.rsplit_once('.').map_or(document, |(s, _)| s);
+    format!("{stem} (signed by {}{with}).pdf", signer.unwrap_or_default().replace(['/', '\\'], "-"))
+}
+
 // ---------------------------------------------------------------------------
 // What arrived: signed copies and uploads (runs whenever a member's request holds the company key)
 // ---------------------------------------------------------------------------
@@ -859,18 +877,17 @@ async fn signed_copy(
     };
     let file: Uuid =
         r.get::<Option<Uuid>, _>("file_id").ok_or_else(|| AppError::internal("signature without a file"))?;
-    let (_, mime, ver, bytes) = super::version_bytes(st, ctx, file, data.version_id).await?;
+    let (of, mime, ver, bytes) = super::version_bytes(st, ctx, file, data.version_id).await?;
     let accepted: OffsetDateTime =
         r.get::<Option<OffsetDateTime>, _>("done_at").unwrap_or_else(OffsetDateTime::now_utc);
     let evidence = json!({
         "signer": data.name, "email": data.email, "typed_name": answer.typed_name.trim(), "accepted_at": rfc3339(accepted),
         "ip": r.get::<Option<String>, _>("answer_ip"), "user_agent": r.get::<Option<String>, _>("answer_agent"),
-        "document": ver.filename, "sha256": data.hash, "shown_sha256": answer.sha256,
+        "document": ver.filename, "version_id": of, "sha256": data.hash, "shown_sha256": answer.sha256,
         "requested_by": data.requested_by, "requested_at": rfc3339(r.get("created_at")), "link_id": id,
         "kind": "simple electronic signature (Federal Decree-Law No. 46 of 2021)",
     });
     let (en, ar) = audit_trail(&evidence);
-    let stem = ver.filename.rsplit_once('.').map_or(ver.filename.as_str(), |(s, _)| s).to_string();
     let cover = crate::pdf::Cover {
         title: format!("Signed copy · نسخة موقعة: {}", ver.filename),
         letter_en: en,
@@ -905,18 +922,18 @@ async fn signed_copy(
         return Ok(0); // another member's visit stored it
     }
     let version = VersionData {
-        filename: format!("{stem} (signed).pdf"),
+        filename: signed_name(&ver.filename, data.name.as_deref(), ""),
         uploaded_by: data.name.clone().unwrap_or_default(),
         signature: Some(evidence),
     };
-    let vid = super::add_version_in(&mut tx, ctx, file, &pdf, "application/pdf", &version).await?;
+    let vid = super::add_signed_in(&mut tx, ctx, file, of, &pdf, &version).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "file.signed", json!({ "file_id": file, "link_id": id, "version_id": vid })).await;
     Ok(1)
 }
 
 /// A UAE PASS signature the signer finished (`public_uaepass`): the signed PDF fetched from UAE PASS with the company's
-/// client becomes the file's newest version once it is the document sent plus UAE PASS's signature
+/// client joins the file's versions (`add_signed_in`) once it is the document sent plus UAE PASS's signature
 /// (`uaepass::signs`), and only then is the process deleted at UAE PASS. UAE PASS no longer holding it, or a
 /// different document, opens the link for signing again.
 async fn uaepass_copy(
@@ -928,7 +945,7 @@ async fn uaepass_copy(
     let id: Uuid = r.get("id");
     let file: Uuid =
         r.get::<Option<Uuid>, _>("file_id").ok_or_else(|| AppError::internal("signature without a file"))?;
-    let (_, _, ver, original) = super::version_bytes(st, ctx, file, data.version_id).await?;
+    let (of, _, ver, original) = super::version_bytes(st, ctx, file, data.version_id).await?;
     let process = data.uaepass.clone().unwrap_or_default();
     let fetched = crate::uaepass::fetch_signed(st, ctx, &process).await?;
     let (signed, found) = match fetched.and_then(|pdf| crate::uaepass::signs(&original, &pdf).map(|s| (pdf, s))) {
@@ -954,10 +971,10 @@ async fn uaepass_copy(
     evidence["signer"] = json!(data.name);
     evidence["signed_at"] = json!(rfc3339(accepted));
     evidence["document"] = json!(ver.filename);
+    evidence["version_id"] = json!(of);
     evidence["requested_by"] = json!(data.requested_by);
     evidence["link_id"] = json!(id);
     data.evidence = Some(evidence.clone());
-    let stem = ver.filename.rsplit_once('.').map_or(ver.filename.as_str(), |(s, _)| s).to_string();
     let mut tx = ctx.begin(&st.db).await?;
     if !live_original(&mut tx, ctx, file).await? {
         return Ok(0);
@@ -972,11 +989,11 @@ async fn uaepass_copy(
         return Ok(0); // another member's visit stored it
     }
     let version = VersionData {
-        filename: format!("{stem} (signed with UAE PASS).pdf"),
+        filename: signed_name(&ver.filename, data.name.as_deref(), " with UAE PASS"),
         uploaded_by: data.name.clone().unwrap_or_default(),
         signature: Some(evidence),
     };
-    let vid = super::add_version_in(&mut tx, ctx, file, &signed, "application/pdf", &version).await?;
+    let vid = super::add_signed_in(&mut tx, ctx, file, of, &signed, &version).await?;
     tx.commit().await?;
     crate::uaepass::delete_process(st, ctx, &process).await;
     ctx.audit(&st.db, "file.signed", json!({ "file_id": file, "link_id": id, "version_id": vid, "method": "uaepass" }))

@@ -672,3 +672,51 @@ async fn a_dimension_and_an_account_added_at_once_both_stay() {
     let chart = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
     assert!(chart.to_string().contains("Goods sales"), "{chart}");
 }
+
+/// The Old shop is closed: a customer, a bank rule and a purchase that name it take every other change; naming it anew is
+/// refused.
+#[tokio::test]
+async fn a_closed_branch_stays_on_what_names_it() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("dimsc-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let branch = json!({ "name": "Branch", "values": [{ "name": "Dubai" }, { "name": "Old shop" }], "required_on": ["purchases"] });
+    let branch = ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    let old = json!({ branch["values"][1]["id"].as_str().unwrap(): "100" });
+    let customer = |name: &str| {
+        json!({ "kind": "individual", "name": name, "dims": old, "email": "a@oasis.ae",
+                "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+    };
+    let rule = |text: &str| json!({ "contains": text, "account": "7100", "dims": old });
+    let bill = |note: &str| {
+        json!({ "date": "2026-12-03", "supplier_name": "Gulf Paper", "description": note, "category": "office", "currency": "AED",
+                "net_amount": "100", "vat_amount": "0", "treatment": "exempt", "dims": old })
+    };
+    let mut made = Vec::new();
+    for (path, body) in [("customers", customer("Oasis")), ("bank/rules", rule("fee")), ("expenses", bill("Paper"))] {
+        let id = ceo.ok("POST", &format!("{base}/{path}"), Some(body)).await["id"].as_str().unwrap().to_string();
+        made.push(format!("{base}/{path}/{id}"));
+    }
+    let mut values = branch["values"].clone();
+    values[1]["archived"] = json!(true);
+    let closed = json!({ "name": "Branch", "values": values, "required_on": ["purchases"] });
+    ceo.ok("PUT", &format!("{base}/dimensions/{}", branch["id"].as_str().unwrap()), Some(closed)).await;
+    for (path, body) in made.iter().zip([customer("Oasis Retail"), rule("bank fee"), bill("Paper, A3")]) {
+        assert_eq!(ceo.ok("PUT", path, Some(body)).await["dims"], old, "{path}");
+    }
+    for (path, body) in [("customers", customer("New")), ("bank/rules", rule("new")), ("expenses", bill("New"))] {
+        let (status, err) = ceo.call("POST", &format!("{base}/{path}"), Some(body)).await;
+        assert_eq!(
+            (status, err["fields"]["dims"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("archived")),
+            "{path}: {err}"
+        );
+    }
+}

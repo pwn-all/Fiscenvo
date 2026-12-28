@@ -191,7 +191,9 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
 
 - **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
   schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number
-  until an admin approves it. The decision, issue and next number of the series commit together. The threshold is
+  until an admin approves it. What the document lacks to be issued (an IBAN for a transfer, a batch to choose) is refused
+  first, to the member who issues it (`422` as for issuing, nothing submitted); only the customer's credit is left to the
+  approver. The decision, issue and next number of the series commit together. The threshold is
   compared with the total issuing gives the document (a credit note's VAT settled against its invoice, a percentage
   worked out as for a new document). When it comes to more than was submitted, because another credit note was issued
   meanwhile, approving answers `409 amount_changed`: issuing again submits the new amount.
@@ -204,7 +206,8 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
   else the reason an owner or admin gave when submitting (`POST …/issue` with `credit_override_reason`: kept, sealed,
   with the request and shown in the queue; submitting again replaces it) is used.
 - **Purchase orders:** emailing or marking sent answers `202` with the order and its `approval`; once approved as it
-  is (an edit needs a new approval), it can be emailed or marked sent.
+  is (an edit needs a new approval), it can be emailed or marked sent. Choosing which of several suppliers of its name it
+  is for is no edit of what was approved.
 - **Manual journals** (and their reversals, recurring journals): a journal that waits (`202 { id, approval: "pending"
   }`) is not in the books, the reports or the trial balance until approved (`posted: false` in the list); approving it
   posts it (refused when its date is in a closed period, `409 period_locked`); a rejected one never posts and cannot be

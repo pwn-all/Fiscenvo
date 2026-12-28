@@ -1,13 +1,13 @@
 <script lang="ts">
 	// Create or edit a deal; a won deal can become a quote or a draft invoice. The server repeats every check.
 	import { goto } from '$app/navigation';
-	import { del, post, put } from '#lib/api.ts';
+	import { ApiError, del, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { CURRENCIES } from '#lib/types.ts';
-	import type { CrmSettings, Deal, Member } from '#lib/crm.ts';
+	import { people, type CrmSettings, type Deal, type Member } from '#lib/crm.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
@@ -86,7 +86,7 @@
 		}
 	}
 
-	async function createDocument(kind: 'quote' | 'invoice') {
+	async function createDocument(kind: 'quote' | 'invoice', another = false) {
 		if (!deal || busy || edited) return;
 		busy = true;
 		try {
@@ -94,11 +94,17 @@
 				kind,
 				updated_at: d.updated_at,
 				currency: d.currency,
-				exchange_rate: d.currency !== 'AED' && rate.trim() ? rate.trim() : null
+				exchange_rate: d.currency !== 'AED' && rate.trim() ? rate.trim() : null,
+				another
 			});
 			toast(t(kind === 'quote' ? 'crm.quote_created' : 'crm.invoice_created'));
 			await goto(kind === 'quote' ? `/c/${cid}/quotes/${res.document.id}` : `/c/${cid}/invoices/${res.document.id}/edit`);
 		} catch (err) {
+			if (err instanceof ApiError && err.error === 'deal_invoiced') {
+				busy = false;
+				if (await ask({ title: t('crm.another_title'), body: t('crm.another_body'), confirm: t('crm.another') })) await createDocument(kind, true);
+				return;
+			}
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {
@@ -151,7 +157,7 @@
 				label={t('crm.f_owner')}
 				bind:value={d.owner_id}
 				error={errors.owner_id}
-				options={members.map((m) => ({ value: m.user_id, label: m.name }))}
+				options={people(members, deal?.owner_id, deal?.owner_name)}
 			/>
 		</div>
 		<Field id="deal-notes" label={t('crm.f_notes')} type="textarea" rows={2} bind:value={d.notes} optional error={errors.notes} />
@@ -179,11 +185,12 @@
 				{/if}
 			</section>
 		{/if}
-		{#if deal.quote_ids.length || deal.invoice_ids.length}
+		{#if deal.quote_ids.length || deal.order_ids.length || deal.invoice_ids.length}
 			<div class="stack tight">
 				<span class="section-title">{t('crm.documents')}</span>
 				<div class="row">
 					{#each deal.quote_ids as id, i (id)}<a class="btn sm ghost" href="/c/{cid}/quotes/{id}">{t('crm.open_quote')} {i + 1}</a>{/each}
+					{#each deal.order_ids as id, i (id)}<a class="btn sm ghost" href="/c/{cid}/orders/{id}">{t('crm.open_order')} {i + 1}</a>{/each}
 					{#each deal.invoice_ids as id, i (id)}<a class="btn sm ghost" href="/c/{cid}/invoices/{id}">{t('crm.open_invoice')} {i + 1}</a>{/each}
 				</div>
 			</div>
@@ -193,7 +200,7 @@
 				<summary class="small">{t('crm.history')}</summary>
 				<ol class="history small muted">
 					{#each deal.history.toReversed() as h (h.at + h.stage)}
-						<li>{t('crm.history_line', { stage: stageName(h.stage), when: dateTime(h.at), by: h.by })}</li>
+						<li>{t('crm.history_line', { stage: stageName(h.stage), when: dateTime(h.at), by: h.by_name ?? '—' })}</li>
 					{/each}
 				</ol>
 			</details>

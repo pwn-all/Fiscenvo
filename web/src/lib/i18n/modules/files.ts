@@ -237,6 +237,11 @@ export const en = {
 	'fl.sign_method.simple': 'Typed name (simple electronic signature)',
 	'fl.sign_method.uaepass': 'UAE PASS (qualified signature)',
 	'fl.sign_method.uaepass_hint': 'The signer signs in the UAE PASS app: a qualified electronic signature, equal to a handwritten one. Needs your UAE PASS client in Settings → Compliance.',
+	'fl.end_sign_title': 'End the open signature requests?',
+	'fl.end_sign_body': '{names}: asked to sign the version you are replacing. If the request stays open, a signature is kept with the old version and the file stays the new one.',
+	'fl.end_sign': 'End them and upload',
+	'fl.keep_sign': 'Keep them and upload',
+	'fl.signs_version': 'Signs the version {name} of {date}',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -476,4 +481,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'fl.sign_method.simple': 'الاسم المكتوب (توقيع إلكتروني بسيط)',
 	'fl.sign_method.uaepass': 'UAE PASS (التوقيع المؤهل)',
 	'fl.sign_method.uaepass_hint': 'يقوم الموقّع بالتوقيع في تطبيق UAE PASS: توقيع إلكتروني مؤهل، يعادل التوقيع بخط اليد. يتطلب وجود عميل UAE PASS الخاص بك في «الإعدادات» → «الامتثال».',
+	'fl.end_sign_title': 'هل تريد إنهاء طلبات التوقيع المفتوحة؟',
+	'fl.end_sign_body': '{names}: طُلب منهم توقيع الإصدار الذي تستبدله. إذا بقي الطلب مفتوحًا، يُحفظ التوقيع مع الإصدار القديم ويبقى الملف هو الإصدار الجديد.',
+	'fl.end_sign': 'إنهاؤها والتحميل',
+	'fl.keep_sign': 'إبقاؤها والتحميل',
+	'fl.signs_version': 'توقيع على الإصدار {name} بتاريخ {date}',
 };

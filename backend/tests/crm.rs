@@ -566,3 +566,145 @@ async fn deal_documents_price_the_saved_currency() {
     let inv = ceo.ok("GET", &format!("{base}/invoices/{}", made["document"]["id"].as_str().unwrap()), None).await;
     assert_eq!((inv["currency"].as_str(), inv["exchange_rate"].as_str()), (Some("USD"), Some("3.6725")));
 }
+
+fn individual(name: &str) -> Value {
+    json!({ "kind": "individual", "name": name, "email": "one@oasis.ae",
+            "address": { "street": "SZR", "city": "Dubai", "country": "AE", "emirate": "DXB" } })
+}
+
+/// Sam has left the company, and a customer, a purchase and a deal are in the trash: what names them takes every other
+/// change, and only naming them anew is refused.
+#[tokio::test]
+async fn names_of_who_left_and_what_was_deleted_stop_no_change() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Handover LLC", "تسليم", "100123456700003")).await
+    else {
+        return;
+    };
+    let sam = co.member("Sam", "accountant", None).await.id;
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    let fields =
+        json!([{ "key": "manager", "record": "customer", "label": "Manager", "type": "link", "link": "member" }]);
+    u.put(&p("custom-fields"), json!({ "fields": fields })).await;
+    let mut managed = individual("Omar");
+    managed["custom_fields"] = json!({ "manager": sam });
+    let managed = p(&format!("customers/{}", support::id(&u.post(&p("customers"), managed).await)));
+    let gone = support::id(&u.post(&p("customers"), individual("Huda")).await);
+    let deal = u
+        .post(&p("crm/deals"), json!({ "title": "Fit-out", "owner_id": sam, "customer_id": gone, "value": "5" }))
+        .await;
+    let deal = p(&format!("crm/deals/{}", support::id(&deal)));
+    let lost = support::id(&u.post(&p("crm/deals"), json!({ "title": "Lost" })).await);
+    let task = u
+        .post(&p("crm/tasks"), json!({ "title": "Call", "assignee_id": sam, "deal_id": lost, "customer_id": gone }))
+        .await;
+    let bill = json!({ "date": support::today().to_string(), "supplier_name": "Tower", "description": "Rent",
+                       "category": "rent", "currency": "AED", "net_amount": "100", "vat_amount": "0", "treatment": "exempt" });
+    let bill = support::id(&u.post(&p("expenses"), bill).await);
+    let file = "data:application/pdf;base64,JVBERi0xLjQKJSVFT0Y=";
+    let lease = json!({ "file": file, "filename": "lease.pdf", "party": "customer", "customer_id": gone, "expense_ids": [bill] });
+    let lease = p(&format!("contracts/{}", support::id(&u.post(&p("contracts"), lease).await)));
+    let folder = support::id(&u.post(&p("files/folders"), json!({ "name": "Board", "members": [sam] })).await);
+    let shop = |name: &str| {
+        json!({ "name": name, "customer_id": gone, "billing": "project_rate", "hourly_rate": "400",
+                "members": [{ "user_id": sam, "cost_rate": "150" }] })
+    };
+    let project = p(&format!("projects/{}", support::id(&u.post(&p("projects"), shop("Shop")).await)));
+    let rule = json!({ "name": "Tell", "object": "customer", "event": "created",
+                       "actions": [{ "kind": "notify", "members": [sam, u.id], "text": "New" }, { "kind": "task", "text": "Call", "member": sam }] });
+    let rule = p(&format!("automation-rules/{}", support::id(&u.post(&p("automation-rules"), rule).await)));
+
+    u.ok("DELETE", &p(&format!("members/{sam}")), None).await;
+    for path in [format!("customers/{gone}"), format!("expenses/{bill}"), format!("crm/deals/{lost}")] {
+        u.ok("DELETE", &p(&path), None).await;
+    }
+
+    let mut c = u.get(&managed).await;
+    c["email"] = json!("two@oasis.ae");
+    let c = u.put(&managed, c).await;
+    assert_eq!(
+        (c["email"].as_str(), c["custom_fields"]["manager"].as_str()),
+        (Some("two@oasis.ae"), Some(sam.as_str()))
+    );
+    let won = u.post(&format!("{deal}/stage"), json!({ "stage": "won" })).await;
+    assert_eq!((won["stage"].as_str(), won["owner_name"].as_str()), (Some("won"), Some("Sam")));
+    assert_eq!(won["history"][1]["by_name"], "Aisha", "a name, not an id: {won}");
+    let mut done = task.clone();
+    done["done"] = json!(true);
+    let done = u.put(&p(&format!("crm/tasks/{}", support::id(&task))), done).await;
+    assert_eq!((done["done"].as_bool(), done["assignee_name"].as_str()), (Some(true), Some("Sam")));
+    let ended = u.put(&lease, json!({ "end_date": "2027-12-31", "status": "terminated" })).await;
+    assert_eq!((&ended["status"], &ended["expense_ids"]), (&json!("terminated"), &json!([bill])));
+    u.put(&p(&format!("files/folders/{folder}")), json!({ "name": "Board 2027", "members": [sam] })).await;
+    assert_eq!(u.put(&project, shop("Shop, phase 2")).await["name"], "Shop, phase 2");
+    let mut x = u.get(&rule).await;
+    x["name"] = json!("Tell us");
+    assert_eq!(u.put(&rule, x).await["name"], "Tell us");
+    u.post(&p("crm/notes"), json!({ "deal_id": deal.rsplit('/').next(), "text": "Handed over" })).await;
+
+    // Chosen now, Sam and the deleted customer are refused.
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    let e = u.fails(refused, "POST", &p("crm/deals"), Some(json!({ "title": "New", "owner_id": sam }))).await;
+    assert_eq!(e["fields"]["owner_id"], "invalid");
+    let e = u.fails(refused, "POST", &p("files/folders"), Some(json!({ "name": "New", "members": [sam] }))).await;
+    assert_eq!(e["fields"]["members"], "not_found");
+    let e = u.fails(refused, "POST", &p("crm/tasks"), Some(json!({ "title": "New", "customer_id": gone }))).await;
+    assert_eq!(e["fields"]["customer_id"], "invalid");
+}
+
+/// A deal deleted while in Proposal comes back into the first open stage once Proposal is gone, and the stages can be
+/// saved again.
+#[tokio::test]
+async fn a_restored_deal_is_on_the_board() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Board LLC", "لوحة", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    let deal =
+        support::id(&u.post(&p("crm/deals"), json!({ "title": "Kiosk", "value": "5", "stage": "proposal" })).await);
+    u.ok("DELETE", &p(&format!("crm/deals/{deal}")), None).await;
+    let mut settings = u.get(&p("crm/settings")).await;
+    settings["stages"].as_array_mut().unwrap().retain(|s| s["id"] != "proposal");
+    u.put(&p("crm/settings"), settings.clone()).await;
+    u.ok("POST", &p(&format!("trash/deal/{deal}/restore")), None).await;
+    let back = u.get(&p(&format!("crm/deals/{deal}"))).await;
+    assert_eq!((back["stage"].as_str(), back["stage_name"].as_str()), (Some("lead"), Some("Lead")), "{back}");
+    u.put(&p("crm/settings"), settings).await;
+}
+
+/// The quote of a won deal became an invoice: the deal shows it, and a second invoice is made only when confirmed.
+#[tokio::test]
+async fn a_deal_knows_the_invoice_of_its_quote() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Won LLC", "فوز", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    let customer = u.post(&p("customers"), individual("Omar")).await["id"].clone();
+    let deal = json!({ "title": "Kiosk", "value": "1000", "stage": "won", "customer_id": customer });
+    let deal = u.post(&p("crm/deals"), deal).await;
+    let path = p(&format!("crm/deals/{}", support::id(&deal)));
+    let make = |kind: &str, deal: &Value, another: bool| json!({ "kind": kind, "currency": "AED", "updated_at": deal["updated_at"], "another": another });
+    let quote = support::id(&u.post(&format!("{path}/document"), make("quote", &deal, false)).await["document"]);
+    u.post(&p(&format!("quotes/{quote}/convert")), json!({})).await;
+    let deal = u.get(&path).await;
+    let made = deal["invoice_ids"].as_array().unwrap().clone();
+    assert_eq!(made.len(), 1, "{deal}");
+    let again =
+        u.fails(StatusCode::CONFLICT, "POST", &format!("{path}/document"), Some(make("invoice", &deal, false))).await;
+    assert_eq!(again["error"], "deal_invoiced");
+    let second = u.post(&format!("{path}/document"), make("invoice", &deal, true)).await;
+    assert_eq!(second["deal"]["invoice_ids"].as_array().unwrap().len(), 2);
+    // With both drafts in the trash nothing is charged yet: no question.
+    for id in second["deal"]["invoice_ids"].as_array().unwrap() {
+        u.ok("DELETE", &p(&format!("invoices/{}", id.as_str().unwrap())), None).await;
+    }
+    let deal = u.get(&path).await;
+    u.post(&format!("{path}/document"), make("invoice", &deal, false)).await;
+}

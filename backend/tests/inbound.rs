@@ -1406,3 +1406,30 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
     assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
     assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
 }
+
+/// The purchase booked from a received e-invoice was deleted: the invoice can be booked again, once.
+#[tokio::test]
+async fn a_received_invoice_whose_purchase_was_deleted_is_booked_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("again-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let xml = seller_invoice(&mut ceo, &seller, "A").await;
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+    let path = format!("{buyer}/inbound/{}", doc["id"].as_str().unwrap());
+    let status = async |b: &mut Browser| b.ok("GET", &path, None).await["status"].as_str().unwrap().to_string();
+    let first = ceo.ok("POST", &format!("{path}/convert"), Some(json!({}))).await["expense"]["id"].clone();
+    assert_eq!(status(&mut ceo).await, "converted");
+    ceo.ok("DELETE", &format!("{buyer}/expenses/{}", first.as_str().unwrap()), None).await;
+    assert_eq!(status(&mut ceo).await, "ready");
+    let second = ceo.ok("POST", &format!("{path}/convert"), Some(json!({}))).await["expense"]["id"].clone();
+    assert_ne!(first, second);
+    assert_eq!(ceo.call("POST", &format!("{path}/convert"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+}

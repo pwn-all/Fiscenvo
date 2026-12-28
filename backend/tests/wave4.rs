@@ -2172,8 +2172,175 @@ async fn a_reviewed_purchase_changed_afterwards_is_open_again() {
         owner.ok("GET", &list, None).await[0].clone()
     };
     assert_eq!(edit("notes", "Paid by Omar").await["open"], false);
+    assert_eq!(edit("category", "entertainment").await["open"], true);
     assert_eq!(edit("net_amount", "900").await["open"], true);
     let again = owner.ok("GET", &list, None).await[0].clone();
     assert_eq!((&again["open"], &again["reviewed_by"]), (&json!(true), &Value::Null), "{again}");
     assert_eq!(again["notes"][0]["text"], "Checked against the invoice");
+}
+
+/// 70% of the company is held by a company without owners: the register and its spreadsheet name it. Amal's share through
+/// it, typed without her number, adds to her own: 15 + 70 × 50% = 50%, and the other half of the 70 stays unexplained.
+#[tokio::test]
+async fn a_share_nobody_explains_is_named() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut admin = user(&app, "Nora", &format!("open-share-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut admin, "Harbour LLC").await;
+    let base = format!("/api/companies/{cid}/registers");
+    let today = fiscenvo::invoices::today().to_string();
+    let save = |people: Value| json!({ "effective_on": today, "people": people });
+    let holders = format!("{base}/shareholders");
+    let empty = json!([person("Holding", "legal", "70"), person("Bader", "natural", "30")]);
+    let saved = admin.ok("PUT", &holders, Some(save(empty))).await;
+    assert_eq!(saved["unexplained"], json!([{ "name": "Holding", "percent": "70" }]), "{saved}");
+    let (_, _, book) = raw(&admin, &format!("{base}/export?format=xlsx")).await;
+    assert!(book.windows(13).any(|w| w == b"Not explained"), "in the spreadsheet too");
+
+    let mut amal = person("Amal", "natural", "15");
+    (amal["id_number"], amal["id_country"]) = (json!("784-1"), json!("AE"));
+    let mut holding = person("Holding", "legal", "70");
+    holding["owners"] = json!([person("Amal", "natural", "50")]);
+    let mut bader = person("Bader", "natural", "15");
+    let people = json!([amal, holding, bader]);
+    let saved = admin.ok("PUT", &holders, Some(save(people))).await;
+    let owners: Vec<_> = saved["beneficial"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(owners, ["Amal"], "{saved}");
+    let percent: rust_decimal::Decimal = saved["beneficial"][0]["percent"].as_str().unwrap().parse().unwrap();
+    assert_eq!(percent, rust_decimal::Decimal::from(50));
+    assert_eq!(saved["unexplained"], json!([{ "name": "Holding", "percent": "35" }]));
+
+    // Two people of the name: which of them holds through the company, the register asks.
+    (bader["name"], bader["id_number"], bader["id_country"]) = (json!("Amal"), json!("784-2"), json!("AE"));
+    let (status, e) = admin.call("PUT", &holders, Some(save(json!([amal, holding, bader])))).await;
+    assert_eq!(
+        (status, e["fields"]["people.1.owners.0.id_number"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{e}"
+    );
+}
+
+/// Two purchases read from a file and deleted leave the review queue and its count; the one restored is back in it.
+#[tokio::test]
+async fn the_trash_is_not_reviewed() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("rev-trash-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Review LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let row = |number: &str| {
+        json!({ "date": fiscenvo::invoices::today().to_string(), "supplier_name": "Gulf Paper", "document_number": number,
+                "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "0",
+                "treatment": "exempt" })
+    };
+    owner.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [row("G-1"), row("G-2")] }))).await;
+    let open = async |b: &mut Browser| {
+        let list = b.ok("GET", &format!("{base}/review"), None).await.as_array().unwrap().len();
+        (list, b.ok("GET", &format!("{base}/review/count"), None).await["open"].as_u64().unwrap())
+    };
+    assert_eq!(open(&mut owner).await, (2, 2));
+    let made = owner.ok("GET", &format!("{base}/expenses"), None).await;
+    let ids: Vec<String> = made.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+    for id in &ids {
+        owner.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
+    }
+    assert_eq!(open(&mut owner).await, (0, 0));
+    owner.ok("POST", &format!("{base}/trash/expense/{}/restore", ids[0]), None).await;
+    assert_eq!(open(&mut owner).await, (1, 1));
+}
+
+/// A receipt whose purchase was deleted becomes a purchase again, once; restoring the first one then finds it recorded.
+#[tokio::test]
+async fn a_receipt_of_a_deleted_purchase_is_used_again() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("receipt-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Receipts LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let upload = json!({ "filename": "r.pdf", "file": data_url("application/pdf", b"%PDF-1.4\n%%EOF") });
+    let doc = owner.ok("POST", &format!("{base}/documents"), Some(upload)).await;
+    let path = format!("{base}/documents/{}", doc["id"].as_str().unwrap());
+    let bought = |category: &str| {
+        json!({ "expense": { "date": fiscenvo::invoices::today().to_string(), "supplier_name": "Oasis", "document_number": "A9",
+                "description": "Paper", "category": category, "currency": "AED", "net_amount": "100", "vat_amount": "0",
+                "treatment": "exempt", "payment_method": "cash" } })
+    };
+    let first = owner.ok("POST", &format!("{path}/convert"), Some(bought("travel"))).await;
+    let first = first["expense"]["id"].as_str().unwrap().to_string();
+    assert_eq!(owner.call("POST", &format!("{path}/convert"), Some(bought("office"))).await.0, StatusCode::CONFLICT);
+    owner.ok("DELETE", &format!("{base}/expenses/{first}"), None).await;
+    let free = owner.ok("GET", &path, None).await;
+    assert_eq!((free["status"].as_str(), &free["expense_id"]), (Some("new"), &Value::Null), "{free}");
+    let restore = format!("{base}/trash/expense/{first}/restore");
+    owner.ok("POST", &restore, None).await;
+    assert_eq!(owner.ok("GET", &path, None).await["status"], "converted", "restored: it is that purchase's again");
+    owner.ok("DELETE", &format!("{base}/expenses/{first}"), None).await;
+
+    let mut tab = owner.clone();
+    let convert = format!("{path}/convert");
+    let (a, b) = tokio::join!(
+        owner.call("POST", &convert, Some(bought("office"))),
+        tab.call("POST", &convert, Some(bought("office")))
+    );
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    assert_eq!(owner.ok("GET", &path, None).await["status"], "converted");
+    assert_eq!(owner.call("POST", &restore, None).await.0, StatusCode::CONFLICT, "its document number is taken");
+}
+
+/// A dealer's purchase of AED 60,000 by transfer opens a case as his sale by transfer does, inside the UAE too; one from a
+/// person does not once the profile says so. A case is closed as not reportable only with a reason, which it keeps.
+#[tokio::test]
+async fn transfers_to_a_dealers_suppliers_count() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("aml-wire-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Bullion LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today().to_string();
+    let on = json!({ "profile": "dpms", "enabled_on": today });
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(on)).await;
+    let suppliers = format!("{base}/suppliers");
+    let buy = |supplier: &Value, number: &str, amount: &str, method: &str| {
+        json!({ "date": today, "supplier_name": supplier["name"], "supplier_trn": supplier["trn"], "supplier_id": supplier["id"],
+                "document_number": number, "description": "Gold bars", "category": "cost_of_sales", "currency": "AED",
+                "net_amount": amount, "vat_amount": "0", "treatment": "exempt", "payment_method": method })
+    };
+    let expenses = format!("{base}/expenses");
+    let cases =
+        async |b: &mut Browser| b.ok("GET", &format!("{base}/aml/cases"), None).await.as_array().unwrap().clone();
+
+    let deira = json!({ "name": "Deira Bullion LLC", "trn": "100222333444003" });
+    let deira = owner.ok("POST", &suppliers, Some(deira)).await;
+    let page = owner.ok("GET", &format!("{suppliers}/{}", deira["id"].as_str().unwrap()), None).await;
+    assert_eq!(page["ask_kind"], false, "its TRN says what it is");
+    owner.ok("POST", &expenses, Some(buy(&deira, "D-1", "60000", "card"))).await;
+    assert!(cases(&mut owner).await.is_empty(), "a card never counts");
+    owner.ok("POST", &expenses, Some(buy(&deira, "D-2", "30000", "bank_transfer"))).await;
+    assert!(cases(&mut owner).await.is_empty(), "30,000 of 55,000");
+    owner.ok("POST", &expenses, Some(buy(&deira, "D-3", "30000", "bank_transfer"))).await;
+    let open = cases(&mut owner).await;
+    assert_eq!((open.len(), open[0]["name"].as_str()), (1, Some("Deira Bullion LLC")), "{open:?}");
+
+    // Huda is a person: 40,000 transferred before the profile said so no longer counts, nor do 60,000 after it; 55,000
+    // in cash do.
+    let huda = owner.ok("POST", &suppliers, Some(json!({ "name": "Huda Saleh" }))).await;
+    let path = format!("{suppliers}/{}", huda["id"].as_str().unwrap());
+    assert_eq!(owner.ok("GET", &path, None).await["ask_kind"], true);
+    owner.ok("POST", &expenses, Some(buy(&huda, "H-1", "40000", "bank_transfer"))).await;
+    owner.ok("PUT", &path, Some(json!({ "name": "Huda Saleh", "kind": "individual" }))).await;
+    owner.ok("POST", &expenses, Some(buy(&huda, "H-2", "60000", "bank_transfer"))).await;
+    assert_eq!(cases(&mut owner).await.len(), 1);
+    owner.ok("POST", &expenses, Some(buy(&huda, "H-3", "55000", "cash"))).await;
+    assert_eq!(cases(&mut owner).await.len(), 2);
+
+    let case = format!("{base}/aml/cases/{}", open[0]["id"].as_str().unwrap());
+    let close = |reason: Value| json!({ "status": "not_reportable", "reason": reason });
+    let (status, e) = owner.call("PUT", &case, Some(close(Value::Null))).await;
+    assert_eq!((status, e["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    owner.ok("PUT", &case, Some(close(json!("Transfer inside the UAE, agreed with the supervisor")))).await;
+    let closed = cases(&mut owner).await.into_iter().find(|c| c["id"] == open[0]["id"]).unwrap();
+    assert_eq!(
+        (closed["status"].as_str(), closed["reason"].as_str()),
+        (Some("not_reportable"), Some("Transfer inside the UAE, agreed with the supervisor"))
+    );
+    let (status, e) = owner.call("DELETE", &case, None).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("aml_retained")), "kept like a filed one");
 }

@@ -185,7 +185,12 @@ export const en = {
 	'v.before_start': 'Ends before it starts',
 	'v.not_a_member': 'Not a member of this company',
 	'v.ambiguous': 'More than one match, be more specific',
-	'v.not_found': 'Not found'
+	'v.not_found': 'Not found',
+	'err.deal_invoiced': 'This sale already has an invoice or a sales order.',
+	'crm.another_title': 'Make another invoice for this sale?',
+	'crm.another_body': 'It already has an invoice or a sales order; both are under Documents. A second invoice for the same work charges the customer twice.',
+	'crm.another': 'Make another invoice',
+	'crm.open_order': 'Sales order',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -373,5 +378,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.before_start': 'ينتهي قبل أن يبدأ',
 	'v.not_a_member': 'ليس عضوًا في هذه الشركة',
 	'v.ambiguous': 'أكثر من نتيجة، كن أكثر تحديدًا',
-	'v.not_found': 'غير موجود'
+	'v.not_found': 'غير موجود',
+	'err.deal_invoiced': 'لهذه الصفقة فاتورة أو أمر بيع بالفعل.',
+	'crm.another_title': 'هل تريد إنشاء فاتورة أخرى لهذه الصفقة؟',
+	'crm.another_body': 'لها فاتورة أو أمر بيع بالفعل، وتجدهما ضمن المستندات. فاتورة ثانية عن العمل نفسه تُحمّل العميل المبلغ مرتين.',
+	'crm.another': 'إنشاء فاتورة أخرى',
+	'crm.open_order': 'أمر البيع',
 };

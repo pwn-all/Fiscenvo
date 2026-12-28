@@ -547,9 +547,6 @@ async fn update(
         if !["open", "done"].contains(&t.status.as_str()) {
             e.add(format!("tasks.{i}.status"), "invalid");
         }
-        if t.assignee.is_some_and(|a| !members.contains(&a)) {
-            e.add(format!("tasks.{i}.assignee"), "invalid");
-        }
     }
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -561,6 +558,14 @@ async fn update(
     open_period(&st, &mut tx, &ctx, end).await?;
     let (saved, mut data) = load(&mut *tx, &ctx, end).await?;
     unchanged(&req.updated_at, saved)?;
+    let mut e = Errors::default();
+    for (i, t) in req.tasks.iter().enumerate() {
+        let held = data.tasks.iter().filter(|o| o.id == t.id).filter_map(|o| o.assignee);
+        if v::new_refs(t.assignee, held).iter().any(|a| !members.contains(a)) {
+            e.add(format!("tasks.{i}.assignee"), "invalid");
+        }
+    }
+    e.finish()?;
     let now = rfc3339(OffsetDateTime::now_utc());
     data.tasks = req
         .tasks

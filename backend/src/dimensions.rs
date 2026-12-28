@@ -111,13 +111,35 @@ pub fn check(all: &[Dimension], dims: &Dims, field: &str, required: Option<&str>
     }
 }
 
-/// Checks the default values a customer, supplier, item, employee, location, asset or lease names (`field`).
-pub async fn check_default(st: &AppState, ctx: &CompanyCtx, dims: &Dims, field: &str) -> AppResult<()> {
+/// `all` as an edit of a record naming the values in `held` is checked: those stay on it, archived since or not.
+pub fn keeping<'a>(all: &[Dimension], held: impl IntoIterator<Item = &'a Dims>) -> Vec<Dimension> {
+    let held: Vec<&Uuid> = held.into_iter().flat_map(|d| d.keys()).collect();
+    let mut out = all.to_vec();
+    for d in &mut out {
+        if d.archived && d.values.iter().any(|v| held.contains(&&v.id)) {
+            d.archived = false;
+            d.required_on.clear();
+            d.values.iter_mut().for_each(|v| v.archived = true);
+        }
+        d.values.iter_mut().filter(|v| held.contains(&&v.id)).for_each(|v| v.archived = false);
+    }
+    out
+}
+
+/// Checks the default values a customer, supplier, item, employee, location, asset or lease names (`field`); `old`: the
+/// ones it had, on an edit.
+pub async fn check_default(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    dims: &Dims,
+    old: Option<&Dims>,
+    field: &str,
+) -> AppResult<()> {
     if dims.is_empty() {
         return Ok(());
     }
     let mut e = Errors::default();
-    check(&load(st, ctx).await?, dims, field, None, &mut e);
+    check(&keeping(&load(st, ctx).await?, old), dims, field, None, &mut e);
     e.finish()
 }
 

@@ -3350,20 +3350,28 @@ pub async fn issue_with(
     Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None, None, None)).await
 }
 
-/// Issue the version the caller checked. The conditional update rejects an intervening edit. `seen`: the AED total the
-/// approval rules let through (an `approval` keeps its own). `within`: the transaction that wrote the draft and what
-/// changes with it, committed here ([`credit_whole`]).
+/// Refuses a draft that lacks what issuing asks for, before it waits for an approval: who can correct it is told, not the
+/// approver. The customer's credit is the approver's to look at; nothing is written.
+pub(crate) async fn check_ready(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let draft = load_any(st, ctx, id, true).await?;
+    let (_, tx, _) = ready(st, ctx, draft, None, None, None, None, true).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Everything issuing checks and freezes in a draft, up to its number, in the transaction that is to issue it; with the
+/// purchase a self-billed note corrects. `only_check`: nothing is issued ([`check_ready`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn issue_loaded(
+async fn ready(
     st: &AppState,
     ctx: &CompanyCtx,
     mut s: Stored,
-    number: Option<&str>,
     credit_override_reason: Option<&str>,
-    approval: Option<&mut crate::approvals::Request>,
+    approval: Option<&crate::approvals::Request>,
     seen: Option<Decimal>,
     within: Option<crate::db::Tx>,
-) -> AppResult<Stored> {
+    only_check: bool,
+) -> AppResult<(Stored, crate::db::Tx, Option<crate::expenses::StoredExpense>)> {
     let id = s.id;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
@@ -3618,7 +3626,8 @@ pub(crate) async fn issue_loaded(
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
     let t = s.doc.totals();
     let unpaid = round2(t.due * s.doc.fx());
-    if s.kind == "invoice" && !credit && !s.doc.deemed && !s.doc.input.deposit && unpaid > Decimal::ZERO {
+    if s.kind == "invoice" && !credit && !s.doc.deemed && !s.doc.input.deposit && unpaid > Decimal::ZERO && !only_check
+    {
         let customer = s.doc.input.customer_id.unwrap_or_default();
         let order = s.doc.input.sales_order_id.map(|o| (o, t.tax_inclusive_aed));
         s.doc.credit_check =
@@ -3698,7 +3707,27 @@ pub(crate) async fn issue_loaded(
         let ours = s.doc.seller.as_ref().and_then(|p| p.address.emirate.clone());
         s.doc.input.emirate = located.and_then(|l| l.data.emirate).or(ours);
     }
+    Ok((s, tx, bill))
+}
 
+/// Issue the version the caller checked. The conditional update rejects an intervening edit. `seen`: the AED total the
+/// approval rules let through (an `approval` keeps its own). `within`: the transaction that wrote the draft and what
+/// changes with it, committed here ([`credit_whole`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn issue_loaded(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: Stored,
+    number: Option<&str>,
+    credit_override_reason: Option<&str>,
+    approval: Option<&mut crate::approvals::Request>,
+    seen: Option<Decimal>,
+    within: Option<crate::db::Tx>,
+) -> AppResult<Stored> {
+    let id = s.id;
+    let (mut s, mut tx, bill) =
+        Box::pin(ready(st, ctx, s, credit_override_reason, approval.as_deref(), seen, within, false)).await?;
+    let (credit, self_billed) = (s.doc.input.credit(), s.kind == "self_billed");
     let seller = s.doc.seller.as_ref().unwrap();
     let given = number.filter(|_| s.kind == "invoice").map(str::to_string);
     let (next_number, prefix) = match (s.kind.as_str(), credit) {

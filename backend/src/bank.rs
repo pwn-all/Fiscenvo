@@ -6763,14 +6763,18 @@ async fn accept_route(State(st): State<AppState>, ctx: CompanyCtx, Json(req): Js
 
 // --- Rules ------------------------------------------------------------------
 
-async fn validate_rule(st: &AppState, ctx: &CompanyCtx, r: &mut RuleData) -> AppResult<()> {
+/// `old`: the rule an edit changes.
+async fn validate_rule(st: &AppState, ctx: &CompanyCtx, r: &mut RuleData, old: Option<&RuleData>) -> AppResult<()> {
     let accounts = load_accounts(st, ctx).await?;
     let custom = ledger::settings(st, ctx).await?.accounts;
     let chart = ledger_accounts(&accounts, &custom);
-    let ids: Vec<Uuid> = accounts.iter().map(|(id, _)| *id).collect();
+    let mut ids: Vec<Uuid> = accounts.iter().map(|(id, _)| *id).collect();
+    ids.extend(old.iter().flat_map(|o| &o.account_ids));
     let mut e = rule_errors(r, &chart, &ids, &custom);
     // Values a categorised line takes (an expense rule's take its supplier's, as any purchase): active ones only.
     let all = crate::dimensions::load(st, ctx).await?;
+    let held = old.iter().flat_map(|o| std::iter::once(&o.dims).chain(o.splits.iter().map(|x| &x.dims)));
+    let all = crate::dimensions::keeping(&all, held);
     if r.makes_expense() || !r.splits.is_empty() {
         r.dims.clear();
     }
@@ -6784,6 +6788,8 @@ async fn validate_rule(st: &AppState, ctx: &CompanyCtx, r: &mut RuleData) -> App
         // The supplier's own record names the expenses (its TRN and country too).
         match crate::suppliers::load(st, ctx, id).await {
             Ok(p) => r.supplier = Some(p.data.name),
+            // Deleted since: the rule books by the name it kept.
+            Err(AppError::Api { code: "not_found", .. }) if old.is_some_and(|o| o.supplier_id == Some(id)) => {}
             Err(AppError::Api { code: "not_found", .. }) => e.add("supplier_id", "not_found"),
             Err(err) => return Err(err),
         }
@@ -6933,7 +6939,7 @@ fn ordered(mut rules: Vec<(Uuid, RuleData)>) -> Vec<(Uuid, RuleData)> {
 
 async fn insert_rule(st: &AppState, ctx: &CompanyCtx, mut r: RuleData) -> AppResult<(Uuid, RuleData)> {
     ctx.require(Role::Accountant)?;
-    validate_rule(st, ctx, &mut r).await?;
+    validate_rule(st, ctx, &mut r, None).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     // A rule books lines on its own: what it was, and who made or deleted it, stays in its history (B046).
@@ -6956,7 +6962,8 @@ async fn update_rule(
     Input(mut r): Input<RuleData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    validate_rule(&st, &ctx, &mut r).await?;
+    let old = load_rules(&st, &ctx).await?.into_iter().find(|(x, _)| *x == id).ok_or_else(AppError::not_found)?.1;
+    validate_rule(&st, &ctx, &mut r, Some(&old)).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "bank_rules", id, &r).await?;
     let n = sqlx::query("UPDATE bank_rules SET data = $3 WHERE id = $1 AND company_id = $2")
@@ -6981,7 +6988,8 @@ async fn test_rule(
     Input(mut r): Input<RuleData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    validate_rule(&st, &ctx, &mut r).await?;
+    let given = r.clone();
+    validate_rule(&st, &ctx, &mut r, Some(&given)).await?; // saving it checks who it names
     let since = crate::filings::today() - time::Duration::days(90);
     let lines: Vec<Tx> = load_txs(&st, &ctx, None, None)
         .await?

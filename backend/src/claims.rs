@@ -897,7 +897,7 @@ async fn approve(
         data.vat_date = counts.filter(|_| locked).map(|on| on.to_string());
         data.normalize();
         let date = data.validate()?;
-        crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+        crate::ledger::check_accounts(&st, &ctx, &mut data, None).await?;
         // Like an expense approval: never into a filed VAT period.
         expenses::ensure_days_open(&st, &ctx, &data, None).await?;
         booked.push((r.id, data, date));

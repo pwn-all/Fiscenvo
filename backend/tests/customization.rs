@@ -7,7 +7,7 @@ mod common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{Browser, Inbox, fake_smtp, test_config, verify_email, wait_mail};
+use common::{Browser, Inbox, fake_smtp, smtp_rejecting, test_config, verify_email, wait_mail};
 use fiscenvo::{AppState, app};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -776,4 +776,56 @@ async fn automation_rule_integrity() {
         )
         .await;
     assert_eq!(field_err(&r, "custom_fields.po_ref").as_deref(), Some("locked"), "still not printed afterwards");
+}
+
+/// The reminder of an overdue invoice whose letter was refused goes out the next day, once, and the notice sent before it
+/// is not sent again.
+#[tokio::test]
+async fn a_rule_that_failed_does_the_rest_the_next_day() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let refused = format!("full-{}@oasis.ae", run_id());
+    let (smtp, inbox) = smtp_rejecting(Some(refused.clone())).await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let (mut ceo, base, _, me) = owner(&app, &inbox).await;
+    let url = |p: &str| format!("{base}/{p}");
+    let mut oasis = customer("Oasis", json!({}));
+    oasis["email"] = json!(refused);
+    let oasis = ceo.ok("POST", &url("customers"), Some(oasis)).await["id"].as_str().unwrap().to_string();
+    let mut late = invoice(&oasis, None, json!({}));
+    (late["issue_date"], late["due_date"]) = (json!("2026-01-01"), json!("2026-01-10"));
+    let inv = ceo.ok("POST", &url("invoices"), Some(late)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &url(&format!("invoices/{inv}/issue")), None).await;
+    let rule = json!({ "name": "Overdue", "object": "invoice", "event": "overdue", "days": 1, "actions": [
+        { "kind": "notify", "members": [me], "text": "{number} is late" },
+        { "kind": "email", "to": "customer", "subject": "Please pay {number}", "text": "It is late" }] });
+    let rule = ceo.ok("POST", &url("automation-rules"), Some(rule)).await["id"].as_str().unwrap().to_string();
+    let next_day = async |b: &mut Browser| {
+        sqlx::query("UPDATE automation_rules SET next_run = current_date - 1 WHERE id = $1::uuid")
+            .bind(&rule)
+            .execute(&db)
+            .await
+            .unwrap();
+        automation(b, &base).await;
+        let log = runs(b, &base, &rule).await;
+        (log.len(), log[0]["status"].as_str().unwrap().to_string(), log[0]["actions"].as_i64().unwrap())
+    };
+    let letters = || inbox.lock().unwrap().iter().filter(|m| m.contains("Please pay")).count();
+    assert_eq!(next_day(&mut ceo).await, (1, "failed".into(), 1));
+    assert_eq!(letters(), 0);
+    let mut c = ceo.ok("GET", &url(&format!("customers/{oasis}")), None).await;
+    c["email"] = json!("accounts@oasis.ae");
+    ceo.ok("PUT", &url(&format!("customers/{oasis}")), Some(c)).await;
+    assert_eq!(next_day(&mut ceo).await, (2, "ok".into(), 2));
+    assert_eq!(next_day(&mut ceo).await, (2, "ok".into(), 2), "done: no third run");
+    assert_eq!(letters(), 1);
+    let bell = ceo.ok("GET", &url("notifications"), None).await;
+    let told = bell["alerts"].as_array().unwrap().iter().filter(|a| a["rule_id"] == rule.as_str()).count();
+    assert_eq!(told, 1, "the notice is not repeated");
 }

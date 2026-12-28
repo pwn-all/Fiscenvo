@@ -119,14 +119,15 @@ pub(super) async fn add_class(
 }
 
 impl AssetData {
-    pub(super) async fn prepare(&mut self, st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    /// `old`: the asset an edit changes or replaces.
+    pub(super) async fn prepare(&mut self, st: &AppState, ctx: &CompanyCtx, old: Option<&AssetData>) -> AppResult<()> {
         self.terms.class = class(st, ctx, self.terms.class_id).await?;
         if self.useful_life_months == 0
             && let Some(c) = &self.terms.class
         {
             self.useful_life_months = c.useful_life_months;
         }
-        crate::dimensions::check_default(st, ctx, &self.dims, "dims").await
+        crate::dimensions::check_default(st, ctx, &self.dims, old.map(|o| &o.dims), "dims").await
     }
 }
 

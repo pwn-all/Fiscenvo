@@ -285,7 +285,7 @@ fn blank(o: Option<String>) -> Option<String> {
 
 /// Applies the terms on top of `d` and validates the whole.
 async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn) -> AppResult<()> {
-    let (linked, linked_expenses) = (d.invoice_ids.clone(), d.expense_ids.clone());
+    let (linked, booked, buyer) = (d.invoice_ids.clone(), d.expense_ids.clone(), d.customer_id);
     if let Some(x) = t.title {
         d.title = x.trim().to_string();
     }
@@ -340,7 +340,9 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         e.add("party", "invalid");
     }
     match (d.party.as_str(), d.customer_id) {
-        ("customer", Some(c)) if customers::load(&st.db, ctx, c).await.is_err() => e.add("customer_id", "invalid"),
+        ("customer", Some(c)) if buyer != Some(c) && customers::load(&st.db, ctx, c).await.is_err() => {
+            e.add("customer_id", "invalid")
+        }
         ("customer", None) => e.add("customer_id", "required"),
         ("supplier", _) if d.supplier_name.is_none() => e.add("supplier_name", "required"),
         _ => {}
@@ -371,12 +373,23 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         e.add("invoice_ids", "too_many");
     }
     // A contract and its invoices are one customer's: a link made now is refused otherwise, one from before the contract
-    // became another customer's, or to a document deleted since, goes.
+    // became another customer's goes. So does one to a document deleted for good; one in the trash is back with its link.
+    let gone: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT x FROM unnest($2::uuid[]) x WHERE NOT EXISTS (SELECT 1 FROM invoices WHERE id = x AND company_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM expenses WHERE id = x AND company_id = $1)",
+    )
+    .bind(ctx.id)
+    .bind([&linked[..], &booked[..]].concat())
+    .fetch_all(&st.db)
+    .await?;
     let mut kept = Vec::new();
     for id in d.invoice_ids.iter().take(200) {
         match invoices::load(st, ctx, *id).await {
             Ok(s) if d.customers(s.doc.input.customer_id) => kept.push(*id),
-            Ok(_) | Err(AppError::Api { code: "not_found", .. }) if linked.contains(id) => {}
+            Ok(_) if linked.contains(id) => {}
+            Err(AppError::Api { code: "not_found", .. }) if linked.contains(id) => {
+                kept.extend((!gone.contains(id)).then_some(*id))
+            }
             Ok(_) => {
                 e.add("invoice_ids", "other_customer");
                 break;
@@ -387,13 +400,14 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
             }
         }
     }
-    let all_expenses: Vec<Uuid> = if d.expense_ids.is_empty() {
+    let added = v::new_refs(d.expense_ids.iter().copied(), booked);
+    let all_expenses: Vec<Uuid> = if added.is_empty() {
         vec![]
     } else {
         expenses::load_range_all(st, ctx, None, None).await?.into_iter().map(|x| x.id).collect()
     };
-    d.expense_ids.retain(|id| all_expenses.contains(id) || !linked_expenses.contains(id));
-    if d.expense_ids.iter().any(|id| !all_expenses.contains(id)) {
+    d.expense_ids.retain(|id| !gone.contains(id));
+    if added.iter().any(|id| !all_expenses.contains(id)) {
         e.add("expense_ids", "invalid");
     }
     e.finish()?;

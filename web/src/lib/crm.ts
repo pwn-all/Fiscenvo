@@ -23,9 +23,13 @@ export type Deal = {
 	weighted_value: string;
 	notes: string | null;
 	quote_ids: string[];
+	/** Its own invoices and those made from its quotes. */
 	invoice_ids: string[];
+	/** Sales orders made from its quotes. */
+	order_ids: string[];
 	closed_at: string | null;
-	history: { stage: string; at: string; by: string }[];
+	/** `by_name`: also of a member who has left; null when nobody is known. */
+	history: { stage: string; at: string; by: string | null; by_name: string | null }[];
 	created_at: string;
 	updated_at: string;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
@@ -101,6 +105,12 @@ export type Contract = ContractTerms & {
 };
 
 export type Member = { user_id: string; name: string };
+
+/** The members to choose from, with the one a record names although they have left. */
+export function people(members: Member[], id: string | null | undefined, name: string | null | undefined): { value: string; label: string }[] {
+	const list = members.map((m) => ({ value: m.user_id, label: m.name }));
+	return id && !list.some((o) => o.value === id) ? [{ value: id, label: name ?? '—' }, ...list] : list;
+}
 
 export type Facts = {
 	payment: {

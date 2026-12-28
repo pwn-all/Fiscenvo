@@ -264,7 +264,8 @@ async fn contracts_files_terms_and_reminders() {
         .await;
     assert_eq!((supplier["party"].as_str(), supplier["state"].as_str()), (Some("supplier"), Some("expired")));
 
-    // --- A linked document deleted since: the contract is extended all the same, its link goes ---------
+    // --- A linked document deleted since: the contract is extended all the same; the link stays while the document is in
+    // the trash and goes once it is deleted for good --------------------------------------------------
     let expense = json!({ "date": "2026-12-01", "supplier_name": "Emaar Properties", "supplier_country": "AE",
         "description": "Rent", "category": "rent", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
         "treatment": "standard", "recoverable_percent": "100", "payment_method": "bank_transfer" });
@@ -280,7 +281,14 @@ async fn contracts_files_terms_and_reminders() {
         ceo.ok("PUT", path, Some(json!({ field: ids }))).await;
         ceo.ok("DELETE", &format!("{base}/{trash}/{}", gone.as_str().unwrap()), None).await;
         let extended = ceo.ok("PUT", path, Some(json!({ "end_date": "2027-12-31", field: ids }))).await;
-        assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2027-12-31"), &left));
+        assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2027-12-31"), &json!(ids)));
+        sqlx::query(if trash == "expenses" { "DELETE FROM expenses WHERE id = $1::uuid" } else { "DELETE FROM invoices WHERE id = $1::uuid" })
+            .bind(gone.as_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        let extended = ceo.ok("PUT", path, Some(json!({ "end_date": "2028-12-31", field: ids }))).await;
+        assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2028-12-31"), &left));
         let (status, err) = ceo.call("PUT", path, Some(json!({ field: ids }))).await;
         let got = (status, err["fields"][field].as_str());
         assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "a link made now: {err}");

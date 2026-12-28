@@ -119,6 +119,18 @@
 			});
 	});
 
+	// A contract link (from Files) opens that contract.
+	$effect(() => {
+		const want = page.url.searchParams.get('contract');
+		if (want)
+			untrack(async () => {
+				tab = 'contracts';
+				await loadContracts();
+				const found = contracts?.find((x) => x.id === want);
+				if (found) openContract(found);
+			});
+	});
+
 	const byStage = $derived(
 		new Map((settings?.stages ?? []).map((s) => [s.id, deals.filter((d) => d.stage === s.id).sort((a, b) => (a.expected_close ?? '9').localeCompare(b.expected_close ?? '9'))]))
 	);
