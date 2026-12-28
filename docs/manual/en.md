@@ -1163,7 +1163,8 @@ A **supplier payment batch** can pay by cheque: one cheque per supplier, issued 
 3. Choose whether each invoice is issued automatically, and whether it is emailed automatically.
 
 Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
-program calls the automation); missed dates are caught up then, and no date is ever billed twice.
+program calls the automation); missed dates are caught up then, and no date is ever billed twice. If the server stopped
+before an automatic invoice was issued, the next run issues it, unless you changed the draft or paused the schedule.
 When you save a schedule, or resume a paused one, that would make several documents for past dates at once, the app
 first says how many, for which dates, and whether they are issued and emailed. Make them all, start with the next date,
 or cancel (on a paused schedule: resume or cancel; to leave past dates out, move its first date).
@@ -1398,7 +1399,9 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
-  returns and e-invoicing and later payments clear them. For an imported purchase you can change the
+  returns and e-invoicing and later payments clear them. The opening journal is the only journal that may use the VAT
+  accounts 1300 and 2100: enter it before your first document, with the VAT you still owe or recover from earlier
+  periods. For an imported purchase you can change the
   notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
   original supplier statement. Map a credit flag such as **IsCredit** or the type of document.
   **TRUE**, **Yes** and **1** mean credit. Check that the credit badge appears on those rows.
@@ -2047,7 +2050,8 @@ day reduces forecast cash on that date if you have access to payroll totals.
 
 **Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
 month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
-approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
+approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear,
+bank lines and journals you already entered for a coming day (in place of the instalment, tax or salary they pay)
 and your own items. Ordinary AED cheques count even before allocation, in place of the open documents, then of the recurring invoices or
 bills, of the same customer or supplier they cover; security cheques only once called.
 With bank access, sent supplier transfers count net of credits on the execution date. Tick **Customers pay as late as they usually do** to move invoices by each customer's average

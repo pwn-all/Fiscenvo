@@ -584,8 +584,9 @@ pub(crate) fn eliminated(code: &str, kind: AccountType, role: Option<&str>) -> b
 }
 
 /// Sums postings dated in `[from, to]` into the matrix and eliminates intercompany documents: their
-/// income, costs and receivable/payable balances. Any imbalance (one side booked differently or not
-/// at all) goes to the `DIFFERENCES` line so the group still balances.
+/// income, costs and receivable/payable balances, never the realised exchange differences of settling
+/// them. Any imbalance (one side booked differently or not at all) goes to the `DIFFERENCES` line so the
+/// group still balances.
 pub fn matrix(
     sides: &[Side],
     account: impl Fn(usize, &str) -> (AccountType, Option<&'static str>),
@@ -609,7 +610,10 @@ pub fn matrix(
                 let row = m.rows.entry(l.account.clone()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO));
                 row.0[i] += amount;
                 let (k, role) = account(i, &l.account);
-                if let Some((other, sale)) = ic.filter(|_| eliminated(&l.account, k, role)) {
+                // IAS 21.45: what the rate moved until a balance between members was settled is the group's own result.
+                // The exchange difference of goods received is part of their cost (`Stock::bills`).
+                let own = l.account == acct::FX_DIFFERENCES && p.source != "stock";
+                if let Some((other, sale)) = ic.filter(|_| !own && eliminated(&l.account, k, role)) {
                     row.1 -= amount;
                     if p.source == "fx_revaluation" {
                         continue;
@@ -643,7 +647,8 @@ pub fn matrix(
 }
 
 /// Per member: the income and the costs of its intercompany documents dated in `[from, to]`, both
-/// positive, which a Tax Group removes from its taxable income (CT Law Art. 42(1)).
+/// positive, which a Tax Group removes from its taxable income (CT Law Art. 42(1)). The exchange differences on them
+/// too: only one that reverses a loss deducted before joining stays (MD 301/2024 Art. 4; CTGTGR1 §8.2.3).
 pub fn eliminated_pl(
     sides: &[Side],
     kind: impl Fn(&str) -> AccountType,
@@ -684,6 +689,70 @@ pub(crate) fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> 
         .filter_map(|s| Some((s.id, (member(s.doc.customer.as_ref()?.data.trn.as_deref())?, true))));
     let costs = books.expenses().iter().filter_map(|e| Some((e.id, (member(e.data.supplier_trn.as_deref())?, false))));
     sales.chain(costs).collect()
+}
+
+/// A document in a foreign currency both members booked for the same amount, each at its own rate, and settled.
+struct Exchange {
+    seller: usize,
+    buyer: usize,
+    /// The first and the last day either side's books hold its income or cost, or its settlement.
+    held: (Date, Date),
+    settled: Date,
+    /// What the buyer booked it at beyond the seller, in AED: a loss of the group when positive.
+    amount: Decimal,
+}
+
+/// The documents of `links` settled on both sides by `to`. Their money moved at the rates of its days, so what the two
+/// booking rates still leave between the sale and the cost is an exchange difference as well (IAS 21.45), nothing to
+/// reconcile. Group statements only (`eliminated_pl`).
+fn exchange(books: &[&Books], links: &[HashMap<Uuid, (usize, bool)>], to: Date) -> Vec<Exchange> {
+    let mut out = Vec::new();
+    for (j, buyer) in books.iter().enumerate() {
+        for e in buyer
+            .expenses()
+            .iter()
+            .filter(|e| e.booked() && e.imported.is_none() && !e.data.capitalize && e.data.currency != "AED")
+        {
+            let Some(&(i, false)) = links[j].get(&e.id) else { continue };
+            let number = v::fold(e.data.document_number.as_deref().unwrap_or_default());
+            let mut sales = books[i].invoices().iter().filter(|s| {
+                links[i].get(&s.id) == Some(&(j, true))
+                    && s.doc.input.credit() == e.data.credit_note
+                    && s.number.as_deref().is_some_and(|n| v::fold(n) == number)
+            });
+            let Some(s) = sales.next().filter(|_| sales.next().is_none()) else { continue };
+            let t = s.doc.totals();
+            let (Some(booked), Some(bought)) = (ledger::sale_from(s), ledger::purchase_from(e)) else { continue };
+            let payments = s.doc.payments.iter().map(|p| &p.date).chain(e.data.paid().iter().map(|p| &p.date));
+            let days = payments.filter_map(|d| v::parse_date(d)).filter(|d| *d <= to);
+            let days = days.chain(ledger::booked_on(s)).chain(e.data.tax_point()).chain(e.data.paid_date());
+            let Some(settled) = days.max().filter(|d| *d <= to) else { continue };
+            let open = !crate::statements::invoice_open(s, to).is_zero()
+                || !crate::statements::purchase_open(e, to).is_zero()
+                || !s.doc.retention_held(&t, to).is_zero()
+                || !crate::expenses::retention_held(e).is_zero();
+            // Another currency or amount, or a debt written off, is a difference to look at.
+            if open
+                || s.imported.is_some()
+                || s.doc.deemed
+                || s.doc.input.agent()
+                || !s.doc.write_offs.is_empty()
+                || s.doc.input.currency != e.data.currency
+                || t.tax_inclusive != e.data.gross()
+            {
+                continue;
+            }
+            let sold = t.tax_inclusive_aed - t.tax_total_aed;
+            let amount = e.data.totals().net_aed - if e.data.credit_note { -sold } else { sold };
+            if amount.is_zero() {
+                continue;
+            }
+            let served = [s.doc.input.period_end.as_deref(), e.data.service_end.as_deref()];
+            let last = served.into_iter().flatten().filter_map(v::parse_date).fold(settled, Date::max);
+            out.push(Exchange { seller: i, buyer: j, held: (booked.1.min(bought.1), last), settled, amount });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1488,15 +1557,32 @@ async fn report(
     let members = load_members(&st, &auth, gid, &g, &kind, basis).await?;
     let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
     let books: Vec<_> = members.iter().map(|m| (&m.ctx, &m.books)).collect();
-    let adjustments = eliminations(&st, &books, &trns, basis, &vec![None; books.len()], to).await?;
+    let mut adjustments = eliminations(&st, &books, &trns, basis, &vec![None; books.len()], to).await?;
+    let exchange = exchange(&books.iter().map(|b| b.1).collect::<Vec<_>>(), &adjustments.links, to);
+    for x in &exchange {
+        adjustments.adjustments[x.buyer].push(Posting {
+            date: x.settled,
+            source: "expense_payment",
+            source_id: None,
+            reference: String::new(),
+            memo: String::new(),
+            lines: vec![ledger::signed(acct::FX_DIFFERENCES, x.amount), ledger::signed(DIFFERENCES, -x.amount)],
+        });
+    }
     let sides: Vec<Side> = members.iter().enumerate().map(|(i, m)| adjustments.side(i, &m.postings)).collect();
     let account_kind = |i: usize, code: &str| {
         let a = members[i].books.account(code);
         (a.kind, a.role)
     };
     let consolidated = |from| {
-        let (mut m, mm) = matrix(&sides, account_kind, from, to);
+        let (mut m, mut mm) = matrix(&sides, account_kind, from, to);
         adjustments.apply(&mut m, from, to);
+        for x in exchange.iter().filter(|x| from.is_none_or(|f| f <= x.held.0) && x.held.1 <= to) {
+            if let Some(pair) = mm.iter_mut().find(|p| (p.seller, p.buyer) == (x.seller, x.buyer)) {
+                (pair.purchases, pair.difference) = (pair.purchases - x.amount, pair.difference + x.amount);
+            }
+        }
+        mm.retain(|p| !p.difference.is_zero());
         (m, mm)
     };
     let (statement, mismatches) = match kind.as_str() {
@@ -1655,6 +1741,26 @@ mod tests {
         );
         let balance: Decimal = m.rows.values().map(|r| r.0.iter().sum::<Decimal>() + r.1).sum();
         assert!(balance.is_zero(), "the consolidated trial balance balances");
+
+        // A sold USD 100 at 3.6725 and got it at 3.66: the 1.25 lost stays in the group's costs, and it is no purchase.
+        let paid = |source, id, fx: &str| Posting {
+            source,
+            ..post(day, id, vec![PostLine::debit("7300", d(fx)), PostLine::credit("1100", d(fx))])
+        };
+        let (got, received) = (vec![paid("payment", sale, "1.25")], vec![paid("stock", bill, "2")]);
+        let fx_sides = [
+            Side { postings: &got, intercompany: &ica, capital: &HashMap::new() },
+            Side { postings: &received, intercompany: &icb, capital: &HashMap::new() },
+        ];
+        let (m, mismatches) = matrix(&fx_sides, |_, c| (kind(c), None), None, day);
+        assert_eq!(m.rows["7300"].0.iter().sum::<Decimal>() + m.rows["7300"].1, d("1.25"), "not the goods' 2.00");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        let zero = Decimal::ZERO;
+        assert_eq!(
+            eliminated_pl(&fx_sides, kind, day, day),
+            [(zero, d("1.25")), (zero, d("2"))],
+            "a Tax Group's do go"
+        );
 
         // A Tax Group removes A's intercompany sale and B's matching cost, not the outside sale.
         let sides = [

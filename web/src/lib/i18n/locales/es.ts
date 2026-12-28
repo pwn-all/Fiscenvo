@@ -8293,7 +8293,7 @@ export const es: Record<string, string> = {
   "vc.note": "Qué era incorrecto",
   "vc.add": "Añadir una corrección",
   "vc.remove": "Eliminar",
-  "v.vat_account": "Las cuentas del IVA se contabilizan únicamente mediante facturas y compras (1300, 2100); el IVA pagado a la FTA se registra como una partida bancaria en la cuenta 2100",
+  "v.vat_account": "Las cuentas del IVA se contabilizan únicamente mediante facturas y compras (1300, 2100); el IVA pagado a la FTA se registra como una partida bancaria en la cuenta 2100. Un solo asiento de apertura, con fecha anterior a su primer documento o movimiento bancario, puede traspasar el IVA de periodos anteriores",
   "spay.credit_note": "Nota de crédito",
   "spay.credits_hint": "Las notas de crédito pendientes de estos proveedores se compensan con sus facturas, empezando por las más antiguas, siempre que quede algún importe pendiente de pago: el lote las muestra y abona el resto.",
   "lg.assets.proceeds_hint": "¿Se ha vendido por un precio determinado? Indíquelo en una factura, de modo que la venta incluya el IVA correspondiente. Deje el valor en 0 para un activo desguazado o dado de baja.",
@@ -13030,4 +13030,7 @@ export const es: Record<string, string> = {
   "err.books_closed": "Los libros están cerrados en este periodo. Un propietario debe reabrirlos antes (Contabilidad → Cierre).",
   "err.tax_account_entries": "Elimine antes los movimientos de esta declaración en la cuenta con la FTA.",
   "mnd.gaps.tin_hint": "Hasta que la facturación electrónica comience para su empresa, puede facturar sin TIN a un cliente que no esté registrado en el IVA. Desde ese día el TIN es obligatorio.",
+  "fc.src.booked": "Registrado por adelantado",
+  "vacc.opening": "Traspasado",
+  "vacc.opening_hint": "Traspasado: IVA de periodos anteriores que un asiento de apertura llevó a estas cuentas. Ninguna declaración de aquí lo incluye y la columna de los libros no lo cuenta.",
 };

@@ -228,7 +228,8 @@ the invoice it may pay is revalued instead; an account with nothing left in its 
 when USD 1,000 came in at 3.60 and went out at 3.70, is restated to nil). Each currency's closing rate is the one typed, else the Central Bank of
 the UAE's for that day. The difference is unrealised (7310) and reversed the next day; the run keeps its rates and their
 source (sealed with the company key, `fx_revaluations`; its date in plaintext for the period lock). One run a day; a run
-in a closed period cannot be made or undone. The report `GET /ledger/reports/fx` shows the realised and unrealised
+in a closed period cannot be made or undone, and the bank accounts it restated keep their currency, opening balance and
+opening date (`409 period_locked`; no account is opened back into it either). The report `GET /ledger/reports/fx` shows the realised and unrealised
 differences of a period per currency. Corporate Tax treats them as any accounting income; the realisation election for
 unrealised amounts (Ministerial Decision 134/2023 Art. 20(3)) is not offered yet.
 

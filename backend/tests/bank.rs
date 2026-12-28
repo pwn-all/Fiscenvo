@@ -1073,6 +1073,42 @@ fn dec(s: &str) -> rust_decimal::Decimal {
     s.parse().unwrap()
 }
 
+/// USD 1,000 held at 3.6725 and restated at 3.70 on 31 March: 27.50 unrealised. Once April is closed, no edit of the
+/// account and no account opened with a balance then moves that day; a name, a rate for later lines and an account opened
+/// later do not touch it.
+#[tokio::test]
+async fn closed_books_keep_what_a_revaluation_restated() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let (mut b, base, ..) = falcon(&app, "closed-fx").await;
+    let accounts = format!("{base}/bank/accounts");
+    let usd = |balance: &str, from: &str| json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725", "opening_balance": balance, "opening_date": from });
+    let one = b.ok("POST", &accounts, Some(usd("1000", "2026-01-01"))).await;
+    let account = format!("{accounts}/{}", one["id"].as_str().unwrap());
+    let run = json!({ "date": "2026-03-31", "rates": { "USD": "3.70" } });
+    b.ok("POST", &format!("{base}/ledger/fx-revaluations"), Some(run)).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "7310").await, dec("-27.50"));
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-04-30" }))).await;
+    let mut euros = usd("1000", "2026-01-01");
+    euros["currency"] = json!("EUR");
+    for (method, path, body) in [
+        ("PUT", &account, usd("100000", "2026-01-01")),
+        ("PUT", &account, usd("1000", "2026-04-15")),
+        ("PUT", &account, euros.clone()),
+        ("POST", &accounts, usd("500", "2026-01-01")),
+    ] {
+        let (status, err) = b.call(method, path, Some(body.clone())).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{body}: {err}");
+    }
+    let mut renamed = usd("1000", "2026-01-01");
+    (renamed["name"], renamed["exchange_rate"]) = (json!("Dollars, main"), json!("3.68"));
+    b.ok("PUT", &account, Some(renamed)).await;
+    b.ok("POST", &accounts, Some(usd("500", "2026-05-01"))).await;
+    b.ok("POST", &accounts, Some(euros)).await;
+    assert_eq!(balance(&mut b, &base, "2026-03-31", "7310").await, dec("-27.50"));
+}
+
 /// B011: a write runs to its end when the client goes away. A bank match whose request is dropped after 1 ms still
 /// records the payment with the line (the line matched and the invoice paid together); a second match of the same
 /// invoice is answered `already_linked`-style (`amount_exceeds_due`), never "being matched". Mark-sent of a batch its

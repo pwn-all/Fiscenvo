@@ -580,7 +580,8 @@ reaches), frozen when it is categorised; only when no rate was published in the 
 account's own AED rate. Lines categorised before this rule keep the rate they were posted at, and changing the
 account's rate later converts only lines that take it from then on (posted lines, filed periods included, keep theirs;
 a revaluation restates the lines matched or categorised and the opening balance from the rates they had,
-[FX-RATES.md](FX-RATES.md#revaluation)). A transfer
+[FX-RATES.md](FX-RATES.md#revaluation); changing the currency, opening balance or opening date it read is
+`409 period_locked` once its day is closed). A transfer
 between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived. Within five days reciprocal categorisations

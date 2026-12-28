@@ -1306,7 +1306,7 @@ export type BoxFigure = { amount: string; vat: string };
 /** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
 export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };
 /** One side of the reconciliation of a VAT return with the books' VAT accounts. */
-export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
+export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; opening: string; unexplained: string };
 
 export type Filing = {
 	/** The version shown, with its figures: sent back with every change, which the server refuses once the return (or, for

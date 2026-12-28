@@ -869,6 +869,50 @@ async fn forecast_cash_accounts() {
     assert_eq!(num(&f["opening"]), dec("5000"));
 }
 
+/// Moving on 30 June with 2,500 of VAT owed: the opening journal carries it on 2100, once. The return names it apart from
+/// its own VAT, and paying the FTA clears the account.
+#[tokio::test]
+async fn an_opening_journal_brings_over_the_vat_owed() {
+    let Some((_, mut b, base)) = falcon("vat-opening").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-04-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let journals = format!("{base}/ledger/journals");
+    let opening = |date: &str| {
+        json!({ "date": date, "memo": "Opening balances", "lines": [
+            { "account": "2100", "credit": "2500" }, { "account": "3000", "credit": "8550" },
+            { "account": "1100", "debit": "1050" }, { "account": "1010", "debit": "10000" }] })
+    };
+    let refused = async |b: &mut Browser, date: &str| {
+        let (status, err) = b.call("POST", &journals, Some(opening(date))).await;
+        let why = err["fields"]["lines.0.account"].as_str();
+        assert_eq!((status, why), (StatusCode::UNPROCESSABLE_ENTITY, Some("vat_account")), "{date}: {err}");
+    };
+    let first = b.ok("POST", &journals, Some(opening("2026-06-30"))).await["id"].as_str().unwrap().to_string();
+    refused(&mut b, "2026-06-30").await;
+    let items = json!({ "cutover": "2026-06-30", "kind": "invoices",
+                        "rows": [{ "number": "OLD-7", "date": "2026-06-10", "contact": "Oasis", "open": "1050" }] });
+    let brought = b.ok("POST", &format!("{base}/opening-items/import"), Some(items)).await;
+    assert_eq!(brought["checks"]["matches"], true, "{brought}");
+    let main = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main" }))).await;
+    let paid = json!({ "date": "2026-07-28", "amount": "-2500", "description": "FTA", "account": "2100" });
+    b.ok("POST", &format!("{base}/bank/accounts/{}/entries", main["id"].as_str().unwrap()), Some(paid)).await;
+    // Reversed, it can be entered again on the cut-over; on a day after the company's own entries it cannot.
+    let reverse = format!("{journals}/{first}/reverse");
+    b.ok("POST", &reverse, Some(json!({ "date": "2026-06-30" }))).await;
+    refused(&mut b, "2026-07-31").await;
+    b.ok("POST", &journals, Some(opening("2026-06-30"))).await;
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-07-31"), None).await;
+    let vat = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "2100");
+    assert!(vat.is_none_or(|r| num(&r["debit"]) == num(&r["credit"])), "{tb}");
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let (a, output) = (&q2["vat_accounts"], &q2["vat_accounts"]["output"]);
+    assert_eq!(
+        (&output["opening"], &output["books"], &output["unexplained"], &a["ok"]),
+        (&json!("2500.00"), &json!("0.00"), &json!("0.00"), &json!(true)),
+        "{a}"
+    );
+}
+
 #[tokio::test]
 async fn a_purchased_asset_keeps_its_residual_within_its_cost() {
     let Some((_app, mut ceo, base)) = falcon("residual").await else { return };

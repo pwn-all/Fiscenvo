@@ -2,10 +2,11 @@
 //! expected in and out week by week (13 weeks) or month by month (6 months): open invoices by their due date (or moved
 //! by the customer's average days late), open bills by theirs, recurring invoices and bills, approved payroll and the
 //! months to come at the last run's net, VAT, excise and Corporate Tax assessed and the VAT of periods not filed yet,
-//! loan instalments, cheques waiting to clear, and what-if items of the user's (optionally a named scenario). It names
-//! the first period that ends below zero or below the low-balance alert. Nothing here posts to the books.
+//! loan instalments, cheques waiting to clear, what the books already hold for a coming day, and what-if items of the
+//! user's (optionally a named scenario). It names the first period that ends below zero or below the low-balance alert.
+//! Nothing here posts to the books.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -69,7 +70,7 @@ pub struct Flow {
     #[serde(serialize_with = "ymd")]
     pub date: Date,
     pub amount: Decimal,
-    /// `receivable`, `payable`, `recurring`, `payroll`, `tax`, `loan`, `cheque` or `manual`.
+    /// `receivable`, `payable`, `recurring`, `payroll`, `tax`, `loan`, `cheque`, `booked` or `manual`.
     pub source: &'static str,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,27 +184,72 @@ pub(crate) fn asked(s: &invoices::Stored, today: Date) -> Vec<(Option<Date>, Dec
     out
 }
 
+/// What bank lines and journals already entered for coming days pay, by the plan it is of (`give_way`): `payroll`, `loan`
+/// or the tax's kind.
+type Ahead = HashMap<&'static str, Decimal>;
+
 /// The same cash accounts as the cash-flow statement. Recorded future payments
 /// reduce the document's open amount, so include their cash legs on their own dates.
-fn recorded_cash(ctx: &CompanyCtx, books: &crate::ledger::Books, today: Date, to: Date) -> (Decimal, Vec<Flow>) {
-    let (mut opening, mut recorded) = (Decimal::ZERO, Vec::new());
+/// `linked`: the bank lines whose loan or tax return already counts them as paid.
+fn recorded_cash(
+    ctx: &CompanyCtx,
+    books: &crate::ledger::Books,
+    linked: &HashSet<Uuid>,
+    (today, to): (Date, Date),
+) -> (Decimal, Vec<Flow>, Ahead) {
+    use crate::access::Area;
+    use crate::ledger::acct;
+    let (mut opening, mut recorded, mut ahead) = (Decimal::ZERO, Vec::new(), Ahead::new());
+    let seen = |area| ctx.reaches(area, false);
     for p in books.postings(crate::ledger::Basis::Accrual).into_iter().filter(|p| p.date <= to) {
-        let amount: Decimal =
-            p.lines.iter().filter(|l| books.account(&l.account).is_cash()).map(|l| l.debit - l.credit).sum();
+        let accounts: Vec<_> = p.lines.iter().map(|l| (books.account(&l.account), l.debit - l.credit)).collect();
+        let amount: Decimal = accounts.iter().filter(|(a, _)| a.is_cash()).map(|x| x.1).sum();
         if p.date <= today {
             opening += amount;
         } else if !amount.is_zero() {
             let source = match p.source {
-                "payment" | "refund" | "deposit" if ctx.reaches(crate::access::Area::Sales, false) => "receivable",
-                "expense" | "expense_payment" if ctx.reaches(crate::access::Area::Purchases, false) => "payable",
-                "payroll" if ctx.payroll_totals => "payroll",
-                _ => continue,
+                "payment" | "refund" | "deposit" => seen(Area::Sales).then_some("receivable"),
+                "expense" | "expense_payment" => seen(Area::Purchases).then_some("payable"),
+                "payroll" => ctx.payroll_totals.then_some("payroll"),
+                "bank" => seen(Area::Bank).then_some("booked"),
+                // The reversal of today's closing rates moves no money.
+                "fx_revaluation" => None,
+                _ => seen(Area::Accounting).then_some("booked"),
             };
+            let Some(source) = source else { continue };
+            if source == "booked" && !p.source_id.is_some_and(|id| linked.contains(&id)) {
+                let debt =
+                    |a: &crate::ledger::Account| matches!(a.role, Some(acct::BORROWINGS | acct::ACCRUED_INTEREST));
+                let loan = accounts.iter().any(|(a, x)| debt(a) && *x > Decimal::ZERO);
+                for (a, x) in &accounts {
+                    let plan = match a.code.as_str() {
+                        acct::SALARIES_PAYABLE => "payroll",
+                        acct::VAT_OUTPUT => "vat",
+                        acct::EXCISE_PAYABLE => "excise",
+                        acct::CORPORATE_TAX_PAYABLE => "ct",
+                        _ if loan && (debt(a) || a.role == Some(acct::INTEREST_EXPENSE)) => "loan",
+                        _ => continue,
+                    };
+                    *ahead.entry(plan).or_default() += *x;
+                }
+            }
             // Only a remaining open balance can be moved to a promised date.
             recorded.push(Flow { date: p.date, amount, source, label: p.memo, id: None });
         }
     }
-    (opening, recorded)
+    (opening, recorded, ahead)
+}
+
+/// The planned payments a payment already entered for a coming day (`paid`) stands for, earliest first: it has its own
+/// flow, so they keep only what it leaves of them.
+fn give_way(plan: &mut [Flow], paid: Option<&Decimal>) {
+    let mut left = paid.copied().unwrap_or_default().max(Decimal::ZERO);
+    plan.sort_by_key(|f| f.date);
+    for f in plan.iter_mut().filter(|f| f.amount < Decimal::ZERO) {
+        let covered = left.min(-f.amount);
+        f.amount += covered;
+        left -= covered;
+    }
 }
 
 /// A cheque recorded without its document (`amount`, signed) is the money of the open documents of its party, earliest
@@ -252,7 +298,12 @@ async fn flows(
     to: Date,
 ) -> AppResult<(Decimal, Vec<Flow>)> {
     let books = crate::ledger::Books::load(st, ctx).await?;
-    let (opening, mut out) = recorded_cash(ctx, &books, today, to);
+    let bank = ctx.reaches(crate::access::Area::Bank, false);
+    let tax = ctx.reaches(crate::access::Area::Tax, false);
+    let returns = if tax { crate::tax_account::load(&st.db, ctx).await? } else { Vec::new() };
+    let mut linked = if bank { crate::bank::facility_line_ids(st, ctx).await? } else { HashSet::new() };
+    linked.extend(returns.iter().filter_map(|e| e.bank_tx_id));
+    let (opening, mut out, ahead) = recorded_cash(ctx, &books, &linked, (today, to));
     // Whose AED document each flow is (contact and name, by its place in `out`), for the cheques recorded without one.
     let mut parties: HashMap<usize, (Option<Uuid>, String)> = HashMap::new();
     let items = load_items(st, ctx).await?;
@@ -355,33 +406,35 @@ async fn flows(
         }
     }
     let (runs, last) = crate::payroll::forecast(st, ctx).await?;
-    for (date, net, label) in runs {
-        out.push(Flow { date: date.max(today), amount: -net, source: "payroll", label, id: None });
-    }
+    let plan = |(date, net, label): (Date, Decimal, String), source| Flow {
+        date: date.max(today),
+        amount: -net,
+        source,
+        label,
+        id: None,
+    };
+    let mut pay: Vec<Flow> = runs.into_iter().map(|x| plan(x, "payroll")).collect();
     // The months to come at the latest run's net, paid on the 1st of the next month (Ministerial Resolution 340/2026).
     // Only months after the latest approved or paid regular run: none of them has a run of its own to count twice.
     if let Some((month, net)) = last {
         let mut m = crate::sales::add_months(month, 1).unwrap_or(to);
-        while let Some(pay) = crate::payroll::month_bounds(m).1.next_day().filter(|d| *d <= to) {
-            if pay >= today {
-                out.push(Flow {
-                    date: pay,
-                    amount: -net,
-                    source: "payroll",
-                    label: format!("Payroll {} (estimate)", &m.to_string()[..7]),
-                    id: None,
-                });
+        while let Some(day) = crate::payroll::month_bounds(m).1.next_day().filter(|d| *d <= to) {
+            if day >= today {
+                pay.push(plan((day, net, format!("Payroll {} (estimate)", &m.to_string()[..7])), "payroll"));
             }
             m = crate::sales::add_months(m, 1).unwrap_or(to);
         }
     }
-    if ctx.reaches(crate::access::Area::Tax, false) {
-        out.extend(taxes(st, ctx, today, to).await?);
+    give_way(&mut pay, ahead.get("payroll"));
+    out.extend(pay);
+    if tax {
+        out.extend(taxes(st, ctx, &returns, &ahead, today, to).await?);
     }
-    if ctx.reaches(crate::access::Area::Bank, false) {
-        for (date, amount, label) in crate::facilities::instalments(st, ctx, today, to).await? {
-            out.push(Flow { date, amount: -amount, source: "loan", label, id: None });
-        }
+    if bank {
+        let instalments = crate::facilities::instalments(st, ctx, today, to).await?;
+        let mut loans: Vec<Flow> = instalments.into_iter().map(|x| plan(x, "loan")).collect();
+        give_way(&mut loans, ahead.get("loan"));
+        out.extend(loans);
         // shortcut: cheques in another currency are left out (their AED depends on the documents they pay); count them
         // in AED when such cheques become common.
         for c in
@@ -416,14 +469,29 @@ async fn flows(
 /// Tax the FTA will collect: what assessed returns still owe by their due dates (VAT, excise, Corporate Tax), and the
 /// VAT of the periods not filed yet whose return falls due in the horizon (VAT Executive Regulation Art. 64:
 /// payable 28 days after the period).
-async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppResult<Vec<Flow>> {
-    let mut out = Vec::new();
-    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx).await?, today);
+async fn taxes(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    returns: &[crate::tax_account::Entry],
+    ahead: &Ahead,
+    today: Date,
+    to: Date,
+) -> AppResult<Vec<Flow>> {
+    let account = crate::tax_account::compute(returns, today);
+    let mut owed: HashMap<&str, Vec<Flow>> = HashMap::new();
     for o in account.obligations.iter().filter(|o| o.outstanding > Decimal::ZERO) {
         let label = format!("{} return to {}", o.kind.to_uppercase(), o.period_end);
-        out.push(Flow { date: o.due.max(today), amount: -o.outstanding, source: "tax", label, id: None });
+        let flow = Flow { date: o.due.max(today), amount: -o.outstanding, source: "tax", label, id: None };
+        owed.entry(&o.kind).or_default().push(flow);
     }
-    let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(out) };
+    let left = |owed: HashMap<&str, Vec<Flow>>| {
+        let each = owed.into_iter().flat_map(|(kind, mut flows)| {
+            give_way(&mut flows, ahead.get(kind));
+            flows
+        });
+        each.collect()
+    };
+    let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(left(owed)) };
     // VAT ER Art. 12: only the representative pays for a full group period. A member that
     // joined or left within the period still has a return of its own for the remaining days (`filings::own_days`).
     let membership = crate::vat_group::Membership::load(st, ctx).await?;
@@ -441,12 +509,13 @@ async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppRes
             let payable = crate::filings::forecast_vat(st, ctx, p).await?;
             if payable > Decimal::ZERO {
                 let label = format!("VAT return to {} (as it stands)", days.end);
-                out.push(Flow { date: days.due, amount: -payable, source: "tax", label, id: None });
+                let flow = Flow { date: days.due, amount: -payable, source: "tax", label, id: None };
+                owed.entry("vat").or_default().push(flow);
             }
         }
         day = p.end + Duration::DAY;
     }
-    Ok(out)
+    Ok(left(owed))
 }
 
 async fn load_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, ItemData)>> {
@@ -780,6 +849,23 @@ mod tests {
         assert_eq!(covered(false, "gulf supplies", march, "-10000"), [full; 3]);
         assert_eq!(covered(false, "marina towers", march, "10000"), [full; 3], "money in covers no bill");
         assert_eq!(covered(false, "marina towers", None, "-10000"), [full; 3]);
+    }
+
+    /// 1,500 entered ahead for two instalments of 1,000: the second keeps 500. Money in, or nothing entered, leaves the plan.
+    #[test]
+    fn a_payment_entered_ahead_takes_the_place_of_its_plan() {
+        let day = |m: u8| Date::from_calendar_date(2027, time::Month::try_from(m).unwrap(), 10).unwrap();
+        let left = |paid: Option<&str>| {
+            let loan =
+                |m: u8| Flow { date: day(m), amount: d("-1000"), source: "loan", label: String::new(), id: None };
+            let mut plan = vec![loan(2), loan(1)];
+            give_way(&mut plan, paid.map(d).as_ref());
+            plan.into_iter().map(|f| f.amount).collect::<Vec<_>>()
+        };
+        assert_eq!(left(Some("1500")), [d("0"), d("-500")]);
+        assert_eq!(left(Some("5000")), [d("0"), d("0")]);
+        assert_eq!(left(Some("-1000")), [d("-1000"), d("-1000")]);
+        assert_eq!(left(None), [d("-1000"), d("-1000")]);
     }
 
     #[test]

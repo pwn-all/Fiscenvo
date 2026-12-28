@@ -119,7 +119,8 @@ Safeguards, because such a document never reaches a VAT return:
 - **An opening journal on that day** (the old app's trial balance) must be posted first (`409 no_opening_journal`).
   The check compares it with the documents (1100 for invoices, 2000 for bills; those already brought in count with
   what they had open at the cut-over, whatever was paid since) and shows the difference (AED 1 tolerance); importing
-  with a difference is the user's decision.
+  with a difference is the user's decision. This journal may carry the VAT owed or to be recovered on 2100 and 1300
+  ([LEDGER.md](LEDGER.md#journals)).
 - Every document dated on or before the cut-over (`422 rows.N.date: after_cutover`).
 - Refused once the company has a document of its own (sales, self-billed or purchase) dated on or before the cut-over,
   a filed VAT return starting on or before it, or closed books over it (`409 documents_before_cutover`,

@@ -1941,7 +1941,7 @@ type Filing = {
   box7?: { amount: string; vat: string; reference?: string; note: string } | null; // VAT: adjustments to imports
   vat_accounts?: {                     // VAT: the books' VAT accounts against boxes 12 and 13 (TAX-FILING.md
     output: VatAccountsSide;           //   "Reconciliation with the books"); null for other kinds
-    input: VatAccountsSide;            // { books, return, entered, timing, unexplained }
+    input: VatAccountsSide;            // { books, return, entered, timing, opening, unexplained }
     ok: boolean;                       // nothing unexplained
     basis: "accrual" | "cash";
   } | null;

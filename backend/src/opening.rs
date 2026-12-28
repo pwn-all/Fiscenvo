@@ -194,8 +194,8 @@ pub(crate) async fn cutover_conflict(
     }))
 }
 
-/// Why open items cannot come in at `cutover` (`409`), checked again inside the import.
-async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()> {
+/// Why open items, or an opening journal's VAT, cannot come in at `cutover` (`409`), checked again inside the import.
+pub(crate) async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()> {
     if cutover > invoices::today() {
         return Err(AppError::field("cutover", "in_future"));
     }

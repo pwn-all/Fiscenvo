@@ -5,7 +5,8 @@
 	import type { Filing } from '#lib/types.ts';
 
 	let { accounts }: { accounts: NonNullable<Filing['vat_accounts']> } = $props();
-	const cols = ['books', 'entered', 'timing', 'return', 'unexplained'] as const;
+	const opening = $derived([accounts.output, accounts.input].some((x) => Number(x.opening) !== 0));
+	const cols = $derived((['books', 'entered', 'timing', 'return', 'unexplained', 'opening'] as const).filter((c) => c !== 'opening' || opening));
 </script>
 
 <section class="card stack">
@@ -18,6 +19,7 @@
 		{/if}
 	</div>
 	<p class="small muted">{t('vacc.hint')}</p>
+	{#if opening}<p class="small">{t('vacc.opening_hint')}</p>{/if}
 	{#if accounts.basis === 'cash'}<p class="small">{t('vacc.cash')}</p>{/if}
 	<div class="table-wrap">
 		<table class="table">

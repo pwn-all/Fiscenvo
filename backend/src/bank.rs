@@ -1016,6 +1016,13 @@ impl FxAccount {
         })
     }
 
+    /// What a revaluation run adds to it in AED (`ledger::revaluation_postings`).
+    fn restated(&self, run: &crate::fx::Run) -> Decimal {
+        let Some(rate) = run.data.rates.get(&self.currency) else { return Decimal::ZERO };
+        let (fcy, aed) = self.at(run.date, Some(&run.data));
+        round2(fcy * rate) - aed
+    }
+
     /// In its currency.
     pub fn balance(&self, day: Date) -> Decimal {
         self.at(day, None).0
@@ -1046,9 +1053,46 @@ pub(crate) async fn fx_accounts(
     ctx: &CompanyCtx,
     src: Option<&ledger::Sources>,
 ) -> AppResult<Vec<FxAccount>> {
+    fx_accounts_of(st, ctx, load_accounts(st, ctx).await?, src).await
+}
+
+/// `409 period_locked` when opening or editing an account (`old`: none, `new`) would move a revaluation in closed books or
+/// a filed period: a run restates what the account holds, its opening balance and day included, each time the books are
+/// read.
+async fn ensure_runs_kept(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    old: Option<&AccountData>,
+    new: &AccountData,
+) -> AppResult<()> {
+    if old.into_iter().chain([new]).all(|a| a.currency == AED) {
+        return Ok(());
+    }
+    let runs = crate::fx::runs(st, ctx).await?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let src = Box::pin(ledger::sources(st, ctx)).await?;
+    let mut effects = Vec::new();
+    for a in [old, Some(new)] {
+        let held = fx_accounts_of(st, ctx, a.map(|a| (id, a.clone())).into_iter().collect(), Some(&src)).await?;
+        effects.push(runs.iter().map(|r| held.first().map_or(Decimal::ZERO, |f| f.restated(r))).collect::<Vec<_>>());
+    }
+    let moved = runs.iter().enumerate().filter(|(i, _)| effects[0][*i] != effects[1][*i]);
+    let days: Vec<Date> = moved.flat_map(|(_, r)| [Some(r.date), r.date.next_day()]).flatten().collect();
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
+}
+
+async fn fx_accounts_of(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    accounts: Vec<(Uuid, AccountData)>,
+    src: Option<&ledger::Sources>,
+) -> AppResult<Vec<FxAccount>> {
     let mut out = Vec::new();
     let mut amounts = None;
-    for (id, a) in load_accounts(st, ctx).await?.into_iter().filter(|(_, a)| a.currency != AED) {
+    for (id, a) in accounts.into_iter().filter(|(_, a)| a.currency != AED) {
         if let Some(s) = src {
             amounts.get_or_insert_with(|| s.bank_amounts());
         }
@@ -1832,6 +1876,7 @@ async fn create_account(
     })?;
     debug_assert!(bank_code_ok(&a.ledger_code));
     let id = Uuid::now_v7();
+    ensure_runs_kept(&st, &ctx, id, None, &a).await?;
     sqlx::query("INSERT INTO bank_accounts (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(ctx.id)
@@ -1852,6 +1897,7 @@ async fn update_account(
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut a = lock_account(&mut tx, &ctx, id).await?;
+    let old = a.clone();
     let (currency, rate) = (a.currency.clone(), a.rate());
     if req.kind.as_deref().is_some_and(|k| k != if a.kind.is_empty() { "bank" } else { a.kind.as_str() }) {
         return Err(AppError::field("kind", "locked")); // its ledger code is of the other range
@@ -1877,6 +1923,12 @@ async fn update_account(
             save_line(&mut tx, &ctx, t, from).await?;
         }
     }
+    // The posted lines keep the rate they had, saved above.
+    let posted = AccountData {
+        exchange_rate: if a.currency == currency { old.exchange_rate } else { a.exchange_rate },
+        ..a.clone()
+    };
+    ensure_runs_kept(&st, &ctx, id, Some(&old), &posted).await?;
     save_account(&mut tx, &ctx, id, &a).await?;
     ctx.audit_tx(&mut tx, "bank.account_updated", json!({ "account_id": id })).await?;
     tx.commit().await?;
@@ -5848,6 +5900,11 @@ pub(crate) async fn describe_gap(st: &AppState, ctx: &CompanyCtx, input: &Value)
         None => None,
     };
     Some(format!("Final settlement of a loan{}. {}", line.unwrap_or_default(), loans.join("; ")))
+}
+
+/// The bank lines linked to a facility, whose schedule counts them (`facility_lines`).
+pub(crate) async fn facility_line_ids(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
+    Ok(load_txs(st, ctx, None, None).await?.into_iter().filter(|t| t.data.facility.is_some()).map(|t| t.id).collect())
 }
 
 /// The lines linked to bank facilities (`facilities.rs`): `(facility and part, date, matched at, signed AED, splits)`.
