@@ -53,6 +53,7 @@
 	});
 
 	function pick(l: FormLine, id: string) {
+		if (l.item_id !== id) l.lots = []; // another item's batches
 		l.item_id = id;
 		const item = goods.find((g) => g.id === id);
 		if (item) {

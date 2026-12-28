@@ -1,4 +1,16 @@
 // Types of the bank API (/api/companies/:cid/bank/…).
+import { decimalInput } from './calc.ts';
+import { isDecimal } from './validators.ts';
+
+/** A typed amount of an entry as the server takes it (money out negative). The direction chosen gives the sign: one typed as
+ * well is an error of the field, never a second direction. */
+export function entryAmount(typed: string, out: boolean): { amount: string } | { error: string } {
+	const amount = decimalInput(typed).trim();
+	if (!amount) return { error: 'required' };
+	if (isDecimal(amount, 2)) return Number(amount) > 0 ? { amount: out ? `-${amount}` : amount } : { error: 'out_of_range' };
+	return { error: isDecimal(amount, 2, true) ? 'no_sign' : 'invalid_decimal' };
+}
+
 export type ProviderBalance = { date: string | null; currency: string; provider?: string; book?: string; difference?: string; ok: boolean };
 export type BankAccount = {
 	comparison?: ProviderBalance;

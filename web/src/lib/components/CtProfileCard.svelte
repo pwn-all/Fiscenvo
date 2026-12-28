@@ -8,6 +8,7 @@
 	import { EXEMPTION_CATEGORIES, type CtProfile, type Exemption } from '#lib/types.ts';
 	import { QFZP_ACTIVITIES } from '#lib/ct.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { lacking, typedRows } from '#lib/validators.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -47,13 +48,15 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		if (!p) return;
-		errs = {};
+		// A row left as it was added goes; one with something in it is asked to be complete, never left out.
+		p.opening_losses = typedRows(p.opening_losses, 'origin_end', 'amount');
+		p.history = typedRows(p.history, 'start', 'end', 'revenue');
+		errs = { ...lacking('opening_losses', p.opening_losses, 'origin_end', 'amount'), ...lacking('history', p.history, 'start', 'end', 'revenue') };
+		if (Object.keys(errs).length) return toast(t('common.fix_errors'), 'err');
 		try {
 			p = await put<CtProfile>(`/api/companies/${cid}/ct-profile`, {
 				...p,
 				exemption: p.exempt ? ex : null,
-				opening_losses: p.opening_losses.filter((l) => l.origin_end && l.amount),
-				history: p.history.filter((h) => h.start && h.end && h.revenue),
 				mne_group_revenue: p.mne_member && p.mne_group_revenue ? decimalInput(String(p.mne_group_revenue)) : null,
 				realisation: election.option ? election : null
 			});
@@ -208,7 +211,7 @@
 				<p class="small muted">{t('ctp.history_hint')}</p>
 				{#each p.history as h, i (i)}
 					<div class="row line">
-						<Field id="ctp-h-start-{i}" label={t('ctp.period_start')} type="date" bind:value={h.start} />
+						<Field id="ctp-h-start-{i}" label={t('ctp.period_start')} type="date" bind:value={h.start} error={errs[`history.${i}.start`]} />
 						<Field id="ctp-h-end-{i}" label={t('ctp.period_end')} type="date" bind:value={h.end} error={errs[`history.${i}.end`]} />
 						<Field id="ctp-h-rev-{i}" label={t('ctp.revenue')} bind:value={h.revenue} inputmode="decimal" dir="ltr" error={errs[`history.${i}.revenue`]} />
 						<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => p!.history.splice(i, 1)}><Icon name="trash" size={18} /></button>

@@ -145,7 +145,7 @@
 	{:else if portal}
 		<input class="mono" readonly value={portal.url} dir="ltr" aria-label={text.card} onfocus={(e) => e.currentTarget.select()} />
 		<div class="row wrap">
-			<button class="btn sm primary" onclick={() => ((open = true), (error = ''), (errors = {}))} disabled={!emailEnabled || !!busy}><Icon name="send" size={16} />{t('portal.email')}</button>
+			<button class="btn sm primary" onclick={() => ((form = { to: '', cc: '', message: '', language: 'both' }), (open = true), (error = ''), (errors = {}))} disabled={!emailEnabled || !!busy}><Icon name="send" size={16} />{t('portal.email')}</button>
 			{#if !supplierId}<button class="btn sm" onclick={whatsapp} disabled={!!busy}><Icon name="chat" size={16} />{t('rcv.whatsapp')}</button>{/if}
 			<button class="btn sm" onclick={copy}><Icon name="copy" size={16} />{t('share.copy')}</button>
 			<a class="btn sm" href={portal.url} target="_blank" rel="noopener noreferrer">{t('share.open')}</a>

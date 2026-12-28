@@ -91,6 +91,16 @@ export function supplierCategory(category: PoLineCategory, country: string) {
 }
 
 export type Supplier = { lead_time_days?: number; safety_days?: number; name: string; trn?: string | null; email?: string | null; country: string; address?: string | null; };
+/** The supplier of an order after another name is typed (`before`: the name it had). A known one brings its own details, empty
+ * where it has none; for a name nobody knows, nothing stays of a known one before it. */
+export function namedSupplier(known: Supplier[], before: string, typed: Supplier): Supplier {
+	const find = (name: string) => known.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
+	const [was, now] = [find(before), find(typed.name)];
+	if (!now) return was ? { name: typed.name, country: 'AE', trn: '', email: '', address: '' } : typed;
+	const kept = was === now ? typed : undefined;
+	return { ...now, trn: now.trn ?? kept?.trn ?? '', email: now.email ?? kept?.email ?? '', address: now.address ?? kept?.address ?? '' };
+}
+
 export type PoLine = {
 	item_id?: string | null;
 	description: string;

@@ -41,7 +41,7 @@
 	const shown = $derived(
 		(items ?? [])
 			.filter((c) => `${c.name} ${c.legal_name ?? ''} ${c.trn ?? ''} ${c.email ?? ''}`.toLowerCase().includes(q.trim().toLowerCase()))
-			.filter((c) => passes(c.custom_fields, filter))
+			.filter((c) => passes(c.custom_fields, filter, listed))
 			.sort((a, b) => a.name.localeCompare(b.name))
 	);
 

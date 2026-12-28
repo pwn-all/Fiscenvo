@@ -91,7 +91,8 @@
 	let confirming = $state<string | null>(null);
 	let confirmNote = $state('');
 	let filedOpen = $state(false);
-	let filed = $state({ reference: '', filed_at: uaeToday(), paid_at: '', accept_changes: false });
+	const blankMark = () => ({ reference: '', filed_at: uaeToday(), paid_at: '', accept_changes: false });
+	let filed = $state(blankMark());
 	let filedErrors = $state<Record<string, string>>({});
 
 	/** Shows `next`, the return as stored after a request. `sent`: the form when the request left (saved then, or the
@@ -573,7 +574,7 @@
 					<span class="small muted">{answer.status === 'filed' ? t('ig.answer_hint') : t('ig.answer_reopen')}</span>
 					{#if isAdmin() && answer.status === 'filed'}
 						<div>
-							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy || periodOpen}>
+							<button class="btn sm primary" type="button" onclick={() => { filed = { ...blankMark(), reference: answer.reference ?? '' }; filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>
 								<Icon name="check" size={16} />{t('ig.answer_confirm')}
 							</button>
 						</div>
@@ -916,7 +917,7 @@
 						</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filed = blankMark(); filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
 						<button class="btn ghost" onclick={reopen} disabled={!!busy}>{t('fw.reopen')}</button>

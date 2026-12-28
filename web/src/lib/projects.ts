@@ -111,6 +111,10 @@ export function parseDuration(text: string): number | null {
 	return null;
 }
 
+/** Time still to be billed. Only hourly work bills its hours: under a fixed fee, or none, they are not asked for nor sent. */
+export const unbilledTime = (p: Pick<ProjectDetail, 'billing' | 'entries'>): TimeEntry[] =>
+	p.billing === 'project_rate' || p.billing === 'member_rate' ? p.entries.filter((e) => e.billable && !e.invoice_id && !e.running_since) : [];
+
 /** A single purchase line can carry one effective project ("" for none). */
 export function purchaseProject(lines: { project_id?: string | null }[], header: string): string | null {
 	const project = lines[0]?.project_id || header;

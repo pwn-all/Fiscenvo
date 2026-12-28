@@ -7,8 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { today } from '#lib/format.ts';
-	import { decimalInput } from '#lib/calc.ts';
-	import type { BankAccount, BankTx, LedgerAccount } from '#lib/bank.ts';
+	import { entryAmount, type BankAccount, type BankTx, type LedgerAccount } from '#lib/bank.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
 
@@ -33,13 +32,14 @@
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
-		if (!(await dateIsRight(form.date))) return;
-		const amount = decimalInput(form.amount).trim();
+		const typed = entryAmount(form.amount, out);
+		errors = 'error' in typed ? { amount: typed.error } : {};
+		if ('error' in typed || !(await dateIsRight(form.date))) return;
 		busy = true;
 		try {
 			const tx = await post<BankTx>(`/api/companies/${cid}/bank/accounts/${account.id}/entries`, {
 				date: form.date,
-				amount: amount && out ? `-${amount.replace(/^-/, '')}` : amount,
+				amount: typed.amount,
 				description: form.description,
 				counterparty: form.counterparty || undefined,
 				account: transfer ? undefined : form.target || undefined,

@@ -106,6 +106,14 @@ export const optPhone = opt(isPhone, 'invalid_phone');
 export const optUrl = opt(isHttpsUrl, 'invalid_url');
 export const optDate = opt(isDate, 'invalid_date');
 
+/** The rows of a table someone filled in: one with nothing in any of `keys` is as it was added and goes; every other stays,
+ * to be checked (`lacking`), never left out unsaid. */
+export const typedRows = <T extends object>(rows: T[], ...keys: (keyof T)[]): T[] => rows.filter((r) => keys.some((k) => !blankCell(r[k])));
+const blankCell = (v: unknown) => !String(v ?? '').trim();
+/** What such rows lack of `keys`: `{ "<name>.<i>.<key>": "required" }`. */
+export const lacking = <T extends object>(name: string, rows: T[], ...keys: (keyof T & string)[]): Record<string, string> =>
+	Object.fromEntries(rows.flatMap((r, i) => keys.filter((k) => blankCell(r[k])).map((k) => [`${name}.${i}.${k}`, 'required'])));
+
 /** Drop null entries so `Object.keys(errors).length` tells whether a form is valid. */
 export function clean(errors: Record<string, Code>): Record<string, string> {
 	const out: Record<string, string> = {};

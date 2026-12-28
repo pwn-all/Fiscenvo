@@ -1,5 +1,9 @@
 // Strings for the items feature. `ar` must cover every key of `en`.
 export const en = {
+	'ed.price_failed': 'The customer\'s price could not be read.',
+	'ed.price_failed_title': 'Save without the customer’s price?',
+	'ed.price_failed_body': 'The price this customer pays could not be read for items: {lines}. They would be saved at the price shown on the line. Close this question and press “Try again” at the line to ask for it once more.',
+	'ed.price_failed_save': 'Save at the price shown',
 	'items.nav': 'Items',
 	'items.title': 'Products & services',
 	'items.sub': 'Your catalogue: pick items on invoices, keep stock and cost of goods sold.',
@@ -99,6 +103,10 @@ export const en = {
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
+	'ed.price_failed': 'تعذّرت قراءة سعر هذا العميل.',
+	'ed.price_failed_title': 'هل تريد الحفظ دون سعر العميل؟',
+	'ed.price_failed_body': 'تعذّرت قراءة السعر الذي يدفعه هذا العميل للبنود: {lines}. ستُحفظ بالسعر الظاهر في البند. أغلق هذا السؤال واضغط «إعادة المحاولة» عند البند لطلبه مرة أخرى.',
+	'ed.price_failed_save': 'الحفظ بالسعر الظاهر',
 	'items.nav': 'المنتجات',
 	'items.title': 'المنتجات والخدمات',
 	'items.sub': 'كتالوجك: اختر الأصناف في الفواتير وتابع المخزون وتكلفة البضاعة المباعة.',

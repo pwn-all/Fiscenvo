@@ -3,6 +3,7 @@
 	// off), downloads, and a search that opens the full history of one batch or serial.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -85,7 +86,7 @@
 		].join(' · ');
 	const expired = $derived(report?.rows.filter((r) => r.days_left < 0) ?? []);
 	const soon = $derived(report?.rows.filter((r) => r.days_left >= 0) ?? []);
-	const sum = (rows: { value: string }[]) => rows.reduce((a, r) => a + Number(r.value), 0).toFixed(2);
+	const sum = (rows: { value: string }[]) => sumAmounts(rows.map((r) => r.value));
 	const warnDays = $derived(report?.days ?? 30);
 </script>
 

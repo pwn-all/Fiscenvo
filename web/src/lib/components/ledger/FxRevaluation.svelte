@@ -42,10 +42,11 @@
 
 	async function run(e: SubmitEvent) {
 		e.preventDefault();
+		errors = Object.fromEntries(rates.filter((r) => !r.rate.trim()).map((r) => [`rates.${r.currency}`, 'required']));
+		if (Object.keys(errors).length) return;
 		busy = true;
-		errors = {};
 		try {
-			const given = Object.fromEntries(rates.filter((r) => r.currency && r.rate.trim()).map((r) => [r.currency, decimalInput(r.rate).trim()]));
+			const given = Object.fromEntries(rates.map((r) => [r.currency, decimalInput(r.rate).trim()]));
 			await post(`/api/companies/${cid}/ledger/fx-revaluations`, { date: day, rates: given });
 			toast(t('mny.fx_done', { date: date(day) }));
 			rates = [];

@@ -828,6 +828,11 @@ fn advanced(docs: &[Stored], o: &Order, drafts: bool, skip: Option<Uuid>) -> Dec
     deposits.iter().map(|s| net(s)).sum::<Decimal>() - credited.map(net).sum::<Decimal>()
 }
 
+/// The order's net, which all its advances together come to at most.
+fn net_of(o: &Order) -> Decimal {
+    o.totals().breakdown.iter().map(|b| b.taxable).sum()
+}
+
 /// The deduction line for what is left of a deposit in one tax category.
 fn deduction(dep: &Stored, category: &str, amount: Decimal) -> Line {
     let source = dep.doc.input.lines.iter().find(|l| l.tax_category == category);
@@ -898,7 +903,7 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
         ));
     }
     let t = o.totals();
-    let net: Decimal = t.breakdown.iter().map(|b| b.taxable).sum();
+    let net = net_of(&o);
     let mut e = Errors::default();
     let share = match (req.percent, req.amount) {
         (Some(p), None) if p > Decimal::ZERO && p <= Decimal::ONE_HUNDRED => p / Decimal::ONE_HUNDRED,
@@ -1877,6 +1882,7 @@ async fn order_json(st: &AppState, ctx: &CompanyCtx, o: &Order, b: &Book) -> App
         "quote": quote, "quote_id": o.quote_id, "progress": progress, "to_invoice": to_invoice,
         "deadline": due.map(|d| d.to_string()), "overdue": due.is_some_and(|d| today > d),
         "deliveries": deliveries, "invoices": docs, "contract": contract(o, b).0,
+        "advance_room": (net_of(o) - advanced(&b.invoices, o, true, None)).max(Decimal::ZERO),
     });
     out.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
     Ok(out)

@@ -146,7 +146,9 @@ the quote, order, invoice and recurring editors take its price when an item is p
 register's ([POS.md](POS.md#price-lists-at-the-till)). A list prices documents in its own currency only; the VAT is
 on the price charged; issued documents keep their prices, and an expired or archived list falls back to the
 catalogue. Reducing the quantity below a tier restores the applicable lower tier or catalogue price.
-Typing a unit price overrides suggestions for that line until you pick an item again.
+Typing a unit price overrides suggestions for that line until you pick an item again. When the customer's price could not
+be read, the line says so with **Try again**, and saving asks first. Picking another item on a line replaces all the item
+before it brought: income account, tags, codes, VAT category, unit and price.
 A list a customer or register uses cannot be deleted (`409 in_use`): archive it.
 
 | Method | Path | Body | Returns |

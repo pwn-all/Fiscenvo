@@ -84,6 +84,7 @@
 		errors = {};
 		section = 'profile';
 		step = 1;
+		newTask = { onboarding: '', offboarding: '' };
 		if (!p) {
 			person = blankPerson(today());
 			pay = blankPay();

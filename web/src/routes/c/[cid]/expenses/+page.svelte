@@ -87,14 +87,14 @@
 		if (confirming) return;
 		confirming = true;
 		try {
-			const e = await post<Expense>(`/api/companies/${cid}/expenses/${editing.id}/confirm`, {
+			await post<Expense>(`/api/companies/${cid}/expenses/${editing.id}/confirm`, {
 				document_number: confirmForm.number,
 				date: confirmForm.date || undefined,
 				received_on: confirmForm.received_on || undefined,
 				updated_at: editing.updated_at
 			});
 			toast(t('wf.confirmed_toast'));
-			saved(e);
+			saved();
 		} catch (err) {
 			confirmErrs = fieldErrors(err);
 			toastError(err);
@@ -122,18 +122,15 @@
 		}
 	}
 
+	// After a write the list is asked for again: the dates chosen decide what it shows and adds up, and a credit, a reversal
+	// or a confirmation changed other purchases too.
 	function relinked(e: Expense) {
-		const list = items ?? [];
-		const i = list.findIndex((x) => x.id === e.id);
-		if (i >= 0) items = list.with(i, e);
 		editing = e;
-		load(); // a credit applied to it changed the other purchase too
+		load();
 	}
 
-	function saved(e: Expense) {
-		const list = items ?? [];
-		const i = list.findIndex((x) => x.id === e.id);
-		items = i >= 0 ? list.with(i, e) : [e, ...list];
+	function saved() {
+		load();
 		open = false;
 		toast(t('exp.saved'));
 	}
@@ -154,7 +151,7 @@
 		if (!(await ask({ title: t('exp.delete_title'), body, confirm: t('trash.move'), danger: true }))) return;
 		try {
 			await del(`/api/companies/${cid}/expenses/${e.id}${seen(e)}`);
-			items = (items ?? []).filter((x) => x.id !== e.id);
+			load();
 			open = false;
 			toast(t('exp.deleted'));
 		} catch (err) {
@@ -166,10 +163,6 @@
 	// and saving it reverses the purchase and enters the copy in one request.
 	let correcting = $state(false);
 	type Reversed = { reversed: Expense; replacement: Expense | null };
-	function replaced(r: Reversed) {
-		const list = (items ?? []).map((x) => (x.id === r.reversed.id ? r.reversed : x));
-		items = r.replacement ? [r.replacement, ...list] : list;
-	}
 	async function correct(body: unknown): Promise<Expense> {
 		const e = editing!;
 		const send = (rematch: boolean) =>
@@ -183,13 +176,13 @@
 			if (!(await ask({ title: t('exp.rematch'), body: t('exp.rematch_hint'), confirm: t('exp.reenter') }))) throw err;
 			r = await send(true);
 		}
-		replaced(r);
-		return r.replacement!;
+		return r.replacement!; // the form then calls `saved`
 	}
 	async function reverseOnly(e: Expense) {
 		if (!(await ask({ title: t('exp.reverse_title'), body: t('exp.reverse_body'), confirm: t('exp.reverse'), danger: true }))) return;
 		try {
-			replaced(await post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at }));
+			await post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at });
+			load();
 			open = false;
 			toast(t('exp.reversed_done'));
 		} catch (err) {

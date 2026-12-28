@@ -13,7 +13,7 @@
 	import type { Locations } from '#lib/inventory.ts';
 	import type { Item, LotLine } from '#lib/items.ts';
 	import type { Values } from '#lib/custom.ts';
-	import { deadlineState, depositLines, progressStep, DELIVERY_TONE, FILL_TONE, ORDER_TONE, type Delivery, type Order, type OrderStatus } from '#lib/orders.ts';
+	import { deadlineState, depositLines, progressError, progressStep, DELIVERY_TONE, FILL_TONE, ORDER_TONE, type Delivery, type Order, type OrderStatus } from '#lib/orders.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -123,6 +123,8 @@
 	async function certify(e: SubmitEvent) {
 		e.preventDefault();
 		const lines = pgRows.flatMap((r) => r.step ? [{ line: r.p.line, percent: r.step.percent }] : []);
+		pgErrors = Object.fromEntries(pgRows.flatMap((r) => (r.step ? [] : [[`line.${r.p.line}.percent`, progressError(r.done, pg[r.p.line])]])).filter(([, code]) => code));
+		if (Object.keys(pgErrors).length) return;
 		if (!lines.length) return void (pgErrors = { lines: 'required' });
 		busy = 'progress';
 		try {
@@ -142,7 +144,8 @@
 
 	// --- Variations: lines added to a confirmed order ------------------------------------------------------
 	let variationOpen = $state(false);
-	let vr = $state({ description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' as TaxCategory, exemption_code: 'DL8.46.1' });
+	const blankVariation = () => ({ description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' as TaxCategory, exemption_code: 'DL8.46.1' });
+	let vr = $state(blankVariation());
 	let vrErrors = $state<Record<string, string>>({});
 	async function addVariation(e: SubmitEvent) {
 		e.preventDefault();
@@ -153,7 +156,6 @@
 			if (!varied) return;
 			order = varied;
 			variationOpen = false;
-			vr = { description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S', exemption_code: 'DL8.46.1' };
 			toast(t('var.added_toast'));
 		} catch (err) {
 			vrErrors = fieldErrors(err);
@@ -218,7 +220,7 @@
 	let dp = $state({ by: 'percent' as 'percent' | 'amount', value: '30' });
 	let dpErrors = $state<Record<string, string>>({});
 	const dpOpts = $derived(dp.by === 'percent' ? { percent: dp.value.trim() } : { amount: dp.value.trim() });
-	const dpTotals = $derived(order ? computeTotals(depositLines(order.totals.breakdown, dpOpts), [], order.exchange_rate, order.currency) : null);
+	const dpTotals = $derived(order ? computeTotals(depositLines(order.totals.breakdown, dpOpts, order.advance_room), [], order.exchange_rate, order.currency) : null);
 
 	async function deposit(e: SubmitEvent) {
 		e.preventDefault();
@@ -290,7 +292,7 @@
 						<button class="btn ghost" onclick={() => setStatus('draft')} disabled={!!busy}>{t('so.to_draft')}</button>
 					{/if}
 					{#if live}
-						<button class="btn" onclick={() => (depositOpen = true)} disabled={!!busy}><Icon name="wallet" size={18} />{t('dep.request')}</button>
+						<button class="btn" onclick={() => ((dp = { by: 'percent', value: '30' }), (dpErrors = {}), (depositOpen = true))} disabled={!!busy}><Icon name="wallet" size={18} />{t('dep.request')}</button>
 					{/if}
 					{#if canDeliver}
 						<button class="btn primary" onclick={openDeliver} disabled={!!busy}><Icon name="box" size={18} />{t('so.deliver')}</button>
@@ -299,7 +301,7 @@
 						<button class="btn" onclick={openProgress} disabled={!!busy}><Icon name="file" size={18} />{t('prog.bill')}</button>
 					{/if}
 					{#if order.status === 'confirmed'}
-						<button class="btn ghost" onclick={() => ((vrErrors = {}), (variationOpen = true))} disabled={!!busy}><Icon name="plus" size={18} />{t('var.add')}</button>
+						<button class="btn ghost" onclick={() => ((vr = blankVariation()), (vrErrors = {}), (variationOpen = true))} disabled={!!busy}><Icon name="plus" size={18} />{t('var.add')}</button>
 					{/if}
 					{#if order.to_invoice}
 						<button class="btn primary" onclick={invoice} disabled={!!busy}>

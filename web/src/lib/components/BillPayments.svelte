@@ -9,7 +9,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { fold } from '#lib/suppliers.ts';
 	import type { BillPayment, Expense } from '#lib/types.ts';
@@ -286,7 +286,7 @@
 					{#each changes as c}
 						<li class="row between wrap pay">
 							<span class="small">{date(c.date)} · {tc('ivat.reason', c.reason)}</span>
-							<span class="num small strong">{money(String(Number(c.box9) + Number(c.box10)))}</span>
+							<span class="num small strong">{money(sumAmounts([c.box9, c.box10]))}</span>
 						</li>
 					{/each}
 				</ul>

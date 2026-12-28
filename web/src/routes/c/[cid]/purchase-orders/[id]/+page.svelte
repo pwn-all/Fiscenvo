@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { quantityLeft } from '#lib/calc.ts';
+	import { fmtCents, lineNet, quantityLeft, sumAmounts } from '#lib/calc.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, post, seen } from '#lib/api.ts';
@@ -254,7 +254,6 @@
 	}
 
 	const is = (...s: string[]) => !!po && s.includes(po.status);
-	const lineNet = (q: string | undefined, price: string) => (Number(q ?? 0) * Number(price)).toFixed(2);
 </script>
 
 <svelte:head><title>{po?.number ?? t('po.title')} · {t('app.name')}</title></svelte:head>
@@ -374,7 +373,7 @@
 										<td class="num" class:done={Number(l.billed ?? 0) === Number(l.quantity)} class:over={Number(l.billed ?? 0) > Number(l.quantity)}>{num(l.billed ?? '0')}</td>
 										<td class="num">{money(l.unit_price, po.currency, 4)}</td>
 										<td>{tc('tax', supplierCategory(l.tax_category, po.supplier.country))}</td>
-										<td class="num">{money(lineNet(l.quantity, l.unit_price), po.currency)}</td>
+										<td class="num">{money(fmtCents(lineNet(l)), po.currency)}</td>
 									</tr>
 								{/each}
 							</tbody>
@@ -402,7 +401,7 @@
 												{:else}
 													<a href="/c/{cid}/expenses?open={b.expense_id}" class="strong">{b.document_number ?? date(b.date)}</a>
 												{/if}
-												<span class="num">{money(b.lines.reduce((s, x) => s + Number(x.net), 0).toFixed(2), po.currency)}</span>
+												<span class="num">{money(sumAmounts(b.lines.map((x) => x.net)), po.currency)}</span>
 											</div>
 											<span class="small muted">{date(b.date)} · {b.by}</span>
 											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency, 4)}</span>{/each}

@@ -337,6 +337,7 @@ type Retention = { percent; cap?; vat: 'upfront' | 'on_release'; schedule?: { da
 type Order = InvoiceLike & { kind: 'sales_order'; number; status; quote: { id; number } | null; quote_id;
   retention?: Retention; advance_recovery?;
   contract: { value; certified; percent; to_bill; retention_held; advance_left };
+  advance_room;   // net the order leaves for another advance, those on drafts taken off
   progress: { line; goods; ordered; delivered; invoiced; drafted; to_deliver; to_invoice; on_hand }[];
   delivered: Fill | null; invoiced: Fill; to_invoice: boolean; deadline: string | null; overdue: boolean;
   deliveries: { id; number; status; date; received_by }[];

@@ -6,6 +6,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc, type Key } from '#lib/i18n/index.svelte.ts';
@@ -152,7 +153,7 @@
 			: []
 	);
 	// The payments a send makes: the transfers with something to pay, or what the bank has not answered.
-	const toSend = $derived(bank ? unanswered.length : transfers.filter((tr) => tr.items.reduce((n, i) => n + Number(i.amount), 0) !== 0).length);
+	const toSend = $derived(bank ? unanswered.length : transfers.filter((tr) => Number(sumAmounts(tr.items.map((i) => i.amount))) !== 0).length);
 </script>
 
 <svelte:head><title>{batch?.number ?? t('spay.title')} · {t('app.name')}</title></svelte:head>
@@ -303,7 +304,7 @@
 								{/each}
 							</span>
 						</span>
-						<span class="num strong">{money(String(tr.items.reduce((n, i) => n + Number(i.amount), 0).toFixed(2)), batch.currency)}</span>
+						<span class="num strong">{money(sumAmounts(tr.items.map((i) => i.amount)), batch.currency)}</span>
 					</li>
 				{/each}
 			</ul>
@@ -321,7 +322,7 @@
 						<dt>{t('bpay.bank')}</dt><dd>{route.provider_name}</dd>
 						<dt>{t('bpay.from')}</dt><dd>{batch.account_name ?? '—'}</dd>
 						<dt>{t('bpay.payments')}</dt><dd><span class="num">{toSend}</span></dd>
-						<dt>{t('spay.total')}</dt><dd><span class="num strong">{money(bank ? String(unanswered.reduce((n, p) => n + Number(p.amount), 0).toFixed(2)) : batch.total, batch.currency)}</span></dd>
+						<dt>{t('spay.total')}</dt><dd><span class="num strong">{money(bank ? sumAmounts(unanswered.map((p) => p.amount)) : batch.total, batch.currency)}</span></dd>
 						<dt>{t('spay.date')}</dt><dd>{date(batch.execution_date)}</dd>
 						{#if batch.biller}<dt>{t('bpay.biller')}</dt><dd>{batch.biller.name} · <span class="mono" dir="ltr">{batch.biller.consumer_number}</span></dd>{/if}
 					</dl>

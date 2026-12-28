@@ -484,7 +484,7 @@
 			await transfer(undefined, { from: x.from, to: x.to, period_start: period, amount: '0', ownership: x.ownership, confirmed: true });
 	}
 
-	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
+	const carried = $derived(sumAmounts((report?.result.losses_after ?? []).map((l) => l.amount)));
 </script>
 
 <svelte:head><title>{t('tg.title')} · {t('app.name')}</title></svelte:head>

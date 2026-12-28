@@ -1,6 +1,8 @@
 // Point of sale (backend/src/pos.rs, docs/POS.md): types and the cart arithmetic. Amounts follow the invoice
 // engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
-import { computeTotals, decimalInput, divRound4, fmtCents, parseDec } from './calc.ts';
+import { computeTotals, decimalInput, divRound4, fmtCents, parseDec, sumAmounts } from './calc.ts';
+import { addDays, uaeToday } from './dates.ts';
+import { lineQuantity } from './validators.ts';
 export { divRound4 } from './calc.ts';
 import { ApiError } from './api.ts';
 import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
@@ -26,10 +28,17 @@ export type PosItem = {
 	category?: string | null;
 	item_type: ItemType;
 	unit_code: string;
+	/** What one unit sells at today. */
 	price: string;
 	currency: string;
+	/** What it sells at outside the price list, and the price list the register sells at, each price from the quantity it
+	 * starts at (`priceOf`). Without them only `price` is known. */
+	catalogue_price?: string;
+	list?: { currency: string; valid_from?: string | null; valid_to?: string | null; prices: { min_quantity: string; price: string }[] } | null;
 	tax_category: TaxCategory;
 	exemption_code?: string | null;
+	/** Left out of a tax-free tag. */
+	tourist_refund_excluded?: boolean;
 	on_hand: string | null;
 	/** Batch or serial tracking: a serial item is sold one scanned serial number per unit. */
 	tracking?: Tracking;
@@ -183,6 +192,10 @@ export type PosState = {
 	session: Session | null;
 	/** The company's VAT registration: what `registeredForPurchase` reads, kept for a till without the network. */
 	vat?: { registered: boolean; vat_first_period_start: string; vat_first_period_end?: string | null; vat_final_period_end?: string | null };
+	/** Whether the shop is in the Tax Refunds for Tourists Scheme. */
+	tourist_refunds?: boolean;
+	/** The cash (AED) from which the server asks who a walk-in customer is; none: any amount. */
+	cash_limit?: string | null;
 };
 export type Receipt = {
 	document: Invoice & { seller: CompanyProfile };
@@ -234,6 +247,17 @@ export function compound(line: string, order: string): string {
 export type SaleCurrency = { code: string; rate?: string };
 export const AED: SaleCurrency = { code: 'AED' };
 
+/** What `quantity` of an item sells at on `day`, as the server prices it (`pricing::price_for`): the price list's price with
+ * the largest quantity reached, on the list's days, else the catalogue's. */
+export function priceOf(item: PosItem, quantity = '1', day = uaeToday()): { price: string; currency: string } {
+	const l = item.list;
+	if (l && (!l.valid_from || l.valid_from <= day) && (!l.valid_to || day <= l.valid_to)) {
+		const reached = l.prices.filter((p) => Number(p.min_quantity) <= Number(quantity)).at(-1);
+		if (reached) return { price: reached.price, currency: l.currency };
+	}
+	return { price: item.catalogue_price ?? item.price, currency: item.currency };
+}
+
 /** A catalogue price in the sale's currency: as is in its own, converted from AED at the sale's rate; '' otherwise. */
 export function priceIn(item: Pick<PosItem, 'price' | 'currency'>, sale: SaleCurrency): string {
 	if (item.currency === sale.code) return item.price;
@@ -252,7 +276,7 @@ export const valueIn = (amount: string, rate: string): string => {
 	return fmtCents(v / div + ((v % div) * 2n >= div ? 1n : 0n));
 };
 
-/** A cart line as an invoice line, priced from the catalogue in the sale's currency. */
+/** A cart line as an invoice line, priced for its quantity in the sale's currency. */
 export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = AED): Line {
 	const { item } = c;
 	return {
@@ -261,7 +285,7 @@ export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = 
 		item_type: item.item_type,
 		quantity: c.quantity,
 		unit_code: item.unit_code,
-		unit_price: priceIn(item, sale),
+		unit_price: priceIn(priceOf(item, c.quantity), sale),
 		discount_percent: compound(c.discount, orderDiscount) || undefined,
 		tax_category: item.tax_category,
 		exemption_code: item.exemption_code ?? undefined,
@@ -273,9 +297,39 @@ export function toLine(c: CartLine, orderDiscount: string, sale: SaleCurrency = 
 export const cartTotals = (cart: CartLine[], orderDiscount: string, sale: SaleCurrency = AED): Totals =>
 	computeTotals(cart.map((c) => toLine(c, orderDiscount, sale)), [], sale.rate, sale.code);
 
-/** Shelf price: what one unit costs including VAT, in the sale's currency. */
-export const shelfPrice = (item: PosItem, sale: SaleCurrency = AED): string =>
-	computeTotals([toLine({ item, quantity: '1', discount: '' }, '', sale)]).tax_inclusive;
+/** Shelf price: what one unit costs including VAT, in the sale's currency (`quantity`: bought together). */
+export const shelfPrice = (item: PosItem, sale: SaleCurrency = AED, quantity = '1'): string =>
+	computeTotals([{ ...toLine({ item, quantity, discount: '' }, '', sale), quantity: '1' }]).tax_inclusive;
+
+/** Units the server takes on a line: more than none, at most 4 decimals. A receipt printed for more could never be sent. */
+export const quantityOk = (v: string) => lineQuantity(v, {}) === null && Number(v) <= 1_000_000_000;
+
+/** Units of each item in sales the device still holds: gone from the shelf, not yet from the server's stock. */
+export function queuedUnits(sales: { lines: { item_id?: string; quantity: string }[] }[]): Map<string, number> {
+	const out = new Map<string, number>();
+	for (const l of sales.flatMap((s) => s.lines)) if (l.item_id) out.set(l.item_id, (out.get(l.item_id) ?? 0) + Number(l.quantity));
+	return out;
+}
+
+/** What the server would refuse of a sale at the till for (`vat_records::tax_free_check`, `aml::before_save`), told before any
+ * money is taken: without the network the receipt is printed first. `cash`: what the sale keeps of it, in its currency. */
+export function saleRefused(
+	pos: Pick<PosState, 'tourist_refunds' | 'cash_limit'>,
+	sale: { lines: Line[]; items: PosItem[]; currency: SaleCurrency; tag: string; cash: string; named: boolean }
+): 'not_in_scheme' | 'below_minimum' | 'cdd_required' | null {
+	if (sale.tag.trim() && pos.tourist_refunds !== undefined) {
+		if (!pos.tourist_refunds) return 'not_in_scheme';
+		const excluded = new Set(sale.items.filter((i) => i.tourist_refund_excluded).map((i) => i.id));
+		const totals = computeTotals(sale.lines, [], sale.currency.rate, sale.currency.code).lines;
+		const goods = sale.lines.flatMap((l, i) => (l.tax_category === 'S' && l.item_type !== 'S' && !excluded.has(l.item_id ?? '') ? [totals[i]!.net_aed] : []));
+		if (Number(sumAmounts(goods)) < 250) return 'below_minimum';
+	}
+	if (pos.cash_limit && !sale.named && Number(valueIn(sale.cash, sale.currency.rate ?? '1')) >= Number(pos.cash_limit)) return 'cdd_required';
+	return null;
+}
+
+/** Whether a rate may be used on `day` (Decree-Law Art. 69, as the server asks): published that day or the day before. */
+export const rateIsFresh = (c: PosCurrency, day = uaeToday()) => c.date <= day && c.date >= addDays(day, -1);
 
 /** A line's amount including its VAT (net + line VAT). */
 export const lineGross = (t: Totals, i: number): string => {

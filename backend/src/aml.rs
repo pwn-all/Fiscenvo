@@ -126,6 +126,14 @@ fn purchase(ev: &Event) -> bool {
     ev.source_kind.starts_with("expense")
 }
 
+/// The cash from which `before_save` refuses a sale to nobody named, so a till without the network refuses it before the
+/// receipt is printed; `None` when the company's profile does not look at cash.
+pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Decimal>> {
+    let s = settings(st, ctx).await?;
+    let on = s.enabled_on.is_none_or(|d| d <= crate::invoices::today());
+    Ok((on && counts(&s.profile, false, "cash")).then(threshold))
+}
+
 /// Refuses a sale's single movement at the threshold when the customer has no due-diligence record, or when no
 /// customer is named (the walk-in customer). Under the threshold, a purchase, and anything the profile ignores,
 /// is saved. Linked amounts are not refused here: they open a case after the movement is stored.

@@ -419,7 +419,7 @@
 				{/if}
 				<!-- Approved, then its figures changed (another disclosure of the return submitted first): approved again. -->
 				{#if isAdmin() && !d?.unsupported && (d?.status === 'draft' || d?.changed_since_approval) && mayRecord}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && !d.changed_since_approval && mayRecord}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
+				{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && !d.changed_since_approval && mayRecord}<button class="btn primary" onclick={() => { sub = { reference: '', submitted_on: uaeToday() }; errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
 			</div>
 			{#if isAdmin() && !d?.unsupported && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
 		</div>

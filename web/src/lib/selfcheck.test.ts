@@ -6,7 +6,7 @@ import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecima
 import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, fetchNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { editPurchaseLine, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
+import { editPurchaseLine, namedSupplier, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
 
 test('Foreign tax IDs can identify private buyers and sole traders', () => {
 	const c = { kind: 'individual', foreign_tax_id: 'TIN12345' };
@@ -83,17 +83,17 @@ test('Receipt quantities leave cleared goods out of a delivery', () => {
 	assert.deepEqual(receiptQuantities(['bad']), [{ line: 0, quantity: 'bad' }]);
 });
 
-import { expiryState, lotsLeft, priceRequests, trimLots } from './items.ts';
+import { expiryState, itemLine, lotsLeft, priceRequests, trimLots, type ItemData } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
-import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
+import { formatDuration, parseDuration, purchaseProject, unbilledTime, type TimeEntry } from './projects.ts';
 import { latest } from './latest.ts';
 import { classificationVersion, sameCtVersion, ctExemptionAdjustment, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
+import { AED, byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh, receiptNumber, sameAmount, saleRefused, shelfPrice, toLine, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
@@ -136,7 +136,7 @@ test('Stock counts send only edited bins with the quantity the counter saw', () 
 	assert.equal(changedCounts([a, b], typed)[0].counted, null);
 });
 
-import { bankPage } from './bank.ts';
+import { bankPage, entryAmount } from './bank.ts';
 
 test('Bank paging reaches older lines within the selected search', () => {
 	assert.deepEqual(Object.fromEntries(bankPage('ops', 'unmatched', ' July ', 41, 25)),
@@ -986,6 +986,9 @@ test('payroll register: auto-mapping and row mapping', () => {
 	assert.equal(row.deductions, '200.00', 'deductions are positive whatever the sign');
 	assert.equal(row.joining_date, '2025-01-15');
 	assert.equal(mapPayroll(['45672'], { joining_date: 0 }, 'DMY').joining_date, '2025-01-15', 'Excel day number');
+	const days = (cell: string) => mapPayroll([cell], { leave_days: 0 }, 'DMY').leave_days;
+	assert.deepEqual([days('1'), days('1.00'), days('٣'), days('0')], [1, 1, 3, 0]);
+	assert.deepEqual([days('0.4'), days('0.5'), days('0.004'), days('-1'), days('two')], Array(5).fill('#VALUE!'), 'half a day is neither none nor one');
 });
 
 /** A zip with stored (uncompressed) entries, enough to exercise the XLSX reader. */
@@ -1238,6 +1241,44 @@ test('point of sale: compounded discounts, shelf prices and the cart as the invo
 	assert.equal(byCode([water, beans], '6291234567890')?.id, 'beans');
 	assert.equal(byCode([water, beans], 'bn-1')?.id, 'beans', 'SKU, any case');
 	assert.equal(byCode([water, beans], 'nope'), undefined);
+});
+
+test('point of sale: the till prices by quantity and day as the server does, and takes what the server takes', () => {
+	const trade = { currency: 'AED', valid_from: '2026-12-01', valid_to: '2026-12-31', prices: [{ min_quantity: '0', price: '95' }, { min_quantity: '10', price: '90' }, { min_quantity: '50', price: '85' }] };
+	const oil: PosItem = { id: 'oil', name: 'Oil', item_type: 'G', unit_code: 'H87', price: '95', catalogue_price: '100', currency: 'AED', tax_category: 'S', on_hand: '3', list: trade };
+	const at = (quantity: string, day = '2026-12-28') => priceOf(oil, quantity, day).price;
+	assert.deepEqual([at('1'), at('9.9999'), at('10'), at('49.9999'), at('50.0')], ['95', '95', '90', '90', '85']);
+	assert.deepEqual([at('10', '2026-11-30'), at('10', '2026-12-01'), at('10', '2026-12-31'), at('10', '2027-01-01')], ['100', '90', '90', '100'], 'on the days of the list only');
+	assert.equal(priceOf({ ...oil, list: { ...trade, prices: trade.prices.slice(1) } }, '9', '2026-12-28').price, '100', 'below the first break: the catalogue');
+	assert.equal(priceOf({ ...oil, list: undefined, catalogue_price: undefined }).price, '95', 'a copy kept before lists came with it');
+	// Ten at 90: 900 and 45 of VAT; nine at 100: 900 and 45 too; eleven at 90: 990 and 49.50.
+	const always = { ...oil, list: { currency: 'AED', prices: [{ min_quantity: '10', price: '90' }] } };
+	const sold = (quantity: string) => cartTotals([{ item: always, quantity, discount: '' }], '').tax_inclusive;
+	assert.deepEqual([sold('9'), sold('10'), sold('11')], ['945.00', '945.00', '1039.50']);
+	assert.deepEqual([shelfPrice(always), shelfPrice(always, AED, '10')], ['105.00', '94.50']);
+	assert.equal(toLine({ item: always, quantity: '10', discount: '' }, '', { code: 'USD', rate: '3.6725' }).unit_price, '24.5065', '90 / 3.6725');
+	assert.deepEqual(['1', '1.2345', '0.0001', '1000000000'].map(quantityOk), [true, true, true, true]);
+	assert.deepEqual(['1.23456', '0', '-1', '', '1,5', '1000000000.1'].map(quantityOk), Array(6).fill(false), 'a receipt for it could never be sent');
+	const held = queuedUnits([{ lines: [{ item_id: 'oil', quantity: '1' }, { item_id: 'tea', quantity: '0.5' }] }, { lines: [{ item_id: 'oil', quantity: '2' }] }]);
+	assert.deepEqual([...held], [['oil', 3], ['tea', 0.5]]);
+	const rate = (date: string) => rateIsFresh({ code: 'EUR', rate: '4', date }, '2026-12-28');
+	assert.deepEqual(['2026-12-28', '2026-12-27', '2026-12-26', '2026-12-29'].map(rate), [true, true, false, false]);
+});
+
+test('point of sale: a tag or cash the server would refuse is refused before the receipt', () => {
+	const item = (id: string, extra: Partial<PosItem> = {}): PosItem => ({ id, name: id, item_type: 'G', unit_code: 'H87', price: '1', currency: 'AED', tax_category: 'S', on_hand: null, ...extra });
+	const items = [item('bag'), item('out', { tourist_refund_excluded: true })];
+	const sell = (id: string, price: string): Line => ({ description: id, item_id: id, item_type: 'G', quantity: '1', unit_code: 'H87', unit_price: price, tax_category: 'S' });
+	const ask = (lines: Line[], more: Partial<Parameters<typeof saleRefused>[1]> = {}, pos: Parameters<typeof saleRefused>[0] = { tourist_refunds: true, cash_limit: '55000' }) =>
+		saleRefused(pos, { lines, items, currency: AED, tag: '', cash: '0.00', named: false, ...more });
+	assert.equal(ask([sell('bag', '249.99')], { tag: 'T1' }), 'below_minimum');
+	assert.equal(ask([sell('bag', '250')], { tag: 'T1' }), null);
+	assert.equal(ask([sell('bag', '200'), sell('out', '500')], { tag: 'T1' }), 'below_minimum', 'items outside the scheme do not count');
+	assert.equal(ask([sell('bag', '68.08')], { tag: 'T1', currency: { code: 'USD', rate: '3.6725' } }), null, '68.08 × 3.6725 = 250.02');
+	assert.equal(ask([sell('bag', '300')], { tag: 'T1' }, { tourist_refunds: false }), 'not_in_scheme');
+	assert.equal(ask([sell('bag', '300')], { tag: 'T1' }, {}), null, 'a server that does not say: it checks');
+	assert.deepEqual([ask([], { cash: '54999.99' }), ask([], { cash: '55000.00' }), ask([], { cash: '55000.00', named: true })], [null, 'cdd_required', null]);
+	assert.equal(ask([], { cash: '55000.00' }, { cash_limit: null }), null);
 });
 
 test('card refund retries replace only definitive failures', async () => {
@@ -1894,7 +1935,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
 });
 
-import { deadlineState, depositLines, progressStep } from './orders.ts';
+import { deadlineState, depositLines, progressError, progressStep } from './orders.ts';
 
 test('Progress certificates leave untouched quantities alone and preview the rounded increment', () => {
 	const terms = line({ quantity: '3', unit_price: '100000', discount_percent: undefined });
@@ -1902,6 +1943,8 @@ test('Progress certificates leave untouched quantities alone and preview the rou
 	assert.equal(progressStep(prior, terms, undefined), null);
 	assert.equal(progressStep(prior, terms, ''), null);
 	assert.equal(progressStep(prior, terms, '66.6667'), null);
+	const why = (typed?: string) => progressError(200 / 3, typed); // two of three billed
+	assert.deepEqual([why(), why(' '), why('66.6667'), why('8O'), why('60')], [null, null, null, 'invalid_decimal', 'out_of_range'], 'a percentage typed is never left out unsaid');
 	assert.deepEqual(progressStep(prior, terms, '٧٥'), { percent: '75', cents: 2500000n });
 	assert.deepEqual(progressStep({ ...prior, ordered: '1', invoiced: '0' }, { ...terms, unit_price: '1000000' }, '33.3333'), { percent: '33.3333', cents: 33330000n });
 	// Two units at 10.005: 10.01, then 10.00 of the 20.01.
@@ -1955,6 +1998,17 @@ test('sales orders: fixed deposits never allocate a negative category after roun
 	assert.equal(sumAmounts(lines.map((l) => l.unit_price)), '1000.01');
 });
 
+test('sales orders: percentages that make up the whole never preview more than the order leaves', () => {
+	const s = (taxable: string) => ({ category: 'S' as const, rate: '5', taxable, tax: '0.00' });
+	const half = (room?: string, parts = [s('100.19')]) => depositLines(parts, { percent: '50' }, room);
+	// 50% of 100.19 is 50.095, so 50.10 + 2.51; the second half finds 50.09, with 2.50 of VAT.
+	assert.deepEqual([half('100.19')[0]!.unit_price, computeTotals(half('100.19')).tax_inclusive], ['50.10', '52.61']);
+	assert.deepEqual([half('50.09')[0]!.unit_price, computeTotals(half('50.09')).tax_inclusive], ['50.09', '52.59']);
+	assert.deepEqual(half('100.00', [s('100.01'), { category: 'Z' as const, rate: '0', taxable: '100.01', tax: '0.00' }]).map((l) => l.unit_price), ['50.01', '49.99'], 'the last category takes what is left');
+	assert.equal(half('30.00')[0]!.unit_price, '50.10', 'more than a rounding over: the server refuses it as asked');
+	assert.equal(half()[0]!.unit_price, '50.10');
+});
+
 test('attendance clock: one tap per state, the running total, typed punches in UAE time', () => {
 	assert.deepEqual(nextActions('out'), { main: 'in' });
 	assert.deepEqual(nextActions('in'), { main: 'out', other: 'break_start' });
@@ -2006,7 +2060,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 });
 
 import { blankPay, payBody } from './people.ts';
-import { fixedDeductions, needsPay, payFirstDay, type Employee } from './payroll.ts';
+import { fixedDeductions, needsPay, payFirstDay, typedDeductions, type Employee } from './payroll.ts';
 
 test('a new employee\'s pay terms and who a pay run would refuse', () => {
 	const pay = { ...blankPay(), basic: '12,500.50', housing: '٣٠٠٠', iban: ' AE07 0331 ' };
@@ -2091,10 +2145,16 @@ test('custom fields: list filters, import columns, display and pruning', () => {
 		key, record: 'customer', label: key, type, options: [], required: false, print: false, list: true, ...extra
 	});
 	const defs = [f('tier', 'choice', { options: ['Gold', 'Silver'], label: 'Tier', label_ar: 'الفئة' }), f('vip', 'yes_no'), f('tags', 'multi_choice', { options: ['VIP', 'Export'] })];
-	assert.equal(passes({ tier: 'Gold', vip: true, tags: ['VIP'] }, { tier: 'Gold', vip: 'yes', tags: 'VIP' }), true);
-	assert.equal(passes({ tier: 'Gold' }, { vip: 'no' }), true, 'unset yes/no is no');
-	assert.equal(passes({ tier: 'Silver' }, { tier: 'Gold' }), false);
-	assert.equal(passes(undefined, { tier: '' }), true);
+	assert.equal(passes({ tier: 'Gold', vip: true, tags: ['VIP'] }, { tier: 'Gold', vip: 'yes', tags: 'VIP' }, defs), true);
+	assert.equal(passes({ tier: 'Gold' }, { vip: 'no' }, defs), true, 'unset yes/no is no');
+	assert.equal(passes({ tier: 'Silver' }, { tier: 'Gold' }, defs), false);
+	assert.equal(passes(undefined, { tier: '' }, defs), true);
+	// A choice may be called yes or no: the type of the field says which it is.
+	const asked = [f('gift', 'choice', { options: ['yes', 'no'] }), f('marks', 'multi_choice', { options: ['yes', 'no'] })];
+	const sales = [{ gift: 'yes', marks: ['no'], total: 100 }, { gift: 'no', marks: ['yes'], total: 200 }];
+	const total = (filter: Record<string, string>) => sales.filter((x) => passes(x, filter, asked)).reduce((s, x) => s + x.total, 0);
+	assert.deepEqual([total({ gift: 'yes' }), total({ gift: 'no' }), total({ marks: 'yes' }), total({ marks: 'no' })], [100, 200, 200, 100]);
+	assert.equal(passes({}, { tier: 'Gold' }, []), true, 'a filter of a field the list does not show filters nothing');
 	assert.deepEqual(customColumns(['Name', 'cf_vip', ' tier ', 'الفئة'], defs, 'customer'), [{ index: 2, key: 'tier', type: 'choice' }, { index: 1, key: 'vip', type: 'yes_no' }]);
 	assert.deepEqual(customColumns(['cf_tier'], defs, 'item'), [], 'other record types');
 	assert.equal(display(defs[1]!, true, (b) => (b ? 'Yes' : 'No')), 'Yes');
@@ -2114,7 +2174,7 @@ test('custom fields: list filters, import columns, display and pruning', () => {
 // Every target: no exception but the reader's own clean errors, no call slower than SLOW ms (a frozen tab),
 // output bounded by the input.
 import { elements, excelDate, SETTLEMENT_PRESETS, unzip, xmlText } from './importers.ts';
-import { safeUrl } from './validators.ts';
+import { lacking, safeUrl, typedRows } from './validators.ts';
 
 type Rng = (n: number) => number;
 const rounds = (n: number) => Math.max(n, Number(process.env.SECURITY_ITERATIONS) || 0);
@@ -2808,6 +2868,41 @@ test('a later catalogue price or manual edit supersedes an earlier quantity brea
 	assert.equal(line.unit_price, '77');
 });
 
+test('a price that could not be read is told at its line until it is read or typed', async () => {
+	const failed = new Set<object>();
+	const requests = priceRequests(failed);
+	const line = { unit_price: '100' }; // the catalogue's: the customer pays 80
+	const lost = () => Promise.reject(new Error('network'));
+	requests.update(line, 'AED', lost());
+	await requests.settle();
+	assert.deepEqual([line.unit_price, failed.has(line)], ['100', true]);
+	requests.update(line, 'AED', Promise.resolve({ price: '80', currency: 'AED' }));
+	assert.equal(failed.has(line), false, 'asked again');
+	await requests.settle();
+	assert.deepEqual([line.unit_price, failed.size], ['80', 0]);
+	requests.update(line, 'AED', lost());
+	requests.update(line, 'AED', Promise.resolve({ price: '75', currency: 'AED' }));
+	await requests.settle();
+	assert.deepEqual([line.unit_price, failed.size], ['75', 0], 'only the last question counts');
+	requests.update(line, 'AED', lost());
+	await requests.settle();
+	requests.cancel(line);
+	assert.equal(failed.size, 0, 'a price typed needs no list');
+});
+
+test('another item brings its own accounting, codes and purchase, or none', () => {
+	const item = (extra: Partial<ItemData>): ItemData => ({ name: 'A', item_type: 'G', unit_code: 'H87', price: '100', currency: 'AED', tax_category: 'S', track_stock: false, archived: false, ...extra });
+	const line: Partial<Line> = {};
+	Object.assign(line, itemLine(item({ sales_account: '4100', dims: { east: '100' }, hs_code: '8471' })));
+	assert.deepEqual([line.account, line.dims, line.hs_code], ['4100', { east: '100' }, '8471']);
+	Object.assign(line, { gtin: '12345678', origin_country: 'CN', purchase_price: '5', margin_sources: ['x'] });
+	Object.assign(line, itemLine(item({ name: 'B', dims: { west: '100' } })));
+	assert.deepEqual([line.name, line.account, line.dims, line.hs_code], ['B', undefined, { west: '100' }, undefined], 'the default income account and its own tag');
+	assert.deepEqual([line.gtin, line.origin_country, line.purchase_price, line.margin_sources], [undefined, undefined, undefined, undefined]);
+	Object.assign(line, itemLine(item({ name: 'C', item_type: 'S', service_code: 'S1' })));
+	assert.deepEqual([line.dims, line.service_code, line.item_type], [undefined, 'S1', 'S']);
+});
+
 test('the Dirham sign replaces AED, left of the amount (B158)', () => {
 	const s = withDirham(1234.5, 'en-AE');
 	assert.ok(s.includes(DIRHAM) && s.includes('1,234.50') && !s.includes('AED'), s);
@@ -3339,4 +3434,46 @@ test('A return asks for the previous app\'s figures of each company that moved i
 	assert.deepEqual(previousBody(form, dec).new, { '9': { amount: '0', vat: '1200.50' } });
 	form.typed!.none = true;
 	assert.deepEqual(previousBody(form, dec).typed, {}, 'confirmed as none after all');
+});
+
+test('A row with something in it is asked for what it lacks, never left out', () => {
+	const rows = [{ origin_end: '', amount: '50000' }, { origin_end: '', amount: ' ' }, { origin_end: '2025-12-31', amount: '10' }];
+	const kept = typedRows(rows, 'origin_end', 'amount');
+	assert.deepEqual(kept, [rows[0], rows[2]], 'only the row left as it was added goes');
+	assert.deepEqual(lacking('opening_losses', kept, 'origin_end', 'amount'), { 'opening_losses.0.origin_end': 'required' });
+	const blank = { kind: 'other' as const, amount: '', note: '' };
+	const typed = [{ ...blank, note: 'Laptop' }, { ...blank, kind: 'damage' as const }, { ...blank, amount: '5' }];
+	assert.deepEqual(typedDeductions([blank, ...typed]), typed);
+	assert.deepEqual(parseSchedule(';1000;20\n;;\n2026-01-31;1000;20').map((r) => r.date), ['', '2026-01-31'], 'an instalment without its date is refused by the server');
+	assert.equal(Number(sumAmounts(['17.6', '46.7', '35.7'])) > 100, false, 'floating point makes it 100.00000000000001');
+	assert.equal(Number(sumAmounts(['17.6', '46.7', '35.71'])) > 100, true);
+	assert.equal(Number(sumAmounts(['100.10', '200.20', '-300.30'])), 0, 'a transfer its credits use up');
+});
+
+test('The direction chosen decides the sign of an entry', () => {
+	assert.deepEqual([entryAmount('100', false), entryAmount('100', true), entryAmount('1,500.50', true)], [{ amount: '100' }, { amount: '-100' }, { amount: '-1500.50' }]);
+	for (const out of [true, false]) assert.deepEqual(entryAmount('-100', out), { error: 'no_sign' });
+	assert.deepEqual([entryAmount(' ', true), entryAmount('0', true), entryAmount('1.005', false), entryAmount('x', false)], [{ error: 'required' }, { error: 'out_of_range' }, { error: 'invalid_decimal' }, { error: 'invalid_decimal' }]);
+});
+
+test('Another supplier on an order leaves nothing of the one before', () => {
+	const known = [{ name: 'Alpha', trn: '100', email: 'a@alpha.ae', country: 'CN', address: 'Pier 1' }, { name: 'Beta', country: 'AE' }];
+	const alpha = namedSupplier(known, '', { name: ' alpha', country: 'AE' });
+	assert.deepEqual([alpha.name, alpha.email, alpha.country], ['Alpha', 'a@alpha.ae', 'CN']);
+	assert.deepEqual(namedSupplier(known, 'Alpha', { ...alpha, name: 'Beta' }), { name: 'Beta', country: 'AE', trn: '', email: '', address: '' });
+	assert.deepEqual(namedSupplier(known, 'Alpha', { ...alpha, name: 'Gamma' }), { name: 'Gamma', country: 'AE', trn: '', email: '', address: '' });
+	const typed = { name: 'Gama', email: 'g@gamma.ae', country: 'AE' };
+	assert.equal(namedSupplier(known, 'Gamma', typed), typed, 'a new supplier spelt again keeps what was typed for it');
+	assert.equal(namedSupplier(known, 'Beta', { name: 'beta', email: 'b@beta.ae', country: 'AE' }).email, 'b@beta.ae', 'the same one keeps an address typed for it');
+});
+
+test('Only hourly work bills its hours', () => {
+	const entry = { id: 'e', billable: true, invoice_id: null, running_since: null } as TimeEntry;
+	const entries = [entry, { ...entry, id: 'billed', invoice_id: 'i' }, { ...entry, id: 'running', running_since: '2026-12-28T08:00:00Z' }, { ...entry, id: 'own', billable: false }];
+	const open = (billing: Parameters<typeof unbilledTime>[0]['billing']) => unbilledTime({ billing, entries }).map((e) => e.id);
+	assert.deepEqual([open('project_rate'), open('member_rate'), open('fixed_fee'), open('non_billable')], [['e'], ['e'], [], []]);
+});
+
+test('A line of a purchase order shows what its total counts', () => {
+	assert.equal(fmtCents(lineNet({ quantity: '1', unit_price: '1.005' })), '1.01', 'half a fils up, as the server');
 });

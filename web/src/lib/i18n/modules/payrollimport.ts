@@ -1,5 +1,7 @@
 // Strings for importing a payroll register from another payroll system. `ar` must cover every key of `en`.
 export const en = {
+	'pim.whole_days': 'Row {line}, {field}: whole days only. Correct the file and choose it again.',
+	'pim.no_number': 'Row {line}, {field}: no number can be read. Correct the file and choose it again.',
 	'pim.open': 'Import from your payroll system',
 	'pim.title': 'Import a payroll register',
 	'pim.intro':
@@ -63,6 +65,8 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'pim.whole_days': 'الصف {line}، {field}: أيام كاملة فقط. صحّح الملف ثم اختره من جديد.',
+	'pim.no_number': 'الصف {line}، {field}: لا يمكن قراءة أي رقم. صحّح الملف ثم اختره من جديد.',
 	'pim.open': 'الاستيراد من نظام الرواتب',
 	'pim.title': 'استيراد كشف رواتب',
 	'pim.intro':

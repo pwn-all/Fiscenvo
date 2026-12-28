@@ -1,5 +1,6 @@
 // Strings for the bank feature. `ar` must cover every key of `en`.
 export const en = {
+	'v.no_sign': 'Enter the amount without a minus: the direction chosen above decides the sign',
 	'bank.title': 'Bank',
 	'bank.sub': 'Import statements and reconcile them with invoices and expenses. Rules and clear matches are applied automatically.',
 	'bank.add_account': 'Add account',
@@ -209,6 +210,7 @@ export const en = {
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
+	'v.no_sign': 'أدخل المبلغ دون علامة سالب: الاتجاه المختار أعلاه هو الذي يحدد الإشارة',
 	'bank.title': 'البنك',
 	'bank.sub': 'استورد كشوف الحساب وطابقها مع الفواتير والمصروفات. تُطبَّق القواعد والمطابقات الواضحة تلقائيًا.',
 	'bank.add_account': 'إضافة حساب',

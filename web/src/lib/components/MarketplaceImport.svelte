@@ -2,11 +2,13 @@
 	// Import one marketplace settlement report: the report, its columns, its row types, then what will be
 	// booked (from the server) and the booking. The file never leaves the device: only the mapped rows do.
 	import { post } from '#lib/api.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
 	import { columnCells, dateOrder, mapSettlement, normDecimal, parseCsv, presetKind, readText, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
 	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
+	import { lacking } from '#lib/validators.ts';
 	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -31,6 +33,7 @@
 	let form = $state(settlementForm());
 	let ordersInvoiced = $state(false);
 	let payouts = $state<SettlementPayout[]>([]);
+	let payoutErrs = $state<Record<string, string>>({});
 	let plan = $state<SettlementPlan | null>(null);
 	let planError = $state('');
 	let busy = $state(false);
@@ -40,16 +43,11 @@
 	const order = $derived(dateOrder(file ? columnCells(file.rows, [...mapping.date, mapping.payout_date]) : []));
 	const read = $derived({ ...mapping, date_format: order.proven ?? mapping.date_format });
 	const mapped = $derived(file ? mapSettlement(file, read, preset) : null);
-	const feeCredit = $derived(Number(sumOf((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
+	const feeCredit = $derived(Number(sumAmounts((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
 	const feeOptions = $derived(overview.settlements.filter((s) => s.status === 'booked' && s.marketplace === marketplace)
 		.flatMap((s) => s.documents.filter((d) => d.kind === 'expense' && !!d.id && Number(d.vat) > 0)
 			.map((d) => ({ value: d.id!, label: [day(d.date), s.supplier_name, s.fee_invoice, s.reference, money(d.total)].filter(Boolean).join(' · ') }))));
-	const net = $derived(mapped ? sumOf(mapped.rows.map((r) => r.amount)) : '0.00');
-
-	function sumOf(values: string[]): string {
-		const cents = values.reduce((a, v) => a + Math.round(Number(v) * 100), 0);
-		return (cents / 100).toFixed(2);
-	}
+	const net = $derived(mapped ? sumAmounts(mapped.rows.map((r) => r.amount)) : '0.00');
 
 	function reset() {
 		step = 1;
@@ -117,6 +115,7 @@
 	function changed() {
 		plan = null;
 		planError = '';
+		payoutErrs = {};
 	}
 
 	// --- Check ---------------------------------------------------------------------------------------
@@ -137,7 +136,7 @@
 			marketplace,
 			reference: mapped?.reference,
 			rows: mapped?.rows ?? [],
-			payouts: payouts.map((p) => ({ ...p, amount: normDecimal(p.amount) ?? p.amount })).filter((p) => p.date && Number(p.amount) !== 0),
+			payouts: payouts.map((p) => ({ ...p, amount: normDecimal(p.amount) ?? p.amount })),
 			fee_invoice: form.feeInvoice.trim() || undefined,
 			fee_expense_id: feeCredit && form.feeExpense ? form.feeExpense : undefined,
 			supplier_name: supplierName.trim() || undefined,
@@ -156,7 +155,18 @@
 			: errorText(e);
 	}
 
+	/** The payouts to send: a row without an amount or a reference goes, any other needs its date and amount. */
+	function payoutsComplete() {
+		payouts = payouts.filter((p) => (p.amount.trim() ? Number(normDecimal(p.amount) ?? p.amount) !== 0 : !!p.reference?.trim()));
+		payoutErrs = lacking('payouts', payouts, 'date', 'amount');
+		if (!Object.keys(payoutErrs).length) return true;
+		plan = null;
+		planError = t('common.fix_errors');
+		return false;
+	}
+
 	async function check() {
+		if (!payoutsComplete()) return;
 		const checking = form;
 		const request = body();
 		const current = () => checking === form && JSON.stringify(request) === JSON.stringify(body());
@@ -321,8 +331,8 @@
 			<ul class="stack tight plain">
 				{#each payouts as p, i (i)}
 					<li class="row amount">
-						<div class="grow"><Field id="mkt-pay-date-{i}" label={t('mkt.payout_date')} type="date" bind:value={p.date} oninput={changed} /></div>
-						<div class="grow"><Field id="mkt-pay-amount-{i}" label={t('mkt.payout_amount')} inputmode="decimal" bind:value={p.amount} oninput={changed} /></div>
+						<div class="grow"><Field id="mkt-pay-date-{i}" label={t('mkt.payout_date')} type="date" bind:value={p.date} oninput={changed} error={payoutErrs[`payouts.${i}.date`]} /></div>
+						<div class="grow"><Field id="mkt-pay-amount-{i}" label={t('mkt.payout_amount')} inputmode="decimal" bind:value={p.amount} oninput={changed} error={payoutErrs[`payouts.${i}.amount`]} /></div>
 						<div class="grow"><Field id="mkt-pay-ref-{i}" label={t('mkt.payout_ref')} bind:value={p.reference} optional maxlength={100} oninput={changed} /></div>
 						<button type="button" class="btn ghost icon" aria-label={t('mkt.remove')} onclick={() => ((payouts = payouts.filter((_, n) => n !== i)), changed())}><Icon name="trash" size={18} /></button>
 					</li>
@@ -364,7 +374,7 @@
 							</li>
 						{/each}
 						{#if plan.payments.length}
-							<li class="list-item"><Icon name="check" size={18} /><span class="grow">{t('mkt.payments_n', { n: plan.payments.length })}</span><span class="num strong">{money(sumOf(plan.payments.map((p) => p.amount)))}</span></li>
+							<li class="list-item"><Icon name="check" size={18} /><span class="grow">{t('mkt.payments_n', { n: plan.payments.length })}</span><span class="num strong">{money(sumAmounts(plan.payments.map((p) => p.amount)))}</span></li>
 						{/if}
 					</ul>
 					<dl class="sums">
@@ -374,7 +384,7 @@
 						<dt>{t('mkt.fee_vat')}</dt><dd class="num">{money(plan.fee_vat)}</dd>
 						{#if Number(plan.other)}<dt>{t('mkt.other')}</dt><dd class="num">{money(plan.other)}</dd>{/if}
 						{#if Number(plan.unbooked)}<dt>{t('mkt.unbooked')}</dt><dd class="num">{money(plan.unbooked)}</dd>{/if}
-						<dt>{t('mkt.payout_total')}</dt><dd class="num">{money(sumOf(plan.payouts.map((p) => p.amount)))}</dd>
+						<dt>{t('mkt.payout_total')}</dt><dd class="num">{money(sumAmounts(plan.payouts.map((p) => p.amount)))}</dd>
 						<dt class="strong">{t('mkt.left')}</dt><dd class="num strong">{money(plan.left)}</dd>
 					</dl>
 					{#if Number(plan.left)}<p class="small muted">{t('mkt.left_hint')}</p>{/if}

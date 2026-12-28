@@ -3,7 +3,8 @@
 	// percent (rent 60/40 between two branches). Renders `.field`s that flow into the caller's grid; nothing without
 	// dimensions.
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
+	import { isDecimal } from '#lib/validators.ts';
 	import { dimensionsOf, namedIn, sharesLabel, withShares, type Dimension, type Dims } from '#lib/dimensions.ts';
 	import Modal from './Modal.svelte';
 
@@ -36,7 +37,9 @@
 
 	let editing = $state<Dimension | null>(null);
 	let shares = $state<Record<string, string>>({});
-	const total = $derived(Math.round(Object.values(shares).reduce((s, x) => s + (Number(decimalInput(x)) || 0), 0) * 100) / 100);
+	const total = $derived(Number(sumAmounts(Object.values(shares))));
+	/** A share typed that is no percentage: saved without it, the split would say something else. */
+	const unread = $derived(Object.values(shares).some((x) => x.trim() && !isDecimal(decimalInput(x), 2)));
 
 	function pick(d: Dimension, v: string) {
 		if (v === 'split') {
@@ -87,8 +90,8 @@
 				</div>
 			{/each}
 			<div class="row between">
-				<span class="badge {total === 100 ? 'ok' : 'warn'}">{t('dim.total', { n: total })}</span>
-				<button class="btn primary" disabled={total !== 100}>{t('common.save')}</button>
+				<span class="badge {total === 100 && !unread ? 'ok' : 'warn'}">{t('dim.total', { n: total })}</span>
+				<button class="btn primary" disabled={total !== 100 || unread}>{t('common.save')}</button>
 			</div>
 		</form>
 	</Modal>

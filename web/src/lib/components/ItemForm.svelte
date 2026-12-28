@@ -149,7 +149,7 @@
 			safety: safety && !/^\d{1,4}$/.test(safety) ? 'out_of_range' : null,
 			reorder_level: dec(d.reorder_level),
 			reorder_quantity: dec(d.reorder_quantity),
-			...Object.fromEntries((d.reorder ?? []).flatMap((r, i) => [[`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
+			...Object.fromEntries((d.item_type !== 'S' && d.track_stock ? (d.reorder ?? []) : []).flatMap((r, i) => [[`reorder.${i}.location_id`, r.location_id ? null : 'required'], [`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
 			hs_code: hs && !/^\d{4,12}$/.test(hs) ? 'invalid' : null,
 			weight: dec(d.weight),
 			...Object.fromEntries(
@@ -193,7 +193,7 @@
 			safety_days: goods && d.track_stock && safety ? Number(safety) : undefined,
 			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
 			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
-			reorder: goods && d.track_stock ? (d.reorder ?? []).filter((r) => r.location_id).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
+			reorder: goods && d.track_stock ? (d.reorder ?? []).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
 			tracking: goods && d.track_stock ? (d.tracking ?? 'none') : 'none',
 			components: goods && !kitExcise ? (d.components ?? []).map((c) => ({ item_id: c.item_id, quantity: c.quantity.trim() })) : [],
 			weight: goods ? (opt(d.weight) ?? null) : null,
