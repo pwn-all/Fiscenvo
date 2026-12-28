@@ -185,7 +185,7 @@ async fn opening_bill(u: &mut User, base: &str, cut: &str) -> Value {
     let result = u
         .post(
             &format!("{base}/opening-items/import"),
-            json!({"cutover":cut,"kind":"bills",
+            json!({"cutover":cut,"kind":"bills","vat":"none",
                 "rows":[{"number":"G-10","date":cut,"due_date":cut,"contact":"Gulf","trn":TRN_GULF,"open":"1000"}]
             }),
         )
@@ -236,7 +236,7 @@ async fn an_imported_credit_cannot_clear_a_bill_on_cutover() {
     let result = u
         .post(
             &format!("{base}/opening-items/import"),
-            json!({"cutover":day,"kind":"bills",
+            json!({"cutover":day,"kind":"bills","vat":"none",
                 "rows":[{"number":"G-CR","date":day,"contact":"Gulf","trn":TRN_GULF,"credit":true,"open":"1000"}]
             }),
         )

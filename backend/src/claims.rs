@@ -868,16 +868,29 @@ async fn approve(
     let mut c = decidable(&st, &ctx, id, true, req.updated_at.as_deref(), &comment).await?;
     let registration = filings::purchase_registration(&st, &ctx).await?;
     let claimant = c.claimant_name.clone().unwrap_or_default();
+    // The company has a receipt from the day it is handed in (Decree-Law Art. 55(1)).
+    let received = v::version(&c.doc.submitted_at)?.map(|t| t.to_offset(time::macros::offset!(+4)).date());
     let mut booked = Vec::new();
     for r in &c.receipts {
         let registered = v::parse_date(&r.data.date).is_some_and(&registration);
         r.data.check_registration(registered)?;
         let mut data = r.data.expense(&c.number, &claimant, registered);
+        // Dated in a closed period, it keeps its date and counts from the day it was handed in; that day closed too, its
+        // input tax is claimed in the next return (Decree-Law Art. 55(2)), from the day of approval.
+        let day = v::parse_date(&data.date);
+        if let Some(on) = received.filter(|on| day.is_some_and(|d| d < *on))
+            && filings::is_locked(&st.db, ctx.id, day).await?
+        {
+            data.received_on = Some(on.to_string());
+            if filings::is_locked(&st.db, ctx.id, received).await? {
+                data.vat_date = Some(crate::invoices::today().to_string());
+            }
+        }
         data.normalize();
         let date = data.validate()?;
         crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
         // Like an expense approval: never into a filed VAT period.
-        filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+        expenses::ensure_days_open(&st, &ctx, &data, None).await?;
         booked.push((r.id, data, date));
     }
     let total: Decimal = c.receipts.iter().map(|r| r.data.total_aed()).sum();

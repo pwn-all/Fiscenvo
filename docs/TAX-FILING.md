@@ -318,7 +318,14 @@ was received (`received_on`); the FAF keeps the supplier's date. Input tax is re
 tax invoice is held and payment is intended, or in the next one (Decree-Law Art. 55(1); Executive Regulation Art.
 54(2); FTA public clarification VATP017): `vat_date` moves the claim to that next return. A later claim raises
 `input_tax_recovered_late`: correct one of the first two returns by voluntary disclosure instead. A tax invoice
-dated in a filed period but received after it is recorded in the open one. A purchase already recorded in the filed
+dated in a filed period but received after it is recorded in the open one. A purchase under the **reverse charge** (services
+or goods from abroad) is different: its output VAT is due on the date of supply (Arts. 25, 48), whenever the invoice
+arrives. When the return of that date is filed the entry is refused (`409 reverse_charge_filed`), and there are two
+steps. First declare the output VAT for the filed return: a [correction](#corrections-of-earlier-returns) in box 3
+(services) or box 7 (goods) when the tax changes by AED 10,000 or less, else a voluntary disclosure. Then record the
+purchase in the open period (`received_on`) as out of scope, so that its VAT is not declared twice, and enter the input
+tax you may recover in box 9's adjustment column of the return for the day the invoice was received: a service of 3,000
+gives 3,000 / 150 in box 3 and 150 in box 9, nothing to pay. A purchase already recorded in the filed
 period without recovery (a bank charge booked from its debit) is not edited (`409 late_tax_invoice`): enter its VAT
 in box 9's adjustment column of the return for the day the invoice was received. Purchases recorded before
 `received_on` existed keep their date, so no filed figure moves. What a bill recovers changes later when it stays
@@ -381,8 +388,9 @@ back when paid, so 1300 always equals what the returns recovered. On the cash ba
 only as it is paid, so these changes book nothing and the reconciliation shows them as entered.
 
 If a filed return omitted the reduction, review that return for correction. The app preserves the filed figures
-and avoids a second recovery when you pay. Open bills brought over from another app at a cut-over stay with the
-previous app's returns.
+and avoids a second recovery when you pay. An open bill brought over from another app at a cut-over changes the same way
+after it, by the input tax entered for it ([MIGRATION.md](MIGRATION.md#the-vat-in-what-is-brought-over)); one whose six
+months ended by the cut-over stays with the previous app's returns.
 
 ### Cash payments
 
@@ -510,6 +518,7 @@ with box 1 as a whole.
 | `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies: they go in no box, the buyer accounts for the VAT (information; the reference is their net). |
 | `domestic_reverse_charge_conditions` | Reverse-charge supplies issued without the buyer's declarations or its verified TRN on the date of supply (issued while the company chose warnings, or before the check existed): they are standard rated, 5% in box 1 ([Domestic reverse charge](#domestic-reverse-charge); error). |
 | `bad_debt_candidates` | Issued invoices with VAT still unpaid more than six months after their supply by the period's end: their VAT can be relieved once written off and the customer told ([Bad debt relief](#bad-debt-relief); information). |
+| `retention_vat_undeclared` | On the return that ends the VAT registration: invoices whose taxed retention, left off them, is still held on the last day, so no return has its VAT. No tax invoice can bill it afterwards: release it with that day as the date of supply ([Retention](SALES-ORDERS.md#retention); warning). |
 | `bad_debt_recovered` | Payments received in the period on invoices written off: the VAT of what they recover is due again, in box 1 (information). |
 | `member_year_unreported` | A VAT group's return: the yearly correction of a member's last tax year before it joined is in no return, because the group's first return was filed without it. Names the amount of each member (`detail`: `[{company, amount}]`) until a correction or a voluntary disclosure of that return names box 9 ([VAT groups](#vat-groups); warning). |
 | `export_evidence_missing` | Exports of goods not shown to have left the UAE by their deadline (90 days, or the FTA's extension) by the period's end or today, whichever is earlier: taxed at 5% as supplies in the UAE (Executive Regulation Art. 30(9)) until the evidence is recorded or a debit note charges the VAT ([Exports](#exports); warning). |

@@ -25,7 +25,8 @@ scope). The wizard suggests a category from the code's name and rate; the user r
 
 Discounts on imported sales documents keep their sign. The lines including mapped VAT must add
 up to the source total and the balance cannot exceed it. Check the source and mapping if the
-preview blocks a mismatch. A document without lines carries the source total as a single line.
+preview blocks a mismatch. A document without lines carries the source total as a single line, split by its VAT as
+below.
 The only prior payment recorded is the difference between the source total and the amount open.
 
 ### How imported documents behave
@@ -51,12 +52,43 @@ a document entered here, so it cannot be used to keep a document out of VAT.
   whole bill in its currency; part payments of imported bills are not supported.
 - **Backups.** A backup marks them with `imported_cutover`; restoring a backup skips them
   (`not_restorable`), since without their opening journal they would be booked twice.
-- **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.
+- **VAT.** They are left out of VAT returns here: their VAT was reported in the old app. What happens to them after the
+  cut-over is yours: see [The VAT in what is brought over](#the-vat-in-what-is-brought-over).
 - **E-invoicing.** They are never submitted (`409 imported`) and show a "Brought over" badge.
 - **Numbering.** Our invoice and credit-note sequences continue after the highest imported number. A
   number that already exists here gets the source as a suffix (`INV-0001-XERO`, then `-2`, `-3`… if that
   is taken too) and the report says so.
 - **Dashboard.** Their revenue is not counted again; what is still due counts in receivables.
+
+### The VAT in what is brought over
+
+A document brought over keeps the VAT in its total, though no return here declares it again, because what happens to it
+later changes the VAT of an open period:
+
+- a **credit note** on an invoice gives its VAT back in box 1 and in the books on the day of the note (Decree-Law
+  8/2017 Arts. 61-63), at most the VAT the invoice holds;
+- a **bad debt** relieves the VAT of what is unpaid (Art. 64(1)), and the rest is the cost;
+- a **bill** still unpaid six months after its due date gives its input tax back (Executive Regulation Art. 54(2)) in
+  the return of that day, and recovers it when it is paid; a supplier's bad-debt notice works as on any bill. Only days
+  after the cut-over count: a bill whose six months ended by then was reduced in the old app, and its recovery on
+  payment is entered by hand in box 9's adjustment column;
+- a payment changes nothing about it.
+
+An invoice is stored as a standard-rated line of the net whose 5% is the VAT, and an out-of-scope line of the rest, which
+add up to the total to the fils. An old app that rounds line by line may state up to 0.05 more VAT than 5% of the net:
+that much stays in the total. A bill keeps the share of the VAT in what was still open; enter only input tax you
+recovered.
+
+Where the VAT comes from: the document's lines and tax in a move; the column or the answer in a spreadsheet (below). A
+move warns when open documents came without lines and without VAT (`document_without_vat`, with `count` and up to 20
+`numbers`).
+
+**Entering it later.** A document that came as one amount without VAT takes it once, on the invoice's page or the
+purchase's (`POST /invoices/:id/opening-vat` or `/expenses/:id/opening-vat` `{ vat }`, accountant, signed-in session),
+until a credit note, a bad debt or a supplier's notice used it (`409 opening_vat`). More than 5% in the amount is
+refused (`422 vat: out_of_range`), and so is a bill whose reduction would fall in a filed or closed period
+(`409 period_locked`). For a bill `vat` is the input tax in what was open at the cut-over. The total, the balance and
+the opening journal stay. Audited `invoice.opening_vat_entered`, `expense.opening_vat_entered`.
 
 ### The checks
 
@@ -81,8 +113,8 @@ Cabinet Decision 74 of 2023, Article 2).
 For an app without a connector here (or a manual ledger), Settings → Import / Export → **Open invoices and bills at the
 cut-over** brings in the customers' invoices and credit notes, or the suppliers' bills and credit notes, still open at
 the cut-over, from the old app's aged receivables or payables export (CSV or XLSX, mapped in the browser: number, date,
-due date, customer or supplier, TRN, currency, exchange rate, total, what is still open, a type column for credit
-notes). Step by step: what and when, the file, the columns, then a check before the import. A CSV is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or
+due date, customer or supplier, TRN, currency, exchange rate, total, the VAT in the total, what is still open, a type
+column for credit notes). Step by step: what and when, the file, the columns, then a check before the import. A CSV is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or
 Western (1252) Excel, whichever gives whole words.
 
 Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Credit Note`, `CN`,
@@ -97,10 +129,16 @@ check again. The confirmation applies to the rows and opening account in the lat
 
 They behave exactly as the documents a move brings over (above): issued with their numbers and `imported_cutover`,
 posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
-the portal show them, and payments after the cut-over clear them (Dr bank, Cr 1100; Dr 2000, Cr bank). An invoice is one
-out-of-scope line of its total with what was settled before as one payment on the cut-over; a bill is its open amount
+the portal show them, and payments after the cut-over clear them (Dr bank, Cr 1100; Dr 2000, Cr bank). An invoice carries
+its total, with what was settled before as one payment on the cut-over; a bill is its open amount
 (as a move brings it), linked to the supplier profile that fits it. New customers are created (matched by TRN, then
 name). Our numbering continues after the imported numbers.
+
+**VAT.** A VAT-registered company says what VAT the totals hold ([The VAT in what is brought
+over](#the-vat-in-what-is-brought-over)): a column with the VAT of each document (`vat`), and for the rows without it one
+answer, *These totals include 5% VAT* or *These totals include no VAT* (`"vat": "included" | "none"`). Without either the check
+answers `422 vat: required`; nothing is guessed. A company not registered for VAT is not asked, and VAT in its file is
+refused (`422 vat: requires_vat_registration`).
 
 Safeguards, because such a document never reaches a VAT return:
 
@@ -124,8 +162,8 @@ Safeguards, because such a document never reaches a VAT return:
 - Audited (`opening_items.imported`: kind, cut-over and counts).
 
 `POST /api/companies/:cid/opening-items/preview` and `/opening-items/import` take
-`{ cutover, kind: "invoices" | "bills", rows: [{ number, date, due_date?, contact, trn?, currency?, rate?, total?, open,
-credit? }] }` (at most 2,000 rows) and answer `{ cutover, kind, new, customers_new, already, amount, checks: { account,
+`{ cutover, kind: "invoices" | "bills", vat?: "included" | "none", rows: [{ number, date, due_date?, contact, trn?,
+currency?, rate?, total?, vat?, open, credit? }] }` (at most 2,000 rows) and answer `{ cutover, kind, new, customers_new, already, amount, checks: { account,
 journal, documents, difference, matches } }`.
 
 ## Choosing the cut-over date

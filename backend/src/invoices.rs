@@ -977,6 +977,10 @@ pub struct InvoiceDoc {
     /// The Central Bank publication its exchange rate is (docs/FX-RATES.md); `None`: typed by hand or AED.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx_source: Option<crate::fx::Source>,
+    /// A draft made from a quote, an order, retention or a schedule on a day without a Central Bank rate: it has the
+    /// rate typed there, or none, and a person checks it. Never issued by itself; saving or issuing it clears this.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rate_unchecked: bool,
     /// Sold at a till without the network (docs/POS.md): batches and serials it named that are no longer in
     /// stock are left unassigned on issue instead of refusing a sale that already happened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2815,7 +2819,25 @@ pub async fn line_accounts(
 /// `insert_draft` inside the caller's transaction, returning the new id (a recurring run commits its
 /// claim and the draft together). The caller writes the audit entry.
 pub async fn insert_draft_in(ctx: &CompanyCtx, db: &mut sqlx::PgConnection, input: InvoiceInput) -> AppResult<Uuid> {
-    insert_with_source(ctx, db, input, None).await
+    insert_with_source(ctx, db, input, (None, false)).await
+}
+
+/// The rate of a document made from another one: the Central Bank's for its own day (`InvoiceInput::reset_rate`). Without
+/// one the rate typed there stays, to be checked (`true`, `InvoiceDoc::rate_unchecked`).
+pub(crate) async fn generated_rate(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    input: &mut InvoiceInput,
+    rated_on: Option<&str>,
+) -> AppResult<(Option<crate::fx::Source>, bool)> {
+    let typed = input.exchange_rate;
+    input.reset_rate(rated_on);
+    let source = vat_rate(st, ctx, input).await?;
+    let unchecked = input.currency != "AED" && input.exchange_rate.is_none();
+    if unchecked {
+        input.exchange_rate = typed;
+    }
+    Ok((source, unchecked))
 }
 
 /// A new supply generated from a quote, order, retention or schedule (VAT Law Art. 69).
@@ -2826,20 +2848,27 @@ pub(crate) async fn insert_generated(
     mut input: InvoiceInput,
     rated_on: Option<&str>,
 ) -> AppResult<Uuid> {
-    input.reset_rate(rated_on);
-    let source = vat_rate(st, ctx, &mut input).await?;
-    insert_with_source(ctx, db, input, source).await
+    let rate = generated_rate(st, ctx, &mut input, rated_on).await?;
+    insert_with_source(ctx, db, input, rate).await
 }
 
 async fn insert_with_source(
     ctx: &CompanyCtx,
     db: &mut sqlx::PgConnection,
     mut input: InvoiceInput,
-    fx_source: Option<crate::fx::Source>,
+    (fx_source, rate_unchecked): (Option<crate::fx::Source>, bool),
 ) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
+    // A draft without any rate asks for it: everything else is checked.
+    let missing = rate_unchecked && input.exchange_rate.is_none();
+    if missing {
+        input.exchange_rate = Some(Decimal::ONE);
+    }
     validate(&input)?;
+    if missing {
+        input.exchange_rate = None;
+    }
     need_purchases(ctx, &input.kind, true)?;
     need_assets(ctx, &input)?;
     // On the caller's connection: asking the pool for a second one while holding the run's row lock can
@@ -2855,7 +2884,8 @@ async fn insert_with_source(
         return Err(AppError::field("customer_id", code));
     }
     let id = Uuid::now_v7();
-    let doc = InvoiceDoc { input, created_by: Some(ctx.auth.user_id), fx_source, ..Default::default() };
+    let created_by = Some(ctx.auth.user_id);
+    let doc = InvoiceDoc { input, created_by, fx_source, rate_unchecked, ..Default::default() };
     sqlx::query("INSERT INTO invoices (id, company_id, kind, status, data) VALUES ($1, $2, $3, 'draft', $4)")
         .bind(id)
         .bind(ctx.id)
@@ -3032,6 +3062,7 @@ pub async fn update(
     line_accounts(&st, &ctx, &mut input, &customer, true).await?;
     s.doc.input = input;
     s.doc.fx_source = fx_source;
+    s.doc.rate_unchecked = false;
     // Saved against the version the editor read: another member's save since is not overwritten (409).
     s.updated_at = version.unwrap_or(s.updated_at);
     save(&st, &ctx, &mut s).await?;
@@ -3117,6 +3148,9 @@ pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, r
 /// is of the work before retention (or of what the original took it of), and the result is checked as on entry.
 async fn reprice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, issuing: bool) -> AppResult<Option<Stored>> {
     s.doc.credited_vat = None;
+    if s.doc.input.currency != "AED" && s.doc.input.exchange_rate.is_none() {
+        return Err(AppError::field("exchange_rate", "required")); // a draft made on a day without a rate
+    }
     s.doc.input.discount_before_retention();
     if s.doc.input.credit() {
         credits::resolve_number(st, ctx, &mut s.doc.input).await?;
@@ -3225,6 +3259,7 @@ pub(crate) async fn issue_loaded(
     if s.doc.input.flag(pint_ae::FLAG_SUMMARY) || s.doc.input.debit_note.is_some() {
         validate(&s.doc.input)?; // also drafts saved before the date checks
     }
+    s.doc.rate_unchecked = false;
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;
     let mut customer = customers::of_document(
@@ -3950,8 +3985,9 @@ pub(crate) fn vat_outside_registration(s: &Stored, registered: impl Fn(Date) -> 
         && !vat().is_zero()
 }
 
-/// `to_json` with what the end of the VAT registration changes for it: the notice of `vat_outside_registration`, and
-/// that a write-off today relieves no VAT (`WriteOff::no_relief`).
+/// `to_json` with what the end of the VAT registration changes for it: the notice of `vat_outside_registration`, that
+/// retention is billed without the VAT due on it (`retention::release`), and that a write-off today relieves no VAT
+/// (`WriteOff::no_relief`).
 pub(crate) async fn issued_json(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3959,6 +3995,13 @@ pub(crate) async fn issued_json(
     customer: Option<&Customer>,
 ) -> AppResult<Value> {
     let mut out = s.to_json(customer);
+    let release = s.doc.input.lines.iter().any(|l| l.retention_of.is_some() && l.tax_category == "O");
+    if release
+        && let Some(on) = crate::filings::tax_date(s)
+        && !crate::filings::purchase_registration(st, ctx).await?(on)
+    {
+        out["retention_outside_registration"] = json!(true);
+    }
     if s.issued() {
         let registered = crate::filings::purchase_registration(st, ctx).await?;
         if vat_outside_registration(s, &registered) {

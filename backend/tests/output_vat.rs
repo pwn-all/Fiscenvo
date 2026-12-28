@@ -1895,3 +1895,165 @@ async fn an_adjustment_percentage_beyond_the_limit_is_refused() {
         "{err}"
     );
 }
+
+/// Open documents brought in from a spreadsheet carry the VAT in their totals (docs/MIGRATION.md): of six invoices of
+/// 1,050, one comes back (a credit note of 1,000 + 50), one is written off (50 relieved, a cost of 1,000), one is paid
+/// (nothing changes), one held 20 of VAT only, and two were said to hold none: the first gets its 50 afterwards, the
+/// second no more once a credit note used it. Nothing of them is in a return but what happens here.
+#[tokio::test]
+async fn opening_invoices_keep_the_vat_in_their_totals() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    customer(&mut b, &base, json!({})).await; // the rows find it by its TRN
+    let cut = "2026-06-30";
+    let journal = json!({ "date": cut, "memo": "Opening balances",
+        "lines": [{ "account": "1100", "debit": "6300" }, { "account": "3000", "credit": "6300" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let row = |n: u32, vat: Option<&str>| {
+        json!({ "number": format!("OLD-{n}"), "date": "2026-02-10", "due_date": "2026-03-10", "contact": "Oasis Retail LLC",
+                "trn": "100765432100003", "total": "1050", "open": "1050", "vat": vat })
+    };
+    let rows =
+        json!([row(1, None), row(2, None), row(3, Some("20")), row(4, None), row(5, Some("0")), row(6, Some("0"))]);
+    let import = |vat: Value| json!({ "cutover": cut, "kind": "invoices", "vat": vat, "rows": rows });
+    let path = format!("{base}/opening-items/import");
+    let res = b.call("POST", &path, Some(import(Value::Null))).await;
+    assert_eq!(
+        (res.0, field(&res, "vat").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{}",
+        res.1
+    );
+    let done = b.ok("POST", &path, Some(import(json!("included")))).await;
+    assert_eq!((done["new"].as_u64(), done["checks"]["matches"].as_bool()), (Some(6), Some(true)), "{done}");
+    let list = b.ok("GET", &format!("{base}/invoices"), None).await;
+    let inv = |n: u32| {
+        let number = format!("OLD-{n}");
+        id(list.as_array().unwrap().iter().find(|i| i["number"] == number.as_str()).unwrap())
+    };
+    let first = b.ok("GET", &format!("{base}/invoices/{}", inv(1)), None).await;
+    assert_eq!(
+        (
+            first["totals"]["tax_exclusive"].as_str(),
+            first["totals"]["tax_total"].as_str(),
+            first["totals"]["due"].as_str()
+        ),
+        (Some("1000.00"), Some("50.00"), Some("1050.00"))
+    );
+    let mixed = b.ok("GET", &format!("{base}/invoices/{}", inv(3)), None).await;
+    let prices: Vec<_> = mixed["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["unit_price"].clone(), l["tax_category"].clone()))
+        .collect();
+    assert_eq!(prices, [(json!("400.00"), json!("S")), (json!("630.00"), json!("O"))], "20 is 5% of 400: {mixed}");
+    let q3 = async |b: &mut Browser| b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&q3(&mut b).await, "1b"), ("0.00".into(), "0.00".into(), "0.00".into()), "in no return");
+
+    let credit = async |b: &mut Browser, of: &str| {
+        let mut cn = b.ok("POST", &format!("{base}/invoices/{of}/credit-note"), None).await;
+        cn["issue_date"] = json!("2026-07-10");
+        let path = format!("{base}/invoices/{}", id(&cn));
+        b.ok("PUT", &path, Some(cn)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await
+    };
+    let note = credit(&mut b, &inv(1)).await;
+    assert_eq!(
+        (note["totals"]["tax_exclusive"].as_str(), note["totals"]["tax_total"].as_str()),
+        (Some("1000.00"), Some("50.00"))
+    );
+    let off = json!({ "date": "2026-09-15", "notified_on": "2026-09-01" });
+    let off = b.ok("POST", &format!("{base}/invoices/{}/write-offs", inv(2)), Some(off)).await;
+    assert_eq!(
+        (off["bad_debts"][0]["aed"].as_str(), off["bad_debts"][0]["vat"].as_str()),
+        (Some("1050.00"), Some("50.00"))
+    );
+    let pay = json!({ "date": "2026-07-05", "amount": "1050", "method": "30" });
+    b.ok("POST", &format!("{base}/invoices/{}/payments", inv(4)), Some(pay)).await;
+
+    // Said to hold none: entered once, more than 5% refused, and no more once a credit note used it.
+    let vat = |n: u32| format!("{base}/invoices/{}/opening-vat", inv(n));
+    let res = b.call("POST", &vat(5), Some(json!({ "vat": "60" }))).await;
+    assert_eq!(field(&res, "vat").as_deref(), Some("out_of_range"), "{}", res.1);
+    let given = b.ok("POST", &vat(5), Some(json!({ "vat": "50" }))).await;
+    assert_eq!(
+        (given["totals"]["tax_total"].as_str(), given["totals"]["due"].as_str()),
+        (Some("50.00"), Some("1050.00"))
+    );
+    let res = b.call("POST", &vat(5), Some(json!({ "vat": "40" }))).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("opening_vat")));
+    credit(&mut b, &inv(6)).await;
+    let res = b.call("POST", &vat(6), Some(json!({ "vat": "50" }))).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("opening_vat")));
+
+    let ret = q3(&mut b).await;
+    assert_eq!(vat_box(&ret, "1b"), ("-1000.00".into(), "-50.00".into(), "-50.00".into()), "{}", ret["vat"]);
+    assert_eq!(ret["vat_accounts"]["ok"], true, "{}", ret["vat_accounts"]);
+    // 6,300 less the two notes, the bad debt and the payment of 1,050 each.
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-09-30"), None).await;
+    let bal = |code: &str| {
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap();
+        let n = |k: &str| row[k].as_str().unwrap().parse::<f64>().unwrap();
+        n("debit") - n("credit")
+    };
+    assert_eq!((bal("1100"), bal("2100"), bal("4000"), bal("6950")), (2100.0, 100.0, 2050.0, 1000.0));
+}
+
+/// An open bill brought over gives its input tax back once unpaid for six months (Executive Regulation Art. 54(2)):
+/// 2,100 with 100 of VAT, 1,050 of it still open and due on 31 January, is 50 on 1 August, recovered when paid in
+/// October. One whose six months ended by the cut-over stays the old app's; one said to hold none gets its 50 later.
+#[tokio::test]
+async fn opening_bills_give_their_input_tax_back_when_unpaid() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let cut = "2026-06-30";
+    let journal = json!({ "date": cut, "memo": "Opening balances",
+        "lines": [{ "account": "3000", "debit": "3150" }, { "account": "2000", "credit": "3150" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let row = |number: &str, date: &str, due: &str, total: &str, vat: Option<&str>| {
+        json!({ "number": number, "date": date, "due_date": due, "contact": "Gulf Supplies", "trn": "100999888700003",
+                "total": total, "open": "1050", "vat": vat })
+    };
+    let rows = json!([
+        row("B-1", "2026-01-10", "2026-01-31", "2100", None),
+        row("B-2", "2025-11-20", "2025-12-20", "1050", None),
+        row("B-3", "2026-01-12", "2026-02-10", "1050", Some("0"))
+    ]);
+    let body = json!({ "cutover": cut, "kind": "bills", "vat": "included", "rows": rows });
+    b.ok("POST", &format!("{base}/opening-items/import"), Some(body)).await;
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let bill = |n: &str| list.as_array().unwrap().iter().find(|e| e["document_number"] == n).unwrap().clone();
+    let one = bill("B-1");
+    assert_eq!(
+        (one["net_amount"].as_str(), one["vat_amount"].as_str(), one["open_balance"].as_str()),
+        (Some("1000.00"), Some("50.00"), Some("1050.00")),
+        "half of the total is open, half of its VAT: {one}"
+    );
+    let nine = async |b: &mut Browser, start: &str| {
+        let ret = b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+        assert_eq!(ret["vat_accounts"]["ok"], true, "{}", ret["vat_accounts"]);
+        vat_box(&ret, "9")
+    };
+    let row = |adjustment: &str| ("0.00".to_string(), "0.00".to_string(), adjustment.to_string());
+    assert_eq!(nine(&mut b, "2026-07-01").await, row("-50.00"));
+    let path = format!("{base}/expenses/{}/opening-vat", id(&bill("B-3")));
+    let given = b.ok("POST", &path, Some(json!({ "vat": "50" }))).await;
+    assert_eq!(
+        (given["net_amount"].as_str(), given["open_balance"].as_str()),
+        (Some("1000.00"), Some("1050.00")),
+        "{given}"
+    );
+    let res = b.call("POST", &path, Some(json!({ "vat": "50" }))).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("opening_vat")));
+    assert_eq!(nine(&mut b, "2026-07-01").await, row("-100.00"), "B-3 since 11 August");
+    let pay = json!({ "date": "2026-10-05", "amount": "1050", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{}/payments", id(&one)), Some(pay)).await;
+    assert_eq!(nine(&mut b, "2026-10-01").await, row("50.00"));
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    let of = |code: &str, side: &str| {
+        tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap()[side].clone()
+    };
+    assert_eq!(
+        (of("1310", "debit"), of("1300", "credit"), of("2000", "credit")),
+        (json!("50.00"), json!("50.00"), json!("2100.00"))
+    );
+}

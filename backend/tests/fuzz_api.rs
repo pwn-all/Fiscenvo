@@ -350,7 +350,7 @@ async fn fuzz_api_imports() {
         (
             "opening items",
             format!("{base}/opening-items/preview"),
-            json!({ "cutover": "2026-06-30", "kind": "invoices", "rows": open_rows }),
+            json!({ "cutover": "2026-06-30", "kind": "invoices", "vat": "included", "rows": open_rows }),
         ),
         (
             "sanctions list",

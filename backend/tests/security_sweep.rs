@@ -955,7 +955,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     // Open items at that opening (docs/MIGRATION.md): previewed only, so the seeded books stay as they are.
     post!(
         "opening-items/preview",
-        json!({ "cutover": "2026-10-01", "kind": "invoices",
+        json!({ "cutover": "2026-10-01", "kind": "invoices", "vat": "included",
                 "rows": [{ "number": format!("{m}-OPEN-1"), "date": "2026-09-01", "due_date": "2026-10-01",
                            "contact": format!("{m} Oasis"), "trn": "100765432100003", "open": "100" }] })
     );

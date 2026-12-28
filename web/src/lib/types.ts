@@ -588,6 +588,8 @@ export type Invoice = InvoiceInput & {
 	printed?: { name: string; name_ar?: string; value: string }[];
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
 	fx_source?: { provider: string; date: string };
+	/** Made on a day without a Central Bank rate: it has the rate typed on its source, or none; a person checks it. */
+	rate_unchecked?: boolean;
 	id: string;
 	status: 'draft' | 'issued';
 	payment_status: 'unpaid' | 'partial' | 'paid' | 'written_off';
@@ -642,6 +644,8 @@ export type Invoice = InvoiceInput & {
 	relief_ended?: boolean;
 	/** Its VAT is in no VAT return: dated outside the VAT registration. */
 	vat_outside_registration?: boolean;
+	/** Bills retention outside the VAT registration: without the VAT due on it. */
+	retention_outside_registration?: boolean;
 	bad_debts?: { id: string; date: string; written_off: boolean; aed: string; vat: string }[];
 	/** A goods export: its evidence, and the day it must have left by. */
 	export_evidence?: ExportEvidence | null;
@@ -952,6 +956,8 @@ export type Expense = ExpenseInput & {
 	tax_point?: string;
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
 	fx_source?: { provider: string; date: string };
+	/** Made on a day without a Central Bank rate: it has the rate typed on its source, or none; a person checks it. */
+	rate_unchecked?: boolean;
 	id: string;
 	created_at: string;
 	updated_at: string;

@@ -932,7 +932,7 @@ async fn payment_clears_the_actual_opening_receivable() {
         {"account":"1100","debit":"3.67","credit":"0"},{"account":"2000","credit":"3.67","debit":"0"}]}),
         )
         .await;
-    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","vat":"none","rows":[
         {"number":"OLD-1","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf","currency":"USD","rate":"3.6725","total":"2","open":"1"}]})).await;
     let inv = id(&co.owner.get(&co.p("invoices")).await[0]);
     co.owner
@@ -940,7 +940,7 @@ async fn payment_clears_the_actual_opening_receivable() {
         .await;
     let t = tb(&mut co.owner, &co.base, "2026-01-31").await;
     assert_eq!((t.get("1100"), t.get("1010")), (Decimal::ZERO, dec("3.67")));
-    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"bills","rows":[
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"bills","vat":"none","rows":[
         {"number":"OLD-2","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf Supplies","currency":"USD","rate":"3.6725","total":"2","open":"1"}]})).await;
     let bill = id(&co.owner.get(&co.p("expenses")).await[0]);
     co.owner

@@ -1628,7 +1628,7 @@ async fn opening_items_at_cutover() {
         { "number": "OLD-2", "date": day(-60), "due_date": day(-30), "contact": "Sahara Trading", "trn": "100765432100003", "total": "800", "open": "500" },
         { "number": "OLD-3", "date": day(-45), "due_date": day(-15), "contact": "Nile Imports", "currency": "USD", "rate": "3.6725", "open": "100" }
     ]);
-    let body = |kind: &str, rows: &Value, cutover: &str| json!({ "cutover": cutover, "kind": kind, "rows": rows });
+    let body = |kind: &str, rows: &Value, cutover: &str| json!({ "cutover": cutover, "kind": kind, "vat": "none", "rows": rows });
     let (status, err) =
         ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("invoices", &rows, &cut))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_opening_journal")));

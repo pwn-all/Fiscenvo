@@ -8,10 +8,14 @@
 //! API token); one cut-over per company (the first move or import fixes it) with an opening journal on that day;
 //! every document dated on or before it; refused once a document of the company's own is dated on or before it, a VAT
 //! return it filed starts on or before it, or the books are closed over it. Every import is audited.
+//!
+//! The VAT a document's total holds is kept on it (`taxed`): a credit note on the invoice gives it back and a bad debt
+//! relieves it here (Decree-Law Arts. 61-64), and a bill unpaid for six months gives its input tax back (Executive
+//! Regulation Art. 54(2)).
 
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::{Json, Router, routing::post};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -23,7 +27,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, seal_doc};
 use crate::customers::{Customer, CustomerData};
 use crate::error::{AppError, AppResult};
-use crate::expenses::ExpenseData;
+use crate::expenses::{ExpenseData, StoredExpense};
 use crate::invoices::{InvoiceDoc, InvoiceInput, Line, Payment};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, expenses, filings, invoices, io, ledger, rfc3339, suppliers};
@@ -50,6 +54,8 @@ pub struct Row {
     pub total: Option<Decimal>,
     /// What was still open at the cut-over.
     pub open: Decimal,
+    /// The VAT in `total` (a bill's: the input tax recovered on it); without it `ImportIn::vat` answers.
+    pub vat: Option<Decimal>,
     /// A credit note (a customer's) or a supplier credit note.
     pub credit: bool,
 }
@@ -60,6 +66,8 @@ pub struct ImportIn {
     pub cutover: String,
     /// "invoices" or "bills".
     pub kind: String,
+    /// The rows without `vat`: "included" (5% VAT in their totals) or "none". A VAT-registered company must say.
+    pub vat: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -75,6 +83,7 @@ pub struct Clean {
     pub rate: Decimal,
     pub total: Decimal,
     pub open: Decimal,
+    pub vat: Decimal,
     pub credit: bool,
 }
 
@@ -90,11 +99,70 @@ fn money_ok(d: Decimal) -> bool {
     d.normalize().scale() <= 2 && d > Decimal::ZERO && d <= Decimal::from(1_000_000_000_000u64)
 }
 
+/// `total` as a standard-rated net whose 5% is `vat`, and the rest that bears none; they add up to it to the fils.
+/// `None`: more VAT than 5% of any part of it. An app that rounds VAT line by line can state a few fils more than 5% of
+/// the net: those stay in the total, not in the VAT.
+pub(crate) fn taxed(total: Decimal, vat: Decimal) -> Option<(Decimal, Decimal)> {
+    if vat.is_zero() {
+        return Some((Decimal::ZERO, total));
+    }
+    if vat < Decimal::ZERO || vat >= total {
+        return None;
+    }
+    // The nets whose 5% rounds to `v` run from 20 v - 0.10 to 20 v + 0.09.
+    (0..=5).map(|fils| vat - Decimal::new(fils, 2)).filter(|v| *v > Decimal::ZERO).find_map(|v| {
+        let (twenty, left) = (v.saturating_mul(Decimal::from(20)), total - v);
+        // Beyond what rounding explains, the rest is something else sold with it.
+        let net = if left - twenty > Decimal::ONE { twenty } else { left.min(twenty + Decimal::new(9, 2)) };
+        (net > Decimal::ZERO && net >= twenty - Decimal::new(10, 2)).then(|| (net, left - net))
+    })
+}
+
+/// The lines of an invoice or credit note known by its `total` and the `vat` in it only (`taxed`).
+pub(crate) fn lines(description: &str, total: Decimal, vat: Decimal) -> Option<Vec<Line>> {
+    let (net, rest) = taxed(total, vat)?;
+    let line = |unit_price: Decimal, category: &str| Line {
+        description: description.into(),
+        item_type: "S".into(),
+        quantity: Decimal::ONE,
+        unit_code: "C62".into(),
+        unit_price,
+        tax_category: category.into(),
+        ..Default::default()
+    };
+    Some([(net, "S"), (rest, "O")].into_iter().filter(|x| !x.0.is_zero()).map(|x| line(x.0, x.1)).collect())
+}
+
+/// Keeps the input tax recovered on an open bill of `open` in all (`false`: more than 5% of it).
+pub(crate) fn bill_vat(d: &mut ExpenseData, open: Decimal, vat: Decimal) -> bool {
+    if vat.is_zero() {
+        return true;
+    }
+    if taxed(open, vat).is_none() {
+        return false;
+    }
+    (d.net_amount, d.vat_amount, d.treatment) = (open - vat, vat, "standard".into());
+    d.document_fx = true; // converted as one amount: what the opening journal holds
+    true
+}
+
+/// Registered for VAT, now or until a last day: its documents may hold VAT.
+pub(crate) async fn registered(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    let ended = filings::settings(&st.db, ctx.id).await?.is_some_and(|s| s.vat_final.is_some());
+    Ok(ended || ctx.profile(&st.db).await?.vat_registered)
+}
+
 /// Checks the rows of one import (field errors `rows.{i}.{field}`); pure, so a spreadsheet can never put a malformed
 /// document in the books.
-pub fn clean(cutover: Date, kind: &str, rows: &[Row], e: &mut Errors) -> Vec<Clean> {
+pub fn clean(cutover: Date, kind: &str, vat: Option<&str>, rows: &[Row], e: &mut Errors) -> Vec<Clean> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    match vat {
+        Some("included" | "none") => {}
+        Some(_) => e.add("vat", "invalid"),
+        None if rows.iter().any(|r| r.vat.is_none()) => e.add("vat", "required"),
+        None => {}
+    }
     for (i, r) in rows.iter().enumerate() {
         let f = |name: &str| format!("rows.{i}.{name}");
         let before = e.0.len();
@@ -131,6 +199,14 @@ pub fn clean(cutover: Date, kind: &str, rows: &[Row], e: &mut Errors) -> Vec<Cle
         if !money_ok(total) || total < r.open {
             e.add(f("total"), "out_of_range");
         }
+        let vat = match (r.vat, vat) {
+            (Some(given), _) => given,
+            (None, Some("included")) if e.0.len() == before => round2(total * Decimal::from(5) / Decimal::from(105)),
+            _ => Decimal::ZERO,
+        };
+        if vat < Decimal::ZERO || vat.normalize().scale() > 2 || (e.0.len() == before && taxed(total, vat).is_none()) {
+            e.add(f("vat"), "out_of_range");
+        }
         // Sales use our own numbering. Check bills after resolving each supplier below.
         if kind != "bills" && !number.is_empty() && !seen.insert(number.clone()) {
             e.add(f("number"), "duplicate");
@@ -146,6 +222,7 @@ pub fn clean(cutover: Date, kind: &str, rows: &[Row], e: &mut Errors) -> Vec<Cle
                 rate: rate.expect("checked"),
                 total,
                 open: r.open,
+                vat: round2(vat),
                 credit: r.credit,
             });
         }
@@ -270,7 +347,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     if req.rows.is_empty() || req.rows.len() > MAX_ROWS {
         e.add("rows", if req.rows.is_empty() { "required" } else { "too_long" });
     }
-    let rows = cutover.map(|c| clean(c, &req.kind, &req.rows, &mut e)).unwrap_or_default();
+    // A company never registered has no VAT in its documents: nothing to ask.
+    let registered = registered(st, ctx).await?;
+    if !registered && (req.vat.as_deref() == Some("included") || req.rows.iter().any(|r| r.vat > Some(Decimal::ZERO))) {
+        e.add("vat", "requires_vat_registration");
+    }
+    let answer = if registered { req.vat.as_deref() } else { Some("none") };
+    let rows = cutover.map(|c| clean(c, &req.kind, answer, &req.rows, &mut e)).unwrap_or_default();
     e.finish()?;
     let cutover = cutover.expect("checked");
     refused(st, ctx, cutover).await?;
@@ -318,6 +401,11 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                 notes: Some(format!("Total {} {}; open at the cut-over {}", r.total, r.currency, r.open)),
                 ..Default::default()
             };
+            // The share of the VAT in what is open.
+            if !bill_vat(&mut d, r.open, round2(r.vat * r.open / r.total)) {
+                problems.add(format!("rows.{i}.vat"), "out_of_range");
+                continue;
+            }
             d.normalize();
             suppliers::link_to(&profiles, &mut d)?;
             match documents.find(&d) {
@@ -377,6 +465,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                 continue;
             }
             let kind = if r.credit { "credit_note" } else { "invoice" };
+            let description =
+                format!("Opening balance: {} {}", if r.credit { "credit note" } else { "invoice" }, r.number);
             let mut doc = InvoiceDoc {
                 input: InvoiceInput {
                     kind: kind.into(),
@@ -386,19 +476,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                     currency: r.currency.clone(),
                     exchange_rate: (r.currency != "AED").then_some(r.rate),
                     notes: Some(format!("Open at the cut-over {cutover}")),
-                    lines: vec![Line {
-                        description: format!(
-                            "Opening balance: {} {}",
-                            if r.credit { "credit note" } else { "invoice" },
-                            r.number
-                        ),
-                        item_type: "S".into(),
-                        quantity: Decimal::ONE,
-                        unit_code: "C62".into(),
-                        unit_price: r.total,
-                        tax_category: "O".into(),
-                        ..Default::default()
-                    }],
+                    lines: lines(&description, r.total, r.vat).expect("checked"),
                     ..Default::default()
                 },
                 uuid: Some(Uuid::now_v7()),
@@ -449,6 +527,9 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     // one (and is then refused itself, or finds these documents already here), so nothing is checked on stale books.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     let p = plan(&st, &ctx, &req).await?;
+    // The six months of a bill unpaid since then may have ended in a return filed after the cut-over.
+    let taken_back = p.expenses.iter().flat_map(|(_, _, d)| expenses::vat_change_dates(d, p.cutover));
+    filings::ensure_unlocked_all(&st.db, ctx.id, taken_back.collect::<Vec<_>>()).await?;
     let profile = ctx.profile(&st.db).await?;
     io::insert_customers(&st, &ctx, &p.customers, &mut tx).await?;
     for (id, kind, number, doc) in &p.invoices {
@@ -500,8 +581,116 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     Ok(Json(p.report))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VatIn {
+    vat: Option<Decimal>,
+}
+
+/// The VAT to enter: some, in fils.
+fn entered(ctx: &CompanyCtx, req: &VatIn) -> AppResult<Decimal> {
+    ctx.require(Role::Accountant)?;
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    let vat = req.vat.ok_or_else(|| AppError::field("vat", "required"))?;
+    let mut e = Errors::default();
+    e.decimal("vat", vat, Decimal::new(1, 2), Decimal::from(1_000_000_000), 2);
+    e.finish()?;
+    Ok(round2(vat))
+}
+
+fn vat_settled() -> AppError {
+    AppError::conflict(
+        "opening_vat",
+        "The VAT is entered once, on a document brought over as one amount without VAT, before a credit note, a bad \
+         debt or a supplier's notice uses it",
+    )
+}
+
+/// The VAT in the total of an invoice brought over as one amount without VAT, entered once and before a credit note or
+/// a bad debt used it. The total, what is owed and the books stay.
+async fn invoice_vat(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<VatIn>,
+) -> AppResult<Json<Value>> {
+    let vat = entered(&ctx, &req)?;
+    if !registered(&st, &ctx).await? {
+        return Err(AppError::field("vat", "requires_vat_registration"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    // A credit note takes this row lock before it is issued: its limits are read after this or it is found here.
+    let mut s = invoices::load_in(&mut tx, &ctx, id).await?;
+    let single = matches!(s.doc.input.lines.as_slice(), [l] if l.tax_category == "O");
+    let used = !s.doc.write_offs.is_empty()
+        || invoices::load_kinds(&mut *tx, &ctx, false)
+            .await?
+            .iter()
+            .any(|n| n.issued() && invoices::credits::references(n).contains(&id));
+    if s.imported.is_none() || s.kind != "invoice" || !single || used {
+        return Err(vat_settled());
+    }
+    let posted = |s: &invoices::Stored| -> Vec<(Date, String)> {
+        let both = [ledger::Basis::Accrual, ledger::Basis::Cash];
+        both.into_iter()
+            .flat_map(|b| ledger::invoice_postings(s, b))
+            .map(|p| (p.date, format!("{:?}", p.lines)))
+            .collect()
+    };
+    let before = posted(&s);
+    let description = s.doc.input.lines[0].description.clone();
+    s.doc.input.lines =
+        lines(&description, s.doc.totals().tax_inclusive, vat).ok_or_else(|| AppError::field("vat", "out_of_range"))?;
+    // Only the rounding of a payment in another currency could move with it.
+    let moved: Vec<Date> = posted(&s).into_iter().filter(|p| !before.contains(p)).map(|p| p.0).collect();
+    filings::ensure_unlocked_all(&st.db, ctx.id, moved).await?;
+    invoices::save_in(&mut tx, &ctx, &mut [&mut s]).await?;
+    ctx.audit_tx(&mut tx, "invoice.opening_vat_entered", json!({ "invoice_id": id })).await?;
+    let out = invoices::issued_json(&st, &ctx, &s, None).await?;
+    tx.commit().await?;
+    invoices::touch_portals(&st, &ctx, &[&mut s]).await;
+    Ok(Json(out))
+}
+
+/// The input tax recovered on what an open bill brought over still asked at the cut-over, entered once: it is given
+/// back when the bill stays unpaid for six months (Executive Regulation Art. 54(2)), in open periods only.
+async fn expense_vat(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<VatIn>,
+) -> AppResult<Json<Value>> {
+    let vat = entered(&ctx, &req)?;
+    if !registered(&st, &ctx).await? {
+        return Err(AppError::field("vat", "requires_vat_registration"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let one_amount = |b: &StoredExpense| {
+        let d = &b.data;
+        let credited = d.paid().iter().any(|p| p.method == "credit_note");
+        b.imported.is_some() && !d.credit_note && d.treatment == "out_of_scope" && d.lines.is_empty() && !credited
+    };
+    expenses::change_settlement(&st, &mut tx, &ctx, id, false, |b, d| {
+        if !one_amount(b) {
+            return Err(vat_settled());
+        }
+        if !bill_vat(d, b.payable_amount(), vat) {
+            return Err(AppError::field("vat", "out_of_range"));
+        }
+        Ok(())
+    })
+    .await?;
+    ctx.audit_tx(&mut tx, "expense.opening_vat_entered", json!({ "expense_id": id })).await?;
+    tx.commit().await?;
+    expenses::one(&st, &ctx, id).await.map(Json)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/companies/{cid}/invoices/{id}/opening-vat", post(invoice_vat))
+        .route("/api/companies/{cid}/expenses/{id}/opening-vat", post(expense_vat))
         .route("/api/companies/{cid}/opening-items/preview", post(preview))
         .route("/api/companies/{cid}/opening-items/import", post(import))
 }
@@ -527,7 +716,7 @@ mod tests {
         let mut usd = row("INV-2", "2026-12-01", "100");
         (usd.currency, usd.rate, usd.credit) = (Some("usd".into()), Some("3.6725".parse().unwrap()), true);
         let mut e = Errors::default();
-        let ok = clean(cut, "invoices", &[row("INV-1", "2026-12-31", "1050.00"), usd], &mut e);
+        let ok = clean(cut, "invoices", Some("none"), &[row("INV-1", "2026-12-31", "1050.00"), usd], &mut e);
         assert!(e.finish().is_ok());
         assert_eq!(
             (ok[1].currency.as_str(), ok[1].aed()),
@@ -548,7 +737,7 @@ mod tests {
             row("A-6", "2026-12-02", "10"),
         ];
         let mut e = Errors::default();
-        assert_eq!(clean(cut, "invoices", &bad, &mut e).len(), 1, "only the first A-6 is clean");
+        assert_eq!(clean(cut, "invoices", Some("none"), &bad, &mut e).len(), 1, "only the first A-6 is clean");
         let fields = match e.finish() {
             Err(AppError::Validation(f)) => f,
             other => panic!("{other:?}"),
@@ -566,6 +755,54 @@ mod tests {
         let mut other = row("B-1", "2026-12-01", "5");
         other.contact = "Gulf Paper".into();
         let mut e = Errors::default();
-        assert_eq!(clean(cut, "bills", &[row("B-1", "2026-12-01", "5"), other], &mut e).len(), 2);
+        assert_eq!(clean(cut, "bills", Some("none"), &[row("B-1", "2026-12-01", "5"), other], &mut e).len(), 2);
+    }
+
+    #[test]
+    fn a_total_is_split_by_the_vat_in_it() {
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        // 1,050 with 50: 1,000 at 5%. 1,000 with 20: 400 at 5% and 580 without VAT.
+        assert_eq!(taxed(d("1050"), d("50")), Some((d("1000"), d("0"))));
+        assert_eq!(taxed(d("1000"), d("20")), Some((d("400"), d("580"))));
+        assert_eq!(taxed(d("1050"), d("0")), Some((d("0"), d("1050"))));
+        // Three lines of 10.50, each with its 0.525 rounded to 0.53: 1.59 stated, 5% of the net is 1.58.
+        assert_eq!(taxed(d("33.09"), d("1.59")), Some((d("31.51"), d("0"))));
+        assert_eq!(taxed(d("1050"), d("60")), None, "more than 5%");
+        assert_eq!(taxed(d("0.05"), d("0.05")), None);
+        // Every total with 5% in it adds up, and its VAT is within a fils of 5/105.
+        for total in (1..=30_000).map(|c| Decimal::new(c, 2)) {
+            let vat = round2(total * d("5") / d("105"));
+            let (net, rest) = taxed(total, vat).unwrap();
+            let own = round2(net * d("0.05"));
+            assert_eq!(net + own + rest, total);
+            assert!(
+                (own - vat).abs() <= d("0.01") && rest <= d("0.01") || vat.is_zero(),
+                "{total}: {net} {own} {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vat_of_rows_without_it_is_never_guessed() {
+        let cut = date!(2026 - 12 - 31);
+        let mut given = row("A-1", "2026-12-01", "1050");
+        given.vat = Some("20".parse().unwrap());
+        let rows = [given.clone(), row("A-2", "2026-12-01", "1050")];
+        let mut e = Errors::default();
+        clean(cut, "invoices", None, &rows, &mut e);
+        let fields = |e: Errors| match e.finish() {
+            Err(AppError::Validation(f)) => f.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(fields(e), ["vat=required"]);
+        let mut e = Errors::default();
+        let ok = clean(cut, "invoices", Some("included"), &rows, &mut e);
+        assert!(e.finish().is_ok());
+        assert_eq!(ok.iter().map(|r| r.vat.to_string()).collect::<Vec<_>>(), ["20.00", "50.00"]);
+        given.vat = Some("50.01".parse().unwrap());
+        (given.open, given.total) = ("500".parse().unwrap(), Some("1000".parse().unwrap()));
+        let mut e = Errors::default();
+        clean(cut, "invoices", None, &[given], &mut e);
+        assert_eq!(fields(e), ["rows.0.vat=out_of_range"]);
     }
 }

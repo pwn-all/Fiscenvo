@@ -237,7 +237,10 @@ async fn exchange_rates() {
     let issued = generated(&mut owner, &recurring, &sale, "invoices").await;
     let booked = generated(&mut owner, &bills, &bill, "expenses").await;
     assert!(booked["supply_date"].is_null(), "a recurring bill has its own date of supply");
-    let paused = detail(&mut owner, &recurring, &missing).await;
+    // No rate could be read for 5 June: the draft keeps the schedule's own rate, waits for a person, and the schedule
+    // says so without stopping.
+    let waiting = generated(&mut owner, &recurring, &missing, "invoices").await;
+    let went_on = detail(&mut owner, &recurring, &missing).await;
     let po = owner
         .ok(
             "POST",
@@ -259,8 +262,13 @@ async fn exchange_rates() {
     }
     assert_eq!(issued["status"], "issued");
     assert_eq!(issued["totals"]["tax_total_aed"], "198.84");
-    assert_eq!(paused["history"], json!([]));
-    assert_eq!(paused["next_run"], "2019-06-05");
+    assert_eq!(
+        (waiting["status"].as_str(), waiting["exchange_rate"].as_str(), waiting["rate_unchecked"].as_bool()),
+        (Some("draft"), Some("4"), Some(true)),
+        "{waiting}"
+    );
+    assert_eq!((went_on["paused"].as_bool(), went_on["next_run"].as_str()), (Some(false), None), "{went_on}");
+    assert!(went_on["last_error"].as_str().unwrap().contains("Check the exchange rate"), "{went_on}");
     // A date of supply ahead takes today's publication, so its rate, pre-filled, is recognised.
     let today = fiscenvo::invoices::today();
     sqlx::query("INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1, 'ISK', 'AED', 0.0266) ON CONFLICT DO NOTHING")
@@ -858,4 +866,117 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
     assert_eq!(fx["credit"], "1200.00", "3,150.00 + 1,050.00 - 3,000.00: {fx}");
     assert_eq!(waiting(&mut owner).await, 1, "the closed period's own is not this period's");
     forget().await;
+}
+
+/// A currency the Central Bank does not publish (GEL): what is made from a document keeps the rate typed there, marked
+/// to be checked, and never leaves by itself: an advance, an order's invoice, a quote's, released retention, a
+/// supplier's bill, recurring invoices and bills. A person's save or issue is the check. 1,000 GEL at 1.35 and 5%: VAT
+/// AED 67.50.
+#[tokio::test]
+async fn a_currency_the_central_bank_does_not_publish_keeps_its_typed_rate() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("gel-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let company = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let customer = json!({ "kind": "individual", "name": "Nino", "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let customer = id(&b.ok("POST", &format!("{base}/customers"), Some(customer)).await);
+    let line = json!({ "description": "Design", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" });
+    let doc = |date: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": date, "currency": "GEL", "exchange_rate": "1.35",
+                "payment_means": "30", "transaction_flags": "00000000", "lines": [line] })
+    };
+    let shown = async |b: &mut Browser, invoice: &Value| {
+        b.ok("GET", &format!("{base}/invoices/{}", invoice.as_str().unwrap()), None).await
+    };
+    let kept = |d: &Value| {
+        assert_eq!(
+            (d["status"].as_str(), d["exchange_rate"].as_str(), d["rate_unchecked"].as_bool()),
+            (Some("draft"), Some("1.35"), Some(true)),
+            "{d}"
+        );
+    };
+
+    // An order of an earlier day: its advance, then its invoice.
+    let order = async |b: &mut Browser| {
+        let o = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(doc("2026-03-01"))).await);
+        let path = format!("{base}/sales-orders/{o}");
+        b.ok("POST", &format!("{path}/status"), Some(json!({ "status": "confirmed" }))).await;
+        path
+    };
+    let path = order(&mut b).await;
+    let advance = b.ok("POST", &format!("{path}/deposit"), Some(json!({ "percent": "20" }))).await;
+    kept(&shown(&mut b, &advance["invoice_id"]).await);
+    let path = order(&mut b).await;
+    let billed = b.ok("POST", &format!("{path}/invoice"), None).await;
+    let draft = shown(&mut b, &billed["invoice_id"]).await;
+    kept(&draft);
+    // Saved by a person: checked.
+    let invoice = format!("{base}/invoices/{}", id(&draft));
+    let saved = b.ok("PUT", &invoice, Some(draft)).await;
+    assert!(saved["rate_unchecked"].is_null(), "{saved}");
+    // A quote; its invoice issued as it is, which is a person's check too.
+    let quote = id(&b.ok("POST", &format!("{base}/quotes"), Some(doc("2026-03-01"))).await);
+    let converted = b.ok("POST", &format!("{base}/quotes/{quote}/convert"), None).await;
+    let draft = shown(&mut b, &converted["invoice_id"]).await;
+    kept(&draft);
+    let issued = b.ok("POST", &format!("{base}/invoices/{}/issue", id(&draft)), None).await;
+    assert_eq!(issued["totals"]["tax_total_aed"], "67.50", "1,000 x 1.35 x 5%");
+    assert!(issued["rate_unchecked"].is_null(), "{issued}");
+    // Retention of an invoice at 1.35, released today.
+    let mut certified = doc("2026-03-01");
+    certified["retention"] = json!({ "percent": "10", "vat": "on_release" });
+    let certified = id(&b.ok("POST", &format!("{base}/invoices"), Some(certified)).await);
+    b.ok("POST", &format!("{base}/invoices/{certified}/issue"), None).await;
+    let released = b.ok("POST", &format!("{base}/invoices/{certified}/retention/release"), None).await;
+    kept(&shown(&mut b, &released["invoice_id"]).await);
+
+    // Schedules: three days due. Every date makes its draft, nothing is issued or booked, neither schedule stops.
+    let today = fiscenvo::invoices::today();
+    let start = (today - time::Duration::days(14)).to_string();
+    let sale = json!({ "template": doc(&start), "frequency": "weekly", "start_date": start, "auto_issue": true });
+    let sale = id(&b.ok("POST", &format!("{base}/recurring"), Some(sale)).await);
+    let bill = json!({ "frequency": "weekly", "start_date": start, "book": true,
+        "bill": { "supplier_name": "Tbilisi Studio", "supplier_country": "GE", "description": "Drawings", "category": "professional_fees",
+                  "currency": "GEL", "exchange_rate": "1.35", "net_amount": "1000", "vat_amount": "50", "treatment": "reverse_charge" } });
+    let bill = id(&b.ok("POST", &format!("{base}/recurring-bills"), Some(bill)).await);
+    let ran = b.ok("POST", &format!("{base}/automation/run"), None).await;
+    let r = &ran["sales"]["recurring"];
+    assert_eq!(
+        (r["created"].as_u64(), r["issued"].as_u64(), r["failed"].as_u64()),
+        (Some(6), Some(0), Some(0)),
+        "{ran}"
+    );
+    for (kind, schedule) in [("recurring", &sale), ("recurring-bills", &bill)] {
+        let d = b.ok("GET", &format!("{base}/{kind}/{schedule}"), None).await;
+        assert_eq!((d["paused"].as_bool(), d["history"].as_array().unwrap().len()), (Some(false), 3), "{d}");
+        assert_eq!(d["next_run"], (today + time::Duration::days(7)).to_string());
+        assert!(d["last_error"].as_str().unwrap().contains("Check the exchange rate"), "{d}");
+        if kind == "recurring" {
+            kept(&shown(&mut b, &d["history"][0]["document_id"]).await);
+            continue;
+        }
+        let path = format!("{base}/expenses/{}", d["history"][0]["document_id"].as_str().unwrap());
+        let expected = b.ok("GET", &path, None).await;
+        assert_eq!(
+            (expected["approval"].as_str(), expected["exchange_rate"].as_str(), expected["rate_unchecked"].as_bool()),
+            (Some("expected"), Some("1.35"), Some(true)),
+            "{expected}"
+        );
+        let booked = b.ok("POST", &format!("{path}/confirm"), Some(json!({ "document_number": "TS-1" }))).await;
+        assert!(booked["rate_unchecked"].is_null() && booked["approval"].is_null(), "{booked}");
+    }
 }

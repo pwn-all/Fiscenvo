@@ -589,7 +589,12 @@ async fn moving_from_other_apps() {
     // The open bill is an unpaid expense outside VAT; the archive holds the settled invoice.
     let expenses = ceo.ok("GET", &format!("{base}/expenses"), None).await;
     let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
-    assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
+    assert_eq!(
+        (bill["net_amount"].as_str(), bill["vat_amount"].as_str(), bill["open_balance"].as_str()),
+        (Some("1000.00"), Some("50.00"), Some("1050.00")),
+        "Xero's TotalTax of 50 stays on the one amount"
+    );
+    assert_eq!(bill["imported_cutover"], "2026-06-30");
     let bill_id = bill["id"].as_str().unwrap().to_string();
     let due = (fiscenvo::invoices::today() + time::Duration::days(21)).to_string();
     assert_eq!(bill["due_date"], due);
@@ -766,7 +771,7 @@ async fn moving_from_other_apps() {
         .call(
             "POST",
             &format!("{base}/opening-items/preview"),
-            Some(json!({"cutover":"2026-07-01","kind":"invoices","rows":rows})),
+            Some(json!({"cutover":"2026-07-01","kind":"invoices","vat":"none","rows":rows})),
         )
         .await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_fixed")), "{err}");

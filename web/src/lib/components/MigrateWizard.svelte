@@ -151,7 +151,7 @@
 
 	const countText = (k: string, v: number | Count | undefined) =>
 		v === undefined ? '' : typeof v === 'number' ? String(v) : `${v.count} · ${money(v.amount)}`;
-	const problem = (code: string) => (code.startsWith('trial_balance_unavailable') || ['tally_no_billwise', 'receivables_mismatch', 'payables_mismatch', 'rounding_difference', 'number_taken'].includes(code) ? tc('mig.problem', code) : t('mig.problem.other', { code }));
+	const problem = (code: string) => (code.startsWith('trial_balance_unavailable') || ['tally_no_billwise', 'receivables_mismatch', 'payables_mismatch', 'rounding_difference', 'number_taken', 'document_without_vat'].includes(code) ? tc('mig.problem', code) : t('mig.problem.other', { code }));
 </script>
 
 <section class="card stack" id="migrate">

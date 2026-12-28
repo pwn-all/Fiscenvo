@@ -113,6 +113,28 @@ pub fn state_at(s: &Stored, docs: &[Stored], as_of: Date) -> Option<Held> {
     Some(Held { vat: r.vat.clone(), withheld, released, written_off, held: withheld - settled, due, vat_by })
 }
 
+/// The invoices whose taxed retention, left off them, is still held at the end of `as_of`: no return has its VAT, which
+/// the return ending a VAT registration must consider (`filings`, check `retention_vat_undeclared`).
+pub(crate) fn untaxed(docs: &[Stored], as_of: Date) -> Vec<Uuid> {
+    // Billed later with its date of supply by then: declared in that return all the same.
+    let supplied = |s: &&Stored| crate::filings::tax_date(s).is_some_and(|d| d <= as_of);
+    let late: Vec<&Stored> =
+        docs.iter().filter(|s| s.issued() && s.kind == "invoice" && !by(s, as_of)).filter(supplied).collect();
+    let declared = |id: Uuid| -> Decimal {
+        let of = |s: &&Stored| -> Decimal {
+            let t = s.doc.totals();
+            let lines = s.doc.input.lines.iter().zip(&t.lines);
+            lines.filter(|(l, _)| l.retention_of == Some(id)).map(|(_, lt)| lt.net).sum()
+        };
+        late.iter().map(of).sum()
+    };
+    docs.iter()
+        .filter(|s| s.doc.input.lines.iter().any(|l| l.retention && l.tax_category == "S") && by(s, as_of))
+        .filter(|s| state_at(s, docs, as_of).is_some_and(|h| h.held > declared(s.id)))
+        .map(|s| s.id)
+        .collect()
+}
+
 /// An issued invoice's JSON with what its retention still holds, net of credit notes and of what later invoices bill
 /// (`retention_totals`: `withheld`, `held`, `releasable`), so its card offers a release only when the server takes one.
 pub fn with_state(mut out: Value, s: &Stored, docs: &[Stored]) -> Value {
@@ -140,6 +162,27 @@ fn add_parts(parts: &mut Parts, s: &Stored, source: Option<Uuid>, sign: Decimal)
     }
 }
 
+/// A release after the last day of the VAT registration is out of scope whatever the retention was held in (only a
+/// Registrant issues a tax invoice, Decree-Law Art. 65(1)): what it takes beyond the retention held out of scope comes
+/// off the other categories.
+fn spill(parts: &mut Parts) {
+    let out_of_scope = |k: &(String, Option<String>)| k.0 == "O";
+    let over: Decimal =
+        -parts.iter().filter(|(k, v)| out_of_scope(k) && **v < Decimal::ZERO).map(|x| *x.1).sum::<Decimal>();
+    if over <= Decimal::ZERO {
+        return;
+    }
+    let mut left = over;
+    for (_, v) in parts.iter_mut().filter(|(k, v)| !out_of_scope(k) && **v > Decimal::ZERO) {
+        let taken = left.min(*v);
+        (*v, left) = (*v - taken, left - taken);
+    }
+    parts.retain(|k, v| !out_of_scope(k) || *v >= Decimal::ZERO);
+    if left > Decimal::ZERO {
+        *parts.entry(("O".into(), None)).or_default() -= left;
+    }
+}
+
 /// With no source, the retention this certificate still holds. With a source,
 /// the part of this release invoice that can still be credited back to that source.
 fn remaining(o: &Stored, docs: &[Stored], source: Option<Uuid>, skip: Option<Uuid>) -> Parts {
@@ -158,11 +201,18 @@ fn remaining(o: &Stored, docs: &[Stored], source: Option<Uuid>, skip: Option<Uui
             add_parts(&mut parts, d, Some(o.id), if credit { Decimal::ONE } else { Decimal::NEGATIVE_ONE });
         }
     }
+    if source.is_none() {
+        spill(&mut parts);
+    }
     parts
 }
 
-fn fits(mut available: Parts, s: &Stored, source: Option<Uuid>) -> bool {
+/// `outside`: a release dated outside the VAT registration.
+fn fits(mut available: Parts, s: &Stored, source: Option<Uuid>, outside: bool) -> bool {
     add_parts(&mut available, s, source, Decimal::NEGATIVE_ONE);
+    if outside {
+        spill(&mut available);
+    }
     available.values().all(|amount| *amount >= Decimal::ZERO)
 }
 
@@ -199,6 +249,8 @@ pub async fn check_invoice(
         .fetch_all(&mut *tx)
         .await?;
     let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let registered = crate::filings::purchase_registration(st, ctx).await?;
+    let outside = crate::filings::tax_date(s).is_some_and(|d| !registered(d));
     let mut e = Errors::default();
     for id in &ids {
         let field = s.doc.input.lines.iter().position(|l| l.retention_of == Some(*id)).unwrap_or_default();
@@ -223,7 +275,7 @@ pub async fn check_invoice(
             .map(|(_, lt)| lt.net)
             .sum();
         let available = remaining(o, &docs, None, Some(s.id));
-        if now + h.written_off > available.values().sum::<Decimal>() || !fits(available, s, Some(*id)) {
+        if now + h.written_off > available.values().sum::<Decimal>() || !fits(available, s, Some(*id), outside) {
             e.add(field, "out_of_range");
         }
         for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of == Some(*id)) {
@@ -277,7 +329,9 @@ pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     if !back.is_zero() {
         match original.and_then(|o| state(o, docs)).filter(|h| h.vat == "on_release") {
             None => e.add(back_field, "invalid"),
-            Some(h) if back > h.held || original.is_some_and(|o| !fits(remaining(o, docs, None, None), s, None)) => {
+            Some(h)
+                if back > h.held || original.is_some_and(|o| !fits(remaining(o, docs, None, None), s, None, false)) =>
+            {
                 e.add(back_field, "out_of_range")
             }
             Some(_) => {}
@@ -289,7 +343,7 @@ pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     if let Some(o) = original {
         for &id in &billed {
             if s.doc.input.lines.iter().any(|l| l.retention_of == Some(id))
-                && !fits(remaining(o, docs, Some(id), None), s, Some(id))
+                && !fits(remaining(o, docs, Some(id), None), s, Some(id), false)
             {
                 e.add(&release_field, "out_of_range");
                 break;
@@ -425,7 +479,13 @@ async fn release(
         e.add("amount", "out_of_range");
     }
     e.finish()?;
-    let input = release_input(&s, amount, remaining(&s, &docs, None, None));
+    // Outside the VAT registration it charges no VAT: what is due on it belongs to the final return, or a disclosure.
+    let mut parts = remaining(&s, &docs, None, None);
+    if !crate::filings::purchase_registration(&st, &ctx).await?(invoices::today()) {
+        let held: Decimal = parts.values().filter(|v| **v > Decimal::ZERO).sum();
+        parts = Parts::from([(("O".into(), None), held)]);
+    }
+    let input = release_input(&s, amount, parts);
     let inv = invoices::insert_generated(&st, &ctx, &mut tx, input, None).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "retention_of": id }))
@@ -466,6 +526,7 @@ fn release_input(s: &Stored, amount: Decimal, mut parts: Parts) -> InvoiceInput 
         transaction_flags: o.transaction_flags.clone(),
         purchase_order: o.purchase_order.clone(),
         buyer_reference: o.buyer_reference.clone(),
+        exchange_rate: o.exchange_rate,
         payment_means: o.payment_means.clone(),
         sales_order_id: o.sales_order_id,
         emirate: o.emirate.clone(),
@@ -637,11 +698,14 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
 /// and on-release retention whose VAT falls due within 30 days, a year after the work (Art. 26(1)(d)): invoice it.
 pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Vec<Value>> {
     let docs = invoices::load_all(st, ctx).await?;
+    // Outside the VAT registration no tax invoice can bill it any more.
+    let taxed = crate::filings::purchase_registration(st, ctx).await?(today);
     let (mut due, mut vat): (Vec<Date>, Vec<Date>) = (Vec::new(), Vec::new());
     for s in &docs {
         let Some(h) = state(s, &docs).filter(|h| h.held > Decimal::ZERO) else { continue };
         due.extend(h.due.as_deref().and_then(v::parse_date).filter(|d| *d <= today));
-        vat.extend(h.vat_by.as_deref().and_then(v::parse_date).filter(|d| *d <= today + time::Duration::days(30)));
+        let vat_by = h.vat_by.as_deref().filter(|_| taxed).and_then(v::parse_date);
+        vat.extend(vat_by.filter(|d| *d <= today + time::Duration::days(30)));
     }
     let href = format!("/c/{}/reports/retention", ctx.id);
     let mut out = Vec::new();
@@ -660,6 +724,25 @@ pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_out_of_scope_release_takes_taxed_retention() {
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        let parts =
+            |list: &[(&str, &str)]| -> Parts { list.iter().map(|(c, v)| ((c.to_string(), None), d(v))).collect() };
+        let spilt = |list: &[(&str, &str)]| {
+            let mut p = parts(list);
+            spill(&mut p);
+            p
+        };
+        // 10,000 held in S, 4,000 of it released out of scope: 6,000 left.
+        assert_eq!(spilt(&[("O", "-4000"), ("S", "10000")]), parts(&[("S", "6000")]));
+        // 1,000 held out of scope goes first; the other 500 come off the taxed part.
+        assert_eq!(spilt(&[("O", "-500"), ("S", "2000"), ("Z", "300")]), parts(&[("S", "1500"), ("Z", "300")]));
+        // More than is held stays visible, so the release is refused.
+        assert_eq!(spilt(&[("O", "-10001"), ("S", "10000")]), parts(&[("O", "-1"), ("S", "0")]));
+        assert_eq!(spilt(&[("O", "5"), ("S", "10")]), parts(&[("O", "5"), ("S", "10")]));
+    }
 
     #[test]
     fn ages_by_days_past_due() {

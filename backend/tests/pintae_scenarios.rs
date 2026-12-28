@@ -2006,7 +2006,7 @@ async fn imported_numbers_and_normal_series_cannot_stall_self_billing() {
     ceo.ok(
         "POST",
         &format!("{base}/opening-items/import"),
-        Some(json!({"kind":"invoices","cutover":"2026-03-01",
+        Some(json!({"kind":"invoices","cutover":"2026-03-01","vat":"none",
         "rows":[row("SB-00001",false),row("SB-00009",false),row("SBCN-00004",true)]})),
     )
     .await;

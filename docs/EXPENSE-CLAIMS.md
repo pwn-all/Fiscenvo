@@ -164,8 +164,14 @@ The claim's total is frozen at approval: the expenses' totals in AED. Reimbursem
 A claim that was approved with a wrong amount cannot be reopened. Record the difference with a journal
 entry.
 
-- Approval is refused while a receipt is dated in a filed VAT period (`409 period_locked`), as for any
-  expense. Reject the claim so the claimant can move the receipt to the open period.
+- A receipt dated in a filed VAT period or closed books keeps its date. The purchase gets the day the claim was
+  submitted as `received_on` (the company holds the tax invoice from then, Decree-Law Art. 55(1)), so its cost and input
+  tax count on that day, in the open period, and the audit file shows the date on the receipt. When that day is closed
+  too, because the claim waited for approval, the input tax is claimed on the day of approval (`vat_date`): in the next
+  return at the latest it is in time (Art. 55(2)), later the return's check `input_tax_recovered_late` lists it.
+- A receipt under the reverse charge owes its VAT on its own date. In a filed period approval answers `409
+  reverse_charge_filed` ([TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)): reject the claim, and once the VAT
+  is declared there have the receipt entered without the self-assessment.
 - The approver's comment is optional. Rejecting needs a reason (`422 comment`).
 - Both decisions email the claimant. Submitting emails the approvers.
 - All emails go through the company's mail server or the instance one, in English and Arabic.
@@ -284,7 +290,8 @@ type Claim = {
 | `409 not_draft` | The payroll run is no longer a draft |
 | `409 claim_changed` | Someone else changed the claim at the same moment |
 | `409 claim_expense` | An expense booked from an approved claim: its total, payment and existence follow the claim |
-| `409 period_locked` | A receipt is dated in a filed VAT period |
+| `409 period_locked` | The day the receipts would count on is in a filed VAT period or closed books |
+| `409 reverse_charge_filed` | A reverse-charge receipt is dated in a filed VAT period |
 | `422 employee_id: not_in_run` | The employee is not on the run |
 
 **Related endpoints:**

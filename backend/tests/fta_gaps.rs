@@ -2630,6 +2630,137 @@ async fn sales_outside_the_vat_registration_charge_no_vat() {
     assert_eq!(vat_box(&r, "1b"), ("20000.00".into(), "1000.00".into()));
 }
 
+/// Retention left off a tax invoice of 100,000 (10%, its VAT on release) and released after the last day of the VAT
+/// registration, 30 September 2026: no tax invoice is possible any more (Decree-Law Art. 65(1)), so it is billed out of
+/// scope, in parts, up to the 10,000 held. The return that ends the registration names it.
+#[tokio::test]
+async fn retention_released_after_the_registration_is_billed_without_vat() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let buyer = json!({ "kind": "individual", "name": "Sara", "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let body = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-05-01", "currency": "AED", "payment_means": "10",
+        "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "on_release" },
+        "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100000", "tax_category": "S" }] });
+    let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+    let inv = format!("{base}/invoices/{draft}");
+    b.ok("POST", &format!("{inv}/issue"), None).await;
+    let release = async |b: &mut Browser, amount: &str| {
+        let made = b.ok("POST", &format!("{inv}/retention/release"), Some(json!({ "amount": amount }))).await;
+        let path = format!("{base}/invoices/{}", made["invoice_id"].as_str().unwrap());
+        (b.ok("GET", &path, None).await, path)
+    };
+    // While registered it is taxed, and out of scope is refused.
+    let (mut taxed, path) = release(&mut b, "10000").await;
+    assert_eq!(
+        (taxed["lines"][0]["tax_category"].as_str(), taxed["totals"]["tax_total"].as_str()),
+        (Some("S"), Some("500.00"))
+    );
+    taxed["lines"][0]["tax_category"] = json!("O");
+    b.ok("PUT", &path, Some(taxed)).await;
+    let res = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(refused(res, "lines.0.retention_of").1.as_deref(), Some("out_of_range"));
+    b.call("DELETE", &path, None).await;
+
+    let cal = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                      "vat_final_period_end": "2026-09-30" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    let last = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(has_check(&last, "retention_vat_undeclared").expect("still held")["refs"], json!([draft]));
+    let before = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(has_check(&before, "retention_vat_undeclared"), None, "only the return that ends the registration");
+
+    for amount in ["4000", "6000"] {
+        let (mut out, path) = release(&mut b, amount).await;
+        assert_eq!(
+            (out["lines"][0]["tax_category"].as_str(), out["retention_outside_registration"].as_bool()),
+            (Some("O"), Some(true)),
+            "{out}"
+        );
+        // More than is held, or taxed, is refused.
+        out["lines"][0]["unit_price"] = json!("10000.01");
+        let saved = b.ok("PUT", &path, Some(out)).await;
+        let res = b.call("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(refused(res, "lines.0.retention_of").1.as_deref(), Some("out_of_range"));
+        let mut right = saved;
+        right["lines"][0]["unit_price"] = json!(amount);
+        b.ok("PUT", &path, Some(right)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!((issued["status"].as_str(), issued["totals"]["tax_total"].as_str()), (Some("issued"), Some("0.00")));
+    }
+    let end = fiscenvo::invoices::today().to_string();
+    assert_eq!(balance(&mut b, &base, &end, "1105").await, "0.00");
+}
+
+/// An employee's receipt of 28 March, 1,000 + 50 of VAT, handed in after the first quarter's return is filed: booked
+/// with its own date and `received_on` the day of the claim, its VAT recovered in the return of that day (Decree-Law
+/// Art. 55(1)).
+#[tokio::test]
+async fn a_receipt_handed_in_after_its_return_is_booked_when_received() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let claim = id(&b.ok("POST", &format!("{base}/claims"), Some(json!({}))).await);
+    let path = format!("{base}/claims/{claim}");
+    let receipt = json!({ "date": "2026-03-28", "supplier_name": "Office Mart", "supplier_trn": "100111222333003",
+        "document_number": "R-28", "amount": "1050", "vat_amount": "50", "vat_document": "full", "category": "office" });
+    b.ok("POST", &format!("{path}/receipts"), Some(receipt)).await;
+    let c = b.ok("POST", &format!("{path}/submit"), None).await;
+    let done = b.ok("POST", &format!("{path}/approve"), Some(json!({ "updated_at": c["updated_at"] }))).await;
+    assert_eq!(done["status"], "approved", "{done}");
+    let today = fiscenvo::invoices::today();
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let e = &list[0];
+    assert_eq!(
+        (e["date"].as_str(), e["received_on"].as_str()),
+        (Some("2026-03-28"), Some(today.to_string().as_str())),
+        "{e}"
+    );
+    let first = time::Month::try_from((today.month() as u8 - 1) / 3 * 3 + 1).unwrap();
+    let quarter = time::Date::from_calendar_date(today.year(), first, 1).unwrap();
+    let ret = b.ok("GET", &format!("{base}/filings/vat/{quarter}"), None).await;
+    assert_eq!(vat_box(&ret, "9"), ("1000.00".into(), "50.00".into()));
+    let faf = b.ok("GET", &format!("{base}/faf?from={quarter}&to={today}"), None).await;
+    assert!(faf["content"].as_str().unwrap().contains("28-03-2026"), "the date on the receipt: {}", faf["summary"]);
+}
+
+/// A foreign invoice of 31 March for 3,000, received on 10 May: its output VAT is due in the first quarter, whose return
+/// is filed. The refusal says so for services and goods; the two steps it names give box 3 its 150 and box 9 the 150
+/// recovered, nothing to pay. A UAE supplier's bill of the same dates is saved.
+#[tokio::test]
+async fn a_late_foreign_invoice_names_the_two_steps() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let bill = |number: &str, extra: Value| {
+        let mut e = json!({ "date": "2026-03-31", "received_on": "2026-05-10", "supplier_name": "Cloud Ltd", "supplier_country": "IE",
+            "description": "Hosting, March", "category": "software", "currency": "AED", "net_amount": "3000", "vat_amount": "150",
+            "treatment": "reverse_charge", "recoverable_percent": "100", "document_number": number });
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    };
+    let path = format!("{base}/expenses");
+    let goods = json!({ "treatment": "import_goods", "customs": "reverse_charge", "permit_no": "B1", "supplier_country": "CN" });
+    for (number, extra) in [("S-1", json!({})), ("G-1", goods)] {
+        let (status, err) = code(b.call("POST", &path, Some(bill(number, extra))).await);
+        assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("reverse_charge_filed")), "{number}");
+    }
+    let closed = json!({ "received_on": null });
+    let (_, err) = code(b.call("POST", &path, Some(bill("S-0", closed))).await);
+    assert_eq!(err.as_deref(), Some("period_locked"), "not received later: the ordinary refusal");
+    let local = json!({ "treatment": "standard", "supplier_country": "AE", "supplier_trn": "100111222333003" });
+    b.ok("POST", &path, Some(bill("U-1", local))).await;
+    let mut out = bill("S-1", json!({ "treatment": "out_of_scope", "vat_amount": "0" }));
+    out["supplier_name"] = json!("Cloud Ltd");
+    b.ok("POST", &path, Some(out)).await;
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    let steps = json!({ "adjustments": { "9": "150" }, "corrections": [
+        { "period": "2026-01-01", "box": "3", "amount": "3000", "vat": "150", "note": "Hosting, March" }] });
+    let ret = b.ok("PUT", &q2, Some(steps)).await;
+    assert_eq!(vat_box(&ret, "3"), ("3000.00".into(), "150.00".into()), "once: {}", ret["vat"]);
+    // 150 due, 150 entered and the 150 of the UAE bill recovered.
+    assert_eq!(ret["vat"]["payable"], "-150.00", "{}", ret["vat"]);
+}
+
 /// B095: a voluntary disclosure of a filed VAT return, from its approved figures: the difference, the 20 Business
 /// Days, the penalty, approval and submission, its entries and its tax in the FTA account; the same box cannot be
 /// corrected again in a later return; the audit file lists it; a second disclosure starts from the first.

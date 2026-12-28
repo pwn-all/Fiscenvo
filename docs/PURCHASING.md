@@ -338,7 +338,8 @@ single line sent is stored as the header: one-line purchases post and report the
 A tax invoice that arrives late is recorded with its own date and `received_on` (the day it was received; for a
 supplier credit note, the day the credit note was received). Its **tax point**, `max(date, received_on)`, decides
 the VAT return, the period lock and the day it is booked (`tax_point` on output); the FAF keeps the supplier's
-date. `vat_date` claims it in a later return. Decree-Law Art. 55(1), Executive Regulation Art. 54(2) and FTA
+date. Under the reverse charge the output VAT stays on the date of supply: with that day's return filed the entry
+answers `409 reverse_charge_filed` ([what to do](TAX-FILING.md#when-input-tax-is-recovered)). `vat_date` claims it in a later return. Decree-Law Art. 55(1), Executive Regulation Art. 54(2) and FTA
 VATP017: input tax is recovered in the first period the tax invoice is held and payment intended, or the next;
 a claim later than that raises `input_tax_recovered_late` (correct it by voluntary disclosure). A credit note
 reduces input tax in the period it is received (Art. 63(2)), whether the earlier period is open or filed, and

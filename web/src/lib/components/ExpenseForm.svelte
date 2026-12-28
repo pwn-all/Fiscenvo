@@ -626,6 +626,7 @@
 		<div class="alert"><Icon name="lock" size={18} /> <bdi>{expense?.imported_cutover ? t('err.opening_balance') : t('exp.adjusting_banner')}</bdi></div>
 	{/if}
 	{#if correcting}<div class="alert warn">{t('exp.correcting_banner')}</div>{/if}
+	{#if expense?.rate_unchecked}<div class="alert warn">{t('exp.rate_unchecked', { currency: expense.currency })}</div>{/if}
 	{#if expense?.approval === 'pending'}<div class="alert warn">{t('apr.pending_banner')}</div>{/if}
 	{#if expense?.approval === 'rejected'}
 		<div class="alert danger">{t('apr.rejected_banner', { name: expense.decision?.by_name ?? '', comment: expense.decision?.comment ?? '' })}</div>

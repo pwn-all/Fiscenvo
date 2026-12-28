@@ -1817,7 +1817,7 @@ async fn a_loan_pays_an_imported_bill_after_the_cutover() {
     let opening = json!({ "date": "2026-01-31", "memo": "Opening balances", "lines": [line("3000", "1000", "0"), line("2000", "0", "1000")] });
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(opening)).await;
     let rows = json!([{ "number": "OB-1", "date": "2026-01-10", "due_date": "2026-02-28", "contact": "Gulf Paper", "open": "1000" }]);
-    let import = json!({ "cutover": "2026-01-31", "kind": "bills", "rows": rows });
+    let import = json!({ "cutover": "2026-01-31", "kind": "bills", "vat": "none", "rows": rows });
     ceo.ok("POST", &format!("{base}/opening-items/import"), Some(import)).await;
     let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
     let items = list.get("items").unwrap_or(&list).as_array().unwrap();
