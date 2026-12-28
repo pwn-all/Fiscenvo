@@ -1245,6 +1245,10 @@ pub struct WriteOff {
     /// whole amount is the bad debt.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_relief: bool,
+    /// The user confirmed that the previous app's return of an invoice brought over reported and paid its VAT (Art. 64(1)(a)):
+    /// asked once per invoice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub previous_return_settled: bool,
 }
 
 /// A write-off, or a later payment that recovered part of what was written off ([`InvoiceDoc::bad_debts`]).

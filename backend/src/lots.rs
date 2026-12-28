@@ -5,7 +5,7 @@
 //! Lots are not a table of their own: like stock itself they are read from the documents. Each stock
 //! movement, invoice line and transfer line names its units (`items::LotLine`); the valuation keeps units
 //! per location, bin and lot (`Valuation::places`) and each batch's expiry date (`Valuation::lot_info`).
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
@@ -365,78 +365,107 @@ pub async fn resolve(
     e.finish()
 }
 
-/// Units on the original invoice still available to return, in invoice and delivery order.
-struct SoldKit<'a> {
+/// Kits an invoice sold that are still available to return, in invoice and delivery order.
+struct SoldKit {
+    invoice: Uuid,
     item: Uuid,
     line: Option<invoices::OrderLine>,
     units: Decimal,
-    components: &'a [items::Component],
+    components: Vec<items::Component>,
 }
 
+impl SoldKit {
+    fn of(s: &invoices::Stored) -> impl Iterator<Item = Self> + '_ {
+        let kits = |l: &&invoices::Line| !l.components.is_empty() || !l.kit_deliveries.is_empty();
+        s.doc.input.lines.iter().filter(kits).filter_map(|l| Some((l, l.item_id?))).flat_map(move |(l, item)| {
+            l.kit_units().map(move |(units, components)| Self {
+                invoice: s.id,
+                item,
+                line: l.order_line,
+                units,
+                components: components.to_vec(),
+            })
+        })
+    }
+}
+
+/// `left` kits off what the invoices `from` sold, the first of them first. Returns how many they lack.
 fn take_kits(
-    sold: &mut [SoldKit<'_>],
+    sold: &mut [SoldKit],
+    from: &[Uuid],
     item: Uuid,
     line: Option<invoices::OrderLine>,
     mut left: Decimal,
     composition: Option<&[items::Component]>,
     parts: &mut Vec<invoices::KitDelivery>,
 ) -> Decimal {
-    for k in sold.iter_mut().filter(|k| {
-        k.item == item
-            && (line.is_none() || line == k.line)
-            && composition.is_none_or(|c| c == k.components)
-            && !k.units.is_zero()
-    }) {
-        let take = left.min(k.units);
-        if composition.is_none() {
-            invoices::KitDelivery::add(parts, take, k.components);
-        }
-        k.units -= take;
-        left -= take;
-        if left.is_zero() {
-            break;
+    for invoice in from {
+        for k in sold.iter_mut().filter(|k| {
+            k.invoice == *invoice
+                && k.item == item
+                && (line.is_none() || line == k.line)
+                && composition.is_none_or(|c| c == k.components)
+                && !k.units.is_zero()
+        }) {
+            let take = left.min(k.units);
+            if composition.is_none() {
+                invoices::KitDelivery::add(parts, take, &k.components);
+            }
+            k.units -= take;
+            left -= take;
+            if left.is_zero() {
+                return left;
+            }
         }
     }
     left
 }
 
-/// Read earlier goods returns under the invoice lock. Previously returned compositions stay frozen,
-/// even when a later credit is backdated. Price adjustments do not take any units.
-async fn kits_left<'a>(
-    conn: &mut sqlx::PgConnection,
-    ctx: &CompanyCtx,
-    original: &'a invoices::Stored,
-) -> AppResult<Vec<SoldKit<'a>>> {
+/// What the invoices `ids` of a credit note sold as kits, less what earlier goods returns took back. Previously returned
+/// compositions stay frozen, even when a later credit is backdated. Price adjustments do not take any units.
+async fn kits_left(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<SoldKit>> {
     let mut sold = Vec::new();
-    for l in &original.doc.input.lines {
-        let Some(item) = l.item_id else { continue };
-        if !l.components.is_empty() || !l.kit_deliveries.is_empty() {
-            for (units, components) in l.kit_units() {
-                sold.push(SoldKit { item, line: l.order_line, units, components });
-            }
-        }
+    for id in ids {
+        sold.extend(SoldKit::of(&invoices::load_in(conn, ctx, *id).await?));
     }
     if sold.is_empty() {
         return Ok(sold);
     }
-    let rows = sqlx::query(
-        "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices \
-        WHERE company_id = $1 AND deleted_at IS NULL AND kind = 'credit_note' AND status = 'issued'",
-    )
-    .bind(ctx.id)
-    .fetch_all(conn)
-    .await?;
-    for row in rows {
-        let doc = invoices::decode(ctx, &row)?;
-        if doc.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) != Some(original.id)
-            || !crate::excise::moves_goods(&doc)
-        {
-            continue;
+    let issued = "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices \
+        WHERE company_id = $1 AND deleted_at IS NULL AND status = 'issued' \
+        AND CASE WHEN $2::uuid[] IS NULL THEN kind = 'credit_note' ELSE id = ANY($2) END";
+    let rows = sqlx::query(issued).bind(ctx.id).bind(None::<Vec<Uuid>>).fetch_all(&mut *conn).await?;
+    let notes = rows.iter().map(|r| invoices::decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    let mut notes: Vec<_> = notes
+        .into_iter()
+        .filter(crate::excise::moves_goods)
+        .map(|n| (n.doc.issued_at.clone(), n.id, invoices::credits::references(&n), n.doc.input.lines))
+        .collect();
+    notes.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    // Which of its invoices an earlier note took a kit from can depend on others that note, or one before it, names.
+    let mut known = ids.to_vec();
+    loop {
+        let more: BTreeSet<Uuid> = notes
+            .iter()
+            .filter(|n| n.2.iter().any(|id| known.contains(id)))
+            .flat_map(|n| &n.2)
+            .filter(|id| !known.contains(id))
+            .copied()
+            .collect();
+        if more.is_empty() {
+            break;
         }
-        for l in &doc.doc.input.lines {
+        known.extend(more);
+    }
+    let others = sqlx::query(issued).bind(ctx.id).bind(&known[ids.len()..]).fetch_all(conn).await?;
+    for r in &others {
+        sold.extend(SoldKit::of(&invoices::decode(ctx, r)?));
+    }
+    for (_, _, from, lines) in &notes {
+        for l in lines {
             let Some(item) = l.item_id else { continue };
             for (units, components) in l.kit_units() {
-                take_kits(&mut sold, item, l.order_line, units, Some(components), &mut Vec::new());
+                take_kits(&mut sold, from, item, l.order_line, units, Some(components), &mut Vec::new());
             }
         }
     }
@@ -457,7 +486,7 @@ pub(crate) fn movement_day(s: &invoices::Stored, catalogue: &[Item]) -> Option<D
 /// The lots of an invoice or credit note being issued (`invoices::issue_in_series`): a sale takes its units
 /// from the document's location (first expiry first out where none are named), a credit note that takes
 /// goods back names what comes back; a kit line freezes its components (a credit note takes those of the
-/// invoice it corrects).
+/// invoices it corrects, the first it names first).
 pub async fn resolve_invoice(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -468,25 +497,19 @@ pub async fn resolve_invoice(
         return Ok(());
     }
     let catalogue = items::load_items(st, ctx).await?;
-    let original = match s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        Some(id) if s.kind == "credit_note" => Some(invoices::load_in(conn, ctx, id).await?),
-        _ => None,
-    };
-    let mut sold = match &original {
-        Some(o) => kits_left(conn, ctx, o).await?,
-        None => Vec::new(),
-    };
+    let originals = if s.kind == "credit_note" { invoices::credits::references(s) } else { Vec::new() };
+    let mut sold = kits_left(conn, ctx, &originals).await?;
     // Delivered goods an invoice bills left with their delivery note, which froze their lots and components
     // (`orders::check_invoice`): the invoice moves nothing.
     let sale = s.kind == "invoice";
     for (i, l) in s.doc.input.lines.iter_mut().enumerate().filter(|(_, l)| !(sale && l.order_line.is_some())) {
         let Some(item) = l.item_id else { continue };
-        if original.is_some() {
-            if !sold.iter().any(|k| k.item == item) {
+        if !originals.is_empty() {
+            if !sold.iter().any(|k| k.item == item && originals.contains(&k.invoice)) {
                 continue;
             }
             let mut parts = Vec::new();
-            let left = take_kits(&mut sold, item, l.order_line, l.quantity, None, &mut parts);
+            let left = take_kits(&mut sold, &originals, item, l.order_line, l.quantity, None, &mut parts);
             if !left.is_zero() {
                 return Err(AppError::field(format!("lines.{i}.quantity"), "out_of_range"));
             }

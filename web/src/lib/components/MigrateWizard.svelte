@@ -27,7 +27,7 @@
 		chart: { code: string; name: string }[];
 		counts: Record<string, number | Count>;
 		checks: { debits: string; credits: string; receivables: { trial_balance: string; documents: string }; payables: { trial_balance: string; documents: string } };
-		problems: { code: string; name?: string; customer?: string }[];
+		problems: { code: string; name?: string; customer?: string; count?: number; days?: number }[];
 		blocking: string[];
 	};
 	type Status = { id: string; source: Source; status: string; error: string | null; result: Record<string, number | Count> | null; report?: Report };
@@ -153,7 +153,7 @@
 
 	const countText = (k: string, v: number | Count | undefined) =>
 		v === undefined ? '' : typeof v === 'number' ? String(v) : `${v.count} · ${money(v.amount)}`;
-	const problem = ({ code, name = '', customer = '' }: { code: string; name?: string; customer?: string }) => (code === 'customer_by_trn' ? t('ob.matched', { contact: name, customer }) : code.startsWith('trial_balance_unavailable') || ['tally_no_billwise', 'receivables_mismatch', 'payables_mismatch', 'rounding_difference', 'number_taken', 'document_without_vat'].includes(code) ? tc('mig.problem', code) : t('mig.problem.other', { code }));
+	const problem = ({ code, name = '', customer = '', count = 0, days = 0 }: Report['problems'][number]) => (code === 'customer_by_trn' ? t('ob.matched', { contact: name, customer }) : code.startsWith('trial_balance_unavailable') || ['tally_no_billwise', 'receivables_mismatch', 'payables_mismatch', 'rounding_difference', 'number_taken', 'document_without_vat', 'bill_due_by_terms'].includes(code) ? tc('mig.problem', code, { n: count, days }) : t('mig.problem.other', { code }));
 </script>
 
 <section class="card stack" id="migrate">

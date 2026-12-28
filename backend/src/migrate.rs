@@ -1571,6 +1571,38 @@ pub mod tally {
         s.parse().ok().filter(|d: &Decimal| d.abs() <= Decimal::from(10_000_000_000_000_i64)).unwrap_or_default()
     }
 
+    /// The due date a bill reference's credit period gives: a number of days (or weeks, months, years) from `day`, or a date
+    /// of its own ("30 Days", "2 Months", "31-Jan-2026"). Only one a purchase takes: up to five years later.
+    pub(super) fn credit_due(day: Date, period: &str) -> Option<Date> {
+        due_on(day, period).filter(|due| (0..=366 * 5).contains(&(*due - day).whole_days()))
+    }
+
+    fn due_on(day: Date, period: &str) -> Option<Date> {
+        let period = v::latin_digits(period).trim().to_lowercase();
+        if let Some(date) = v::parse_date(&period) {
+            return Some(date);
+        }
+        if let [d, m, y] = period.split(['-', ' ']).filter(|x| !x.is_empty()).collect::<Vec<_>>()[..]
+            && let (Ok(d), Ok(y)) = (d.parse::<u8>(), y.parse::<i32>())
+        {
+            const MONTHS: [&str; 12] =
+                ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+            let month = MONTHS.iter().position(|x| m.starts_with(x))? as u8 + 1;
+            let year = if y < 100 { 2000 + y } else { y };
+            return Date::from_calendar_date(year, time::Month::try_from(month).ok()?, d).ok();
+        }
+        let digits = period.bytes().take_while(u8::is_ascii_digit).count();
+        // Below the last year a date can have, also in months.
+        let n: i32 = period[..digits].parse().ok().filter(|n| *n <= 3650 && day.year() < 9000)?;
+        match period[digits..].trim().chars().next() {
+            None | Some('d') => day.checked_add(time::Duration::days(n.into())),
+            Some('w') => day.checked_add(time::Duration::weeks(n.into())),
+            Some('m') => Some(crate::expenses::add_months(day, n)),
+            Some('y') => Some(crate::expenses::add_months(day, 12 * n.min(10))),
+            _ => None,
+        }
+    }
+
     fn child<'a>(n: roxmltree::Node<'a, 'a>, tag: &str) -> String {
         n.children().find(|c| c.has_tag_name(tag)).and_then(|c| c.text()).unwrap_or_default().trim().to_string()
     }
@@ -1607,6 +1639,8 @@ pub mod tally {
         };
         // Ledgers: parties become contacts (rolled into receivables/payables), the rest accounts.
         let mut ledger_kind: HashMap<String, (&str, &str)> = HashMap::new();
+        // A party's default credit period, for the references without one of their own.
+        let mut terms: HashMap<String, String> = HashMap::new();
         let mut balance: BTreeMap<String, Decimal> = BTreeMap::new();
         for l in all.iter().filter(|n| n.has_tag_name("LEDGER")) {
             let name = name_of(*l);
@@ -1615,6 +1649,7 @@ pub mod tally {
             // Tally signs debits negative.
             *balance.entry(name.clone()).or_default() -= num(&child(*l, "OPENINGBALANCE"));
             if hint == "receivable" || hint == "payable" {
+                terms.insert(name.clone(), child(*l, "BILLCREDITPERIOD"));
                 let address = l
                     .descendants()
                     .filter(|n| n.has_tag_name("ADDRESS"))
@@ -1730,13 +1765,19 @@ pub mod tally {
             let references: Vec<_> = party_entries
                 .flat_map(|e| entries(*e, &["BILLALLOCATIONS.LIST"]))
                 .filter(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
-                .map(|a| (child(a, "NAME"), child(a, "AMOUNT")))
+                .map(|a| {
+                    let own = Some(child(a, "BILLCREDITPERIOD")).filter(|p| !p.is_empty());
+                    let due = own.as_ref().or(terms.get(&party)).and_then(|p| credit_due(day, p));
+                    (child(a, "NAME"), child(a, "AMOUNT"), due)
+                })
                 .collect();
+            let due = terms.get(&party).and_then(|p| credit_due(day, p));
             let mut doc = SrcDoc {
                 id: format!("{}:{}", vtype, child(*vch, "VOUCHERNUMBER")),
                 kind: kind.into(),
                 number: child(*vch, "VOUCHERNUMBER"),
                 date,
+                due_date: due.map(|due| due.to_string()),
                 contact: party.clone(),
                 contact_name: party.clone(),
                 currency: "AED".into(),
@@ -1781,7 +1822,8 @@ pub mod tally {
             // settlement only once, even when a reference occurs on several lines.
             if v::parse_date(&doc.date).is_some_and(|date| date <= cutover) {
                 let single = references.len() == 1;
-                for (reference, raw) in references {
+                let mut open_until: Option<Date> = None;
+                for (reference, raw, due) in references {
                     // Older exports can omit the amount for a single reference.
                     let own = if single && raw.is_empty() { signed } else { num(&raw) };
                     let amount = own.abs();
@@ -1791,7 +1833,12 @@ pub mod tally {
                     let used = amount.min((*paid * sign).max(Decimal::ZERO));
                     *paid -= used * sign;
                     doc.balance += amount - used;
+                    // One due date for the document: the first of what is still open.
+                    if amount > used {
+                        open_until = [open_until, due].into_iter().flatten().min();
+                    }
                 }
+                doc.due_date = open_until.map(|due| due.to_string()).or(doc.due_date);
                 doc.balance = doc.balance.min(doc.total);
             }
             b.documents.push(doc);
@@ -2257,6 +2304,9 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let (mut ar_docs, mut ap_docs) = (Decimal::ZERO, Decimal::ZERO);
     let now = rfc3339(OffsetDateTime::now_utc());
     let mut taxes_seen: BTreeMap<String, Decimal> = BTreeMap::new();
+    // Bills whose due date is worked out from the company's payment terms.
+    let mut by_terms: Vec<String> = Vec::new();
+    let supplier_profiles = crate::suppliers::load_all(st, ctx).await?;
     for d in &b.documents {
         if !DOC_KINDS.contains(&d.kind.as_str()) {
             continue;
@@ -2444,6 +2494,9 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let share = tax.checked_mul(d.balance).and_then(|x| x.checked_div(d.total)).map(round2).unwrap_or_default();
             crate::opening::bill_vat(&mut e, money(d.balance), share);
             e.normalize();
+            if crate::opening::due_by_terms(&mut e, date, &supplier_profiles, profile.payment_terms_days) {
+                by_terms.push(d.number.clone());
+            }
             if let Err(err) = e.validate() {
                 problems.push(json!({ "code": "bill_invalid", "number": d.number, "detail": format!("{err:?}").chars().take(200).collect::<String>() }));
                 continue;
@@ -2457,6 +2510,11 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     if !without_vat.is_empty() {
         let first = &without_vat[..without_vat.len().min(20)];
         problems.push(json!({ "code": "document_without_vat", "count": without_vat.len(), "numbers": first }));
+    }
+    if !by_terms.is_empty() {
+        let first = &by_terms[..by_terms.len().min(20)];
+        problems.push(json!({ "code": "bill_due_by_terms", "count": by_terms.len(),
+                              "days": profile.payment_terms_days, "numbers": first }));
     }
     // Receivables and payables in the trial balance should equal the open documents.
     let control = |code: &str| by_code.get(code).copied().unwrap_or_default();
@@ -2907,6 +2965,49 @@ mod tests {
         let returned = voucher("Receipt", "Atlas", "Agst Ref", "500");
         assert_eq!(open(&[bill.clone(), paid.clone()]), [(d(500), d(0))]);
         assert_eq!(open(&[bill, paid, returned]), [(d(500), d(500))]);
+    }
+
+    #[test]
+    fn a_tally_reference_falls_due_by_its_credit_period() {
+        let day = |s: &str| v::parse_date(s).unwrap();
+        let from = day("2026-01-31");
+        for (period, due) in [
+            ("30 Days", Some("2026-03-02")),
+            ("0", Some("2026-01-31")),
+            ("2 Weeks", Some("2026-02-14")),
+            ("1 Month", Some("2026-02-28")),
+            ("1 Year", Some("2027-01-31")),
+            ("15-Mar-2026", Some("2026-03-15")),
+            ("15-Mar-26", Some("2026-03-15")),
+            ("2026-03-15", Some("2026-03-15")),
+            ("", None),
+            ("on delivery", None),
+            ("99999999999 Days", None),
+            ("20 Years", None),
+            ("30-Jan-2026", None),
+        ] {
+            assert_eq!(tally::credit_due(from, period), due.map(day), "{period}");
+        }
+        assert_eq!(tally::credit_due(Date::MAX, "12 Months"), None);
+        // The reference's own terms, else the party's; of two, the first one still open.
+        let xml = r#"<ENVELOPE>
+            <LEDGER NAME="Atlas"><PARENT>Sundry Creditors</PARENT><BILLCREDITPERIOD>60 Days</BILLCREDITPERIOD></LEDGER>
+            <VOUCHER VCHTYPE="Purchase"><DATE>20260101</DATE><VOUCHERNUMBER>P1</VOUCHERNUMBER><PARTYLEDGERNAME>Atlas</PARTYLEDGERNAME>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>1000</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>A</NAME><BILLCREDITPERIOD>30 Days</BILLCREDITPERIOD><AMOUNT>400</AMOUNT></BILLALLOCATIONS.LIST>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>New Ref</BILLTYPE><NAME>B</NAME><AMOUNT>600</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+            <VOUCHER VCHTYPE="Payment"><DATE>20260201</DATE>
+                <LEDGERENTRIES.LIST><LEDGERNAME>Atlas</LEDGERNAME><AMOUNT>-400</AMOUNT>
+                    <BILLALLOCATIONS.LIST><BILLTYPE>Agst Ref</BILLTYPE><NAME>A</NAME><AMOUNT>-400</AMOUNT></BILLALLOCATIONS.LIST>
+                </LEDGERENTRIES.LIST>
+            </VOUCHER>
+        </ENVELOPE>"#;
+        for (cut, due) in [("2026-01-31", "2026-01-31"), ("2026-02-28", "2026-03-02")] {
+            let b = tally::parse(xml, day(cut)).unwrap();
+            assert_eq!(b.documents[0].due_date.as_deref(), Some(due), "{cut}");
+        }
     }
 
     #[test]

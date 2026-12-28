@@ -150,6 +150,7 @@ export const SYNONYMS = {
 		rate: ['exchangerate', 'rate', 'fxrate'],
 		total: ['total', 'invoicetotal', 'billtotal', 'amount', 'totalamount', 'gross'],
 		vat: ['vatamount', 'taxamount', 'vat', 'totaltax', 'totalvat', 'vatinthetotal'],
+		vat_taken_back: ['vattakenback', 'inputvatreversed', 'vatreversed'],
 		open: ['balance', 'balancedue', 'amountdue', 'open', 'openamount', 'outstanding', 'outstandingamount', 'due_amount', 'dueamount'],
 		credit: ['iscredit', 'iscreditnote', 'creditnote', 'documenttype', 'type', 'credit']
 	}
@@ -814,6 +815,8 @@ export type OpeningRow = {
 	total?: string;
 	/** The VAT in the total, when the file has it. */
 	vat?: string;
+	/** A bill's: the input VAT the old app had taken back by the cut-over. */
+	vat_taken_back?: string;
 	open: string;
 	credit: boolean | null;
 };
@@ -825,6 +828,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat | ''):
 	const open = amount(balance) ?? (balance ? INVALID_CELL : '');
 	const total = amount(get('total'));
 	const vat = amount(get('vat'));
+	const taken = amount(get('vat_taken_back'));
 	const kind = documentKind(get('credit'));
 	const credit = kind === null ? null : kind === 'credit' || open.startsWith('-');
 	const abs = (x: string | null) => (x && x.startsWith('-') ? x.slice(1) : (x ?? undefined));
@@ -838,6 +842,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat | ''):
 		rate: get('rate') ? (exactDecimal(get('rate')) ?? INVALID_CELL) : undefined,
 		total: get('total') && total === null ? INVALID_CELL : abs(total),
 		vat: get('vat') && vat === null ? INVALID_CELL : abs(vat),
+		vat_taken_back: get('vat_taken_back') && taken === null ? INVALID_CELL : abs(taken),
 		open: abs(open) ?? '',
 		credit
 	};

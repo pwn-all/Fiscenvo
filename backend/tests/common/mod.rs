@@ -760,3 +760,9 @@ pub async fn edit_sealed(
         .await
         .unwrap();
 }
+
+/// Expense claim `claim` as if submitted on `day`: a receipt counts from the day the company gets it.
+pub async fn handed_in(db: &sqlx::PgPool, base: &str, recovery: &str, claim: &str, day: &str) {
+    edit_sealed(db, base, recovery, "expense_claims", claim, |d| d["submitted_at"] = json!(format!("{day}T08:00:00Z")))
+        .await;
+}

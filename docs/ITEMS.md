@@ -164,7 +164,8 @@ require the lower of cost and net realisable value. Estimate selling price less 
 Post the difference via `POST /items/:id/movements` with `kind: "value"`, `quantity: "0"`, date, reason
 and signed AED `value`. A negative amount debits 5100 and credits 1200, reducing average cost without
 moving units. Ten units at 50 written down by 120 now cost 38 each. A positive reversal cannot exceed
-the write-down still attached to stock (`422 value: exceeds_writedown`). Sales consume it proportionally. A sale
+the write-down still attached to stock (`422 value: exceeds_writedown`). Sales consume it proportionally, and goods that
+come back on a credit note bring back the part they left with. A sale
 dated back before a reversal can cut what that reversal restores; it never blocks a later entry (IAS 2.33 asks for a
 new assessment in each period). When the supplier's bill changes the price of units written down, they stay at the value
 written down to, and 5100 takes the change of the loss (IAS 2.9): ten units at 10 written down to 20 and then billed at 5
@@ -204,12 +205,17 @@ formula; the Inventory account always equals the valuation):
   Goods returned on the day they were sold come back after the sale.
 - A cancelled sale or returned goods come back **at the cost they left at**, with what corrected it since (the
   supplier's price, freight, the receipt that covered units sold short): a sale credited in full leaves no cost of sales, a
-  part its proportion. One bought at 100 and sold, another bought at 300: the first comes back at 100, not at 300. Goods an
+  part its proportion. They bring the write-down they left with, so it can be reversed and a dearer bill raises the loss
+  first: ten at 10 written down to 4, sold, returned and then billed at 12 are worth 40, with a loss of 80. One bought at 100 and sold, another bought at 300: the first comes back at 100, not at 300. Goods an
   order delivered come back at the cost of the delivery notes the credited invoice billed; a credit note for several
   invoices takes from them in proportion to the units on each. Units without their sale (an invoice from another app, more
   units than it sold) come back at the average.
 - What stays in stock is worth its units at the average, rounded once, and what leaves is the difference. Of 100 units at
   0.015, each sold on its own, 90 cost 1.35, the 10 left are worth 0.15 and the last leaves nothing.
+- A bill's price or a landed cost is rounded once over all that hold its receipt's units: the stock first, then the sales
+  and then the assembly orders, each in the order they were recorded; each takes the rounded running total less what those
+  before it took. 1.01 for two units is 0.51 and 0.50, whether the second was sold or is in a finished item, and a
+  document entered later never changes the share of an earlier one.
 - The rules for returns and rounding, and finished goods that carry their components' later cost
   ([Kits and assembly](#kits-and-assembly)), hold for what is dated after the days a company had closed or filed when it was
   upgraded to them (`companies.ledger_rules2_from`); those days keep the figures they had.
@@ -218,7 +224,8 @@ formula; the Inventory account always equals the valuation):
 - The supplier's price reaches the average its receipt went into: a bill 200 dearer for 100 of 200 like units, 100 of
   them sold since, adds 100 to the stock and 100 to cost of sales, as if the goods had come in at the bill's price. A
   transfer takes its share along, and so do the finished goods of an assembly order. Units sold short after a write-down
-  stay owed at the value written down to: the difference is cost of sales, the loss in 5100 stays as it was.
+  stay owed at the value written down to: the difference is cost of sales, the loss in 5100 stays as it was (on days closed
+  before `ledger_rules2_from` they are owed at the average the bill gives, as they were then).
 - A receipt of an order in another currency is worth the line's amount in that currency at the rate of its day, rounded
   once: a million units at USD 0.01 and 3.6725 are AED 36,725.00, and USD 10,000 are owed and revalued until billed.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
@@ -528,9 +535,10 @@ rounding when stock history is replayed.
   made, and count there. Later sales, returns, transfers and counts never split it again: goods sold when it was dated and
   returned later bring their share of it back into stock with their cost.
 - Which units are still in stock: first in, first out per location. A location gives out (sells, writes off,
-  sends) its oldest units; a transfer carries the units it takes; units given out before any were there (a
+  sends) the units of the batches and serials named, as the receipt that brought them, else its oldest units; a transfer carries the units it takes; units given out before any were there (a
   backorder) are the units of the receipt that later covers them, wherever they went. A customer return brings
-  back the units of its own sale (without one, those sold last), oldest of them first, after the day's sales;
+  back from its own sale the batches and serials it names, else the units sold first (without its sale, those sold last),
+  after the day's sales: with serials X and Y sold together and X returned, freight that comes later for X's receipt is stock;
   write-offs, assemblies and transfers never come back. So freight on 10 units of which 9 were sold, with 100
   received since, adds 10% to stock and 90% to cost of sales; on 10 units oversold by 5 and 10 returned, 50%
   each; on 10 units sold before they were received and all returned before the freight's date, all of it is
@@ -563,7 +571,8 @@ their production and use are excise events, `422 components.<i>.item_id: invalid
   components from the line's (or note's) location at their average cost; the cost of sales is theirs. A
   confirmed sales order of kits reserves their components. The components are frozen on the line when the document is
   issued. For a cancellation or goods return (VAT Decree-Law Art. 61(1)(a), (d)), the credit note uses
-  the original invoice's components even if the kit was later edited or its definition removed.
+  the original invoice's components even if the kit was later edited or its definition removed. A credit note for several
+  invoices takes the kits back from whichever of them sold them, the first it names first.
   Kit components carry no batch or serial tracking (their sale names none).
 - **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)
   takes the components (with their batches or serials) and produces the finished item at the components'

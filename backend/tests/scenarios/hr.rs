@@ -715,6 +715,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
                           "vat_document": "simplified", "category": "travel" });
     raj.post(&p(&format!("claims/{claim}/receipts")), receipt).await;
     let submitted = raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
+    crate::common::handed_in(&co.db, &base, &co.recovery_key, &claim, "2026-10-12").await;
     fatima.post(&p(&format!("claims/{claim}/approve")), json!({"updated_at":submitted["updated_at"]})).await;
     fatima.put(&p(&format!("claims/{claim}/payroll")), json!({ "run_id": oct_id, "employee_id": rajesh })).await;
     fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;

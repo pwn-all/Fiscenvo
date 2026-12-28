@@ -13247,4 +13247,9 @@ export const es: Record<string, string> = {
   "reg.group.unread": "Los umbrales cuentan todo su grupo de IVA. Se muestran cuando inicia sesión un propietario de todos los miembros, o cuando cada miembro da acceso a sus libros para la declaración del grupo.",
   "vd.corrected_before": "Corregido antes en declaraciones posteriores",
   "vd.corrected_row": "Declaración hasta {end}, casilla {box}: {amount}, IVA {vat}",
+  "bd.previous_return": "El IVA de esta factura se incluyó en una declaración presentada desde la aplicación que usaba antes, y esa declaración se pagó.",
+  "ob.field.vat_taken_back": "IVA soportado ya devuelto",
+  "ob.due_by_terms": "{n} facturas de proveedor no tienen vencimiento en el archivo: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
+  "mig.problem.bill_due_by_terms": "{n} facturas de proveedor no tienen vencimiento ni condiciones de pago en la aplicación anterior: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
+  "err.reverse_charge_books_closed": "Sus libros están cerrados en la fecha de suministro, pero la declaración del IVA de esa fecha aún no se ha presentado. El IVA que usted mismo liquida por esta compra corresponde a esa declaración: retrase la fecha de cierre de los libros a un día anterior a la de suministro, registre la compra y vuelva a cerrar los libros.",
 };

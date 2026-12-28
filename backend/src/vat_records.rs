@@ -77,6 +77,8 @@ struct WriteOffIn {
     reason: Option<String>,
     notified_on: String,
     notice_file_id: Option<Uuid>,
+    /// An invoice brought over: the previous app's return reported its VAT, and it was paid.
+    previous_return_settled: bool,
 }
 
 /// Writes off what the customer still owes, or part of it, as a bad debt and claims the VAT on it back
@@ -134,7 +136,7 @@ async fn write_off(
     }
     let no_relief = !crate::filings::purchase_registration(&st, &ctx).await?(date);
     if !no_relief {
-        ensure_reported(&st, &ctx, &s, date).await?;
+        ensure_reported(&st, &ctx, &s, date, req.previous_return_settled).await?;
     }
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
@@ -150,6 +152,7 @@ async fn write_off(
         after_credits: Some((c.gross, c.vat_aed)),
         account,
         no_relief,
+        previous_return_settled: req.previous_return_settled && s.imported.is_some(),
     });
     // More than was owed on its date (retention released only later, B151): not written off then.
     if !s.doc.bad_debts().consistent {
@@ -167,18 +170,29 @@ async fn write_off(
 
 /// `409 vat_not_reported` unless the return of the supply's period is filed: the relief adjusts output tax "paid for
 /// any previous Tax Period" (Art. 64(1)). A document brought over at a cut-over was reported in the previous app's
-/// returns (docs/MIGRATION.md).
-async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored, date: Date) -> AppResult<()> {
-    if s.imported.is_some() {
-        return Ok(());
+/// return, which nothing here knows: `422 previous_return_settled: required` until the user confirms it (`confirmed`),
+/// once per invoice. The return of the period the company moved in is filed here, with that app's figures
+/// (`filings::PreviousApp`): it counts like any other.
+async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored, date: Date, confirmed: bool) -> AppResult<()> {
+    if s.imported.is_some() && s.doc.totals().tax_total.is_zero() {
+        return Ok(()); // nothing to relieve
     }
     let not_reported =
         || AppError::conflict("vat_not_reported", "The VAT return of this invoice's period is not filed yet");
     let supplied = crate::filings::tax_date(s).ok_or_else(not_reported)?;
+    let group = crate::vat_group::load(st, ctx).await?;
+    let member = group.as_ref().and_then(|g| Some((g, g.member(ctx.id).filter(|m| m.covers(supplied))?)));
+    if let Some(cutover) = s.imported
+        && !crate::filings::reported_here(st, ctx, member, supplied, cutover).await?
+    {
+        if confirmed || s.doc.write_offs.iter().any(|w| w.previous_return_settled) {
+            return Ok(());
+        }
+        return Err(AppError::field("previous_return_settled", "required"));
+    }
     // By the dates of the return filed: the tax calendar may have changed since (monthly to quarterly).
     let mut filer = ctx.id;
-    if let Some(group) = crate::vat_group::load(st, ctx).await?
-        && group.member(ctx.id).is_some_and(|m| m.covers(supplied))
+    if let Some((group, _)) = member
         && group.representative != ctx.id
     {
         let locked: bool = sqlx::query_scalar(

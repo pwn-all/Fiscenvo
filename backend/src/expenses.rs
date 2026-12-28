@@ -567,6 +567,10 @@ pub struct ExpenseData {
     /// `mark_late_recovery`): later returns stop listing it (`filings::vat_inputs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub late_recovery: Option<LateRecovery>,
+    /// The input tax the previous app had taken back on an open bill brought over, when it said so (set on import only);
+    /// `None`: all of it once six months had passed since the due date by the cut-over (`input_vat_changes_with`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vat_taken_back: Option<Decimal>,
     /// The payment voucher of a purchase paid when bought (a bill's are on its payments), given once when first
     /// printed (B087, `vouchers.rs`); set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,6 +653,7 @@ impl Default for ExpenseData {
             paid_in_cash: false,
             bad_debt_notice: None,
             late_recovery: None,
+            vat_taken_back: None,
             voucher: None,
             document_fx: false,
             credit_on_receipt: false,
@@ -1940,7 +1945,8 @@ impl StoredExpense {
     /// - a payment in cash that takes the value paid in cash above `CASH_LIMIT`, or a payment another way that brings
     ///   it back under, takes the input tax back or recovers it on its day (Art. 54(3)).
     ///
-    /// Each happens on the tax point at the earliest.
+    /// Each happens on the tax point at the earliest, on a bill brought over after the cut-over. What the previous app had
+    /// taken back by then (`vat_taken_back`) is held from the start: never taken back twice, recovered here as it is paid.
     pub fn input_vat_changes(&self) -> Vec<InputVatChange> {
         self.input_vat_changes_with(Default::default())
     }
@@ -1955,6 +1961,7 @@ impl StoredExpense {
             return Vec::new();
         }
         let Some(tp) = d.tax_point() else { return Vec::new() };
+        let first = self.imported.and_then(Date::next_day).map_or(tp, |day| day.max(tp));
         let mut vat = [Decimal::ZERO; 2];
         for (p, amount) in d.input_vat_lines(residual) {
             vat[usize::from(p.self_assessed())] += amount;
@@ -1977,9 +1984,14 @@ impl StoredExpense {
                 d.paid().iter().filter(|p| dated(p, six).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
             (payable - paid).max(Decimal::ZERO)
         };
-        // A bill brought over whose six months ended by the cut-over is the previous app's to reduce and to recover.
         let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
-        let reduced_on = reduced_on.filter(|r| self.imported.is_none_or(|cut| *r > cut));
+        // Of what a bill brought over still asked, the part whose input tax the previous app had taken back.
+        let taken = match (self.imported, d.vat_taken_back) {
+            (None, _) => Decimal::ZERO,
+            (_, Some(tax)) => (payable * tax / (v9 + v10)).clamp(Decimal::ZERO, payable),
+            (Some(cut), None) if reduced_on.is_some_and(|r| r <= cut) => payable,
+            _ => Decimal::ZERO,
+        };
         let notice = d.bad_debt_notice.as_ref().and_then(|n| Some((v::parse_date(&n.date)?, n.amount)));
         // The share of the input tax taken back on `t`, and whether the cash limit takes it then.
         let corrections: Vec<_> =
@@ -2000,7 +2012,8 @@ impl StoredExpense {
                     remaining[b] = remaining[b].max(Decimal::ZERO);
                 }
             }
-            let share = if gross > Decimal::ZERO { six.max(written_off) / gross } else { Decimal::ZERO };
+            let owed = six.max(written_off).max(taken.min(unpaid(t, false)));
+            let share = if gross > Decimal::ZERO { owed / gross } else { Decimal::ZERO };
             (remaining, share)
         };
         let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
@@ -2022,16 +2035,17 @@ impl StoredExpense {
         let supplier =
             window.map_or(Decimal::ZERO, |w| w.amount.unwrap_or_else(|| d.supplier_input_vat() + residual_supplier()));
         let days: std::collections::BTreeSet<Date> =
-            [Some(tp), reduced_on, notice.map(|n| n.0), deferred_from, released_on]
+            [Some(first), reduced_on, notice.map(|n| n.0), deferred_from, released_on]
                 .into_iter()
                 .flatten()
                 .chain(d.paid().iter().flat_map(|p| [dated(p, true), dated(p, false)]).flatten())
                 .chain(credits.iter().map(|c| c.0))
-                .map(|t| t.max(tp))
+                .map(|t| t.max(first))
                 .collect();
         // What 1310 holds and what moved from the cost to 1300, by box: changes are their differences, so the rounding
         // of each state never adds up to a cent left over.
-        let (mut held, mut moved) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
+        let held_before = |vat: Decimal| round2(vat * taken / payable);
+        let (mut held, mut moved) = ((held_before(v9), held_before(v10)), (Decimal::ZERO, Decimal::ZERO));
         let mut out = Vec::new();
         for t in days {
             let k = recovers(t);
@@ -2066,9 +2080,9 @@ impl StoredExpense {
                 _ if !cost.is_zero() => "cash",
                 _ if released_on == Some(t) && suspended < Decimal::ZERO => "released",
                 _ if deferring => "deferred",
-                _ if suspended < Decimal::ZERO && credits.iter().any(|c| c.0.max(tp) == t) => "credited",
+                _ if suspended < Decimal::ZERO && credits.iter().any(|c| c.0.max(first) == t) => "credited",
                 _ if suspended < Decimal::ZERO => "paid",
-                _ if notice.is_some_and(|(on, _)| on.max(tp) == t) => "bad_debt",
+                _ if notice.is_some_and(|(on, _)| on.max(first) == t) => "bad_debt",
                 _ => "unpaid",
             };
             out.push(InputVatChange { date: t, reason, box9, box10, suspended, cost });
@@ -2549,6 +2563,7 @@ pub(crate) async fn insert_row(
     data.plan_as_bill(crate::invoices::today());
     // Recorded afterwards only (`change_payments`, `record_notice`, `vouchers.rs`), never taken from a body.
     (data.payments, data.bad_debt_notice, data.voucher, data.late_recovery) = (Some(Vec::new()), None, None, None);
+    data.vat_taken_back = None; // of a bill brought over only (`opening.rs`)
     crate::ledger::hold_lease(conn, ctx, &data).await?;
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
@@ -2785,6 +2800,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     data.stock_by_payment = e.data.stock_by_payment;
     data.rate_unchecked = false; // saving it is the check
     data.late_recovery = e.data.late_recovery.clone();
+    data.vat_taken_back = e.data.vat_taken_back;
     data.document_fx = e.data.document_fx;
     if e.data.credit_note && e.data.has_reverse_charge() && data.credit_note {
         data.credit_on_receipt = e.data.credit_on_receipt;
@@ -2923,7 +2939,8 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     let late_invoice = e.data.recoverable_percent.is_zero()
         && !data.recoverable_percent.is_zero()
         && data.tax_point() > e.data.tax_point()
-        && !filings::is_locked(&st.db, ctx.id, data.tax_point()).await?;
+        && !filings::is_locked(&st.db, ctx.id, data.tax_point()).await?
+        && filings::is_filed(&st.db, ctx.id, e.data.tax_point()).await?;
     ensure_open(&st, &ctx, &e.data, e.imported).await.map_err(|err| match err {
         AppError::Api { code: "period_locked", .. } if late_invoice => AppError::conflict(
             "late_tax_invoice",
@@ -3204,7 +3221,7 @@ async fn ensure_enterable(
 
 /// `409 period_locked` unless every day a new purchase posts on is open. Under the reverse charge the VAT falls due on
 /// the date of supply (Decree-Law Arts. 25, 48), also when the invoice arrives after that period's return is filed:
-/// `409 reverse_charge_filed` says what to do then.
+/// `409 reverse_charge_filed` says what to do then, `409 reverse_charge_books_closed` when only the books are closed.
 pub(crate) async fn ensure_days_open(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3221,6 +3238,14 @@ pub(crate) async fn ensure_days_open(
         || filings::is_locked(&st.db, ctx.id, data.tax_point()).await?
     {
         return Err(refused);
+    }
+    if !filings::is_filed(&st.db, ctx.id, declared).await? {
+        return Err(AppError::conflict(
+            "reverse_charge_books_closed",
+            "The books are closed on the date of supply, but its VAT return is not filed: the VAT you account for on this \
+             purchase belongs to it. Set the day the books are closed up to back before that date, record the purchase, \
+             and close the books again",
+        ));
     }
     Err(AppError::conflict(
         "reverse_charge_filed",
@@ -5741,6 +5766,24 @@ mod tests {
         assert_eq!(changes(&old), [("2027-07-01".into(), "unpaid", d("-50.00"))]);
         old.imported = Some(day("2027-07-01"));
         assert!(changes(&old).is_empty());
+        // Taken back there, it is recovered here as the bill is paid, and a supplier's notice takes nothing more.
+        let halves: &[_] = &[("2027-08-10", "525", "bank_transfer"), ("2027-11-01", "525", "bank_transfer")];
+        let recovered = [("2027-08-10".into(), "paid", d("25.00")), ("2027-11-01".into(), "paid", d("25.00"))];
+        let mut old = unpaid_bill("1000", "2026-12-31", halves);
+        old.imported = Some(day("2027-07-31"));
+        assert_eq!(changes(&old), recovered);
+        old.data.bad_debt_notice = Some(BadDebtNotice { date: "2027-08-05".into(), amount: d("1050") });
+        assert_eq!(changes(&old), recovered);
+        // The old app says it took nothing back: it goes back on the first day here.
+        (old.data.bad_debt_notice, old.data.vat_taken_back) = (None, Some(Decimal::ZERO));
+        assert_eq!(changes(&old)[0], ("2027-08-01".into(), "unpaid", d("-50.00")));
+        assert_eq!(changes(&old)[1..], recovered);
+        // It took all of it on a notice before the six months, or 20 of the 50: the last to be paid.
+        let mut old = unpaid_bill("1000", "2027-06-30", halves);
+        (old.imported, old.data.vat_taken_back) = (Some(day("2027-07-31")), Some(d("50")));
+        assert_eq!(changes(&old), recovered);
+        old.data.vat_taken_back = Some(d("20"));
+        assert_eq!(changes(&old), [("2027-11-01".into(), "paid", d("20.00"))]);
         // Half paid before: only the unpaid half; the later payment restores exactly that half.
         let half = unpaid_bill(
             "1000",

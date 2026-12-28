@@ -103,6 +103,7 @@ async fn reverse_charged_claim_keeps_the_receipt_total_and_both_vat_boxes() {
     assert_eq!(err["fields"]["tax_exchange_rate"], "required");
     u.post(&receipts, receipt).await;
     let c = u.post(&format!("{path}/submit"), json!({})).await;
+    crate::common::handed_in(&co.db, &base, &co.recovery_key, &id(&claim), "2026-11-12").await;
     let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
     assert_eq!(d(&approved["total_aed"]), dec("1000"));
     let t = check_books(u, &base, "2026-11-30", "Claim with imported services", Expect::default()).await;
@@ -145,6 +146,7 @@ async fn reverse_charge_rounds_to_fils_after_currency_conversion() {
     )
     .await;
     let c = u.post(&format!("{path}/submit"), json!({})).await;
+    crate::common::handed_in(&co.db, &base, &co.recovery_key, &id(&claim), "2026-11-12").await;
     let approved = u.post(&format!("{path}/approve"), json!({"updated_at":c["updated_at"]})).await;
     assert_eq!(d(&approved["total_aed"]), dec("367.62"));
 
@@ -519,6 +521,7 @@ async fn services_company_year() {
         khalid.post(&format!("{c}/receipts"), r).await;
     }
     let submitted = khalid.post(&format!("{c}/submit"), json!({})).await;
+    crate::common::handed_in(&co.db, &base, &co.recovery_key, &id(&claim), "2026-11-12").await;
     omar.fails(StatusCode::FORBIDDEN, "POST", &format!("{c}/approve"), Some(json!({}))).await;
     let approved = co
         .owner

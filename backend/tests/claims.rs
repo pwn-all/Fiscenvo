@@ -75,11 +75,9 @@ async fn expense_claims_end_to_end() {
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
         "bank": { "iban": "AE070331234567890123456" }
     });
-    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let base = format!("/api/companies/{cid}");
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let recovery = made["recovery_key"].as_str().unwrap().to_string();
+    let base = format!("/api/companies/{}", id(&made["company"]));
     ceo.ok(
         "PUT",
         &format!("{base}/tax-settings"),
@@ -238,6 +236,7 @@ async fn expense_claims_end_to_end() {
     assert_eq!(lina.ok("GET", &format!("{claims}/count"), None).await["rejected"], 1);
     lina.ok("PUT", &format!("{claims}/{c1_id}"), Some(json!({ "title": "Abu Dhabi client visit (with folio)" }))).await;
     let c1 = lina.ok("POST", &format!("{claims}/{c1_id}/submit"), None).await;
+    common::handed_in(&db, &base, &recovery, &c1_id, "2026-11-10").await;
 
     // An admin never decides on their own claim; the owner does.
     let c3 = sara.ok("POST", &claims, Some(json!({ "title": "Parking" }))).await;
@@ -249,6 +248,7 @@ async fn expense_claims_end_to_end() {
     )
     .await;
     let c3 = sara.ok("POST", &format!("{claims}/{c3_id}/submit"), None).await;
+    common::handed_in(&db, &base, &recovery, &c3_id, "2026-11-10").await;
     let (status, err) = sara.call("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_claim")));
 
@@ -335,6 +335,7 @@ async fn expense_claims_end_to_end() {
 
     // --- Reimbursed with a payroll run, outside the WPS file -------------------------------------------
     let c2 = omar.ok("POST", &format!("{claims}/{c2_id}/submit"), None).await;
+    common::handed_in(&db, &base, &recovery, &c2_id, "2026-11-10").await;
     ceo.ok("POST", &format!("{claims}/{c3_id}/approve"), Some(json!({"updated_at":c3["updated_at"]}))).await;
     let c2 = ceo.ok("POST", &format!("{claims}/{c2_id}/approve"), Some(json!({"updated_at":c2["updated_at"]}))).await;
     assert_eq!(c2["total_aed"], "315.00");
@@ -562,15 +563,14 @@ async fn booked_claim_expense_keeps_what_is_owed() {
         "vat_registered": true, "trn": "100123456700003",
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
     });
-    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let base = format!("/api/companies/{cid}");
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let recovery = made["recovery_key"].as_str().unwrap().to_string();
+    let base = format!("/api/companies/{}", id(&made["company"]));
     let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
     let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
     ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
     let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    common::handed_in(&db, &base, &recovery, &id(&c), "2026-11-10").await;
     ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     let mut e = ceo.ok("GET", &format!("{base}/expenses"), None).await[0].clone();
     let path = format!("{base}/expenses/{}", id(&e));
@@ -632,6 +632,7 @@ async fn booked_claim_expense_keeps_what_is_owed() {
         c["receipts"].as_array().unwrap().iter().map(|r| r["vat_recoverable"].as_bool().unwrap()).collect();
     assert_eq!(recoverable, [true, false]);
     let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    common::handed_in(&db, &base, &recovery, &id(&c), "2026-11-10").await;
     let c =
         ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     assert_eq!(c["total_aed"], "7938.00", "2 × USD 1,050 at the card's 3.78");
@@ -707,6 +708,7 @@ async fn undone_reimbursement_retires_an_earlier_voucher() {
     let r = receipt("Office Mart", "105", "5", Some("100111222333003"), "simplified", "office");
     ceo.ok("POST", &format!("{base}/claims/{}/receipts", id(&c)), Some(r)).await;
     let c = ceo.ok("POST", &format!("{base}/claims/{}/submit", id(&c)), None).await;
+    common::handed_in(&db, &base, &recovery, &id(&c), "2026-11-10").await;
     ceo.ok("POST", &format!("{base}/claims/{}/approve", id(&c)), Some(json!({"updated_at":c["updated_at"]}))).await;
     let claimed = id(&ceo.ok("GET", &format!("{base}/expenses"), None).await[0]);
     let bought = ceo

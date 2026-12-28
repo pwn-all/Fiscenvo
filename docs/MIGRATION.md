@@ -81,11 +81,18 @@ later changes the VAT of an open period:
 
 - a **credit note** on an invoice gives its VAT back in box 1 and in the books on the day of the note (Decree-Law
   8/2017 Arts. 61-63), at most the VAT the invoice holds;
-- a **bad debt** relieves the VAT of what is unpaid (Art. 64(1)), and the rest is the cost;
+- a **bad debt** relieves the VAT of what is unpaid (Art. 64(1)), and the rest is the cost, once that VAT was reported and
+  paid: in the return of the period you moved in, filed here, or in one of the old app's, which you confirm once per invoice
+  ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief));
 - a **bill** still unpaid six months after its due date gives its input tax back (Executive Regulation Art. 54(2)) in
   the return of that day, and recovers it when it is paid; a supplier's bad-debt notice works as on any bill. Only days
-  after the cut-over count: a bill whose six months ended by then was reduced in the old app, and its recovery on
-  payment is entered by hand in box 9's adjustment column;
+  after the cut-over count. What the old app had taken back by then is never taken back again, and is recovered here as the
+  bill is paid, once: all of it when the six months ended by the cut-over, else nothing, unless the opening item says how
+  much (`vat_taken_back`). Taken back less than was due, the rest goes back on the first day here. The recovery books Dr
+  1300, Cr 1310: put what the old app held as input VAT taken back on 1310 in the opening journal;
+- a **bill without a due date** in the source gets one, as its six months run from it: from its own credit period (Tally),
+  else its supplier's payment terms, else your company's. The check lists the last ones (`bill_due_by_terms` with `count`,
+  `days` and up to 20 `numbers`; `due_by_terms` for a spreadsheet): correct the terms, or the due date on the purchase later;
 - a payment changes nothing about it.
 
 An invoice is stored as a standard-rated line of the net whose 5% is the VAT, and an out-of-scope line of the rest, which
@@ -127,7 +134,7 @@ Cabinet Decision 74 of 2023, Article 2).
 For an app without a connector here (or a manual ledger), Settings → Import / Export → **Open invoices and bills at the
 cut-over** brings in the customers' invoices and credit notes, or the suppliers' bills and credit notes, still open at
 the cut-over, from the old app's aged receivables or payables export (CSV or XLSX, mapped in the browser: number, date,
-due date, customer or supplier, TRN, currency, exchange rate, total, the VAT in the total, what is still open, a type
+due date, customer or supplier, TRN, currency, exchange rate, total, the VAT in the total, what is still open, a the input VAT already taken back on a bill, a type
 column for credit notes). Step by step: what and when, the file, the columns, then a check before the import. A CSV is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or
 Western (1252) Excel, whichever gives whole words.
 
@@ -180,7 +187,9 @@ Safeguards, because such a document never reaches a VAT return:
 
 `POST /api/companies/:cid/opening-items/preview` and `/opening-items/import` take
 `{ cutover, kind: "invoices" | "bills", vat?: "included" | "none", rows: [{ number, date, due_date?, contact, trn?,
-currency?, rate?, total?, vat?, open, credit? }] }` (at most 2,000 rows) and answer `{ cutover, kind, new, customers_new, already, amount, checks: { account,
+currency?, rate?, total?, vat?, vat_taken_back?, open, credit? }] }` (at most 2,000 rows; `vat_taken_back`: bills, of the
+input tax on what is open, `422 rows.N.vat_taken_back: out_of_range` above it) and answer `{ cutover, kind, new, customers_new,
+already, amount, due_by_terms: { count, days, numbers }, checks: { account,
 journal, documents, difference, matches } }`.
 
 ## Choosing the cut-over date
@@ -296,7 +305,8 @@ by period and run the move once per file, which brings nothing twice).
 - Open amounts come from **bill-wise details** (New Ref against Agst Ref). When a purchase
   [splits into several references](https://help.tallysolutions.com/credit-purchases/), the importer
   nets each reference separately for that party and adds the remainders. Entries against a reference count with their
-  sign, so a receipt that bounced and was reversed settles nothing. Without them every document
+  sign, so a receipt that bounced and was reversed settles nothing. The due date is the earliest of the references still
+  open, by their credit period (`BILLCREDITPERIOD`: days, weeks, months or a date), else by the party's own. Without them every document
   goes to the archive and the report warns that receivables come over as one balance.
 
 ## Limits

@@ -164,13 +164,17 @@ The claim's total is frozen at approval: the expenses' totals in AED. Reimbursem
 A claim that was approved with a wrong amount cannot be reopened. Record the difference with a journal
 entry.
 
-- A receipt dated in a filed VAT period or closed books keeps its date. The purchase gets the day the claim was
-  submitted as `received_on` (the company holds the tax invoice from then, Decree-Law Art. 55(1)), so its cost and input
-  tax count on that day, in the open period, and the audit file shows the date on the receipt. When that day is closed
-  too, because the claim waited for approval, the input tax is claimed on the day of approval (`vat_date`): in the next
-  return at the latest it is in time (Art. 55(2)), later the return's check `input_tax_recovered_late` lists it.
+- A receipt keeps its date and counts from the day the claim was submitted, whatever is closed: the purchase gets that day
+  as `received_on` (the company holds the tax invoice from then, Decree-Law Art. 55(1)), so its cost and input tax are in
+  the period of that day, and the audit file shows the date on the receipt. When the day it counts on is in a filed VAT
+  period or closed books, because the claim waited for approval, the input tax is claimed on the day of approval
+  (`vat_date`): in the next return at the latest it is in time (Art. 55(2)), later the return's check
+  `input_tax_recovered_late` lists it.
+- Its recovery follows the VAT registration on the day it counts, as any purchase's: handed in after the last day of the
+  registration, its VAT is part of the cost.
 - A receipt under the reverse charge owes its VAT on its own date. In a filed period approval answers `409
-  reverse_charge_filed` ([TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)): reject the claim, and once the VAT
+  reverse_charge_filed` (with only the books closed `reverse_charge_books_closed`;
+  [TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)): reject the claim, and once the VAT
   is declared there have the receipt entered without the self-assessment.
 - The approver's comment is optional. Rejecting needs a reason (`422 comment`).
 - Both decisions email the claimant. Submitting emails the approvers.
@@ -182,7 +186,7 @@ New account **2210 Employee reimbursements payable** (liability).
 
 | Event | Accrual basis | Cash basis |
 | ----- | ------------- | ---------- |
-| Claim approved (receipt date) | Dr cost (+ Dr 1300 recoverable VAT), Cr 2210 | — |
+| Claim approved (the day its receipts count) | Dr cost (+ Dr 1300 recoverable VAT), Cr 2210 | — |
 | Reimbursed (payment date) | Dr 2210, Cr the bank account the money left | Dr cost (+ 1300), Cr 2210, and Dr 2210, Cr bank |
 
 - **Foreign-currency receipts.** The employee is reimbursed at the card's rate. An expense from a full
@@ -292,6 +296,7 @@ type Claim = {
 | `409 claim_expense` | An expense booked from an approved claim: its total, payment and existence follow the claim |
 | `409 period_locked` | The day the receipts would count on is in a filed VAT period or closed books |
 | `409 reverse_charge_filed` | A reverse-charge receipt is dated in a filed VAT period |
+| `409 reverse_charge_books_closed` | A reverse-charge receipt is dated in closed books whose VAT return is not filed |
 | `422 employee_id: not_in_run` | The employee is not on the run |
 
 **Related endpoints:**
