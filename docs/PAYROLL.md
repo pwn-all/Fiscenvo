@@ -663,6 +663,14 @@ the difference is lawful deductions (Art. 2(2)): deductions explain a gap down t
   and `wps_ratio` count them as unpaid until they are paid again, the calendar shows them as `outstanding`, the month (or
   settlement) is overdue in it and in the bell, and `late_days` runs to the day of the last replacement. The reminder
   emails know only whether the run was marked paid.
+- **Wages no run pays.** Someone who worked in a month and was registered after its run was approved is on no run of that
+  month. The run lists them with the wage of their days (`left_unpaid`), the calendar counts them (`missing`,
+  `missing_amount`; its workers, `outstanding`, `under_85` and ratio include them) and keeps the month open, and the bell
+  gives their number (`wages_unpaid`). The draft of a later month offers every such wage of the year before it
+  (`arrears`): **Add to this run** puts it into the line's variable pay under its month (`lines[].arrears`), and the
+  approval settles that month. Nothing is added by itself, as the wage may have been paid another way: record what was
+  paid by hand as an [advance](#loans-and-advances) of its day and recover it in the same run. Test:
+  `a_joiner_registered_after_the_run_is_owed_the_month`.
 - `under_85`: the workers whose transfer is below 85% of the wage due, whatever the deductions. `wps_ratio`: what the
   whole run transfers (before it is paid: is to transfer), as a percentage of the wages due (cut to two decimals); below
   85 the run warns. The wage due is
@@ -1067,7 +1075,7 @@ All routes require Owner or Admin.
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, without_timesheets?, known_on?, deductions?: [{ kind, amount, note? }] }` (`known_on`: for a death, the day the employer learned of it, from the last day to today) → `201` draft run with `settlement`; `409 settlement_exists`; `409 unpaid_days_in_draft`, `409 timesheet_in_draft`, `409 salary_paid_by_run` (the month's approved run counted those days, which the message names; both at approval too); `422 salary_days: exceeds_days_worked` (more than its approved timesheet); `422 known_on: invalid_date \| out_of_range`; `422 deductions: exceeds_pay \| exceeds_legal_limit` |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
-| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, outstanding, under_85, wps_ratio, ministry? }], settlements: [{ run_id, employee_id, name, last_day, due_on, status, paid_on, outstanding, late_days, overdue_days }], ministry_checked_at? }` (`outstanding`: what an approved run has not paid yet, returned salaries included) |
+| GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, missing, missing_amount, run_id, status, paid_on, late_days, overdue_days, outstanding, under_85, wps_ratio, ministry? }], settlements: [{ run_id, employee_id, name, last_day, due_on, status, paid_on, outstanding, late_days, overdue_days }], ministry_checked_at? }` (`outstanding`: what an approved run has not paid yet, returned salaries included) |
 | GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
 | PUT | `/api/companies/:cid/payroll/bank/settings` | `{ connection: id \| null, account?, registration_number?, emirates_id? }` → as `GET`; `422 connection: invalid \| not_supported`, `account: invalid \| other_currency`, `registration_number`, `emirates_id: invalid`; tokens need `full` |
 | POST | `/api/companies/:cid/payroll/bank/wps-status`, `/api/companies/:cid/payroll/bank/employees` | asks the bank for the ministry's WPS status or worker list → as `GET`; `409 bank_not_configured`, `409 not_supported`, `bank_*` errors ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `429` after 20 an hour; tokens need `full` |
@@ -1080,15 +1088,17 @@ All routes require Owner or Admin.
 | GET | `/api/companies/:cid/payroll/runs/:id/scheme-contributions` | CSV of the run's savings-scheme contributions |
 
 Runs carry `kind` (`regular` or `settlement`), `taken_over` and `left_over` (`{ gratuity?, leave?, ticket? }`: provisions made
-before payroll ran here), `due_on`, `late_days`, `under_85`, `wps_ratio` (percent, a string), the
+before payroll ran here), `due_on`, `late_days`, `under_85`, `wps_ratio` (percent, a string), `left_unpaid` (an approved
+or paid regular run) or `arrears` (a draft: what can be added, `[{ employee_id, name, month, amount }]`), the
 `pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line`, `returns` and `bank_file` (the latest file sent
 to the bank, as above); their lines `leave_encashment {
 days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
 from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered, unpaid_on, insured_days }` (the
 dates of the unpaid days; those of them that are sick leave), `allowances` (`[housing, transport, other]` of the fixed pay), `pay_parts` (the pays of a line whose pay changed within
 it, each with its first day), `taken_over { gratuity, leave, ticket }`,
-`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `without_consent`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
-and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
+`hours_ratio`, `temporary` and `arrears: [{ month, amount }]` (part of `variable`); `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `without_consent`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`,
+`lines[].air_ticket` and `lines[].arrears: ["YYYY-MM"]` (months the draft offers, their wages included in `variable`; else
+`422 lines.N.arrears: invalid`). Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and
 `leave_salary_basis` (`basic` or `gross`); the gratuity report `hours_ratio`, `temporary`, `scheme`,
 `scheme_contributions`, `leave_days`, `leave_provision`, `ticket_provision` and their totals. Employees carry `pension:

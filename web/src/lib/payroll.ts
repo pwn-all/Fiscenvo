@@ -100,6 +100,8 @@ export type RunLine = {
 	/** A pay that changed within the line's days: each from its first day; `fixed` is the last one's. */
 	pay_parts?: Pay[];
 	variable: string;
+	/** Of `variable`: wages of earlier months whose run was approved before the employee was registered. */
+	arrears?: { month: string; amount: string }[];
 	deductions: string;
 	leave_days: number;
 	start: string;
@@ -205,6 +207,10 @@ export type Run = {
 	/** Provisions made before payroll ran here which the approval took over, and what no employee has earned of them. */
 	taken_over?: Provisions | null;
 	left_over?: Provisions | null;
+	/** Of an approved run: who worked in its month and was registered since, with the wage no run pays. */
+	left_unpaid?: { employee_id: string; name: string; amount: string }[];
+	/** Draft regular runs: such wages of earlier months, for `variable` and the line's `arrears` to take. */
+	arrears?: { employee_id: string; name: string; month: string; amount: string }[];
 	/** Draft regular runs: employees whose approved settlement ended their service before their last working day now. */
 	left_out?: { employee_id: string; name: string; last_day: string }[];
 	/** Draft regular runs: whom they no longer fit. Approval refuses all but `pay` and the loan instalments due (`amount`) that
@@ -297,6 +303,9 @@ export type WpsMonth = {
 	month: string;
 	due_on: string;
 	employees: number;
+	/** Of them, registered after the run was approved: the wages no run pays. */
+	missing: number;
+	missing_amount: string;
 	run_id?: string | null;
 	status?: RunStatus | null;
 	paid_on?: string | null;

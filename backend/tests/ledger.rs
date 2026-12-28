@@ -581,7 +581,7 @@ async fn invoices_book_on_their_date_of_supply() {
     assert_eq!(q3["vat_accounts"]["ok"], true);
     let q4 = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
     assert_eq!(num(&q4["vat_accounts"]["output"]["timing"]), Decimal::ZERO, "nothing in Q4's books either: {q4}");
-    // Q3 filed: a document supplied in it is refused.
+    // Q3 filed: a document supplied in it is refused, naming the way it is declared late.
     let p = format!("{base}/filings/vat/2026-07-01");
     for item in fiscenvo::filings::VAT_CHECKLIST {
         ceo.ok("POST", &format!("{p}/confirm"), Some(json!({ "item": item }))).await;
@@ -591,7 +591,7 @@ async fn invoices_book_on_their_date_of_supply() {
     let late = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-09-29", "2026-10-21"))).await;
     let (status, err) =
         ceo.call("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("supply_filed")), "{err}");
 }
 
 /// The cash-flow forecast (B152): from today's bank balance, an invoice due in week 2 and a bill due in week 3 land

@@ -3692,11 +3692,11 @@ async fn a_return_from_journals_alone() {
     let closing = journal("2025-12-31", "4000", "3100", "1000000");
     let id = b.ok("POST", &format!("{base}/ledger/journals"), Some(closing)).await["id"].clone();
     let f = b.ok("GET", &ct, None).await;
-    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "closing_entries")), (&json!("50000.00"), json!([id])));
+    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "ct_closing_entries")), (&json!("50000.00"), json!([id])));
     let undo = format!("{base}/ledger/journals/{}/reverse", id.as_str().unwrap());
     b.ok("POST", &undo, Some(json!({ "date": "2025-12-31" }))).await;
     let f = b.ok("GET", &ct, None).await;
-    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "closing_entries")), (&json!("1050000.00"), Value::Null));
+    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "ct_closing_entries")), (&json!("1050000.00"), Value::Null));
 
     file(&mut b, &ct, "2026-03-01").await;
     let again = json!({ "reference": "CT-2026-03-01", "filed_at": "2026-03-01" });

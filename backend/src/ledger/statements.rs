@@ -586,6 +586,11 @@ impl Financing {
     fn add(&mut self, code: &str, v: Decimal, back: bool) {
         self.0.entry(code.to_owned()).or_default()[usize::from((v < Decimal::ZERO) != back)] += v;
     }
+
+    /// Of what was paid out: a distribution declared before, or the part of one declared now that is still owed.
+    fn distribute(&mut self, code: &str, v: Decimal) {
+        self.0.entry(code.to_owned()).or_default()[1] += v;
+    }
 }
 
 impl Flows {
@@ -909,7 +914,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 f.received += collected[i];
                 *f.working.entry(a.code.clone()).or_default() += v - collected[i];
             } else if let Some((_, _, equity)) = declared.get(&a.code).filter(|_| !distributed[i].is_zero()) {
-                f.financing.add(equity, -distributed[i], undone);
+                f.financing.distribute(equity, -distributed[i]);
                 *f.working.entry(a.code.clone()).or_default() += v + distributed[i];
             } else if tax(a) {
                 f.tax_paid += v;
@@ -1645,8 +1650,9 @@ mod tests {
     fn fixture() -> Chart {
         Chart::of(chart_of(&[]))
     }
+    /// What the rows of `key` come to: a financing account's receipts and payments are two (`Row::flow`).
     fn amount(rows: &[Row], key: &str, col: usize) -> Decimal {
-        rows.iter().find(|r| r.key == key && r.kind != "heading").map_or(Decimal::ZERO, |r| r.amounts[col].unwrap())
+        rows.iter().filter(|r| r.key == key && r.kind != "heading").map(|r| r.amounts[col].unwrap()).sum()
     }
 
     #[test]
@@ -1994,6 +2000,10 @@ mod tests {
             post("2027-01-20", "bank", &[("2700", "5000"), ("1010", "-5000")]),
         ];
         assert_eq!(of(&parts, "2026-12-01", "2026-12-31"), ["0", "0", "-4000", "-4000"].map(d));
+        let december = [(day("2026-12-01"), day("2026-12-31"))];
+        let rows = cash_flow(&c, &parts, &december, &CashDocuments::default(), false);
+        let drawn = rows.iter().filter(|r| r.key == "3200").map(|r| (r.flow, r.amounts[0]));
+        assert_eq!(drawn.collect::<Vec<_>>(), [(None, Some(d("-4000")))], "what is still owed is no receipt");
         assert_eq!(of(&parts, "2027-01-01", "2027-01-31"), ["0", "0", "-5000", "-5000"].map(d));
         assert_eq!(of(&parts, "2026-12-01", "2027-01-31"), ["0", "0", "-9000", "-9000"].map(d));
         // Both taken back, in either order: 9,000 comes back into financing, and nothing of it is left anywhere.

@@ -288,6 +288,7 @@ async fn amendments_keep_before_and_after() {
 
     // --- Journals are never edited; adjustments are dated in an open period ----------------------------
     let l = format!("{base}/ledger");
+    ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "books_closed_until": "2026-01-31" }))).await;
     let journal = |date: &str| json!({ "date": date, "memo": "Accrual", "lines": [{ "account": "6900", "debit": "100" }, { "account": "2500", "credit": "100" }] });
     let (status, err) = ceo.call("POST", &format!("{l}/journals"), Some(journal("2026-01-31"))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
@@ -1181,7 +1182,6 @@ async fn reversal_dates_and_overlay_race() {
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
     let first = today.replace_day(1).unwrap();
     let bought = (first - time::Duration::days(1)).replace_day(15).unwrap(); // mid last month
-    let next = (first + time::Duration::days(40)).replace_day(1).unwrap(); // next month, after today
     let l = format!("{base}/ledger");
     let van = json!({ "name": "Van", "acquired": bought.to_string(), "cost": "12000", "residual": "0", "useful_life_months": 12 });
     let van_id = ceo.ok("POST", &format!("{l}/fixed-assets"), Some(van)).await["id"].as_str().unwrap().to_string();
@@ -1219,14 +1219,8 @@ async fn reversal_dates_and_overlay_race() {
     assert_eq!(reversed.0, StatusCode::CREATED, "{}", reversed.1);
     assert_eq!((saved.0, saved.1["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
 
-    // Once next month's return has been filed: reversing the van would take next month's depreciation out of it.
-    let filing = format!("{base}/filings/vat/{next}");
-    for item in fiscenvo::filings::VAT_CHECKLIST {
-        ceo.ok("POST", &format!("{filing}/confirm"), Some(json!({ "item": item }))).await;
-    }
-    ceo.ok("POST", &format!("{filing}/approve"), None).await;
-    let filed = json!({ "reference": "FTA-VAT-N", "filed_at": (next + time::Duration::days(32)).to_string() });
-    ceo.ok("POST", &format!("{filing}/mark-filed"), Some(filed)).await;
+    // Once the books are closed: reversing the van would take its depreciation out of them.
+    ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "books_closed_until": today.to_string() }))).await;
     let (status, err) = ceo.call("POST", &format!("{l}/fixed-assets/{van_id}/reverse"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }

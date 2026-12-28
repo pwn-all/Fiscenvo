@@ -661,7 +661,7 @@ async fn deemed_supplies_owe_only_their_vat() {
     let mut cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
     assert_eq!((cn["transaction_flags"].as_str(), cn["payment_means"].as_str()), (Some("01000000"), Some("1")));
     let cn_url = format!("{base}/invoices/{}", cn["id"].as_str().unwrap());
-    // Dated in January: a draft is dated today, which the January books below miss once today is later.
+    // Dated in January, as the books read below: a draft is dated today once the invoice is no longer ahead.
     (cn["transaction_flags"], cn["issue_date"]) = (json!("00000000"), json!("2027-01-27"));
     ceo.ok("PUT", &cn_url, Some(cn)).await;
     let cn = ceo.ok("POST", &format!("{cn_url}/issue"), None).await;

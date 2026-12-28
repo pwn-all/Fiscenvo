@@ -700,6 +700,21 @@ test('row mapping: customers and expenses', () => {
 	assert.equal(c.email, 'ap@oasis.ae');
 	assert.equal(c.trn, '100765432100003');
 	assert.deepEqual([c.address.country, c.address.emirate], ['AE', 'DXB']);
+	// This app's own file: the emirate has a column of its own, and a city need not say it.
+	const own = 'name,legal_name,kind,trn,email,phone,street,city,emirate,region,country,postal_code,designated_zone'.split(',');
+	const back = autoMap(own, 'customers');
+	const read = (line: string) => {
+		const x = mapCustomer(line.split(','), back);
+		return [x.kind, x.address.city, x.address.emirate, x.address.region, x.designated_zone];
+	};
+	assert.deepEqual(read('Al Ain Farms,Al Ain Farms LLC,business,,,,Souq St,Al Ain,AUH,,AE,,'), ['business', 'Al Ain', 'AUH', undefined, undefined]);
+	assert.deepEqual(read('JAFZA Tools,JAFZA Tools FZE,business,,,,Gate 4,Jebel Ali,DXB,,AE,,Jebel Ali Free Zone'), ['business', 'Jebel Ali', 'DXB', undefined, 'Jebel Ali Free Zone']);
+	assert.deepEqual(read('Hudson Co,Hudson Co Inc,business,,,,1 Main,Albany,,NY,US,12207,'), ['business', 'Albany', undefined, 'NY', undefined]);
+	assert.deepEqual(read('Mona Saleh,Mona Saleh,individual,,,,Marina,Dubai,DXB,,AE,,'), ['individual', 'Dubai', 'DXB', undefined, undefined]);
+	// Another app's one column for either.
+	const other = autoMap(['Customer Name', 'City', 'Emirate', 'Country'], 'customers');
+	const abroad = mapCustomer(['Hudson Co', 'Albany', 'New York', 'US'], other).address;
+	assert.deepEqual([mapCustomer(['Farms', 'Al Ain', 'Abu Dhabi', 'AE'], other).address.emirate, abroad.region], ['AUH', 'New York']);
 	const e = mapExpense(['05/11/2026', 'DEWA', '1,050.00', '1,000'], { date: 0, supplier_name: 1, total: 2, net: 3, vat: -1, supplier_trn: -1, document_number: -1, description: -1, currency: -1 }, 'DMY');
 	assert.deepEqual([e.date, e.net_amount, e.vat_amount, e.treatment, e.description], ['2026-11-05', '1000.00', '50.00', 'standard', 'DEWA']);
 	const zero = mapExpense(['2026-11-05', 'Bank', '25'], { date: 0, supplier_name: 1, net: 2, vat: -1, total: -1, supplier_trn: -1, document_number: -1, description: -1, currency: -1 }, 'DMY');

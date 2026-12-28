@@ -94,9 +94,13 @@ export const SYNONYMS = {
 		tin: ['tin'],
 		street: ['billingaddress', 'billingstreet', 'address', 'addressline1', 'poaddressline1', 'street', 'billingaddressline1'],
 		city: ['billingcity', 'city', 'pocity'],
-		region: ['billingstate', 'state', 'region', 'emirate', 'poregion', 'province'],
+		emirate: ['emirate'],
+		region: ['billingstate', 'state', 'region', 'poregion', 'province'],
 		country: ['billingcountry', 'country', 'pocountry'],
-		postal_code: ['billingcode', 'zip', 'zipcode', 'postalcode', 'popostalcode', 'postcode']
+		postal_code: ['billingcode', 'zip', 'zipcode', 'postalcode', 'popostalcode', 'postcode'],
+		// Of this app's own file.
+		kind: ['kind'],
+		designated_zone: ['designatedzone']
 	},
 	expenses: {
 		date: ['date', 'expensedate', 'billdate', 'invoicedate', 'transactiondate', 'txndate'],
@@ -321,8 +325,9 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 	const country = countryOf(get('country'), get('trn'));
 	const trn = trnOf(get('trn'), country);
 	const ae = country === 'AE';
+	const kind = (['business', 'government', 'individual'] as const).find((k) => k === get('kind').toLowerCase());
 	return {
-		kind: legal || legalAr ? 'business' : 'individual',
+		kind: kind ?? (legal || legalAr ? 'business' : 'individual'),
 		name: get('name') || legal || legalAr,
 		legal_name: opt(legal),
 		legal_name_ar: opt(legalAr),
@@ -336,10 +341,11 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 			street: get('street'),
 			city: get('city'),
 			country,
-			emirate: ae ? (emirateCode(get('region')) ?? emirateCode(get('city'))) : undefined,
-			region: ae ? undefined : opt(get('region')),
+			emirate: ae ? (emirateCode(get('emirate')) ?? emirateCode(get('region')) ?? emirateCode(get('city'))) : undefined,
+			region: ae ? undefined : opt(get('region') || get('emirate')),
 			postal_code: opt(get('postal_code'))
-		}
+		},
+		designated_zone: opt(get('designated_zone'))
 	};
 }
 

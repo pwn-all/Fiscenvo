@@ -989,6 +989,14 @@ mod tests {
         }
     }
 
+    /// Whoever sets up a receiver reads what it can subscribe to in the guide.
+    #[test]
+    fn every_event_is_in_the_guide() {
+        let guide = include_str!("../../docs/WEBHOOKS.md");
+        let missing: Vec<_> = super::EVENTS.iter().filter(|e| !guide.contains(&format!("`{e}`"))).collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     #[test]
     fn signature_matches_the_documented_recipe() {
         // HMAC-SHA256("whsec_test", "1700000000.{}") computed independently (Python hmac).

@@ -239,9 +239,10 @@ async fn treasury_month_reconciles_to_the_books() {
     u.post(&p("ledger/journals"), drawing).await;
     let t = check_books(u, &base, "2026-12-31", "printer and drawing", Expect::default()).await;
     let cf = u.get(&p("ledger/reports/statement?kind=cash_flow&from=2026-11-01&to=2026-12-31")).await;
+    // A loan has a row for what came in and one for what was repaid.
     let row = |key: &str| {
-        let r = cf["rows"].as_array().unwrap().iter().find(|r| r["key"] == key && r["kind"] != "heading").cloned();
-        r.map_or(dec("0"), |r| d(&r["amounts"][0]))
+        let rows = cf["rows"].as_array().unwrap().iter().filter(|r| r["key"] == key && r["kind"] != "heading");
+        rows.map(|r| d(&r["amounts"][0])).sum::<rust_decimal::Decimal>()
     };
     assert_eq!(row("purchases"), dec("-1200"), "{cf}");
     assert_eq!((row("2610"), row("3200")), (-t.get("2610"), dec("-300")), "the loan less what was repaid; the drawing");

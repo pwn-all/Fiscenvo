@@ -5485,3 +5485,70 @@ async fn a_death_settlement_is_due_in_ten_days() {
     assert_eq!(s["due_on"], "2026-11-11", "{s}");
     w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
 }
+
+/// November's run is approved and paid, then HR registers Lina, who has worked since 16 November: 15 of 30 days of 6,000 are
+/// 3,000. The run and the calendar name her, November is not paid on time, the bell counts it, and December's draft offers
+/// the 3,000, which her line takes only when asked. Approved with it, November is settled. Sara, registered before the
+/// approval but off payroll then, is owed nothing.
+#[tokio::test]
+async fn a_joiner_registered_after_the_run_is_owed_the_month() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let this = fiscenvo::invoices::today().replace_day(1).unwrap();
+    let last = this.previous_day().unwrap();
+    let month = |d: time::Date| d.to_string()[..7].to_string();
+    let staff = |name: &str, number: &str, from: &str, pay: &str| person(name, number, "IN", from, pay, "0", None);
+    w.ceo.ok("POST", &p("employees"), Some(staff("Omar", "351", "2024-01-01", "10000"))).await;
+    let mut sara = staff("Sara", "352", "2024-01-01", "8000");
+    sara["off_payroll"] = json!(true);
+    let s = w.ceo.ok("POST", &p("employees"), Some(sara.clone())).await;
+    let first = approved_run(&mut w.ceo, &base, &month(last)).await;
+    let first = p(&format!("payroll/runs/{first}"));
+    w.ceo.ok("POST", &format!("{first}/paid"), Some(json!({ "date": last.to_string() }))).await;
+    sara["off_payroll"] = json!(false);
+    w.ceo.ok("PUT", &p(&format!("employees/{}", s["id"].as_str().unwrap())), Some(sara)).await;
+    // The record's id says when it was made, to the second.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let joined = last.replace_day(16).unwrap();
+    let lina = w.ceo.ok("POST", &p("employees"), Some(staff("Lina", "353", &joined.to_string(), "6000"))).await;
+    let days = i64::from(last.day()) - 15;
+    let wage = (Decimal::from(6000 * days) / Decimal::from(last.day())).round_dp(2);
+
+    let run = w.ceo.ok("GET", &first, None).await;
+    let owed = |rows: &Value| {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|x| (x["name"].as_str().unwrap().to_string(), dec(&x["amount"]))).collect::<Vec<_>>()
+    };
+    assert_eq!(owed(&run["left_unpaid"]), [("Lina".to_string(), wage)], "{run}");
+    let calendar = async |b: &mut Browser| {
+        let all = b.ok("GET", &p(&format!("payroll/wps-compliance?year={}", last.year())), None).await;
+        all["months"].as_array().unwrap().iter().find(|m| m["month"] == json!(month(last))).unwrap().clone()
+    };
+    let m = calendar(&mut w.ceo).await;
+    assert_eq!((&m["employees"], &m["missing"], &m["late_days"]), (&json!(2), &json!(1), &Value::Null), "{m}");
+    assert_eq!((dec(&m["outstanding"]), m["under_85"].clone()), (wage, json!([lina["id"]])));
+    let bell = async |b: &mut Browser| {
+        let all = b.ok("GET", &p("notifications?notices=true"), None).await;
+        all["notices"].as_array().unwrap().iter().find(|n| n["code"] == "wages_unpaid").map(|n| n["n"].clone())
+    };
+    assert_eq!(bell(&mut w.ceo).await, Some(json!(1)));
+
+    let draft = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": month(this) }))).await;
+    let next = p(&format!("payroll/runs/{}", draft["id"].as_str().unwrap()));
+    assert_eq!(owed(&draft["arrears"]), [("Lina".to_string(), wage)], "{draft}");
+    assert_eq!(dec(&line_of(&draft, &lina).1["net"]), d("6000"), "nothing is added by itself");
+    let line = |months: Value, amount: Decimal| json!({ "lines": [{ "employee_id": lina["id"], "variable": amount, "arrears": months }] });
+    let (status, err) = w.ceo.call("PUT", &next, Some(line(json!(["2020-01"]), wage))).await;
+    let field = format!("lines.{}.arrears", line_of(&draft, &lina).0);
+    assert_eq!((status, &err["fields"][&field]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")), "{err}");
+    let taken = w.ceo.ok("PUT", &next, Some(line(json!([month(last)]), wage))).await;
+    let (_, l) = line_of(&taken, &lina);
+    assert_eq!((dec(&l["net"]), &l["arrears"][0]["month"]), (d("6000") + wage, &json!(month(last))), "{l}");
+    assert_eq!(taken["arrears"], json!([]));
+    w.ceo.approve_payroll(&next).await;
+    assert_eq!(w.ceo.ok("GET", &first, None).await["left_unpaid"], json!([]));
+    let m = calendar(&mut w.ceo).await;
+    assert_eq!((&m["employees"], &m["missing"], &m["late_days"]), (&json!(1), &json!(0), &json!(0)), "{m}");
+    assert_eq!(bell(&mut w.ceo).await, None);
+}

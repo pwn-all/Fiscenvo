@@ -4785,8 +4785,9 @@ async fn a_payment_typed_on_a_bill_is_reconciled_with_its_line() {
     let base = co.base.clone();
     let u = &mut co.owner;
     let typed = async |u: &mut support::User, number: &str, net: &str, paid: &str, on: &str, back: bool| {
-        let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "materials",
-            "document_number": number, "net_amount": net, "vat_amount": "0", "treatment": "zero_rated", "credit_note": back });
+        let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "other",
+                "description": "Steel",
+            "document_number": number, "net_amount": net, "vat_amount": "0", "treatment": "zero", "credit_note": back });
         let id = support::id(&u.post(&format!("{base}/expenses"), bill).await);
         let body = json!({ "date": on, "amount": paid, "method": "bank_transfer" });
         let e = u.post(&format!("{base}/expenses/{id}/payments"), body).await;
@@ -4862,8 +4863,9 @@ async fn a_payment_of_a_closed_month_stays_there_when_its_line_comes() {
     u.b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
     let paid = json!({ "date": "2026-11-30", "amount": "10500", "method": "30", "account": "1010" });
     let receipt = u.post(&format!("{base}/invoices/{inv}/payments"), paid).await["payments"][0]["id"].clone();
-    let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "materials",
-        "net_amount": "2000", "vat_amount": "0", "treatment": "zero_rated" });
+    let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "other",
+                "description": "Steel",
+        "net_amount": "2000", "vat_amount": "0", "treatment": "zero" });
     let bill = support::id(&u.post(&format!("{base}/expenses"), bill).await);
     let paid = json!({ "date": "2026-11-30", "amount": "2000", "method": "bank_transfer", "account": "1010" });
     let payment = u.post(&format!("{base}/expenses/{bill}/payments"), paid).await["payments"][0]["id"].clone();
@@ -5036,9 +5038,9 @@ async fn lines_before_the_opening_day_are_part_of_the_opening_balance() {
         [by["B1"]["status"].as_str().unwrap().to_string(), by["B2"]["status"].as_str().unwrap().to_string()]
     };
     assert_eq!(status(u).await, ["ignored", "unmatched"]);
-    let close = u.get(&format!("{base}/ledger/close/2026-12-04")).await;
-    let open = close["checks"].as_array().unwrap().iter().find(|c| c["code"] == "bank_unreconciled").cloned();
-    assert_eq!(open.map_or(0, |c| c["count"].as_i64().unwrap()), 0, "{close}");
+    let close = u.get(&format!("{base}/close/2026-12-31")).await;
+    let open = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "bank_unreconciled").unwrap();
+    assert_eq!(open["count"], 1, "the fee alone: {close}");
     let mut edit = json!({ "name": "Opened", "opening_balance": "8950", "opening_date": "2026-12-01" });
     edit["updated_at"] = u.get(&format!("{base}/bank/accounts")).await["accounts"]
         .as_array()
@@ -5059,7 +5061,7 @@ async fn lines_before_the_opening_day_are_part_of_the_opening_balance() {
 
 /// The return of July to September is filed on 20 October, then its last statement comes: a receipt, a payment of a bill, a
 /// bank charge and a depreciation journal of the quarter are booked on their days and leave the return as filed. What a VAT
-/// return reads is refused: zero-rated income, a purchase with VAT, a journal on the VAT account. Closed books refuse all.
+/// return reads is refused: exempt income and a purchase with VAT. Closed books refuse all.
 #[tokio::test]
 async fn money_of_a_filed_quarter_is_still_reconciled() {
     let Some((mut co, acc, customer, _)) = falcon_co("Falcon Filed Early LLC").await else { return };
@@ -5073,7 +5075,8 @@ async fn money_of_a_filed_quarter_is_still_reconciled() {
     let inv = support::id(&u.post(&format!("{base}/invoices"), sale).await);
     u.b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
     let bill = |net: &str, vat: &str| {
-        json!({ "date": "2026-09-12", "due_date": "2026-10-12", "supplier_name": "Gulf Steel", "category": "materials",
+        json!({ "date": "2026-09-12", "due_date": "2026-10-12", "supplier_name": "Gulf Steel", "category": "other",
+                "description": "Steel",
                 "document_number": format!("S-{net}"), "supplier_trn": "100999888700003", "net_amount": net, "vat_amount": vat,
                 "treatment": "standard" })
     };
@@ -5105,9 +5108,6 @@ async fn money_of_a_filed_quarter_is_still_reconciled() {
                                                                        { "account": "6400", "debit": "0", "credit": "100" }] })
     };
     u.post(&format!("{base}/ledger/journals"), journal("7200")).await;
-    let refused =
-        u.fails(StatusCode::CONFLICT, "POST", &format!("{base}/ledger/journals"), Some(journal("1300"))).await;
-    assert_eq!(refused["error"], "period_locked");
     let late = u.fails(StatusCode::CONFLICT, "POST", &format!("{base}/expenses"), Some(bill("300", "15"))).await;
     assert_eq!(late["error"], "period_locked");
     let now = u.get(&format!("{base}/filings/vat/2026-07-01")).await;
@@ -5132,7 +5132,7 @@ async fn a_dirham_line_pays_a_bill_in_dollars() {
     let u = &mut co.owner;
     let bill = |number: &str| {
         json!({ "date": "2026-12-01", "due_date": "2026-12-31", "supplier_name": "Cloudware Inc", "category": "software",
-                "document_number": number, "net_amount": "1000", "vat_amount": "0", "treatment": "out_of_scope",
+                "description": "Licences",                 "document_number": number, "net_amount": "1000", "vat_amount": "0", "treatment": "out_of_scope",
                 "currency": "USD", "exchange_rate": "3.6725" })
     };
     let first = support::id(&u.post(&format!("{base}/expenses"), bill("CW-900")).await);

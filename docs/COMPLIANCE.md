@@ -409,7 +409,8 @@ answers both ways on transfers in US dollars between two banks of the UAE, so th
 words "All international wire transfers need to be reported in DPMSR" are read as being about companies: the circular asks for
 cash alone from individuals, and the same answer leaves their bank transactions out.
 
-A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
+A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more, alone or with the customer's
+movements linked to it (below), is refused until the
 customer has identification under due diligence (`409 cdd_required`): an ID number for an individual, a trade licence
 for a business. The walk-in customer is nobody and is refused. A purchase (a bill or its payment) is recorded and can
 open a case, but is never refused: the seller's identification is kept outside the app. It is recorded however it is
@@ -431,6 +432,10 @@ Simultaneous receipts for the same contact and report type join one open case. R
 while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the
 latest status unless the reviewer explicitly changes it. A reason once given stays with the case when it is
 opened again. The movements of a case closed as not reportable count towards no other one.
+
+A case lists its movements (`GET /aml/cases/:id/movements`): the day, received or paid, the contact and the identification on
+file, the invoice, bill or deal, the receipt or voucher number, how it was paid, and the amount in its currency and in AED.
+The CSV and XML packs hold the same.
 
 Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept. A case can also be closed as
 not reportable (`status: "not_reportable"`) with a reason the member types (`reason`, `422 reason: required`); it is kept as a
@@ -557,7 +562,8 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | POST | `/aml/transfers/:id/count` | – | its account is abroad or it went through an exchange house: `{case_id}` (the case it is in, or null under the threshold) |
 | PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete"\|"not_reportable", evidence?, reason?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
-| GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
+| GET | `/aml/cases/:id/movements` | – | `[{date, direction: "received"\|"paid", name, identification, document, document_id, voucher, method, currency, amount, amount_aed, source_kind, source_id}]`: `amount` in `currency` |
+| GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV): the movements with these fields |
 | GET | `/screening/lists` | – | `{enabled, version, loaded, complete, loaded_at, id}`: `loaded: false` with `enabled: true` in a company restored without its list, `complete: false` for a list to load again |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: the next visit finishes it |
 | GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, listed_born, alias, alias_low, list_version, status, deadline, reason, revision, cleared: [{listed_name, reason}]}]` |

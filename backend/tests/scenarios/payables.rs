@@ -618,7 +618,7 @@ async fn bank_settlement_releases_only_the_tax_of_each_eligible_line() {
             "due_date": "2027-01-31", "payment_method": null, "intended_payment_method": "cash",
             "lines": [
                 line("Client lunch", "10000", "500", "standard", json!({"category":"entertainment","recoverable_percent":"0"})),
-                line("Exhibition", "50000", "2500", "standard", json!({"account":"6500","recoverable_percent":"100"})),
+                line("Exhibition", "50000", "2500", "standard", json!({"account":"6500","recoverable_percent":"100","deductibility":"normal"})),
                 line("Rent", "70000", "3500", "standard", json!({"category":"rent","recoverable_percent":"100"}))
             ]
         }),

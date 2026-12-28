@@ -4544,7 +4544,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     let closed = books.closing_entries(f.period.end);
-    check(&mut checks, "closing_entries", "warning", closed.iter().map(Uuid::to_string).collect());
+    check(&mut checks, "ct_closing_entries", "warning", closed.iter().map(Uuid::to_string).collect());
     if register_disagrees {
         check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
     }

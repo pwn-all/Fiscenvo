@@ -124,7 +124,8 @@ export type LeaveRequest = {
 	name?: string;
 };
 export type Balances = {
-	annual: { accrued: string; adjustment: string; taken: string; pending: number; balance: string; counts: 'calendar' | 'working' | null };
+	/** `encashed`: days paid in cash with a pay run. */
+	annual: { accrued: string; adjustment: string; taken: string; encashed: string; pending: number; balance: string; counts: 'calendar' | 'working' | null };
 	sick: { full: number; half: number; unpaid: number; max: number };
 };
 export type Me =

@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import { LINKS, loadDefinitions, saveDefinitions, labelOf, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
+	import { LINKS, loadDefinitions, saveDefinitions, labelOf, LISTED, PRINTED, RECORDS, TYPES, type FieldDef, type RecordType } from '#lib/custom.ts';
 	import SetupCard from './SetupCard.svelte';
 	import Modal from './Modal.svelte';
 	import Field from './Field.svelte';
@@ -91,6 +91,7 @@
 		const d = defaultText.trim();
 		f.default = !d || f.type === 'link' ? null : f.type === 'yes_no' ? d === 'yes' : f.type === 'multi_choice' ? d.split(';').map((x) => x.trim()).filter(Boolean) : f.type === 'number' ? decimalInput(d) : d;
 		if (!PRINTED.includes(f.record)) f.print = false;
+		if (!LISTED.includes(f.record)) f.list = false;
 		const list = $state.snapshot(fields ?? []) as FieldDef[];
 		const at = index >= 0 ? index : list.length;
 		if (index >= 0) list[index] = f;
@@ -132,7 +133,7 @@
 								<span class="row">
 									{#if f.required}<span class="badge warn">{t('cf.f.required')}</span>{/if}
 									{#if f.print}<span class="badge info">{t('cf.f.print')}</span>{/if}
-									{#if f.list}<span class="badge">{t('cf.f.list')}</span>{/if}
+									{#if f.list && LISTED.includes(f.record)}<span class="badge">{t('cf.f.list')}</span>{/if}
 									<button type="button" class="btn ghost icon" aria-label={t('cf.edit')} onclick={() => edit(r, i)}><Icon name="edit" size={18} /></button>
 								</span>
 							</li>
@@ -171,7 +172,9 @@
 			{#if PRINTED.includes(form.record)}
 				<label class="check"><input type="checkbox" bind:checked={form.print} /><span class="stack tight"><span>{t('cf.f.print')}</span><span class="small muted">{t(`cf.f.print_${form.record as 'sales' | 'item' | 'delivery'}`)}</span></span></label>
 			{/if}
-			<label class="check"><input type="checkbox" bind:checked={form.list} /><span class="stack tight"><span>{t('cf.f.list')}</span><span class="small muted">{t('cf.f.list_hint')}</span></span></label>
+			{#if LISTED.includes(form.record)}
+				<label class="check"><input type="checkbox" bind:checked={form.list} /><span class="stack tight"><span>{t('cf.f.list')}</span><span class="small muted">{t('cf.f.list_hint')}</span></span></label>
+			{/if}
 		</div>
 		<div class="row between">
 			{#if index >= 0}<button type="button" class="btn ghost danger" onclick={remove} disabled={busy}><Icon name="trash" size={18} />{t('cf.delete')}</button>{:else}<span></span>{/if}

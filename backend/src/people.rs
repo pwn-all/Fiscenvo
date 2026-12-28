@@ -814,7 +814,7 @@ impl Doc {
     fn to_json(&self, today: Date) -> Value {
         json!({
             "id": self.id, "employee_id": self.employee_id, "kind": self.kind, "status": self.status,
-            "expires_on": self.expires_on, "days_left": self.expires_on.map(|d| (d - today).whole_days()),
+            "expires_on": self.expires_on.map(|d| d.to_string()), "days_left": self.expires_on.map(|d| (d - today).whole_days()),
             "number": self.data.number, "issued_on": self.data.issued_on, "note": self.data.note,
             "filename": self.data.filename, "mime": self.data.mime, "has_file": self.has_file,
             "added_by": self.data.added_by, "decided_by": self.data.decided_by, "created_at": rfc3339(self.created_at),

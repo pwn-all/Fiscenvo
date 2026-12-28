@@ -278,6 +278,8 @@ export function recordHref(cid: string, object: string, id: string | null): stri
 // --- Lists -------------------------------------------------------------------------------------------------
 
 /** Fields shown as list columns; choices and yes/no among them also filter the list. */
+/** The records whose list has a column for a field marked so. */
+export const LISTED: readonly string[] = ['customer', 'sales'];
 export const listFields = (defs: FieldDef[], record: RecordType | null) => fieldsOf(defs, record).filter((f) => f.list);
 export const filterable = (f: FieldDef) => f.type === 'choice' || f.type === 'multi_choice' || f.type === 'yes_no';
 

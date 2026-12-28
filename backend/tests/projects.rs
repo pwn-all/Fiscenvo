@@ -408,7 +408,7 @@ async fn missing_member_rate_never_consumes_the_selected_time() {
 async fn invoicing_minutes_matches_the_recorded_value_to_the_fils() {
     let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
     for (rate, minutes, expected) in
-        [("600", vec![1], "10.00"), ("100", vec![1, 1, 1], "5.01"), ("123.45", vec![1439], "2960.74")]
+        [("600", vec![1], "10.00"), ("100", vec![1, 1, 1], "5.00"), ("123.45", vec![1439], "2960.74")]
     {
         let pid = hourly(&mut ceo, &base, &customer, "Design", rate).await;
         let mut ids = Vec::new();

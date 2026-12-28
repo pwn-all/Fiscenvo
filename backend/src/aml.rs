@@ -185,9 +185,9 @@ pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Op
     Ok((on && counts(&s.profile, false, false, "cash")).then(threshold))
 }
 
-/// Refuses a sale's single movement at the threshold when the customer has no due-diligence record, or when no
-/// customer is named (the walk-in customer). Under the threshold, a purchase, and anything the profile ignores,
-/// is saved. Linked amounts are not refused here: they open a case after the movement is stored.
+/// Refuses a sale's movement that reaches the threshold, alone or with the customer's linked ones, when the customer has no
+/// due-diligence record, or when no customer is named (the walk-in customer, whose movements are linked to nothing).
+/// Under the threshold, a purchase, and anything the profile ignores, is saved.
 pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
     let s = settings(&st.db, ctx).await?;
     if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) || purchase(ev) {
@@ -195,13 +195,23 @@ pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResu
     }
     let found = customer(&st.db, ctx, ev.contact_id).await?;
     let (entity, foreign) = found.as_ref().map_or((ev.entity, ev.foreign), |p| (p.entity, p.foreign));
-    if !counts(&s.profile, entity, foreign, &ev.method) || ev.amount < threshold() {
+    if ev.amount <= Decimal::ZERO
+        || !counts(&s.profile, entity, foreign, &ev.method)
+        || found.as_ref().is_some_and(|p| p.cdd)
+    {
         return Ok(());
     }
-    if !found.is_some_and(|p| p.cdd) {
+    let mut moves = match ev.contact_id.filter(|_| found.is_some()) {
+        Some(contact) => around(&st.db, ctx, contact, (ev.on, s.window())).await?,
+        None => Vec::new(),
+    };
+    moves.retain(|m| m.0 != ev.source_id);
+    let moves: Vec<_> = moves.into_iter().map(|m| (m.1, m.2)).chain([(ev.on, ev.amount)]).collect();
+    if reached(&moves, ev.on, s.window()).is_some() {
         return Err(AppError::conflict(
             "cdd_required",
-            "AED 55,000 or more needs the customer's identification before it can be saved",
+            "AED 55,000 or more, in one payment or in several that are linked, needs the customer's identification before \
+             it can be saved",
         ));
     }
     Ok(())
@@ -332,6 +342,33 @@ fn reached(moves: &[(Date, Decimal)], on: Date, window: Duration) -> Option<(Dat
     ends.first().copied().zip(ends.last().copied())
 }
 
+/// The contact's stored movements that count, by their source, with their day and amount: those a window holding `on` may
+/// hold.
+async fn around(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    contact: Uuid,
+    (on, window): (Date, Duration),
+) -> AppResult<Vec<(Uuid, Date, Decimal)>> {
+    let rows = sqlx::query(
+        "SELECT id, source_id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
+         AND occurred_on >= $3 AND occurred_on <= $4 AND method NOT IN ('wire_local', 'cheque') \
+         AND NOT EXISTS (SELECT 1 FROM aml_cases c WHERE c.id = case_id AND c.status = 'not_reportable')",
+    )
+    .bind(ctx.id)
+    .bind(contact)
+    .bind(on - window)
+    .bind(on + window)
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let a: Amount = open_doc(&ctx.dek, "aml_events", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok((r.get("source_id"), r.get("occurred_on"), a.amount))
+        })
+        .collect()
+}
+
 /// Adds a stored movement to the contact's others that count: a window that reaches the threshold opens a case, or its
 /// movements join the open one. The case, if any.
 async fn link(
@@ -345,25 +382,8 @@ async fn link(
     let reached = match contact_id {
         None => (amount >= threshold()).then_some((on, on)),
         Some(contact) => {
-            let rows = sqlx::query(
-                "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
-                 AND occurred_on >= $3 AND occurred_on <= $4 AND method NOT IN ('wire_local', 'cheque') \
-                 AND NOT EXISTS (SELECT 1 FROM aml_cases c WHERE c.id = case_id AND c.status = 'not_reportable')",
-            )
-            .bind(ctx.id)
-            .bind(contact)
-            .bind(on - window)
-            .bind(on + window)
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut moves = Vec::with_capacity(rows.len());
-            for r in &rows {
-                let eid: Uuid = r.get("id");
-                let amount =
-                    open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
-                moves.push((r.get::<Date, _>("occurred_on"), amount));
-            }
-            reached(&moves, on, window)
+            let moves = around(&mut *tx, ctx, contact, (on, window)).await?;
+            reached(&moves.into_iter().map(|m| (m.1, m.2)).collect::<Vec<_>>(), on, window)
         }
     };
     let Some((end, last)) = reached else { return Ok(None) };
@@ -804,30 +824,118 @@ async fn remove_case(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn case_events(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<(String, String, Decimal, Date)>> {
+/// A movement of a case with what the report asks of it: from or to whom, by which document, how and how much.
+#[derive(Serialize, Default)]
+struct Movement {
+    source_kind: String,
+    source_id: Uuid,
+    date: String,
+    /// "received" or "paid".
+    direction: &'static str,
+    name: Option<String>,
+    /// The customer's identity document or trade licence, as recorded under due diligence.
+    identification: Option<String>,
+    /// The number of the invoice or bill, or a broker's deal, with its id.
+    document: Option<String>,
+    document_id: Option<Uuid>,
+    /// The number of its receipt or payment voucher.
+    voucher: Option<String>,
+    method: String,
+    currency: String,
+    /// In `currency`, and in AED as it counts.
+    amount: Decimal,
+    amount_aed: Decimal,
+}
+
+/// The movements of case `id`, each once, with the documents they are recorded on.
+async fn movements(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<Movement>> {
     let rows = sqlx::query(
-        "SELECT id, source_kind, source_id::text AS source_id, occurred_on, data FROM aml_events \
+        "SELECT id, contact_id, method, source_kind, source_id, occurred_on, data FROM aml_events \
          WHERE company_id = $1 AND case_id = $2 ORDER BY occurred_on, id",
     )
     .bind(ctx.id)
     .bind(id)
     .fetch_all(&st.db)
     .await?;
-    let mut out = Vec::new();
-    let mut seen = BTreeMap::new();
+    let names = names(st, ctx).await?;
+    let customers = crate::invoices::customer_map(st, ctx).await?;
+    let identified = |contact: Option<Uuid>| {
+        let c = &customers.get(&contact?)?.data;
+        let cdd = c.cdd.as_ref()?;
+        if c.kind == "individual" { cdd.id_number.clone() } else { cdd.trade_licence.clone() }
+    };
+    let (mut out, mut at) = (Vec::with_capacity(rows.len()), std::collections::HashMap::new());
     for r in &rows {
-        let key = format!("{}:{}", r.get::<String, _>("source_kind"), r.get::<String, _>("source_id"));
-        if seen.insert(key.clone(), ()).is_some() {
+        let (source_kind, source_id): (String, Uuid) = (r.get("source_kind"), r.get("source_id"));
+        if at.contains_key(&(source_kind.clone(), source_id)) {
             continue;
         }
-        let eid: Uuid = r.get("id");
-        let a: Amount = open_doc(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?;
-        out.push((r.get("source_kind"), r.get("source_id"), a.amount, r.get("occurred_on")));
+        let a: Amount = open_doc(&ctx.dek, "aml_events", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        let contact: Option<Uuid> = r.get("contact_id");
+        at.insert((source_kind.clone(), source_id), out.len());
+        out.push(Movement {
+            direction: if source_kind.starts_with("expense") { "paid" } else { "received" },
+            source_kind,
+            source_id,
+            date: r.get::<Date, _>("occurred_on").to_string(),
+            name: contact.and_then(|c| names.get(&c).cloned()),
+            identification: identified(contact),
+            method: r.get("method"),
+            currency: "AED".into(),
+            amount: a.amount,
+            amount_aed: a.amount,
+            ..Default::default()
+        });
+    }
+    for s in crate::invoices::load_all(st, ctx).await? {
+        let mut found = |kind: &str, source: Uuid, paid: Option<&crate::invoices::Payment>| {
+            let Some(&i) = at.get(&(kind.to_owned(), source)) else { return };
+            let m: &mut Movement = &mut out[i];
+            (m.document, m.document_id) = (s.number.clone(), Some(s.id));
+            m.name = m.name.take().or_else(|| s.doc.customer.as_ref().map(|c| c.data.name.clone()));
+            if s.kind == "credit_note" {
+                m.direction = "paid";
+            }
+            if let Some(p) = paid {
+                (m.voucher, m.currency, m.amount) = (p.voucher.clone(), s.doc.input.currency.clone(), p.amount);
+            }
+        };
+        found("pos", s.id, None);
+        s.doc.payments.iter().for_each(|p| found("invoice_payment", p.id, Some(p)));
+    }
+    for e in crate::expenses::load_range(st, ctx, None, None).await? {
+        let d = &e.data;
+        let mut found = |kind: &str, source: Uuid, voucher: Option<&String>, amount: Decimal| {
+            let Some(&i) = at.get(&(kind.to_owned(), source)) else { return };
+            let m: &mut Movement = &mut out[i];
+            (m.document, m.document_id) = (d.document_number.clone(), Some(e.id));
+            m.name = m.name.take().or_else(|| Some(d.supplier_name.clone()));
+            if d.credit_note {
+                m.direction = "received";
+            }
+            (m.voucher, m.currency, m.amount) = (voucher.cloned(), d.currency.clone(), amount);
+        };
+        found("expense", e.id, d.voucher.as_ref(), d.gross());
+        d.paid().iter().for_each(|p| found("expense_payment", p.id, p.voucher.as_ref(), p.amount));
+    }
+    for m in out.iter_mut().filter(|m| m.source_kind.starts_with("deal")) {
+        (m.document, m.document_id) = (crate::crm::deal_name(st, ctx, m.source_id).await?, Some(m.source_id));
     }
     Ok(out)
 }
 
+async fn case_movements(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Vec<Movement>>> {
+    ctx.require(Role::Viewer)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    Ok(Json(movements(&st, &ctx, id).await?))
+}
+
 async fn goaml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    use crate::pint_ae::esc;
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Aml, false)?;
     let report: String = sqlx::query_scalar("SELECT report_kind FROM aml_cases WHERE id=$1 AND company_id=$2")
@@ -836,10 +944,14 @@ async fn goaml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
-    let events = case_events(&st, &ctx, id).await?;
     let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<report type=\"{report}\"><case>{id}</case>");
-    for (kind, source, amount, day) in &events {
-        xml.push_str(&format!("<transaction source=\"{kind}\" id=\"{source}\" date=\"{day}\" amount=\"{amount}\"/>"));
+    for m in movements(&st, &ctx, id).await? {
+        let m = serde_json::to_value(m).expect("serialises");
+        xml.push_str("<transaction");
+        for (key, value) in m.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+            xml.push_str(&format!(" {key}=\"{}\"", esc(value.as_str().unwrap_or_default())));
+        }
+        xml.push_str("/>");
     }
     xml.push_str("</report>");
     ctx.audit(&st.db, "aml.goaml_exported", json!({ "case_id": id })).await;
@@ -847,14 +959,30 @@ async fn goaml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<
 }
 
 async fn pack(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    const COLUMNS: [&str; 13] = [
+        "date",
+        "direction",
+        "name",
+        "identification",
+        "document",
+        "voucher",
+        "method",
+        "currency",
+        "amount",
+        "amount_aed",
+        "source_kind",
+        "source_id",
+        "document_id",
+    ];
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Aml, false)?;
-    let events = case_events(&st, &ctx, id).await?;
-    let mut csv = String::from("source_kind,source_id,date,amount\n");
-    for (kind, source, amount, day) in &events {
-        csv.push_str(&format!("{kind},{source},{day},{amount}\n"));
-    }
-    ctx.audit(&st.db, "aml.pack_exported", json!({ "case_id": id, "rows": events.len() })).await;
+    let rows = movements(&st, &ctx, id).await?;
+    let cells = rows.iter().map(|m| {
+        let m = json!(m);
+        COLUMNS.iter().map(|c| m[*c].clone()).collect()
+    });
+    let csv = crate::io::csv(&COLUMNS, cells);
+    ctx.audit(&st.db, "aml.pack_exported", json!({ "case_id": id, "rows": rows.len() })).await;
     Ok(crate::io::download("text/csv", format!("aml-{id}.csv"), csv))
 }
 
@@ -926,6 +1054,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/aml/transfers", get(transfers))
         .route("/api/companies/{cid}/aml/transfers/{id}/count", axum::routing::post(count_transfer))
         .route("/api/companies/{cid}/aml/cases/{id}", axum::routing::put(update_case).delete(remove_case))
+        .route("/api/companies/{cid}/aml/cases/{id}/movements", get(case_movements))
         .route("/api/companies/{cid}/aml/cases/{id}/goaml.xml", get(goaml))
         .route("/api/companies/{cid}/aml/cases/{id}/pack", get(pack))
 }

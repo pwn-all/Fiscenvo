@@ -235,7 +235,7 @@
 			</div>
 			<div class="grid kpis">
 				<div><span class="small muted">{t('att.annual_balance')}</span><span class="strong value">{linked.balances.annual.balance}</span><span class="small muted">{t('att.accrued', { n: linked.balances.annual.accrued })}</span></div>
-				<div><span class="small muted">{t('att.annual_taken')}</span><span class="strong value">{linked.balances.annual.taken}</span>{#if linked.balances.annual.pending}<span class="small muted">{t('att.pending_n', { n: linked.balances.annual.pending })}</span>{/if}</div>
+				<div><span class="small muted">{t('att.annual_taken')}</span><span class="strong value">{linked.balances.annual.taken}</span>{#if Number(linked.balances.annual.encashed)}<span class="small muted">{t('att.encashed', { n: linked.balances.annual.encashed })}</span>{/if}{#if linked.balances.annual.pending}<span class="small muted">{t('att.pending_n', { n: linked.balances.annual.pending })}</span>{/if}</div>
 				<div><span class="small muted">{t('att.sick_used')}</span><span class="strong value" dir="ltr">{linked.balances.sick.full + linked.balances.sick.half + linked.balances.sick.unpaid} / 90</span><span class="small muted">{t('att.sick_split', { full: linked.balances.sick.full, half: linked.balances.sick.half })}</span></div>
 			</div>
 			{#if linked.leave.length}

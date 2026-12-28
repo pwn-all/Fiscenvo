@@ -809,14 +809,23 @@ async fn asset_sale_income_on_the_date_of_supply() {
     assert_eq!(balance(&mut b, &base, "1100", "2026-12-31").await, dec("52500"));
     assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
-    // A return cannot predate the handover, even with both periods open.
-    let path = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    assert_eq!(balance(&mut b, &base, "1500", "2026-12-27").await, dec("60000"));
+    // Invoiced before its handover, a van cannot come back before it either.
+    let van = json!({ "name": "Second van", "acquired": "2026-07-10", "cost": "60000", "useful_life_months": 60,
+                      "paid_from": "1010" });
+    let id = b.ok("POST", &format!("{base}/ledger/fixed-assets"), Some(van)).await["id"].clone();
+    let mut early = inv["lines"][0].clone();
+    early["asset_id"] = id;
+    let early = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-20", "supply_date": "2026-12-28",
+                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": [early] });
+    let early = b.ok("POST", &format!("{base}/invoices"), Some(early)).await;
+    let path = format!("{base}/invoices/{}", early["id"].as_str().unwrap());
+    b.ok("POST", &format!("{path}/issue"), None).await;
     let (status, err) = credit(&mut b, &path, "2026-12-27", "50000").await;
     assert_eq!(
         (status, err["fields"]["issue_date"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
     );
-    assert_eq!(balance(&mut b, &base, "1500", "2026-12-27").await, dec("60000"));
 }
 
 /// Credit against a fixed asset sale, for a return under Art. 61(1)(d).
@@ -1538,8 +1547,10 @@ async fn supplier_notice_runs_from_supply() {
     assert_eq!(balance(&mut b, &base, "1310", "2026-09-30").await, dec("50"));
 }
 
+/// Two equal payments of a bill are two. A filed return without the bill's input tax leaves its money alone; closed books
+/// keep it.
 #[tokio::test]
-async fn a_filed_month_counts_equal_bill_payments_separately() {
+async fn a_closed_month_counts_equal_bill_payments_separately() {
     let Some((mut b, base)) = setup().await else { return };
     let extra = json!({ "document_number": "U-0", "due_date": "2027-03-31", "treatment": "zero" });
     let bill = post(&mut b, &base, purchase("2027-01-10", "1000", "0", "taxable", extra)).await;
@@ -1549,6 +1560,16 @@ async fn a_filed_month_counts_equal_bill_payments_separately() {
     let both = b.ok("POST", &path, Some(pay.clone())).await;
     let id = both["payments"][0]["id"].as_str().unwrap();
     approve_and_file(&mut b, &base, "2027-01-01").await;
+    let third = b.ok("POST", &path, Some(pay.clone())).await;
+    let extra = third["payments"][2]["id"].as_str().unwrap();
+    b.ok("DELETE", &format!("{path}/{extra}"), None).await;
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let company: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    sqlx::query("UPDATE companies SET books_closed_until = '2027-03-31' WHERE id = $1")
+        .bind(company)
+        .execute(&db)
+        .await
+        .unwrap();
     for (status, error) in
         [b.call("DELETE", &format!("{path}/{id}"), None).await, b.call("POST", &path, Some(pay)).await]
     {

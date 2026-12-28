@@ -1258,23 +1258,51 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     let (status, body) = pay(&mut owner, &sale, json!({ "date": today, "amount": "55000", "method": "cheque" })).await;
     assert!(status.is_success(), "a cheque is not reported: {body}");
     // The threshold is in AED: USD 14,970 at 3.6725 is AED 54,977.33; USD 15,000 is AED 55,087.50.
-    let usd = issue_invoice(&mut owner, &base, invoice(&unknown, "USD", "40000")).await;
-    let (status, body) =
-        pay(&mut owner, &usd, json!({ "date": today, "amount": "14970", "method": "cash", "rate": "3.6725" })).await;
-    assert!(status.is_success(), "{body}");
-    let (status, refused) =
-        pay(&mut owner, &usd, json!({ "date": today, "amount": "15000", "method": "cash", "rate": "3.6725" })).await;
+    let dollars = |amount: &str| json!({ "date": today, "amount": amount, "method": "cash", "rate": "3.6725" });
+    let second = buyer("Second Buyer", "individual", "AE", json!({}));
+    let second = owner.ok("POST", &format!("{base}/customers"), Some(second)).await;
+    let usd = issue_invoice(&mut owner, &base, invoice(&second, "USD", "40000")).await;
+    let (status, refused) = pay(&mut owner, &usd, dollars("15000")).await;
     assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "USD 15,000 is over AED 55,000");
-    // 54,999 and 54,977.33 from one customer within 30 days are linked: one case, both movements in it.
+    let (status, body) = pay(&mut owner, &usd, dollars("14970")).await;
+    assert!(status.is_success(), "{body}");
+    assert!(cases(&mut owner).await.is_empty(), "two customers under the threshold are not linked");
+    // 54,999 and 54,977.33 from one customer within 30 days are: refused until the customer is identified, then one case
+    // names both with their invoice, currency and the identification.
+    let usd = issue_invoice(&mut owner, &base, invoice(&unknown, "USD", "40000")).await;
+    let (status, refused) = pay(&mut owner, &usd, dollars("14970")).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "{refused}");
+    let identified = buyer("Walk-in Buyer", "individual", "AE", json!({ "id_number": "784-9" }));
+    owner.ok("PUT", &format!("{base}/customers/{}", unknown["id"].as_str().unwrap()), Some(identified)).await;
+    let (status, body) = pay(&mut owner, &usd, dollars("14970")).await;
+    assert!(status.is_success(), "{body}");
     let open = cases(&mut owner).await;
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(
         (open[0]["contact_id"].clone(), open[0]["name"].as_str()),
         (unknown["id"].clone(), Some("Walk-in Buyer"))
     );
-    let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", open[0]["id"].as_str().unwrap())).await;
+    let case = format!("{base}/aml/cases/{}", open[0]["id"].as_str().unwrap());
+    let moves = owner.ok("GET", &format!("{case}/movements"), None).await;
+    let of = |i: usize| {
+        ["name", "identification", "document", "direction", "currency", "amount", "amount_aed"]
+            .map(|k| moves[i][k].clone())
+    };
+    let both = [(&sale, "AED", "54999", "54999"), (&usd, "USD", "14970", "54977.33")];
+    for (i, (inv, currency, amount, aed)) in both.into_iter().enumerate() {
+        let number = inv["number"].as_str().unwrap();
+        assert_eq!(
+            of(i),
+            ["Walk-in Buyer", "784-9", number, "received", currency, amount, aed].map(|x| json!(x)),
+            "{moves}"
+        );
+    }
+    let (_, _, pack) = raw(&owner, &format!("{case}/pack")).await;
     let pack = String::from_utf8(pack).unwrap();
-    assert!(pack.contains(",54999") && pack.contains(",54977.33"), "{pack}");
+    assert!(pack.contains(",AED,54999,54999,") && pack.contains(",USD,14970,54977.33,"), "{pack}");
+    let (_, _, xml) = raw(&owner, &format!("{case}/goaml.xml")).await;
+    let xml = String::from_utf8(xml).unwrap();
+    assert!(xml.contains("identification=\"784-9\"") && xml.contains("amount_aed=\"54977.33\""), "{xml}");
 
     // A card never opens a case; three cash receipts of 20,000 from an identified customer open one.
     let card = issue_invoice(&mut owner, &base, invoice(&local, "AED", "100000")).await;
@@ -1295,7 +1323,11 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     assert_eq!(all.iter().filter(|c| c["contact_id"] == local["id"]).count(), 1);
     assert_eq!(linked["report_kind"], "dpmsr");
     let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", linked["id"].as_str().unwrap())).await;
-    assert_eq!(String::from_utf8(pack).unwrap().matches(",20000").count(), 3, "the linked receipts are in the case");
+    assert_eq!(
+        String::from_utf8(pack).unwrap().matches(",AED,20000,20000,").count(),
+        3,
+        "the linked receipts are in the case"
+    );
 
     // A wire from a foreign business counts for a dealer.
     let wire = issue_invoice(&mut owner, &base, invoice(&foreign, "AED", "60000")).await;

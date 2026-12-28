@@ -43,6 +43,7 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | `purchase_order.sent` | `object: "purchase_order"`, `id`, `number`, `status` |
 | `filing.approved`, `filing.filed` | `object: "filing"`, `kind` (`vat`, `excise`, `ct`), `period_start`, `status` |
 | `bank.lines_imported` | `object: "bank_import"`, `id`, `account_id`, `count` |
+| `call.ended` | `object: "call"`, `id`, `status`, `outcome` ([CALLS.md](CALLS.md)): nothing of what was said |
 | `webhook.test` | sent by **Send test event** only |
 
 Each tender or receipt has its own `payment.recorded`. A credit applied to an invoice also produces

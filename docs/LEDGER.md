@@ -788,7 +788,7 @@ years, the default range of the reports, the close checklist, the dashboard, bud
 
 The books carry the result of each year to the next by themselves: the balance sheet shows the earnings of earlier years
 not yet closed to retained earnings, and no closing entry is due. A journal that moves income or costs to an account of
-sub-type `retained_earnings` (3200 Owner drawings aside) and touches nothing else (`closing_entries`) would leave the
+sub-type `retained_earnings` (3200 Owner drawings aside) and touches nothing else (`ct_closing_entries`) would leave the
 year without its profit: the journal form says so, and a Corporate Tax return names every such journal up to its last
 day, unless it is reversed with its own date. A correction of an earlier year's result is the same entry and stays.
 Tests: `closing_entries_are_the_journals_of_the_result_alone`, `a_return_from_journals_alone`.

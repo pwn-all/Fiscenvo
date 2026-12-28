@@ -237,6 +237,15 @@ async fn load_deals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Deal>> {
         .collect()
 }
 
+/// What deal `id` is called (`aml::movements`); `None` once it is gone.
+pub(crate) async fn deal_name(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<String>> {
+    match load_deal(st, ctx, id).await {
+        Ok(d) => Ok(Some(d.data.title)),
+        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 async fn load_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Deal> {
     let r = sqlx::query(
         "SELECT data, created_at, updated_at FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",

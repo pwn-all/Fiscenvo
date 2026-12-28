@@ -4970,8 +4970,8 @@ async fn note_draft_in(
     Ok((s, orig.doc.customer))
 }
 
-/// A credit note or (`debit`) debit note for the issued invoice `orig`, dated today: its buyer, currency,
-/// rate, flags and stock location, all its lines unless `lines` are given, for a reason of Art. 61(1) of the
+/// A credit note or (`debit`) debit note for the issued invoice `orig`, dated today and never before it: its buyer,
+/// currency, rate, flags and stock location, all its lines unless `lines` are given, for a reason of Art. 61(1) of the
 /// VAT law (default C, the consideration altered). A self-billed invoice's credit note is self-billed too.
 pub fn note_input(
     orig: &Stored,
@@ -5006,7 +5006,7 @@ pub fn note_input(
         }
         .into(),
         customer_id: o.customer_id,
-        issue_date: today().to_string(),
+        issue_date: today().to_string().max(o.issue_date.clone()), // an invoice can be dated ahead
         currency: o.currency.clone(),
         exchange_rate: o.exchange_rate,
         transaction_flags: o.transaction_flags.clone(),

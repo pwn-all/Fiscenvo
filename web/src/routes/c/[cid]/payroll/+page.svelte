@@ -20,7 +20,7 @@
 	import PensionFields from '#lib/components/PensionFields.svelte';
 	import PayrollLoans from '#lib/components/PayrollLoans.svelte';
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
-	import { badAmounts } from '#lib/calc.ts';
+	import { badAmounts, decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { lacking } from '#lib/validators.ts';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
 	import History from '#lib/components/History.svelte';
@@ -83,7 +83,7 @@
 	let runOpen = $state(false);
 	let approvalError = $state('');
 	let busy = $state('');
-	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
+	let edits = $state<Record<string, { variable: string; arrears: string[]; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
 	let savedEdits = $state('');
 	const dirty = $derived(run?.status === 'draft' && JSON.stringify(edits) !== savedEdits);
 	let openItems = $state<string | null>(null);
@@ -123,7 +123,7 @@
 			const rest = Number(l.deductions) - typed.reduce((s, d) => s + Number(d.amount), 0) - Number(fixedDeductions(l));
 			return rest > 0.004 ? [...typed, { kind: 'other' as const, amount: rest.toFixed(2), note: '' }] : typed.map((d) => ({ ...d }));
 		};
-		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l), encash: l.leave_encashment?.days ?? '', ticket: Number(l.air_ticket ?? 0) ? l.air_ticket! : '' }]));
+		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, arrears: (l.arrears ?? []).map((a) => a.month), leave_days: l.leave_days, items: items(l), encash: l.leave_encashment?.days ?? '', ticket: Number(l.air_ticket ?? 0) ? l.air_ticket! : '' }]));
 		savedEdits = JSON.stringify(edits);
 		skipped = [];
 		lineErrors = {};
@@ -156,7 +156,7 @@
 		updated_at: run!.updated_at,
 		lines: run!.lines.map((l) => {
 			const ed = edits[l.employee_id]!;
-			return { employee_id: l.employee_id, variable: ed.variable || '0', leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount.trim()), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
+			return { employee_id: l.employee_id, variable: ed.variable || '0', arrears: ed.arrears, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount.trim()), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
 		})
 	});
 	// The run as the edits would make it, worked out by the server without saving: the pension share, the limits on
@@ -298,6 +298,13 @@
 		load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
 	};
 
+	// Wages of earlier months no run paid: into a line on the admin's click, never silently.
+	const owed = $derived((run?.arrears ?? []).filter((x) => edits[x.employee_id] && !edits[x.employee_id]!.arrears.includes(x.month)));
+	function addArrears(x: (typeof owed)[number]) {
+		const ed = edits[x.employee_id]!;
+		ed.variable = sumAmounts([decimalInput(ed.variable) || '0', x.amount]);
+		ed.arrears.push(x.month);
+	}
 	// The staff, their insurance or their pay changed since the draft was made.
 	const outdated = $derived(run?.outdated ?? []);
 	const staffChanged = $derived(outdated.filter((x) => !x.why.startsWith('loan')));
@@ -696,10 +703,10 @@
 											<td>
 												{#if m.late_days}<span class="badge danger">{t('wps.late', { n: m.late_days })}</span>
 												{:else if m.overdue_days > 0 && m.employees}<span class="badge danger">{t('wps.overdue_days', { n: m.overdue_days })}</span>
-												{:else if m.paid_on && !Number(m.outstanding ?? 0)}<span class="badge ok">{t('wps.on_time')}</span>
+												{:else if m.paid_on && !m.missing && !Number(m.outstanding ?? 0)}<span class="badge ok">{t('wps.on_time')}</span>
 												{:else if m.status}<span class="badge">{tc('prlst', m.status)}</span>
 												{:else}<span class="muted">—</span>{/if}
-												{#if m.paid_on && Number(m.outstanding ?? 0)}<br /><span class="small err">{t('wps.returned', { amount: money(m.outstanding!) })}</span>{/if}
+												{#if m.missing}<br /><span class="small err">{t('wps.missing', { n: m.missing, amount: money(m.missing_amount) })}</span>{:else if m.paid_on && Number(m.outstanding ?? 0)}<br /><span class="small err">{t('wps.returned', { amount: money(m.outstanding!) })}</span>{/if}
 											</td>
 											{#if showMinistry}<td>{#if m.ministry}<span class="badge {m.ministry.status === 'paid' ? 'ok' : 'warn'}">{tc('pbk.mst', m.ministry.status)}</span>{#if m.ministry.date}<br /><span class="small muted">{date(m.ministry.date)}</span>{/if}{:else}<span class="muted">—</span>{/if}</td>{/if}
 											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else}0{/if}{#if m.wps_ratio && Number(m.wps_ratio) < 85}<br /><span class="small err">{t('wps.ratio', { pct: m.wps_ratio })}</span>{/if}</td>
@@ -918,7 +925,7 @@
 							{@const p = shown?.lines[i]}
 							<tr class:flagged={run.under_85.includes(l.employee_id)}>
 								<td>
-									<span class="strong">{l.name}</span>{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
+									<span class="strong">{l.name}</span>{#each l.arrears ?? [] as a (a.month)} <span class="badge info">{t('prl.arrears', { month: `${monthLabel(a.month)} ${a.month.slice(0, 4)}`, amount: money(a.amount) })}</span>{/each}{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
 									<br /><span class="small muted mono">{l.person_id}</span>
 									{#if l.pay_parts?.length}<br /><span class="small muted pays">{t('prl.pay_changed', { pays: payList(l.pay_parts), amount: money((p ?? l).fixed_paid) })}</span>{/if}
 								</td>
@@ -1018,6 +1025,16 @@
 				<div class="alert warn" role="status">
 					<p>{t('wps.below_85', { names: run.under_85.map(nameOf).join(', ') })}</p>
 					{#if run.wps_ratio && Number(run.wps_ratio) < 85}<p>{t('wps.run_below_85', { pct: run.wps_ratio })}</p>{/if}
+				</div>
+			{/if}
+			{#if run.left_unpaid?.length}
+				<div class="alert danger" role="status">{t('prl.left_unpaid', { names: run.left_unpaid.map((x) => `${x.name} (${money(x.amount)})`).join(', ') })}</div>
+			{/if}
+			{#if owed.length}
+				<div class="alert warn stack tight" role="status">
+					{#each owed as x (x.employee_id + x.month)}
+						<span class="row between wrap"><span>{t('prl.arrears_due', { name: x.name, amount: money(x.amount), month: `${monthLabel(x.month)} ${x.month.slice(0, 4)}` })}</span><button type="button" class="btn sm" disabled={!!busy} onclick={() => addArrears(x)}>{t('prl.arrears_add')}</button></span>
+					{/each}
 				</div>
 			{/if}
 			{#if run.left_out?.length}

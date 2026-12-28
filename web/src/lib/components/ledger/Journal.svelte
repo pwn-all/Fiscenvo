@@ -85,7 +85,7 @@
 	const diff = $derived(sum('debit') - sum('credit'));
 	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
 
-	// Income or costs against retained earnings alone: a closing entry, which the books do not need (`closing_entries`).
+	// Income or costs against retained earnings alone: a closing entry, which the books do not need (`ct_closing_entries`).
 	const closes = $derived.by(() => {
 		const of = (code: string) => accounts.find((a) => a.code === code);
 		const result = (code: string) => ['income', 'expense'].includes(of(code)?.type ?? '');

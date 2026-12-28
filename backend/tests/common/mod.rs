@@ -106,6 +106,19 @@ pub fn random_ip() -> String {
     format!("10.{a}.{b}.{}", c.max(1))
 }
 
+/// A `time::Date` left to serde, `[2027,46]` for 15 February 2027: a page cannot read it.
+fn raw_date(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Array(a) => {
+            let year = a.first().and_then(Value::as_i64).is_some_and(|y| (1990..=2100).contains(&y));
+            let day = a.len() == 2 && a[1].as_i64().is_some_and(|d| (1..=366).contains(&d));
+            if year && day { Some(v) } else { a.iter().find_map(raw_date) }
+        }
+        Value::Object(o) => o.values().find_map(raw_date),
+        _ => None,
+    }
+}
+
 impl Browser {
     pub fn new(app: &Router) -> Self {
         Self {
@@ -159,6 +172,9 @@ impl Browser {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body =
             serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+        if let Some(date) = raw_date(&body) {
+            panic!("a day goes out as text, not as [year, day of the year]: {date}");
+        }
         (status, body)
     }
 

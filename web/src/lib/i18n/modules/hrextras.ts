@@ -128,6 +128,8 @@ export const en = {
 	'hx.hire_hint_pay': 'Creates their employee profile from the application and the offer, with the pay if you set it here.',
 	'notice.pay_missing': 'Employees without pay or bank details: {n}. They are not paid in a pay run until these are set.',
 	'notice_cta.pay_missing': 'Set the pay',
+	'notice.wages_unpaid': 'Wages no pay run paid: {n}. The employee was registered after the month\'s run was approved.',
+	'notice_cta.wages_unpaid': 'Open payroll',
 	'v.with_pay': 'Someone not on payroll has no pay',
 	'v.not_on_payroll': 'Marked not on payroll'
 } as const satisfies Record<string, string>;
@@ -260,6 +262,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'hx.hire_hint_pay': 'يتم إنشاء ملف تعريف الموظف من خلال طلب التوظيف وعرض العمل، مع تحديد الراتب إذا قمت بتعيينه هنا.',
 	'notice.pay_missing': 'الموظفون الذين ليس لديهم راتب أو تفاصيل حساب مصرفي: {n}. لا يتم دفع رواتبهم في عملية دفع الرواتب حتى يتم تعيين هذه التفاصيل.',
 	'notice_cta.pay_missing': 'تحديد الأجر',
+	'notice.wages_unpaid': 'أجور لم يدفعها أي مسير رواتب: {n}. سُجّل الموظف بعد اعتماد مسير الشهر.',
+	'notice_cta.wages_unpaid': 'فتح الرواتب',
 	'v.with_pay': 'الشخص غير المدرج في كشوف الرواتب لا يتقاضى راتبًا',
 	'v.not_on_payroll': 'تم وضع علامة «غير مدرج في كشوف الرواتب»'
 };

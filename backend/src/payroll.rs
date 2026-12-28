@@ -397,8 +397,11 @@ pub struct RunLine {
     /// are then the last one's (`pay`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pay_parts: Vec<pay::Pay>,
-    /// Overtime, bonus, commission.
+    /// Overtime, bonus, commission, `arrears`.
     pub variable: Decimal,
+    /// Of `variable`, wages of earlier months that no run paid (`left_unpaid`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arrears: Vec<Arrears>,
     pub deductions: Decimal,
     /// Unpaid leave days in the period.
     pub leave_days: u32,
@@ -459,6 +462,14 @@ pub struct RunLine {
     /// The employee's tracking dimension values when the line was made (B115): its costs are reported in them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dims: crate::dimensions::Dims,
+}
+
+/// The wage of `month` (`month_key`), paid with a later run.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Arrears {
+    pub month: String,
+    pub amount: Decimal,
 }
 
 /// Cut to fils: a limit is never rounded up.
@@ -976,7 +987,7 @@ impl Run {
             "paid_on": self.data.paid_on, "paid_by": self.data.paid_by, "paid_from": self.data.paid_from, "source": self.data.source,
             "employer_costs": round2(self.data.lines.iter().map(|l| l.employer_costs).sum()),
             "due_on": self.due_on().to_string(), "late_days": self.late_days(), "under_85": self.under_85(),
-            "wps_ratio": self.wps_ratio(),
+            "wps_ratio": self.wps_ratio(Decimal::ZERO),
             "settlement": self.data.settlement, "minimum_wage_override": self.data.minimum_wage_override,
             "bank_line": self.data.bank.as_ref().map(|b| b.line), "returns": self.data.returns,
             "sif_at": self.data.sif_at, "taken_back": self.data.taken_back,
@@ -1069,8 +1080,9 @@ impl Run {
 
     /// The establishment's own test (Ministerial Resolution No. 340 of 2026, Art. 2(1)): what a regular run transfers (is
     /// to transfer, until it is paid), as a percentage of the wages due, cut to two decimals; at least 85 is compliant.
-    fn wps_ratio(&self) -> Option<Decimal> {
-        let due: Decimal = self.data.lines.iter().map(RunLine::wage_due).sum();
+    /// `left_out`: the wages of the month it does not hold (`left_unpaid`).
+    fn wps_ratio(&self, left_out: Decimal) -> Option<Decimal> {
+        let due = self.data.lines.iter().map(RunLine::wage_due).sum::<Decimal>() + left_out;
         let paid: Decimal = self.data.lines.iter().map(|l| self.transferred(l)).sum();
         (self.kind == "regular" && due > Decimal::ZERO).then(|| cut(paid * Decimal::ONE_HUNDRED / due))
     }
@@ -1491,6 +1503,11 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let lines: Vec<(Uuid, &str)> = run.data.lines.iter().map(|l| (l.employee_id, l.iban.as_str())).collect();
     j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, "employee", &lines).await?);
     j["bank_file"] = bank::for_run(st, ctx, run).await?;
+    if run.kind == "regular" && run.status != "draft" {
+        let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
+        let row = |(e, wage): (&Employee, Decimal)| json!({ "employee_id": e.id, "name": e.data.name, "amount": wage });
+        j["left_unpaid"] = left_unpaid(run, &runs, &employees).into_iter().map(row).collect();
+    }
     if run.status == "approved" {
         let employees = load_employees(st, ctx).await?;
         if j["bank_file"].is_null() || j["bank_file"]["status"] == "rejected" {
@@ -1529,6 +1546,12 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
             e.add(format!("lines.{i}"), "below_emirati_minimum_wage");
         }
         if !imported(run) {
+            let row = |(e, a): (&Employee, Arrears)| json!({ "employee_id": e.id, "name": e.data.name, "month": a.month, "amount": a.amount });
+            let on = |id: Uuid, a: &Arrears| {
+                run.data.lines.iter().find(|l| l.employee_id == id).is_some_and(|l| !l.arrears.contains(a))
+            };
+            let owed = arrears(run.month, &runs, &employees).into_iter().filter(|(e, a)| on(e.id, a));
+            j["arrears"] = owed.map(row).collect();
             runs.retain(|r| r.id != run.id);
             outdated.extend(draft::instalments(run, &runs, &loans).into_iter().map(
                 |(l, why, due)| json!({ "employee_id": l.employee_id, "name": l.name, "why": why, "amount": due }),
@@ -1911,6 +1934,49 @@ fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(
         (unpaid, earlier) = (s.unpaid_between(from, to), end < s.last_day());
     }
     (from <= to && (earlier || i64::from(unpaid) <= (to - from).whole_days())).then_some((from, to, unpaid))
+}
+
+/// Who worked in the month of the approved regular run `run` and was registered only after its approval, each with the wage
+/// of their days: no run pays it, unless an approved later one does as `RunLine::arrears`. A register pays whom the other
+/// payroll system paid.
+fn left_unpaid<'a>(run: &Run, runs: &[Run], employees: &'a [Employee]) -> Vec<(&'a Employee, Decimal)> {
+    let Some(approved) = run.approved().filter(|_| run.kind == "regular" && run.status != "draft" && !imported(run))
+    else {
+        return Vec::new();
+    };
+    let ((start, end), month) = (month_bounds(run.month), month_key(run.month));
+    // The id tells when the record was made (UUID version 7).
+    let late = |e: &Employee| {
+        let made = e.id.get_timestamp().and_then(|t| i64::try_from(t.to_unix().0).ok());
+        made.is_some_and(|at| at > approved.unix_timestamp())
+    };
+    let settled_later = |id: Uuid| {
+        let lines = runs.iter().filter(|r| r.status != "draft").flat_map(|r| &r.data.lines);
+        lines.filter(|l| l.employee_id == id).any(|l| l.arrears.iter().any(|a| a.month == month))
+    };
+    let wage = |e: &Employee| {
+        let (from, to, unpaid) = salary_period(e, runs, start, end)?;
+        Some(RunLine { leave_days: unpaid, ..new_line(e, from, to, &Default::default()) }.fixed_paid())
+    };
+    (employees.iter())
+        .filter(|e| !e.data.off_payroll && late(e) && e.data.validate().is_ok())
+        .filter(|e| run.data.lines.iter().all(|l| l.employee_id != e.id) && !settled_later(e.id))
+        .filter_map(|e| Some((e, wage(e).filter(|w| *w > Decimal::ZERO)?)))
+        .collect()
+}
+
+/// The wages of the year's earlier months a run of `month` can pay `employees` as arrears (`left_unpaid`).
+fn arrears<'a>(month: Date, runs: &[Run], employees: &'a [Employee]) -> Vec<(&'a Employee, Arrears)> {
+    let earlier = runs.iter().filter(|r| r.month < month && (month - r.month).whole_days() <= 366);
+    let mut out: Vec<_> = earlier
+        .flat_map(|r| {
+            let of = month_key(r.month);
+            let owed = left_unpaid(r, runs, employees).into_iter();
+            owed.map(move |(e, amount)| (e, Arrears { month: of.clone(), amount }))
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.month.cmp(&b.1.month));
+    out
 }
 
 /// A line of an employee a pension insures instead of gratuity.
@@ -2498,7 +2564,7 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date, who: Opti
         .collect();
     let sum = |k: &str| round2(list.iter().filter_map(|x| x[k].as_str()?.parse::<Decimal>().ok()).sum::<Decimal>());
     Ok(json!({
-        "as_of": as_of, "employees": list, "total_entitlement": sum("entitlement"), "total_provision": sum("provision"),
+        "as_of": as_of.to_string(), "employees": list, "total_entitlement": sum("entitlement"), "total_provision": sum("provision"),
         "total_scheme_contributions": sum("scheme_contributions"), "total_leave_provision": sum("leave_provision"),
         "total_ticket_provision": sum("ticket_provision"),
     }))
@@ -3254,6 +3320,8 @@ struct LineIn {
     employee_id: Uuid,
     #[serde(default)]
     variable: Decimal,
+    /// The earlier months whose wages `variable` holds, of those the draft offers (`arrears`); left out, as they are.
+    arrears: Option<Vec<String>>,
     /// Without `deduction_items`: the line's deductions as one `other` deduction (the pension share and attendance's
     /// half-pay days come on top).
     #[serde(default)]
@@ -3304,7 +3372,7 @@ async fn update_run(
     let mut terms = provisions::Terms::load(&st, &ctx).await?;
     terms.bases = pension::bases(&st, &ctx, &employees, &runs, run.month).await?;
     let register = imported(&run);
-    let booked_on = run.booked_on();
+    let (booked_on, month) = (run.booked_on(), run.month);
     // Encashing more leave than is left is refused where Attendance keeps the balance.
     let encashing = req.lines.iter().any(|l| !l.leave_encashment_days.is_zero());
     let balances = match encashing {
@@ -3327,6 +3395,18 @@ async fn update_run(
         }
         line.air_ticket = input.air_ticket;
         line.variable = input.variable;
+        if let Some(months) = &input.arrears {
+            let mine = employees.iter().find(|x| x.id == line.employee_id).map_or(&[][..], std::slice::from_ref);
+            line.arrears = arrears(month, &runs, mine).into_iter().map(|x| x.1).collect();
+            line.arrears.retain(|a| months.contains(&a.month));
+            if line.arrears.len() != months.len() {
+                e.add(f("arrears"), "invalid");
+            }
+        }
+        // Typed below them, the arrears are not in it: their month still waits.
+        if line.variable < line.arrears.iter().map(|a| a.amount).sum() {
+            line.arrears.clear();
+        }
         let items = match &input.deduction_items {
             Some(items) => items.clone(),
             None if input.deductions > Decimal::ZERO => {
@@ -3463,7 +3543,7 @@ async fn post_approve(
     let reason = req.minimum_wage_override.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let run = approve_run(&st, &ctx, id, req.updated_at.as_deref(), reason).await?;
     let mut out = run_json(&st, &ctx, &run).await?;
-    let below = run.wps_ratio().is_some_and(|r| r < Decimal::from(85));
+    let below = run.wps_ratio(Decimal::ZERO).is_some_and(|r| r < Decimal::from(85));
     let workers = run.under_85().into_iter().map(|e| json!({ "code": "under_85", "employee_id": e }));
     out["warnings"] = json!(workers.chain(below.then(|| json!({ "code": "run_under_85" }))).collect::<Vec<_>>());
     Ok(Json(out))
@@ -4982,9 +5062,9 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
         };
         let full = line("10000", "0", "0", 0, "2026-11-01", "2026-11-30");
-        assert_eq!(run(vec![l.clone(), full]).wps_ratio(), Some(d("89.5")));
-        assert_eq!(run(vec![l]).wps_ratio(), Some(d("79")));
-        assert_eq!(run(Vec::new()).wps_ratio(), None);
+        assert_eq!(run(vec![l.clone(), full]).wps_ratio(Decimal::ZERO), Some(d("89.5")));
+        assert_eq!(run(vec![l]).wps_ratio(Decimal::ZERO), Some(d("79")));
+        assert_eq!(run(Vec::new()).wps_ratio(Decimal::ZERO), None);
     }
 
     #[test]

@@ -431,7 +431,7 @@ async fn earlier_documents_keep_their_postings() {
     let first = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("2027-01-10"))).await;
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", first["id"].as_str().unwrap()), None).await;
     let pl = |b: Value| (amount(&b["lines"], "4000"), amount(&b["lines"], "4010"));
-    // Wide enough for the credit notes below, dated today.
+    // Wide enough for the credit notes below, dated as their invoices or today.
     let path = format!("{base}/ledger/reports/profit-and-loss?from=2026-01-01&to=2030-12-31");
     let before = pl(ceo.ok("GET", &path, None).await);
     assert_eq!(before, (dec(&json!("100.00")), Decimal::ZERO));

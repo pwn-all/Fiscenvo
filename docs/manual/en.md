@@ -597,7 +597,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    If the person stays, or the last day was wrong, take the approval back: the last working day it set is open again.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; a salary the bank returned counts as unpaid
-   until you match its replacement. The bell and an email remind you before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.
+   until you match its replacement. The bell and an email remind you before payday. If you register someone who already worked
+   in a month whose run is approved, the calendar and the bell say so, and the next draft offers that wage: choose **Add to
+   this run**. If you paid it by hand, also record it as an advance of that day and take it back in the same run. Where a final settlement covers the whole salary period, no regular run is due for that person.
 6. **Salary slips**: on an approved run, download each employee's bilingual salary slip, or **Email the salary
    slips** (each employee gets an encrypted link to their own). Employees linked to their record find them in
    **My profile**.
@@ -1385,8 +1387,8 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
   delivery notes, expenses/purchase orders, supplier profiles, projects, CRM deals, employees (shown in both
   Payroll and People) and files: text, number, date, yes/no, a choice list,
   multiple choice, a link to another record or a team member, an email or a web address. Each has an
-  English and an Arabic label, may be required, may have a default and a help text, and may show as a
-  column (and filter) in the list. The fields appear in the forms and on each record's page, in the CSV
+  English and an Arabic label, may be required, may have a default and a help text, and on customers and sales
+  documents may show as a column (and filter) in the list. The fields appear in the forms and on each record's page, in the CSV
   exports and imports (columns `cf_<key>`), in the report builder and to the API and the assistant. Their
   values are encrypted with the rest of the record and come back with a full backup.
 - A sales or delivery field marked **Print on the document** appears with the document facts on the PDF (sales
@@ -1495,10 +1497,10 @@ that day. When you reopen an order, its unbilled balance counts against the limi
 ### 4.13 AML and sanctions screening (optional)
 
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
-profile on under **Compliance → AML**. From then on a sale paid in cash of AED 55,000 or
-more is refused until the customer has its identification under **Due diligence** on the customer, and
-cash payments from one customer that add up to AED 55,000 within 30 days (in whatever order you record them) open a
-case due in 14 days. So does the cash or virtual-asset part of a property deal for a broker, and for a dealer a bank
+profile on under **Compliance → AML**. From then on a cash receipt is refused until the customer has its
+identification under **Due diligence** on the customer when it, or what the customer paid in cash within 30 days with it,
+comes to AED 55,000 or more. Such payments (in whatever order you record them) open a case due in 14 days, which lists each
+of them with its invoice, receipt and amount. So does the cash or virtual-asset part of a property deal for a broker, and for a dealer a bank
 transfer with a company in another country. Purchases are recorded the same way but never refused.
 
 A dealer does not report cheques, cards and transfers between two banks in the UAE. A transfer with a company in the UAE
@@ -1864,7 +1866,8 @@ received and billed, and what this bill charges (the supplier's quantities and p
 does not cover it). If 100 units arrive and the first bill covers 40, the other 60 remain owed as unbilled stock.
 The order is **Partly billed** until every line is billed, and still takes deliveries. When the
 rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
-come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
+come, **Close order** there too (ask the supplier for a credit note for them). Until the goods come or you close the order,
+what the bill charged for them is an asset, 1250 Goods in transit, and no cost. Billed orders are final.
 When the bill's price or exchange rate differs from the order's, the stock takes the bill's cost: units you still hold
 change in value, and the part of units already sold goes to cost of sales. To correct a bill, **Reverse and re-enter** it:
 the copy replaces it on the order and on its receipts, and a bill that was held is held again. A line you add to a bill or
@@ -2024,7 +2027,8 @@ For a price reduction under reverse charge, record the credit note’s receipt d
 
 **Bills left unpaid.** A bill still unpaid six months after its due date gives back its input VAT in the VAT return
 holding the first day after those six months, and recovers it in the return of the day it is paid (Executive
-Regulation Art. 54(2)). The six months for a supplier’s bad-debt notice run from the date of supply. When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
+Regulation Art. 54(2)). What a post-dated cheque in **Bank → Cheques** pays has six months from the date on the cheque: rent
+paid with four quarterly cheques gives nothing back. The six months for a supplier’s bad-debt notice run from the date of supply. When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
 **Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
 written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
 bill lists these changes by date. For purchases used for both taxable and exempt supplies (residual VAT), they use

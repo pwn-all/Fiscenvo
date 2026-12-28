@@ -2134,7 +2134,7 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`,
 `excise_foreign_receipts` (references are purchase orders);
-Corporate Tax: `closing_entries` (journals between income or costs and retained earnings: a year-end closing entry takes
+Corporate Tax: `ct_closing_entries` (journals between income or costs and retained earnings: a year-end closing entry takes
 that income out of the return; the references are the journals), `ct_error_revenue_required`, `ct_prior_turnover_missing`, `ct_opening_loss_invalid`,
 `ct_tp_evidence_missing`, `ct_first_deadline_review`, `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), `ct_filed_return_relief_lost`
@@ -2791,7 +2791,9 @@ belongs to the user who started it, is encrypted with the company key, and is **
 
 ```ts
 type ChatAction = { tool: string; ok: boolean; summary: string; link?: string }; // link: app path, e.g. /c/{cid}/invoices/{id}
-type ChatMessage = { role: "user" | "assistant"; text: string; at: string; actions?: ChatAction[] };
+// A critical action the assistant prepared: it runs only once the user confirms its card.
+type PendingAction = { id: string; tool: string; summary: string; input: object; state: "pending" | "confirmed" | "cancelled" };
+type ChatMessage = { role: "user" | "assistant"; text: string; at: string; actions?: ChatAction[]; pending?: PendingAction[] };
 type Chat = { id: string; title: string; created_at: string; updated_at: string; expires_at: string;
               provider: string; model: string; messages: ChatMessage[] };
 type ChatSummary = Pick<Chat, "id" | "title" | "updated_at" | "expires_at">;
@@ -2803,6 +2805,7 @@ type ChatSummary = Pick<Chat, "id" | "title" | "updated_at" | "expires_at">;
 | POST | `/api/companies/:cid/chats` | `{message}` | `Chat`: new chat; the agent has answered |
 | GET | `/api/companies/:cid/chats/:id` | – | `Chat` |
 | POST | `/api/companies/:cid/chats/:id/messages` | `{message}` | `Chat` with the agent's reply appended |
+| POST | `/api/companies/:cid/chats/:id/actions/:action` | `{confirm: boolean}` | `Chat`: runs or cancels a card, once (`409 already_decided`), with the member's own permissions |
 | DELETE | `/api/companies/:cid/chats/:id` | – | `204` |
 
 When the AI provider fails after the agent did or prepared something, the answer is still a `Chat`: its last message says
@@ -2812,12 +2815,14 @@ message is not kept.
 A message has at most 4,000 characters. Errors: `409 ai_not_configured`, `424 ai_error`, `429 rate_limited`.
 Tools available to the agent:
 - Read (everyone): search customers, list or open invoices, list expenses, dashboard figures, VAT return
-  figures for a period, upcoming tax deadlines.
-- Write (accountant and above): create a customer, create a **draft** invoice, create an expense, record a
-  payment, create a payment link.
+  figures for a period, upcoming tax deadlines and the read tools of every module the member reaches.
+- Write (accountant and above): what can be corrected afterwards, such as a customer, a **draft** invoice, an expense, a
+  payment or a payment link.
+- Critical: issuing an invoice or sending it as an e-invoice, deleting (a payment, a draft, a customer, a purchase),
+  approving a tax return. By default each waits on a card for the member's *Confirm*; an admin can take these tools away
+  (*Prepare only*) or let them run at once (*Act without asking*): [INTEGRATIONS.md](INTEGRATIONS.md#in-app-assistant-critical-actions).
 
-The agent never issues invoices, deletes anything, files returns or changes settings. For those it links
-the user to the right page. Replies are plain text with `**bold**` and line breaks.
+Filing on EmaraTax stays with a person. Replies are plain text with `**bold**` and line breaks.
 
 # Webhooks and the practice view
 

@@ -14,6 +14,10 @@
 	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null; ended_on: string | null; last_action_on: string | null; on_hold: boolean; reason: string | null };
 
 	type Transfer = { id: string; name: string | null; date: string; amount: string };
+	type Movement = {
+		source_kind: string; source_id: string; date: string; direction: 'received' | 'paid'; name: string | null; identification: string | null;
+		document: string | null; document_id: string | null; voucher: string | null; currency: string; amount: string; amount_aed: string;
+	};
 	const FIU = 'https://uaefiu.gov.ae/en/policies-guidance/frequently-asked-questions/';
 
 	const cid = $derived(page.params.cid!);
@@ -124,6 +128,19 @@
 		}
 	}
 
+	/** What the report asks of each movement, read when a case's list is opened. */
+	let movements = $state<Record<string, Movement[]>>({});
+	async function show(c: Case, open: boolean) {
+		if (!open) return;
+		try {
+			movements[c.id] = await get<Movement[]>(`${base}/cases/${c.id}/movements`);
+		} catch (err) {
+			toastError(err);
+		}
+	}
+	const href = (m: Movement) =>
+		!m.document_id || m.source_kind.startsWith('deal') ? undefined : m.source_kind.startsWith('expense') ? `/c/${cid}/expenses?open=${m.document_id}` : `/c/${cid}/invoices/${m.document_id}`;
+
 	async function pack(c: Case, kind: 'pack' | 'goaml.xml') {
 		try {
 			const ext = kind === 'pack' ? 'csv' : 'xml';
@@ -176,6 +193,24 @@
 							<button class="btn sm" type="button" onclick={() => pack(c, 'pack')}>{t('aml.pack')}</button>
 						</div>
 						{#if c.reason}<p class="small" dir="auto">{t('aml.reason')}: {c.reason}</p>{/if}
+						<details ontoggle={(e) => show(c, e.currentTarget.open)}>
+							<summary>{t('aml.movements')}</summary>
+							{#if !movements[c.id]}
+								<div class="skeleton" style="height: 40px"></div>
+							{:else}
+								<ul class="list">
+									{#each movements[c.id]! as m (m.source_kind + m.source_id)}
+										<li class="row between wrap entry">
+											<span class="stack tight">
+												<span>{date(m.date)}{' · '}{t(`aml.${m.direction}`)}{#if m.name}{' · '}<bdi>{m.name}</bdi>{/if}</span>
+												<span class="small muted">{#if m.document}{#if href(m)}<a href={href(m)}><bdi>{m.document}</bdi></a>{:else}<bdi>{m.document}</bdi>{/if}{' · '}{/if}{#if m.voucher}<bdi>{m.voucher}</bdi>{' · '}{/if}{m.identification ? t('aml.identity', { id: m.identification }) : t('aml.no_identity')}</span>
+											</span>
+											<span class="num"><bdi>{money(m.amount, m.currency)}</bdi>{#if m.currency !== 'AED'}{' = '}<bdi>{money(m.amount_aed)}</bdi>{/if}</span>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</details>
 						{#if c.status !== 'filed' && c.status !== 'not_reportable' && isAdmin()}
 							<label class="stack tight">
 								<span class="small">{t('aml.evidence')}</span>

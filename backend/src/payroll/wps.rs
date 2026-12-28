@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Query, State};
 use axum::{Json, Router};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::{Date, Duration, Month};
 use uuid::Uuid;
 
-use super::{Employee, Run, load_employees, load_runs, month_bounds, month_key, salary_period};
+use super::{Employee, Run, left_unpaid, load_employees, load_runs, month_bounds, month_key, salary_period};
 use crate::AppState;
 use crate::access::Area;
 use crate::company::{CompanyCtx, Role};
@@ -87,7 +88,20 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
     let today = crate::invoices::today();
     let mut out = due_notices(ctx.id, &runs, employed, today);
     out.extend(pay_missing(ctx.id, &employees, today));
+    out.extend(wages_unpaid(ctx.id, &employees, &runs, today));
     Ok(out)
+}
+
+/// Wages of the last twelve months that no run paid, as the employee was registered after the month's run was approved: one
+/// notice with their count, until a run pays them (the next draft offers them).
+fn wages_unpaid(cid: Uuid, employees: &[Employee], runs: &[Run], today: Date) -> Option<Value> {
+    let recent = runs.iter().filter(|r| (today - r.month).whole_days() <= 366);
+    let owed: Vec<(Date, Uuid)> =
+        recent.flat_map(|r| left_unpaid(r, runs, employees).into_iter().map(|x| (payday(r.month), x.0.id))).collect();
+    let (due, newest) = (owed.iter().map(|x| x.0).min()?, owed.iter().map(|x| x.1).max()?);
+    Some(json!({ "code": "wages_unpaid", "n": owed.len(), "date": due.to_string(),
+                 "key": format!("wages_unpaid:{newest}:{}", owed.len()), "href": format!("/c/{cid}/payroll?tab=wps"),
+                 "tone": "danger" }))
 }
 
 /// Employees not yet paid here whose pay or bank details are missing (People added them without, docs/PEOPLE.md): one
@@ -136,14 +150,21 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
             _ => regular_workers(&employees, &runs, month).count(),
         };
         let due = payday(month);
-        let late = run.filter(|r| r.all_paid()).map(Run::late_days);
-        let open = regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
+        // Registered since the run was approved, they are owed the month as well.
+        let missing = run.map(|r| left_unpaid(r, &runs, &employees)).unwrap_or_default();
+        let owed: Decimal = missing.iter().map(|x| x.1).sum();
+        let late = run.filter(|r| r.all_paid() && missing.is_empty()).map(Run::late_days);
+        let open = !missing.is_empty() || regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
         let overdue = open && today > due;
+        let under: Vec<Uuid> =
+            run.map(Run::under_85).unwrap_or_default().into_iter().chain(missing.iter().map(|x| x.0.id)).collect();
         months.push(json!({
-            "month": month_key(month), "due_on": due.to_string(), "employees": employed, "run_id": run.map(|r| r.id),
+            "month": month_key(month), "due_on": due.to_string(), "employees": employed + missing.len(),
+            "missing": missing.len(), "missing_amount": owed, "run_id": run.map(|r| r.id),
             "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
-            "outstanding": run.filter(|r| r.status != "draft").map(Run::outstanding), "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
-            "under_85": run.map(Run::under_85).unwrap_or_default(), "wps_ratio": run.and_then(Run::wps_ratio),
+            "outstanding": run.filter(|r| r.status != "draft").map(|r| r.outstanding() + owed),
+            "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
+            "under_85": under, "wps_ratio": run.and_then(|r| r.wps_ratio(owed)),
             "ministry": ministry.as_ref().and_then(|m| m.get(&month_key(month))),
         }));
     }
@@ -331,7 +352,7 @@ mod tests {
         let mut r = run(date!(2026 - 11 - 01), "paid");
         r.data.lines = ids.map(line).to_vec();
         r.data.paid_on = Some("2026-11-28".into());
-        let state = |r: &Run| (r.under_85(), r.wps_ratio(), r.outstanding(), r.late_days(), r.all_paid());
+        let state = |r: &Run| (r.under_85(), r.wps_ratio(Decimal::ZERO), r.outstanding(), r.late_days(), r.all_paid());
         let whole = (Vec::new(), Some(Decimal::ONE_HUNDRED), Decimal::ZERO, 0, true);
         assert_eq!(state(&r), whole);
         r.data.returns.push(moved("2026-11-30", ten));
