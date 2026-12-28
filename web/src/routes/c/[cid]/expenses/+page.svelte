@@ -5,7 +5,7 @@
 	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money } from '#lib/format.ts';
@@ -20,6 +20,7 @@
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import PayeePicker from '#lib/components/PayeePicker.svelte';
 	import BillPayments from '#lib/components/BillPayments.svelte';
+	import OpeningVat from '#lib/components/OpeningVat.svelte';
 	import SupplyCheck from '#lib/components/SupplyCheck.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -329,6 +330,9 @@
 			oncancel={() => (open = false)}
 			ondelete={editing && canWrite() && !editing.locked && !editing.reversal && !editing.adjusting_only ? () => remove(editing!) : undefined}
 		/>
+		{#if editing?.imported_cutover && !editing.credit_note && editing.treatment === 'out_of_scope' && app.company?.profile.vat_registered && canWrite()}
+			<OpeningVat bill path={`/api/companies/${cid}/expenses/${editing.id}`} total={editing.net_amount} currency={editing.currency} onchange={relinked} />
+		{/if}
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
 			<BillPayments {cid} expense={editing} onchange={relinked} />
 		{/if}

@@ -149,6 +149,7 @@ export const SYNONYMS = {
 		currency: ['currency', 'currencycode'],
 		rate: ['exchangerate', 'rate', 'fxrate'],
 		total: ['total', 'invoicetotal', 'billtotal', 'amount', 'totalamount', 'gross'],
+		vat: ['vatamount', 'taxamount', 'vat', 'totaltax', 'totalvat', 'vatinthetotal'],
 		open: ['balance', 'balancedue', 'amountdue', 'open', 'openamount', 'outstanding', 'outstandingamount', 'due_amount', 'dueamount'],
 		credit: ['iscredit', 'iscreditnote', 'creditnote', 'documenttype', 'type', 'credit']
 	}
@@ -808,6 +809,8 @@ export type OpeningRow = {
 	currency?: string;
 	rate?: string;
 	total?: string;
+	/** The VAT in the total, when the file has it. */
+	vat?: string;
 	open: string;
 	credit: boolean | null;
 };
@@ -818,6 +821,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat | ''):
 	const balance = get('open') || get('total');
 	const open = amount(balance) ?? (balance ? INVALID_CELL : '');
 	const total = amount(get('total'));
+	const vat = amount(get('vat'));
 	const kind = documentKind(get('credit'));
 	const credit = kind === null ? null : kind === 'credit' || open.startsWith('-');
 	const abs = (x: string | null) => (x && x.startsWith('-') ? x.slice(1) : (x ?? undefined));
@@ -830,6 +834,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat | ''):
 		currency: opt(get('currency').toUpperCase()),
 		rate: get('rate') ? (exactDecimal(get('rate')) ?? INVALID_CELL) : undefined,
 		total: get('total') && total === null ? INVALID_CELL : abs(total),
+		vat: get('vat') && vat === null ? INVALID_CELL : abs(vat),
 		open: abs(open) ?? '',
 		credit
 	};

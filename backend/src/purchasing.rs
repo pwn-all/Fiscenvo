@@ -1399,7 +1399,7 @@ pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> 
     }
     data.normalize();
     // The supplier bill has its own date of supply (VAT Law Art. 69).
-    data.vat_rate(st, ctx).await?;
+    data.generated_rate(st, ctx, po.doc.input.exchange_rate).await?;
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
     if !crate::filings::purchase_registration(st, ctx).await?(day) {

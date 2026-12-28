@@ -3,7 +3,7 @@
 	// bills still open at the cut-over, from a CSV or XLSX of the old app, step by step. They post nothing (the opening
 	// journal holds them) and stay out of VAT; statements, ageing, reminders and later payments use them.
 	import { post } from '#lib/api.ts';
-	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { autoMap, columnCells, dateOrder, mapOpening, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
@@ -27,6 +27,7 @@
 	let kind = $state<'invoices' | 'bills'>('invoices');
 	let cutover = $state(today());
 	let dateAnswer = $state<DateFormat | ''>('');
+	let vat = $state<'' | 'included' | 'none'>('');
 	let file = $state<(Csv & { name: string }) | null>(null);
 	let mapping = $state<Mapping>({});
 	let done = $state<Report | null>(null);
@@ -39,9 +40,11 @@
 	const order = $derived(dateOrder(file ? columnCells(file.rows, [mapping.date ?? -1, mapping.due_date ?? -1]) : []));
 	const dateFmt = $derived(order.proven ?? dateAnswer);
 	const rows = $derived(file ? file.rows.map((r) => mapOpening(r.cells, mapping, dateFmt)) : []);
+	// The VAT of the rows without it is asked, never guessed: a credit note or a bad debt gives it back later.
+	const askVat = $derived(!!app.company?.profile.vat_registered && rows.some((r) => !r.vat));
 	// A preview belongs to exactly one mapped request, including the company.
 	// Replacing any input also invalidates a response still on its way.
-	const request = $derived({ cid, body: { cutover, kind, rows } });
+	const request = $derived({ cid, body: { cutover, kind, vat: (askVat && vat) || undefined, rows } });
 	let checked = $state.raw<{ request: typeof request; result: Report } | null>(null);
 	const report = $derived(checked?.request === request ? checked.result : null);
 
@@ -61,6 +64,7 @@
 			file = { ...parsed, name: f.name };
 			mapping = autoMap(parsed.headers, 'opening');
 			dateAnswer = '';
+			vat = '';
 			step = 3;
 		} catch (err) {
 			file = null;
@@ -101,7 +105,7 @@
 			// Row problems point at the line of the file: rows.3.date → line 5 (the header is line 1).
 			rowErrors = Object.entries(fieldErrors(err)).map(([k, v]) => {
 				const m = k.match(/^rows\.(\d+)\.(.+)$/);
-				return [m ? t('ob.row_field', { line: file?.rows[Number(m[1])]?.line ?? Number(m[1]) + 2, field: tc('ob.field', m[2]!) }) : k, v];
+				return [m ? t('ob.row_field', { line: file?.rows[Number(m[1])]?.line ?? Number(m[1]) + 2, field: tc('ob.field', m[2]!) }) : tc('ob.field', k), v];
 			});
 		} finally {
 			busy = false;
@@ -164,9 +168,23 @@
 			{/each}
 		</div>
 		<DateOrder id="ob-date" {order} bind:value={dateAnswer} disabled={busy} />
+		{#if askVat}
+			<Field
+				id="ob-vat"
+				label={t('ob.vat')}
+				bind:value={vat}
+				options={[
+					{ value: '', label: '—' },
+					{ value: 'included', label: t('ob.vat.included') },
+					{ value: 'none', label: t('ob.vat.none') }
+				]}
+				hint={t(kind === 'bills' ? 'ob.vat_hint_bills' : 'ob.vat_hint')}
+				disabled={busy}
+			/>
+		{/if}
 		<div class="table-wrap">
 			<table class="table small">
-				<thead><tr><th>{t('ob.field.number')}</th><th>{t('ob.field.contact')}</th><th>{t('ob.field.date')}</th><th>{t('ob.field.due_date')}</th><th class="num">{t('ob.field.open')}</th></tr></thead>
+				<thead><tr><th>{t('ob.field.number')}</th><th>{t('ob.field.contact')}</th><th>{t('ob.field.date')}</th><th>{t('ob.field.due_date')}</th><th class="num">{t('ob.field.vat')}</th><th class="num">{t('ob.field.open')}</th></tr></thead>
 				<tbody>
 					{#each rows.slice(0, 8) as r, i (i)}
 						<tr>
@@ -174,13 +192,14 @@
 							<td dir="auto">{r.contact}</td>
 							<td>{r.date}</td>
 							<td>{r.due_date ?? ''}</td>
+							<td class="num">{r.vat ?? ''}</td>
 							<td class="num">{r.open} {r.currency ?? 'AED'}</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		</div>
-		<div class="row end"><button class="btn primary" onclick={() => send('preview')} disabled={busy || (!!order.sample && !dateFmt)}>{busy ? t('common.loading') : t('ob.check')}</button></div>
+		<div class="row end"><button class="btn primary" onclick={() => send('preview')} disabled={busy || (!!order.sample && !dateFmt) || (askVat && !vat)}>{busy ? t('common.loading') : t('ob.check')}</button></div>
 	{:else if step === 4 && report}
 		<div class="stack tight">
 			<p>{t('ob.preview', { n: report.new, customers: report.customers_new, already: report.already, amount: money(report.amount) })}</p>

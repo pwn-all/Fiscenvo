@@ -1008,6 +1008,8 @@ struct Inputs {
     /// Issued invoices with standard-rated VAT still unpaid more than six months after their supply by the period's
     /// end: their VAT can be relieved once written off and the customer told (`bad_debt_candidates`).
     bad_debt_candidates: Vec<Uuid>,
+    /// Issued invoices whose taxed retention is still held at the period's end (`retention::untaxed`).
+    retention_held: Vec<Uuid>,
     rc_unmet: Vec<String>,
     /// A VAT group's return: the partial exemption adjustments (wash-up, actual use, capital assets scheme) its
     /// members' books post: the group's, shared over them, and a member's own wash-up the group does not report (the
@@ -1080,6 +1082,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
     let (mut bad_debts, mut bad_debt_candidates) = (Vec::new(), Vec::new());
+    let retention_held = crate::retention::untaxed(&all, p.end);
     for s in all {
         // A document brought over at a cut-over is written off here too: its relief is this company's.
         if s.issued() && !s.doc.input.agent() {
@@ -1116,7 +1119,8 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(&st.db, ctx, p.start, p.end).await?;
-    Ok(Inputs { invoices, drafts, expenses, pending, others, bad_debts, bad_debt_candidates, ..Inputs::empty(*p) })
+    let none = Inputs::empty(*p);
+    Ok(Inputs { invoices, drafts, expenses, pending, others, bad_debts, bad_debt_candidates, retention_held, ..none })
 }
 
 impl Inputs {
@@ -1155,6 +1159,7 @@ impl Inputs {
             unreadable: Vec::new(),
             bad_debts: Vec::new(),
             bad_debt_candidates: Vec::new(),
+            retention_held: Vec::new(),
             rc_unmet: Vec::new(),
             members_adjustment: None,
             member_years: Vec::new(),
@@ -1483,6 +1488,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
         inp.others.retain(external);
         inp.bad_debts.retain(|r| !internal_sales.contains(&r.invoice));
         inp.bad_debt_candidates.retain(|id| !internal_sales.contains(id));
+        inp.retention_held.retain(|id| !internal_sales.contains(id));
         // Supplies between members are disregarded (Decree-Law Art. 14(4)): out of the boxes, and of the cash
         // limits and input tax changes `history` reads.
         inp.expenses.retain(|e| !internal(e));
@@ -1525,8 +1531,9 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
     // still open and the last 13 months when companies keep years of purchases.
     let (history, unreadable) = expenses::load_readable(st, ctx, p.end).await?;
-    (inp.history, inp.unreadable) =
-        (history.into_iter().filter(|e| e.imported.is_none() && !internal(e)).collect(), unreadable);
+    // A bill brought over counts once its input tax is known: what it changes after the cut-over is this company's.
+    let ours = |e: &StoredExpense| e.imported.is_none() || !e.data.vat_amount.is_zero();
+    (inp.history, inp.unreadable) = (history.into_iter().filter(|e| ours(e) && !internal(e)).collect(), unreadable);
     // The purchases whose input tax the return claims: a bill the cash limit took claims it in the return of the day it
     // is paid another way (`cash_released_on`), not in its tax point's.
     let claimed: Vec<StoredExpense> = inp
@@ -2521,6 +2528,12 @@ fn vat_figures(
     // the supply is standard rated, its VAT due in box 1 (VATP047).
     check(&mut checks, "domestic_reverse_charge_conditions", "error", inp.rc_unmet.clone());
     check(&mut checks, "bad_debt_candidates", "info", inp.bad_debt_candidates.iter().map(Uuid::to_string).collect());
+    // No tax invoice can bill it after the last day (Decree-Law Art. 65(1)): its VAT goes in this return, by a release
+    // supplied on that day, or in a disclosure.
+    if inp.calendar.as_ref().is_some_and(|c| c.vat_final == Some(inp.period.end)) {
+        let held = inp.retention_held.iter().map(Uuid::to_string).collect();
+        check(&mut checks, "retention_vat_undeclared", "warning", held);
+    }
     // Exports whose goods were not shown to have left by their deadline: taxed at 5% as a supply in the State
     // (Executive Regulation Art. 30(9)), unless a debit note charges it already.
     let on = inp.period.end.min(today());
@@ -5042,6 +5055,7 @@ async fn group_inputs(
                     .chain(&x.income_journals)
                     .chain(&x.unreadable)
                     .chain(&x.bad_debt_candidates)
+                    .chain(&x.retention_held)
                     .copied(),
             );
         all.ref_companies.extend(ids.map(|id| (id, c.id)));
@@ -5069,6 +5083,7 @@ async fn group_inputs(
         all.unreadable.extend(x.unreadable);
         all.bad_debts.extend(x.bad_debts);
         all.bad_debt_candidates.extend(x.bad_debt_candidates);
+        all.retention_held.extend(x.retention_held);
         all.rc_unmet.extend(x.rc_unmet);
         if let (Some(a), Some(b)) = (all.einvoicing.as_mut(), x.einvoicing) {
             a.linked.extend(b.linked);

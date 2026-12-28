@@ -233,6 +233,13 @@ due or is paid, and at the latest **one year after the work** (Art. 26(1)(d) as 
 retention report shows that day for each invoice and the dashboard warns 30 days before it; issue the release
 invoice by then.
 
+**After the VAT registration.** Outside the registration no tax invoice is possible (Art. 65(1)): a release is billed out
+of scope (category `O`), whatever category the retention was held in, up to what is still held, and the invoice says so
+(`retention_outside_registration` on `GET /invoices/:id`). VAT due on it belongs to the final return, or to a voluntary
+disclosure of it once filed. The return that ends the registration lists invoices whose taxed retention is still held on
+its last day (check `retention_vat_undeclared`): issue the release with that day as its date of supply and category `S`
+before you file, and the return declares its VAT.
+
 **Write-off.** Retention that will never be paid is written off on a date (Dr bad debts 6950 / Cr 1105). Upfront
 retention carried VAT on its invoice: to claim it back, release it first and write the invoice off as a bad debt
 (docs/TAX-FILING.md "Bad debt relief"). On-release retention was never invoiced and carries no VAT. A release or

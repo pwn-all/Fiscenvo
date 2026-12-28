@@ -2137,6 +2137,7 @@ async fn checked_bill(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData) -> 
     (b.service_start, b.service_end, b.due_date, b.paid_at, b.paid_account) = (None, None, None, None, None);
     (b.payments, b.reversal, b.corrects, b.corrects_version, b.supply_check) = (None, None, None, None, None);
     (b.bad_debt_notice, b.supplier_id, b.capitalize, b.useful_life_months) = (None, None, false, None);
+    b.rate_unchecked = false;
     b.normalize();
     if b.credit_note || b.category == "supplier_advance" {
         return Err(AppError::field("bill.category", "invalid"));
@@ -3023,6 +3024,14 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         "bill" => {
             if let Some(e) = &bill {
                 crate::expenses::inserted(st, ctx, e).await;
+                if e.data.rate_unchecked && data.book {
+                    let message = format!(
+                        "{date}: no Central Bank rate for {} was found. Check the exchange rate of the expected bill and \
+                         confirm it",
+                        e.data.currency
+                    );
+                    recurring_error(st, ctx, rid, message, false, None).await?;
+                }
             }
             ctx.audit(&st.db, "recurring.document_created", made).await;
             return Ok(RunOutcome::Created { invoice: doc, issued: false, send: None });
@@ -3077,8 +3086,19 @@ async fn issue_run(
     if !data.auto_issue {
         return Ok(RunOutcome::Created { invoice: inv, issued: false, send: None });
     }
-    // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
-    let mut attempt = Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued());
+    let unchecked = data.template.currency != "AED" && invoices::load(st, ctx, inv).await?.doc.rate_unchecked;
+    let mut attempt = if unchecked {
+        // A rate nobody checked never goes to a customer by itself: the draft waits, the schedule goes on.
+        let message = format!(
+            "{date}: no Central Bank rate for {} was found. Check the exchange rate of the draft invoice and issue it",
+            data.template.currency
+        );
+        recurring_error(st, ctx, rid, message, false, None).await?;
+        Ok(false)
+    } else {
+        // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
+        Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued())
+    };
     // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
     // issued today, its own day the date of supply (the VAT period stays the schedule's), due by the terms from today.
     if let Err(AppError::Validation(f)) = &attempt
@@ -3141,15 +3161,15 @@ async fn run_bill(
     b.supply_date = None; // The template's supply date belongs to the original bill.
     (b.service_start, b.service_end) = (Some(date.to_string()), period_end(d, date).map(|e| e.to_string()));
     b.normalize();
-    b.exchange_rate = None; // The template's rate belongs to a different supply (VAT Law Art. 69).
-    b.vat_rate(st, ctx).await?;
+    let typed = b.exchange_rate;
+    b.generated_rate(st, ctx, typed).await?;
     b.due_date = Some(crate::suppliers::due_date(st, ctx, &b).await?);
     let day = b.validate()?;
     if d.book && !crate::filings::purchase_registration(st, ctx).await?(day) {
         b.recover_nothing();
     }
     crate::ledger::check_accounts(st, ctx, &mut b).await?;
-    let approval = if d.book {
+    let approval = if d.book && !b.rate_unchecked {
         crate::expenses::ensure_open(st, ctx, &b, None).await?;
         crate::purchasing::approval_needed(st, ctx, &b).await?.then(|| "pending".to_string())
     } else {

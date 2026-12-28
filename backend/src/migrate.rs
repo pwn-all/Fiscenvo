@@ -22,6 +22,7 @@ use sqlx::Row;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::customers::{Customer, CustomerData};
 use crate::error::{AppError, AppResult};
@@ -1976,6 +1977,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let source = m.source.as_str();
     let mut problems: Vec<Value> = b.problems.iter().map(|p| json!({ "code": p })).collect();
     let mut blocking = Vec::new();
+    let registered = crate::opening::registered(st, ctx).await?;
+    let mut without_vat: Vec<String> = Vec::new();
     let done: HashMap<(String, String), String> = sqlx::query_as::<_, (String, String, String)>(
         "SELECT kind, source_id, target FROM migration_records WHERE company_id = $1 AND source = $2",
     )
@@ -2295,6 +2298,15 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         entry.0 += 1;
         entry.1 += d.balance * fx;
         let origin = format!("{} {}", source_name(source), d.number);
+        // The VAT in a document kept by its total: the source's own, else what its lines come to. Without either nobody
+        // knows, and it is entered on the document here (`opening::invoice_vat`).
+        let line_tax = |l: &SrcLine| Some(l.quantity.checked_mul(l.price)?.checked_mul(l.rate)? / Decimal::ONE_HUNDRED);
+        let of_lines = || round2(d.lines.iter().filter_map(line_tax).fold(Decimal::ZERO, |a, x| a.saturating_add(x)));
+        let tax = if d.tax.is_zero() { of_lines() } else { round2(d.tax) }.abs();
+        let tax = if registered { tax } else { Decimal::ZERO };
+        if registered && d.lines.is_empty() && tax.is_zero() {
+            without_vat.push(d.number.clone());
+        }
         if d.kind == "invoice" || d.kind == "credit_note" {
             let Some(customer_id) = customer_of.get(&d.contact).copied() else {
                 problems.push(json!({ "code": "document_without_customer", "number": d.number }));
@@ -2324,15 +2336,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 })
                 .collect();
             if lines.is_empty() {
-                lines.push(Line {
-                    description: format!("Total from {origin}"),
-                    item_type: "S".into(),
-                    quantity: Decimal::ONE,
-                    unit_code: "C62".into(),
-                    unit_price: money(d.total),
-                    tax_category: "O".into(),
-                    ..Default::default()
-                });
+                let of = |vat| crate::opening::lines(&format!("Total from {origin}"), money(d.total), vat);
+                lines = of(tax).or_else(|| of(Decimal::ZERO)).unwrap_or_default();
             }
             let snapshot = Customer {
                 id: customer_id,
@@ -2416,6 +2421,9 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 notes: Some(format!("Total {} {}; still due at the cut-over {}", d.total, d.currency, d.balance)),
                 ..Default::default()
             };
+            // The share of its input tax in what is still due; VAT that is not 5% of it stays in the amount.
+            let share = tax.checked_mul(d.balance).and_then(|x| x.checked_div(d.total)).map(round2).unwrap_or_default();
+            crate::opening::bill_vat(&mut e, money(d.balance), share);
             e.normalize();
             if let Err(err) = e.validate() {
                 problems.push(json!({ "code": "bill_invalid", "number": d.number, "detail": format!("{err:?}").chars().take(200).collect::<String>() }));
@@ -2427,6 +2435,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         }
     }
 
+    if !without_vat.is_empty() {
+        let first = &without_vat[..without_vat.len().min(20)];
+        problems.push(json!({ "code": "document_without_vat", "count": without_vat.len(), "numbers": first }));
+    }
     // Receivables and payables in the trial balance should equal the open documents.
     let control = |code: &str| by_code.get(code).copied().unwrap_or_default();
     let no_negative_zero = |d: Decimal| if d.is_zero() { Decimal::ZERO } else { d };
@@ -2549,8 +2561,11 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
         return Err(AppError::conflict("not_ready", "The data is not ready to import"));
     }
     // The opening journal posts on the cut-over date: not into a filed VAT period or closed books.
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, p.journals.iter().filter_map(|(_, j)| v::parse_date(&j.date)))
-        .await?;
+    // Nor do the days the input tax of a bill unpaid since then changes.
+    let cutover = v::parse_date(&done.data.cutover).unwrap_or(Date::MAX);
+    let days = p.journals.iter().filter_map(|(_, j)| v::parse_date(&j.date));
+    let days = days.chain(p.expenses.iter().flat_map(|(_, _, d)| crate::expenses::vat_change_dates(d, cutover)));
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days.collect::<Vec<_>>()).await?;
     if !p.new_accounts.is_empty() {
         // Codes are handed out one at a time (`ledger::lock_chart`): an account or bank account added since the plan
         // may hold one of the planned codes, and the settings read here keep every account added before.

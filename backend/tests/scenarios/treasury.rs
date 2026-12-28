@@ -432,7 +432,7 @@ async fn payments_report_counts_only_cash_at_its_received_rate() {
         {"account":"1100","debit":"400"},{"account":"3000","credit":"400"}]}),
         )
         .await;
-    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","rows":[
+    co.owner.post(&co.p("opening-items/import"),json!({"cutover":"2026-01-01","kind":"invoices","vat":"none","rows":[
         {"number":"OLD-1","date":"2025-12-10","due_date":"2026-01-10","contact":"Gulf","currency":"EUR","rate":"4","total":"200","open":"100"}]})).await;
     let inv = id(&co.owner.get(&co.p("invoices")).await[0]);
     co.owner

@@ -1218,6 +1218,9 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   published (around 18:00), it takes the latest earlier publication and says so.
 - If the Central Bank's site does not answer, the field stays empty rather than take an older day's rate. Try again a
   few minutes later, or look the rate of that date up on the bank's site and type it: the invoice can be issued with it.
+- An invoice or bill the app makes for you (from a quote, an order, a schedule, a purchase order or retention) in a currency
+  the Central Bank does not publish keeps the rate you typed there and asks you to check it. A recurring invoice that
+  issues automatically then waits as a draft, and a recurring bill as an expected bill; the schedule goes on.
 - You can type another rate, for example the rate Customs applied to imported goods. The field then shows
   the Central Bank's rate with a **Use** button and a reminder that VAT needs the Central Bank's rate.
 - An issued invoice shows the rate and, when it is the Central Bank's, its publication date. The invoice and
@@ -1301,7 +1304,8 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    invoice with VAT. **Write off** books what will never be paid as a bad debt.
 
 Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work
-(Decree-Law Art. 26). **Retention report** (on the order and the invoice) lists what is held by age, and the dashboard
+(Decree-Law Art. 26). After the last day of your VAT registration it is invoiced without VAT, and the VAT due on it belongs
+to your final return: a check of that return lists retention still held. **Retention report** (on the order and the invoice) lists what is held by age, and the dashboard
 reminds you of releases due and of VAT falling due within 30 days. A subcontractor's bill can hold retention back too:
 **Retention → Hold back** on the bill, **Release** when the work is accepted (5.8). Statements and the aged
 receivables show retention charged with VAT only once released (until then a *Retention* line takes it off the
@@ -1413,7 +1417,10 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
   accounts 1300 and 2100: enter it before your first document, with the VAT you still owe or recover from earlier
   periods. For an imported purchase you can change the
   notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
-  original supplier statement. Map a credit flag such as **IsCredit** or the type of document.
+  original supplier statement. If your company is registered for VAT, say what VAT the totals hold: choose the column
+  with the VAT, or answer **These totals include 5% VAT** or **These totals include no VAT**. The VAT is not declared again,
+  but a credit note, a bad debt or a bill unpaid for six months needs it. For a document already brought over without it,
+  enter it once under **VAT in the opening amount** on its page. Map a credit flag such as **IsCredit** or the type of document.
   **TRUE**, **Yes** and **1** mean credit. Check that the credit badge appears on those rows.
 
 ---
@@ -1603,7 +1610,11 @@ other fully exempt use. To repeat the first line's VAT use or Corporate Tax sele
 button. **Back to one line** adds up the amounts and keeps the first line's tax choices.
 
 **Received later.** If the tax invoice reached you after its date, enter **Tax invoice received on**: its VAT is
-recovered in the return of the day it arrived, even when its own date's return is already filed. To claim it in
+recovered in the return of the day it arrived, even when its own date's return is already filed. A purchase under the
+reverse charge (services or goods from abroad) is refused then, because the VAT you account for belongs to the filed
+return: declare it there first (a correction of box 3 for services or box 7 for goods up to AED 10,000 of tax, else a
+voluntary disclosure), then record the purchase as out of scope and enter the input VAT you may recover in the adjustment
+column of box 9 for the day the invoice arrived. To claim the VAT of a late invoice in
 the following return instead, tick **Claim the VAT in a later return** and choose the day. A claim later than that
 is flagged in the VAT return: correct it by voluntary disclosure.
 
@@ -1712,7 +1723,8 @@ The **Documents** tab lists what waits, with **Approve** and **Reject** (a reaso
 their order's matching (5.5). If another admin changes the rules while you edit, reload before saving.
 Changing a matched bill can require another decision before it can join a payment batch.
 
-**Expense claims.** Enter the amount paid to the supplier on each receipt. For standard-rated
+**Expense claims.** A receipt handed in after its period's return was filed keeps its own date and counts from the day
+the claim was submitted. Enter the amount paid to the supplier on each receipt. For standard-rated
 services imported by a VAT-registered business and taxable in the UAE, choose **Reverse charge
 on services**. The company accounts for 5% separately. Select recovery only if the company has
 kept the required documents and the purchase qualifies. Check the treatment and the employee's

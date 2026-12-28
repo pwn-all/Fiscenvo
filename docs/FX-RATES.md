@@ -140,8 +140,16 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 VAT Decree-Law Art. 69 requires conversion on the date of supply. Each recurring invoice or bill, bill made
 from a purchase order, subscription charge and retention release looks up its own CBUAE rate. A quote or
 standalone sales order can carry a rate to an invoice only for the same day. An order converted from a
-quote keeps its estimate, so its deposit and final invoices always look up their own rates. If no rate is
-available, the conversion stops (`422 exchange_rate: required`) and a scheduled run pauses for retry.
+quote keeps its estimate, so its deposit and final invoices always look up their own rates.
+
+**No rate of its day.** For a currency the CBUAE does not publish, or while its page cannot be read, the document made
+keeps the rate typed on what it is made from (the quote, order, schedule, purchase order or invoice) and is marked to be
+checked (`rate_unchecked: true` on the invoice or purchase; the page says so). Without any rate the draft invoice is made all
+the same and asks for one before it is issued (`422 exchange_rate: required`). Nothing marked so leaves by itself: a
+schedule that issues automatically leaves the draft, and one that books bills leaves an expected bill; the schedule says so
+(`last_error`) and goes on with its next dates. Saving, issuing or confirming the document is the check and clears the mark.
+A bill made from a purchase order by a person is booked with the mark.
+
 Credit notes keep the original rate. **Credit and re-issue** applies the rate for the new supply to the
 replacement draft. A retention release clears the original carrying amount in 1105 even when its own VAT
 uses a new rate. The realised differences report includes the release and its correcting credit as `retention_release` at the amounts posted to 7300.

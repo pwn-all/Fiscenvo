@@ -980,12 +980,13 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
     let old = &orig.doc.input;
-    input.reset_rate(Some(old.supply_date.as_deref().unwrap_or(&old.issue_date)));
+    let rated_on = old.supply_date.as_deref().unwrap_or(&old.issue_date);
+    let (_, unchecked) = invoices::generated_rate(st, ctx, &mut input, Some(rated_on)).await?;
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
     let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false, None).await?;
-    copy.doc.replaces = Some(id);
+    (copy.doc.replaces, copy.doc.rate_unchecked) = (Some(id), unchecked);
     let mut tx = ctx.begin(&st.db).await?;
     invoices::save_in(&mut tx, ctx, &mut [&mut copy]).await?;
     crate::projects::copy_links(&mut tx, ctx, id, copy.id).await?;
