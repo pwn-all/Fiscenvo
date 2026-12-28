@@ -213,8 +213,16 @@ pub struct BasisFigures {
     pub depreciation: Decimal,
     /// Income from participations excluding UAE dividends (Art. 23; `participations::exempt`): gains less losses.
     pub participation: Decimal,
-    /// Unrealised gains (positive) less losses the realisation basis election takes out (Art. 20(3); `unrealised`).
+    /// Unrealised gains (positive) less losses the realisation basis election takes out (Art. 20(3); `unrealised`), without
+    /// those of a participation that leave Taxable Income as exempt.
     pub unrealised: Decimal,
+    /// Those of a participation: in `participation`, and on the accounts of the election (`participation_lines`).
+    #[serde(skip)]
+    pub unrealised_exempt: Decimal,
+    /// What transfers between members of a Tax Group left out of its income, taken in when one of the two leaves it
+    /// (Art. 42(9)-(10); `tax_group::Transfer`).
+    #[serde(skip)]
+    pub group_transfers: Decimal,
     /// Art. 34(1) downward transfer pricing adjustments (CTP011).
     pub tp_downward: Decimal,
     /// Of `revenue`, what brings it to market value (Directive 9/2026).
@@ -676,6 +684,10 @@ pub struct Input {
     /// The return holding the claim is submitted after its due date (CD 215/2025 Art. 9(3)).
     #[serde(default)]
     pub rd_late: bool,
+    /// `LossBlock::origin_end` of losses whose own Tax Period is not known: a transfer out of the losses since a day takes
+    /// none of them (Art. 38(1)(d)).
+    #[serde(default)]
+    pub undated: Vec<Date>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -771,6 +783,9 @@ pub struct Result {
     pub unrealised_excluded: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub tp_adjustment: Decimal,
+    /// Income of transfers between members taken in when one left the Tax Group (`BasisFigures::group_transfers`).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub group_transfers: Decimal,
     /// Art. 38: losses received and used (17.2.3), received beyond the cap (lost, CTGTXR1 17.3.4), transferred (17.3.4).
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub losses_received: Decimal,
@@ -964,7 +979,8 @@ pub(crate) fn compute_with_attribution(
     let adjusted =
         |f: &BasisFigures| f.accounting_income + f.add_backs.total() - round2(f.tp_downward.max(Decimal::ZERO));
     out.timing_difference = inp.cash.as_ref().map(|cash| round2(adjusted(&inp.accrual) - adjusted(cash)));
-    out.accrual_unrealised = out.timing_difference.map(|_| round2(inp.accrual.unrealised));
+    let unrealised = inp.accrual.unrealised + inp.accrual.unrealised_exempt;
+    out.accrual_unrealised = out.timing_difference.map(|_| round2(unrealised));
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
@@ -978,6 +994,7 @@ pub(crate) fn compute_with_attribution(
     out.other_deductions = round2(f.other_deductions.max(Decimal::ZERO));
     out.participation_exempt = round2(f.participation);
     out.unrealised_excluded = round2(f.unrealised);
+    out.group_transfers = round2(f.group_transfers);
     let downward = round2(f.tp_downward.max(Decimal::ZERO));
     out.tp_adjustment = round2(f.add_backs.transfer_pricing) - downward;
     let before_interest = round2(
@@ -986,7 +1003,8 @@ pub(crate) fn compute_with_attribution(
             - out.other_deductions
             - out.participation_exempt
             - out.unrealised_excluded
-            - downward,
+            - downward
+            + out.group_transfers,
     );
     let mut taxable;
     let (f, before_interest) = if let Some((q, adj)) = &mut free_zone {
@@ -1083,7 +1101,7 @@ pub(crate) fn compute_with_attribution(
         continuity,
         (pre_grouping, &out.joined_income),
         inp.losses_received,
-        &inp.losses_transferred,
+        (&inp.losses_transferred, &inp.undated),
         inp.end,
         before,
     );
@@ -1577,7 +1595,15 @@ pub(crate) fn relieve_again(
     // Each loss meets the period's ownership test from the period it arose in (`compute`).
     let cut_off = |p: &[LossBlock]| p.iter().filter(|b| !r.passes(b.origin_end)).map(|b| b.amount).sum::<Decimal>();
     let kept: Vec<LossBlock> = pool.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
-    let a = apply_losses(kept.clone(), continuity, (pre_grouping, &r.joined_income), received, &r.given(), end, before);
+    let a = apply_losses(
+        kept.clone(),
+        continuity,
+        (pre_grouping, &r.joined_income),
+        received,
+        (&r.given(), &[]),
+        end,
+        before,
+    );
     out.income_before_losses = before;
     // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
     let lost = if continuity { cut_off(&r.losses_brought_in) } else { r.losses_available };
@@ -1640,7 +1666,7 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
-    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given()));
+    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given(), &[]));
     pool.extend(r.losses_settled.iter().cloned());
     let too_little = !r.sbr_applied && used < allowed;
     (pool, short.is_zero() && !too_little)
@@ -1677,7 +1703,7 @@ pub(crate) fn losses_through_exit(
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
-    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given()));
+    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given(), &[]));
     (pool, short.is_zero())
 }
 
@@ -1846,13 +1872,15 @@ fn take_losses(pool: &mut Vec<LossBlock>, limit: Decimal, after_pre: Decimal, jo
 }
 
 /// Art. 38(1)(d), (2)(c). Takes each transfer out of the losses it may be made of, the oldest of them first (`pool`: oldest
-/// first); the older ones stay. Returns what each took.
-fn give_losses(pool: &mut Vec<LossBlock>, transfers: &[Given]) -> Vec<Given> {
+/// first); the older ones stay, and those whose period is not known (`Input::undated`). Returns what each took.
+fn give_losses(pool: &mut Vec<LossBlock>, transfers: &[Given], undated: &[Date]) -> Vec<Given> {
     let mut take = |t: &Given| {
-        let older = pool.partition_point(|b| t.from.is_some_and(|from| b.origin_end < from));
-        let mut held = pool.split_off(older);
+        let kept = |b: &LossBlock| t.from.is_some_and(|from| b.origin_end < from || undated.contains(&b.origin_end));
+        let (mut stay, mut held): (Vec<_>, Vec<_>) = std::mem::take(pool).into_iter().partition(kept);
         let amount = take_losses(&mut held, round2(t.amount.max(Decimal::ZERO)), Decimal::ZERO, &[]);
-        pool.append(&mut held);
+        stay.append(&mut held);
+        stay.sort_by_key(|b| b.origin_end);
+        *pool = stay;
         Given { amount, ..t.clone() }
     };
     transfers.iter().map(&mut take).collect()
@@ -1871,7 +1899,7 @@ fn apply_losses(
     continuity: bool,
     (pre_grouping, joined): (Decimal, &[(Date, Decimal)]),
     received: Decimal,
-    transferred: &[Given],
+    (transferred, undated): (&[Given], &[Date]),
     end: Date,
     before: Decimal,
 ) -> Applied {
@@ -1911,7 +1939,7 @@ fn apply_losses(
         out.received_unused = received - out.received;
         (out.taxable, out.used, out.pre) = (round2(before - used - out.received), round2(used), pre);
     }
-    out.transferred = give_losses(&mut pool, transferred);
+    out.transferred = give_losses(&mut pool, transferred, undated);
     out.after = pool;
     out
 }
@@ -2528,24 +2556,88 @@ pub fn unrealised(books: &ledger::Books, pl: &ProfitAndLoss, r: Option<&Realisat
     let Some(r) = r.filter(|r| crate::validate::parse_date(&r.from).is_some_and(|from| from <= start)) else {
         return Decimal::ZERO;
     };
-    let fair_value = r.option == "fair_value";
-    pl.lines
-        .iter()
-        .filter_map(|l| {
-            let a = books.account(&l.code);
-            let covered = r.accounts.contains(&l.code) || (fair_value && a.role == Some(ledger::acct::FX_UNREALISED));
-            covered.then(|| if a.kind == ledger::AccountType::Income { l.amount } else { -l.amount })
-        })
-        .sum()
+    let covered = pl.lines.iter().map(|l| (books.account(&l.code), l.amount)).filter(|(a, _)| covers(r, a));
+    covered.map(|(a, amount)| if a.kind == ledger::AccountType::Income { amount } else { -amount }).sum()
 }
 
-/// The period's figures on one basis, from the ledger, with its interest `(expense, income)` and depreciation.
+/// The election's scope holds the account.
+fn covers(r: &Realisation, a: &ledger::Account) -> bool {
+    r.accounts.contains(&a.code) || (r.option == "fair_value" && a.role == Some(ledger::acct::FX_UNREALISED))
+}
+
+/// The period's income from participations, tested (`participations::lines_with_holdings`), with the impairments
+/// `deducted` before them taken back (`participations::recapture`), and what the realisation basis would take out of the
+/// exempt ones a second time: a loss or gain leaves Taxable Income once, an exempt one under Art. 23(5), any other as
+/// unrealised (Art. 20(3)). A row is on the election's accounts when they hold its amount: one entry of the period, or
+/// all of an account (several rows together too).
+pub(crate) fn participation_lines(
+    books: &ledger::Books,
+    profile: &Profile,
+    other_holdings: &[&participations::Participation],
+    (start, end): (Date, Date),
+    income: &[participations::Income],
+    deducted: &participations::Deducted,
+) -> (Vec<participations::Line>, Decimal) {
+    let mut lines = participations::lines_with_holdings(&profile.participations, income, start, end, other_holdings);
+    if let Some(r) = profile.realisation_on(start).filter(|_| !lines.is_empty()) {
+        // Account → its result in the period and the entries that make it, gains positive.
+        let mut held: BTreeMap<String, (Decimal, Vec<Decimal>)> = BTreeMap::new();
+        for p in books.postings(ledger::Basis::Accrual).iter().filter(|p| (start..=end).contains(&p.date)) {
+            for l in p.lines.iter().filter(|l| covers(r, &books.account(&l.account))) {
+                let account = held.entry(l.account.clone()).or_default();
+                account.0 += l.credit - l.debit;
+                account.1.push(l.credit - l.debit);
+            }
+        }
+        mark_elected(&mut lines, held.into_values().collect());
+    }
+    let both = lines.iter().filter(|l| l.exempt && l.election).map(|l| l.exempt_portion.unwrap_or(l.amount)).sum();
+    participations::recapture(&mut lines, &mut deducted.clone(), false);
+    (lines, both)
+}
+
+/// Marks the impairments and exchange differences the accounts `held` (result and entries of each) hold too, each amount
+/// once.
+fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<Decimal>)>) {
+    // Within what is left of the account's result: an entry reversed in the period leaves nothing to take out.
+    let fits = |left: Decimal, amount: Decimal| {
+        !amount.is_zero() && left.is_sign_negative() == amount.is_sign_negative() && left.abs() >= amount.abs()
+    };
+    let counted = |l: &participations::Line| {
+        !l.election && matches!(l.kind.as_str(), "impairment" | "fx") && l.reason != "outside_period"
+    };
+    for whole in [false, true] {
+        for l in lines.iter_mut().filter(|l| counted(l)) {
+            let on = held.iter_mut().find(|(left, entries)| {
+                fits(*left, l.amount) && if whole { *left == l.amount } else { entries.contains(&l.amount) }
+            });
+            if let Some((left, entries)) = on {
+                *left -= l.amount;
+                if let Some(i) = entries.iter().position(|x| *x == l.amount) {
+                    entries.remove(i);
+                }
+                l.election = true;
+            }
+        }
+    }
+    for (left, _) in held.into_iter().filter(|(left, _)| !left.is_zero()) {
+        let same = |l: &participations::Line| counted(l) && fits(left, l.amount);
+        if lines.iter().filter(|l| same(l)).map(|l| l.amount).sum::<Decimal>() == left {
+            lines.iter_mut().filter(|l| same(l)).for_each(|l| l.election = true);
+        }
+    }
+}
+
+/// The period's figures on one basis, from the ledger, with its interest `(expense, income)`, depreciation and the gains the
+/// realisation basis takes out besides those of the participations (`elected`): the user's own `exempt_income` cannot take
+/// them out again.
 pub fn basis_figures(
     pl: &ProfitAndLoss,
     adj: &BTreeMap<String, Decimal>,
     interest: (Decimal, Decimal),
     depreciation: Decimal,
     participation: &[participations::Line],
+    elected: Decimal,
 ) -> BasisFigures {
     let revenue = match pl.basis {
         ledger::Basis::Cash => pl.income_cash_basis,
@@ -2564,7 +2656,8 @@ pub fn basis_figures(
     let domestic: Decimal = participation.iter().filter(|l| l.reason == "art_22_1").map(|l| l.amount).sum();
     let claimed: Decimal = participation
         .iter()
-        .filter(|l| (l.exempt || l.reason == "issuer_deduction") && l.amount > Decimal::ZERO)
+        .filter(|l| l.exempt || matches!(l.reason.as_str(), "issuer_deduction" | "impairment_deducted"))
+        .filter(|l| l.amount > Decimal::ZERO)
         .map(|l| l.amount)
         .sum();
     BasisFigures {
@@ -2576,7 +2669,7 @@ pub fn basis_figures(
                 .get("exempt_income")
                 .copied()
                 .unwrap_or_default()
-                .clamp(Decimal::ZERO, (income - claimed).max(Decimal::ZERO)),
+                .clamp(Decimal::ZERO, (income - claimed - elected).max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
         interest_expense: interest.0,
         interest_income: interest.1,
@@ -2590,8 +2683,9 @@ pub fn basis_figures(
 }
 
 /// Everything the computation needs for one period. `adj` holds the return's adjustments and what `filings` adds
-/// (prior-period errors); `gaps` the market values recorded in this return and the earlier ones; `interest` the
-/// disallowed Net Interest Expenditure carried in.
+/// (prior-period errors); `gaps` the market values recorded in this return and the earlier ones; `deducted` the
+/// impairments of participations deducted before it (Art. 23(6)(b)); `interest` the disallowed Net Interest Expenditure
+/// carried in.
 #[allow(clippy::too_many_arguments)]
 pub fn period_input(
     books: &ledger::Books,
@@ -2603,6 +2697,7 @@ pub fn period_input(
     period: &PeriodInputs,
     adj: &BTreeMap<String, Decimal>,
     mut gaps: transfer_pricing::Gaps,
+    deducted: &participations::Deducted,
     sbr_elected: bool,
     losses: Vec<LossBlock>,
     prior_periods: Vec<PriorPeriod>,
@@ -2632,20 +2727,27 @@ pub fn period_input(
         let booked = pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
         deducted_depreciation(booked, &pl.tax)
     };
-    let participation = participations::lines_with_holdings(
-        &profile.participations,
-        &period.participation_income,
-        start,
-        end,
-        other_holdings,
-    );
-    let figures = |pl: &ProfitAndLoss| {
-        basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl), &participation)
+    let (participation, both) =
+        participation_lines(books, profile, other_holdings, (start, end), &period.participation_income, deducted);
+    let figures = |pl: &ProfitAndLoss, elected: Decimal| {
+        let interest = interest(books, pl, &profile.interest_accounts);
+        basis_figures(pl, adj, interest, depreciation(pl), &participation, elected)
     };
     // The election is for financial statements on the accrual basis only (Art. 20(3)).
+    let election = profile.realisation_on(start);
+    let gains: Decimal = accrual
+        .lines
+        .iter()
+        .filter(|l| matches!(l.group, "revenue" | "other_income") && l.amount > Decimal::ZERO)
+        .filter(|l| election.is_some_and(|r| covers(r, &books.account(&l.code))))
+        .map(|l| l.amount)
+        .sum();
+    let exempt = participation.iter().filter(|l| l.election && l.exempt && l.amount > Decimal::ZERO);
+    let elected = (gains - exempt.map(|l| l.amount).sum::<Decimal>()).max(Decimal::ZERO);
     let accrual_figures = BasisFigures {
-        unrealised: unrealised(books, &accrual, profile.realisation_on(start), start),
-        ..figures(&accrual)
+        unrealised: unrealised(books, &accrual, election, start) - both,
+        unrealised_exempt: both,
+        ..figures(&accrual, elected)
     };
     // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.
     let foreign_tax = period.foreign_tax.clone();
@@ -2666,7 +2768,7 @@ pub fn period_input(
         cash_basis_approved: period.cash_basis_approved,
         basis_change: None,
         accrual: accrual_figures,
-        cash: Some(figures(&cash)),
+        cash: Some(figures(&cash, Decimal::ZERO)),
         sbr_elected,
         prior_periods,
         losses,
@@ -2686,6 +2788,7 @@ pub fn period_input(
         rd_carried: RdCarry::default(),
         continuity_cut: None,
         rd_late: false,
+        undated: Vec::new(),
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
     (input, shown)
@@ -2747,6 +2850,7 @@ mod tests {
             continuity_cut: None,
             listed: false,
             rd_late: false,
+            undated: Vec::new(),
         }
     }
 

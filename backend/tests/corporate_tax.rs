@@ -3447,3 +3447,111 @@ async fn a_loss_of_nothing_has_no_sign() {
     let csv = String::from_utf8(download(&b, &format!("{ct}/export?format=csv")).await).unwrap();
     assert!(csv.contains("\"losses.created\",\"0.00\"") && !csv.contains("\"-0.00\""), "{csv}");
 }
+
+/// An impairment of 100,000 of a qualifying foreign holding, on an account of the realisation basis, leaves taxable income
+/// once, whichever of the exemption (CT Law Art. 23(5)(d)) and the election (Art. 20(3)) hold it: 900,000 of profit is
+/// taxed on 1,000,000 (56,250). Nor does the user's own exempt income take out a gain the election does.
+#[tokio::test]
+async fn an_impairment_leaves_taxable_income_once() {
+    let Some(mut b) = owner("ct-impair-once").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    for (code, name, kind) in [("7410", "Impairment of investments", "expense"), ("4910", "Fair value gains", "income")]
+    {
+        let account = json!({ "code": code, "name": name, "type": kind });
+        b.ok("POST", &format!("{base}/ledger/accounts"), Some(account)).await;
+    }
+    for entry in [journal("2026-03-01", "1010", "4000", "1000000"), journal("2026-12-31", "7410", "2610", "100000")] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(entry)).await;
+    }
+    let holding = json!({ "name": "Gulf Logistics SA", "country": "SA", "percent": "10", "acquired_on": "2023-01-01",
+                          "tax_rate": "20", "rights_5": true, "asset_test": true });
+    let register = json!({ "participations": [holding] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/participations"), Some(register)).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let row = json!([{ "participation": p["participations"][0]["id"], "kind": "impairment", "date": "2026-12-31",
+                       "amount": "-100000" }]);
+    let number = |v: &Value| v.as_str().unwrap().parse::<f64>().unwrap();
+    for (elected, rows, exempt, unrealised) in [
+        (false, &row, -100_000.0, None),
+        (true, &row, -100_000.0, Some(0.0)),
+        (true, &json!([]), 0.0, Some(-100_000.0)),
+    ] {
+        let mut profile = json!({ "resident": true });
+        if elected {
+            profile["realisation"] =
+                json!({ "option": "fair_value", "from": "2026-01-01", "accounts": ["7410", "4910"] });
+        }
+        b.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+        let body = json!({ "adjustments": {}, "ct": { "participation_income": rows } });
+        let f = b.ok("PUT", &ct, Some(body)).await;
+        let r = &f["ct"];
+        assert_eq!(
+            (&r["income_before_losses"], &r["tax_due"]),
+            (&json!("1000000.00"), &json!("56250.00")),
+            "{elected} {rows}: {r}"
+        );
+        assert_eq!(r["participations"]["exempt"].as_str().map_or(0.0, |x| x.parse().unwrap()), exempt);
+        assert_eq!(r["realisation"].get("unrealised").map(number), unrealised, "{}", r["realisation"]);
+        let line = &r["participations"]["lines"][0];
+        assert_eq!(line["election"].as_bool(), (elected && exempt != 0.0).then_some(true), "{line}");
+    }
+    // A gain of 50,000 on the election's account: of the 1,050,000 of income, the user's row can take out 1,000,000.
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-12-31", "2610", "4910", "50000"))).await;
+    let body = json!({ "adjustments": { "exempt_income": "5000000" }, "ct": {} });
+    assert_eq!(b.ok("PUT", &ct, Some(body)).await["ct"]["exempt_income"], "1000000.00");
+}
+
+/// A 10% holding in an unrelated foreign company fails the asset test in 2024 (MD 116/2023), so its impairment of 100,000
+/// is deducted; from 2025 it qualifies (MD 302/2024). Of a dividend of 150,000 in 2025 only 50,000 is exempt (CT Law Art.
+/// 23(6)(b)): 1,000,000 of profit pays 9% of 950,000 - 375,000, 51,750, before and after 2024 is filed. In 2026 nothing is
+/// left to take back.
+#[tokio::test]
+async fn an_impairment_deducted_before_is_taken_back() {
+    let Some(mut b) = owner("ct-impair-back").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2024-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut b, "Falcon Holdings LLC", calendar).await;
+    let account = json!({ "code": "7410", "name": "Impairment of investments", "type": "expense" });
+    b.ok("POST", &format!("{base}/ledger/accounts"), Some(account)).await;
+    for entry in [
+        journal("2024-03-01", "1010", "4000", "1000000"),
+        journal("2024-12-31", "7410", "2610", "100000"),
+        journal("2025-03-01", "1010", "4000", "850000"),
+        journal("2025-06-30", "1010", "4100", "150000"),
+        journal("2026-06-30", "1010", "4100", "100000"),
+    ] {
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(entry)).await;
+    }
+    let holding = json!({ "name": "Thames Ltd", "country": "GB", "percent": "10", "acquired_on": "2022-01-01",
+                          "tax_rate": "25", "rights_5": true, "asset_test": false, "related_party": false });
+    let register = json!({ "participations": [holding] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/participations"), Some(register)).await;
+    let ct = |year: u16| format!("{base}/filings/ct/{year}-01-01");
+    for (year, kind, day, amount) in [
+        (2024, "impairment", "2024-12-31", "-100000"),
+        (2025, "dividend", "2025-06-30", "150000"),
+        (2026, "dividend", "2026-06-30", "100000"),
+    ] {
+        let row = json!({ "participation": p["participations"][0]["id"], "kind": kind, "date": day, "amount": amount });
+        b.ok("PUT", &ct(year), Some(json!({ "adjustments": {}, "ct": { "participation_income": [row] } }))).await;
+    }
+    let f24 = b.ok("GET", &ct(2024), None).await;
+    assert_eq!(f24["ct"]["participations"]["lines"][0]["reason"], "asset_test");
+    assert_eq!(f24["ct"]["tax_due"], "47250.00");
+    for filed in [false, true] {
+        if filed {
+            file(&mut b, &ct(2024), "2025-06-30").await;
+        }
+        let f25 = b.ok("GET", &ct(2025), None).await;
+        let line = &f25["ct"]["participations"]["lines"][0];
+        assert_eq!(
+            (&line["recaptured"], &line["exempt_portion"], &f25["ct"]["tax_due"]),
+            (&json!("100000.00"), &json!("50000.00"), &json!("51750.00")),
+            "{filed} {line}"
+        );
+        let f26 = b.ok("GET", &ct(2026), None).await;
+        let line = &f26["ct"]["participations"]["lines"][0];
+        assert_eq!((line["exempt"].as_bool(), &line["recaptured"]), (Some(true), &Value::Null), "{filed} {line}");
+        assert!(!has_check(&f26, "ct_filed_return_impairment"));
+    }
+}

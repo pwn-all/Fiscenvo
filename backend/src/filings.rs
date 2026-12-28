@@ -2984,6 +2984,33 @@ pub(crate) async fn ct_status(
     Ok((own.unwrap_or_else(|| "open".into()), false))
 }
 
+/// A Corporate Tax return of the company's own is left to correct an error of its return starting `start` in, found on
+/// `aware` (Executive Regulation of the Tax Procedures Law, Art. 10(1)(b)(1)): that of a later Tax Period ended by then,
+/// neither due nor filed, or that of the period holding that day. A Tax Group's periods are the group's return's
+/// (Art. 40(4)-(5) of the Corporate Tax Law).
+pub(crate) async fn ct_return_left(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    start: Date,
+    aware: Date,
+) -> AppResult<bool> {
+    let groups = crate::tax_group::memberships(st, ctx).await?;
+    let mut q = ct_period(s, aware);
+    if groups.is_empty() || q.start <= start {
+        return Ok(true);
+    }
+    while q.start > start {
+        let (status, grouped) = ct_status(st, ctx, &groups, q).await?;
+        if !grouped && (q.end >= aware || (aware <= q.due && status != "filed")) {
+            return Ok(true);
+        }
+        let Some(day) = q.start.previous_day() else { break };
+        q = ct_period(s, day);
+    }
+    Ok(false)
+}
+
 /// Every Tax Period before `before`, oldest first, back to the first one (none before Corporate Tax started; the regular
 /// year holding the day before a short first period overlaps it and is not one; a natural person's are calendar years).
 fn earlier_periods(s: &Settings, profile: &corporate_tax::Profile, before: Date) -> Vec<Period> {
@@ -3594,9 +3621,11 @@ fn ct_compute(
     input: &mut corporate_tax::Input,
     failed: &mut Vec<Option<&'static str>>,
 ) -> (corporate_tax::Result, Option<FreeZonePeriod>) {
-    // Art. 38(1)(d): held from the start of the Tax Period in which the loss arose.
+    // Art. 38(1)(d): held from the start of the Tax Period in which the loss arose. Held since the first Tax Period,
+    // it was whatever period that is (`Input::undated`).
+    let first = next_ct_start(s, corporate_tax::sbr_window().0);
     for t in &mut input.losses_transferred {
-        t.from = t.from.map(|day| next_ct_start(s, day));
+        t.from = t.from.map(|day| next_ct_start(s, day)).filter(|d| input.undated.is_empty() || *d > first);
     }
     if !input.qualifying_free_zone {
         return (corporate_tax::compute(input), None);
@@ -3653,6 +3682,9 @@ struct Replay {
     unconfirmed_years: Vec<String>,
     /// The dates of carried losses left out (`bring_losses_forward`).
     invalid_losses: Vec<Date>,
+    /// The dates standing for losses out of a Tax Group whose own Tax Periods are not known
+    /// (`tax_group::Membership::carry_out_from`).
+    undated: Vec<Date>,
     /// Approved or filed periods whose losses no longer add up with what is carried into them now.
     losses_changed: Vec<String>,
     interest_changed: Vec<String>,
@@ -3662,6 +3694,64 @@ struct Replay {
     groups: Vec<crate::tax_group::Membership>,
     /// The documents of those periods compared with their market value (`tp_carried`).
     gaps: transfer_pricing::Gaps,
+    /// Impairments deducted before their holding qualified, still to take back (Art. 23(6)(b)).
+    deducted: crate::participations::Deducted,
+    /// Approved or filed periods that exempted income those had to leave taxed.
+    impairment_missed: Vec<Date>,
+}
+
+/// Passes the impairments `deducted` before their holding qualified (Art. 23(6)(b)) through the return `past`, as `kept`
+/// (its figures approved, or corrected by a disclosure) or worked out: whether what was kept exempts income that had to
+/// be taxed. `others`: the holdings of the other members of its Tax Group.
+fn pass_impairments(
+    books: &ledger::Books,
+    profile: &corporate_tax::Profile,
+    others: &[&crate::participations::Participation],
+    past: &Ctx,
+    kept: Option<&Value>,
+    deducted: &mut crate::participations::Deducted,
+) -> bool {
+    use crate::participations::{Line, recapture};
+    let mut lines: Vec<Line> = match kept {
+        Some(figures) => Vec::deserialize(&figures["participations"]["lines"]).unwrap_or_default(),
+        None => {
+            let (p, income) = (&past.period, &past.data.ct.participation_income);
+            corporate_tax::participation_lines(books, profile, others, (p.start, p.end), income, deducted).0
+        }
+    };
+    recapture(&mut lines, deducted, true)
+}
+
+/// The impairments of a Tax Group member's holdings deducted before the period starting `before` and not yet taken back
+/// (`pass_impairments`): on its own until its stay began on `since`, with the holdings of the `others` from then on.
+pub(crate) async fn impairments_into(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    books: &ledger::Books,
+    profile: &corporate_tax::Profile,
+    others: &[&crate::participations::Participation],
+    since: Date,
+    before: Date,
+) -> AppResult<crate::participations::Deducted> {
+    let mut out = crate::participations::Deducted::new();
+    if profile.participations.is_empty() {
+        return Ok(out);
+    }
+    let s = require_settings(st, ctx).await?;
+    let corrected = ct_disclosed(st, ctx, None).await?;
+    for q in earlier_periods(&s, profile, before) {
+        let past = load(st, ctx, "ct", q).await?;
+        if q.start >= since {
+            pass_impairments(books, profile, others, &past, None, &mut out);
+            continue;
+        }
+        let kept = corrected.get(&q.start).or(carried_from(&past));
+        // Small Business Relief deducts and exempts nothing (Art. 21(2)).
+        if !kept.and_then(ct_result).map_or(past.data.sbr_elected, |r| r.sbr_applied || !r.taxable_person) {
+            pass_impairments(books, profile, &[], &past, kept, &mut out);
+        }
+    }
+    Ok(out)
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -3695,27 +3785,38 @@ async fn ct_replay(
     let mut interest_changed = Vec::new();
     let mut relief = Vec::new();
     let mut gaps = transfer_pricing::Gaps::default();
+    let (mut deducted, mut impairment_missed) = (crate::participations::Deducted::new(), Vec::new());
     // The group of the period before and that period's last day: a stay ends where the next period is not that group's.
     let mut stay: Option<(&crate::tax_group::Membership, Date)> = None;
+    // The losses the company had when that stay began.
+    let mut brought: Vec<corporate_tax::LossBlock> = Vec::new();
+    let mut undated = Vec::new();
     let left = |g: &crate::tax_group::Membership, q: &Period| {
         !crate::tax_group::covering(&groups, q.start, q.end).is_some_and(|n| std::ptr::eq(n, g))
     };
     for (i, q) in earlier.iter().enumerate() {
         let q = *q;
+        let begins = stay.is_none_or(|(g, _)| left(g, &q));
         if let Some((g, until)) = stay.filter(|(g, _)| left(g, &q)) {
-            let (l, int, r, lc, ic) = g.carry_out_checked(until);
+            let ((l, int, r, lc, ic), day) = g.carry_out_from(until, &brought);
             (losses, interest, rd) = (l, int, r);
             losses_changed.extend(lc);
             interest_changed.extend(ic);
+            undated.extend(day);
         }
         stay = crate::tax_group::covering(&groups, q.start, q.end).map(|g| (g, g.stay_end_for(q.start, q.end)));
         if stay.is_some() {
+            if begins {
+                brought = losses.clone();
+                bring_losses_forward(s, &mut brought, profile, previous, q.start);
+            }
             previous = Some(q.start);
             if profile.qualifying_free_zone {
                 failed.push(None); // kept in step with `earlier` (`qfzp::lost`)
             }
             let past = load(st, ctx, "ct", q).await?;
             gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
+            pass_impairments(books, profile, &[], &past, None, &mut deducted);
             continue;
         }
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
@@ -3751,6 +3852,7 @@ async fn ct_replay(
                     &past.data.ct,
                     &adj,
                     own.clone(),
+                    &deducted,
                     past.data.sbr_elected,
                     losses.clone(),
                     prior.clone(),
@@ -3763,6 +3865,7 @@ async fn ct_replay(
                 rd_claim(&mut input, &rd, rd_projects);
                 // Not approved yet, it is submitted today at the earliest, as this period's (CD 215/2025 Art. 9(3)).
                 input.rd_late = today() > q.due;
+                input.undated.clone_from(&undated);
                 let (r, _) = ct_compute(
                     s,
                     &q,
@@ -3776,6 +3879,13 @@ async fn ct_replay(
             }
         };
         gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
+        // Small Business Relief deducts and exempts nothing (Art. 21(2)).
+        if result.taxable_person && !result.sbr_applied {
+            let kept = corrected.get(&q.start).or(approved);
+            if pass_impairments(books, profile, &[], &past, kept, &mut deducted) && !corrected.contains_key(&q.start) {
+                impairment_missed.push(q.start);
+            }
+        }
         // CD 49/2023 Art. 2 and CT Law Art. 37(3): an unconfirmed year cannot
         // supply or absorb tax losses. Keep the existing pool until turnover is known.
         let unconfirmed = !filed && result.warnings.iter().any(|w| w == "natural_person_turnover_missing");
@@ -3841,10 +3951,11 @@ async fn ct_replay(
         }
     }
     if let Some((g, until)) = stay.filter(|(g, _)| left(g, &ct_period(s, before))) {
-        let (l, int, r, lc, ic) = g.carry_out_checked(until);
+        let ((l, int, r, lc, ic), day) = g.carry_out_from(until, &brought);
         (losses, interest, rd) = (l, int, r);
         losses_changed.extend(lc);
         interest_changed.extend(ic);
+        undated.extend(day);
     }
     invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, before));
     Ok(Replay {
@@ -3858,11 +3969,14 @@ async fn ct_replay(
         missing_turnover,
         unconfirmed_years,
         invalid_losses,
+        undated,
         losses_changed,
         interest_changed,
         relief,
         groups,
         gaps,
+        deducted,
+        impairment_missed,
     })
 }
 
@@ -3894,11 +4008,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         missing_turnover,
         unconfirmed_years,
         invalid_losses,
+        undated,
         losses_changed,
         interest_changed,
         relief,
         groups,
         gaps: carried,
+        deducted,
+        mut impairment_missed,
     } = Box::pin(ct_replay(st, ctx, (&s, &profile, &books, &derived), &corrected, &rd_projects, f.period.start))
         .await?;
 
@@ -3933,6 +4050,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         &f.data.ct,
         &adjustments,
         gaps.clone(),
+        &deducted,
         f.data.sbr_elected,
         losses,
         prior,
@@ -3946,6 +4064,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // stands (the same business may have carried on, Art. 39(1)(b)), and a data check points at the register.
     let mut register_disagrees = false;
     let rd_dropped = rd_claim(&mut input, &rd, &rd_projects);
+    input.undated = undated;
     // Approved, sent to the integrator or filed, the return keeps what it was approved with (`render`'s frozen ones).
     let open = !["approved", "submitted", "filed"].contains(&f.status.as_str());
     if open {
@@ -3987,12 +4106,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         Some((qr, lines)) => Some(qfzp_schedule(st, ctx, f, inp, &profile, qr, lines, figures_on, &pl).await?),
         None => None,
     };
-    let participation_lines = crate::participations::lines(
-        &profile.participations,
-        &f.data.ct.participation_income,
-        f.period.start,
-        f.period.end,
-    );
+    let period = (f.period.start, f.period.end);
+    let income = &f.data.ct.participation_income;
+    let participation_lines = corporate_tax::participation_lines(&books, &profile, &[], period, income, &deducted).0;
 
     let mut checks = Vec::new();
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
@@ -4112,8 +4228,30 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_tp_documentation_required", "info", documentation.iter().map(|w| w.to_string()).collect());
     let not_exempt = participation_lines.iter().filter(|l| !l.exempt).map(|l| l.reason.clone()).collect();
     check(&mut checks, "ct_participation_not_exempt", "warning", not_exempt);
-    let clawbacks = crate::participations::clawbacks(&profile.participations);
+    // An impairment or exchange difference that may also be among those the election's accounts leave out, under another
+    // amount: only the user knows.
+    let unclear = |l: &&crate::participations::Line| {
+        let left = input.accrual.unrealised;
+        let unrealised = l.exempt && !l.election && matches!(l.kind.as_str(), "impairment" | "fx");
+        unrealised && left.is_sign_negative() == l.amount.is_sign_negative() && left.abs() >= l.amount.abs()
+    };
+    let unclear: Vec<String> = participation_lines.iter().filter(unclear).map(|l| l.name.clone()).collect();
+    if r.basis == corporate_tax::Basis::Accrual {
+        check(&mut checks, "ct_participation_unrealised", "warning", unclear);
+    }
+    // Each needs its own correction: a disclosure, or a row in a later return (`ct_errors`).
+    if !impairment_missed.is_empty() {
+        let rows = stored_ct_errors(st, ctx, corporate_tax::sbr_window().0, |_, _| true).await?;
+        impairment_missed.retain(|d| !rows.iter().any(|x| v::parse_date(&x.period) == Some(*d)));
+        let missed = impairment_missed.iter().map(Date::to_string).collect();
+        check(&mut checks, "ct_filed_return_impairment", "warning", missed);
+    }
+    let clawbacks = crate::participations::clawbacks(&profile.participations, &[]);
     check(&mut checks, "ct_participation_clawback", "warning", clawbacks.iter().map(Uuid::to_string).collect());
+    let undated = r.losses_after.iter().any(|b| input.undated.contains(&b.origin_end));
+    if undated && f.data.ct.loss_transfers.iter().any(|t| t.direction == "out") {
+        check(&mut checks, "ct_loss_period_unknown", "warning", vec!["loss_transfers".into()]);
+    }
     if !can_transfer(&profile) && !f.data.ct.loss_transfers.is_empty() {
         check(&mut checks, "ct_loss_transfer_not_allowed", "error", vec!["loss_transfers".into()]);
     }
@@ -4260,6 +4398,11 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "ct_result": r,
     });
     // Only when there are some: returns approved before keep their figures as they were.
+    let undated: Decimal =
+        r.losses_after.iter().filter(|b| input.undated.contains(&b.origin_end)).map(|b| b.amount).sum();
+    if !undated.is_zero() {
+        figures["losses"]["undated"] = json!(round2(undated));
+    }
     if let Some(change) = r.basis_change {
         figures["basis_change"] = json!(change);
     }
@@ -7769,6 +7912,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
             &f.data.ct,
             &adj,
             gaps.clone(),
+            &Default::default(),
             false,
             vec![],
             vec![],
@@ -8243,8 +8387,11 @@ pub(crate) async fn set_loss_transfer(
             return Err(transfer_changed());
         }
         // Of the losses of the Tax Periods since the ownership has held (Art. 38(1)(d)).
-        if !enough_to_give(&a, &figures(st, from, &a).await?.0) {
-            return Err(AppError::field("amount", "exceeds_available"));
+        let shown = figures(st, from, &a).await?.0;
+        if !enough_to_give(&a, &shown) {
+            // Part of them came out of a Tax Group without the Tax Periods they arose in.
+            let undated = !shown["losses"]["undated"].is_null();
+            return Err(AppError::field("amount", if undated { "loss_period_unknown" } else { "exceeds_available" }));
         }
     }
     // The receiver's return is sealed with its own key: the same check `begin` makes for the transferor's.

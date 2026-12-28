@@ -1266,7 +1266,7 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
  * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
  * across income accounts, or a document with several lines, is listed once per part. */
 /** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
-export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
+export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_filed_return_impairment', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
 /** Checks whose refs open nothing: an amount, a day, or the company of a section of the return itself. */
 export const NO_LINK_CHECKS = ['domestic_reverse_charge_sales', 'previous_app_figures_missing', 'previous_app_figures_unreported', 'excise_cut_over_in_period'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
@@ -1486,7 +1486,7 @@ export type CtFigures = {
 	/** Schedule 19, when the limitation applies or interest was carried. */
 	interest_cap?: InterestCap;
 	foreign_credits?: { country: string; income: string; tax_paid: string; attributable: string; credit: string; unused?: string }[];
-	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; exempt_portion?: string; reason: string }[]; exempt: string };
+	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; exempt_portion?: string; reason: string; recaptured?: string; election?: boolean }[]; exempt: string };
 	realisation?: { option: string; from: string; unrealised: string };
 	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
 	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */

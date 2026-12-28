@@ -2838,6 +2838,16 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
 });
 
+import { reliefCompanies, type GroupTransfer } from './ct.ts';
+test('the relief for assets is asked of the companies that left, or of all but the Parent once the group ended', () => {
+	const x = (kind: 'goods' | 'asset', seller: string, buyer: string, kept_out?: string): GroupTransfer => ({
+		seller, buyer, seller_name: `${seller} LLC`, buyer_name: `${buyer} LLC`, kind, number: 'INV-1', date: '2025-07-01', amount: '400000.00', kept_out
+	});
+	const rows = [x('asset', 'p', 's'), x('asset', 's', 't', 'relief'), x('goods', 'p', 'u'), x('asset', 'p', 'v', 'two_years')];
+	assert.deepEqual(reliefCompanies(rows, ['p', 't'], 'p', false), [{ id: 's', name: 's LLC' }], 'goods have no such relief, and two years need none');
+	assert.deepEqual(reliefCompanies(rows, ['p', 's', 't'], 'p', true).map((c) => c.id), ['s', 't']);
+});
+
 import { checkLinks } from './types.ts';
 test('return checks open what they list: bank lines, earlier excise months, purchases, sales; each once, in its company', () => {
 	const c = () => 'c1';
@@ -2848,6 +2858,7 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 	assert.deepEqual(checkLinks('correction_needs_voluntary_disclosure', ['2026-01-01'], c), ['/c/c1/tax/vat/2026-01-01']);
 	assert.deepEqual(checkLinks('ct_filed_return_losses_changed', ['2027-01-01'], c), ['/c/c1/tax/ct/2027-01-01']);
 	assert.deepEqual(checkLinks('ct_filed_return_relief_lost', ['2025-01-01'], c), ['/c/c1/tax/ct/2025-01-01']);
+	assert.deepEqual(checkLinks('ct_filed_return_impairment', ['2025-01-01'], c), ['/c/c1/tax/ct/2025-01-01']);
 	assert.deepEqual(checkLinks('input_tax_recovered_late', ['e1'], c), ['/c/c1/expenses?open=e1']);
 	assert.deepEqual(checkLinks('box6_differs_from_customs', ['6'], c), ['/c/c1/expenses'], 'box 6 itself: the purchases');
 	assert.deepEqual(checkLinks('excise_deduction_evidence_missing', ['i1', 'i1'], c), ['/c/c1/invoices/i1'], 'one link per document');

@@ -13,9 +13,15 @@
 //!   the company can confirm. For periods from 2025 the cost alternative covers the rights condition too
 //!   and the asset test applies to Related Parties (MD 302/2024 Arts. 8–10, 15–16).
 //!
+//! An impairment deducted before the holding qualified is taken back out of its later exempt income (Art. 23(6)(b);
+//! [`recapture`]). Holdings linked by their issuer reference that reach the 5% or the cost only together need the 12
+//! months together, from the day they did (MD 302/2024 Arts. 3, 8(6)).
+//!
 //! Not modelled: a loss on liquidation stays deductible (Art. 23(8)); the claw-back when a holding meant to be kept
 //! 12 months is sold earlier (Art. 23(10)) is flagged, not computed. A common issuer reference links the
 //! holdings of Tax Group members. Qualifying Group interests outside it need separate assessment.
+use std::collections::BTreeMap;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::Date;
@@ -95,6 +101,61 @@ pub struct Line {
     pub exempt_portion: Option<Decimal>,
     /// "art_22_1" (UAE dividend) or "art_23"; the failed condition otherwise.
     pub reason: String,
+    /// What of its exempt income stays taxed for impairments deducted before the holding qualified (`recapture`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recaptured: Option<Decimal>,
+    /// The accounts of the realisation basis hold it too (Art. 20(3)): an exempt line leaves Taxable Income as exempt,
+    /// once; another only as unrealised (`corporate_tax::participation_lines`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub election: bool,
+}
+
+/// The first day of its 12 months, that of the first exchange of a continuous series (MD 302/2024 Art. 4).
+fn first_day(p: &Participation) -> Option<Date> {
+    v::parse_date(p.exchange_on.as_deref().unwrap_or(&p.acquired_on))
+}
+
+fn same_issuer(p: &Participation, other: &Participation) -> bool {
+    let reference = p.issuer_ref.as_ref().zip(other.issuer_ref.as_ref());
+    other.country == p.country && reference.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// `linked` reach the minimum interest together on `day` (Arts. 23(2), 23(11)).
+fn enough(linked: &[&Participation], day: Date) -> bool {
+    let (mut percent, mut cost) = (Decimal::ZERO, Decimal::ZERO);
+    for p in linked {
+        let ended = p.disposed_on.as_deref().is_some_and(|d| v::parse_date(d).is_none_or(|end| day > end));
+        if !ended && first_day(p).is_some_and(|start| day >= start) {
+            percent += p.percent;
+            cost += p.acquisition_cost.unwrap_or_default();
+        }
+    }
+    percent >= Decimal::from(MIN_PERCENT) || cost >= Decimal::from(MIN_COST)
+}
+
+/// The spans of days `linked` reach the minimum interest together without interruption, oldest first; the last day of one
+/// still running is `None`.
+fn spans(linked: &[&Participation]) -> Vec<(Date, Option<Date>)> {
+    let end = |p: &Participation| p.disposed_on.as_deref().and_then(v::parse_date).and_then(Date::next_day);
+    let mut days: Vec<Date> = linked.iter().flat_map(|p| [first_day(p), end(p)]).flatten().collect();
+    days.sort();
+    let mut out: Vec<(Date, Option<Date>)> = Vec::new();
+    for day in days {
+        let open = out.last_mut().filter(|span| span.1.is_none());
+        if !enough(linked, day) {
+            if let Some(span) = open {
+                span.1 = day.previous_day();
+            }
+        } else if open.is_none() {
+            out.push((day, None));
+        }
+    }
+    out
+}
+
+/// 12 months from `start` end after `day`.
+fn under_a_year(start: Date, day: Date) -> bool {
+    crate::sales::add_months(start, 12).is_none_or(|full| day < full)
 }
 
 fn held_on(p: &Participation, day: Date) -> bool {
@@ -103,9 +164,7 @@ fn held_on(p: &Participation, day: Date) -> bool {
 }
 
 fn held_for_year(p: &Participation, day: Date) -> bool {
-    v::parse_date(p.exchange_on.as_deref().unwrap_or(&p.acquired_on))
-        .and_then(|a| crate::sales::add_months(a, 12))
-        .is_some_and(|full| day >= full)
+    first_day(p).is_some_and(|start| !under_a_year(start, day))
 }
 
 /// Why `p` does not exempt income of `kind` dated `day` (`None`: exempt), checked in the order of Art. 23(2).
@@ -150,7 +209,8 @@ pub fn lines(register: &[Participation], income: &[Income], start: Date, end: Da
 
 /// MD 302/2024 Art. 3, CTGTGR1 §8.4.2. Combine ownership and acquisition
 /// cost at the income date. Conditions on the earning holding, and its own
-/// recorded amount, remain separate from the other members' income.
+/// recorded amount, remain separate from the other members' income. A disposal needs
+/// 12 months of the interest together where the holding alone is below it.
 pub(crate) fn lines_with_holdings(
     register: &[Participation],
     income: &[Income],
@@ -160,13 +220,8 @@ pub(crate) fn lines_with_holdings(
 ) -> Vec<Line> {
     let combined = |p: &Participation, day: Date| {
         let mut total = p.clone();
-        let Some(reference) = &p.issuer_ref else { return total };
         for other in register.iter().filter(|x| x.id != p.id).chain(others.iter().copied()) {
-            if other.country == p.country
-                && other.issuer_ref.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(reference))
-                && held_on(other, day)
-                && (other.intends_12_months || held_for_year(other, day))
-            {
+            if same_issuer(p, other) && held_on(other, day) && (other.intends_12_months || held_for_year(other, day)) {
                 total.percent += other.percent;
                 if let Some(cost) = other.acquisition_cost {
                     *total.acquisition_cost.get_or_insert(Decimal::ZERO) += cost;
@@ -175,13 +230,20 @@ pub(crate) fn lines_with_holdings(
         }
         total
     };
+    let young = |p: &Participation, day: Date| {
+        !enough(&[p], day)
+            && spans(&linked(p, register, others))
+                .iter()
+                .any(|(start, last)| *start <= day && last.is_none_or(|l| day <= l) && under_a_year(*start, day))
+    };
     income
         .iter()
         .map(|i| {
             let p = register.iter().find(|p| p.id == i.participation);
             let fails = match (p, v::parse_date(&i.date)) {
                 (_, Some(day)) if !(start..=end).contains(&day) => Some("outside_period"),
-                (Some(p), Some(day)) => failure(&combined(p, day), &i.kind, day, start),
+                (Some(p), Some(day)) => failure(&combined(p, day), &i.kind, day, start)
+                    .or_else(|| (i.kind == "disposal" && young(p, day)).then_some("held_under_12_months")),
                 _ => Some("unknown_participation"),
             };
             let reason = match (fails, p) {
@@ -204,9 +266,60 @@ pub(crate) fn lines_with_holdings(
                     .filter(|v| reason == "art_23" && i.kind == "dividend" && *v > Decimal::ZERO)
                     .map(|v| round2(i.amount - v)),
                 reason: reason.into(),
+                recaptured: None,
+                election: false,
             }
         })
         .collect()
+}
+
+/// `p` and the other holdings in its issuer.
+fn linked<'a>(
+    p: &'a Participation,
+    register: &'a [Participation],
+    others: &[&'a Participation],
+) -> Vec<&'a Participation> {
+    let rest = register.iter().filter(|x| x.id != p.id).chain(others.iter().copied());
+    [p].into_iter().chain(rest.filter(|x| same_issuer(p, x))).collect()
+}
+
+/// Impairments deducted while a holding did not qualify, not yet taken back, by holding.
+pub(crate) type Deducted = BTreeMap<Uuid, Decimal>;
+
+/// Art. 23(6)(b): exempt income of a holding stays taxed up to the impairments `deducted` before it qualified, in the
+/// order of time. An impairment of these lines that is deducted joins them, its taxed reversal leaves them; one the
+/// realisation basis leaves out was not deducted. `kept`: the lines are a filed return's and stay as they are; returns
+/// whether they exempt income that had to be taxed.
+pub(crate) fn recapture(lines: &mut [Line], deducted: &mut Deducted, kept: bool) -> bool {
+    let mut missed = false;
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| v::parse_date(&lines[i].date));
+    for i in order {
+        let l = &mut lines[i];
+        let taken = l.recaptured.unwrap_or_default();
+        if l.reason == "art_23" || !taken.is_zero() {
+            let open = taken + if l.exempt { l.exempt_portion.unwrap_or(l.amount) } else { Decimal::ZERO };
+            let Some(left) = deducted.get_mut(&l.participation) else { continue };
+            let take = open.min(*left).max(Decimal::ZERO);
+            *left -= take;
+            if kept {
+                missed |= take > taken;
+            } else if !take.is_zero() {
+                l.recaptured = Some(round2(take));
+                l.exempt_portion = Some(round2(open - take));
+                if take == open {
+                    (l.exempt, l.reason) = (false, "impairment_deducted".into());
+                }
+            }
+        } else if l.kind == "impairment"
+            && !l.election
+            && !matches!(l.reason.as_str(), "outside_period" | "unknown_participation")
+        {
+            let left = deducted.entry(l.participation).or_default();
+            *left = (*left - l.amount).max(Decimal::ZERO);
+        }
+    }
+    missed
 }
 
 /// What the exemption takes out of taxable income: exempt gains less exempt losses.
@@ -214,18 +327,20 @@ pub fn exempt(lines: &[Line]) -> Decimal {
     round2(lines.iter().filter(|l| l.exempt).map(|l| l.exempt_portion.unwrap_or(l.amount)).sum())
 }
 
-/// Holdings meant to be kept 12 months but disposed of earlier: the income they exempted is taxed in the period of the
-/// disposal (Art. 23(10)), which the adviser works out.
-pub fn clawbacks(register: &[Participation]) -> Vec<Uuid> {
-    register
-        .iter()
-        .filter(|p| {
-            let (a, d) = (v::parse_date(&p.acquired_on), p.disposed_on.as_deref().and_then(v::parse_date));
-            p.intends_12_months
-                && a.zip(d).is_some_and(|(a, d)| crate::sales::add_months(a, 12).is_some_and(|full| d < full))
+/// Holdings whose interest, with the others in their issuer (`others`: other Tax Group members'), fell below the minimum
+/// within 12 months of reaching it: the income they exempted is taxed in the period it did (Art. 23(10), MD 302/2024 Art.
+/// 8(6)), which the adviser works out.
+pub fn clawbacks(register: &[Participation], others: &[&Participation]) -> Vec<Uuid> {
+    let fell = |p: &&Participation| {
+        spans(&linked(p, register, others)).into_iter().any(|(start, last)| {
+            let Some(last) = last.filter(|last| under_a_year(start, *last)) else { return false };
+            // Held in that span, and able to exempt income in it (Art. 23(2)(a)).
+            first_day(p).is_some_and(|d| d <= last)
+                && p.disposed_on.as_deref().and_then(v::parse_date).is_none_or(|d| d >= start)
+                && (p.intends_12_months || held_for_year(p, last))
         })
-        .map(|p| p.id)
-        .collect()
+    };
+    register.iter().filter(fell).map(|p| p.id).collect()
 }
 
 pub fn validate(list: &mut [Participation], e: &mut Errors) {
@@ -468,6 +583,86 @@ mod tests {
         );
         // A dividend taken out, an impairment loss on the participation added back (Art. 23(5)(d)).
         assert_eq!(exempt(&ls), d("70000.00"));
-        assert_eq!(clawbacks(&[p, gone.clone()]), [gone.id]);
+        assert_eq!(clawbacks(&[p, gone.clone()], &[]), [gone.id]);
+    }
+
+    /// Two holdings of 2% and AED 2m in one issuer, bought on 10 January 2024 and 1 April 2025: together they reach AED 4m
+    /// from 1 April 2025, so they need to 1 April 2026 (MD 302/2024 Art. 8(6)). Alone neither ever qualifies.
+    #[test]
+    fn holdings_that_qualify_together_need_the_year_together() {
+        let part = |acquired: &str, disposed: Option<&str>| Participation {
+            issuer_ref: Some("GB-77".into()),
+            acquisition_cost: Some(d("2000000")),
+            intends_12_months: true,
+            disposed_on: disposed.map(Into::into),
+            ..holding("2", acquired, "GB", "25")
+        };
+        let run = |sold: &str| {
+            let register = [part("2024-01-10", Some(sold)), part("2025-04-01", None)];
+            let gain = Income {
+                participation: register[0].id,
+                kind: "disposal".into(),
+                date: sold.into(),
+                amount: d("1000"),
+                ..Default::default()
+            };
+            let year = v::parse_date(sold).unwrap().year();
+            let (start, end) =
+                (Date::from_ordinal_date(year, 1).unwrap(), v::parse_date(&format!("{year}-12-31")).unwrap());
+            let ids = [register[0].id, register[1].id];
+            (lines(&register, &[gain], start, end)[0].reason.clone(), clawbacks(&register, &[]) == ids)
+        };
+        assert_eq!(run("2025-09-15"), ("held_under_12_months".into(), true));
+        assert_eq!(run("2026-03-31"), ("held_under_12_months".into(), true));
+        assert_eq!(run("2026-04-01"), ("art_23".into(), false));
+        // The rest still reaches 5% on its own: the interest did not fall below it.
+        let small = part("2025-12-01", Some("2026-02-01"));
+        let large = Participation { percent: d("10"), ..part("2024-01-10", None) };
+        assert!(clawbacks(&[small.clone(), large.clone()], &[]).is_empty());
+        // The other holding is another Tax Group member's.
+        assert!(clawbacks(std::slice::from_ref(&small), &[&large]).is_empty());
+        let (one, other) = (part("2024-01-10", Some("2025-09-15")), part("2025-04-01", None));
+        assert_eq!(clawbacks(std::slice::from_ref(&other), &[&one]), [other.id]);
+    }
+
+    /// 100,000 deducted while the holding did not qualify: a dividend of 150,000 is exempt for 50,000 only, once.
+    #[test]
+    fn a_deducted_impairment_is_taken_back_out_of_exempt_income() {
+        let p = holding("10", "2022-01-01", "GB", "25");
+        let inc = |kind: &str, date: &str, amount: &str| Income {
+            participation: p.id,
+            kind: kind.into(),
+            date: date.into(),
+            amount: d(amount),
+            ..Default::default()
+        };
+        let year = |y: i32, assets: bool, rows: &[Income]| {
+            let register = [Participation { asset_test: assets, related_party: Some(false), ..p.clone() }];
+            let day = |m: u8, d: u8| Date::from_calendar_date(y, m.try_into().unwrap(), d).unwrap();
+            lines(&register, rows, day(1, 1), day(12, 31))
+        };
+        let mut left = Deducted::new();
+        // The asset test fails for a period of 2024 (MD 116/2023), and is not asked of an unrelated holding from 2025.
+        let mut y24 = year(2024, false, &[inc("impairment", "2024-12-31", "-100000")]);
+        recapture(&mut y24, &mut left, false);
+        assert_eq!((y24[0].reason.as_str(), left[&p.id]), ("asset_test", d("100000")));
+        // In the order of time, whatever the order of the rows.
+        let rows = [inc("dividend", "2025-06-30", "150000"), inc("dividend", "2025-03-31", "30000")];
+        let mut y25 = year(2025, false, &rows);
+        let filed = y25.clone();
+        let before = left.clone();
+        assert!(!recapture(&mut y25, &mut left, false));
+        assert_eq!(
+            y25.iter().map(|l| (l.recaptured, l.exempt, l.reason.as_str())).collect::<Vec<_>>(),
+            [(Some(d("70000.00")), true, "art_23"), (Some(d("30000.00")), false, "impairment_deducted")]
+        );
+        assert_eq!((exempt(&y25), left[&p.id]), (d("80000.00"), d("0")));
+        // Filed so, it passes the same on; filed with all of it exempt, it says so.
+        let mut again = before.clone();
+        assert!(!recapture(&mut y25, &mut again, true));
+        assert_eq!(again[&p.id], d("0"));
+        let (mut filed, mut again) = (filed, before);
+        assert!(recapture(&mut filed, &mut again, true));
+        assert_eq!((exempt(&filed), again[&p.id]), (d("180000.00"), d("0")));
     }
 }

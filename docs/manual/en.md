@@ -2868,7 +2868,9 @@ What the computation includes:
   same entity. This lets the Tax Group combine ownership and cost without matching names.
   For periods starting from 2025, the AED 4 million cost test also covers profit
   and liquidation rights. Confirm unrelated companies to skip the asset test. Date each dividend or gain
-  within both the holding and the return. Registered UAE dividends go to line 8. Enter them only once. On a foreign dividend enter any amount deductible by its issuer. Enter the costs as **Costs of earning exempt income**.
+  within both the holding and the return. Record an impairment too, also in a year the holding does not qualify: once it
+  does, its income stays taxed up to what was deducted before. Two holdings in one company that reach 5% or AED 4 million only
+  together need twelve months together. Registered UAE dividends go to line 8. Enter them only once. On a foreign dividend enter any amount deductible by its issuer. Enter the costs as **Costs of earning exempt income**.
 - **Fair-value investment buildings**. Check MD 173/2025 before your first applicable return from 2025,
   or the first return after Small Business Relief. A missed election is lost. Elect on EmaraTax and calculate
   depreciation separately. Enter the qualifying amount in **Less: other deductions**.
@@ -2922,7 +2924,16 @@ What the computation includes:
   taken back and a change of the group's setup are made only on the group as your screen shows it: changed meanwhile
   (in another tab, or the books moved the year's figures), the group and the year are shown again to check first. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
-  pre-grouping losses in the group's setup.
+  pre-grouping losses in the group's setup. If the group's first return with it is already filed, the page then asks for a
+  disclosure of that return: a row of 0 is enough when nothing else changes.
+
+  **When a company leaves the group.** Goods still in stock and fixed assets that members sold each other carry a profit
+  the group has not paid tax on. If the seller or the buyer leaves within two years of the transfer, that profit counts
+  in the group's year that starts with the leaving, or in its last year when the group ends. The group page
+  lists each transfer with its invoice, day and amount. If the company is still at least 75% in the same hands as the
+  group, tick it under the list and the gains on fixed assets stay out (goods in stock have no such relief). Receive goods
+  bought from a member into stock, with their purchase, before you mark the year filed: only then does the app know what
+  is still held. Mark the last year with the company filed before you hand it over: the group's return keeps the amounts.
 
   **Kept by the companies.** The parent company keeps the Tax Group and its filed years, in its backups; every other
   member keeps only its own part of them (its dates and its own lines), so its admins never see the other companies'

@@ -2073,7 +2073,8 @@ Corporate Tax: `ct_error_revenue_required`, `ct_prior_turnover_missing`, `ct_ope
 `ct_tp_evidence_missing`, `ct_first_deadline_review`, `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), `ct_filed_return_relief_lost`
 (approved or filed earlier periods with Small Business Relief that the corrected revenue of a period before them ends),
-`ct_error_no_tax_effect` (periods whose errors here leave their tax as it was: only the losses they use up are added),
+`ct_filed_return_impairment` (approved or filed earlier periods that exempted income of a participation taxed up to an
+impairment deducted before), `ct_error_no_tax_effect` (periods whose errors here leave their tax as it was: only the losses they use up are added),
 `ct_error_loss_unused` (periods that lose the relief to an error here and are a Tax Loss without it, not carried
 forward; the amount is `prior_period_errors.periods[].loss_unused`), `ct_loan_interest_trued_up` (a
 loan's final settlement in the period booked principal against interest that instalments of the earlier periods in

@@ -226,7 +226,7 @@ pub struct Txn {
 
 /// Type of a sale line or an expense when the user has not set one: goods for goods lines and
 /// purchases booked as cost of sales, assets for capitalised purchases, services otherwise.
-fn default_sale_type(item_type: &str) -> &'static str {
+pub(crate) fn default_sale_type(item_type: &str) -> &'static str {
     if item_type == "G" { "goods" } else { "services" }
 }
 
@@ -740,6 +740,8 @@ pub struct Gaps {
     pub limited: HashSet<Uuid>,
     /// Sale → the share its income is below (`up`) or above (`down`) market value.
     pub income: HashMap<Uuid, Gap>,
+    /// Sale of several types → the share of each type's own income that brings it to market value (`Gap::revenue`).
+    pub types: HashMap<Uuid, HashMap<String, Decimal>>,
     /// Amounts no document carries (manual lines, a row that nets to nothing): in their own period.
     pub at_once: Gap,
     /// The part of the user's own figure for payments to Connected Persons above Market Value that is about purchases, and
@@ -758,6 +760,7 @@ impl Gaps {
         self.cost.extend(&earlier.cost);
         self.limited.extend(&earlier.limited);
         self.income.extend(&earlier.income);
+        self.types.extend(earlier.types.iter().map(|(id, by)| (*id, by.clone())));
     }
 
     /// The same documents once a return has taxed their whole difference: nothing is left to add.
@@ -826,6 +829,9 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
         match t.id {
             None => out.at_once.add(&share, t.amount),
             Some(id) => {
+                if t.income {
+                    out.types.entry(id).or_default().insert(t.kind.clone(), share.revenue);
+                }
                 if !t.income && s.parties.iter().any(|p| p.id == t.party && !p.related_party) {
                     out.limited.insert(id);
                 }
@@ -844,6 +850,7 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
         share.add(&gap, Decimal::ONE / booked);
         if income { &mut out.income } else { &mut out.cost }.insert(id, share);
     }
+    out.types.retain(|id, by| by.len() > 1 && out.income.contains_key(id));
     // The cash basis deducts an advance before its bill: the part a bill took up has that bill's share.
     for t in txns.iter().filter(|t| !t.billed.is_empty()) {
         let Some(id) = t.id else { continue };
