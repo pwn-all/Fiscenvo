@@ -1693,11 +1693,9 @@ received e-invoices and to purchases imported from a CSV file (**Settings → Im
 For imported goods, map the supplier's net and the import VAT base separately. Include the
 customs treatment, permit, supply date and VAT. Where the VAT treatment is given and VAT is left empty, Fiscenvo works it
 out as the purchase form does: enter zero explicitly if none is due. For purchases in another currency map the **Exchange
-rate**; where the file has none, the Central Bank's rate of the day is taken and **Check** lists the rate used for each
-line. Numbers, dates and TRNs may be written in Arabic, Persian or other digits; a cell that is filled but gives no number
-is reported with its line.
-**Check**
-lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
+rate**; where the file has none, the Central Bank's rate of the day is taken and **Check rows** lists the rate used for
+each line. Numbers, dates and TRNs may be written in Arabic, Persian or other digits; a cell that is filled but gives no number
+is reported with its line. **Check rows** lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported. Bills, credit notes and debit
 notes have separate numbering. In a CSV map **Document type or credit flag** to the kind or a
 yes/no credit column. Enter amounts as positive values. Lines for the same document must agree
@@ -3039,8 +3037,8 @@ The profit and loss follows IFRS for SMEs, with finance costs on their own line.
 investments, profit before financing and income taxes, then finance costs. Where an account appears (current or not,
 cash, finance costs, interest income, salaries and the other lines of the Corporate Tax return) is its classification
 under **Accounting → Accounts**, column **In the statements**: the app sets it from the account's code; check the
-accounts you added yourself. Bank borrowings appear twice on the balance sheet when a loan runs for more than a year: what
-its schedule under **Bank → Bank facilities** repays within twelve months is current, the rest non-current. For a loan booked by
+accounts you added yourself. Bank borrowings are split in two lines of the balance sheet when a loan runs for more than a
+year: what its schedule under **Bank → Bank facilities** repays within twelve months is current, the rest non-current. For a loan booked by
 journals only, choose the classification of its account.
 
 For years beginning on or after 1 January 2027 the SME label means the third edition of IFRS for SMEs.
