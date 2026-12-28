@@ -847,7 +847,7 @@ export type BillPayment = {
 	id: string;
 	date: string;
 	amount: string;
-	method: 'bank_transfer' | 'cheque' | 'cash' | 'card' | 'set_off' | 'credit_note' | 'advance' | 'applied';
+	method: 'bank_transfer' | 'cheque' | 'cash' | 'card' | 'set_off' | 'credit_note' | 'advance' | 'applied' | 'marketplace';
 	reference?: string | null;
 	account?: string | null;
 	applied_with?: string | null;

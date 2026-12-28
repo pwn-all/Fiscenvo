@@ -900,3 +900,165 @@ async fn an_interrupted_import_finishes_by_itself() {
     assert_eq!(books(&mut ceo).await, whole);
     assert_eq!(ceo.ok("POST", &visit, None).await["marketplaces"]["resumed"], 0);
 }
+
+/// A VAT-registered Dubai seller with the tax calendar `calendar`.
+async fn seller(tag: &str, calendar: Value) -> Option<(Browser, String, sqlx::PgPool)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Hessa", &format!("{tag}-{run}@market.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Home Goods LLC", "legal_form": "llc", "legal_id_type": "TL",
+        "legal_id": "1", "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    Some((ceo, base, db))
+}
+
+/// The FTA changed the periods from 16 October, the first ending on the 31st: orders of AED 1,050 delivered on the 10th
+/// and the 20th are two returns' supplies, 50 of VAT in each, though they share a calendar month. The first return filed,
+/// nothing of the report is booked, and what belongs to the open one is.
+#[tokio::test]
+async fn a_summary_never_crosses_from_one_return_into_the_next() {
+    let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                           "vat_changes": [{ "start": "2026-10-16", "months": 1, "end": "2026-10-31" }] });
+    let sale = |day: &str, order: &str, amount: &str| json!({ "date": format!("2026-10-{day}"), "order": order, "kind": "sale", "amount": amount });
+    // S-3 is sold in one return and given back in the next: a sale and a refund, not nothing.
+    let rows = json!([
+        sale("10", "S-1", "1050"),
+        sale("20", "S-2", "1050"),
+        sale("12", "S-3", "105"),
+        sale("21", "S-3", "-105")
+    ]);
+    let report = |rows: &Value| json!({ "marketplace": "noon", "reference": "OCT", "payouts": [], "rows": rows });
+    let output = |ret: &Value| {
+        let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap();
+        (num(&row["amount"]), num(&row["vat"]))
+    };
+    let Some((mut ceo, base, _)) = seller("periods", calendar.clone()).await else { return };
+    let mk = format!("{base}/marketplaces");
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(report(&rows))).await;
+    let booked = |kind: &str| -> Vec<(String, Decimal)> {
+        docs(&done["settlement"], kind).iter().map(|x| (x["date"].as_str().unwrap().into(), num(&x["total"]))).collect()
+    };
+    assert_eq!(booked("invoice"), [("2026-10-12".into(), d("1155")), ("2026-10-21".into(), d("1050"))], "{done}");
+    assert_eq!(booked("credit_note"), [("2026-10-21".into(), d("105"))]);
+    // 1,000 and 100; then 1,000 less the 100 given back.
+    for (start, net, vat) in [("2026-10-01", "1100", "55"), ("2026-10-16", "900", "45")] {
+        let ret = ceo.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+        assert_eq!(output(&ret), (d(net), d(vat)), "{start}");
+    }
+
+    let Some((mut ceo, base, _)) = seller("periods-filed", calendar).await else { return };
+    let mk = format!("{base}/marketplaces");
+    let first = format!("{base}/filings/vat/2026-10-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{first}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{first}/approve"), None).await;
+    ceo.ok("POST", &format!("{first}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2026-11-02" })))
+        .await;
+    let two = json!([rows[0], rows[1]]);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(report(&two))).await;
+    assert!(plan["warnings"].as_array().unwrap().contains(&json!("period_locked:2026-10-10")), "{plan}");
+    let (status, err) = ceo.call("POST", &format!("{mk}/import"), Some(report(&two))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    ceo.ok("POST", &format!("{mk}/import"), Some(report(&json!([rows[1]])))).await;
+    let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-16"), None).await;
+    assert_eq!(output(&ret), (d("1000"), d("50")));
+}
+
+/// One supplier document is one purchase, whichever way it comes first: a settlement pays the marketplace's invoice that
+/// is recorded already (in parts, when it covers several), one that arrives after the settlement is the settlement's, and
+/// both at once record it once.
+#[tokio::test]
+async fn a_marketplace_fee_invoice_is_one_purchase() {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let xml = include_str!("fixtures/supplier-invoice.xml").replace("100123456700003", "100222333444003");
+    let fees = |reference: &str, number: &str, net: &str, vat: &str| {
+        json!({ "marketplace": "other", "supplier_name": "Gulf Paper Trading LLC", "supplier_trn": "100222333444003",
+                "reference": reference, "fee_invoice": number, "payouts": [],
+                "rows": [{ "date": "2026-12-20", "kind": "fee", "amount": net }, { "date": "2026-12-20", "kind": "fee_vat", "amount": vat }] })
+    };
+    // What the books hold in the end: 1160, payables, input VAT, and how many purchases.
+    let books = async |b: &mut Browser, base: &str| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2031-12-31"), None).await;
+        let bought = b.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().len();
+        (balance(&tb, "1160"), balance(&tb, "2000"), balance(&tb, "1300"), bought)
+    };
+    let once = (d("-1050"), Decimal::ZERO, d("50"), 1);
+
+    // Received first: 1,000 and 50 of VAT, paid by two settlements that kept 630 and 420; a third finds nothing open.
+    let Some((mut ceo, base, _)) = seller("fee-inbox", calendar.clone()).await else { return };
+    let import = format!("{base}/marketplaces/import");
+    let up = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let bill = ceo.ok("POST", &format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    let bill = bill["expense"]["id"].clone();
+    let week = fees("W-1", "GP-2026-0412", "-600", "-30");
+    let plan = ceo.ok("POST", &format!("{base}/marketplaces/preview"), Some(week.clone())).await;
+    assert_eq!((&plan["fee_document"]["id"], &plan["fee_document"]["pays"]), (&bill, &json!(true)), "{plan}");
+    let done = ceo.ok("POST", &import, Some(week)).await;
+    let step = docs(&done["settlement"], "expense")[0];
+    assert_eq!((&step["id"], &step["recorded"]), (&bill, &json!(true)), "{done}");
+    ceo.ok("POST", &import, Some(fees("W-2", "gp-2026-0412", "-400", "-20"))).await;
+    assert_eq!(books(&mut ceo, &base).await, once);
+    let paid = ceo.ok("GET", &format!("{base}/expenses/{}", bill.as_str().unwrap()), None).await;
+    let methods: Vec<_> = paid["payments"].as_array().unwrap().iter().map(|p| p["method"].clone()).collect();
+    assert_eq!((methods, num(&paid["open_balance"])), (vec![json!("marketplace"); 2], Decimal::ZERO));
+    let more = fees("W-3", "GP-2026-0412", "-100", "-5");
+    let (status, err) = ceo.call("POST", &import, Some(more.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{err}");
+    assert_eq!(books(&mut ceo, &base).await, once, "nothing booked");
+    // Another document with a number the marketplace used again: the person says so.
+    let mut other = more;
+    other["allow_duplicate"] = json!(true);
+    ceo.ok("POST", &import, Some(other)).await;
+    assert_eq!(books(&mut ceo, &base).await, (d("-1155"), Decimal::ZERO, d("55"), 2));
+
+    // The settlement first: neither the e-invoice nor a typed bill records it again.
+    let Some((mut ceo, base, _)) = seller("fee-first", calendar.clone()).await else { return };
+    ceo.ok("POST", &format!("{base}/marketplaces/import"), Some(fees("W-1", "GP-2026-0412", "-1000", "-50"))).await;
+    let up = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let convert = format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let typed = json!({ "date": "2026-12-10", "supplier_name": "Gulf Paper Trading LLC", "supplier_trn": "100222333444003",
+        "document_number": "GP-2026-0412", "description": "Fees", "category": "other", "currency": "AED",
+        "net_amount": "1000", "vat_amount": "50", "treatment": "standard", "pay_later": true });
+    for (path, body) in [(convert, json!({})), (format!("{base}/expenses"), typed)] {
+        let (status, err) = ceo.call("POST", &path, Some(body)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{path}: {err}");
+    }
+    assert_eq!(books(&mut ceo, &base).await, once);
+
+    // Both at once: whichever takes the lock of numbered purchases first.
+    let Some((mut ceo, base, db)) = seller("fee-race", calendar).await else { return };
+    let up = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let convert = format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", base.rsplit('/').next().unwrap()))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut inbox, mut market, import) = (ceo.clone(), ceo.clone(), format!("{base}/marketplaces/import"));
+    let received = tokio::spawn(async move { inbox.call("POST", &convert, Some(json!({}))).await });
+    let settlement = fees("W-1", "GP-2026-0412", "-1000", "-50");
+    let settled = tokio::spawn(async move { market.call("POST", &import, Some(settlement)).await });
+    common::wait_behind(&db, holder, 2).await;
+    hold.commit().await.unwrap();
+    let ((received, err), (settled, report)) = (received.await.unwrap(), settled.await.unwrap());
+    assert_eq!(settled, StatusCode::OK, "{report}");
+    if docs(&report["settlement"], "expense")[0]["recorded"] == true {
+        assert!(received.is_success(), "{err}");
+    } else {
+        assert_eq!((received, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{err}");
+    }
+    assert_eq!(books(&mut ceo, &base).await, once);
+}

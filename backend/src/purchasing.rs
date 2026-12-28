@@ -2074,10 +2074,11 @@ pub fn needs_approval(s: &Rule, role: Role, total_aed: Decimal) -> bool {
 
 /// Whether an expense entered (or changed) by this member now waits for approval.
 pub async fn approval_needed(st: &AppState, ctx: &CompanyCtx, data: &ExpenseData) -> AppResult<bool> {
-    if ctx.role == Role::Owner {
+    let (_, role) = ctx.maker();
+    if role == Role::Owner {
         return Ok(false);
     }
-    Ok(needs_approval(&settings(st, ctx).await?.expenses, ctx.role, data.totals().total_aed))
+    Ok(needs_approval(&settings(st, ctx).await?.expenses, role, data.totals().total_aed))
 }
 
 /// Admins and the owner decide; nobody but the owner decides on their own expense.
@@ -2101,22 +2102,21 @@ fn approvals_link(st: &AppState, ctx: &CompanyCtx) -> String {
 
 /// Emails the approvers about a new pending expense (in the background).
 pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
-    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
-        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
+        "SELECT u.email, s.name FROM memberships m JOIN users u ON u.id = m.user_id JOIN users s ON s.id = $2 \
          WHERE m.company_id = $1 \
          AND (m.valid_until IS NULL OR m.valid_until > now()) \
          AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
     )
     .bind(ctx.id)
-    .bind(ctx.auth.user_id)
+    .bind(ctx.maker().0)
     .fetch_all(&st.db)
     .await;
-    let Ok(to) = rows else { return };
-    if to.is_empty() {
-        return;
-    }
+    let Ok(rows) = rows else { return };
+    let (to, names): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let Some(who) = names.first() else { return };
     let total = grouped(e.data.totals().total_aed);
-    let (who, supplier, link) = (&ctx.auth.name, &e.data.supplier_name, approvals_link(st, ctx));
+    let (supplier, link) = (&e.data.supplier_name, approvals_link(st, ctx));
     let subject = format!("Expense to approve: {supplier}, AED {total} / مصروف بانتظار الموافقة");
     let body = format!(
         "{who} submitted an expense for approval: {supplier}, AED {total} ({date}).\n\

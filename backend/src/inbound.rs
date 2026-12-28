@@ -164,8 +164,8 @@ pub struct Parsed {
     pub parser: u16,
 }
 
-/// Raised whenever `parse_ubl` reads more: a ready document read before is read again once (`InboundDoc::refresh`).
-const PARSER: u16 = 2;
+/// Raised whenever `parse_ubl` reads or checks more: a ready document read before is read again once (`InboundDoc::refresh`).
+const PARSER: u16 = 3;
 
 impl Parsed {
     /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
@@ -423,7 +423,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     let known: &[&str] = if kind == "invoice" { &["380", "389", "480"] } else { &["381", "261", "81"] };
     flag(pint_ae && !type_code.as_deref().is_some_and(|t| known.contains(&t)), "type_unknown");
     flag(!pint_ae, "not_pint_ae");
-    Ok(Parsed {
+    let mut p = Parsed {
         parser: PARSER,
         kind: kind.into(),
         type_code,
@@ -465,14 +465,84 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         rounding,
         payable,
         checks,
-    })
+    };
+    if !tax_base_gaps(&p).is_empty() {
+        p.checks.push("tax_base".into());
+    }
+    Ok(p)
+}
+
+/// A VAT category (at one rate) whose taxable amount in the document's VAT breakdown is not what its lines and
+/// document-level charges and allowances come to.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct TaxBaseGap {
+    pub category: String,
+    pub percent: Option<Decimal>,
+    /// In the VAT breakdown (IBT-116).
+    pub stated: Decimal,
+    /// Of the lines, plus the charges, less the allowances.
+    pub lines: Decimal,
+}
+
+/// Reconciles the VAT breakdown with the lines, category by category: swapped bases can add up in every total, yet the VAT
+/// would be booked on the wrong lines. The rate counts where every amount of the category states one: reverse charge and
+/// the margin scheme state a rate that is not charged. Without a category somewhere, only the whole can be compared.
+pub fn tax_base_gaps(p: &Parsed) -> Vec<TaxBaseGap> {
+    if p.taxes.is_empty() {
+        return Vec::new();
+    }
+    let lines = p.lines.iter().map(|l| (l.tax_category.as_deref(), l.tax_percent, l.net));
+    let adjustments = p
+        .allowance_charges
+        .iter()
+        .map(|a| (a.tax_category.as_deref(), a.tax_percent, if a.charge { a.amount } else { -a.amount }));
+    let priced: Vec<_> = lines.chain(adjustments).collect();
+    let stated: Vec<_> =
+        p.taxes.iter().map(|t| (Some(t.category.as_str()).filter(|c| !c.is_empty()), t.percent, t.taxable)).collect();
+    let all = || priced.iter().chain(&stated);
+    let named = all().all(|x| x.0.is_some());
+    let key = |x: &(Option<&str>, Option<Decimal>, Decimal)| {
+        let category = x.0.filter(|_| named).unwrap_or_default();
+        let rated = named && !matches!(category, "AE" | "N") && all().all(|y| y.0 != x.0 || y.1.is_some());
+        (category.to_string(), x.1.filter(|_| rated).map(|r| r.normalize()))
+    };
+    let mut sums: std::collections::BTreeMap<_, (Decimal, Decimal)> = std::collections::BTreeMap::new();
+    for x in &stated {
+        sums.entry(key(x)).or_default().0 += x.2;
+    }
+    for x in &priced {
+        sums.entry(key(x)).or_default().1 += x.2;
+    }
+    sums.into_iter()
+        .filter(|(_, (stated, lines))| (stated - lines).abs() > Decimal::new(1, 2))
+        .map(|((category, percent), (stated, lines))| TaxBaseGap { category, percent, stated, lines })
+        .collect()
+}
+
+/// Why `blocked` checks stop a conversion, with both figures of each taxable amount that does not add up.
+fn blocking_error(p: &Parsed, blocked: &[String]) -> AppError {
+    let gaps: String = tax_base_gaps(p)
+        .iter()
+        .map(|g| {
+            let rate = g.percent.map(|r| format!(" at {r}%")).unwrap_or_default();
+            format!(
+                "The VAT breakdown states a taxable amount of {} in category {}{rate}, the lines and charges come to {}. ",
+                g.stated, g.category, g.lines
+            )
+        })
+        .collect();
+    AppError::conflict(
+        "blocking_checks",
+        format!("{gaps}Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
+    )
 }
 
 /// The checks that stop a conversion until a person confirms it with a reason (docs/INBOUND.md "Checks"): amounts
 /// that do not add up, a buyer that is not this company, a PINT AE document of a type it does not have. The others
 /// (`supplier_trn_*`, `exchange_rate_missing`, `not_pint_ae`) are for review.
-pub const BLOCKING: [&str; 9] = [
+pub const BLOCKING: [&str; 10] = [
     "lines_total",
+    "tax_base",
     "tax_exclusive",
     "tax_subtotals",
     "tax_rate",
@@ -1181,6 +1251,7 @@ impl Stored {
     fn preview(&self, dup: Option<Duplicate>, us: &Us, choices: ConvertIn) -> Value {
         let mut o = self.summary(dup, us);
         o["parsed"] = json!(self.doc.parsed);
+        o["tax_base_gaps"] = json!(self.doc.parsed.as_ref().map(tax_base_gaps));
         // A document a customer raised for us is booked as our sale: no purchase to preview.
         if let Some(p) = self.doc.parsed.as_ref().filter(|p| !raised_by_buyer(p, us)) {
             o["suggestion"] = json!({ "treatment": suggest_treatment(p), "category": suggest_category(p) });
@@ -1671,10 +1742,7 @@ async fn convert(
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     if !blocked.is_empty() && confirm.is_none() {
-        return Err(AppError::conflict(
-            "blocking_checks",
-            format!("Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
-        ));
+        return Err(blocking_error(p, &blocked));
     }
     if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
@@ -2006,10 +2074,7 @@ async fn convert_sale(
     e_reason(&opts.confirm)?;
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     if !blocked.is_empty() && confirm.is_none() {
-        return Err(AppError::conflict(
-            "blocking_checks",
-            format!("Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
-        ));
+        return Err(blocking_error(p, &blocked));
     }
     // Earlier stored numbers may have been shortened or suffixed with the group's TRN.
     // The full issuer number on a booked document still identifies that sale.
@@ -2641,6 +2706,41 @@ mod tests {
         // A treatment chosen for the whole document applies to every line.
         let all = expense_from(&p, Some("standard".into()), Some("rent".into()), None, None);
         assert!(all.parts().iter().all(|l| l.treatment == "standard" && l.category == "rent"));
+    }
+
+    /// Every total adds up (1,000 net, 45 of VAT, 1,045 to pay), but the breakdown taxes 900 where the lines tax 100.
+    #[test]
+    fn swapped_taxable_amounts_block_a_conversion() {
+        let swapped = invoice_of(&[("900.00", "S", "5"), ("100.00", "E", "0")], "")
+            .replace(">900.00</cbc:LineExtensionAmount>", ">line</cbc:LineExtensionAmount>")
+            .replace(">100.00</cbc:LineExtensionAmount>", ">900.00</cbc:LineExtensionAmount>")
+            .replace(">line</cbc:LineExtensionAmount>", ">100.00</cbc:LineExtensionAmount>");
+        let p = parse_ubl(&swapped).unwrap();
+        assert_eq!((p.tax, p.payable), (dec("45.00"), dec("1045.00")));
+        assert_eq!(p.checks, ["tax_base"]);
+        assert_eq!(blocking(&p.checks), ["tax_base"]);
+        let gaps: Vec<_> = tax_base_gaps(&p).into_iter().map(|g| (g.category, g.percent, g.stated, g.lines)).collect();
+        assert_eq!(
+            gaps,
+            [
+                ("E".to_string(), Some(dec("0")), dec("100.00"), dec("900.00")),
+                ("S".to_string(), Some(dec("5")), dec("900.00"), dec("100.00")),
+            ]
+        );
+        let AppError::Api { message, .. } = blocking_error(&p, &p.checks) else { panic!() };
+        assert!(message.contains("900.00 in category S at 5%, the lines and charges come to 100.00"), "{message}");
+        // A line without its category: only the whole is compared, and it adds up. Without a breakdown nothing is.
+        let mut unnamed = p.clone();
+        unnamed.lines[0].tax_category = None;
+        assert_eq!(tax_base_gaps(&unnamed), []);
+        unnamed.taxes.clear();
+        assert_eq!(tax_base_gaps(&unnamed), []);
+        // A rate stated on one side only does not part a category; reverse charge states none that is charged.
+        let mut same = parse_ubl(&invoice_of(&[("100.00", "S", "5"), ("200.00", "AE", "5")], "")).unwrap();
+        (same.lines[0].tax_percent, same.lines[1].tax_percent) = (None, Some(dec("0")));
+        assert_eq!(tax_base_gaps(&same), []);
+        same.lines[0].net = dec("100.02");
+        assert_eq!(tax_base_gaps(&same)[0].lines, dec("100.02"));
     }
 
     #[test]

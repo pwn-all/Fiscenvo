@@ -281,7 +281,7 @@ async fn inbound_e_invoices() {
     ceo.ok("GET", &format!("{third}/inbound"), None).await;
     let mut kept = Value::Null;
     common::edit_sealed(&db, &third, &recovery, "inbound_invoices", &doc, |d| kept = d["parsed"].clone()).await;
-    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(2), Some("S")), "{kept}");
+    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(3), Some("S")), "{kept}");
 }
 
 /// What the fake providers hold for the buyer: A-Cube's incoming documents (its id and the XML), Flick's incoming

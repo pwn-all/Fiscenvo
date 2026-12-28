@@ -119,11 +119,12 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Request> {
 
 /// Whether this member's document of `kind` for `amount_aed` waits for approval.
 pub async fn needed(st: &AppState, ctx: &CompanyCtx, kind: &str, amount_aed: Decimal) -> AppResult<bool> {
-    if ctx.role == Role::Owner {
+    let (_, role) = ctx.maker();
+    if role == Role::Owner {
         return Ok(false);
     }
     let s = purchasing::settings(st, ctx).await?;
-    Ok(s.rule(kind).is_some_and(|r| purchasing::needs_approval(r, ctx.role, amount_aed)))
+    Ok(s.rule(kind).is_some_and(|r| purchasing::needs_approval(r, role, amount_aed)))
 }
 
 fn changed_request() -> AppError {
@@ -183,7 +184,7 @@ pub async fn submit(
     record: Uuid,
     doc: &Submitted,
 ) -> AppResult<Uuid> {
-    submit_as(db, ctx, Some(ctx.auth.user_id), kind, record, doc).await
+    submit_as(db, ctx, Some(ctx.maker().0), kind, record, doc).await
 }
 
 /// `submit` for the member `by`, whose document another member's approval brings here.
@@ -581,7 +582,7 @@ fn link(st: &AppState, ctx: &CompanyCtx) -> String {
 
 /// Emails the owner and admins (not the submitter) about a new request, in the background.
 pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, kind: &str, label: &str, amount_aed: Decimal) {
-    notify_submitted_by(st, ctx, ctx.auth.user_id, kind, label, amount_aed).await
+    notify_submitted_by(st, ctx, ctx.maker().0, kind, label, amount_aed).await
 }
 
 /// The same for a document `by` entered, whoever's action submits it.

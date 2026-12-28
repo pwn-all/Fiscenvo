@@ -1431,6 +1431,85 @@ async fn stale_approval_settings_cannot_replace_the_other_rules() {
     );
 }
 
+/// What a schedule makes waits for approval as the document of the member who set it up would, whoever opens the company
+/// first: an accountant's 21,000 waits though the owner's visit made it, the owner's is booked though the accountant's
+/// did. A schedule that does not say who set it up counts as an accountant's.
+#[tokio::test]
+async fn a_schedule_waits_for_approval_as_its_maker_would() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("maker-{run}@falcon.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let key = made["recovery_key"].as_str().unwrap();
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let saved = ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let rules = json!({ "enabled": true, "invoices": { "enabled": true }, "updated_at": saved["updated_at"] });
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
+    let customer = ceo
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC",
+             "trn": "100999888777003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await["id"]
+        .clone();
+    let today = fiscenvo::invoices::today().to_string();
+    let rent = |supplier: &str| {
+        json!({ "frequency": "monthly", "start_date": today, "max_runs": 1, "book": true,
+                "bill": { "supplier_name": supplier, "description": "Rent", "category": "rent", "currency": "AED",
+                          "net_amount": "20000", "vat_amount": "1000", "treatment": "standard" } })
+    };
+    let sale = json!({ "frequency": "monthly", "start_date": today, "max_runs": 1, "auto_issue": true,
+        "template": { "kind": "invoice", "customer_id": customer, "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] } });
+    let (bills, sales, visit) =
+        (format!("{base}/recurring-bills"), format!("{base}/recurring"), format!("{base}/automation/run"));
+    let made_by = async |b: &mut Browser, path: &str, schedule: &Value| {
+        let id = b.ok("POST", path, Some(schedule.clone())).await["id"].as_str().unwrap().to_string();
+        format!("{path}/{id}")
+    };
+    let status = async |b: &mut Browser, schedule: &str| {
+        b.ok("GET", schedule, None).await["history"][0]["status"].as_str().unwrap().to_string()
+    };
+
+    // The owner opens the company first.
+    let (his, hers) =
+        (made_by(&mut omar, &bills, &rent("Omar Rent")).await, made_by(&mut ceo, &bills, &rent("Aisha Rent")).await);
+    let (his_sale, her_sale) = (made_by(&mut omar, &sales, &sale).await, made_by(&mut ceo, &sales, &sale).await);
+    ceo.ok("POST", &visit, None).await;
+    assert_eq!((status(&mut ceo, &his).await, status(&mut ceo, &hers).await), ("pending".into(), "booked".into()));
+    assert_eq!(
+        (status(&mut ceo, &his_sale).await, status(&mut ceo, &her_sale).await),
+        ("draft".into(), "issued".into())
+    );
+    let queue = ceo.ok("GET", &format!("{base}/expense-approvals"), None).await;
+    let waiting = find(&queue["pending"], "supplier_name", "Omar Rent").expect("waits");
+    assert_eq!(waiting["submitted_by_name"], "Omar", "{queue}");
+    // The accountant does. Changed by the owner, a schedule is the owner's; one that names nobody is an accountant's.
+    let taken_over = made_by(&mut omar, &bills, &rent("Taken over")).await;
+    let hers = made_by(&mut ceo, &bills, &rent("Aisha Rent 2")).await;
+    ceo.ok("PUT", &taken_over, Some(rent("Taken over"))).await;
+    omar.ok("POST", &visit, None).await;
+    assert_eq!(
+        (status(&mut ceo, &hers).await, status(&mut ceo, &taken_over).await),
+        ("booked".into(), "booked".into())
+    );
+    let old = made_by(&mut ceo, &bills, &rent("Old Rent")).await;
+    common::edit_sealed(&db, &base, key, "recurring", old.rsplit('/').next().unwrap(), |s| {
+        s.as_object_mut().unwrap().remove("maker").expect("kept");
+    })
+    .await;
+    ceo.ok("POST", &visit, None).await;
+    assert_eq!(status(&mut ceo, &old).await, "pending");
+}
+
 /// The first day of the month `back` months before this one (UAE time), and the last day of that month.
 fn month(back: i32) -> (time::Date, time::Date) {
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();

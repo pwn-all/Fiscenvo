@@ -106,7 +106,7 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     let windows = Box::pin(crate::filings::deferrals(&st, &ctx, None)).await?;
     // The statement is as of its end date, including its evidence and rolling total.
     for e in &mut all {
-        e.deferral = windows.get(&e.id).copied();
+        e.deferral = windows.get(&e.id).cloned();
         if let Some(payments) = &mut e.data.payments {
             payments.retain(|p| p.money_day().is_some_and(|d| d <= to));
         }

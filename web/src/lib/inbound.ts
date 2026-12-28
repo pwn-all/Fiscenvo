@@ -56,6 +56,8 @@ export type InboundDetail = InboundSummary & {
 	suggestion?: { treatment: string; category: string };
 	advances?: { id: string; date: string; description: string; balance: string }[];
 	totals_match?: boolean;
+	/** Taxable amounts of the VAT breakdown that its lines and charges do not come to (`tax_base`). */
+	tax_base_gaps?: { category: string; percent?: string | null; stated: string; lines: string }[] | null;
 	preview?: { description: string; category: string; treatment: string; net_amount: string; vat_amount: string }[];
 	/** The company's item each line is (by GTIN, else the seller's item id as SKU), when one is. */
 	line_items?: ({ id: string; name: string } | null)[];

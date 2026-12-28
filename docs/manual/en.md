@@ -1175,7 +1175,8 @@ When you save a schedule, or resume a paused one, that would make several docume
 first says how many, for which dates, and whether they are issued and emailed. Make them all, start with the next date,
 or cancel (on a paused schedule: resume or cancel; to leave past dates out, move its first date).
 Deleting a schedule keeps the invoices it created. When invoices need approval (5.4), an invoice a schedule
-issues on its own waits for it too. A schedule never repeats the customs details of one shipment: an import
+issues on its own waits for it too, as one issued by whoever last saved the schedule. Save an older schedule once to make it yours; until then it
+waits as an accountant's. A schedule never repeats the customs details of one shipment: an import
 invoice excluded from e-invoicing stays a draft until you enter its own clearance.
 
 The **Bills** and **Journals** tabs of the same page repeat supplier bills (5.5) and journal entries: a journal
@@ -1468,7 +1469,8 @@ Details: [POS.md](../POS.md#loyalty-points).
 ### 4.15 Marketplace settlements
 
 Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
-before booking. Select the original fee expense for a partial credit or when more than one matches. In orders
+before booking. If the fee invoice is recorded already, the settlement pays it instead of booking it again; the preview
+says so. Select the original fee expense for a partial credit or when more than one matches. In orders
 mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
 summary invoices of the same emirate, up to what is left on them; anything more stays in the clearing account and the
 preview warns you. After a retry, check the amount
@@ -1753,7 +1755,8 @@ put in a payment batch until an admin (not the one who recorded it) releases it 
 
 **Recurring bills.** **Purchases → Recurring bills** repeats rent, subscriptions and utilities: one bill a period,
 covering it, due on the supplier's terms. Each one waits as an **expected bill** (out of the books) until you open it
-under **Expenses** and **Record the supplier's invoice**, or until the supplier's e-invoice arrives and you convert it
+under **Expenses** and **Record the supplier's invoice** (an invoice of another day takes that day's exchange rate and
+due date, which you can change), or until the supplier's e-invoice arrives and you convert it
 in its place (5.6). Tick **Book each bill as it is made** for bills that need no invoice to wait for.
 
 **Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where

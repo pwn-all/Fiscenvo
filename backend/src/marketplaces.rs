@@ -4,11 +4,13 @@
 //! browser to rows of one kind each (customer money, fees, VAT on fees, other) plus the payouts, and
 //! booked once:
 //! - **summary mode** (the marketplace invoiced the customers on the seller's behalf, or the seller did
-//!   outside Fiscenvo): per calendar month one simplified tax invoice for the sales and one credit note for
-//!   the refunds, to a consumer customer, so the output VAT reaches the return in the month of supply;
+//!   outside Fiscenvo): per calendar month, and per VAT return within it, one simplified tax invoice for the
+//!   sales and one credit note for the refunds, to a consumer customer, so the output VAT reaches the return
+//!   of the supplies;
 //! - **orders mode** (each order is already an invoice here, e.g. from the Amazon.ae plugin): no sales are
 //!   booked; the order money pays those invoices, found by order number;
-//! - always one expense from the marketplace for its fees, input VAT recoverable only with its tax invoice.
+//! - always one expense from the marketplace for its fees, input VAT recoverable only with its tax invoice; a fee
+//!   invoice recorded already is paid instead.
 //!
 //! Everything is paid through 1160 Marketplace clearing; the payout empties it once its bank line is
 //! matched in reconciliation (`bank.rs`, kind `payout`). What the report holds back or does not explain
@@ -124,6 +126,13 @@ struct Step {
     order: Option<String>,
     /// Original summary invoice (once it exists; the newest of several), or original fee expense for a fee credit.
     original: Option<Uuid>,
+    /// Fees: the fee invoice (`Settlement::fee_invoice`) was recorded before: this settlement paid it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    recorded: bool,
+    /// A fee credit that lowers what is still deferred of its original fee (`fee_credits`). Credits booked without it took
+    /// their share by what the fee had recovered by then, and keep it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    undefers: bool,
     id: Option<Uuid>,
     number: Option<String>,
     done: bool,
@@ -146,6 +155,9 @@ struct Settlement {
     /// A fee credit's recoverable share, mirrored from the linked expense (`None`: 100 or 0 by `recoverable`).
     recoverable_percent: Option<Decimal>,
     fee_invoice: Option<String>,
+    /// The person confirmed that a purchase recorded under the fee invoice's number is another document.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_duplicate: bool,
     supplier_name: String,
     supplier_trn: Option<String>,
     payouts: Vec<Payout>,
@@ -174,6 +186,8 @@ struct ImportIn {
     orders_invoiced: bool,
     /// Book a report whose period overlaps an earlier one of the same marketplace.
     overlap_ok: bool,
+    /// The fee invoice's number is recorded already, on another document (`Settlement::allow_duplicate`).
+    allow_duplicate: bool,
     mapping: Option<Value>,
 }
 
@@ -199,16 +213,25 @@ fn default_supplier(marketplace: &str) -> Option<&'static str> {
 // Pure planning
 // ---------------------------------------------------------------------------
 
-type DestinationMonth = (String, Option<String>);
+/// The first day of a part of a month (`part_start`) and the destination.
+type DestinationPart = (Date, Option<String>);
 
-/// The report's sums. Customer money is netted per order, destination and month: an order whose money in the report is
+/// The first day of the part of its month `d` is in: a VAT return can start within a month (a calendar the FTA changed, a
+/// registration, a VAT group joined or left on a day the FTA set), and one document belongs to one return.
+fn part_start(cal: Option<&crate::filings::Settings>, membership: &crate::vat_group::Membership, d: Date) -> Date {
+    let group = membership.others.iter().flat_map(|(first, last)| [Some(*first), last.next_day()]);
+    let starts = group.flatten().chain(cal.map(|c| crate::filings::vat_period(c, d).start));
+    starts.filter(|s| *s <= d).fold(d.replace_day(1).expect("a first day"), |a, b| a.max(b))
+}
+
+/// The report's sums. Customer money is netted per order, destination and part of a month: an order whose money in the report is
 /// negative was refunded, so a promotion inside an order lowers its sale instead of becoming a refund.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Sums {
     start: Option<Date>,
     end: Option<Date>,
-    /// Per month (`YYYY-MM`): first and last day with customer money, sales and refunds (VAT included).
-    months: BTreeMap<DestinationMonth, (Date, Date, Decimal, Decimal)>,
+    /// Per part of a month: first and last day with customer money, sales and refunds (VAT included).
+    parts: BTreeMap<DestinationPart, (Date, Date, Decimal, Decimal)>,
     /// Per order (any month), for orders mode.
     by_order: BTreeMap<String, Decimal>,
     fees: Decimal,
@@ -246,9 +269,10 @@ pub(crate) fn validate_rows(rows: &[Row]) -> AppResult<Vec<Date>> {
         .collect()
 }
 
-pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
+/// `part`: the first day of the part of a month a day is in (`part_start`).
+pub(crate) fn sums(rows: &[Row], dates: &[Date], part: impl Fn(Date) -> Date) -> Sums {
     let mut s = Sums::default();
-    let mut nets: BTreeMap<(DestinationMonth, String), Decimal> = BTreeMap::new();
+    let mut nets: BTreeMap<(DestinationPart, String), Decimal> = BTreeMap::new();
     for (r, d) in rows.iter().zip(dates) {
         s.start = Some(s.start.map_or(*d, |x| x.min(*d)));
         s.end = Some(s.end.map_or(*d, |x| x.max(*d)));
@@ -257,20 +281,20 @@ pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
             "fee_vat" => s.fee_vat -= r.amount,
             "other" => s.other += r.amount,
             _ => {
-                let month = (format!("{:04}-{:02}", d.year(), u8::from(d.month())), r.emirate.clone());
+                let part = (part(*d), r.emirate.clone());
                 let order = r.order.clone().unwrap_or_default();
-                *nets.entry((month.clone(), order.clone())).or_default() += r.amount;
+                *nets.entry((part.clone(), order.clone())).or_default() += r.amount;
                 if !order.is_empty() {
                     *s.by_order.entry(order).or_default() += r.amount;
                 }
-                let m = s.months.entry(month).or_insert((*d, *d, Decimal::ZERO, Decimal::ZERO));
+                let m = s.parts.entry(part).or_insert((*d, *d, Decimal::ZERO, Decimal::ZERO));
                 m.0 = m.0.min(*d);
                 m.1 = m.1.max(*d);
             }
         }
     }
-    for ((month, _), net) in nets {
-        let m = s.months.get_mut(&month).expect("month seen");
+    for ((part, _), net) in nets {
+        let m = s.parts.get_mut(&part).expect("part seen");
         if net > Decimal::ZERO {
             m.2 += net;
         } else {
@@ -278,7 +302,7 @@ pub(crate) fn sums(rows: &[Row], dates: &[Date]) -> Sums {
         }
     }
     let r2 = |d: &mut Decimal| *d = round2(*d);
-    for m in s.months.values_mut() {
+    for m in s.parts.values_mut() {
         r2(&mut m.2);
         r2(&mut m.3);
     }
@@ -616,6 +640,8 @@ async fn save_step(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &Settlement) ->
 struct Built {
     data: Settlement,
     credited: FeeCredits,
+    /// The purchase recorded under the fee invoice's number already, and whether this settlement can pay it.
+    fee_document: Option<(expenses::StoredExpense, bool)>,
     fingerprint: Vec<u8>,
     duplicate: Option<StoredSettlement>,
     overlaps: Vec<StoredSettlement>,
@@ -663,7 +689,9 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let rows: Vec<Row> =
         req.rows.iter().map(|r| Row { order: clean(&r.order), kind: r.kind.trim().to_string(), ..r.clone() }).collect();
     let dates = validate_rows(&rows)?;
-    let sums = sums(&rows, &dates);
+    let cal = crate::filings::settings(&st.db, ctx.id).await?;
+    let membership = crate::vat_group::Membership::load(st, ctx).await?;
+    let sums = sums(&rows, &dates, |d| part_start(cal.as_ref(), &membership, d));
     let (settings, settings_saved) = load_settings(st, ctx).await?;
     let fingerprint = fingerprint(&settings.salt, &req.marketplace, reference.as_deref(), &rows);
     let mut previous = Vec::new();
@@ -731,8 +759,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let mut steps = Vec::new();
     let mut unbooked = Decimal::ZERO;
     let docs = invoices::load_all(st, ctx).await?;
-    let sales: Decimal = sums.months.values().map(|m| m.2).sum();
-    let refunds: Decimal = sums.months.values().map(|m| m.3).sum();
+    let sales: Decimal = sums.parts.values().map(|m| m.2).sum();
+    let refunds: Decimal = sums.parts.values().map(|m| m.3).sum();
     if orders_mode {
         // Keep ambiguous orders in clearing. A second invoice never wins by sort order.
         let orders = order_invoices(&req.marketplace, &docs);
@@ -771,7 +799,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         // newest first.
         let establishment = company.address.emirate.as_deref();
         let mut rooms: BTreeMap<&Option<String>, Vec<Room>> = BTreeMap::new();
-        for ((month, emirate), (from, to, gross_sales, gross_refunds)) in &sums.months {
+        for ((part, emirate), (from, to, gross_sales, gross_refunds)) in &sums.parts {
+            let month = part.to_string()[..7].to_string();
             let period = format!("{name} sales {from} – {to}");
             let rooms = rooms.entry(emirate).or_insert_with(|| match profile.customer_id {
                 Some(c) => summaries(&docs, c, emirate.as_deref(), &end, registered, establishment),
@@ -802,7 +831,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                 });
             }
             if *gross_refunds > Decimal::ZERO {
-                // A refund corrects the summaries this import makes (of its month or before) and the earlier ones of
+                // A refund corrects the summaries this import makes (of its part of the month or before) and the earlier ones of
                 // these customers, up to what is left on them; `run` works it out again on the issued documents.
                 let date = to.to_string();
                 let notes = refund_notes(rooms, &date, *gross_refunds, registered);
@@ -837,6 +866,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     let mut recoverable = fee_registered && fee_invoice.is_some() && supplier.trn.is_some();
     let mut percent = None;
     let mut credited = FeeCredits::default();
+    let mut fee_document = None;
     if !sums.fees.is_zero() || !sums.fee_vat.is_zero() {
         let credit = sums.fees < Decimal::ZERO || (sums.fees.is_zero() && sums.fee_vat < Decimal::ZERO);
         let sign = if credit { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
@@ -860,6 +890,17 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                 let p = fee_share(st, ctx, expense, &end, (net, vat), supplier, credited).await?;
                 (original, recoverable, percent) = (Some(id), p > Decimal::ZERO, Some(p));
             }
+        }
+        if duplicate.is_none() && fee_invoice.is_some() && !req.allow_duplicate {
+            let all = expenses::load_range_all(st, ctx, None, None).await?;
+            let used = fee_documents(&previous);
+            let end = sums.end.expect("rows");
+            fee_document = recorded_fee(&all, supplier, fee_invoice.clone(), credit, net + vat, end, &used)
+                .map(|(e, pays)| (e.clone(), pays));
+        }
+        if let Some((e, true)) = &fee_document {
+            // Its input tax is the recorded purchase's own.
+            (recoverable, percent) = (e.data.claims_input_tax(), credit.then_some(e.data.recoverable_percent));
         }
         if vat.is_zero() {
             warnings.push("no_fee_vat".into());
@@ -914,6 +955,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
         recoverable: recoverable && !sums.fee_vat.is_zero(),
         recoverable_percent: percent,
         fee_invoice,
+        allow_duplicate: req.allow_duplicate,
         supplier_name,
         supplier_trn,
         payouts,
@@ -925,7 +967,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
     };
     let overlapping =
         previous.into_iter().filter(|s| overlaps((&s.data.start, &s.data.end), (&data.start, &data.end))).collect();
-    Ok(Built { data, credited, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
+    Ok(Built { data, credited, fee_document, fingerprint, duplicate, overlaps: overlapping, warnings, settings })
 }
 
 #[derive(Clone, Copy)]
@@ -941,6 +983,70 @@ impl FeeSupplier<'_> {
             _ => self.name.eq_ignore_ascii_case(name),
         }
     }
+}
+
+/// The purchases earlier settlements booked or paid their fees with.
+fn fee_documents(settlements: &[StoredSettlement]) -> Vec<Uuid> {
+    let steps = settlements.iter().flat_map(|s| &s.data.steps);
+    steps.filter(|x| matches!(x.kind.as_str(), "expense" | "expense_credit")).filter_map(|x| x.id).collect()
+}
+
+/// The purchase that records the fee invoice (a credit note: `credit`) `number` of `supplier` already, whichever way it
+/// came (`expenses::same_document`), and whether a settlement that kept `total` for it on `day` can pay it: a bill in
+/// the books with as much open, or one entered as kept by the marketplace that no settlement (`used`) booked.
+fn recorded_fee<'a>(
+    all: &'a [expenses::StoredExpense],
+    supplier: FeeSupplier<'_>,
+    number: Option<String>,
+    credit: bool,
+    total: Decimal,
+    day: Date,
+    used: &[Uuid],
+) -> Option<(&'a expenses::StoredExpense, bool)> {
+    let fee = ExpenseData {
+        supplier_name: supplier.name.into(),
+        supplier_trn: supplier.trn.map(str::to_string),
+        document_number: number,
+        credit_note: credit,
+        ..Default::default()
+    };
+    let kept = |e: &expenses::StoredExpense| {
+        e.booked()
+            && e.data.payment_method.as_deref() == Some(METHOD)
+            && e.data.gross() == total
+            && !used.contains(&e.id)
+    };
+    let pays = |e: &expenses::StoredExpense| {
+        e.data.currency == "AED"
+            && (kept(e) || (expenses::ensure_payable_on(e, day).is_ok() && e.open_balance() >= total))
+    };
+    let mut recorded: Vec<_> = all
+        .iter()
+        .filter(|e| e.data.reversal.is_none() && expenses::same_purchase(&fee, &e.data))
+        .map(|e| (e, pays(e)))
+        .collect();
+    recorded.sort_by_key(|(_, pays)| !pays);
+    recorded.into_iter().next()
+}
+
+/// `409 duplicate`: the fee invoice is recorded, and what is open on it is not what the marketplace kept.
+fn fee_recorded(e: &expenses::StoredExpense) -> AppError {
+    AppError::conflict(
+        "duplicate",
+        format!(
+            "The fee invoice is already recorded on {} and cannot be paid from this settlement ({}): it is paid, \
+             waiting for approval, or less is open than the marketplace kept",
+            e.data.date, e.id
+        ),
+    )
+}
+
+/// The fee credits that lower what is still deferred of the fee they correct (`Step::undefers`): the fee and the credit,
+/// for `filings::deferrals`.
+pub(crate) async fn fee_credits(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid)>> {
+    let all = load_all(st, ctx).await?;
+    let steps = all.iter().flat_map(|s| &s.data.steps).filter(|x| x.undefers);
+    Ok(steps.filter_map(|x| Some((x.original?, x.id?))).collect())
 }
 
 /// Match only this marketplace's original charges. Earlier credits and interrupted imports reserve
@@ -962,7 +1068,9 @@ fn fee_origin(
     let mut available = HashMap::new();
     for x in steps().filter(|x| x.kind == "expense" && x.date.as_str() <= end) {
         if let Some(id) = x.id {
-            available.insert(id, (x.amount, x.vat));
+            // One fee invoice can be paid by several settlements.
+            let a = available.entry(id).or_insert((Decimal::ZERO, Decimal::ZERO));
+            *a = (a.0 + x.amount, a.1 + x.vat);
         }
     }
     for x in steps().filter(|x| x.kind == "expense_credit") {
@@ -1020,11 +1128,12 @@ impl FeeCredits {
 }
 
 /// VAT Decree-Law Art. 63(2). Compute the share of the linked tax, including the original period's
-/// residual allocation and any deferral still in force on receipt of the credit.
+/// residual allocation. A deferral until verified only moves the tax to a later return: the credit takes it back in full,
+/// and what is still held follows it (`Step::undefers`).
 async fn fee_share(
     st: &AppState,
     ctx: &CompanyCtx,
-    mut e: expenses::StoredExpense,
+    e: expenses::StoredExpense,
     end: &str,
     (net, vat): (Decimal, Decimal),
     supplier: FeeSupplier<'_>,
@@ -1044,7 +1153,6 @@ async fn fee_share(
     }
     let day = v::parse_date(end).ok_or_else(|| AppError::field("date", "invalid_date"))?;
     let windows = Box::pin(crate::filings::deferrals(st, ctx, None)).await?;
-    e.deferral = windows.get(&e.id).copied();
     let residual = if totals.residual_vat_aed.is_zero() {
         (Decimal::ZERO, Decimal::ZERO)
     } else {
@@ -1135,6 +1243,36 @@ fn document_input(s: &Settlement, step: &Step, customer: Uuid, net: Decimal, reg
         )),
         ..Default::default()
     }
+}
+
+/// Records what the marketplace kept for its own invoice as the payment of that bill, out of 1160.
+async fn pay_fee(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    bill: Uuid,
+    date: Date,
+    amount: Decimal,
+    reference: &str,
+) -> AppResult<()> {
+    let id = Uuid::now_v7();
+    expenses::lock_unbatched(&mut *tx, ctx, &[bill]).await?;
+    expenses::change_payments(st, &mut *tx, ctx, bill, false, |e, list| {
+        if expenses::ensure_payable_on(e, date).is_err() || amount > e.open_balance() {
+            return Err(fee_recorded(e));
+        }
+        list.push(expenses::BillPayment {
+            id,
+            date: date.to_string(),
+            amount,
+            method: METHOD.into(),
+            reference: Some(reference.into()),
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .await?;
+    ctx.audit_tx(tx, "expense.payment_recorded", json!({ "expense_id": bill, "payment_id": id })).await
 }
 
 async fn run(
@@ -1312,8 +1450,33 @@ async fn run(
                 let credit = step.kind == "expense_credit";
                 let what = if credit { "fee credits" } else { "fees" };
                 let reference = s.reference.as_deref().map(|r| format!(", settlement {r}")).unwrap_or_default();
+                let total = step.amount + step.vat;
+                let used = fee_documents(&load_all(st, ctx).await?);
                 let mut tx = ctx.begin(&st.db).await?;
                 crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+                s.steps[i].undefers = step.original.is_some();
+                // One supplier document is one purchase, under the lock every save of a numbered one takes.
+                if s.fee_invoice.is_some() && !s.allow_duplicate {
+                    let all = expenses::documents_locked(&mut tx, ctx).await?;
+                    let supplier = FeeSupplier { name: &s.supplier_name, trn: s.supplier_trn.as_deref() };
+                    if let Some((e, pays)) =
+                        recorded_fee(&all, supplier, s.fee_invoice.clone(), credit, total, date, &used)
+                    {
+                        if !pays {
+                            return Err(fee_recorded(e));
+                        }
+                        if e.is_bill() {
+                            pay_fee(st, ctx, &mut tx, e.id, date, total, &payment_reference(s, id)).await?;
+                        }
+                        (s.steps[i].id, s.steps[i].recorded) = (Some(e.id), true);
+                        s.recoverable = e.data.claims_input_tax();
+                        s.recoverable_percent = credit.then_some(e.data.recoverable_percent);
+                        s.steps[i].done = true;
+                        save(&mut tx, ctx, id, s, "importing").await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                }
                 let mut original_document = None;
                 if let Some(origin) = step.original {
                     let expense = expenses::load_locked(&mut tx, ctx, origin, false).await.map_err(fee_error)?;
@@ -1401,7 +1564,7 @@ fn settlement_json(s: &StoredSettlement, lines: &HashMap<Uuid, (Uuid, Date)>) ->
 
 fn step_json(x: &Step) -> Value {
     json!({ "kind": x.kind, "date": x.date, "month": x.month, "emirate": x.emirate, "amount": x.amount, "vat": x.vat, "total": x.total,
-            "id": x.id, "number": x.number, "done": x.done, "original": x.original })
+            "id": x.id, "number": x.number, "done": x.done, "original": x.original, "recorded": x.recorded })
 }
 
 fn plan_json(b: &Built) -> Value {
@@ -1416,6 +1579,8 @@ fn plan_json(b: &Built) -> Value {
         "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
         "payments": d.steps.iter().filter(|x| x.kind == "payment").map(|x| json!({ "order": x.order, "amount": x.amount, "invoice": x.number })).collect::<Vec<_>>(),
         "warnings": b.warnings,
+        "fee_document": b.fee_document.as_ref().map(|(e, pays)| json!({ "id": e.id, "date": e.data.date,
+            "number": e.data.document_number, "open": e.open_balance(), "pays": pays })),
         "duplicate": b.duplicate.as_ref().map(brief),
         "overlaps": b.overlaps.iter().map(brief).collect::<Vec<_>>(),
     })
@@ -1476,6 +1641,9 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
                 "This report's period overlaps a settlement already imported for this marketplace",
             ));
         }
+        if let Some((e, false)) = &b.fee_document {
+            return Err(fee_recorded(e));
+        }
         if let Some(w) = b.warnings.iter().find(|w| w.starts_with("period_locked:")) {
             let day = w.trim_start_matches("period_locked:");
             return Err(AppError::conflict("period_locked", format!("{day} is in a VAT period that is already filed")));
@@ -1515,6 +1683,7 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
         }
     }
     if resume {
+        data.allow_duplicate |= req.allow_duplicate;
         // A pre-link import that stopped before booking its credit still needs the original fee.
         for x in data
             .steps
@@ -1634,7 +1803,7 @@ mod tests {
 
     fn sums_of(rows: &[Row]) -> Sums {
         let dates = validate_rows(rows).unwrap();
-        sums(rows, &dates)
+        sums(rows, &dates, |d| part_start(None, &Default::default(), d))
     }
 
     #[test]
@@ -1657,18 +1826,37 @@ mod tests {
         let s = sums_of(&rows);
         assert_eq!(s.start.unwrap().to_string(), "2027-01-03");
         assert_eq!(s.end.unwrap().to_string(), "2027-02-01");
-        let jan = &s.months[&("2027-01".into(), None)];
+        let feb = &s.parts[&(time::macros::date!(2027 - 02 - 01), None)];
+        let jan = &s.parts[&(time::macros::date!(2027 - 01 - 01), None)];
         assert_eq!(
             (jan.0.to_string(), jan.1.to_string(), jan.2, jan.3),
             ("2027-01-03".into(), "2027-01-14".into(), d("95.00"), d("52.50"))
         );
-        assert_eq!(
-            (s.months[&("2027-02".into(), None)].2, s.months[&("2027-02".into(), None)].3),
-            (d("210.00"), d("0.00"))
-        );
+        assert_eq!((feb.2, feb.3), (d("210.00"), d("0.00")));
         assert_eq!((s.fees, s.fee_vat, s.other), (d("30.00"), d("1.50"), d("-40.00")));
         assert_eq!(s.by_order["A1"], d("95.00"));
         assert_eq!(s.by_order["C3"], d("0.00"));
+    }
+
+    /// Days a VAT group's representative reports are another return's, though the month and the company are the same.
+    #[test]
+    fn a_month_is_split_where_another_return_starts() {
+        use time::macros::date;
+        let group = crate::vat_group::Membership {
+            days: Vec::new(),
+            others: vec![(date!(2026 - 10 - 08), date!(2026 - 10 - 19)), (date!(2026 - 11 - 16), Date::MAX)],
+        };
+        let start = |d: Date| part_start(None, &group, d);
+        for (day, part) in [
+            (date!(2026 - 10 - 07), date!(2026 - 10 - 01)),
+            (date!(2026 - 10 - 08), date!(2026 - 10 - 08)),
+            (date!(2026 - 10 - 19), date!(2026 - 10 - 08)),
+            (date!(2026 - 10 - 20), date!(2026 - 10 - 20)),
+            (date!(2026 - 11 - 15), date!(2026 - 11 - 01)),
+            (date!(2026 - 12 - 31), date!(2026 - 12 - 01)),
+        ] {
+            assert_eq!(start(day), part, "{day}");
+        }
     }
 
     #[test]
