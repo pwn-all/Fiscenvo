@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, post, put, seen } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -71,14 +72,22 @@
 		}
 	}
 
-	async function act(name: string, run: () => Promise<PurchaseOrder>, done: string) {
+	/** The order as it is now, in place of the dialog someone else's change was refused in. */
+	const reload = async () => {
+		emailOpen = receiveOpen = backOpen = billOpen = false;
+		po = await get<PurchaseOrder>(base);
+	};
+
+	/** `run` acts on the version the page shows (or showed when it asked first). */
+	async function act(name: string, run: (updated_at?: string) => Promise<PurchaseOrder>, done: string, updated_at = po?.updated_at) {
 		busy = name;
 		try {
-			po = await run();
+			po = await run(updated_at);
 			// Marked sent but still a draft: it waits for approval (docs/PURCHASING.md "Approvals").
 			toast(name === 'sent' && po.status === 'draft' ? t('wf.submitted_toast') : t(done as 'po.saved'));
 			return true;
 		} catch (e) {
+			if (await changedMeanwhile(e, reload)) return false;
 			toastError(e);
 			return false;
 		} finally {
@@ -100,10 +109,11 @@
 		busy = 'email';
 		try {
 			const to = mail.to.split(/[,;\s]+/).filter(Boolean);
-			po = await post<PurchaseOrder>(`${base}/email`, { to, message: mail.message.trim() || undefined });
+			po = await post<PurchaseOrder>(`${base}/email`, { to, message: mail.message.trim() || undefined, updated_at: po?.updated_at });
 			emailOpen = false;
 			toast(po.status === 'draft' ? t('wf.submitted_toast') : t('po.sent_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			mailErrs = fieldErrors(err);
 			toastError(err);
 			if (err instanceof ApiError && err.error === 'edited_while_sending') {
@@ -159,10 +169,11 @@
 		if (!(await dateIsRight(rcv.date))) return;
 		busy = 'receive';
 		try {
-			po = await post<PurchaseOrder>(`${base}/receive`, { date: rcv.date, lines });
+			po = await post<PurchaseOrder>(`${base}/receive`, { date: rcv.date, lines, updated_at: po?.updated_at });
 			receiveOpen = false;
 			toast(t('po.received_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			// The server reports positions in the list it got; map them back to order lines.
 			const raw = fieldErrors(err);
 			rcvErrs = Object.fromEntries(
@@ -214,10 +225,11 @@
 		busy = 'back';
 		undoErrs = {};
 		try {
-			po = await post<PurchaseOrder>(`${base}/receipts/take-back`, { receipt: undo.at, at: r.at, reason: undo.reason.trim(), lines: lines.map(({ i: _, ...x }) => x) });
+			po = await post<PurchaseOrder>(`${base}/receipts/take-back`, { receipt: undo.at, at: r.at, reason: undo.reason.trim(), lines: lines.map(({ i: _, ...x }) => x), updated_at: po?.updated_at });
 			backOpen = false;
 			toast(t('po.back_done'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			undoErrs = Object.fromEntries(
 				Object.entries(fieldErrors(err)).map(([k, v]) => {
 					const m = /^lines\.(\d+)\./.exec(k);
@@ -253,8 +265,9 @@
 		billOpen = true;
 	}
 	async function closeOrder() {
+		const version = po?.updated_at;
 		if (!(await ask({ title: t('wf.close_title'), body: t('wf.close_body'), confirm: t('wf.close') }))) return;
-		await act('close', () => post<PurchaseOrder>(`${base}/close`), 'wf.closed_toast');
+		await act('close', (updated_at) => post<PurchaseOrder>(`${base}/close`, { updated_at }), 'wf.closed_toast', version);
 	}
 	async function makeBill(e: SubmitEvent) {
 		e.preventDefault();
@@ -267,6 +280,7 @@
 			customs: bill.customs[line] || undefined,
 			import_value: ['reverse_charge', 'paid_at_customs'].includes(bill.customs[line]) ? decimalInput(bill.import_value[line]).trim() || undefined : undefined
 		}));
+		const updated_at = po?.updated_at;
 		try {
 			const send = (allow_duplicate: boolean) =>
 				post<{ purchase_order: PurchaseOrder; expense: { id: string } }>(`${base}/bill`, {
@@ -275,7 +289,8 @@
 					supply_date: bill.supply_date || undefined,
 					permit_no: bill.permit_no.trim() || undefined,
 					lines,
-					allow_duplicate
+					allow_duplicate,
+					updated_at
 				});
 			let r;
 			try {
@@ -290,6 +305,7 @@
 			billOpen = false;
 			toast(t('po.billed_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			// `lines.N.field`: N is the order line (one sent per line).
 			billErrs = Object.fromEntries(
 				Object.entries(fieldErrors(err)).map(([k, v]) => {
@@ -304,8 +320,9 @@
 	}
 
 	async function cancel() {
+		const version = po?.updated_at;
 		if (!(await ask({ title: t('po.cancel_title'), body: t('po.cancel_body'), confirm: t('po.cancel'), danger: true }))) return;
-		await act('cancel', () => post<PurchaseOrder>(`${base}/cancel`), 'po.cancelled_toast');
+		await act('cancel', (updated_at) => post<PurchaseOrder>(`${base}/cancel`, { updated_at }), 'po.cancelled_toast', version);
 	}
 
 	async function remove() {
@@ -316,6 +333,7 @@
 			toast(t('po.deleted'));
 			await goto(`/c/${cid}/purchase-orders`);
 		} catch (e) {
+			if (await changedMeanwhile(e, reload)) return;
 			toastError(e);
 		}
 	}
@@ -347,7 +365,7 @@
 						<button class="btn" onclick={openEmail} disabled={!!busy}><Icon name="send" size={18} />{t('po.email')}</button>
 					{/if}
 					{#if is('draft')}
-						<button class="btn" onclick={() => act('sent', () => post<PurchaseOrder>(`${base}/mark-sent`), 'po.saved')} disabled={!!busy}>{t('po.mark_sent')}</button>
+						<button class="btn" onclick={() => act('sent', (updated_at) => post<PurchaseOrder>(`${base}/mark-sent`, { updated_at }), 'po.saved')} disabled={!!busy}>{t('po.mark_sent')}</button>
 					{/if}
 					{#if po.can_receive}
 						<button class="btn" onclick={openReceive} disabled={!!busy}><Icon name="box" size={18} />{t('po.receive')}</button>
@@ -405,7 +423,7 @@
 					<button
 						class="btn primary"
 						disabled={!chosen || !!busy}
-						onclick={() => act('supplier', () => put<PurchaseOrder>(`${base}/supplier`, { supplier_id: chosen }), 'po.saved')}>{t('common.save')}</button
+						onclick={() => act('supplier', (updated_at) => put<PurchaseOrder>(`${base}/supplier`, { supplier_id: chosen, updated_at }), 'po.saved')}>{t('common.save')}</button
 					>
 				</div>
 			</section>
@@ -416,7 +434,7 @@
 				<PoForm {cid} order={po} onsaved={(x) => (po = x)} />
 			{/key}
 		{:else}
-			{#key po.updated_at}<div class="cf"><CustomValues {cid} object="purchase_order" id={po.id} values={po.custom_fields} editable={canWrite()} /></div>{/key}
+			{#key po.updated_at}<div class="cf"><CustomValues {cid} object="purchase_order" id={po.id} values={po.custom_fields} editable={canWrite()} onsaved={reload} /></div>{/key}
 			<div class="layout">
 				<section class="card stack">
 					<div class="grid c2 facts">

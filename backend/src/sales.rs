@@ -326,6 +326,11 @@ fn changed_quote() -> AppError {
     AppError::conflict("quote_changed", "This quote changed meanwhile; reload it and try again")
 }
 
+/// `409` when the quote is no longer the one a page showed (`v::check_seen`).
+fn check_quote(seen: Option<OffsetDateTime>, q: &Quote) -> AppResult<()> {
+    v::check_seen(seen, q.updated_at).map_err(|_| changed_quote())
+}
+
 /// Quote lines follow the invoice rules; the quote itself is never a tax document.
 async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<InvoiceInput> {
     input.kind = "invoice".into();
@@ -437,9 +442,7 @@ async fn update_quote(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(&st, &ctx, id).await?;
-    if v::version(&edit.updated_at)?.is_some_and(|version| version != q.updated_at) {
-        return Err(changed_quote());
-    }
+    check_quote(v::version(&edit.updated_at)?, &q)?;
     if !["draft", "sent"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
     }
@@ -469,13 +472,14 @@ async fn set_quote_status(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<StatusIn>,
+    v::Edit(req, seen): v::Edit<StatusIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     if !QUOTE_STATUSES.contains(&req.status.as_str()) {
         return Err(AppError::field("status", "invalid"));
     }
     let mut q = load_quote(&st, &ctx, id).await?;
+    check_quote(seen, &q)?;
     if q.status == "converted" {
         return Err(AppError::conflict("conflict", "A converted quote cannot change"));
     }
@@ -500,10 +504,17 @@ async fn set_quote_status(
 
 /// Marks an open quote converted and makes its invoice draft or (`order`) its sales order in the same write
 /// over the version read: two clicks never make two documents, and nothing is left half done. Returns the
-/// quote and the new document's id. `another`: the user confirmed a further document for its deal (`crm::hold_deal_of`).
-async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool, another: bool) -> AppResult<(Quote, Uuid)> {
+/// quote and the new document's id.
+async fn take_quote(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    order: bool,
+    req: &ConvertIn,
+) -> AppResult<(Quote, Uuid)> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(st, ctx, id).await?;
+    check_quote(v::version(&req.updated_at)?, &q)?;
     if !["draft", "sent", "accepted"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Only open quotes can be converted"));
     }
@@ -518,7 +529,7 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool, anot
     } else {
         invoices::insert_generated(st, ctx, &mut tx, input, Some(&q.doc.input.issue_date)).await?
     };
-    crate::crm::hold_deal_of(&mut tx, ctx, id, another).await?;
+    crate::crm::hold_deal_of(&mut tx, ctx, id, req.another).await?;
     q.status = "converted".into();
     q.invoice_id = (!order).then_some(made);
     q.doc.converted_at = Some(now());
@@ -550,25 +561,28 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool, anot
 }
 
 /// Turns a quote into an invoice draft (issue date today) and links the two.
-pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid, another: bool) -> AppResult<(Value, Stored)> {
-    let (q, inv) = take_quote(st, ctx, id, false, another).await?;
+pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: &ConvertIn) -> AppResult<(Value, Stored)> {
+    let (q, inv) = take_quote(st, ctx, id, false, req).await?;
     let inv = invoices::load(st, ctx, inv).await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv.id, "kind": inv.kind })).await;
     Ok((quote_json(st, ctx, &q).await?, inv))
 }
 
 /// Turns a quote into a draft sales order (docs/SALES-ORDERS.md); returns the quote and the order's id.
-pub async fn convert_to_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, another: bool) -> AppResult<(Value, Uuid)> {
-    let (q, order) = take_quote(st, ctx, id, true, another).await?;
+pub async fn convert_to_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: &ConvertIn) -> AppResult<(Value, Uuid)> {
+    let (q, order) = take_quote(st, ctx, id, true, req).await?;
     crate::orders::created(st, ctx, order).await;
     Ok((quote_json(st, ctx, &q).await?, order))
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ConvertIn {
-    /// The user confirmed a further document for a deal that has an invoice or a sales order already.
-    another: bool,
+pub struct ConvertIn {
+    /// The user confirmed a further document for a deal that has an invoice or a sales order already
+    /// (`crm::hold_deal_of`).
+    pub another: bool,
+    /// `updated_at` of the quote the page showed.
+    pub updated_at: Option<String>,
 }
 
 async fn convert_quote_to_order(
@@ -577,7 +591,7 @@ async fn convert_quote_to_order(
     Path((_, id)): Path<(Uuid, Uuid)>,
     v::InputOr(req): v::InputOr<ConvertIn>,
 ) -> AppResult<Json<Value>> {
-    let (quote, order) = convert_to_order(&st, &ctx, id, req.another).await?;
+    let (quote, order) = convert_to_order(&st, &ctx, id, &req).await?;
     Ok(Json(json!({ "quote": quote, "order_id": order })))
 }
 
@@ -587,7 +601,7 @@ async fn convert_quote(
     Path((_, id)): Path<(Uuid, Uuid)>,
     v::InputOr(req): v::InputOr<ConvertIn>,
 ) -> AppResult<Json<Value>> {
-    let (quote, inv) = convert(&st, &ctx, id, req.another).await?;
+    let (quote, inv) = convert(&st, &ctx, id, &req).await?;
     Ok(Json(json!({ "quote": quote, "invoice_id": inv.id })))
 }
 
@@ -635,6 +649,8 @@ pub(crate) struct DocView {
     pub(crate) print: pdf::Doc,
     /// An invoice's credit note: it asks for nothing.
     pub(crate) credit: bool,
+    /// `updated_at` of the document.
+    pub(crate) version: OffsetDateTime,
     /// What a quote or an order says: it was sent only while it still says the same (`edited_while_sending`).
     pub(crate) terms: Value,
 }
@@ -872,6 +888,8 @@ async fn invoice_pdf(
 #[serde(default)]
 pub(crate) struct PrintQuery {
     proforma: Option<String>,
+    /// `updated_at` of the document whose link is made or refreshed.
+    updated_at: Option<String>,
 }
 
 impl PrintQuery {
@@ -1047,6 +1065,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 pay_url: print.pay_url.clone(),
                 print,
                 credit: s.kind == "credit_note",
+                version: s.updated_at,
                 terms: Value::Null,
             })
         }
@@ -1074,6 +1093,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 xml: None,
                 print,
                 credit: false,
+                version: q.updated_at,
                 terms: json!(q.doc.input),
             })
         }
@@ -1330,6 +1350,7 @@ pub(crate) async fn share(
         return Err(AppError::field("proforma", "invalid"));
     }
     let mut doc = load_doc(st, ctx, kind, id).await?;
+    v::check_seen(v::version(&q.updated_at)?, doc.version)?;
     doc.print.proforma = q.proforma();
     Ok(Json(ensure_share(st, ctx, &doc).await?))
 }
@@ -1425,6 +1446,8 @@ pub struct SendReq {
     pub attach_xml: Option<bool>,
     /// A quote or order sent as a proforma invoice (B157).
     pub proforma: bool,
+    /// `updated_at` of the document the page showed.
+    pub updated_at: Option<String>,
 }
 
 impl SendReq {
@@ -1631,6 +1654,7 @@ async fn deliver(
     }
     let mailer = crate::smtp::mailer(st, ctx).await?.ok_or_else(email_off)?;
     let mut doc = load_doc(st, ctx, kind, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, doc.version)?;
     doc.print.proforma = req.proforma;
     let to = if req.to.is_empty() { doc.customer_email.clone().into_iter().collect() } else { req.to.clone() };
     if to.is_empty() {
@@ -2239,7 +2263,7 @@ pub(crate) struct RecurringRow {
     paused: bool,
     pub(crate) data: RecurringData,
     created_at: OffsetDateTime,
-    updated_at: OffsetDateTime,
+    pub(crate) updated_at: OffsetDateTime,
 }
 
 /// Serialize changes with run_once, including changes to just one field of the sealed template. The row is read
@@ -2774,11 +2798,13 @@ async fn pause_kind(
     paused: bool,
     kind: &str,
     card: &Value,
+    seen: Option<OffsetDateTime>,
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     let r = lock_recurring(&mut tx, ctx, id, kind).await?;
     crate::agent::as_shown(card, r.updated_at)?;
+    v::check_seen(seen, r.updated_at)?;
     let mut data = r.data;
     if !paused {
         // Resuming a schedule that issues or sends on its own is as critical as switching that on.
@@ -2804,9 +2830,9 @@ async fn pause_recurring(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<PauseIn>,
+    v::Edit(req, seen): v::Edit<PauseIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(pause_kind(&st, &ctx, id, req.paused, "invoice", &Value::Null).await?))
+    Ok(Json(pause_kind(&st, &ctx, id, req.paused, "invoice", &Value::Null, seen).await?))
 }
 
 /// Deletes the schedule only; what it made stays.
@@ -2890,9 +2916,9 @@ async fn pause_k<const K: usize>(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<PauseIn>,
+    v::Edit(req, seen): v::Edit<PauseIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(pause_kind(&st, &ctx, id, req.paused, KINDS[K], &Value::Null).await?))
+    Ok(Json(pause_kind(&st, &ctx, id, req.paused, KINDS[K], &Value::Null, seen).await?))
 }
 
 pub fn schedule_routes() -> Router<AppState> {
@@ -4052,10 +4078,17 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 /// "Send on WhatsApp" (docs/SALES.md "WhatsApp"): the document's customer link (made or refreshed) and the customer's
 /// phone, for the `wa.me` link the member's browser opens with a short bilingual text (`web/src/lib/sales.ts`). Nothing
 /// is sent from the server; the send is logged with the document's emails and on the customer's timeline.
-pub(crate) async fn whatsapp(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<Value>> {
+pub(crate) async fn whatsapp(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: DocKind,
+    id: Uuid,
+    shown: &v::Shown,
+) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
     let doc = load_doc(st, ctx, kind, id).await?;
+    v::check_seen(v::version(&shown.updated_at)?, doc.version)?;
     let link = ensure_share(st, ctx, &doc).await?;
     let phone = doc.print.buyer.as_ref().and_then(|c| c.data.phone.clone());
     let log = EmailLog {
@@ -4083,16 +4116,18 @@ async fn whatsapp_invoice(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
-    whatsapp(&st, &ctx, DocKind::Invoice, id).await
+    whatsapp(&st, &ctx, DocKind::Invoice, id, &shown).await
 }
 
 async fn whatsapp_quote(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
-    whatsapp(&st, &ctx, DocKind::Quote, id).await
+    whatsapp(&st, &ctx, DocKind::Quote, id, &shown).await
 }
 
 #[derive(Deserialize, Default)]
@@ -4447,7 +4482,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "convert_quote_to_invoice" => {
                 let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
-                let (_, inv) = convert(st, ctx, q.id, input["another"] == json!(true)).await?;
+                let (_, inv) = convert(st, ctx, q.id, &ConvertIn { another: input["another"] == json!(true), updated_at: None }).await?;
                 Ok((
                     json!({ "invoice_draft": { "id": inv.id, "from_quote": q.number } }),
                     card(format!("Invoice draft from quote {}", q.number), format!("{base}/invoices/{}", inv.id)),
@@ -4499,7 +4534,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "pause_recurring" => {
                 let id: Uuid = text(input, "recurring").and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field("recurring", "invalid"))?;
                 let paused = input["paused"] != false;
-                let r = pause_kind(st, ctx, id, paused, "invoice", input).await?;
+                let r = pause_kind(st, ctx, id, paused, "invoice", input, None).await?;
                 let summary = format!("{} {}", if paused { "Paused" } else { "Resumed" }, r["name"].as_str().unwrap_or(""));
                 Ok((json!({ "paused": paused, "next_run": r["next_run"] }), card(summary, format!("{base}/recurring/{id}"))))
             }

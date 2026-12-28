@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { del, get, post } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -34,12 +35,19 @@
 		});
 	});
 
+	const reload = async () => {
+		changeOpen = cancelOpen = false;
+		r = await get<Recurring>(base);
+	};
+
 	async function pause(paused: boolean) {
+		const updated_at = r?.updated_at;
 		if (!paused && r && !(await resumeIsRight(r, !r.auto_issue ? 'draft' : r.auto_send ? 'send' : 'issue'))) return;
 		busy = 'pause';
 		try {
-			r = await post<Recurring>(`${base}/pause`, { paused });
+			r = await post<Recurring>(`${base}/pause`, { paused, updated_at });
 		} catch (e) {
+			if (await changedMeanwhile(e, reload)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -84,7 +92,8 @@
 				plan: ch.plan.trim() || undefined,
 				date: ch.date,
 				prorate: ch.prorate,
-				reason: ch.reason.trim() || undefined
+				reason: ch.reason.trim() || undefined,
+				updated_at: r.updated_at
 			});
 			changeOpen = false;
 			if (out.prorated_credit_id) {
@@ -100,6 +109,7 @@
 			r = out;
 			toast(t('sub.changed_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			chErrors = fieldErrors(err);
 			changeError = Object.keys(chErrors).length ? '' : errorText(err);
 		} finally {
@@ -112,10 +122,11 @@
 		e.preventDefault();
 		busy = 'cancel';
 		try {
-			r = await post<Recurring>(`${base}/cancel`, { date: cn.date, reason: cn.reason.trim() || undefined });
+			r = await post<Recurring>(`${base}/cancel`, { date: cn.date, reason: cn.reason.trim() || undefined, updated_at: r?.updated_at });
 			cancelOpen = false;
 			toast(t('sub.cancelled_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			toastError(err);
 		} finally {
 			busy = null;

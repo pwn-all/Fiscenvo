@@ -1,7 +1,13 @@
+<script module lang="ts">
+	/** The revision of each record opened from the list: what the reviewer looked at, back on this page too. */
+	const opened = new Map<string, number>();
+</script>
+
 <script lang="ts">
 	// Records flagged for review. Notes stay sealed; the list shows only areas this member can see.
 	import { page } from '$app/state';
 	import { get, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
@@ -17,13 +23,16 @@
 		notes: Note[];
 		reviewed_by: string | null;
 		reviewed_at: string | null;
+		revision: number;
 	};
+	const key = (i: Item) => `${i.kind}:${i.record_id}`;
 
 	const cid = $derived(page.params.cid!);
 	let openOnly = $state(true);
 	let items = $state<Item[] | null>(null);
 	let picked = $state<Item | null>(null);
-	let note = $state('');
+	/** What is typed about each record, until it is sent. */
+	let drafts = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
 
@@ -57,12 +66,16 @@
 
 	async function mark(reviewed: boolean) {
 		if (!picked) return;
+		const item = picked;
 		busy = true;
 		try {
-			await put(`/api/companies/${cid}/review/${picked.kind}/${picked.record_id}`, { reviewed, note: note.trim() || null });
-			note = '';
+			const revision = opened.get(key(item)) ?? item.revision;
+			await put(`/api/companies/${cid}/review/${item.kind}/${item.record_id}`, { reviewed, note: drafts[key(item)]?.trim() || null, revision });
+			delete drafts[key(item)];
+			opened.delete(key(item));
 			await load();
 		} catch (e) {
+			if (await changedMeanwhile(e, () => (opened.delete(key(item)), load()))) return;
 			toastError(e);
 		} finally {
 			busy = false;
@@ -109,7 +122,7 @@
 		{#if picked}
 			<aside class="card stack" aria-label={t('rev.note')}>
 				<h2>{tc('rev.kind', picked.kind)}</h2>
-				{#if href(picked)}<a class="btn sm" href={href(picked)}>{t('rev.view')}</a>{:else}<p class="small muted" dir="ltr">{picked.record_id}</p>{/if}
+				{#if href(picked)}<a class="btn sm" href={href(picked)} onclick={() => opened.set(key(picked!), picked!.revision)}>{t('rev.view')}</a>{:else}<p class="small muted" dir="ltr">{picked.record_id}</p>{/if}
 				{#if picked.notes.length}
 					<ul class="list">
 						{#each picked.notes as n, i (i)}
@@ -119,7 +132,7 @@
 				{/if}
 				<label class="stack tight">
 					<span class="small">{t('rev.note')}</span>
-					<textarea bind:value={note} rows="3"></textarea>
+					<textarea bind:value={() => drafts[key(picked!)] ?? '', (v) => (drafts[key(picked!)] = v)} rows="3"></textarea>
 				</label>
 				<div class="row end">
 					<button class="btn primary" type="button" disabled={busy} onclick={() => mark(true)}>{t('rev.mark')}</button>

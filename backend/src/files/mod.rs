@@ -1484,7 +1484,8 @@ async fn add_version(
 }
 
 /// "Create an expense from this": a copy of the current version goes to the document inbox, where the AI
-/// reads it and a person reviews it (`documents.rs`); the expense made from it is linked back to the file.
+/// reads it and a person reviews it (`documents.rs`); the expense made from it is linked back to the file. A version
+/// goes there once: asked again, the answer is the document it is already, with the purchase made from it.
 async fn to_inbox(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1496,12 +1497,12 @@ async fn to_inbox(
     }
     let tree = Tree::load(&st, &ctx, false).await?;
     let f = load(&st, &ctx, &tree, id, false).await?;
-    let (_, mime, v, bytes) = version_bytes(&st, &ctx, id, None).await?;
+    let (version, mime, v, bytes) = version_bytes(&st, &ctx, id, None).await?;
     if crate::expenses::file_type(&bytes).is_none() {
         return Err(AppError::conflict("file_type", "Only a PDF or a photo can become an expense"));
     }
     let name = if v.filename.is_empty() { f.data.name.clone() } else { v.filename };
-    let doc = crate::documents::insert_from_file(&st, &ctx, name, &bytes, &mime, id).await?;
+    let doc = crate::documents::insert_from_file(&st, &ctx, name, &bytes, &mime, (id, version)).await?;
     Ok(Json(doc))
 }
 

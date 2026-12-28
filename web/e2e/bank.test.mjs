@@ -210,6 +210,18 @@ test('rules with conditions sort lines by themselves', async () => {
 	await dismiss(p);
 });
 
+test('a rule tried says each amount in the currency of its account', async () => {
+	for (const account of [main, usd]) await co('POST', `bank/accounts/${account.id}/entries`, { date: day(-1), amount: '-100', description: 'NOL CARD' });
+	await go(p, co.at('/bank'));
+	await press(p, 'Rules', 'main');
+	await press(p, 'Add rule');
+	await fill(p, { '#rl-contains': 'NOL CARD', '#rl-dir': 'out', '#rl-account': '6900' });
+	await press(p, 'Try on the last 90 days', p.locator('dialog[open] form').last());
+	const said = (await p.locator('dialog[open] [role=status] li').allInnerTexts()).filter((x) => /USD/.test(x));
+	assert.equal(said.length, 1, 'one of the two lines is in dollars');
+	await dismiss(p);
+});
+
 test('petty cash is topped up, spent and counted; the difference is posted', async () => {
 	await go(p, co.at('/bank'));
 	const mine = () => p.locator('main button[aria-pressed]').filter({ hasText: 'Petty cash' }).first();

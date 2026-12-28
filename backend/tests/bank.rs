@@ -4607,3 +4607,50 @@ async fn a_correction_finds_a_line_first_imported_without_an_id() {
         assert_eq!(import(&mut b, again).await, (0, dec("955")), "{again}");
     }
 }
+
+/// A rule books a fee of 10.00 and the rest elsewhere. A line of 8.00 leaves -2.00 for the rest: tried or run, it is
+/// refused by name. Each line tried is in the currency of its account.
+#[tokio::test]
+async fn a_rule_names_the_lines_its_split_does_not_fit() {
+    let Some((_db, mut b, base, _customer, acc)) = bank_fixture("split-fee").await else { return };
+    let bank = format!("{base}/bank");
+    let usd = json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725" });
+    let usd = b.ok("POST", &format!("{bank}/accounts"), Some(usd)).await["id"].as_str().unwrap().to_string();
+    let today = fiscenvo::invoices::today().to_string();
+    let mut lines = Vec::new();
+    for (account, amount) in [(&acc, "-8"), (&acc, "-100"), (&usd, "-100")] {
+        let line = json!({ "date": today, "amount": amount, "description": "Transfer fee" });
+        let made = b.ok("POST", &format!("{bank}/accounts/{account}/entries"), Some(line)).await;
+        lines.push(made["id"].as_str().unwrap().to_string());
+    }
+    let rule = json!({ "contains": "transfer fee", "direction": "out", "auto": true,
+                       "splits": [{ "account": "7100", "amount": "10" }, { "account": "6900" }] });
+    let tried = b.ok("POST", &format!("{bank}/rules/test"), Some(rule.clone())).await;
+    assert_eq!(tried["matched"], 3);
+    let row = |id: &str| tried["lines"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap();
+    let small = row(&lines[0]);
+    assert_eq!((&small["refused"], &small["would"]), (&json!("allocations_must_equal_amount"), &Value::Null));
+    for (id, currency) in [(&lines[1], "AED"), (&lines[2], "USD")] {
+        assert_eq!((&row(id)["currency"], &row(id)["refused"]), (&json!(currency), &Value::Null));
+        assert_eq!(dec(row(id)["amount"].as_str().unwrap()), dec("-100"));
+        assert_eq!(dec(row(id)["would"]["parts"][1]["amount"].as_str().unwrap()), dec("90"));
+    }
+    b.ok("POST", &format!("{bank}/rules"), Some(rule)).await;
+    let ran = b.ok("POST", &format!("{bank}/rules/apply"), None).await;
+    assert_eq!(ran["rules"], 2, "{ran}");
+    assert_eq!(ran["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&ran["refused"][0]["transaction_id"], &ran["refused"][0]["error"]),
+        (&json!(lines[0]), &json!("allocations_must_equal_amount"))
+    );
+
+    // A purchase is money out: a refund that fits its rule is named too.
+    let refund = json!({ "date": today, "amount": "25", "description": "DEWA refund" });
+    let refund = b.ok("POST", &format!("{bank}/accounts/{acc}/entries"), Some(refund)).await["id"].clone();
+    let dewa = json!({ "contains": "dewa", "direction": "any", "supplier": "DEWA", "category": "utilities", "treatment": "standard" });
+    let tried = b.ok("POST", &format!("{bank}/rules/test"), Some(dewa)).await;
+    assert_eq!(
+        (&tried["lines"][0]["id"], &tried["lines"][0]["refused"], &tried["lines"][0]["would"]),
+        (&refund, &json!("expense_rules_are_money_out"), &Value::Null)
+    );
+}

@@ -157,7 +157,7 @@
 				: null
 		};
 		try {
-			if (editing && correcting) await post(`${base}/${editing.id}/reverse`, { replacement: body });
+			if (editing && correcting) await post(`${base}/${editing.id}/reverse`, { replacement: body, updated_at: editing.updated_at });
 			else if (editing) await put(`${base}/${editing.id}`, { ...body, updated_at: editing.updated_at });
 			else await post(base, body);
 			open = false;
@@ -165,7 +165,7 @@
 			await load();
 		} catch (err) {
 			const id = editing?.id;
-			if (id && !correcting && (await changedMeanwhile(err, async () => (await load(), edit(present(list, id)))))) return;
+			if (id && (await changedMeanwhile(err, async () => (await load(), edit(present(list, id)))))) return;
 			errors = fieldErrors(err);
 			toastError(err);
 		} finally {
@@ -176,11 +176,12 @@
 	async function reverseOnly(a: FixedAsset) {
 		if (!(await ask({ title: t('lg.assets.reverse_title'), body: t('lg.assets.reverse_body'), confirm: t('lg.reverse'), danger: true }))) return;
 		try {
-			await post(`${base}/${a.id}/reverse`, {});
+			await post(`${base}/${a.id}/reverse`, { updated_at: a.updated_at });
 			open = false;
 			toast(t('lg.reversed_done'));
 			await load();
 		} catch (err) {
+			if (await changedMeanwhile(err, async () => (await load(), edit(present(list, a.id))))) return;
 			toastError(err);
 		}
 	}

@@ -5,6 +5,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -45,12 +46,14 @@
 	});
 
 	async function setStatus(status: 'active' | 'paused' | 'ended') {
+		const updated_at = c?.updated_at;
 		if (status === 'ended' && !(await ask({ title: t('out.end_title'), body: t('out.end_body'), confirm: t('out.end'), danger: true }))) return;
 		busy = true;
 		try {
-			await post(`${base}/campaigns/${id}/status`, { status });
+			await post(`${base}/campaigns/${id}/status`, { status, updated_at });
 			await load();
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = false;

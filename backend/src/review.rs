@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::access::{self, Area};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::validate::{Errors, Input};
+use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -32,6 +32,13 @@ struct Data {
     notes: Vec<Note>,
     reviewed_by: Option<Uuid>,
     reviewed_at: Option<String>,
+    /// How often what a review looks at changed since it was flagged (`changed`): a review is of one revision.
+    #[serde(skip_serializing_if = "is_zero")]
+    revision: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
@@ -138,6 +145,9 @@ const MATERIAL: &[&str] = &[
     "kind",
     "transaction_flags",
     "emirate",
+    // whether it is paid in cash: above the limit its input tax is not recovered (`ExpenseData::cash_share`)
+    "intended_payment_method",
+    "paid_in_cash",
     // where it is booked, and what of it is deducted
     "category",
     "account",
@@ -188,8 +198,9 @@ fn material(before: &Value, after: &Value) -> bool {
     })
 }
 
-/// A reviewed document whose amounts, tax, party, accounts or dates change needs review again, whoever or whatever changed
-/// it; its notes stay. `kind`: the kind of its history, in whose write this is called (`revisions::record`).
+/// A flagged document whose amounts, tax, party, accounts or dates change is another revision to review, and a reviewed
+/// one needs review again, whoever or whatever changed it; its notes stay. `kind`: the kind of its history, in whose write
+/// this is called (`revisions::record`).
 pub(crate) async fn changed(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -207,17 +218,18 @@ pub(crate) async fn changed(
     if !material(before, after) {
         return Ok(());
     }
-    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT data FROM review_items WHERE company_id = $1 AND kind = $2 AND record_id = $3 AND NOT open FOR UPDATE",
+    let row: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT data, open FROM review_items WHERE company_id = $1 AND kind = $2 AND record_id = $3 FOR UPDATE",
     )
     .bind(ctx.id)
     .bind(kind)
     .bind(record)
     .fetch_optional(&mut *db)
     .await?;
-    let Some(sealed) = sealed else { return Ok(()) };
+    let Some((sealed, was_open)) = row else { return Ok(()) };
     let mut data: Data = open_doc(&ctx.dek, "review_items", record, &sealed)?;
     (data.reviewed_by, data.reviewed_at) = (None, None);
+    data.revision = data.revision.saturating_add(1);
     sqlx::query(
         "UPDATE review_items SET data = $4, open = true WHERE company_id = $1 AND kind = $2 AND record_id = $3",
     )
@@ -227,6 +239,9 @@ pub(crate) async fn changed(
     .bind(seal_doc(&ctx.dek, "review_items", record, &data))
     .execute(&mut *db)
     .await?;
+    if was_open {
+        return Ok(());
+    }
     ctx.audit_tx(db, "review.reopened", json!({ "kind": kind, "record_id": record })).await
 }
 
@@ -283,7 +298,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
         out.push(json!({
             "kind": kind, "record_id": id, "open": r.get::<bool, _>("open"),
             "flagged_by": data.flagged_by, "reason": data.reason, "notes": data.notes,
-            "reviewed_by": data.reviewed_by, "reviewed_at": data.reviewed_at,
+            "reviewed_by": data.reviewed_by, "reviewed_at": data.reviewed_at, "revision": data.revision,
             "created_at": rfc3339(r.get("created_at")),
         }));
     }
@@ -296,6 +311,8 @@ struct UpdateIn {
     reviewed: Option<bool>,
     note: Option<String>,
     mention: Option<Uuid>,
+    /// With `reviewed`: the revision looked at.
+    revision: Option<u32>,
 }
 
 async fn update(
@@ -320,6 +337,9 @@ async fn update(
     .await?
     .ok_or_else(AppError::not_found)?;
     let mut data: Data = open_doc(&ctx.dek, "review_items", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if req.reviewed == Some(true) && req.revision.is_some_and(|seen| seen != data.revision) {
+        return Err(v::record_changed());
+    }
     let mut e = Errors::default();
     if let Some(text) = req.note.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         if text.chars().count() > 2000 {
@@ -362,7 +382,7 @@ async fn update(
     }
     Ok(Json(json!({
         "kind": kind, "record_id": id, "open": open, "reviewed_by": data.reviewed_by,
-        "reviewed_at": data.reviewed_at, "notes": data.notes,
+        "reviewed_at": data.reviewed_at, "revision": data.revision, "notes": data.notes,
     })))
 }
 
@@ -411,7 +431,8 @@ mod tests {
     #[test]
     fn a_change_of_amounts_tax_party_or_dates_needs_review_again() {
         let doc = json!({ "date": "2026-12-01", "net_amount": "100", "supplier_name": "Gulf Paper", "notes": "a",
-                          "category": "office", "payment_method": "cash", "paid_account": null, "capitalize": false, "connected_person": false, "lease_id": null, "payments": [],
+                          "category": "office", "payment_method": "cash", "paid_account": null, "capitalize": false,
+                          "intended_payment_method": "bank_transfer", "paid_in_cash": false, "connected_person": false, "lease_id": null, "payments": [],
                           "lines": [{ "treatment": "standard", "net_amount": "100", "account": null, "project_id": null }] });
         let with = |path: &str, v: Value| {
             let mut d = doc.clone();
@@ -430,6 +451,8 @@ mod tests {
             ("/connected_person", json!(true)),
             ("/lease_id", json!("l")),
             ("/payment_method", json!("employee")),
+            ("/intended_payment_method", json!("cash")),
+            ("/paid_in_cash", json!(true)),
         ] {
             assert!(material(&doc, &with(path, v)), "{path}");
         }

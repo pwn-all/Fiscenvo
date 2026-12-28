@@ -1230,6 +1230,8 @@ pub struct DepositIn {
     pub percent: Option<Decimal>,
     /// Or an amount excl. VAT in the order's currency, split over its tax categories in proportion.
     pub amount: Option<Decimal>,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 /// A fixed amount is split without spending more than remains; the last category takes the rounding.
@@ -1722,6 +1724,8 @@ pub struct ProgressIn {
     /// One cumulative percent for every line.
     pub percent: Option<Decimal>,
     pub lines: Vec<ProgressLine>,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1987,6 +1991,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
     lock(&mut tx, ctx, &[id]).await?;
     let book = Book::load(st, ctx).await?;
     let o = book.order(id).ok_or_else(AppError::not_found)?;
+    v::check_seen(v::version(&req.updated_at)?, o.updated_at)?;
     if !o.open() {
         return Err(AppError::conflict("status", "Confirm the order first"));
     }
@@ -2431,7 +2436,7 @@ async fn update_order(
     Ok(Json(order_out(&st, &ctx, id).await?))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct StatusIn {
     status: String,
     /// Confirming past the customer's credit limit or hold: an owner's or admin's reason.
@@ -2500,23 +2505,25 @@ pub async fn open_aed(
 /// nothing is delivered or invoiced (draft notes of a cancelled order are cancelled with it). Draft invoices of an order
 /// being cancelled are named (`409 open_drafts`) and go to the trash with it on `delete_drafts`: none can be issued.
 pub async fn change_status(st: &AppState, ctx: &CompanyCtx, id: Uuid, to: &str) -> AppResult<Value> {
-    change_status_with(st, ctx, id, to, None, false).await
+    let req = StatusIn { status: to.into(), ..Default::default() };
+    change_status_with(st, ctx, id, req, None).await
 }
 
-/// [`change_status`], confirming past the customer's credit limit or hold with an owner's or admin's reason.
-pub async fn change_status_with(
+/// [`change_status`] as a page asks for it, of the version it showed (`seen`).
+async fn change_status_with(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
-    to: &str,
-    credit_override_reason: Option<&str>,
-    delete_drafts: bool,
+    req: StatusIn,
+    seen: Option<OffsetDateTime>,
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
+    let (to, delete_drafts) = (req.status.as_str(), req.delete_drafts);
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
     let b = Book::load(st, ctx).await?;
     let mut o = load_order(st, ctx, id).await?;
+    v::check_seen(seen, o.updated_at)?;
     let from = o.status.clone();
     let mine = || b.invoices.iter().filter(|s| s.doc.input.sales_order_id == Some(id));
     match (from.as_str(), to) {
@@ -2564,7 +2571,8 @@ pub async fn change_status_with(
     // A closed order held no credit. Restore just its unbilled commitment, using the
     // same customer lock and policy as a first confirmation. Keep its original buyer.
     if to == "confirmed" {
-        commit_credit(st, ctx, &mut tx, &mut o, &b.invoices, Decimal::ZERO, credit_override_reason).await?;
+        commit_credit(st, ctx, &mut tx, &mut o, &b.invoices, Decimal::ZERO, req.credit_override_reason.as_deref())
+            .await?;
     }
     o.status = to.into();
     save_order(&mut tx, ctx, &mut o).await?;
@@ -2586,10 +2594,9 @@ async fn set_status(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<StatusIn>,
+    Edit(req, seen): Edit<StatusIn>,
 ) -> AppResult<Json<Value>> {
-    let reason = req.credit_override_reason.as_deref();
-    Ok(Json(change_status_with(&st, &ctx, id, &req.status, reason, req.delete_drafts).await?))
+    Ok(Json(change_status_with(&st, &ctx, id, req, seen).await?))
 }
 
 /// Records that the order was emailed to the customer with `terms`; `false`: it says something else by now.
@@ -2641,7 +2648,7 @@ async fn variation_route(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<VariationIn>,
+    Edit(req, seen): Edit<VariationIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     if req.lines.is_empty() {
@@ -2650,6 +2657,7 @@ async fn variation_route(
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, &ctx, &[id]).await?;
     let mut o = load_order(&st, &ctx, id).await?;
+    v::check_seen(seen, o.updated_at)?;
     if o.status != "confirmed" {
         return Err(AppError::conflict("status", "Variations are added to confirmed orders"));
     }
@@ -2934,6 +2942,8 @@ pub struct DeliverIn {
     pub deliver: bool,
     /// The note's custom fields (checked like a new note's).
     pub custom_fields: Values,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 /// A delivery note for a confirmed order: what is still to deliver, or the given quantities. Under the order's
@@ -2945,6 +2955,7 @@ pub async fn deliver_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Deliv
     lock(&mut tx, ctx, &[id]).await?;
     let b = Book::load(st, ctx).await?;
     let o = b.order(id).ok_or_else(AppError::not_found)?;
+    v::check_seen(v::version(&req.updated_at)?, o.updated_at)?;
     if o.status != "confirmed" {
         return Err(AppError::conflict("status", "Only confirmed orders are delivered"));
     }
@@ -2995,12 +3006,19 @@ pub async fn deliver_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Deliv
 /// Draft → delivered: the goods leave stock at the note's location (else the member's default) on its date,
 /// which must be after any closed period (its cost of sales lands there) and not in the future. An order's
 /// quantities are checked again under its lock, so two notes never deliver the same units.
-pub async fn mark_delivered(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Option<String>) -> AppResult<()> {
+async fn mark_delivered(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    date: Option<String>,
+    seen: Option<OffsetDateTime>,
+) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     let order = load_note(st, ctx, id).await?.order_id;
     lock(&mut tx, ctx, &[order.unwrap_or(id), id]).await?;
     let mut n = load_note(st, ctx, id).await?;
+    v::check_seen(seen, n.updated_at)?;
     deliver_in(st, ctx, &mut tx, &mut n, date).await?;
     save_note(&mut tx, ctx, &mut n).await?;
     tx.commit().await?;
@@ -3130,13 +3148,14 @@ async fn note_delivered(st: &AppState, ctx: &CompanyCtx, n: &Note) {
 
 /// A draft is dropped; a delivered note is undone (its goods count as never having left) only while
 /// nothing it delivered is invoiced or on a draft invoice, and after any closed period.
-pub async fn cancel(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+async fn cancel(st: &AppState, ctx: &CompanyCtx, id: Uuid, seen: Option<OffsetDateTime>) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     let first = load_note(st, ctx, id).await?;
     lock(&mut tx, ctx, &[first.order_id.unwrap_or(id), id]).await?;
     let b = Book::load(st, ctx).await?;
     let mut n = load_note(st, ctx, id).await?;
+    v::check_seen(seen, n.updated_at)?;
     match n.status.as_str() {
         "draft" => {}
         "delivered" => {
@@ -3341,9 +3360,9 @@ async fn deliver_note(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<DateIn>,
+    Edit(req, seen): Edit<DateIn>,
 ) -> AppResult<Json<Value>> {
-    mark_delivered(&st, &ctx, id, req.date).await?;
+    mark_delivered(&st, &ctx, id, req.date, seen).await?;
     Ok(Json(note_out(&st, &ctx, id).await?))
 }
 
@@ -3351,8 +3370,9 @@ async fn cancel_note(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(shown): InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
-    cancel(&st, &ctx, id).await?;
+    cancel(&st, &ctx, id, v::version(&shown.updated_at)?).await?;
     Ok(Json(note_out(&st, &ctx, id).await?))
 }
 
@@ -3471,15 +3491,18 @@ async fn proof_file(
 /// delivery of it); a standalone note its own lines at the prices of its day, dated with its delivery as the
 /// date of supply (today, for what a credit note gave back). A catalogue price is taken in AED only (as the invoice editor does); a reverse-charge item
 /// takes the editor's goods type and its barcode as the GTIN.
-pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
+async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid, seen: Option<OffsetDateTime>) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
-    if let Some(o) = load_note(st, ctx, id).await?.order_id {
+    let note = load_note(st, ctx, id).await?;
+    v::check_seen(seen, note.updated_at)?;
+    if let Some(o) = note.order_id {
         return invoice_order(st, ctx, o, ProgressIn::default()).await;
     }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
     let b = Book::load(st, ctx).await?;
     let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    v::check_seen(seen, n.updated_at)?;
     if n.status != "delivered" {
         return Err(AppError::conflict("status", "Deliver the goods first"));
     }
@@ -3547,8 +3570,9 @@ async fn invoice_note(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(shown): InputOr<v::Shown>,
 ) -> AppResult<Response> {
-    let inv = invoice_from_note(&st, &ctx, id).await?;
+    let inv = invoice_from_note(&st, &ctx, id, v::version(&shown.updated_at)?).await?;
     Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv }))).into_response())
 }
 
@@ -3697,6 +3721,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
             print: order_print(o, seller.clone(), buyer, fields),
             seller,
             credit: false,
+            version: o.updated_at,
             terms: json!(o.doc.input),
         });
     }
@@ -3726,6 +3751,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
         print: note_print(n, &b, seller.clone(), location, fields),
         seller,
         credit: false,
+        version: n.updated_at,
         terms: Value::Null,
     })
 }
@@ -3809,8 +3835,9 @@ async fn note_share(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<crate::sales::PrintQuery>,
 ) -> AppResult<Response> {
-    Ok(crate::sales::share(&st, &ctx, DocKind::Delivery, id, &Default::default()).await?.into_response())
+    Ok(crate::sales::share(&st, &ctx, DocKind::Delivery, id, &q).await?.into_response())
 }
 
 async fn order_email(
@@ -3835,16 +3862,18 @@ async fn order_whatsapp(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(shown): InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
-    crate::sales::whatsapp(&st, &ctx, DocKind::Order, id).await
+    crate::sales::whatsapp(&st, &ctx, DocKind::Order, id, &shown).await
 }
 
 async fn note_whatsapp(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(shown): InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
-    crate::sales::whatsapp(&st, &ctx, DocKind::Delivery, id).await
+    crate::sales::whatsapp(&st, &ctx, DocKind::Delivery, id, &shown).await
 }
 
 async fn order_card(
@@ -4274,7 +4303,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .find(|r| r.get::<Uuid, _>("id").to_string() == key || r.get::<String, _>("number").eq_ignore_ascii_case(&key))
                     .map(|r| r.get::<Uuid, _>("id"))
                     .ok_or_else(AppError::not_found)?;
-                let (_, id) = crate::sales::convert_to_order(st, ctx, q, input["another"] == json!(true)).await?;
+                let (_, id) = crate::sales::convert_to_order(
+                    st,
+                    ctx,
+                    q,
+                    &crate::sales::ConvertIn { another: input["another"] == json!(true), updated_at: None },
+                )
+                .await?;
                 let o = load_order(st, ctx, id).await?;
                 Ok((json!({ "sales_order": { "id": id, "number": o.number } }), card(format!("Sales order {} from the quote", o.number), format!("{base}/orders/{id}"))))
             }
@@ -4314,6 +4349,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     notes: None,
                     deliver: true,
                     custom_fields: custom(input),
+                    updated_at: None,
                 };
                 let note = deliver_order(st, ctx, id, req).await?;
                 let n = load_note(st, ctx, note).await?;
@@ -4331,6 +4367,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let req = DepositIn {
                     percent: tool_decimal(input, "percent", "percent")?,
                     amount: tool_decimal(input, "amount", "amount")?,
+                    updated_at: None,
                 };
                 let s = request_deposit(st, ctx, id, req).await?;
                 let t = s.doc.totals();

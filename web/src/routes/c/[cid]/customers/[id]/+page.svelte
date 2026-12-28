@@ -91,6 +91,7 @@
 		const [a, b] = [cid, id];
 		untrack(() => {
 			customer = null;
+			[text, editingNote] = ['', null]; // half a note on someone else
 			load(a, b);
 		});
 	});

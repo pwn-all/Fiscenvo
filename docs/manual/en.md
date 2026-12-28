@@ -254,7 +254,9 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
   nothing of theirs was saved, and what they typed is still in the form. **Load the present version** puts the record as it
   is now into the form, with the other person's change; make yours there and save. **Cancel** leaves the form as typed, to
   copy from it first. This goes for every record with a form: orders, schedules, price lists, projects, bank rules, fixed
-  assets, budgets, tasks and the rest.
+  assets, budgets, tasks and the rest. A button that sends, accepts, converts, delivers, receives, bills, cancels or posts
+  what the page shows is refused the same way when somebody changed the record after you opened it: look at the present
+  version, then press it again.
 - **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
   was read. In Russian and Spanish `1,500` and `15.000` could mean two amounts, so the app asks you to write them another
   way: `15000`, or `15,0`.
@@ -330,8 +332,9 @@ justification. Creating an invoice still needs the sales area in full.
 
 **Review queue** (Compliance → Review): a purchase recorded with an API token or by a member below
 accountant waits there for an accountant. Add internal notes (mention a member to give them a task), then
-**Mark reviewed**: the queue records who reviewed it and when. If its amounts, accounts, tax, party or dates
-change afterwards, it waits for review again and keeps its notes.
+**Mark reviewed**: the queue records who reviewed it and when. If its amounts, accounts, tax, party, dates or way of
+payment change afterwards, it waits for review again and keeps its notes. If they changed after you opened it, it is not
+marked: load the present version and look at the record again. A note you have not sent stays with its record.
 
 Notes:
 
@@ -2277,7 +2280,8 @@ lines). Values are never deleted: archive one you no longer use, and earlier rec
   location (so the till's sales take their shop's branch). Employees, fixed assets and leases have defaults too: a pay
   run keeps each employee's values of the day it is made.
 - **Also carrying values.** A bank rule can name the values of the line it posts (each split its own; once a value is
-  archived the rule posts nothing, and **Try on the last 90 days** says so); an expense
+  archived the rule posts nothing, and **Try on the last 90 days** says so, as it does for a line smaller than the
+  rule's fixed amounts); an expense
   claim's receipt has its own values, which the purchase booked on approval keeps; goods leaving on a delivery note
   post their cost of sales in the order line's values, else the item's, customer's and location's. An e-invoice
   re-issued after its branch was archived takes the defaults instead. With **corrections by adjusting entries only**

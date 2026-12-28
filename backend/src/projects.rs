@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::{Json, Router, routing::get, routing::post, routing::put};
+use axum::{Json, Router, routing::get, routing::post};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
@@ -1010,9 +1010,12 @@ async fn update_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -
     Ok(Entry { project_id: project.id, data, updated_at, ..old })
 }
 
-async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+async fn delete_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, seen: &Option<String>) -> AppResult<()> {
     let old = load_entry(st, ctx, id).await?;
     check_owner(ctx, old.user_id)?;
+    if v::version(seen)?.is_some_and(|seen| seen != old.updated_at) {
+        return Err(time_changed());
+    }
     if old.invoice_id.is_some() {
         check_open(&old)?;
     }
@@ -1673,7 +1676,8 @@ async fn timesheet_data(st: &AppState, ctx: &CompanyCtx, any_day: Date) -> AppRe
                 let day: Vec<&&Entry> = here.iter().filter(|e| e.data.date == d.to_string()).collect();
                 let locked = day.len() > 1 || day.iter().any(|e| check_open(e).is_err());
                 json!({ "date": d.to_string(), "minutes": day.iter().map(|e| e.data.minutes).sum::<u32>(),
-                        "entries": day.len(), "locked": locked || p.data.status != "active" })
+                        "entries": day.len(), "updated_at": day.first().map(|e| rfc3339(e.updated_at)),
+                        "locked": locked || p.data.status != "active" })
             })
             .collect();
         rows.push(json!({ "project_id": p.id, "name": p.data.name, "status": p.data.status, "cells": cells,
@@ -1699,6 +1703,9 @@ struct CellIn {
     project_id: Option<Uuid>,
     date: String,
     minutes: u32,
+    /// The cell as the sheet showed it: how many entries (0: an empty one) and the version of its single entry.
+    entries: Option<usize>,
+    updated_at: Option<String>,
 }
 
 /// Sets the caller's time on one project and day: creates, changes or removes the single entry there.
@@ -1721,6 +1728,12 @@ async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> 
         .into_iter()
         .filter(|e| e.user_id == Some(ctx.auth.user_id) && e.data.date == req.date)
         .collect();
+    let seen = v::version(&req.updated_at)?;
+    if req.entries.is_some_and(|n| n != here.len())
+        || seen.is_some_and(|seen| !here.iter().any(|e| e.updated_at == seen))
+    {
+        return Err(time_changed());
+    }
     match here.as_slice() {
         [] if req.minutes == 0 => {}
         [] => {
@@ -1731,7 +1744,7 @@ async fn set_locked(st: &AppState, ctx: &CompanyCtx, pid: Uuid, req: CellIn) -> 
             )
             .await?;
         }
-        [e] if req.minutes == 0 => delete_entry(st, ctx, e.id).await?,
+        [e] if req.minutes == 0 => delete_entry(st, ctx, e.id, &Some(rfc3339(e.updated_at))).await?,
         [e] => {
             let req = EntryIn {
                 project_id: Some(pid),
@@ -1781,7 +1794,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/projects/{id}", get(read).put(update))
         .route("/api/companies/{cid}/projects/{id}/invoice", post(invoice_route))
         .route("/api/companies/{cid}/time-entries", get(list_entries).post(create_entry))
-        .route("/api/companies/{cid}/time-entries/{id}", put(put_entry).delete(remove_entry))
+        .route("/api/companies/{cid}/time-entries/{id}", get(get_entry).put(put_entry).delete(remove_entry))
         .route("/api/companies/{cid}/timer", get(get_timer).post(post_timer))
         .route("/api/companies/{cid}/timer/stop", post(post_stop))
         .route("/api/companies/{cid}/timesheet", get(get_timesheet).put(put_timesheet))
@@ -1961,6 +1974,15 @@ async fn create_entry(
     Ok((StatusCode::CREATED, Json(entry_json(&st, &ctx, &e).await?)))
 }
 
+/// One entry, whichever project it is on now.
+async fn get_entry(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(entry_json(&st, &ctx, &load_entry(&st, &ctx, id).await?).await?))
+}
+
 async fn put_entry(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1975,8 +1997,9 @@ async fn remove_entry(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
-    delete_entry(&st, &ctx, id).await?;
+    delete_entry(&st, &ctx, id, &shown.updated_at).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

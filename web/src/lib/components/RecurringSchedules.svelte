@@ -197,12 +197,15 @@
 		}
 	}
 	async function pause(paused: boolean) {
-		if (!shown || (!paused && !(await resumeIsRight({ ...shown, start_date: shown.start_date ?? '' }, makes(shown))))) return;
+		if (!shown) return;
+		const { id, updated_at } = shown;
+		if (!paused && !(await resumeIsRight({ ...shown, start_date: shown.start_date ?? '' }, makes(shown)))) return;
 		busy = 'pause';
 		try {
-			shown = await post<Schedule>(`${url}/${shown.id}/pause`, { paused });
+			shown = await post<Schedule>(`${url}/${id}/pause`, { paused, updated_at });
 			await load();
 		} catch (e) {
+			if (await changedMeanwhile(e, async () => (await load(), (shown = await get<Schedule>(`${url}/${id}`))))) return;
 			toastError(e);
 		} finally {
 			busy = '';

@@ -990,6 +990,8 @@ struct ActIn {
     amount: Option<Decimal>,
     /// Allocating a cheque recorded without documents.
     links: Vec<LinkIn>,
+    /// `updated_at` of the cheque the page showed.
+    updated_at: Option<String>,
 }
 
 /// Statuses each action takes a cheque from, by direction.
@@ -1052,6 +1054,7 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
     let mut c = lock(&mut tx, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, c.updated_at)?;
     // Marked cleared by hand, no bank line shows it: the bank may still return it (the bounce takes the marking back).
     let by_hand =
         action == "bounce" && c.status == "cleared" && c.data.cleared.as_ref().is_some_and(|x| x.line.is_none());
@@ -1317,6 +1320,8 @@ struct ReplaceIn {
     book_id: Option<Uuid>,
     /// The user confirmed that a cheque like one still open is another one.
     allow_duplicate: bool,
+    /// `updated_at` of the cheque the page showed.
+    updated_at: Option<String>,
 }
 
 /// A new cheque in place of one that bounced, was returned or cancelled: the same party, amount and documents,
@@ -1361,6 +1366,7 @@ async fn replace(
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
     let mut old = lock(&mut tx, &ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, old.updated_at)?;
     if !allowed_from("replace", old.incoming()).contains(&old.status.as_str()) {
         return Err(wrong_status(&old.status));
     }

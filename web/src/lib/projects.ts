@@ -80,7 +80,7 @@ export type ProjectInvoice = { id: string; kind: string; number: string | null; 
 export type ProjectDetail = Project & { entries: TimeEntry[]; expenses: ProjectExpense[]; invoices: ProjectInvoice[]; team: Member[] };
 export type ProjectList = { projects: Project[]; members: Member[] };
 export type Timer = { running: TimeEntry | null; stopped?: TimeEntry | null };
-export type Cell = { date: string; minutes: number; entries: number; locked: boolean };
+export type Cell = { date: string; minutes: number; entries: number; updated_at: string | null; locked: boolean };
 export type Timesheet = {
 	start: string;
 	days: string[];

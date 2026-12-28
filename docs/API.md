@@ -325,6 +325,24 @@ that sends back everything it read must therefore read again before each save.
 | a recurring invoice that is a [subscription](SALES.md) (`updated_at` is required) | `recurring_changed` |
 | sales orders, delivery notes, purchase orders, recurring invoices, bills and journals, price lists, projects, contracts, tasks, bank accounts and rules, facilities, cheques, fixed assets, new terms of a lease (`POST /ledger/leases/:id/modify`), forecast items, budgets, tracking dimensions, custom reports, report packs, automation rules, stock locations and transfers, salary advances and loans, supplier checks, files and folders, positions and applicants, outreach campaigns, the till's settings (`settings.updated_at` of `GET /pos`) | `record_changed` |
 
+**Buttons act on what was shown.** These take the `updated_at` of the record too, in the body, or in the query of a share
+link and of a deletion (`?updated_at=`), and are refused the same way when the record changed since, before anything is
+sent, posted, moved or made. Without it they act on the record as it is.
+
+| Record | Actions |
+| ------ | ------- |
+| quotes (`quote_changed`; sending and sharing `record_changed`) | `status`, `convert`, `order`, `email`, `share`, `whatsapp` |
+| sales orders | `status`, `deliver`, `invoice`, `deposit`, `variation`, `email`, `share`, `whatsapp` |
+| delivery notes | `deliver`, `cancel`, `invoice`, `email`, `share`, `whatsapp` |
+| purchase orders | `email`, `mark-sent`, `receive`, `receipts/take-back`, `bill`, `close`, `cancel`, `PUT …/supplier` |
+| stock transfers | `send`, `receive`, `cancel` |
+| recurring invoices, bills and journals | `pause`; of a subscription also `change`, `cancel` |
+| cheques | every action, `replace` |
+| fixed assets, outreach campaigns, report packs | `reverse`; `status`; `email` |
+| invoices, purchases, approvals, claims, pay runs, stock counts | as their own sections say |
+| a timesheet's cell, a time entry's deletion (`time_changed`) | [PROJECTS.md](PROJECTS.md#api) |
+| a record's review | `revision` ([COMPLIANCE.md](COMPLIANCE.md#review)) |
+
 An asset made from a purchase has one version for both: a change of the purchase counts as a change of the asset. Tax
 returns, groups and disclosures name what was shown with `revision` ([Revisions](#revisions)).
 

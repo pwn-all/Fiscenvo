@@ -583,14 +583,14 @@ so it cannot run on its own):
    tracking dimension values of its `dims`, [DIMENSIONS.md](DIMENSIONS.md); a split names its own, and the form asks for the
    VAT treatment of each part that is income; left out over the API it is out of scope), **splits** it
    (by percent, a fixed amount, and one split taking the rest; or percentages adding up to 100, the last taking the
-   rounding: a 70/30 split of 100.01 is 70.01 and 30.00; fixed amounts that leave nothing skip the line), or (money out)
+   rounding: a 70/30 split of 100.01 is 70.01 and 30.00; fixed amounts that leave nothing for the rest cannot book the line), or (money out)
    makes a purchase with a supplier (its profile's TRN and country with `supplier_id`), category and VAT treatment.
    Rules are tried **highest priority first** (`priority`), then the more specific (more conditions, an account scope or
    a direction), then the older; the first that fits applies. Rules marked automatic apply without asking; "Always post
    lines containing this text the same way" in the reconcile panel creates one. Rules are edited (`PUT /rules/:id`,
    history kept) and **tried** on the lines of the last 90 days before saving (`POST /rules/test`: how many fit and what
-   each would post, or why it cannot: a tracking value archived since, zero-rated income that needs an e-invoice; nothing is
-   written). A line an automatic rule fits and cannot book waits for a person; **Apply rules** says how many. Rules saved before conditions existed keep working as saved.
+   each would post, or why it cannot: a tracking value archived since, zero-rated income that needs an e-invoice, a split
+   larger than the line, money in on a purchase rule; each amount in its account's currency; nothing is written). A line an automatic rule fits and cannot book waits for a person; **Apply rules** says how many. Rules saved before conditions existed keep working as saved.
 2. **Invoice payments**: a line paid in full whose text contains exactly one complete open invoice number (internal punctuation and spaces are optional) is
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
@@ -710,7 +710,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat?, dims? \| splits?: [{ account, percent? \| amount?, vat?, dims? }] \| supplier, supplier_id?, category, treatment, auto }` (`422 dims: invalid \| archived`, `splits.N.dims`) | rules (highest priority first). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
-| POST | `/rules/test` | a rule | `{ matched, lines: [{ id, date, amount, description, status, would, refused }] }` of the last 90 days; `refused`: the code for a line it could not book (`archived`, `needs_einvoice`), `would` is `null` then |
+| POST | `/rules/test` | a rule | `{ matched, lines: [{ id, date, amount, currency, description, status, would, refused }] }` of the last 90 days; `refused`: the code for a line it could not book (`archived`, `needs_einvoice`, `allocations_must_equal_amount`, `expense_rules_are_money_out`), `would` is `null` then |
 | POST | `/rules/apply` | – | automation counts, `refused: [{ transaction_id, rule_id, error }]` |
 
 Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_bank_matches` (read),

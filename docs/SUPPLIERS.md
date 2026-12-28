@@ -214,7 +214,8 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
 - the **payments** made outside a batch: recorded by hand, matched from a bank line, by cheque or paid when bought, each
-  with its date, amount and invoice (a cheque returned unpaid with a minus). Your own payment reference is not shown;
+  with its date, amount and invoice (a cheque returned unpaid with a minus; of a batch's cheque the bank paid in part, the return of the whole and the part
+  paid, so that with its remittance the page adds up to what was paid). Your own payment reference is not shown;
 - **Send invoice** on an open order (sent, partly or fully received, or partly billed: the invoice for the rest; not
   billed in full): a PDF or a PINT AE XML
   invoice, at most 5 MB (XML 2 MB).

@@ -1,6 +1,7 @@
 <script lang="ts">
 	// The member's week: a row per project, hours per day. Each cell saves on change.
 	import { get, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t } from '#lib/i18n/index.svelte.ts';
@@ -34,11 +35,12 @@
 	const dayNum = (d: string) => new Date(d + 'T12:00:00Z').toLocaleDateString(intlLocale(), { day: 'numeric', timeZone: 'UTC' });
 	const rows = $derived([
 		...(sheet?.rows ?? []),
-		...extra.map((x) => ({ ...x, status: 'active' as const, minutes: 0, cells: (sheet?.days ?? []).map((d) => ({ date: d, minutes: 0, entries: 0, locked: false })) }))
+		...extra.map((x) => ({ ...x, status: 'active' as const, minutes: 0, cells: (sheet?.days ?? []).map((d) => ({ date: d, minutes: 0, entries: 0, updated_at: null, locked: false })) }))
 	]);
 	const addable = $derived((sheet?.projects ?? []).filter((p) => !rows.some((r) => r.project_id === p.id)));
 
-	async function save(project_id: string, day: string, input: HTMLInputElement, before: number) {
+	async function save(project_id: string, cell: Timesheet['rows'][number]['cells'][number], input: HTMLInputElement) {
+		const { date: day, minutes: before } = cell;
 		const minutes = parseDuration(input.value);
 		const key = `${project_id}:${day}`;
 		if (minutes === null || minutes > 1440) {
@@ -48,10 +50,11 @@
 		bad = null;
 		if (minutes === before) return;
 		try {
-			sheet = await put<Timesheet>(`/api/companies/${cid}/timesheet`, { project_id, date: day, minutes });
+			sheet = await put<Timesheet>(`/api/companies/${cid}/timesheet`, { project_id, date: day, minutes, entries: cell.entries, updated_at: cell.updated_at });
 			extra = extra.filter((x) => !sheet!.rows.some((r) => r.project_id === x.project_id));
 		} catch (e) {
 			input.value = before ? formatDuration(before) : '';
+			if (await changedMeanwhile(e, () => load(week))) return;
 			toastError(e);
 		}
 	}
@@ -101,7 +104,7 @@
 										disabled={c.locked}
 										title={c.locked ? t('pj.cell_locked') : undefined}
 										aria-label="{r.name} · {date(c.date)}"
-										onchange={(e) => save(r.project_id, c.date, e.currentTarget, c.minutes)}
+										onchange={(e) => save(r.project_id, c, e.currentTarget)}
 									/>
 								</td>
 							{/each}

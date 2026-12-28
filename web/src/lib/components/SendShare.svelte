@@ -3,6 +3,7 @@
 	// document and the delivery history (manual, recurring and reminder emails).
 	import { untrack } from 'svelte';
 	import { api, del, get, post } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -21,6 +22,7 @@
 		customerEmail = null,
 		hasXml = false,
 		pause = undefined,
+		version = undefined,
 		onsent
 	}: {
 		cid: string;
@@ -31,7 +33,10 @@
 		hasXml?: boolean;
 		/** An invoice's reminder pause (`undefined`: not an open invoice, no reminders to pause). */
 		pause?: DunningPause | null;
-		onsent?: () => void;
+		/** `updated_at` of the document shown: another version is not sent unseen. */
+		version?: string;
+		/** The document may have changed: read it again. */
+		onsent?: () => unknown;
 	} = $props();
 
 	const base = $derived(`/api/companies/${cid}/${kind}s/${id}`);
@@ -55,14 +60,20 @@
 		untrack(load);
 	});
 
+	const asShown = $derived(version ? `updated_at=${encodeURIComponent(version)}` : '');
+	async function refused(e: unknown) {
+		if (await changedMeanwhile(e, () => ((open = false), onsent?.()))) return;
+		toastError(e);
+	}
+
 	async function createLink() {
 		busy = 'link';
 		try {
-			await post(`${base}/share`);
+			await post(`${base}/share?${asShown}`);
 			await load();
 			if (card?.share) toast(t('share.refreshed'));
 		} catch (e) {
-			toastError(e);
+			await refused(e);
 		} finally {
 			busy = null;
 		}
@@ -78,7 +89,7 @@
 	async function copyProforma() {
 		busy = 'proforma';
 		try {
-			const s = await post<Share>(`${base}/share?proforma=1`);
+			const s = await post<Share>(`${base}/share?proforma=1&${asShown}`);
 			// The new link shows (to select, open or revoke) even when the browser refuses the copy and the refresh fails.
 			if (card) card.proforma_share = s;
 			await load();
@@ -87,7 +98,7 @@
 				() => toast(t('pf.copy_manual'), 'err')
 			);
 		} catch (e) {
-			toastError(e);
+			await refused(e);
 		} finally {
 			busy = null;
 		}
@@ -129,13 +140,15 @@
 				message: form.message.trim() || undefined,
 				language: form.language,
 				attach_xml: hasXml ? form.attach_xml : undefined,
-				proforma: (kind === 'quote' || kind === 'sales-order') && form.proforma ? true : undefined
+				proforma: (kind === 'quote' || kind === 'sales-order') && form.proforma ? true : undefined,
+				updated_at: version
 			});
 			toast(t('mail.sent'));
 			open = false;
 			await load();
 			onsent?.();
 		} catch (err) {
+			if (await changedMeanwhile(err, () => ((open = false), onsent?.()))) return;
 			error = errorText(err);
 			// "to.0" / "cc.1" → the field as a whole
 			errors = Object.fromEntries(Object.entries(fieldErrors(err)).map(([k, v]) => [k.split('.')[0], v]));
@@ -153,13 +166,13 @@
 		busy = 'wa';
 		try {
 			type Wa = { kind: string; url: string; phone: string | null; number: string; company: string; currency: string; amount: string | null; date: string | null; pay_url: string | null };
-			const r = await post<Wa>(`${base}/whatsapp`);
+			const r = await post<Wa>(`${base}/whatsapp`, { updated_at: version });
 			const text = whatsappText({ kind: r.kind === 'credit_note' ? 'credit-note' : kind, company: r.company, number: r.number, currency: r.currency, amount: r.amount, date: r.date ? date(r.date) : null, url: r.url, pay_url: r.pay_url });
 			if ((await openWhatsapp(tab, r.phone, text)) === 'copied') toast(t('rcv.wa_copied'));
 			await load();
 		} catch (e) {
 			tab?.close();
-			toastError(e);
+			await refused(e);
 		} finally {
 			busy = null;
 		}

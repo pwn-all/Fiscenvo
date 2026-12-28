@@ -36,7 +36,7 @@
 		return {
 			title: s?.title ?? '',
 			party: s?.party ?? 'customer',
-			customer_id: s?.customer_id ?? customerId,
+			customer_id: s ? (s.customer_id ?? '') : customerId,
 			supplier_name: s?.supplier_name ?? '',
 			parties: s?.parties ?? '',
 			subject: s?.subject ?? '',

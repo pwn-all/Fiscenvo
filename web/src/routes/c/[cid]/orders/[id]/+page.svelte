@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { overCredit } from '#lib/overcredit.ts';
@@ -56,11 +57,15 @@
 		});
 	});
 
+	/** The order as it is now, in place of the dialog someone else's change was refused in. */
+	const reload = () => ((progressOpen = variationOpen = deliverOpen = depositOpen = false), load());
+
 	async function run<T>(key: string, f: () => Promise<T>): Promise<T | undefined> {
 		busy = key;
 		try {
 			return await f();
 		} catch (e) {
+			if (await changedMeanwhile(e, reload)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -72,6 +77,7 @@
 	const creditPrompt = () => ({ title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') });
 
 	async function setStatus(status: OrderStatus) {
+		const updated_at = order?.updated_at;
 		// Its draft invoices could never be issued: they go to the trash with a cancelled order.
 		const drafts = (status === 'cancelled' && order?.invoices.filter((i) => i.status === 'draft' && i.kind === 'invoice')) || [];
 		if (status === 'cancelled' || status === 'closed') {
@@ -84,7 +90,7 @@
 			});
 			if (!ok) return;
 		}
-		const body = { status, delete_drafts: drafts.length ? true : undefined };
+		const body = { status, delete_drafts: drafts.length ? true : undefined, updated_at };
 		const o = await run(status, () => overCredit((reason) => post<Order>(`${base}/status`, { ...body, credit_override_reason: reason }), isAdmin(), creditPrompt()));
 		if (o) {
 			order = o;
@@ -128,11 +134,12 @@
 		if (!lines.length) return void (pgErrors = { lines: 'required' });
 		busy = 'progress';
 		try {
-			const r = await post<{ invoice_id: string }>(`${base}/invoice`, { lines });
+			const r = await post<{ invoice_id: string }>(`${base}/invoice`, { lines, updated_at: order?.updated_at });
 			progressOpen = false;
 			toast(t('prog.created_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			// The server names the request's lines: show each error on its order line.
 			const f = fieldErrors(err);
 			pgErrors = Object.fromEntries(Object.entries(f).map(([k, v]) => [k.replace(/^lines\.(\d+)\./, (_, n) => `line.${lines[Number(n)]?.line}.`), v]));
@@ -149,15 +156,17 @@
 	let vrErrors = $state<Record<string, string>>({});
 	async function addVariation(e: SubmitEvent) {
 		e.preventDefault();
+		const updated_at = order?.updated_at;
 		busy = 'variation';
 		try {
 			const line = { ...vr, item_type: 'S', unit_price: decimalInput(vr.unit_price).trim(), quantity: decimalInput(vr.quantity).trim(), exemption_code: vr.tax_category === 'E' ? vr.exemption_code : undefined };
-			const varied = await overCredit((reason) => post<Order>(`${base}/variation`, { lines: [line], credit_override_reason: reason }), isAdmin(), creditPrompt());
+			const varied = await overCredit((reason) => post<Order>(`${base}/variation`, { lines: [line], credit_override_reason: reason, updated_at }), isAdmin(), creditPrompt());
 			if (!varied) return;
 			order = varied;
 			variationOpen = false;
 			toast(t('var.added_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			vrErrors = fieldErrors(err);
 			if (!Object.keys(vrErrors).length) toastError(err);
 		} finally {
@@ -168,7 +177,7 @@
 	const progressable = $derived(!!order && (order.status === 'confirmed' || order.status === 'closed') && order.progress.some((p) => billedPct(p) < 100));
 
 	async function invoice() {
-		const r = await run('invoice', () => post<{ invoice_id: string }>(`${base}/invoice`));
+		const r = await run('invoice', () => post<{ invoice_id: string }>(`${base}/invoice`, { updated_at: order?.updated_at }));
 		if (r) {
 			toast(t('so.invoiced_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
@@ -203,11 +212,12 @@
 			const lines = goodsLines
 				.map((p) => ({ line: p.line, quantity: (dv.qty[p.line] ?? '').trim(), lots: $state.snapshot(dv.lots[p.line] ?? []) }))
 				.filter((l) => !(Number(l.quantity) <= 0)); // what is no number is refused, not left out
-			const note = await post<Delivery>(`${base}/deliver`, { date: dv.date, location_id: dv.location_id || undefined, lines, deliver: dv.now, custom_fields: $state.snapshot(dv.custom) });
+			const note = await post<Delivery>(`${base}/deliver`, { date: dv.date, location_id: dv.location_id || undefined, lines, deliver: dv.now, custom_fields: $state.snapshot(dv.custom), updated_at: order?.updated_at });
 			deliverOpen = false;
 			toast(t(dv.now ? 'dlv.delivered_toast' : 'dlv.created_toast'));
 			await goto(`/c/${cid}/deliveries/${note.id}`);
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			dvErrors = fieldErrors(err);
 			if (!Object.keys(dvErrors).length) toastError(err);
 		} finally {
@@ -226,11 +236,12 @@
 		e.preventDefault();
 		busy = 'deposit';
 		try {
-			const r = await post<{ invoice_id: string }>(`${base}/deposit`, dpOpts);
+			const r = await post<{ invoice_id: string }>(`${base}/deposit`, { ...dpOpts, updated_at: order?.updated_at });
 			depositOpen = false;
 			toast(t('dep.created_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			dpErrors = fieldErrors(err);
 			if (!Object.keys(dpErrors).length) toastError(err);
 		} finally {
@@ -455,9 +466,9 @@
 					{/if}
 				</section>
 				{#if order.status !== 'draft'}
-					<SendShare {cid} kind="sales-order" id={order.id} number={order.number} customerEmail={order.customer?.email ?? null} onsent={load} />
+					<SendShare {cid} kind="sales-order" id={order.id} number={order.number} customerEmail={order.customer?.email ?? null} version={order.updated_at} onsent={load} />
 				{/if}
-				<CustomValues {cid} object="sales_order" id={order.id} values={order.custom_fields} editable={canWrite()} onsaved={(v) => order && (order.custom_fields = v)} />
+				<CustomValues {cid} object="sales_order" id={order.id} values={order.custom_fields} editable={canWrite()} onsaved={load} />
 				<LinkedFiles {cid} kind="sales_order" id={order.id} />
 				{#key order}<History {cid} kind="sales_orders" id={order.id} />{/key}
 			</aside>

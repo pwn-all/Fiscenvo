@@ -19,7 +19,7 @@ use crate::calc::{Adjustment, compute_doc, round2};
 use crate::company::{CompanyCtx, Role};
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, InvoiceInput, Line};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors};
 use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -196,7 +196,7 @@ async fn change(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<ChangeIn>,
+    v::Edit(req, seen): v::Edit<ChangeIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     if req.prorate {
@@ -204,6 +204,7 @@ async fn change(
     }
     let mut tx = ctx.begin(&st.db).await?;
     let r = crate::sales::lock_recurring(&mut tx, &ctx, id, "invoice").await?;
+    v::check_seen(seen, r.updated_at)?;
     let mut d = r.data.clone();
     let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
         return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));
@@ -612,11 +613,12 @@ async fn cancel(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<CancelIn>,
+    v::Edit(req, seen): v::Edit<CancelIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     let r = crate::sales::lock_recurring(&mut tx, &ctx, id, "invoice").await?;
+    v::check_seen(seen, r.updated_at)?;
     let mut d = r.data.clone();
     let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
         return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));

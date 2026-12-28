@@ -211,7 +211,7 @@
 					<Field id="sup-iban" label={t('sup.iban')} bind:value={form.iban} optional dir="ltr" hint={t('sup.iban_hint')} error={errors.iban} readonly={!write} />
 					<Field id="sup-bic" label={t('sup.bic')} bind:value={form.bic} optional dir="ltr" error={errors.bic} readonly={!write} />
 				</div>
-				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
+				{#key supplier.updated_at}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
 				<Field id="sup-einv" label={t('sup.einvoicing_since')} type="date" bind:value={form.einvoicing_since} optional hint={t('sup.einvoicing_since_hint')} error={errors.einvoicing_since} readonly={!write} />
 				<div class="grid c2 sup-dims"><DimsPicker {cid} id="sup-dims" bind:value={form.dims} disabled={!write} error={errors.dims} /></div>
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}

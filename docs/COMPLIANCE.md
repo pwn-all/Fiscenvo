@@ -359,9 +359,10 @@ lines are not flagged on import (they post nothing until reconciled, and a provi
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
 mention gives that member a task. Marking an item reviewed records who and when. When the amounts, tax, party, dates,
-category, account, asset class, lease, capitalisation, way of payment or connected-person mark of a reviewed document, or the
+category, account, asset class, lease, capitalisation, way of payment (whether a bill is to be paid in cash too) or connected-person mark of a reviewed document, or the
 split of a bank line, its VAT treatment or a match's written-off difference, change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
-payment, a bank match, a file, a tag or a note does not reopen it. A record in the trash is not in the queue or its count
+payment, a bank match, a file, a tag or a note does not reopen it. Each such change is another `revision` of the item, also while it is
+open: an item is marked reviewed only as the revision looked at. A record in the trash is not in the queue or its count
 and is back when it is restored; purging it removes the flag.
 Concurrent notes are appended in turn. Adding a note preserves a completed review.
 The audit stores the kind and the record id, never the note.
@@ -523,9 +524,9 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior", complete, …personal fields of Person}], warn, unexplained: [{name, percent}], as_of}` |
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
-| GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
+| GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, revision, created_at}]` |
 | GET | `/review/count` | – | `{open}`: the open items this member's areas reach (the nav badge reads this, not the records; an auditor's reads of it are not logged) |
-| PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
+| PUT | `/review/:kind/:id` | `{reviewed?: true, revision?, note?, mention?: user_id}` | the item (`403 area_restricted`; `409 record_changed` when `revision`, the one looked at, is no longer the present one: nothing is marked) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
 | GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at, ended_on, last_action_on, on_hold, reason}]` |
 | GET | `/aml/transfers` | – | a dealer's bank transfers with companies inside the UAE that reach the threshold, in no case: `[{id, name, date, amount}]` |

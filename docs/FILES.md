@@ -130,7 +130,9 @@ reading notes that pages are missing. Up to 30 pages, each at most 5 MB, togethe
 *Create expense* copies the current version (a PDF or a photo) into the
 [document inbox](API.md#document-inbox-receipts-invoices-pdfs--expenses) and opens it there, where the AI or
 on-device reading fills the expense and a person checks it. The expense made from it is linked back to the
-file. It needs full access to purchases.
+file. It needs full access to purchases. A version of a file has one document there: asked again, by the same person or
+another, *Create expense* opens that document (taken out of the trash if it is there) with the purchase made from it, so
+one receipt is not booked twice. A new version of the file is another document.
 
 ## Links
 
@@ -430,7 +432,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | DELETE | `/files/:id` | – | `204` to the trash (`409 retention`) |
 | GET | `/files/:id/content?version=` | – | the bytes (current version by default) |
 | POST | `/files/:id/versions` | `{filename, file: dataUrl, end_signatures?}` | `FileItem & {history, public_links}`; `end_signatures: true` closes the file's open signature requests |
-| POST | `/files/:id/expense` | – | the inbox `DocumentItem` (`409 file_type` unless a PDF or photo; needs full purchases) |
+| POST | `/files/:id/expense` | – | the inbox `DocumentItem`, the same one each time for one version of the file (`409 file_type` unless a PDF or photo; needs full purchases) |
 | GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract" \| "employee_document", id, name, mime, date, content, record}]` |
 | GET | `/files/folders` | – | `Folder[]` the member sees, by path |
 | POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |

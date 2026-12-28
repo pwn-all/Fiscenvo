@@ -832,10 +832,11 @@ async fn transfer_action(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id, action)): Path<(Uuid, Uuid, String)>,
-    Input(req): Input<ActionIn>,
+    Edit(req, seen): Edit<ActionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut t: Stored<TransferDoc> = load_one(&st, &ctx, TRANSFERS, id).await?;
+    v::check_seen(seen, t.updated_at)?;
     let from = t.status.clone();
     // Undoing a sent transfer changes what left a designated zone on its sent date.
     let was_sent = t.doc.sent_date.as_deref().and_then(v::parse_date);
