@@ -464,7 +464,8 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
    want hours by department.
 2. In **Time → Setup**:
    - choose how annual leave days are counted (calendar or working days: the Labour Law does not say);
-   - check the overtime rates (never below the law's);
+   - check the overtime rates (never below the law's). Work on a rest day or a public holiday that you do not give back as a
+     day off is paid the full wage of the day, allowances included, and at least half the basic wage of the day on top;
    - add a work schedule;
    - add the year's UAE public holidays: Islamic ones are suggested for any year with their expected Umm al-Qura
      dates and the Hijri date beside them (confirm or change them when the moon sighting is announced);
@@ -537,7 +538,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 3. In **Pay runs**, create the month's run and adjust variable pay, unpaid leave and typed deductions.
    Choose **Save changes**, review the saved totals and then **Approve**. If someone else changed the draft,
    reopen it and review the new figures. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
-   AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
+   AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept. In the month a pension
+   or a savings scheme starts, unpaid days need their dates: record them as leave in **Time**, approve the timesheet and add it
+   to the run. An unemployment insurance fine you withhold stays owed to the Ministry: categorise its payment to 2500.
    Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
    asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first). If an IBAN, routing code or labour card number
    turns out wrong after approval, correct it on the employee and choose **Use the new details** on the run, as long as nothing
@@ -555,11 +558,13 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    Record salary returns and replacement payments in date order, including a replacement returned by the bank.
 4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
    notice pay, the ticket home, overtime of approved timesheets no run took and outstanding loans are worked out; approve and pay it
-   within 14 days. What the leaver owes comes off the gratuity, leave, notice pay and ticket in full, and off the last
+   within 14 days, or within 10 days of learning of an employee's death (enter that day when it is later than the last one).
+   What the leaver owes comes off the gratuity, leave, notice pay and ticket in full, and off the last
    salary and overtime within the limits on deductions from wages; the rest is shown as still owed. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
-   paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
-   the days left after the settlement. If the month's run already paid days after the last working day, the
+   paid once: a settlement never pays days the month's approved run already counted, paid or unpaid. If you approve the settlement
+   first, recreate any overlapping draft pay run. It will cover only the days left after the settlement, less the unpaid and
+   half-pay days among them. If the month's run already paid days after the last working day, the
    settlement takes their pay back as an overpayment deduction. Unpaid days dated by an approved timesheet before
    the last day count before it (the deduction's note says how many). Unpaid days the run cannot date are never
    deducted: those typed on it and, when you lowered a line's unpaid days below its timesheets', those that may have
@@ -568,8 +573,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the settlement, recreate it. Where a draft pay run has unpaid days of the leaver, approve that run first or take the
    days out of it: they shorten the service the gratuity counts. Approve the last month's timesheet before you create the settlement (from the day after
    the last working day).
-   Salary in the settlement carries its share of pension contributions. If the person stays, or the last day was wrong, take the
-   approval back: the last working day it set is open again.
+   Salary in the settlement carries its share of pension contributions. If the month's run had contributed for days after the
+   last one, the settlement takes back what is not owed and returns the employee's share.
+   If the person stays, or the last day was wrong, take the approval back: the last working day it set is open again.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; a salary the bank returned counts as unpaid
    until you match its replacement. The bell and an email remind you before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.

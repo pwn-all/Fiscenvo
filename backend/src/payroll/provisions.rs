@@ -297,6 +297,8 @@ struct Gratuity {
     unpaid: u32,
     insured: bool,
     scheme: Option<(Date, Option<Decimal>)>,
+    /// Unpaid days left out of `unpaid` as a pension or a scheme covered them.
+    covered: u32,
 }
 
 /// What the leave-salary (2330) and air-ticket (2340) provisions hold per employee, run after run. An employee is in
@@ -420,11 +422,19 @@ impl Held {
     /// The change to 2300. Both the ledger and the as-of report use the same approved service history.
     pub fn accrue(&mut self, l: &RunLine, employee: Option<&super::Employee>, month_end: Date) -> Decimal {
         let g = self.gratuities.entry(l.employee_id).or_default();
-        g.unpaid += super::not_service(l, Date::MAX);
+        let unpaid = super::not_service(l);
+        g.unpaid += unpaid;
         g.insured |= super::covered(l);
         if let Some(terms) = l.savings() {
             g.scheme = Some(terms);
+        } else if l.service.is_some_and(|s| s.whole_cover) {
+            // Enrolled by mistake before: the gratuity runs on, less the unpaid days of those months too.
+            g.scheme = None;
+            if !super::covered(l) {
+                g.unpaid += std::mem::take(&mut g.covered);
+            }
         }
+        g.covered += super::unpaid_in(l, Date::MAX) - unpaid;
         let Some(dates) = l.service.or_else(|| {
             let d = &employee?.data;
             d.legacy_service.or_else(|| d.service())

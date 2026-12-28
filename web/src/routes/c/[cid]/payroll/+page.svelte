@@ -260,6 +260,7 @@
 
 	/** "AED 10,000.00, AED 16,000.00 from 16 Dec 2026" */
 	const payList = (pays: Pay[]) => pays.map((p) => (p.from ? t('prl.pay_from_day', { amount: money(fixedPay(p)), date: date(p.from) }) : money(fixedPay(p)))).join(', ');
+	const lessOrMore = (x: string) => (x.startsWith('-') ? `+${money(x.slice(1))}` : `−${money(x)}`);
 	const provisions = (a: Provisions) => (['gratuity', 'leave', 'ticket'] as const).filter((k) => Number(a[k] ?? 0)).map((k) => t(`prl.prov_${k}`, { amount: money(a[k]!) })).join(', ');
 
 	// Bank details corrected after approval: the run takes them, the pay and the entries stay.
@@ -845,14 +846,14 @@
 						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
 						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
 						{#if Number(s.overtime ?? 0)}<dt>{t('stl.overtime', { months: (run.lines[0]?.attendance?.months ?? []).map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ') })}</dt><dd class="num">{money(s.overtime!)}</dd>{/if}
-						{#if run.lines[0]?.pension || run.lines[0]?.pension_carried}<dt>{t('pen.column')}</dt><dd class="num">−{money(fixedDeductions(run.lines[0]))}</dd>{/if}
+						{#if run.lines[0]?.pension || run.lines[0]?.pension_carried}<dt>{t('pen.column')}</dt><dd class="num">{lessOrMore(fixedDeductions(run.lines[0]))}</dd>{/if}
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>
 					{#if run.status === 'draft' && run.lines[0]?.attendance}<p class="small muted">{t('stl.timesheets_taken')}</p>{/if}
 					{#if s.unrecovered}<div class="alert warn" role="note">{t('stl.unrecovered', { amount: money(s.unrecovered) })}</div>{/if}
 					{#if s.undated_overpayment}<div class="alert warn" role="note">{t('stl.undated_overpayment', { amount: money(s.undated_overpayment) })}</div>{/if}
-					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
+					<p class="small muted">{t(s.reason === 'death' ? 'stl.due_line_death' : 'stl.due_line', { date: date(run.due_on) })}</p>
 					<div class="row wrap">
 						<button class="btn sm" onclick={() => downloadFile(`/payroll/runs/${run!.id}/statement`, `final-settlement-${s.last_day}.pdf`)}><Icon name="download" size={16} />{t('stl.statement')}</button>
 						{#if run.status !== 'draft'}<button class="btn sm" disabled={!!busy} onclick={() => certificate(s.employee_id)}><Icon name="file" size={16} />{t('stl.certificate')}</button>{/if}

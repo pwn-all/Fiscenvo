@@ -43,7 +43,8 @@ fn deduction_label(kind: &str) -> String {
 /// `e`: the employee as now, for what the line does not keep.
 fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<(String, String)> {
     let gap = || (String::new(), String::new());
-    let less = |d: Decimal| format!("- {}", aed(d));
+    // Below 0: a pension share given back.
+    let less = |d: Decimal| format!("{} {}", if d < Decimal::ZERO { "+" } else { "-" }, aed(d.abs()));
     let mut r = vec![
         (bi("Employer", "صاحب العمل"), company.to_string()),
         (bi("Employee", "الموظف"), l.name.clone()),

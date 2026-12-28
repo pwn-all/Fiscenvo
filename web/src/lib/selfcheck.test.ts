@@ -967,6 +967,8 @@ test('payroll: what a line deducts besides its typed deductions', () => {
 	// A share the pay could not carry, and one given back later.
 	assert.equal(fixedDeductions({ pension, pension_carried: '454.84' }), '645.16');
 	assert.equal(fixedDeductions({ pension, pension_carried: '-454.84' }), '1554.84');
+	// A settlement gives back a share for a month that does not count.
+	assert.equal(fixedDeductions({ pension: { ...pension, employee: '-500' } }), '-500.00');
 });
 
 test('payroll register: auto-mapping and row mapping', () => {

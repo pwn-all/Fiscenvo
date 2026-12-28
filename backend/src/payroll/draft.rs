@@ -11,9 +11,9 @@ use time::Date;
 use uuid::Uuid;
 
 use super::{
-    Employee, Run, RunLine, imported, keep_employees, left_out_settled, load_employees, load_run, load_runs, loans,
-    month_bounds, new_line, pension, pension_owed, provisions, salary_period, save_run_in, set_pension, settled,
-    settlement,
+    Deduction, Employee, Run, RunLine, imported, keep_employees, left_out_settled, load_employees, load_run, load_runs,
+    loans, month_bounds, new_line, pension, pension_owed, provisions, salary_period, save_run_in, set_pension, settled,
+    settled_half_pay, settlement,
 };
 use crate::AppState;
 use crate::company::{CompanyCtx, Role};
@@ -56,7 +56,11 @@ pub(super) async fn lines(
         .iter()
         .filter_map(|e| {
             let (from, to, leave_days) = salary_period(e, runs, start, end)?;
-            Some(RunLine { leave_days, ..new_line(e, from, to, &terms) })
+            let mut l = RunLine { leave_days, ..new_line(e, from, to, &terms) };
+            if leave_days == l.days() {
+                set_pension(&mut l, e, &terms);
+            }
+            Some(l)
         })
         .collect();
     if lines.is_empty() {
@@ -76,6 +80,8 @@ pub(super) async fn lines(
     for l in &mut lines {
         // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
         l.deduction_items = loans::due(&loans, runs, l.employee_id, start);
+        let settled = settled(runs, l.employee_id).and_then(|r| r.data.settlement.as_ref());
+        l.deduction_items.extend(settled.and_then(|s| settled_half_pay(s, l)));
         l.allocate(pension_owed(runs, l.employee_id, end), Decimal::ZERO);
     }
     Ok((lines, employees, terms))
@@ -130,7 +136,10 @@ fn keep_typed(l: &mut RunLine, was: &RunLine) {
     was.itemise();
     was.take_attendance();
     l.variable = was.variable;
-    l.deduction_items = was.deduction_items;
+    // Half-pay days a settlement left to this run are worked out, not typed.
+    let half_pay = |d: &Deduction| d.note.as_deref() == Some(settlement::HALF_PAY_NOTE);
+    let left = l.deduction_items.iter().find(|d| half_pay(d)).cloned();
+    l.deduction_items = was.deduction_items.into_iter().filter(|d| !half_pay(d)).chain(left).collect();
     l.leave_days = l.leave_days.max(was.leave_days);
     l.air_ticket = was.air_ticket;
     // At the wage of now, as saving the days would.
@@ -227,7 +236,7 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::payroll::{Applied, Deduction, EmployeeData, RunData};
+    use crate::payroll::{Applied, EmployeeData, RunData};
 
     fn staff(id: u128, joined: &str) -> Employee {
         let data = EmployeeData {

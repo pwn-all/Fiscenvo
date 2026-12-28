@@ -534,14 +534,15 @@ pub struct Rates {
     pub night: Decimal,
     pub rest_day: Decimal,
     pub holiday: Decimal,
-    /// `basic` (the law's wage for overtime) or `fixed` (basic plus fixed allowances: more generous).
+    /// `basic` (the law's wage for overtime, and for the increase on a rest day or a public holiday) or `fixed` (basic plus
+    /// fixed allowances: more generous).
     pub basis: String,
     /// Work on a rest day or a public holiday is paid (`true`) or given back as another day off (`false`).
     pub pay_rest_days: bool,
 }
 
 /// Decree-Law 33/2021 Art. 19(2) +25%, Art. 19(3) night +50%, Art. 19(4) rest day +50%, Art. 28(2) public
-/// holiday +50%, each on the basic wage.
+/// holiday +50%, each increase on the basic wage (`overtime_pay`).
 pub fn minimum() -> Rates {
     Rates {
         overtime: Decimal::new(125, 2),
@@ -561,19 +562,23 @@ impl Default for Rates {
 
 /// Overtime pay for a period's minutes. Overtime-exempt employees get none. The hourly wage is the monthly wage over 30
 /// days (Decree-Law Art. 67: a month is 30 days), over the normal hours of the schedule's working day. The law has no
-/// formula; basic ÷ 30 ÷ 8 is common practice.
+/// formula; basic ÷ 30 ÷ 8 is common practice. Work on a rest day or a public holiday not given back is worth the wage of
+/// that day, a normal working day's, allowances included (Arts. 1, 19(4), 28(2)), and the increase on the basic wage:
+/// overtime alone is on the basic wage throughout (Art. 19(2)-(3)).
 pub fn overtime_pay(t: &Totals, rates: &Rates, basic: Decimal, fixed: Decimal, exempt: bool) -> Decimal {
     if exempt {
         return round2(Decimal::ZERO);
     }
     let wage = if rates.basis == "fixed" { fixed } else { basic };
     let of = |minutes: u32, rate: Decimal| Decimal::from(minutes) * rate;
-    let mut minutes = of(t.overtime, rates.overtime) + of(t.night, rates.night);
+    let mut pay = wage * (of(t.overtime, rates.overtime) + of(t.night, rates.night));
     if rates.pay_rest_days {
-        minutes += of(t.rest_day, rates.rest_day) + of(t.holiday, rates.holiday);
+        let one = Decimal::ONE;
+        pay += fixed * Decimal::from(t.rest_day + t.holiday)
+            + wage * (of(t.rest_day, rates.rest_day - one) + of(t.holiday, rates.holiday - one));
     }
     // Divided once, last: thirds of an hour's wage cut off before that can lose a fils.
-    round2(wage * minutes / Decimal::from(30 * u64::from(t.daily_normal.max(1))))
+    round2(pay / Decimal::from(30 * u64::from(t.daily_normal.max(1))))
 }
 
 // ---------------------------------------------------------------------------
@@ -855,9 +860,8 @@ mod tests {
         assert_eq!(forgotten_end(&tuesday, evening[0].at, evening[0].at), datetime!(2027-03-03 06:00 +4));
     }
 
-    /// Decree-Law Art. 19 applied to a basic wage of AED 6,000 and an 8-hour day: the hourly wage is
-    /// 6,000 / 30 / 8 = 25. Two hours of overtime at +25% are 62.50; two night hours at +50% are 75; a rest day
-    /// of 8 hours at +50% is 300; a public holiday of 8 hours at +50% is 300.
+    /// Decree-Law Art. 19 applied to a basic wage of AED 6,000 with 3,000 of allowances and an 8-hour day: the basic hourly
+    /// wage is 6,000 / 30 / 8 = 25. Two hours of overtime at +25% are 62.50; two night hours at +50% are 75.
     #[test]
     fn overtime_pay_follows_article_19() {
         let r = minimum();
@@ -873,11 +877,19 @@ mod tests {
         assert_eq!(overtime_pay(&t(0, 120, 0, 0), &r, d("6000"), d("9000"), false), d("75.00"));
         // 4,150 / 240 × 2 × 1.5 is 51.875: half a fils goes up.
         assert_eq!(overtime_pay(&t(0, 120, 0, 0), &r, d("4150"), d("9000"), false), d("51.88"));
-        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &r, d("6000"), d("9000"), false), d("300.00"));
-        assert_eq!(overtime_pay(&t(0, 0, 0, 480), &r, d("6000"), d("9000"), false), d("300.00"));
+        // A rest day or a public holiday of eight hours: the day's wage, 9,000 / 30, and half the basic wage, 100.
+        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &r, d("6000"), d("9000"), false), d("400.00"));
+        assert_eq!(overtime_pay(&t(0, 0, 0, 480), &r, d("6000"), d("9000"), false), d("400.00"));
+        // Without allowances the day is the basic wage's: 200 and 100.
+        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &r, d("6000"), d("6000"), false), d("300.00"));
+        // The company's own increase, 100%: 300 and 200.
+        let double = Rates { rest_day: d("2"), ..minimum() };
+        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &double, d("6000"), d("9000"), false), d("500.00"));
         assert_eq!(overtime_pay(&t(120, 0, 0, 0), &r, d("6000"), d("9000"), true), d("0.00"), "exempt");
         let generous = Rates { basis: "fixed".into(), ..minimum() };
         assert_eq!(overtime_pay(&t(120, 0, 0, 0), &generous, d("6000"), d("9000"), false), d("93.75"));
+        // On the allowances too, the rest day is 300 and 150.
+        assert_eq!(overtime_pay(&t(0, 0, 480, 0), &generous, d("6000"), d("9000"), false), d("450.00"));
         let time_off = Rates { pay_rest_days: false, ..minimum() };
         assert_eq!(overtime_pay(&t(0, 0, 480, 480), &time_off, d("6000"), d("9000"), false), d("0.00"));
     }

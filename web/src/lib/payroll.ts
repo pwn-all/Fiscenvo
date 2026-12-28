@@ -126,7 +126,8 @@ export type RunLine = {
 };
 export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the limits on deductions left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string; /** Leave days paid otherwise than approved, as leave recorded since for earlier days counts first, and what that owes the employee. */ recounted?: [string, string][]; owed?: string };
 
-/** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off. */
+/** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off.
+ * Below 0: a settlement gives back a share for a month that does not count. */
 export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance'>): string {
 	const carried = l.pension_carried ?? '0';
 	return sumAmounts([l.pension?.employee, carried.startsWith('-') ? carried.slice(1) : `-${carried}`, l.attendance?.deductions, l.attendance?.overpaid]);
@@ -135,6 +136,8 @@ export type Settlement = {
 	employee_id: string;
 	last_day: string;
 	reason: SettlementReason;
+	/** A death: the day the employer learned of it, when later than the last day. */
+	known_on?: string;
 	years: string;
 	gratuity: string;
 	leave_days: string;
@@ -163,7 +166,7 @@ export type Run = {
 	kind: 'regular' | 'settlement';
 	lines: RunLine[];
 	totals: { employees: number; gross: string; deductions: string; net: string; reimbursements?: string; pension_employee?: string; pension_employer?: string; pension_government?: string };
-	/** Wages are due on the 1st of the next month (WPS); a settlement 14 days after the last day. */
+	/** Wages are due on the 1st of the next month (WPS); a settlement 14 days after the last day, 10 for a death. */
 	due_on: string;
 	late_days: number;
 	/** Employees transferred below 85% of the wage due. */
