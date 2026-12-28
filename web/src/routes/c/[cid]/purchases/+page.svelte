@@ -319,6 +319,7 @@
 				{#if detail.checks?.length}
 					<ul class="alert {detail.blocking?.length ? 'danger' : 'warn'} checks">
 						{#each detail.checks as c (c)}<li>{tc('inbchk', c)}{#if detail.blocking?.includes(c)}<span class="badge danger tag">{t('mnd.blocking')}</span>{/if}</li>{/each}
+						{#each detail.tax_base_gaps ?? [] as g (g.category + g.percent)}<li>{t('inb.tax_base_gap', { category: g.percent ? `${g.category} ${Number(g.percent)}%` : g.category, stated: money(g.stated, p.currency), lines: money(g.lines, p.currency) })}</li>{/each}
 					</ul>
 				{/if}
 				<div class="grid c2 facts">

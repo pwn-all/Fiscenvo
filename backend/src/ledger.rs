@@ -2498,6 +2498,7 @@ fn input_vat_postings_with(
                 "paid" => "Input VAT recovered again: bill paid",
                 "deferred" => "Input VAT deferred until the supplier and the supply are verified",
                 "released" => "Input VAT released: supplier and supply verified",
+                "credited" => "Input VAT no longer deferred: the marketplace gave the fee back",
                 _ => "Input VAT and the cash payment limit",
             };
             let mut lines = vec![signed(suspended, c.suspended), signed(acct::VAT_INPUT, c.cost - c.suspended)];
@@ -3484,7 +3485,7 @@ pub(crate) async fn sources_in_group(
     let booked = |list: Vec<StoredExpense>| {
         list.into_iter()
             .map(|mut e| {
-                e.deferral = windows.get(&e.id).copied();
+                e.deferral = windows.get(&e.id).cloned();
                 with_role_accounts(e, &custom)
             })
             .collect()
@@ -3552,7 +3553,7 @@ pub(crate) async fn residual(
     let mut expenses = expenses::load_range(st, ctx, None, Some(last)).await?;
     expenses.retain(|e| e.data.tax_point().is_some_and(|d| ends.contains(&period(d))));
     for e in &mut expenses {
-        e.deferral = windows.get(&e.id).copied();
+        e.deferral = windows.get(&e.id).cloned();
     }
     let (mut invoices, mut income, mut stored) = (Vec::new(), Vec::new(), Vec::new());
     if ends.iter().any(|end| crate::recovery::on_supplies_basis(&s, &cal, *end)) {

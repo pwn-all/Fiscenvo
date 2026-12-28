@@ -1169,7 +1169,7 @@ pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Opt
 
 /// Its input tax deferred until verified on `day` (`filings::deferrals`).
 fn held_on(e: &StoredExpense, day: Date) -> bool {
-    e.deferral.is_some_and(|w| w.from <= day && w.until.is_none_or(|u| day < u))
+    e.deferral.as_ref().is_some_and(|w| w.from <= day && w.until.is_none_or(|u| day < u))
 }
 
 /// Each purchase's share of the wash-up and actual-use adjustment `w` of tax year `y`: its share of what the final
@@ -1242,7 +1242,7 @@ fn deferred_shares(
         if standard == all { share } else { round2(share * standard / all) }
     };
     held.iter()
-        .filter_map(|e| Some((e.id, e.deferral?.until, supplier(e, *shares.get(&e.id)?))))
+        .filter_map(|e| Some((e.id, e.deferral.as_ref()?.until, supplier(e, *shares.get(&e.id)?))))
         .filter(|x| !x.2.is_zero())
         .collect()
 }
@@ -1256,7 +1256,8 @@ fn released_shares(
     start: Date,
     end: Date,
 ) -> Vec<(Uuid, Date, Decimal, Date)> {
-    let released = |e: &&StoredExpense| e.deferral.and_then(|w| w.until).is_some_and(|u| start <= u && u <= end);
+    let released =
+        |e: &&StoredExpense| e.deferral.as_ref().and_then(|w| w.until).is_some_and(|u| start <= u && u <= end);
     let years: BTreeSet<(Date, Date)> =
         docs.expenses.iter().filter(released).filter_map(first_claim).map(|d| tax_year(s, cal, d)).collect();
     let mut out = Vec::new();
@@ -2900,6 +2901,11 @@ mod tests {
         );
     }
 
+    /// Deferred until verified from 5 January 2027 to `until`.
+    fn deferred(until: Option<&str>) -> crate::expenses::Deferral {
+        crate::expenses::Deferral { from: day("2027-01-05"), until: until.map(day), amount: None, credits: Vec::new() }
+    }
+
     /// A purchase deferred until verified (FTA Decision 13/2026) on the day its year's wash-up is reported: its share of
     /// the wash-up waits with it and is reported, and booked, on its release, also in a later return and by a group.
     #[test]
@@ -2909,11 +2915,6 @@ mod tests {
         // October 75% (300 of 400), January 50%, the year 67% (400 of 600): the residual 1,000 of January recovered 500,
         // the wash-up 170 more.
         let mixed = expense("2027-01-05", "1000", "residual");
-        let deferred = |until: Option<&str>| crate::expenses::Deferral {
-            from: day("2027-01-05"),
-            until: until.map(day),
-            amount: None,
-        };
         let expenses = |until: Option<&str>| {
             let mut m = mixed.clone();
             m.deferral = Some(deferred(until));
@@ -2982,7 +2983,7 @@ mod tests {
         };
         let mut mixed = expense("2027-01-05", "2000", "residual");
         mixed.data.lines = vec![line("standard"), line("reverse_charge")];
-        mixed.deferral = Some(crate::expenses::Deferral { from: day("2027-01-05"), until: None, amount: None });
+        mixed.deferral = Some(deferred(None));
         let list = [
             expense("2026-10-05", "100", "taxable"),
             expense("2027-01-05", "50", "taxable"),
@@ -3008,8 +3009,7 @@ mod tests {
         let q = cal(3, "2026-01-01"); // tax years April to March
         let s = Settings { exempt_supplies: true, ..Default::default() };
         let mut mixed = expense("2027-01-05", "1000", "residual");
-        mixed.deferral =
-            Some(crate::expenses::Deferral { from: day("2027-01-05"), until: Some(day("2027-05-10")), amount: None });
+        mixed.deferral = Some(deferred(Some("2027-05-10")));
         let list = vec![
             expense("2026-10-05", "300", "taxable"),
             expense("2026-10-05", "100", "exempt"),

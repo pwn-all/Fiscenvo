@@ -4,7 +4,7 @@
 //!   makes the full encrypted backup in `backup/`).
 //! * Import: JSON backups of earlier versions, and rows from other apps (Zoho Books, QuickBooks, Xero, any CSV).
 //!   CSV files are parsed and mapped in the browser; here every row is validated exactly like a
-//!   manual entry, duplicates are skipped (a purchase whose supplier document is already recorded is
+//!   manual entry and takes only what a person can type there, duplicates are skipped (a purchase whose supplier document is already recorded is
 //!   imported only once the user confirms it) and nothing lands in a filed VAT period.
 
 use std::collections::{HashMap, HashSet};
@@ -674,8 +674,9 @@ fn waiting(row: &Value) -> bool {
     row["approval"].as_str().is_some_and(|a| ["pending", "rejected"].contains(&a))
 }
 
-/// `restore`: a row of a legacy JSON backup, which must keep its notice and settlements or be refused; a purchase
-/// file's row cannot carry a notice (it is recorded, and checked, on the bill by `POST …/bad-debt-notice`).
+/// `restore`: a row of a legacy JSON backup, which must keep its notice, its checks and its settlements or be refused; a
+/// purchase file's row says what a person can type on the form (`ExpenseData::drop_marks`), and its payments are checked
+/// as typed ones by `typed_payments`.
 fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(ExpenseData, Date)> {
     for kind in ["credit_note", "debit_note"] {
         if row.get(kind).is_some_and(|v| !v.is_boolean()) {
@@ -690,6 +691,9 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
     // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
     if d.bad_debt_notice.take().is_some() && restore {
         return Err(AppError::field("bad_debt_notice", "full_backup_required"));
+    }
+    if !restore {
+        d.drop_marks();
     }
     if d.paid().iter().any(|p| p.applied_with.is_some() || !expenses::MONEY_METHODS.contains(&p.method.as_str())) {
         return Err(AppError::field("payments", "full_backup_required"));
@@ -716,26 +720,24 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
             || v::parse_date(&p.date).is_none()
             || p.amount <= Decimal::ZERO
             || p.amount.normalize().scale() > 2
+            || p.rate.is_some_and(|r| r < Decimal::new(1, 6) || r > Decimal::from(100_000))
     }) {
         return Err(AppError::field("payments", "invalid"));
     }
-    let kept: Vec<expenses::BillPayment> = paid
-        .iter()
-        .map(|p| expenses::BillPayment {
-            id: Uuid::now_v7(),
-            reference: p.reference.as_deref().map(|r| r.trim().chars().take(100).collect()),
-            account: p.account.clone().filter(|c| crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH),
-            applied_with: None,
-            by: None,
-            cheque: None,
-            reverse_settlement: false,
-            credited_vat: None,
-            cleared: None,
-            voucher: None,
-            ..p.clone()
-        })
-        .collect();
-    d.payments = Some(kept);
+    let whole = |p: expenses::BillPayment| expenses::BillPayment {
+        id: Uuid::now_v7(),
+        reference: p.reference.map(|r| r.trim().chars().take(100).collect()),
+        account: p.account.filter(|c| crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH),
+        applied_with: None,
+        by: None,
+        cheque: None,
+        reverse_settlement: false,
+        credited_vat: None,
+        cleared: None,
+        voucher: None,
+        ..p
+    };
+    d.payments = Some(if restore { paid.into_iter().map(whole).collect() } else { paid });
     d.plan_as_bill(crate::invoices::today());
     let supply_date = d.supply_date.clone();
     let credit_on_receipt = d.credit_on_receipt;
@@ -757,6 +759,28 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
         return Err(AppError::field("date", "period_locked"));
     }
     Ok((d, date))
+}
+
+/// The rest of a purchase row that a person would type on the form: the cash float it was paid from, and its payments
+/// (`expenses::checked_payment`), a repeated one refused.
+async fn typed_payments(st: &AppState, ctx: &CompanyCtx, codes: &[String], d: &mut ExpenseData) -> AppResult<()> {
+    let float = d.paid_account.take().filter(|c| crate::bank::cash_code(c)); // a bank account is a bank line's to name
+    expenses::paid_from_float(st, ctx, d, float).await?;
+    let mut paid: Vec<expenses::BillPayment> = Vec::new();
+    for (i, p) in d.payments.take().unwrap_or_default().into_iter().enumerate() {
+        let p = expenses::checked_payment(st, ctx, (&d.currency, d.fx()), codes, p).await.map_err(|e| match e {
+            AppError::Validation(f) => {
+                AppError::Validation(f.into_iter().map(|(k, c)| (format!("payments.{i}.{k}"), c)).collect())
+            }
+            e => e,
+        })?;
+        if paid.iter().any(|x| expenses::repeats(x, &p)) {
+            return Err(AppError::field("payments", "duplicate"));
+        }
+        paid.push(p);
+    }
+    d.payments = Some(paid);
+    Ok(())
 }
 
 /// What a row of a purchase file says about its line (`expenses::PurchaseLine`).
@@ -987,7 +1011,13 @@ async fn import_customers(
     let mut rows = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
         let parsed = match customer_row(row) {
-            Ok(mut d) => import_fields(&st, &ctx, &defs, "customer", &mut d.custom_fields).await.map(|_| d),
+            Ok(mut d) => {
+                let checked = async {
+                    customers::check_new(&st, &ctx, &mut d).await?;
+                    import_fields(&st, &ctx, &defs, "customer", &mut d.custom_fields).await
+                };
+                checked.await.map(|_| d)
+            }
             Err(e) => Err(e),
         };
         match parsed {
@@ -1080,6 +1110,7 @@ async fn import_expenses(
     let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
     let registered = filings::purchase_registration(&st, &ctx).await?;
+    let codes: Vec<String> = crate::bank::ledger_codes(&st, &ctx).await?.into_iter().map(|(c, _)| c).collect();
     // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
     // which saves waiting for that lock may hold.
     let (mut rows, mut rates, mut published) = (Vec::new(), Vec::new(), HashMap::new());
@@ -1100,7 +1131,10 @@ async fn import_expenses(
         let parsed = match expense_row(row, &filed, false) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
-                Ok(()) => crate::ledger::check_accounts(&st, &ctx, &mut d).await.map(|_| (d, date)),
+                Ok(()) => match crate::ledger::check_accounts(&st, &ctx, &mut d).await {
+                    Ok(()) => typed_payments(&st, &ctx, &codes, &mut d).await.map(|_| (d, date)),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
@@ -1143,8 +1177,12 @@ async fn import_expenses(
             report.skipped += 1;
             continue;
         }
-        // The same approval rule as an expense entered by hand.
+        // The same approval rule as an expense entered by hand: until it is approved nothing pays it.
         let pending = purchasing::needs_approval(&rules.expenses, ctx.role, d.totals().total_aed);
+        if pending && !d.paid().is_empty() {
+            report.error("expenses", i, AppError::field("payments", "not_posted"));
+            continue;
+        }
         valid.push((d, date, pending.then(|| "pending".to_string())));
     }
     if let Some(mut tx) = tx.filter(|_| !valid.is_empty()) {

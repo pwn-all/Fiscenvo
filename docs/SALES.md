@@ -192,7 +192,7 @@ Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Fe
 Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when
 enabled. Through an API token, creating or updating a schedule with `auto_issue` or `auto_send` needs
 the `full` scope (`403 insufficient_scope`), as the matching MCP tool does. When invoices need approval ([PURCHASING.md](PURCHASING.md#approvals)), an invoice a
-schedule issues on its own waits for it as one issued by the member the automation runs for. Recurring bills and journals
+schedule issues on its own waits for it as one issued by the member who set the schedule up. Recurring bills and journals
 use the same schedules (`recurring.kind`): [PURCHASING.md](PURCHASING.md#recurring-bills),
 [LEDGER.md](LEDGER.md#recurring-journals).
 

@@ -746,6 +746,78 @@ async fn the_first_revaluation_restates_a_bank_only_currency() {
     );
 }
 
+/// An expected bill of a schedule confirmed by an invoice of another day is a purchase of that day: EUR 1,000 of reverse
+/// charge expected on 5 February at 4.00 and invoiced on the 9th at 4.10 costs AED 4,100 with 205 of VAT and is due 30
+/// days after the invoice, or on its date without terms. What a person typed stays.
+#[tokio::test]
+async fn an_expected_bill_takes_the_rate_and_due_date_of_its_invoice() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES
+        ('cbuae','2018-02-05','EUR','AED',4), ('cbuae','2018-02-09','EUR','AED',4.1) ON CONFLICT DO NOTHING",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha", &format!("fxexp-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let company = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let supplier = json!({ "name": "Cloud Terms Inc", "country": "US", "payment_terms": { "days": 30 } });
+    owner.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
+    for name in ["Cloud Terms Inc", "Cloud Now Inc", "Cloud Typed Inc"] {
+        let schedule = json!({ "frequency": "monthly", "start_date": "2018-02-05", "max_runs": 1,
+            "bill": { "supplier_name": name, "supplier_country": "US", "description": "Hosting", "category": "software",
+                      "currency": "EUR", "net_amount": "1000", "treatment": "reverse_charge" } });
+        owner.ok("POST", &format!("{base}/recurring-bills"), Some(schedule)).await;
+    }
+    owner.ok("POST", &format!("{base}/automation/run"), None).await;
+    let list = owner.ok("GET", &format!("{base}/expenses"), None).await;
+    let bill = |name: &str| list.as_array().unwrap().iter().find(|e| e["supplier_name"] == name).unwrap().clone();
+    let path = |e: &Value| format!("{base}/expenses/{}", e["id"].as_str().unwrap());
+    let shown =
+        |e: &Value| ["exchange_rate", "due_date"].map(|k| e[k].as_str().unwrap_or_default().to_string()).to_vec();
+    let invoice = |number: &str| json!({ "document_number": number, "date": "2018-02-09" });
+
+    let expected = bill("Cloud Terms Inc");
+    assert_eq!(
+        (expected["approval"].as_str(), shown(&expected)),
+        (Some("expected"), vec!["4".into(), "2018-03-07".into()])
+    );
+    let booked = owner.ok("POST", &format!("{}/confirm", path(&expected)), Some(invoice("T-1"))).await;
+    assert_eq!(shown(&booked), ["4.1", "2018-03-11"], "{booked}");
+    assert_eq!(booked["fx_source"], json!({ "provider": "cbuae", "date": "2018-02-09" }));
+    let totals = &booked["totals"];
+    assert_eq!((totals["net_aed"].as_str(), totals["vat_aed"].as_str()), (Some("4100.00"), Some("205.00")), "{totals}");
+    // No terms: due on the invoice's date, or on the day typed when it is confirmed.
+    let expected = bill("Cloud Now Inc");
+    assert_eq!(shown(&expected), ["4", "2018-02-05"]);
+    let mut typed = invoice("N-1");
+    typed["due_date"] = json!("2018-02-01");
+    let (status, err) = owner.call("POST", &format!("{}/confirm", path(&expected)), Some(typed)).await;
+    assert_eq!((status, err["fields"]["due_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    let booked = owner.ok("POST", &format!("{}/confirm", path(&expected)), Some(invoice("N-1"))).await;
+    assert_eq!(shown(&booked), ["4.1", "2018-02-09"]);
+    // A rate and a due date typed on the expected bill stay.
+    let mut edited = bill("Cloud Typed Inc");
+    (edited["exchange_rate"], edited["due_date"]) = (json!("4.25"), json!("2018-04-01"));
+    let edited = owner.ok("PUT", &path(&edited), Some(edited.clone())).await;
+    let booked = owner.ok("POST", &format!("{}/confirm", path(&edited)), Some(invoice("Y-1"))).await;
+    assert_eq!(shown(&booked), ["4.25", "2018-04-01"]);
+}
+
 /// Payments recorded while the rates did not answer: they say so, the period-end checklist counts them, and the
 /// automation run gives them their day's rate once it can be had, never over a typed one nor into closed books. Two
 /// documents at 4.00 settled on a day worth 4.30: a gain of 10,500 × 0.30 = 3,150.00 on the invoice, a loss of

@@ -16,6 +16,8 @@ export type SettlementDoc = {
 	number?: string | null;
 	done: boolean;
 	original?: string | null;
+	/** The fee invoice was recorded before: this settlement paid it. */
+	recorded?: boolean;
 };
 export type Payout = SettlementPayout & { id?: string; bank_line?: { id: string; date: string } | null };
 type Sums = {
@@ -44,6 +46,8 @@ export type SettlementPlan = Sums & {
 	supplier_trn?: string | null;
 	payments: { order: string; amount: string; invoice?: string | null }[];
 	warnings: string[];
+	/** The purchase recorded under the fee invoice's number already, and whether this settlement can pay it. */
+	fee_document?: { id: string; date: string; number?: string | null; open: string; pays: boolean } | null;
 	duplicate: Brief | null;
 	overlaps: Brief[];
 };
@@ -66,7 +70,7 @@ export type Profile = { supplier_name?: string | null; supplier_trn?: string | n
 export type Overview = { settlements: Settlement[]; profiles: Record<Marketplace, Profile>; amazon_plugin: boolean };
 /** Evidence and approval belong to one file. Only the mapping and supplier profile are reusable. */
 export function settlementForm() {
-	return { feeInvoice: '', feeExpense: '', overlapOk: false };
+	return { feeInvoice: '', feeExpense: '', overlapOk: false, otherDocument: false };
 }
 
 export type ImportBody = {
@@ -80,6 +84,8 @@ export type ImportBody = {
 	supplier_trn?: string;
 	orders_invoiced: boolean;
 	overlap_ok?: boolean;
+	/** The fee invoice's number is recorded on another document: book this one too. */
+	allow_duplicate?: boolean;
 	mapping?: SavedMapping;
 };
 

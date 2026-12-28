@@ -1887,6 +1887,10 @@ pub struct RecurringData {
     pub send_to: Vec<String>,
     pub message: Option<String>,
     pub last_error: Option<String>,
+    /// Who set it up as it is now (the server's to write): what it makes waits for approval as this member's own document
+    /// would (`on_behalf`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Uuid>,
     /// A recurring bill (`recurring.kind` "bill", B090): the purchase each run records, dated on the run, covering its
     /// period, due on the supplier's terms.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1938,6 +1942,7 @@ impl Default for RecurringData {
             send_to: Vec::new(),
             message: None,
             last_error: None,
+            maker: None,
             bill: None,
             book: false,
             journal: None,
@@ -2103,6 +2108,7 @@ async fn checked_recurring(
     }
     e.finish()?;
     d.last_error = None;
+    d.maker = Some(ctx.auth.user_id);
     if kind != "invoice" {
         d.subscription = None;
     }
@@ -2914,6 +2920,22 @@ async fn due_day(st: &AppState, ctx: &CompanyCtx, data: &RecurringData, terms: u
     customer.map_or(day + Duration::days(data.due_days.unwrap_or(terms).into()), |t| t.due(day))
 }
 
+/// `ctx` for what a schedule makes: the approval rules see its maker, with the role they have now, whoever opened the
+/// company. A schedule saved before it kept its maker, or whose maker is no longer a member, counts as an accountant's.
+async fn on_behalf(st: &AppState, ctx: &CompanyCtx, data: &RecurringData) -> AppResult<CompanyCtx> {
+    let maker: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT u.id, m.role FROM users u LEFT JOIN memberships m ON m.user_id = u.id AND m.company_id = $1 \
+         AND (m.valid_until IS NULL OR m.valid_until > now()) WHERE u.id = $2",
+    )
+    .bind(ctx.id)
+    .bind(data.maker)
+    .fetch_optional(&st.db)
+    .await?;
+    let (id, role) = maker.unwrap_or((ctx.auth.user_id, None));
+    let role = role.as_deref().and_then(Role::parse).unwrap_or(Role::Accountant);
+    Ok(CompanyCtx { behalf: Some((id, role)), ..ctx.clone() })
+}
+
 /// Creates the next due invoice of one schedule. The run is claimed (row lock + unique run date)
 /// in the transaction that creates the draft, so concurrent callers never bill a customer twice.
 async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms: u32) -> AppResult<RunOutcome> {
@@ -2967,9 +2989,10 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     // leaves this date due, never claimed without its document. A bill or journal into a closed period fails here.
     let kind: String = row.get("kind");
     let due = due_day(st, ctx, &data, terms, date).await;
+    let by = on_behalf(st, ctx, &data).await?;
     let made = match kind.as_str() {
-        "bill" => run_bill(st, ctx, &mut tx, &data, date).await.map(|e| (e.id, Some(e), false)),
-        "journal" => run_journal(st, ctx, &mut tx, &data, date).await.map(|(id, pending)| (id, None, pending)),
+        "bill" => run_bill(st, &by, &mut tx, &data, date).await.map(|e| (e.id, Some(e), false)),
+        "journal" => run_journal(st, &by, &mut tx, &data, date).await.map(|(id, pending)| (id, None, pending)),
         _ => {
             let mut input = data.template.clone();
             if let Some(sub) = &data.subscription {
@@ -3044,7 +3067,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     match kind.as_str() {
         "bill" => {
             if let Some(e) = &bill {
-                crate::expenses::inserted(st, ctx, e).await;
+                crate::expenses::inserted(st, &by, e).await;
                 if e.data.rate_unchecked && data.book {
                     let message = format!(
                         "{date}: no Central Bank rate for {} was found. Check the exchange rate of the expected bill and \
@@ -3061,7 +3084,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             if pending {
                 let j = data.journal.as_ref().expect("checked");
                 let amount = j.lines.iter().map(|l| l.debit).sum();
-                crate::approvals::notify_submitted(st, ctx, "journal", &j.memo, amount).await;
+                crate::approvals::notify_submitted(st, &by, "journal", &j.memo, amount).await;
             }
             ctx.audit(&st.db, "recurring.document_created", made).await;
             return Ok(RunOutcome::Created { invoice: doc, issued: false, send: None });
@@ -3107,6 +3130,8 @@ async fn issue_run(
     if !data.auto_issue {
         return Ok(RunOutcome::Created { invoice: inv, issued: false, send: None });
     }
+    // The company's approval rules apply to a run as to the member who set the schedule up: the draft then waits.
+    let ctx = &on_behalf(st, ctx, data).await?;
     let unchecked = data.template.currency != "AED" && invoices::load(st, ctx, inv).await?.doc.rate_unchecked;
     let mut attempt = if unchecked {
         // A rate nobody checked never goes to a customer by itself: the draft waits, the schedule goes on.
@@ -3117,7 +3142,6 @@ async fn issue_run(
         recurring_error(st, ctx, rid, message, false, None).await?;
         Ok(false)
     } else {
-        // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
         Box::pin(invoices::issue_or_submit(st, ctx, inv, Default::default())).await.map(|s| s.issued())
     };
     // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
@@ -3196,7 +3220,7 @@ async fn run_bill(
     } else {
         Some("expected".to_string())
     };
-    let e = crate::expenses::insert_row(&mut *tx, ctx, b, day, None, approval, Some(ctx.auth.user_id)).await?;
+    let e = crate::expenses::insert_row(&mut *tx, ctx, b, day, None, approval, Some(ctx.maker().0)).await?;
     crate::review::consider_in(tx, ctx, "expense", e.id, Some("rule")).await?;
     Ok(e)
 }

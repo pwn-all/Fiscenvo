@@ -1714,6 +1714,9 @@ should have known of tax evasion in the supply chain. The checks under Decision 
   checks say by then, so the tax is recovered once. A return approved recovering the tax leaves nothing for the next one
   to release. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
+- What a [marketplace gives back of its fee](MARKETPLACES.md#fees-one-expense-input-vat-only-with-the-tax-invoice) is no
+  longer deferred from the day of the credit (reason `credited` in `input_vat.changes`), so the release finds only the rest.
+  It lowers what is held by the input tax the credit itself takes back.
 - Switching it on or off is refused (`409 period_locked`) while that would move the input VAT of a purchase on a day of
   closed books. In a VAT group the representative's own closed days are checked, not the members'.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.

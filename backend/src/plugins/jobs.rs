@@ -318,6 +318,7 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         filed_seq: r.get("filed_seq"),
         // An auditor's grant (they make none) or an ended membership opens nothing: the query above.
         auditor: false,
+        behalf: None,
         turns: st.turns.clone(),
     })
 }

@@ -215,6 +215,11 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
   `POST /direct-debits/collections/:id/{approve,reject}` and its queue entry links its invoice
   ([DIRECT-DEBITS.md](DIRECT-DEBITS.md)).
 
+What a **schedule** makes (recurring invoices issued on their own, booked bills, journals) waits as a document of the member
+who last saved the schedule would, by the role they have now, whoever opens the company when it is due, and is submitted in
+their name. A schedule that does not say who set it up, or whose maker left the company, counts as an accountant's: saving
+it again makes it yours.
+
 Approvers get an email when something is submitted, the maker when it is decided. Automation rules hear `submitted`
 (invoices, orders) and `approved` (orders) ([CUSTOMIZATION.md](CUSTOMIZATION.md)). The requests are rows of
 `approval_requests` (kind, record, state and submitter in plaintext; what was submitted and the decision sealed with
@@ -234,13 +239,14 @@ when two runs meet (`recurring_runs`).
 
 - **Expected bills** (default): each run makes an *expected bill* (`approval: "expected"`), out of the books like one
   waiting for approval: no cost, no input VAT, nothing owed. The supplier's invoice confirms it (`POST
-  /expenses/:id/confirm { document_number, date?, received_on?, updated_at? }`: booked, or waiting for approval as any
-  purchase of that member) or its e-invoice replaces it: an incoming e-invoice suggests the expected bill it most likely
+  /expenses/:id/confirm { document_number, date?, due_date?, received_on?, updated_at? }`: booked, or waiting for approval
+  as any purchase of that member; with another date it takes the Central Bank's rate and the due date by the supplier's
+  terms of that date, unless a person typed them) or its e-invoice replaces it: an incoming e-invoice suggests the expected bill it most likely
   is (`expected_bill`: same supplier, currency, net within 1%), and converting it with `replaces` moves the expected
   bill to the trash in the same transaction, so cost and VAT are there once (Decree-Law Art. 55(1): input tax needs the
   tax invoice).
-- **Booked bills** (`book: true`): each run books the purchase at once (expense approvals apply to the member the
-  automation runs for); a run into a closed period (a filed VAT period or closed books) is not made: the schedule
+- **Booked bills** (`book: true`): each run books the purchase at once (expense approvals apply as to a purchase of the member
+  who set the schedule up, see [Approvals](#approvals)); a run into a closed period (a filed VAT period or closed books) is not made: the schedule
   pauses with the reason and that date is skipped, so resuming it goes on with the next one.
 
 ## Bills by email
@@ -340,6 +346,9 @@ single line sent is stored as the header: one-line purchases post and report the
 - **Imports and reading documents:** rows with the same supplier, document kind, number and date become one
   purchase with a line per row. The header details must agree across all lines. In `POST /import/expenses`
   a repeated row prompts a duplicate warning. Both imports and restores check accounts against the chart.
+  A file's rows take what the form takes: what only Fiscenvo writes (supplier and supply checks, a recovery marked handled,
+  voucher numbers, links, the source of a rate) is dropped, and a payment in a row is checked and valued as one typed on
+  the bill. Restoring a backup keeps them.
   The document reader proposes lines when a document mixes treatments.
   On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
   each line. Map `supplier_country`, `treatment` (`import_goods`), `customs`, `permit_no` and

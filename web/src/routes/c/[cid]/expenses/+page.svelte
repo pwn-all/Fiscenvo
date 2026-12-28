@@ -76,7 +76,7 @@
 	});
 
 	// An expected bill confirmed by the supplier's invoice (`POST /expenses/:id/confirm`).
-	let confirmForm = $state({ number: '', date: '', received_on: '' });
+	let confirmForm = $state({ number: '', date: '', received_on: '', due_date: '' });
 	let confirmErrs = $state<Record<string, string>>({});
 	let confirming = $state(false);
 	async function confirmExpected(ev: SubmitEvent) {
@@ -91,6 +91,7 @@
 				document_number: confirmForm.number,
 				date: confirmForm.date || undefined,
 				received_on: confirmForm.received_on || undefined,
+				due_date: confirmForm.due_date || undefined,
 				updated_at: editing.updated_at
 			});
 			toast(t('wf.confirmed_toast'));
@@ -108,7 +109,7 @@
 		editing = e;
 		prefill = fill;
 		correcting = false;
-		confirmForm = { number: '', date: e?.date ?? '', received_on: '' };
+		confirmForm = { number: '', date: e?.date ?? '', received_on: '', due_date: '' };
 		confirmErrs = {};
 		open = true;
 		get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
@@ -302,11 +303,14 @@
 		<form class="card stack tight expected" onsubmit={confirmExpected} novalidate>
 			<strong>{t('wf.expected')}</strong>
 			<span class="small muted">{t('wf.expected_hint')}</span>
-			<div class="grid c3">
+			<div class="grid c2">
 				<Field id="xp-number" label={t('wf.confirm_number')} bind:value={confirmForm.number} dir="ltr" error={confirmErrs.document_number} />
 				<Field id="xp-date" label={t('wf.confirm_date')} type="date" bind:value={confirmForm.date} error={confirmErrs.date} />
 				<Field id="xp-received" label={t('wf.confirm_received')} type="date" bind:value={confirmForm.received_on} optional error={confirmErrs.received_on} />
+				<Field id="xp-due" label={t('wf.confirm_due')} type="date" bind:value={confirmForm.due_date} optional hint={t('wf.confirm_due_hint')} error={confirmErrs.due_date} />
 			</div>
+			<!-- No rate is published for the day: typed on the bill below, saved, it is kept. -->
+			{#if confirmErrs.exchange_rate}<p class="err small" role="alert">{t('ed.exchange_rate')}: {tc('v', confirmErrs.exchange_rate)}</p>{/if}
 			<div class="row end"><button class="btn primary" type="submit" disabled={confirming}><Icon name="check" size={18} />{t('wf.confirm')}</button></div>
 		</form>
 	{/if}

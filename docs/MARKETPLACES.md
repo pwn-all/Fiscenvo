@@ -68,17 +68,18 @@ arrives, these invoices have already been issued per order, by the marketplace o
 by the seller outside Fiscenvo. Fiscenvo's job is to bring those supplies into the books and into the
 VAT return, in the period of supply. Map the delivery emirate for every sale and refund before grouping the rows. A qualifying registrant
 must supply it during its destination-reporting periods (FTA VATP033). New summaries carry the e-commerce
-flag and the destination, if supplied. For each calendar month and destination the report touches:
+flag and the destination, if supplied. For each destination and each part of a calendar month that one VAT return covers,
+the report makes:
 
 - **one summary simplified tax invoice** to a consumer customer named after the marketplace ("noon
-  customers", "Amazon.ae customers", created on the first import). It is dated on the month's last day with
-  customer money in the report, with the month's net sales on one standard-rated line. The VAT is taken out
+  customers", "Amazon.ae customers", created on the first import). It is dated on the last day with
+  customer money of that part, with its net sales on one standard-rated line. The VAT is taken out
   of the VAT-inclusive amount, so that net + 5% gives the amount back, or comes within one fil of it. It
-  covers the first to the last day of the month in the report. It is numbered in the company's invoice
+  covers the first to the last day of that part in the report. It is numbered in the company's invoice
   series. Being to a consumer, it is never an e-invoice and is never sent to the ASP
   ([E-INVOICING.md](E-INVOICING.md#sales-to-consumers-b2c)). It counts in the VAT return in the period of
   its date;
-- **one or more credit notes** for the month's refunds, split by establishment, online status, e-invoicing treatment and reference limit. Each is a tax credit note (Decree-Law Art. 70, Executive
+- **one or more credit notes** for the refunds of that part, split by establishment, online status, e-invoicing treatment and reference limit. Each is a tax credit note (Decree-Law Art. 70, Executive
   Regulation Art. 60) with the reason *goods returned* (`DL8.61.1.D`, as at the point of sale). It corrects the summaries of the same
   customer and destination (in AED) up to its date, the newest first, each up to what earlier credit notes left on it:
   the first is the credit note's original, the others its further references (at most 50). A summary stands for many
@@ -90,10 +91,12 @@ flag and the destination, if supplied. For each calendar month and destination t
   26.30 and 26.31 leaves nothing. It is worked out again when the credit note
   is issued, so an interrupted import whose summary was credited meanwhile books what is left.
 
-A month, rather than the whole report, keeps the output tax in the VAT period of the supplies: VAT
-periods always start on the first of a month. Customer money is netted **per order, month and destination** before it
+The output tax so stays in the return of the supplies. Most VAT periods start on the first of a month and the part is
+the whole month; a month is split where a return starts within it: the first or last day of the registration, periods the
+FTA changed from a day within a month, or a VAT group joined or left on a day the FTA set
+([TAX-FILING.md](TAX-FILING.md)). Customer money is netted **per order, part of the month and destination** before it
 is split into sales and refunds. A promotion inside an order lowers that order's sale. An order sold and
-refunded in the same month nets to nothing. An order whose money is negative was refunded.
+refunded in the same part nets to nothing; refunded after it, it is a sale and a refund. An order whose money is negative was refunded.
 
 The document notes say what the summary is: the period, the settlement number, and that the
 customers were invoiced by the marketplace or outside Fiscenvo.
@@ -155,6 +158,14 @@ Otherwise the VAT is part of the cost (0% recoverable). When the invoice arrives
 100% on the expense; that is allowed until the VAT period is filed, and Art. 55(2) allows the claim in a
 later period.
 
+**A fee invoice recorded already is paid, not booked again.** When a purchase has the same supplier (by TRN, else by
+name) and the number entered here, whichever way it came (typed, received as an e-invoice, from a bank line or a claim),
+the settlement records what the marketplace kept as a payment of that bill, out of 1160 (`marketplace`), and its input VAT
+stays as recorded. One fee invoice can be paid by several settlements this way. A bill that waits for approval, is paid,
+or has less open than was kept is refused (`409 duplicate`; `fee_document` in the preview): look at it first, or confirm
+that this is another document with the same number (`allow_duplicate`). An invoice received after the settlement is
+refused as a duplicate of the settlement's purchase, as any repeated document is.
+
 A **fee credit** reverses the input VAT attributable to the original fee in the period the credit is
 received (VAT Decree-Law Art. 63(2)). Select the original fee expense. A single exact match for that
 marketplace and supplier can be linked automatically. The supplier must agree by TRN where both
@@ -164,7 +175,10 @@ cannot support a credit. The supplier credit note carries the original invoice n
 For partial credits, Fiscenvo rounds the cumulative share of the input tax recovered on that invoice
 and deducts the amount already reversed by earlier credits. If necessary the credit's effective
 recovery percentage uses up to 12 decimal places so the remaining tax is exact to the fil.
-The original return and expense remain unchanged.
+The original return and expense remain unchanged. While the fee's input VAT is
+[deferred until verified](TAX-FILING.md#deferring-unverified-input-vat), the credit takes back its share in full and as much
+of what is held is no longer deferred: over all returns a fee given back in full recovers nothing, whichever comes first,
+the return, the credit or the release.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,
 and the VAT is probably on a line the mapping missed.
@@ -255,10 +269,10 @@ All under `/api/companies/:cid/marketplaces`.
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
 | GET | `` | – | `{ settlements: Settlement[], profiles: { noon, amazon, other: { supplier_name, supplier_trn, orders_invoiced, customer_id, mapping } }, amazon_plugin }` |
-| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `duplicate`, `overlaps`; nothing is written |
-| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, …) |
+| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `fee_document` (`{ id, date, number, open, pays }` or null), `duplicate`, `overlaps`; nothing is written |
+| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| duplicate \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, …) |
 
-`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, mapping? }`.
+`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, allow_duplicate?, mapping? }`.
 Notes on the fields:
 
 - up to 50,000 rows. `emirate` is a UAE code such as `SHJ` (`422 rows.N.emirate` if invalid or required but absent),
@@ -283,7 +297,8 @@ Warnings:
 `Settlement`: `{ id, status: "importing" | "booked", marketplace, reference, start, end, orders_mode, rows,
 orders, sales, refunds, fees, fee_vat, other, recoverable, fee_invoice, supplier_name, unbooked, left,
 payouts: [{ id, date, amount, reference, bank_line: { id, date } | null }], documents: [{ kind, date, month, emirate,
-amount, vat, total, id, number, done }], payments }`.
+amount, vat, total, id, number, done, original, recorded }], payments }` (`recorded`: the fee invoice was recorded before
+and paid by this settlement).
 
 Bank: `GET /bank/transactions/:id/suggestions` returns `kind: "payout"` candidates; `POST
 /bank/transactions/:id/match` with `{ links: [{ kind: "payout", id }] }` categorises the line to 1160

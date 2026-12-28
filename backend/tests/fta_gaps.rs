@@ -3603,6 +3603,174 @@ async fn input_vat_released_by_a_later_return_is_not_recovered_again() {
     }
 }
 
+/// Decree-Law Art. 63(2) with "defer input VAT until verified": what a marketplace gives back of a fee takes its input tax
+/// back and is no longer deferred, whatever comes first, the return, the credit or the release. Over all returns a fee
+/// of 20,000 with 1,000 of VAT given back in full recovers nothing, and one of which 8,000 with 400 comes back, 600.
+#[tokio::test]
+async fn a_marketplace_fee_given_back_is_no_longer_deferred() {
+    let [(q, q_end), (next, next_end)] = deferral_quarters();
+    let day = |start: &str, d: &str| format!("{}{d}", &start[..8]);
+    let calendar = |on: bool| json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": on });
+    let fees = |reference: &str, date: String, net: &str, vat: &str, invoice: Option<&str>, fee: Option<&str>| {
+        json!({ "marketplace": "other", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+                "reference": reference, "fee_invoice": invoice, "fee_expense_id": fee, "payouts": [],
+                "rows": [{ "date": date, "kind": "fee", "amount": net }, { "date": date, "kind": "fee_vat", "amount": vat }] })
+    };
+    let document = |done: &Value| done["settlement"]["documents"][0]["id"].as_str().unwrap().to_string();
+    // Box 9: the VAT column and the adjustment column.
+    let box9 = |r: &Value| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        (row["vat"].as_str().unwrap().to_string(), row["adjustment"].as_str().unwrap().to_string())
+    };
+    let is = |vat: &str, adjustment: &str| (vat.to_string(), adjustment.to_string());
+    let echo = json!({ "name": "Echo Trading", "trn": "100000000005003", "expected_annual_aed": "120000",
+                       "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+
+    // Filed while deferred, then given back in full, then released.
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let (import, settings) = (format!("{base}/marketplaces/import"), format!("{base}/tax-settings"));
+    let [first, second] = [&q, &next].map(|start| format!("{base}/filings/vat/{start}"));
+    b.ok("POST", &format!("{base}/suppliers"), Some(echo.clone())).await;
+    b.ok("PUT", &settings, Some(calendar(true))).await;
+    b.ok("POST", &import, Some(fees("F-1", day(&q, "05"), "-20000", "-1000", Some("MF-1"), None))).await;
+    assert_eq!(box9(&b.ok("GET", &first, None).await), is("1000.00", "-1000.00"));
+    file_vat(&mut b, &base, &q, &next).await;
+    let done = b.ok("POST", &import, Some(fees("F-2", day(&next, "05"), "20000", "1000", None, None))).await;
+    let credit = b.ok("GET", &format!("{base}/expenses/{}", document(&done)), None).await;
+    assert_eq!(credit["recoverable_percent"], "100", "{credit}");
+    let r = b.ok("GET", &second, None).await;
+    assert_eq!(box9(&r), is("-1000.00", "1000.00"), "{}", r["vat"]["input_vat"]);
+    assert_eq!(r["vat"]["input_vat"]["changes"][0]["reason"], "credited");
+    assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "1000.00");
+    for code in ["1300", "1310", "1160"] {
+        assert_eq!(balance(&mut b, &base, &next_end, code).await, "0.00", "{code}");
+    }
+    // No checks are asked for any more: the release finds the credit, not the whole 1,000 again.
+    b.ok("PUT", &settings, Some(calendar(false))).await;
+    let r = b.ok("GET", &second, None).await;
+    assert_eq!(box9(&r), is("-1000.00", "1000.00"), "{}", r["vat"]["input_vat"]);
+    assert_eq!(box9(&b.ok("GET", &first, None).await), is("1000.00", "-1000.00"), "filed as it was");
+    assert_eq!(balance(&mut b, &base, &next_end, "1300").await, "0.00");
+
+    // Given back in part before the return is filed.
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let (import, settings) = (format!("{base}/marketplaces/import"), format!("{base}/tax-settings"));
+    let [first, second] = [&q, &next].map(|start| format!("{base}/filings/vat/{start}"));
+    b.ok("POST", &format!("{base}/suppliers"), Some(echo)).await;
+    b.ok("PUT", &settings, Some(calendar(true))).await;
+    let done = b.ok("POST", &import, Some(fees("F-1", day(&q, "05"), "-20000", "-1000", Some("MF-1"), None))).await;
+    let fee = document(&done);
+    b.ok("POST", &import, Some(fees("F-2", day(&q, "20"), "8000", "400", None, Some(&fee)))).await;
+    let r = b.ok("GET", &first, None).await;
+    assert_eq!(box9(&r), is("600.00", "-600.00"), "1,000 held on the 5th, 400 of it no more on the 20th");
+    assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "600.00");
+    b.ok("PUT", &settings, Some(calendar(false))).await;
+    assert_eq!(box9(&b.ok("GET", &first, None).await), is("600.00", "0.00"), "never deferred: 1,000 less 400");
+    b.ok("PUT", &settings, Some(calendar(true))).await;
+    file_vat(&mut b, &base, &q, &next).await;
+    b.ok("PUT", &settings, Some(calendar(false))).await;
+    let r = b.ok("GET", &second, None).await;
+    assert_eq!(box9(&r), is("0.00", "600.00"), "{}", r["vat"]["input_vat"]);
+    assert_eq!(balance(&mut b, &base, &next_end, "1310").await, "0.00");
+    assert_eq!(balance(&mut b, &base, &next_end, "1300").await, "600.00");
+}
+
+/// A row of a purchase file says what a person can type on the form: the checks that let input tax be deducted, a write-off
+/// handled or a voucher number in it count for nothing (FTA Decision 13/2026), so it is deferred like one typed in.
+#[tokio::test]
+async fn an_imported_purchase_brings_no_checks_of_its_own() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let [(q, _), _] = deferral_quarters();
+    let echo = json!({ "name": "Echo Trading", "trn": "100000000005003", "expected_annual_aed": "120000",
+                       "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    b.ok("POST", &format!("{base}/suppliers"), Some(echo)).await;
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let row = |number: &str| {
+        let day = format!("{}10", &q[..8]);
+        json!({ "date": day, "supplier_name": "Echo Trading", "supplier_trn": "100000000005003", "description": "Goods",
+                "category": "cost_of_sales", "currency": "AED", "net_amount": "20000", "vat_amount": "1000",
+                "treatment": "standard", "document_number": number, "payment_method": "bank_transfer",
+                "supply_check": { "commercial_reason": "", "market_price": true, "licensed_activity": true,
+                                  "goods_origin": true, "at": format!("{day}T12:00:00Z") },
+                "late_recovery": { "reason": "forgone", "by": "Nobody", "on": day },
+                "voucher": "PV-9", "paid_account": "1010", "document_fx": true })
+    };
+    let done = b.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [row("I-1")] }))).await;
+    assert_eq!(done["created"]["expenses"], 1, "{done}");
+    let mut by_hand = row("I-2");
+    by_hand.as_object_mut().unwrap().remove("paid_account"); // refused on the form unless it is a cash float
+    b.ok("POST", &format!("{base}/expenses"), Some(by_hand)).await;
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let find = |n: &str| list.as_array().unwrap().iter().find(|e| e["document_number"] == n).unwrap().clone();
+    let (imported, typed) = (find("I-1"), find("I-2"));
+    for field in
+        ["supply_check", "late_recovery", "voucher", "paid_account", "document_fx", "input_vat_changes", "totals"]
+    {
+        assert_eq!(imported.get(field), typed.get(field), "{field}");
+    }
+    assert!(imported.get("supply_check").is_none() && imported.get("late_recovery").is_none(), "{imported}");
+    // 2,000 of input tax, all of it held until the supplier and the supplies are verified.
+    let ret = b.ok("GET", &format!("{base}/filings/vat/{q}"), None).await;
+    let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+    assert_eq!((row["vat"].as_str(), row["adjustment"].as_str()), (Some("2000.00"), Some("-2000.00")), "{row}");
+}
+
+/// A payment in a purchase file is checked and valued as one typed in (IAS 21.21-22): a bill in AED has no rate, so AED
+/// 1,000 leave the bank and no exchange difference arises; USD 1,000 at 3.6725 paid at 3.70 lose 27.50.
+#[tokio::test]
+async fn imported_payments_follow_the_rules_of_typed_ones() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    let import = format!("{base}/import/expenses");
+    let bill = |number: &str, currency: &str, payment: Value| {
+        json!({ "date": "2026-10-01", "due_date": "2026-10-31", "supplier_name": "Atlas", "supplier_country": "AE",
+                "description": "Consulting", "category": "professional_fees", "currency": currency,
+                "exchange_rate": if currency == "AED" { Value::Null } else { json!("3.6725") }, "net_amount": "1000",
+                "vat_amount": "0", "treatment": "out_of_scope", "document_number": number, "payments": [payment] })
+    };
+    let paid = |rate: Value| json!({ "date": "2026-10-20", "amount": "1000", "method": "bank_transfer", "rate": rate });
+    let done = b.ok("POST", &import, Some(json!({ "rows": [bill("A-1", "AED", paid(json!("2")))] }))).await;
+    assert_eq!(done["created"]["expenses"], 1, "{done}");
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    assert!(list[0]["payments"][0].get("rate").is_none(), "{}", list[0]);
+    assert_eq!(list[0]["open_balance"], "0.00");
+    for (code, expected) in [("2000", "0.00"), ("1010", "-1000.00"), ("7300", "0.00")] {
+        assert_eq!(balance(&mut b, &base, "2026-10-31", code).await, expected, "{code}");
+    }
+    b.ok("POST", &import, Some(json!({ "rows": [bill("U-1", "USD", paid(json!("3.70")))] }))).await;
+    for (code, expected) in [("2000", "0.00"), ("1010", "-4700.00"), ("7300", "27.50")] {
+        assert_eq!(balance(&mut b, &base, "2026-10-31", code).await, expected, "{code}");
+    }
+    let mut odd = paid(json!("3.70"));
+    odd["account"] = json!("4000");
+    let rows = json!([bill("U-2", "USD", paid(json!("0"))), bill("U-3", "USD", odd)]);
+    let refused = b.ok("POST", &import, Some(json!({ "rows": rows }))).await;
+    assert_eq!(refused["created"]["expenses"], 0, "{refused}");
+    assert_eq!(refused["errors"][0]["fields"], json!({ "payments": "invalid" }));
+    assert_eq!(refused["errors"][1]["fields"], json!({ "payments.0.account": "invalid" }));
+    // Nothing pays a purchase that waits for approval.
+    b.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    let rows = json!({ "rows": [bill("A-2", "AED", paid(Value::Null))] });
+    let waits = accountant.ok("POST", &import, Some(rows)).await;
+    assert_eq!(waits["errors"][0]["fields"], json!({ "payments": "not_posted" }), "{waits}");
+    // A credit limit is an owner's or admin's to set, on the form and in a file; what a row names must exist.
+    let contact = |name: &str| {
+        json!({ "kind": "individual", "name": name, "credit_limit": "5000", "credit_hold": true,
+                "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+    };
+    let mut priced = contact("Priced");
+    priced["price_list_id"] = json!("00000000-0000-4000-8000-000000000001");
+    let rows = json!({ "rows": [contact("From a file"), priced] });
+    let done = accountant.ok("POST", &format!("{base}/import/customers"), Some(rows)).await;
+    assert_eq!(done["created"]["customers"], 1, "{done}");
+    assert_eq!(done["errors"][0]["fields"], json!({ "price_list_id": "invalid" }));
+    accountant.ok("POST", &format!("{base}/customers"), Some(contact("Typed"))).await;
+    let customers = b.ok("GET", &format!("{base}/customers"), None).await;
+    let limited = |c: &Value| c["credit_limit"].is_string() || c["credit_hold"] == true;
+    assert!(!customers.as_array().unwrap().iter().any(limited), "{customers}");
+}
+
 /// B177 with the cash limit: a bill of AED 120,000 to be paid in cash recovers nothing at its tax point (Executive
 /// Regulation Art. 54(3)); paid by bank transfer while its supplier is not verified, the input tax it claims that day is
 /// at risk and deferred from then under "defer input VAT until verified" (FTA Decision 13/2026), and the next return

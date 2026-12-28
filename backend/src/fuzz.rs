@@ -1692,7 +1692,7 @@ mod imports {
         fuzz("marketplace settlement", seeds(&[rows]), DICT, nasty_texts(), 3000, |b| {
             let Ok(rows) = serde_json::from_slice::<Vec<crate::marketplaces::Row>>(b) else { return };
             if let Ok(dates) = crate::marketplaces::validate_rows(&rows) {
-                let _ = crate::marketplaces::sums(&rows, &dates);
+                let _ = crate::marketplaces::sums(&rows, &dates, |d| d);
             }
         });
     }

@@ -127,6 +127,8 @@ export const en = {
 	'wf.confirm_number': 'Supplier’s invoice number',
 	'wf.confirm_date': 'Invoice date',
 	'wf.confirm_received': 'Received on',
+	'wf.confirm_due': 'Due date',
+	'wf.confirm_due_hint': 'Blank: by the supplier’s payment terms.',
 	'wf.confirmed_toast': 'Bill booked',
 
 	'wf.mail.title': 'Mailbox for bills',
@@ -274,6 +276,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'wf.confirm_number': 'رقم فاتورة المورد',
 	'wf.confirm_date': 'تاريخ الفاتورة',
 	'wf.confirm_received': 'تم استلامها في',
+	'wf.confirm_due': 'تاريخ الاستحقاق',
+	'wf.confirm_due_hint': 'إذا تُرك فارغًا: حسب شروط الدفع لدى المورد.',
 	'wf.confirmed_toast': 'تم تسجيل الفاتورة',
 	'wf.mail.title': 'صندوق بريد للفواتير',
 	'wf.mail.intro': 'يرسل الموردون الفواتير عبر البريد الإلكتروني إلى صندوق البريد هذا: تصل ملفات PDF والصور إلى صندوق الوارد الخاص بالمستندات، بينما تصل الفواتير الإلكترونية بتنسيق XML إلى قسم الفواتير الإلكترونية الواردة، مع ذكر اسم المرسل. استخدم صندوق بريد أو مجلدًا مخصصًا للفواتير فقط.',

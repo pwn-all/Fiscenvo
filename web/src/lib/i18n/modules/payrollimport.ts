@@ -60,6 +60,7 @@ export const en = {
 	'v.not_active': 'is not employed in this month',
 	'v.conflicting_ids': 'identifiers point to different employees',
 	'v.duplicate': 'appears more than once',
+	'v.not_posted': 'Not possible before the purchase is approved',
 	'v.unknown': 'is not an employee yet',
 	'pim.hired_again': 'Hired again? Enter the new joining date: the row then makes a new employee.',
 };
@@ -125,6 +126,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.not_active': 'غير موظف في هذا الشهر',
 	'v.conflicting_ids': 'المعرّفات تشير إلى موظفين مختلفين',
 	'v.duplicate': 'مكرر أكثر من مرة',
+	'v.not_posted': 'غير ممكن قبل اعتماد عملية الشراء',
 	'v.unknown': 'ليس موظفًا بعد',
 	'pim.hired_again': 'هل عُيّن من جديد؟ أدخل تاريخ الالتحاق الجديد: يصبح الصف عندئذ موظفًا جديدًا.',
 };

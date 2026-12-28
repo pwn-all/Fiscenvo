@@ -46,7 +46,9 @@
 	const feeCredit = $derived(Number(sumAmounts((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
 	const feeOptions = $derived(overview.settlements.filter((s) => s.status === 'booked' && s.marketplace === marketplace)
 		.flatMap((s) => s.documents.filter((d) => d.kind === 'expense' && !!d.id && Number(d.vat) > 0)
-			.map((d) => ({ value: d.id!, label: [day(d.date), s.supplier_name, s.fee_invoice, s.reference, money(d.total)].filter(Boolean).join(' · ') }))));
+			.map((d) => ({ value: d.id!, label: [day(d.date), s.supplier_name, s.fee_invoice, s.reference, money(d.total)].filter(Boolean).join(' · ') })))
+		// One fee invoice can be paid by several settlements.
+		.filter((o, i, all) => all.findIndex((x) => x.value === o.value) === i));
 	const net = $derived(mapped ? sumAmounts(mapped.rows.map((r) => r.amount)) : '0.00');
 
 	function reset() {
@@ -143,6 +145,7 @@
 			supplier_trn: supplierTrn.replace(/\s/g, '') || undefined,
 			orders_invoiced: ordersInvoiced,
 			overlap_ok: form.overlapOk,
+			allow_duplicate: form.otherDocument,
 			mapping: file ? saveMapping(read, file.headers, preset) : undefined
 		};
 	}
@@ -202,7 +205,7 @@
 
 	const locked = $derived((plan?.warnings ?? []).filter((w) => w.startsWith('period_locked:')));
 	const bookedAlready = $derived(plan?.duplicate?.status === 'booked');
-	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate));
+	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate) && (!plan.fee_document || plan.fee_document.pays));
 	const warning = (w: string) => (w.startsWith('period_locked:') ? t('mkt.w.period_locked', { date: day(w.slice(14)) }) : tc('mkt.w', w));
 	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length && (!order.sample || !!read.date_format) : true);
 	function jump(n: number) {
@@ -313,7 +316,7 @@
 			<div class="grid c3">
 				<Field id="mkt-supplier" label={t('mkt.supplier')} bind:value={supplierName} hint={t('mkt.supplier_hint')} maxlength={200} oninput={changed} />
 				<Field id="mkt-trn" label={t('mkt.supplier_trn')} bind:value={supplierTrn} inputmode="numeric" maxlength={20} optional oninput={changed} />
-				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={form.feeInvoice} maxlength={100} optional oninput={changed} />
+				<Field id="mkt-fee-invoice" label={t('mkt.fee_invoice')} bind:value={form.feeInvoice} maxlength={100} optional oninput={() => ((form.otherDocument = false), changed())} />
 			</div>
 			{#if feeCredit}
 				<Picker id="mkt-fee-expense" label={t('mkt.fee_expense')} bind:value={form.feeExpense} options={feeOptions} onchange={changed} />
@@ -355,6 +358,14 @@
 						<div class="alert warn stack tight">
 							<span>{t('mkt.overlap', { periods: plan.overlaps.map((o) => `${o.reference ?? ''} ${day(o.start)} – ${day(o.end)}`.trim()).join(', ') })}</span>
 							<label class="check"><input type="checkbox" bind:checked={form.overlapOk} /><span>{t('mkt.overlap_ok')}</span></label>
+						</div>
+					{/if}
+					{#if plan.fee_document?.pays}
+						<div class="alert small">{t('mkt.fee_recorded_pays', { date: day(plan.fee_document.date) })}</div>
+					{:else if plan.fee_document || form.otherDocument}
+						<div class="alert warn stack tight">
+							{#if plan.fee_document}<span>{t('mkt.fee_recorded', { date: day(plan.fee_document.date), open: money(plan.fee_document.open) })}</span>{/if}
+							<label class="check"><input type="checkbox" bind:checked={form.otherDocument} disabled={busy} onchange={check} /><span>{t('mkt.fee_other_document')}</span></label>
 						</div>
 					{/if}
 					{#each plan.warnings.filter((w) => w !== 'no_payout' || !payouts.length) as w (w)}

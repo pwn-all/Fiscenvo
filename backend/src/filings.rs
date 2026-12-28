@@ -1417,7 +1417,21 @@ async fn deferrals_with(
         if let Some(w) = window {
             // The filed return's amount is the record; until then, what the purchase holds now (`input_vat_changes_with`).
             let amount = filed(tp).and_then(|f| f.deferred.get(&e.id)).copied();
-            out.insert(e.id, expenses::Deferral { from: w.0, until: w.1, amount });
+            out.insert(e.id, expenses::Deferral { from: w.0, until: w.1, amount, credits: Vec::new() });
+        }
+    }
+    // What a marketplace gave back of a fee is no longer deferred (Decree-Law Art. 63(2)): the credit takes back the
+    // input tax itself, whether the fee's was recovered before, is recovered later or never is.
+    if !out.is_empty() {
+        // Either may have been corrected since by a copy of it (`expenses::reverse`).
+        let now = |id: Uuid| purchases.iter().find(|e| e.id == id || e.data.corrects == Some(id));
+        for (fee, credit) in crate::marketplaces::fee_credits(st, ctx).await? {
+            if let Some((fee, credit)) = now(fee).zip(now(credit))
+                && let Some(w) = out.get_mut(&fee.id)
+                && let Some(day) = credit.data.tax_point()
+            {
+                w.credits.push((day, -credit.data.totals().recoverable_vat_aed));
+            }
         }
     }
     Ok(out)
@@ -1568,7 +1582,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     inp.unverified = crate::verification::at_risk(st, ctx, &claimed, filer.map(|f| f.2)).await?;
     let windows = Box::pin(deferrals(st, ctx, filer)).await?;
     for e in &mut inp.history {
-        e.deferral = windows.get(&e.id).copied();
+        e.deferral = windows.get(&e.id).cloned();
     }
     let sources = einvoice_sources(st, ctx, &inp.history, live_from).await?;
     inp.missing =
@@ -1585,7 +1599,13 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     // Historical purchases are absent from this period's expenses. Flag expired suspensions for voluntary disclosure,
     // including any legacy late release, until marked handled (`expenses::mark_late_recovery`).
     inp.expired.extend(inp.history.iter().filter(|e| e.data.late_recovery.is_none()).filter_map(|e| {
-        let expenses::Deferral { from, until: release, .. } = e.deferral?;
+        let expenses::Deferral { from, until: release, amount, credits } = e.deferral.as_ref()?;
+        let (from, release) = (*from, *release);
+        // Credits took all of it back: nothing is left to disclose.
+        let back: Decimal = credits.iter().map(|c| c.1).sum();
+        if !back.is_zero() && back >= amount.unwrap_or_else(|| e.data.supplier_input_vat()) {
+            return None;
+        }
         // A bill the cash limit took counts from the day it claimed its input tax (`deferrals`).
         let received = if e.data.cash_blocked() { from } else { e.data.received()? };
         let next = vat_period(&cal, vat_period(&cal, received).end.next_day()?);
@@ -1597,7 +1617,8 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     // The purchases of the tax year before the period (its wash-up) up to the period's end, and of the tax year of each
     // purchase released from deferral in it (its share of that year's wash-up waited for it); the scheme's assets bring
     // their own purchase.
-    let released = |e: &&StoredExpense| e.deferral.and_then(|w| w.until).is_some_and(|u| p.start <= u && u <= p.end);
+    let released =
+        |e: &&StoredExpense| e.deferral.as_ref().and_then(|w| w.until).is_some_and(|u| p.start <= u && u <= p.end);
     let from = inp
         .history
         .iter()
@@ -1610,7 +1631,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let (mut expenses, disposals, capital) = ledger::recovery_sources(st, ctx, from, p.end).await?;
     expenses.retain(|e| !internal(e)); // as in the boxes
     for e in &mut expenses {
-        e.deferral = windows.get(&e.id).copied();
+        e.deferral = windows.get(&e.id).cloned();
     }
     let invoices = inp.invoices.iter().chain(&inp.others).collect();
     // A cash-blocked purchase may first be claimed in a later tax year.
@@ -2223,7 +2244,7 @@ fn vat_figures(
     // and its release are recorded all the same, at nil, as its share of the year's wash-up waits with it
     // (`recovery::deferred_shares`; `deferred_of` reads them once filed).
     for e in &inp.history {
-        let (Some(w), p) = (e.deferral, inp.history_days.get(&e.id).unwrap_or(&inp.period)) else { continue };
+        let (Some(w), p) = (&e.deferral, inp.history_days.get(&e.id).unwrap_or(&inp.period)) else { continue };
         for (day, reason) in [(Some(w.from), "deferred"), (w.until, "released")] {
             if let Some(date) = day.filter(|d| p.start <= *d && *d <= p.end)
                 && !changes.iter().any(|(x, c)| x.id == e.id && c.reason == reason)
@@ -2448,8 +2469,11 @@ fn vat_figures(
     let unverified = inp.unverified.iter().map(|(id, _)| id.to_string()).collect();
     check(&mut checks, "input_tax_supplier_unverified", "warning", unverified);
     check(&mut checks, "expense_unreadable", "error", inp.unreadable.iter().map(Uuid::to_string).collect());
-    let adjusted: std::collections::BTreeSet<Uuid> =
-        changes.iter().filter(|(_, c)| !matches!(c.reason, "deferred" | "released")).map(|(e, _)| e.id).collect();
+    let adjusted: std::collections::BTreeSet<Uuid> = changes
+        .iter()
+        .filter(|(_, c)| !matches!(c.reason, "deferred" | "released" | "credited"))
+        .map(|(e, _)| e.id)
+        .collect();
     check(&mut checks, "input_tax_adjusted", "info", adjusted.iter().map(Uuid::to_string).collect());
     // Deferred until verified (B177): out of box 9 here, and released here (docs/TAX-FILING.md).
     let by_reason = |r: &str| changes.iter().filter(|(_, c)| c.reason == r).map(|(e, _)| e.id.to_string()).collect();
@@ -5153,7 +5177,7 @@ async fn group_inputs(
     // Each pooled purchase's deferral until verified, as its member's return in the group works it out (`deferrals`):
     // its share of the group's wash-up waits with it (`recovery::group_adjustments`).
     let mut deferred: std::collections::HashMap<Uuid, expenses::Deferral> =
-        all.history.iter().filter_map(|e| Some((e.id, e.deferral?))).collect();
+        all.history.iter().filter_map(|e| Some((e.id, e.deferral.clone()?))).collect();
     // An unpaid bill may be older than the wash-up year: its original period is pooled too (`from`).
     let (mut expenses, mut disposals, mut capital, mut income) = (vec![], vec![], vec![], vec![]);
     // Members that left before the period: their purchases of their days in still share the group's wash-up.
@@ -5185,7 +5209,7 @@ async fn group_inputs(
         }
         // A member in the group for part of the period (a day the FTA set) brings its documents of those days only.
         let mut x = vat_inputs(st, &c, &m.part(p).unwrap_or(*p), Some((ctx, m, &supplies))).await?;
-        deferred.extend(x.history.iter().filter_map(|e| Some((e.id, e.deferral?))));
+        deferred.extend(x.history.iter().filter_map(|e| Some((e.id, e.deferral.clone()?))));
         x.others.retain(valid);
         // Box 1a-1g of the member's own establishment when a document names none (`vat_figures` takes the profile's).
         for i in x.invoices.iter_mut().chain(&mut x.others) {
@@ -5259,7 +5283,7 @@ async fn group_inputs(
         }
     }
     for e in &mut expenses {
-        e.deferral = deferred.get(&e.id).copied();
+        e.deferral = deferred.get(&e.id).cloned();
     }
     let mut docs = recovery::Docs {
         assigned: None,

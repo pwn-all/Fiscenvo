@@ -117,6 +117,8 @@ pub struct CompanyCtx {
     pub filed_seq: i64,
     /// An auditor (B161): an accountant who reads every area their role reaches and the audit log, and changes nothing.
     pub auditor: bool,
+    /// The member whose schedule is making a document now, with their role, whoever has the company open (`maker`).
+    pub(crate) behalf: Option<(Uuid, Role)>,
     pub(crate) turns: crate::db::Turns,
 }
 
@@ -266,8 +268,15 @@ impl CompanyCtx {
             books_closed_until,
             filed_seq,
             auditor,
+            behalf: None,
             turns: st.turns.clone(),
         })
+    }
+
+    /// Whose document this is and by which role the approval rules judge it: the session's member, but for what a
+    /// schedule makes, which is its maker's. Rights and the audit trail stay the session's.
+    pub(crate) fn maker(&self) -> (Uuid, Role) {
+        self.behalf.unwrap_or((self.auth.user_id, self.role))
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {

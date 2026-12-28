@@ -584,6 +584,15 @@ pub(crate) async fn refuse_same_trn(
     }
 }
 
+/// What a new customer names, typed or from a file, must exist; the credit limit and hold are an owner's or admin's to set.
+pub(crate) async fn check_new(st: &AppState, ctx: &CompanyCtx, data: &mut CustomerData) -> AppResult<()> {
+    if ctx.role < Role::Admin {
+        (data.credit_limit, data.credit_hold) = (None, false);
+    }
+    crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
+    crate::dimensions::check_default(st, ctx, &data.dims, "dims").await
+}
+
 /// Validates and stores a customer (used by the API, the AI agent and plugins). `allow_duplicate`: past another
 /// customer with the same TRN.
 pub async fn insert(
@@ -595,8 +604,7 @@ pub async fn insert(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
-    crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
-    crate::dimensions::check_default(st, ctx, &data.dims, "dims").await?;
+    check_new(st, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     if !allow_duplicate {
