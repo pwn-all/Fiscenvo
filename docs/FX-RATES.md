@@ -199,7 +199,8 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 - **The provider did not answer**: the payment is recorded all the same, at the document's rate for the time being, and
   keeps the day it lacks a rate for (`rate_missing`; the invoice shows it, and the
   [period close](LEDGER.md#closing-a-period) counts such payments). The automation run asks again, at most every ten
-  minutes, and gives the payment its own day's rate with the exchange difference, as if it had been there at once. A day
+  minutes, and gives the payment its own day's rate with the exchange difference, as if it had been there at once, also in the
+  [AML records](COMPLIANCE.md). A day
   the provider refuses does not hold up the others: after three days without an answer a run goes on with the rates at
   hand, and the next run starts from another day.
   Not in a closed period, whose books stay as they were closed, and never over a rate given meanwhile.

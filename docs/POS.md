@@ -271,7 +271,7 @@ sales. Sync the register before clearing any data.
   one: quantities of at most 4 decimals, 200 lines, a rate published on the day or the day before, the tax-free tag's
   scheme and minimum, and AED 55,000 of cash from nobody named where the company's AML profile looks at cash
   ([COMPLIANCE.md](COMPLIANCE.md)).
-- **Prices of this register only.** The till sells from the catalogue it read for the open session. When that could not be
+- **Prices of this register only.** The till sells from the catalogue it read for the open session, and shows no item before it is there. When it could not be
   read as the register opened, there is nothing to sell until the network is back; the till asks again by itself.
 - **Always a price.** A quantity can reach a price of the price list in another currency than the sale's. The line then says
   that the item has no price in the sale's currency, and the sale cannot be paid until the quantity changes.

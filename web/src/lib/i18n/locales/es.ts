@@ -13257,4 +13257,9 @@ export const es: Record<string, string> = {
   "pos.no_catalogue": "Aún no se han leído los precios de esta caja: la venta empezará cuando vuelva la red.",
   "err.settlement_payment": "Este pago lo registró una liquidación del marketplace y permanece con ella. Corrija el documento con una nota de crédito.",
   "v.order_currency": "Un anticipo se emite en la moneda de su pedido de venta: restablézcala, o elimine este borrador y solicite el anticipo desde el pedido",
+  "bank.identified": "Movimientos ya importados que toman el identificador del banco: {n}",
+  "inb.bill_changed": "La factura prevista se modificó entretanto. Revise lo que se toma de ella y registre después la factura.",
+  "inb.bill_unsure": "Varios proveedores encajan con esta factura (un mismo registro de IVA o un mismo nombre). Marque esta casilla solo si la factura prevista es del mismo proveedor.",
+  "err.pending_start": "Un cambio de plan aún espera la próxima factura. Cambie la fecha de inicio cuando se haya creado esa factura.",
+  "err.order_answered": "El proveedor ya respondió a este pedido, así que el pedido sigue siendo suyo. Cree un pedido nuevo para el otro proveedor.",
 };

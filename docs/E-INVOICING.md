@@ -663,12 +663,13 @@ An e-invoice's issue date (IBT-002) is the day it is issued; the day of the supp
 6(4)-(5)) where they belong. From the company's **mandatory** go-live (when lateness is penalised, Cabinet
 Decision 173/2026) an e-invoice dated another day is refused (`422 issue_date: must_be_today`); the invoice page
 offers **Date it today** (the draft's date becomes its date of supply, but for a continuous supply, taxed on its invoice's
-day; its due date follows the terms again) or,
+day; its due date follows the terms again; when its date of supply moves, it takes the Central Bank's rate of the new one) or,
 for a tax invoice issued on paper while the e-invoicing system was down (MoF guidelines App. 3 §15.3), keeping the
 date with its reason (`issue_date_reason`). A voluntary adopter is not held to it before its mandatory date;
 consumers' simplified tax invoices and excluded transactions are no e-invoices. A recurring invoice issued by
 automation after its day is issued today when the rule refuses it, with its day as the date of supply, or today's for a
-continuous supply.
+continuous supply, at the Central Bank's rate of that date (Decree-Law Art. 69). Without one it stays a draft with its rate to
+be checked.
 
 The issue time (IBT-168) is written only when the moment it was issued falls on its issue date in Gulf time, so no
 document states a moment that never existed; a sale a till made without the network keeps the moment it was made

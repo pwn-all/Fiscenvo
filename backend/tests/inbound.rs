@@ -1121,13 +1121,14 @@ async fn an_e_invoice_takes_over_what_was_confirmed_about_the_expected_bill() {
     // A line too many fits no line of the invoice.
     let mut odd = kept.clone();
     odd["lines"] = json!([kept["lines"][0], kept["lines"][0]]);
-    let body = json!({ "replaces": expected["id"], "kept": odd });
+    let version = &expected["updated_at"];
+    let body = json!({ "replaces": expected["id"], "replaces_updated_at": version, "kept": odd });
     let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(body)).await;
     assert_eq!((status, err["fields"]["kept.lines"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
     // And changeable: the private share does not fit this invoice.
     let mut changed = kept.clone();
     changed["private_percent"] = json!("0");
-    let body = json!({ "replaces": expected["id"], "kept": changed });
+    let body = json!({ "replaces": expected["id"], "replaces_updated_at": version, "kept": changed });
     let e = ceo.ok("POST", &format!("{path}/convert"), Some(body)).await["expense"].clone();
     assert_eq!(
         (e["service_start"].as_str(), e["service_end"].as_str()),
@@ -1140,6 +1141,137 @@ async fn an_e_invoice_takes_over_what_was_confirmed_about_the_expected_bill() {
     let debit =
         |code: &str| tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap()["debit"].clone();
     assert_eq!((debit("6800"), debit("1400")), (json!("3100.00"), json!("33400.00")), "{tb}");
+}
+
+/// Oasis and Palm are members of one VAT group (one TRN), each with a profile. An order of AED 1,000 and an expected bill,
+/// its VAT not recovered, are Oasis's: Palm's invoice of 1,000 and 50 of VAT touches neither and recovers 50. One under a
+/// third name offers both to choose, taking over the bill as it is now: 40% of 50 is 20, once a colleague's change was seen.
+#[tokio::test]
+async fn a_received_invoice_matches_what_is_of_its_own_supplier() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("members-{run}@inbound.ae"), "correct horse battery staple").await;
+    let buyer = company(&mut ceo, "Falcon Trading LLC", "100765432100003").await;
+    let trn = "100123456700003";
+    for name in ["Oasis Paper LLC", "Palm Paper LLC"] {
+        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(json!({ "name": name, "trn": trn }))).await;
+    }
+    let order = json!({ "supplier": { "name": "Oasis Paper LLC", "trn": trn, "country": "AE" }, "issue_date": "2026-12-01",
+        "currency": "AED", "lines": [{ "description": "A4 paper, box", "quantity": "100", "unit_code": "C62",
+        "unit_price": "10", "tax_category": "S" }] });
+    let order = ceo.ok("POST", &format!("{buyer}/purchase-orders"), Some(order)).await["id"].clone();
+    let order_url = format!("{buyer}/purchase-orders/{}", order.as_str().unwrap());
+    ceo.ok("POST", &format!("{order_url}/mark-sent"), None).await;
+    let schedule = json!({ "frequency": "monthly", "start_date": "2026-12-01", "max_runs": 1,
+        "bill": { "supplier_name": "Oasis Paper LLC", "supplier_trn": trn, "description": "Paper", "category": "office",
+                  "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard",
+                  "recoverable_percent": "0" } });
+    ceo.ok("POST", &format!("{buyer}/recurring-bills"), Some(schedule)).await;
+    ceo.ok("POST", &format!("{buyer}/automation/run"), None).await;
+    let bills = ceo.ok("GET", &format!("{buyer}/expenses"), None).await;
+    let expected = bills.as_array().unwrap().iter().find(|e| e["approval"] == "expected").unwrap().clone();
+    let expected_url = format!("{buyer}/expenses/{}", expected["id"].as_str().unwrap());
+    let upload = async |b: &mut Browser, number: &str, name: &str| {
+        let xml = include_str!("fixtures/supplier-invoice.xml")
+            .replace("GP-2026-0412", number)
+            .replace("Gulf Paper Trading LLC", name);
+        let up = b.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+        format!("{buyer}/inbound/{}", up["id"].as_str().unwrap())
+    };
+
+    let path = upload(&mut ceo, "PALM-1", "Palm Paper LLC").await;
+    let shown = ceo.ok("GET", &path, None).await;
+    assert_eq!(
+        (&shown["purchase_order"], &shown["order_choices"], &shown["expected_bill"]),
+        (&Value::Null, &json!([]), &Value::Null),
+        "{shown}"
+    );
+    for (field, id) in [("purchase_order_id", &order), ("replaces", &expected["id"])] {
+        let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(json!({ field: id }))).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    }
+    let booked = ceo.ok("POST", &format!("{path}/convert"), Some(json!({}))).await["expense"].clone();
+    assert_eq!(booked["totals"]["recoverable_vat_aed"], "50.00", "{booked}");
+    assert_eq!(ceo.ok("GET", &order_url, None).await["status"], "sent");
+    assert_eq!(ceo.ok("GET", &expected_url, None).await["approval"], "expected");
+
+    let path = upload(&mut ceo, "GROUP-1", "The Paper Group").await;
+    let shown = ceo.ok("GET", &path, None).await;
+    assert_eq!((&shown["purchase_order"], &shown["order_choices"][0]["id"]), (&Value::Null, &order), "{shown}");
+    let bill = shown["expected_bill"].clone();
+    assert_eq!((&bill["id"], &bill["unsure"]), (&expected["id"], &json!(true)));
+    // A colleague corrects the expected bill while the invoice is looked at.
+    let mut corrected = ceo.ok("GET", &expected_url, None).await;
+    corrected["recoverable_percent"] = json!("40");
+    ceo.ok("PUT", &expected_url, Some(corrected)).await;
+    let convert = |bill: &Value, version: Value| json!({ "purchase_order_id": order, "replaces": bill["id"], "replaces_updated_at": version, "kept": bill["kept"] });
+    let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(convert(&bill, Value::Null))).await;
+    assert_eq!(
+        (status, err["fields"]["replaces_updated_at"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let stale = convert(&bill, bill["updated_at"].clone());
+    let (status, err) = ceo.call("POST", &format!("{path}/convert"), Some(stale)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("expense_changed")), "{err}");
+    let bill = ceo.ok("GET", &path, None).await["expected_bill"].clone();
+    let fresh = convert(&bill, bill["updated_at"].clone());
+    let booked = ceo.ok("POST", &format!("{path}/convert"), Some(fresh)).await["expense"].clone();
+    assert_eq!(booked["totals"]["recoverable_vat_aed"], "20.00", "{booked}");
+    assert_ne!(ceo.ok("GET", &order_url, None).await["status"], "sent", "billed");
+}
+
+/// An invoice that names AED over amounts in USD, 1,050 of which 100 is prepaid: once the person says USD, the USD advance
+/// of that supplier is there to choose, and not the one of the other member of its VAT group. 950 stay to pay.
+#[tokio::test]
+async fn a_corrected_currency_finds_its_advance() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("prepaid-{run}@inbound.ae"), "correct horse battery staple").await;
+    let buyer = company(&mut ceo, "Falcon Trading LLC", "100765432100003").await;
+    let trn = "100123456700003";
+    let mut advances = Vec::new();
+    for name in ["Oasis Paper LLC", "Palm Paper LLC"] {
+        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(json!({ "name": name, "trn": trn }))).await;
+        let advance = json!({ "date": "2026-12-02", "supplier_name": name, "supplier_trn": trn, "description": "Advance",
+            "category": "supplier_advance", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "100",
+            "vat_amount": "0", "treatment": "out_of_scope", "payment_method": "bank_transfer" });
+        advances.push(ceo.ok("POST", &format!("{buyer}/expenses"), Some(advance)).await["id"].clone());
+    }
+    let xml = include_str!("fixtures/supplier-invoice.xml")
+        .replace("Gulf Paper Trading LLC", "Palm Paper LLC")
+        .replace(r#"currencyID="AED""#, r#"currencyID="USD""#)
+        .replace(
+            r#"<cbc:PayableAmount currencyID="USD">1050.00"#,
+            r#"<cbc:PrepaidAmount currencyID="USD">100.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="USD">950.00"#,
+        );
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+    let path = format!("{buyer}/inbound/{}", up["id"].as_str().unwrap());
+    assert_eq!(ceo.ok("GET", &path, None).await["advances"], json!([]));
+    let shown = ceo.ok("GET", &format!("{path}?currency=USD&exchange_rate=3.6725"), None).await;
+    let offered: Vec<&Value> = shown["advances"].as_array().unwrap().iter().map(|a| &a["id"]).collect();
+    assert_eq!(offered, [&advances[1]], "{shown}");
+    let body =
+        json!({ "currency": "USD", "exchange_rate": "3.6725", "advance_id": advances[1], "confirm": "As agreed" });
+    let booked = ceo.ok("POST", &format!("{path}/convert"), Some(body)).await["expense"].clone();
+    assert_eq!(
+        (booked["currency"].as_str(), booked["open_balance"].as_str()),
+        (Some("USD"), Some("950.00")),
+        "{booked}"
+    );
 }
 
 #[tokio::test]

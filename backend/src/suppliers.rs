@@ -376,6 +376,32 @@ pub fn payee<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'
     }
 }
 
+/// Whether a received document of `trn` and `name` is of the supplier of a record (an order, an expected bill, an advance)
+/// linked to profile `link`: by the profiles both belong to, as members of a VAT group share a TRN; by TRN or name where
+/// there are none. `Some(false)`: perhaps, as several profiles fit: a person says so. `None`: it is not.
+pub fn received_from(
+    all: &[Profile],
+    (trn, name): (Option<&str>, &str),
+    link: Option<Uuid>,
+    (of_trn, of_name): (Option<&str>, &str),
+) -> Option<bool> {
+    let fit = |trn, name| all.iter().filter(|p| p.data.is(trn, name)).map(|p| p.id).collect::<Vec<_>>();
+    let known = |id: &Uuid| all.iter().any(|p| p.id == *id);
+    let sender = fit(trn, name);
+    let record = match link {
+        Some(id) => Some(id).filter(known),
+        None => payee(all, of_trn, of_name).map(|p| p.id),
+    };
+    match (payee(all, trn, name), record) {
+        (Some(p), Some(id)) => (p.id == id).then_some(true),
+        (None, Some(id)) if !sender.is_empty() => sender.contains(&id).then_some(false),
+        _ => {
+            let unsure = sender.len() > 1 || fit(of_trn, of_name).len() > 1 || link.is_some_and(|id| !known(&id));
+            same(trn, name, of_trn, of_name).then_some(!unsure)
+        }
+    }
+}
+
 /// Links a bill saved with a new supplier to its profile: the one chosen (`supplier_id`, which must be that
 /// supplier's: `422 supplier_id: invalid`), else `payee`.
 pub fn link_to(all: &[Profile], d: &mut crate::expenses::ExpenseData) -> AppResult<()> {
@@ -822,6 +848,20 @@ mod tests {
         assert_eq!(shown(&all, &order("Dana", Some(1))), Some(1), "somebody chose");
         assert_eq!(shown(&all[..1], &order("Oasis LLC", None)), Some(1), "one alone fits it however it is spelled");
         assert_eq!(shown(&all[..1], &order("Palm", Some(2))), None, "its profile is gone: not another member's");
+        // An invoice of Palm is no match of what Oasis was ordered or paid; one of either's registration under another
+        // name is somebody's to say; with no profile, or one alone, the registration says it.
+        let from = |all: &[Profile], name: &str, link: Option<u128>, of: &str| {
+            received_from(all, (trn, name), link.map(Uuid::from_u128), (trn, of))
+        };
+        assert_eq!(from(&all, "Palm", Some(1), "Oasis"), None);
+        assert_eq!(from(&all, "Palm", None, "Oasis"), None, "a record from before links");
+        assert_eq!(from(&all, "PALM", Some(2), "Palm LLC"), Some(true));
+        assert_eq!(from(&all, "Dana", Some(1), "Oasis"), Some(false));
+        assert_eq!(from(&all, "Palm", None, "Dana"), Some(false));
+        assert_eq!(from(&all[1..], "Palm", Some(1), "Oasis"), Some(false), "its profile is gone");
+        assert_eq!(from(&all[1..], "Dana", None, "Oasis"), Some(true), "one alone");
+        assert_eq!(from(&[], "Dana", None, "Oasis"), Some(true));
+        assert_eq!(received_from(&all, (Some("100765432100003"), "Palm"), None, (trn, "Palm")), None);
         assert_eq!(v::fold("\u{ff21}\u{ff23}\u{ff2d}\u{ad}  Ltd"), "acm ltd");
     }
 }

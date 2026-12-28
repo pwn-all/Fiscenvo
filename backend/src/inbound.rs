@@ -1805,6 +1805,8 @@ struct ConvertIn {
     /// The expected bill (a recurring bill's, `expenses::expected_for`) this invoice is: it goes to the trash as the
     /// invoice is booked, so the cost and its VAT are there once.
     replaces: Option<Uuid>,
+    /// The version of that bill the person was shown; needed with `kept`, which was read from it.
+    replaces_updated_at: Option<String>,
     /// What it takes over from that bill, as the person left it; absent: all the person had confirmed about the bill.
     kept: Option<Kept>,
     /// Goods booked as imported: "reverse_charge" (default) or "suspended", and their value for customs in the
@@ -1999,11 +2001,13 @@ async fn convert(
             "A customer raised this for you: it is booked as your sale",
         ));
     }
+    let profiles = crate::suppliers::load_all(st, ctx).await?;
+    let from = (p.supplier.trn.as_deref(), p.supplier.name.as_str());
     let mut po = if let Some(id) = opts.purchase_order_id {
         if p.kind != "invoice" || item.doc.purchase_order_id.is_some_and(|other| other != id) {
             return Err(AppError::field("purchase_order_id", "invalid"));
         }
-        let (order, _) = crate::purchasing::match_for(st, ctx, p, Some(id)).await?;
+        let (order, _) = crate::purchasing::match_for(st, ctx, &profiles, p, Some(id)).await?;
         Some(order.ok_or_else(|| AppError::field("purchase_order_id", "invalid"))?)
     } else {
         None
@@ -2020,7 +2024,9 @@ async fn convert(
     let mut data = opts.purchase(p);
     let old = match opts.replaces {
         Some(old) => match expenses::load_one(st, ctx, old).await {
-            Ok(e) if e.approval.as_deref() == Some("expected") => Some(e),
+            Ok(e) if e.approval.as_deref() == Some("expected") && e.data.received_from(&profiles, from).is_some() => {
+                Some(e)
+            }
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {
                 return Err(AppError::field("replaces", "invalid"));
             }
@@ -2028,7 +2034,16 @@ async fn convert(
         },
         None => None,
     };
+    let bill_changed =
+        || AppError::conflict("expense_changed", "The expected bill was changed meanwhile; look at the invoice again");
     if let Some(old) = &old {
+        let shown = v::version(&opts.replaces_updated_at)?;
+        if opts.kept.is_some() && shown.is_none() {
+            return Err(AppError::field("replaces_updated_at", "required"));
+        }
+        if shown.is_some_and(|x| x != old.updated_at) {
+            return Err(bill_changed());
+        }
         let kept = opts.kept.clone().unwrap_or_else(|| Kept::of(&old.data, own_lines(data.as_lines().len(), p)));
         kept.apply(&mut data, p, &opts)?;
         if data.custom_fields != old.data.custom_fields {
@@ -2139,7 +2154,7 @@ async fn convert(
         .execute(&mut *tx)
         .await?;
         if gone.rows_affected() == 0 {
-            return Err(AppError::field("replaces", "invalid"));
+            return Err(bill_changed());
         }
         // Its schedule's history shows the bill that came instead.
         sqlx::query(
@@ -2204,25 +2219,27 @@ fn prepaid(p: &Parsed) -> bool {
     p.kind == "invoice" && p.prepaid > Decimal::ZERO
 }
 
-fn advances(out: &mut Value, expenses: &[expenses::StoredExpense], doc: &InboundDoc) {
-    if let Some(p) = doc.parsed.as_ref().filter(|p| prepaid(p) && out.get("preview").is_some()) {
+/// The recorded advances of its supplier to choose from.
+fn advances(
+    out: &mut Value,
+    expenses: &[expenses::StoredExpense],
+    profiles: &[crate::suppliers::Profile],
+    p: Option<&Parsed>,
+) {
+    if let Some(p) = p.filter(|p| prepaid(p) && out.get("preview").is_some()) {
         let eligible = expenses.iter().filter(|e| {
             e.booked()
                 && e.data.category == "supplier_advance"
                 && e.data.currency == p.currency
                 && e.open_balance() >= p.prepaid
-                && crate::suppliers::same(
-                    e.data.supplier_trn.as_deref(),
-                    &e.data.supplier_name,
-                    p.supplier.trn.as_deref(),
-                    &p.supplier.name,
-                )
+                && e.data.received_from(profiles, (p.supplier.trn.as_deref(), &p.supplier.name)).is_some()
         });
         out["advances"] = Value::Array(
             eligible
                 .map(|e| {
                     json!({
-                        "id": e.id, "date": e.data.date, "description": e.data.description, "balance": e.open_balance()
+                        "id": e.id, "date": e.data.date, "description": e.data.description,
+                        "supplier_name": e.data.supplier_name, "balance": e.open_balance()
                     })
                 })
                 .collect(),
@@ -2241,8 +2258,11 @@ async fn read(
     let us = Us::load(&st, &ctx).await?;
     choices.check()?;
     let mut out = s.preview(s.duplicate(&all, &exp), &us, &choices);
+    // What it matches depends on its currency: the one a person said, where it says none itself.
+    let read = s.doc.read_in(choices.currency.as_deref()).ok().filter(|_| s.status == "ready");
+    let profiles = crate::suppliers::load_all(&st, &ctx).await?;
+    advances(&mut out, &exp, &profiles, read.as_ref());
     if s.status == "ready" {
-        advances(&mut out, &exp, &s.doc);
         // The items are the sales area's: a member without it is not shown their names.
         if let Some(p) = s.doc.parsed.as_ref().filter(|_| ctx.reaches(crate::access::Area::Sales, false)) {
             let items = crate::items::load_items(&st, &ctx).await?;
@@ -2254,21 +2274,27 @@ async fn read(
             );
         }
     }
-    if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
-        let (suggestion, choices) = crate::purchasing::match_for(&st, &ctx, p, s.doc.purchase_order_id).await?;
-        let summary = |po: crate::purchasing::Po| json!({"id": po.id, "number": po.number, "total": po.doc.totals().total, "status": po.status});
+    if let Some(p) = read.as_ref().filter(|p| p.kind == "invoice") {
+        let chosen = s.doc.purchase_order_id;
+        let (suggestion, choices) = crate::purchasing::match_for(&st, &ctx, &profiles, p, chosen).await?;
+        let summary = |po: crate::purchasing::Po| {
+            json!({ "id": po.id, "number": po.number, "supplier_name": po.doc.input.supplier.name,
+                    "total": po.doc.totals().total, "status": po.status })
+        };
         out["purchase_order"] = json!(suggestion.map(summary));
         out["order_choices"] = json!(choices.into_iter().map(summary).collect::<Vec<_>>());
     }
-    if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
+    if let Some(p) = read.as_ref().filter(|p| p.kind == "invoice") {
         // The expected bill of a recurring schedule it most likely is (B090): converting it with `replaces` books it
         // in its place.
-        let (trn, name) = (p.supplier.trn.as_deref(), &p.supplier.name);
-        let expected = expenses::expected_for(&st, &ctx, trn, name, &p.currency, p.tax_exclusive).await?;
-        out["expected_bill"] = json!(expected.map(|e| {
+        let from = (p.supplier.trn.as_deref(), p.supplier.name.as_str());
+        let expected = expenses::expected_for(&st, &ctx, &profiles, from, &p.currency, p.tax_exclusive).await?;
+        out["expected_bill"] = json!(expected.map(|(e, sure)| {
             let d = &e.data;
             json!({ "id": e.id, "date": d.date, "description": d.description, "supplier_name": d.supplier_name,
-                    "net_amount": d.net_amount, "currency": d.currency,
+                    "net_amount": d.net_amount, "currency": d.currency, "updated_at": rfc3339(e.updated_at),
+                    // Several supplier profiles fit: a person says whether it is this one's.
+                    "unsure": !sure,
                     // What converting it with `replaces` takes over (`Kept`), to be looked at first.
                     "kept": Kept::of(d, own_lines(choices.purchase(p).as_lines().len(), p)) })
         }));
@@ -2292,7 +2318,8 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let us = Us::load(&st, &ctx).await?;
     let mut out = stored.detail(stored.duplicate(&all, &exp), &us);
-    advances(&mut out, &exp, &stored.doc);
+    let parsed = stored.doc.parsed.as_ref().filter(|_| stored.status == "ready");
+    advances(&mut out, &exp, &crate::suppliers::load_all(&st, &ctx).await?, parsed);
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -2627,13 +2654,17 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             };
             // The order the supplier named is billed with it. A similar amount alone names none.
             let chosen = found.doc.purchase_order_id;
-            let named = found.doc.parsed.as_ref().filter(|p| {
+            let read = found.doc.read_in(s("currency").as_deref()).ok();
+            let named = read.as_ref().filter(|p| {
                 found.status == "ready"
                     && p.kind == "invoice"
                     && (chosen.is_some() || crate::purchasing::order_reference(p).is_some())
             });
             let order = match named {
-                Some(p) => crate::purchasing::match_for(st, ctx, p, chosen).await?.0,
+                Some(p) => {
+                    let profiles = crate::suppliers::load_all(st, ctx).await?;
+                    crate::purchasing::match_for(st, ctx, &profiles, p, chosen).await?.0
+                }
                 None => None,
             };
             let unmatched = named.is_some() && order.is_none();

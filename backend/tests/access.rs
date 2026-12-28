@@ -248,6 +248,12 @@ async fn access_per_area() {
     assert_eq!(omar.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(bearer(&app, &token, "GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK);
     assert_eq!(omar.ok("GET", &base, None).await["access"]["sales"], "full");
+    // A rule books income on its own from then on: which VAT treatment it has is asked, never assumed.
+    let rule = |vat: Value| json!({ "contains": "INTEREST", "direction": "in", "account": "4150", "vat": vat });
+    let r = mcp_call(&app, &token, "create_bank_rule", rule(Value::Null)).await;
+    assert_eq!((&r["isError"], &r["structuredContent"]["fields"]["vat"]), (&json!(true), &json!("required")), "{r}");
+    let r = mcp_call(&app, &token, "create_bank_rule", rule(json!("exempt"))).await;
+    assert_eq!((&r["isError"], &r["structuredContent"]["vat"]), (&json!(false), &json!("exempt")), "{r}");
 
     // Granted payroll totals (sales closed with it), the accountant is restricted only by sales: the payroll
     // pages stay closed by the role, and the grant is audited with identifiers only.

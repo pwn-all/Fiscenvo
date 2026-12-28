@@ -43,6 +43,7 @@ export const en = {
 	'pt.subscriptions': 'Your subscriptions',
 	'pt.sub_next': 'Next invoice {date}',
 	'err.pending_currency': 'A plan change still waits for the next invoice in the present currency. Change the currency once that invoice is made.',
+	'err.pending_start': 'A plan change still waits for the next invoice. Change the start once that invoice is made.',
 	'err.credit_exceeds_period': 'The issued invoices of this period come to less than this change takes back. Issue the invoice of the last change first, or change the plan without billing the difference.',
 };
 
@@ -89,5 +90,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'pt.subscriptions': 'اشتراكاتك',
 	'pt.sub_next': 'الفاتورة التالية {date}',
 	'err.pending_currency': 'لا يزال هناك تغيير في الخطة ينتظر الفاتورة التالية بالعملة الحالية. غيّر العملة بعد إنشاء تلك الفاتورة.',
+	'err.pending_start': 'لا يزال هناك تغيير في الخطة ينتظر الفاتورة التالية. غيّر تاريخ البدء بعد إنشاء تلك الفاتورة.',
 	'err.credit_exceeds_period': 'مجموع الفواتير الصادرة لهذه الفترة أقل مما يعيده هذا التغيير. أصدر فاتورة التغيير الأخير أولًا، أو غيّر الخطة دون فوترة الفرق.',
 };

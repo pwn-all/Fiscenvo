@@ -55,11 +55,11 @@ export type InboundParsed = {
 	payable: string;
 	checks: string[];
 };
-type OrderMatch = { id: string; number: string; total: string; status: string };
+type OrderMatch = { id: string; number: string; supplier_name: string; total: string; status: string };
 export type InboundDetail = InboundSummary & {
 	parsed?: InboundParsed | null;
 	suggestion?: { treatment: string; category: string };
-	advances?: { id: string; date: string; description: string; balance: string }[];
+	advances?: { id: string; date: string; description: string; supplier_name: string; balance: string }[];
 	totals_match?: boolean;
 	/** Taxable amounts of the VAT breakdown that its lines and charges do not come to (`tax_base`). */
 	tax_base_gaps?: { category: string; percent?: string | null; stated: string; lines: string }[] | null;
@@ -68,10 +68,11 @@ export type InboundDetail = InboundSummary & {
 	line_items?: ({ id: string; name: string } | null)[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
 	purchase_order?: OrderMatch | null;
-	/** Open orders of this supplier to choose from, when its reference names none of ours. */
+	/** Open orders to choose from, when its reference names none of ours or several supplier profiles fit. */
 	order_choices?: OrderMatch[];
-	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. */
-	expected_bill?: { id: string; date: string; description: string; supplier_name: string; net_amount: string; currency: string; kept: Kept } | null;
+	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. `unsure`:
+	 * several supplier profiles fit, a person says whether it is this one's. */
+	expected_bill?: { id: string; date: string; description: string; supplier_name: string; net_amount: string; currency: string; updated_at: string; unsure: boolean; kept: Kept } | null;
 	/** The document names no currency, or its amounts are in another one: the user says which (`ConvertChoices.currency`). */
 	currency_unsure?: boolean;
 };
@@ -134,6 +135,12 @@ export function convertChoices(c: ConvertChoices, d: InboundDetail): Record<stri
 	}
 	return out;
 }
+
+/** The advance and the order chosen, as far as the document as now read (its currency may be corrected) still offers them. */
+export const stillOffered = (c: { advance_id: string; order: string }, d: Pick<InboundDetail, 'advances' | 'order_choices'>) => ({
+	advance_id: d.advances?.some((a) => a.id === c.advance_id) ? c.advance_id : '',
+	order: d.order_choices?.some((o) => o.id === c.order) ? c.order : ''
+});
 
 /** A failed check, or lines that do not come to the supplier's totals: booked only with a reason. */
 export const needsReason = (d: InboundDetail) => !!d.blocking?.length || d.totals_match === false;

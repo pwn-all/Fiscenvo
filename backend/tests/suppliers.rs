@@ -2835,6 +2835,19 @@ async fn an_order_shows_in_the_portal_of_one_supplier() {
     assert_eq!((status, err["fields"]["supplier_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
     ceo.ok("PUT", &pick, Some(json!({ "supplier_id": ids[1] }))).await;
     assert_eq!(shown(&mut ceo).await, (vec![], vec![open_no.clone()]));
+    // Accepted by that supplier, it stays with it: while the answer waits and once it is in the order.
+    let page = view(&app, &links[1]).await.1.unwrap();
+    let accepted = json!({ "decision": "accepted", "version": page["orders"][0]["version"] });
+    let (status, body) =
+        public(&app, &links[1], "POST", &format!("/orders/{open_id}"), Some(accepted), &links[1].proof).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for step in ["waiting", "written"] {
+        let (status, err) = ceo.call("PUT", &pick, Some(json!({ "supplier_id": ids[0] }))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_answered")), "{step}: {err}");
+        let order = ceo.ok("GET", &format!("{pos}/{open_id}"), None).await;
+        assert_eq!((&order["supplier_id"], &order["supplier_ack"]["decision"]), (&json!(ids[1]), &json!("accepted")));
+    }
+    ceo.ok("PUT", &pick, Some(json!({ "supplier_id": ids[1] }))).await;
     // By its TRN, and by the supplier chosen on the order itself.
     let by_trn = ceo.ok("POST", &pos, Some(po(Some("100123456700003"), None))).await;
     assert_eq!(by_trn["supplier_id"], json!(ids[0]));

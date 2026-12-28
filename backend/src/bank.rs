@@ -2095,6 +2095,22 @@ struct ImportIn {
     filename: Option<String>,
 }
 
+/// What a line says: its key without the occurrence number.
+fn line_base(l: &Line) -> String {
+    let (description, reference) = l.batch_identity.as_ref().map_or((&l.description, &l.reference), |(d, r)| (d, r));
+    format!(
+        "{}|{}|{}|{}",
+        l.date,
+        l.amount.normalize(),
+        description.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase(),
+        reference.as_deref().unwrap_or("")
+    )
+}
+
+fn content_key(salt: &str, base: &str, n: usize) -> Vec<u8> {
+    crypto::sha256(format!("{salt}|{base}|{n}").as_bytes()).to_vec()
+}
+
 /// Stable per-line keys: identical lines in one file are told apart by their occurrence number, so a
 /// statement that overlaps an earlier one only adds the new lines.
 fn dedupe_keys(salt: &str, lines: &[Line]) -> Vec<Vec<u8>> {
@@ -2102,18 +2118,10 @@ fn dedupe_keys(salt: &str, lines: &[Line]) -> Vec<Vec<u8>> {
     lines
         .iter()
         .map(|l| {
-            let (description, reference) =
-                l.batch_identity.as_ref().map_or((&l.description, &l.reference), |(d, r)| (d, r));
-            let base = format!(
-                "{}|{}|{}|{}",
-                l.date,
-                l.amount.normalize(),
-                description.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase(),
-                reference.as_deref().unwrap_or("")
-            );
+            let base = line_base(l);
             let n = seen.entry(base.clone()).or_default();
             *n += 1;
-            crypto::sha256(format!("{salt}|{base}|{n}").as_bytes()).to_vec()
+            content_key(salt, &base, *n)
         })
         .collect()
 }
@@ -2240,7 +2248,7 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData, req
         .iter()
         .map(|l| Line { reference: l.reference.clone().filter(|r| l.fitid.as_ref() != Some(r)), ..l.clone() })
         .collect();
-    let plain = dedupe_keys(&a.salt, &plain);
+    let plain_keys = dedupe_keys(&a.salt, &plain);
     let mut existing: HashSet<Vec<u8>> =
         sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
             .bind(id)
@@ -2250,28 +2258,40 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData, req
             .collect();
     let known = if format == "ofx" { known_lines(&st.db, ctx, id).await? } else { Vec::new() };
     existing.extend(known.iter().flat_map(|k| &k.t.data.corrected).map(|id| ofx_key(&a.salt, id)));
+    let by_key: HashMap<&[u8], &Known> = known.iter().map(|k| (k.key.as_slice(), k)).collect();
     let mut seen = HashSet::new();
     let mut ids: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-    let mut named: Vec<(Uuid, String)> = Vec::new();
+    let (mut named, mut taken) = (Vec::new(), HashSet::new());
     let mut duplicate = Vec::with_capacity(keys.len());
-    for ((key, line), plain) in keys.iter_mut().zip(&parsed.lines).zip(plain) {
-        let content = [key.clone(), plain];
-        // Keep recognising legacy imports whose bank-assigned IDs were not retained. A correction is known by its id only.
-        let legacy = line.corrects.is_none() && content.iter().any(|k| existing.contains(k));
-        if let Some(id) = &line.fitid {
-            *key = ofx_key(&a.salt, id);
-            // Only a line without an id takes one: another id for it is not certain to be the same movement.
-            let same = |k: &&Known| !k.voided && k.t.data.corrected.is_empty() && content.contains(&k.key);
-            if legacy
-                && !existing.contains(key)
-                && let Some(k) = known.iter().find(same)
-                && named.iter().all(|(line, _)| *line != k.t.id)
-            {
-                named.push((k.t.id, id.clone()));
-            }
-            ids.entry(id.clone()).or_default().extend(content.into_iter().chain([key.clone()]));
+    for (((key, line), plain), plain_key) in keys.iter_mut().zip(&parsed.lines).zip(&plain).zip(plain_keys) {
+        let content = [key.clone(), plain_key];
+        let Some(id) = &line.fitid else {
+            let known = line.corrects.is_none() && content.iter().any(|k| existing.contains(k));
+            duplicate.push(!seen.insert(key.clone()) || known);
+            continue;
+        };
+        *key = ofx_key(&a.salt, id);
+        let fresh = seen.insert(key.clone()) && !existing.contains(key);
+        // A line imported without the bank's id takes this one; one that has its own is another movement, however alike. Of
+        // several alike this file may have a later one only: the first without an id is it.
+        let alike = [line, plain].into_iter().flat_map(|l| {
+            let base = line_base(l);
+            let key = move |n| content_key(&a.salt, &base, n);
+            (1..).map(key).take_while(|k| by_key.contains_key(k.as_slice()))
+        });
+        let same = content
+            .iter()
+            .cloned()
+            .chain(alike)
+            .take_while(|_| fresh && line.corrects.is_none())
+            .filter_map(|k| by_key.get(k.as_slice()).copied())
+            .find(|k| !k.voided && k.t.data.corrected.is_empty() && !taken.contains(&k.t.id));
+        if let Some(k) = same {
+            taken.insert(k.t.id);
+            named.push((k.t.id, id.clone()));
         }
-        duplicate.push(!seen.insert(key.clone()) || legacy || existing.contains(key));
+        ids.entry(id.clone()).or_default().extend(same.map(|k| k.key.clone()).into_iter().chain([key.clone()]));
+        duplicate.push(!fresh || same.is_some());
     }
     for (line, duplicate) in parsed.lines.iter_mut().zip(&mut duplicate).filter(|(_, d)| !**d) {
         let Some((target, delete)) = line.corrects.clone() else { continue };
@@ -2337,7 +2357,7 @@ async fn preview(
         "format": p.parsed.format, "mapping": p.parsed.mapping, "headers": p.parsed.headers, "sample": p.parsed.sample,
         "errors": p.parsed.errors.iter().map(|(row, what)| json!({ "row": row, "problem": what })).collect::<Vec<_>>(),
         "warnings": p.warnings, "lines": lines, "new": lines.len() - duplicates - corrections,
-        "duplicates": duplicates, "corrections": corrections,
+        "duplicates": duplicates, "corrections": corrections, "identified": p.named.len(),
     }))
     .into_response())
 }
@@ -2364,7 +2384,7 @@ async fn import(
     let duplicates = p.keys.len() - fresh.len() - corrections.len();
     if fresh.is_empty() && corrections.is_empty() {
         let out = json!({ "import_id": null, "imported": 0, "corrected": 0, "duplicates": duplicates,
-                          "errors": p.parsed.errors.len() });
+                          "identified": p.named.len(), "errors": p.parsed.errors.len() });
         return Ok(Json(out).into_response());
     }
     let batch = json!({
@@ -2394,7 +2414,7 @@ async fn import(
         StatusCode::CREATED,
         Json(json!({
             "import_id": import_id, "imported": fresh.len(), "corrected": corrections.len(), "duplicates": duplicates,
-            "errors": p.parsed.errors.len(), "automation": automation,
+            "identified": p.named.len(), "errors": p.parsed.errors.len(), "automation": automation,
         })),
     )
         .into_response())
@@ -2423,6 +2443,9 @@ async fn name_lines(st: &AppState, ctx: &CompanyCtx, named: &[(Uuid, String)]) -
                 .bind(seal_doc(&ctx.dek, "bank_transactions", *line, &data))
                 .execute(&mut *tx)
                 .await?;
+        } else if !data.corrected.contains(id) {
+            // Another file gave it another id meanwhile: this one's movement is a line of its own.
+            return Err(AppError::conflict("busy", "Another statement is being imported; import this file again"));
         }
     }
     tx.commit().await?;
@@ -7327,7 +7350,8 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "create_bank_rule",
         description: "Create a reconciliation rule: bank lines containing a phrase are categorised to a ledger account, or (money out) \
-                      become an expense with a supplier, category and VAT treatment. auto=true applies it automatically from now on.",
+                      become an expense with a supplier, category and VAT treatment. An income account needs vat: 'out_of_scope' (interest a bank pays on a \
+                      deposit or account, dividends), 'exempt' (interest on loans the company gives) or 'zero'. auto=true applies it automatically from now on.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -7336,6 +7360,7 @@ pub const TOOLS: &[Tool] = &[
                     "contains": { "type": "string" },
                     "direction": { "type": "string", "enum": ["in", "out", "any"] },
                     "account": { "type": "string" },
+                    "vat": { "type": "string", "enum": INCOME_TREATMENTS },
                     "supplier": { "type": "string" },
                     "category": { "type": "string", "enum": CATEGORIES },
                     "treatment": { "type": "string", "enum": TREATMENTS },
@@ -7458,12 +7483,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     contains: str_arg(input, "contains").unwrap_or_default(),
                     direction: str_arg(input, "direction").unwrap_or_default(),
                     account: str_arg(input, "account"),
+                    vat: str_arg(input, "vat"),
                     supplier: str_arg(input, "supplier"),
                     category: str_arg(input, "category"),
                     treatment: str_arg(input, "treatment"),
                     auto: input["auto"].as_bool().unwrap_or(false),
                     ..Default::default()
                 };
+                // It books on its own from now on: the treatment is said, not the default of a single line.
+                if let (Some(code), None) = (&r.account, &r.vat)
+                    && is_income(code, &ledger::settings(st, ctx).await?.accounts)
+                {
+                    return Err(AppError::field("vat", "required"));
+                }
                 let (id, r) = insert_rule(st, ctx, r).await?;
                 Ok((rule_json(id, &r), card(format!("Bank rule for \"{}\"", r.contains))))
             }

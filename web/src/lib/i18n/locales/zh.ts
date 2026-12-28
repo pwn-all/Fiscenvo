@@ -12685,4 +12685,9 @@ export const zh: Record<string, string> = {
   "pos.no_catalogue": "尚未读取此收银台的价格：网络恢复后即可开始销售。",
   "err.settlement_payment": "此付款由电商平台结算单记录，并随其保留。请用贷项通知单更正单据。",
   "v.order_currency": "预付款须使用销售订单的币种：请改回原币种，或删除此草稿并从订单重新申请预付款",
+  "bank.identified": "已有流水将补上银行编号：{n} 笔",
+  "inb.bill_changed": "预期账单已被他人更改。请核对从中带入的内容，然后再入账。",
+  "inb.bill_unsure": "有多家供应商与此发票相符（同一增值税登记或同名）。仅当预期账单来自同一供应商时才勾选。",
+  "err.pending_start": "有一项方案变更仍在等待下一张发票。请在该发票生成后再更改开始日期。",
+  "err.order_answered": "供应商已答复此订单，因此订单仍归该供应商。请为另一家供应商新建订单。",
 };

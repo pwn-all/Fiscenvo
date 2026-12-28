@@ -5,7 +5,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
 	import { readText } from '#lib/importers.ts';
-	import { reviewedImport, type BankAccount, type BankImportReview, type BankPreview, type CsvMapping, type ImportResult } from '#lib/bank.ts';
+	import { brings, reviewedImport, type BankAccount, type BankImportReview, type BankPreview, type CsvMapping, type ImportResult } from '#lib/bank.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
@@ -117,7 +117,7 @@
 	}
 
 	async function doImport() {
-		if (!ready || !(preview?.new || preview?.corrections) || busy) return;
+		if (!ready || !preview || !brings(preview) || busy) return;
 		const { account: destination, ...body } = ready;
 		busy = true;
 		error = '';
@@ -177,7 +177,7 @@
 				<span class="badge accent">{tc('bank.format', preview.format)}</span>
 				<span class="small muted">{filename}</span>
 			</span>
-			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}{preview.corrections ? ` · ${t('bank.corrections', { n: preview.corrections })}` : ''}</span>{/if}
+			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}{preview.corrections ? ` · ${t('bank.corrections', { n: preview.corrections })}` : ''}{preview.identified ? ` · ${t('bank.identified', { n: preview.identified })}` : ''}</span>{/if}
 		</div>
 		{#if ready}
 			{#each preview.warnings as w}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
@@ -250,7 +250,7 @@
 	<div class="row end">
 		{#if preview}
 			<button type="button" class="btn ghost" disabled={busy} onclick={() => { preview = null; reviewed = null; }}>{t('common.back')}</button>
-			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !ready || !(preview.new || preview.corrections)}>
+			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !ready || !brings(preview)}>
 				{ready && preview.new ? t('bank.do_import', { n: preview.new }) : t('bank.import')}
 			</button>
 		{:else}

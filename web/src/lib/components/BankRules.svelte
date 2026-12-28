@@ -9,7 +9,7 @@
 	import { date } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
-	import type { BankOverview, BankRule, RuleCondition } from '#lib/bank.ts';
+	import { unchosenVat, type BankOverview, type BankRule, type RuleCondition } from '#lib/bank.ts';
 	import type { Dims } from '#lib/dimensions.ts';
 	import Field from './Field.svelte';
 	import DimsPicker from './DimsPicker.svelte';
@@ -108,7 +108,14 @@
 		return { ...base, supplier: f.supplier, supplier_id: f.supplier === was?.supplier ? was.supplier_id : undefined, category: f.category, treatment: f.treatment };
 	}
 
+	/** What only the person can say, before anything is asked of the server. */
+	function complete() {
+		errors = form.action === 'split' ? unchosenVat(form.splits) : {};
+		return !Object.keys(errors).length;
+	}
+
 	async function test() {
+		if (!complete()) return;
 		try {
 			tried = await post(`${api}/test`, body());
 			errors = {};
@@ -121,7 +128,7 @@
 	let busy = $state(false);
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
-		if (busy) return;
+		if (busy || !complete()) return;
 		busy = true;
 		try {
 			if (editing) await put(`${api}/${editing}`, body());
@@ -267,7 +274,7 @@
 					label={t('bank.rule.action')}
 					bind:value={form.action}
 					options={[{ value: 'post', label: t('bank.rule.post') }, { value: 'split', label: t('tr.rule_split') }, { value: 'expense', label: t('bank.rule.expense') }]}
-					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: 'out_of_scope', dims: {} }, { account: '7100', how: 'percent', value: '', vat: 'out_of_scope', dims: {} }])}
+					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: '', dims: {} }, { account: '7100', how: 'percent', value: '', vat: '', dims: {} }])}
 				/>
 				<Field id="rl-priority" label={t('tr.priority')} bind:value={form.priority} type="number" step="1" hint={t('tr.priority_hint')} error={errors.priority} />
 			</div>
@@ -281,12 +288,13 @@
 						<Field id="rl-s-a-{i}" field={`splits.${i}.account`} label={t('bank.account')} bind:value={s.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors[`splits.${i}.account`]} />
 						<Field id="rl-s-h-{i}" label={t('tr.split_how')} bind:value={s.how} options={(['percent', 'amount', 'rest'] as const).map((h) => ({ value: h, label: tc('tr.how', h) }))} />
 						{#if s.how !== 'rest'}<Field id="rl-s-v-{i}" field={`splits.${i}.${s.how}`} label={s.how === 'percent' ? '%' : t('tr.amount')} bind:value={s.value} inputmode="decimal" dir="ltr" error={errors[`splits.${i}.percent`] ?? errors[`splits.${i}.amount`]} />{/if}
+						{#if /^4/.test(s.account)}<Field id="rl-s-vat-{i}" field={`splits.${i}.vat`} label={t('bank.income_vat')} bind:value={s.vat} options={[{ value: '', label: t('common.select') }, ...(['out_of_scope', 'exempt', 'zero'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))]} error={errors[`splits.${i}.vat`]} />{/if}
 						<DimsPicker {cid} id="rl-s-d-{i}" field={`splits.${i}.dims`} bind:value={s.dims} error={errors[`splits.${i}.dims`]} />
 						<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} disabled={form.splits.length <= 2} onclick={() => form.splits.splice(i, 1)}><Icon name="trash" size={16} /></button>
 					</div>
 				{/each}
 				<div class="row between">
-					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: 'out_of_scope', dims: {} })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
+					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: '', dims: {} })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
 					{#if errors.splits}<span class="small err">{tc('v', errors.splits)}</span>{:else}<span class="hint">{t('tr.split_rule_hint')}</span>{/if}
 				</div>
 			{:else}

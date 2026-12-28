@@ -254,7 +254,7 @@
 	function imported(r: ImportResult, account: string) {
 		importOpen = false;
 		const auto = r.automation ? r.automation.rules + r.automation.expenses + r.automation.invoices : 0;
-		toast(!r.imported ? (r.corrected ? t('bank.corrections', { n: r.corrected }) : t('bank.nothing_new')) : auto ? t('bank.imported_auto', { n: r.imported, auto }) : t('bank.imported', { n: r.imported }));
+		toast(!r.imported ? (r.corrected ? t('bank.corrections', { n: r.corrected }) : r.identified ? t('bank.identified', { n: r.identified }) : t('bank.nothing_new')) : auto ? t('bank.imported_auto', { n: r.imported, auto }) : t('bank.imported', { n: r.imported }));
 		filter(account, 'unmatched');
 		loadOverview();
 	}

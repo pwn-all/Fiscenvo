@@ -399,7 +399,7 @@ recorded late, dated before others already recorded, links with them too, and br
 it shows that the threshold was reached earlier (a case already filed keeps its date). A movement without a contact is
 never linked to another. Until it joins a case, a movement follows the record it comes from: a payment removed or
 replaced, a purchase or a deal deleted, and a deal's cash or virtual assets set to zero leave the window; an edited one
-counts with its new amount and contact; a purchase entered again as its corrected copy counts once. One in a case stays as
+counts with its new amount and contact, and a payment given its day's exchange rate later at that rate; a purchase entered again as its corrected copy counts once. One in a case stays as
 it was: it is what the case was opened on.
 
 Simultaneous receipts for the same contact and report type join one open case. Reopening an older case

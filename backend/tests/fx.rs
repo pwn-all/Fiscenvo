@@ -964,7 +964,7 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
         b.ok("POST", &format!("{base}/automation/run"), None).await["fx_filled"].clone()
     };
     assert_eq!(automate(&mut owner).await, 0);
-    owner.app = back;
+    owner.app = back.clone();
     // The day the provider says nothing about keeps neither the other invoice nor the bill waiting.
     assert_eq!(automate(&mut owner).await, 2);
     assert_eq!(automate(&mut owner).await, 0, "once");
@@ -983,6 +983,30 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
     let fx = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "7300").unwrap().clone();
     assert_eq!(fx["credit"], "1200.00", "3,150.00 + 1,050.00 - 3,000.00: {fx}");
     assert_eq!(waiting(&mut owner).await, 1, "the closed period's own is not this period's");
+
+    // --- Cash of EUR 13,000 counts at the document's 4.00, AED 52,000, until its day's rate is known: 55,900 -----------
+    owner.app = away;
+    owner
+        .ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": "2018-10-12" })))
+        .await;
+    let buyer = json!({ "kind": "individual", "name": "Gold Buyer", "cdd": { "id_number": "784-9" },
+                        "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = owner.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    let body = json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2018-10-15",
+        "currency": "EUR", "exchange_rate": "4", "payment_means": "10", "transaction_flags": "00000000",
+        "lines": [{ "description": "Bracelet", "item_type": "G", "quantity": "1", "unit_code": "C62",
+                    "unit_price": "20000", "tax_category": "S" }] });
+    let gold = id(&owner.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+    owner.ok("POST", &format!("{base}/invoices/{gold}/issue"), None).await;
+    let cash = json!({ "date": "2018-10-16", "amount": "13000", "method": "10" });
+    let p = paid(&mut owner, &gold, cash).await;
+    assert_eq!((p.get("rate"), p["rate_missing"].as_str()), (None, Some("2018-10-16")), "{p}");
+    assert_eq!(owner.ok("GET", &format!("{base}/aml/cases"), None).await, json!([]));
+    owner.app = back;
+    assert_eq!(automate(&mut owner).await, 1);
+    assert_eq!(first(&mut owner, format!("{base}/invoices/{gold}")).await["rate"], "4.3");
+    let cases = owner.ok("GET", &format!("{base}/aml/cases"), None).await;
+    assert_eq!((cases.as_array().map(Vec::len), cases[0]["due_on"].as_str()), (Some(1), Some("2018-10-30")), "{cases}");
     forget().await;
 }
 

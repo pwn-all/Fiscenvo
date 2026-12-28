@@ -11,7 +11,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
-	import { redatedSupply } from '#lib/dates.ts';
+	import { redatedRate, redatedSupply } from '#lib/dates.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import {
@@ -149,6 +149,7 @@
 					...inv,
 					issue_date: today(),
 					supply_date: redatedSupply(inv, today()),
+					exchange_rate: redatedRate(inv, today()),
 					due_date: undefined, // the payment terms again, from today
 					updated_at: inv.updated_at
 				};
