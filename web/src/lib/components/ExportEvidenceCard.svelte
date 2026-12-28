@@ -3,7 +3,7 @@
 	// State within 90 days of the supply (or an extension the FTA allowed) and the exporter keeps one accepted pair of
 	// documents; otherwise the supply is taxed at 5%. Recorded after issue: it changes no figure of the invoice.
 	import { goto } from '$app/navigation';
-	import { post, put } from '#lib/api.ts';
+	import { ApiError, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -75,7 +75,9 @@
 		if (!(await ask({ title: t('xp.charge_title'), body: t('xp.charge_body'), confirm: t('xp.charge') }))) return;
 		busy = true;
 		try {
-			const { invoice } = await post<{ invoice: Invoice }>(`/api/companies/${cid}/invoices/${inv.id}/charge-vat`);
+			const { invoice, refused } = await post<{ invoice: Invoice; refused?: { error: string; message: string } }>(`/api/companies/${cid}/invoices/${inv.id}/charge-vat`);
+			// Still a draft: the export stays open until it is issued.
+			if (refused) toastError(new ApiError(409, refused.error, refused.message));
 			await goto(`/c/${cid}/invoices/${invoice.id}`);
 		} catch (err) {
 			toastError(err);
@@ -109,7 +111,11 @@
 	{#if canWrite()}
 		<div class="row wrap">
 			<button class="btn sm" onclick={edit}>{t(ev ? 'xp.edit' : 'xp.add')}</button>
-			{#if late}<button class="btn sm ghost" onclick={charge} disabled={busy}>{t('xp.charge')}</button>{/if}
+			{#if late && inv.reissued_as}
+				<a class="btn sm ghost" href="/c/{cid}/invoices/{inv.reissued_as}">{t('urs.open_charge')}</a>
+			{:else if late}
+				<button class="btn sm ghost" onclick={charge} disabled={busy}>{t('xp.charge')}</button>
+			{/if}
 		</div>
 	{/if}
 </section>

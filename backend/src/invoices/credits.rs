@@ -452,8 +452,8 @@ fn history(docs: &[Stored], customer: Option<Uuid>, debits: &Debits) -> Balances
 }
 
 /// What credit notes left of each invoice issued to `customer` in one VAT category: net and VAT, in its currency.
-pub(crate) fn left(docs: &[Stored], customer: Uuid, category: &str) -> HashMap<Uuid, (Decimal, Decimal)> {
-    history(docs, Some(customer), &debit_notes(docs))
+pub(crate) fn left(docs: &[Stored], customer: Option<Uuid>, category: &str) -> HashMap<Uuid, (Decimal, Decimal)> {
+    history(docs, customer, &debit_notes(docs))
         .into_iter()
         .map(|(id, b)| {
             let room = |k| b.available.get(&k).copied().unwrap_or_default().max(Decimal::ZERO);

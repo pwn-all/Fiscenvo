@@ -1885,6 +1885,8 @@ pub struct StoredExpense {
     /// Under "defer input VAT until verified" (B177): its box 9 input tax is out of the returns from its tax point until
     /// the release day (`None`: still deferred). Set by `filings::deferrals` where returns and the books are worked out.
     pub deferral: Option<Deferral>,
+    /// `ledger::Rules::credited` of its company, for a bill brought over (`input_vat_changes_with`).
+    pub(crate) rules_from: Option<time::Date>,
 }
 
 impl StoredExpense {
@@ -1959,6 +1961,17 @@ impl StoredExpense {
     /// The return and accrual books also know how much residual VAT the original period
     /// recovered in boxes 9 and 10 (Executive Regulation Arts. 54(2), 55(7), VATP017).
     pub(crate) fn input_vat_changes_with(&self, residual: (Decimal, Decimal)) -> Vec<InputVatChange> {
+        let changes = self.changes_by_rule(residual, true);
+        // Days before the rule for bills brought over keep what their books and returns were closed with.
+        let from = self.imported.and_then(|cut| self.rules_from.filter(|from| Some(*from) > cut.next_day()));
+        let Some(from) = from.filter(|_| self.data.vat_taken_back.is_none()) else { return changes };
+        let before = self.changes_by_rule(residual, false).into_iter().filter(|c| c.date < from);
+        before.chain(changes.into_iter().filter(|c| c.date >= from)).collect()
+    }
+
+    /// `current`: a bill brought over holds from the start what the previous app had taken back; by the rule before
+    /// (`ledger::Rules::credited`), one whose six months had ended by the cut-over was left to the previous app whole.
+    fn changes_by_rule(&self, residual: (Decimal, Decimal), current: bool) -> Vec<InputVatChange> {
         let d = &self.data;
         // A reversed bill keeps its changes: the reversal undoes them on their own days (`ledger::derive`). A purchase
         // paid when bought changes only while its input tax is deferred until verified (`deferral`, box 9 only).
@@ -1966,7 +1979,7 @@ impl StoredExpense {
             return Vec::new();
         }
         let Some(tp) = d.tax_point() else { return Vec::new() };
-        let first = self.imported.and_then(Date::next_day).map_or(tp, |day| day.max(tp));
+        let first = self.imported.filter(|_| current).and_then(Date::next_day).map_or(tp, |day| day.max(tp));
         let mut vat = [Decimal::ZERO; 2];
         for (p, amount) in d.input_vat_lines(residual) {
             vat[usize::from(p.self_assessed())] += amount;
@@ -1990,6 +2003,7 @@ impl StoredExpense {
             (payable - paid).max(Decimal::ZERO)
         };
         let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
+        let reduced_on = reduced_on.filter(|r| current || self.imported.is_none_or(|cut| *r > cut));
         // Of what a bill brought over still asked, the part whose input tax the previous app had taken back.
         let taken = match (self.imported, d.vat_taken_back) {
             (None, _) => Decimal::ZERO,
@@ -2098,7 +2112,8 @@ impl StoredExpense {
 
 /// `SELECT` list of a stored expense, with the day its company moved to recorded bill payments (`upgrade`).
 const COLUMNS: &str = "id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, \
-    created_at, updated_at, (SELECT bills_open_from FROM companies c WHERE c.id = expenses.company_id) AS bills_open_from";
+    created_at, updated_at, (SELECT bills_open_from FROM companies c WHERE c.id = expenses.company_id) AS bills_open_from, \
+    (SELECT ledger_rules2_from FROM companies c WHERE c.id = expenses.company_id) AS rules_from";
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpense> {
     let id: Uuid = r.get("id");
@@ -2120,6 +2135,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpens
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
         deferral: None,
+        rules_from: r.get("rules_from"),
     })
 }
 
@@ -2609,6 +2625,7 @@ pub(crate) async fn insert_row(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
         deferral: None,
+        rules_from: None,
     })
 }
 
@@ -3299,6 +3316,7 @@ fn as_stored(data: &ExpenseData, imported: Option<Date>) -> StoredExpense {
         created_at: now,
         updated_at: now,
         deferral: None,
+        rules_from: None,
     }
 }
 
@@ -5503,6 +5521,7 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             deferral: None,
+            rules_from: None,
         };
         let entries = |d: &ExpenseData| -> Vec<_> {
             [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
@@ -5696,6 +5715,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+            rules_from: None,
         }
     }
 
@@ -5784,6 +5804,12 @@ mod tests {
         let mut old = unpaid_bill("1000", "2026-12-31", halves);
         old.imported = Some(day("2027-07-31"));
         assert_eq!(changes(&old), recovered);
+        // On days closed before that rule started nothing moved: the first half stays out, the second comes back.
+        for (from, moved) in [("2027-08-01", &recovered[..]), ("2027-10-01", &recovered[1..]), ("2028-01-01", &[])] {
+            old.rules_from = Some(day(from));
+            assert_eq!(changes(&old), moved, "{from}");
+        }
+        old.rules_from = None;
         old.data.bad_debt_notice = Some(BadDebtNotice { date: "2027-08-05".into(), amount: d("1050") });
         assert_eq!(changes(&old), recovered);
         // The old app says it took nothing back: it goes back on the first day here.

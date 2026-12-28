@@ -1338,7 +1338,7 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; opening: string; unexplained: string; previous_app?: string };
 
 /** A sale billed without VAT before the company was registered, supplied since its registration took effect. */
-export type UnregisteredSale = { id: string; number: string | null; date: string | null; customer: string | null; currency: string; amount: string };
+export type UnregisteredSale = { id: string; number: string | null; date: string | null; customer: string | null; currency: string; amount: string; /** The draft that charges it again. */ charge: string | null };
 export type Filing = {
 	/** The version shown, with its figures: sent back with every change, which the server refuses once the return (or, for
 	 * an approval, its figures) changed (`409 filing_changed`). */

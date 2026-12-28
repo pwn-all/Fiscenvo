@@ -24,7 +24,7 @@
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
 	import PreviousAppFigures from '#lib/components/PreviousAppFigures.svelte';
 	import UnregisteredSales from '#lib/components/UnregisteredSales.svelte';
-	import { previousBody, previousForm, type PreviousForm } from '#lib/previousapp.ts';
+	import { previousBody, previousDays, previousForm, type PreviousForm } from '#lib/previousapp.ts';
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
 	import CtErrors from '#lib/components/CtErrors.svelte';
@@ -95,6 +95,8 @@
 	let filedOpen = $state(false);
 	const blankMark = () => ({ reference: '', filed_at: uaeToday(), paid_at: '', accept_changes: false });
 	let filed = $state(blankMark());
+	/** Another return filed since took the corrections over the limit: filed all the same only when the FTA has it so. */
+	let overLimit = $state(false);
 	let filedErrors = $state<Record<string, string>>({});
 
 	/** Shows `next`, the return as stored after a request. `sent`: the form when the request left (saved then, or the
@@ -293,7 +295,10 @@
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
 		if (kind === 'vat') {
 			const fig = (x: BoxFigure) => (x.amount.trim() || x.vat.trim() ? { amount: dec(x.amount), vat: dec(x.vat) } : null);
-			if (f?.previous_app_days?.length || Object.keys(f?.previous_app ?? {}).length) body.previous_app = previousBody(previous, dec);
+			if (f?.previous_app_days?.length || Object.keys(f?.previous_app ?? {}).length) {
+				body.previous_app = previousBody(previous, dec);
+				body.previous_app_days = previousDays(previous);
+			}
 			body.prefilled = Object.fromEntries(Object.entries({ '2': fig(pre2), '6': fig(pre6) }).filter(([, v]) => v));
 			if (box7Dirty) {
 				delete adjustments['7'];
@@ -428,7 +433,7 @@
 					reference: filed.reference.trim(),
 					filed_at: filed.filed_at,
 					paid_at: filed.paid_at || undefined,
-					accept_changes: f?.changed_since_approval && filed.accept_changes ? true : undefined,
+					accept_changes: (f?.changed_since_approval || overLimit) && filed.accept_changes ? true : undefined,
 					revision: f?.revision
 				}),
 			t('fw.filed_toast'),
@@ -436,6 +441,7 @@
 				filedErrors = fieldErrors(err);
 				// The books changed since this page was opened: show it, with the box to confirm what was filed.
 				if (err instanceof ApiError && err.error === 'changed_since_approval') get<Filing>(base).then(apply, () => {});
+				if (err instanceof ApiError && err.error === 'correction_limit') overLimit = true;
 				// Reopened or approved again meanwhile: shown as it is now (`refused`), this approval is not filed.
 				if (err instanceof ApiError && err.error === 'filing_changed') filedOpen = false;
 			}
@@ -701,7 +707,7 @@
 			{/if}
 
 			{#if editable && unregistered.length}
-				<UnregisteredSales sales={unregistered} company={source} onoutside={outside} ondone={() => act('charged', () => get<Filing>(base), t('urs.done'))} />
+				<UnregisteredSales sales={unregistered} company={source} onoutside={outside} ondone={(all) => act('charged', () => get<Filing>(base), all ? t('urs.done') : undefined)} />
 			{/if}
 
 			{#if f.vat && ((editable && f.previous_app_days?.length) || f.vat.previous_app?.length)}
@@ -938,7 +944,7 @@
 						</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'approved' || f.status === 'submitted')}
-						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filed = blankMark(); filedErrors = {}; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
+						<button class="btn {provider === 'manual' ? 'primary' : ''}" onclick={() => { filed = blankMark(); filedErrors = {}; overLimit = false; filedOpen = true; }} disabled={!!busy || periodOpen}>{t('fw.mark_filed')}</button>
 					{/if}
 					{#if isAdmin() && (f.status === 'in_review' || f.status === 'approved' || f.status === 'submitted')}
 						<button class="btn ghost" onclick={reopen} disabled={!!busy}>{t('fw.reopen')}</button>
@@ -1015,10 +1021,10 @@
 			<Field id="filed-at" label={t('fw.filed_at')} type="date" bind:value={filed.filed_at} error={filedErrors.filed_at} />
 			<Field id="paid-at" label={t('fw.paid_at')} type="date" bind:value={filed.paid_at} optional error={filedErrors.paid_at} />
 		</div>
-		{#if f?.changed_since_approval}
+		{#if f?.changed_since_approval || overLimit}
 			<div class="alert warn stack tight" role="alert">
-				<span>{t('fw.accept_changes_hint')}</span>
-				<label class="check"><input type="checkbox" bind:checked={filed.accept_changes} /><span>{t('fw.accept_changes')}</span></label>
+				<span>{t(overLimit ? 'err.correction_limit' : 'fw.accept_changes_hint')}</span>
+				<label class="check"><input type="checkbox" bind:checked={filed.accept_changes} /><span>{t(overLimit ? 'fw.accept_limit' : 'fw.accept_changes')}</span></label>
 			</div>
 		{/if}
 		<div class="row end">

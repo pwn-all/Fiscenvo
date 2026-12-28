@@ -5,7 +5,8 @@ import type { BoxFigure, Filing } from './types.ts';
 /** The boxes it takes (the server's list): 2 and 7 are entered for the whole period as EmaraTax shows them. */
 export const PREVIOUS_BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '6', '9', '10'] as const;
 
-export type PreviousForm = Record<string, { none: boolean; boxes: Record<string, BoxFigure> }>;
+/** By company: its figures and the days they are for. */
+export type PreviousForm = Record<string, { from: string; to: string; none: boolean; boxes: Record<string, BoxFigure> }>;
 
 /** The rows shown; `ecommerce`: each emirate's e-commerce supplies on a row of their own. */
 export const previousRows = (ecommerce: boolean): string[] =>
@@ -19,7 +20,7 @@ export function previousForm(f: Pick<Filing, 'previous_app' | 'previous_app_days
 			const entered = f.previous_app?.[company];
 			const stored = entered?.from === from && entered.to === to ? entered.boxes : undefined;
 			const boxes = Object.fromEntries(previousRows(true).map((b) => [b, { ...(stored?.[b] ?? { amount: '', vat: '' }) }]));
-			return [company, { none: !!stored && !Object.keys(stored).length, boxes }];
+			return [company, { from, to, none: !!stored && !Object.keys(stored).length, boxes }];
 		})
 	);
 }
@@ -34,3 +35,6 @@ export function previousBody(form: PreviousForm, dec: (v: string) => string): Re
 	}
 	return out;
 }
+
+/** The days the form's figures are for, sent with them: the server refuses them once the cut-over is another. */
+export const previousDays = (form: PreviousForm) => Object.entries(form).map(([company, { from, to }]) => ({ company, from, to }));

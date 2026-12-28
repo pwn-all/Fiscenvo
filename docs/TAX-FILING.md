@@ -328,8 +328,8 @@ books, whose opening journal holds the income and expenses of the year up to the
 
 A registration often takes effect on a day before it is granted (Executive Regulation Art. 7(4): the first day of the
 month after the threshold was passed), and tax is due on the taxable supplies made since then (Art. 7(7)). Sales billed
-meanwhile carry no VAT (`O`). The return lists each one supplied since the registration took effect
-(`sales_before_registration`) and asks what it was; it cannot be approved while one is open:
+meanwhile carry no VAT (`O`). The return lists each one supplied since the registration took effect, debit notes on their
+own date of supply, (`sales_before_registration`) and asks what it was; it cannot be approved while one is open:
 
 - **Taxable at 5%**, with the price including the VAT (105,000 is 100,000 and 5,000) or the VAT on top of it (105,000 and
   5,250), **zero-rated**, or **exempt** with its reason: `POST /invoices/:id/charge-vat` takes the sale back with a credit
@@ -338,11 +338,15 @@ meanwhile carry no VAT (`O`). The return lists each one supplied since the regis
   theirs. Once that return is filed (`409 period_locked`), a later return or a disclosure corrects it.
 - **Outside the scope**: recorded in the return (`out_of_scope_sales`), nothing is issued. An invoice line marked
   *Supply made outside the UAE that would be taxable here* needs no answer.
-- A sale a credit note took back in full needs none either. One billing an advance, retention or an asset is credited and
-  billed again by hand, with its date of supply (`409 charge_by_hand`).
+- A sale credit notes took back in full needs none either; what is left counts its own discounts and charges, so a credit
+  of the work leaves a setup charge open. One credited in part, or billing an advance, retention or an asset, is credited
+  and billed again by hand, with its date of supply (`409 charge_by_hand`).
+- A debit note that could not be issued (the customer is on credit hold) stays a draft, and **its sale stays open** until it
+  is issued: the page links to it (`detail[].charge`). It cannot be deleted (`409 charge_not_issued`), as the credit note
+  took the sale back already, and the sale is not charged twice (`409 charge_draft`).
 
-Income booked from bank lines in those days is not listed: check its treatment. Test
-`sales_made_before_a_backdated_registration_are_declared`.
+Income booked from bank lines in those days is not listed: check its treatment. Tests
+`sales_made_before_a_backdated_registration_are_declared`, `a_sale_before_the_registration_waits_until_its_charge_is_issued`.
 
 ### Credit and debit notes: their own period
 
@@ -591,7 +595,7 @@ with box 1 as a whole.
 | `bank_income_zero_rated` | Zero-rated income on bank lines dated from the company's e-invoicing go-live with no recorded reason for having no e-invoice (a consumer, an excluded transaction): lines categorised before that was refused (`422 vat: needs_einvoice`). Each needs an e-invoice (MD 243/2025 Art. 3, 6(1); [Income outside invoices](#income-outside-invoices); warning). |
 | `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise or lower its payable tax by more than AED 10,000, what filed returns raised it by already counted with an increase: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
 | `correction_other_taxable_person` | Corrections of a return another taxable person filed: a VAT group's in a company's own return, or the other way round (error: approval is refused; the references are the periods). |
-| `sales_before_registration` | Sales billed out of scope because the company was not registered then, supplied since its registration took effect ([Sales before a backdated registration](#sales-before-a-backdated-registration)): an error until each is answered (approval is refused, `409 unregistered_sales`), a warning on a return approved or filed already; `detail`: `[{id, number, date, customer, currency, amount}]`. |
+| `sales_before_registration` | Sales billed out of scope because the company was not registered then, supplied since its registration took effect ([Sales before a backdated registration](#sales-before-a-backdated-registration)): an error until each is answered (approval is refused, `409 unregistered_sales`), a warning on a return approved or filed already; `detail`: `[{id, number, date, customer, currency, amount, charge}]`, `charge` the draft that charges it again. |
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
@@ -713,7 +717,10 @@ A correction of AED 10,000.00 exactly stays in the return, more or less tax alik
 disclosure. "The amount" of Art. 10(1) is what the return's payable tax is less than it should have been, so the errors
 of one return that raise it add up: the rows of this return and what returns filed since corrected already. After
 AED 1,000 in a filed return, another AED 9,000 goes in a return and AED 9,000.01 in a disclosure (test
-`another_error_of_a_corrected_box_is_disclosed`). A lowering is measured on its own, and what a submitted disclosure
+`another_error_of_a_corrected_box_is_disclosed`). The sum is looked at again when a return is submitted or marked filed,
+whichever is filed first: of two approved with AED 1,000 and AED 9,500 for one return, the second is refused (`409
+correction_limit`). Reopen it, take its corrections out and disclose them, or confirm that the FTA has it as approved
+(`accept_changes`; test `corrections_of_two_approved_returns_are_added_up_as_they_are_filed`). A lowering is measured on its own, and what a submitted disclosure
 holds no longer counts: it restated the return. Each row names the return it corrects by its first day (`422 corrections.N.period: out_of_range` for
 another day, which would split one return's corrections under the limit and slip past its disclosures); rows saved
 before 14 December 2026 are added up by the return their day falls in. Boxes 2 and 6 are prefilled on EmaraTax and
@@ -856,7 +863,8 @@ billing an advance, retention or an asset, is corrected by hand (`409 charge_by_
 500; the customer owes 10,500, or 500 where it had paid.
 
 The standard-rated goods on issued debit notes must cover each exported product's quantity and full value by the check date. For goods entered by hand,
-match the description, HS code and unit. Delivery services and other products do not clear the warning.
+match the description, HS code and unit. Delivery services and other products do not clear the warning. The invoice's own
+charges (packing, say) are part of that value, and **Charge 5%** bills them with the goods.
 The same evidence decides the **excise** deduction of exported
 excise goods ([EXCISE.md](EXCISE.md)). The export's customs declaration, Incoterms rule and the goods' origin can also be
 printed in the e-invoice ([E-INVOICING.md](E-INVOICING.md)).
@@ -1595,7 +1603,7 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
   error was found; for Corporate Tax, a Tax Group's return covers the period the error was found in and no return of the
   company's own for a period before is still to be filed and not due; for VAT also when the company is in a VAT group and
-  has no return of its own left), when it is *required* too (test
+  has no return of its own left), when it is *required* too. Submitted, it keeps the route it was approved with (test
   `a_grouped_companys_small_error_needs_a_disclosure`).
 - **Tax Assessment.** For VAT, Excise and Corporate Tax including groups, a reduction submitted from
   10 November 2026 requires confirmation of any FTA Tax Assessment for that return and its Payable Tax.

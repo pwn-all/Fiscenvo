@@ -1180,6 +1180,15 @@ async fn the_previous_apps_figures_belong_to_their_days() {
     }
     let (status, err) = ceo.call("POST", &format!("{q3}/approve"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("previous_app_required")), "{err}");
+    // A page still open from before sends the 50 of the days up to the 15th.
+    let sent = |to: &str, vat: &str| {
+        json!({ "adjustments": {}, "previous_app": { &cid: { "1b": { "amount": "1000", "vat": vat } } },
+                "previous_app_days": [{ "company": cid, "from": "2026-07-01", "to": to }] })
+    };
+    let (status, err) = ceo.call("PUT", &q3, Some(sent("2026-08-15", "50"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("filing_changed")), "{err}");
+    let r = ceo.ok("PUT", &q3, Some(sent("2026-08-31", "150"))).await;
+    assert_eq!(d(r["vat"]["payable"].as_str().unwrap()), d("150"));
     entered(&mut ceo, "3000", "150").await;
     ceo.ok("POST", &format!("{q3}/approve"), None).await;
     reverse(&mut ceo, &second, "2026-08-31").await;

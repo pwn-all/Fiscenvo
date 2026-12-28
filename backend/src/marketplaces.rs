@@ -405,7 +405,7 @@ fn summaries(
     standard: bool,
     establishment: Option<&str>,
 ) -> Vec<Room> {
-    let left = invoices::credits::left(docs, customer, if standard { "S" } else { "O" });
+    let left = invoices::credits::left(docs, Some(customer), if standard { "S" } else { "O" });
     let mut out: Vec<_> = docs
         .iter()
         .filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none() && s.doc.input.currency == "AED")

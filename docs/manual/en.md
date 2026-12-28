@@ -2315,7 +2315,8 @@ The amounts go into the box's Amount and VAT columns, as the FTA's returns guide
 - a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
-Errors that raise the tax of one return add up: what a filed return corrected already counts towards the AED 10,000.
+Errors that raise the tax of one return add up: what a filed return corrected already counts towards the AED 10,000, also
+when you submit or mark filed a return approved before: take the corrections out then and disclose them.
 Another error of the same box can always be corrected or disclosed; the disclosure shows what was corrected before. A VAT
 group's errors are corrected by the group, your company's own by your company.
 
