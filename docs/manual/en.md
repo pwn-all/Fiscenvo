@@ -994,7 +994,7 @@ A sale of equipment, a vehicle or a building you used in the business is a suppl
 1. Open the asset in **Accounting → Fixed assets** and choose **Sell on an invoice**. A new invoice opens with one
    line for the asset.
 2. Choose the customer, enter the price without VAT and the VAT category (5%, 0%, or exempt for a residential
-   building or bare land), and issue it.
+   building or bare land), and issue it. If your company is not registered for VAT, the category is **Out of scope**.
 
 The VAT is in box 1 (or 4, or 5) of the return. The register disposes of the asset on the invoice's date of supply,
 with the price as its proceeds, and books the gain or loss on that date (a van delivered in December and invoiced in
@@ -2818,6 +2818,10 @@ What the computation includes:
   off when you sell the asset. Disclose every decrease and confirm the supporting evidence.
   A document is in the return of the period that first bears its cost or income: a service of December invoiced in January is
   in December's schedule, and its market value is recorded there. A return already approved keeps its documents.
+  An advance and the bill that takes it up in the same year count once.
+  If you enter an excess paid to connected persons in the return by hand (a salary, for example) and a purchase from one of
+  them also has a tax tag or a private share, the return asks how much of the excess is about purchases. Until you answer,
+  the purchase's own add-back stays whole.
   Corresponding adjustments under Art. 34(10)–(11) go through the FTA. Export the schedule,
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF. If one payment appears on both schedules, any excess above market
@@ -2874,8 +2878,8 @@ What the computation includes:
 
   Under **Losses moved between companies**, name the one person owning at least 75% of both companies or
   the company owning at least 75% of the other. Never combine holdings. Enter the date the test was first met
-  continuously. Set a new transferor’s first period from incorporation. Each loss must qualify from its period
-  start. Both returns must be open. The receiver uses its own losses first within the 75% income cap.
+  continuously. Set a new transferor’s first period from incorporation. Only losses of the periods starting on or after
+  that date can move, the oldest of them first; older losses stay with their company. Both returns must be open. The receiver uses its own losses first within the 75% income cap.
 
 The Corporate Tax return is normally due nine months after the financial year ends. Marking a Corporate Tax
 return as filed does not lock any period.

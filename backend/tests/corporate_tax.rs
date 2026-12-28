@@ -3011,13 +3011,236 @@ async fn a_cost_above_market_value_is_added_back_once() {
             [&c["add_backs"]["total"], &c["taxable_income"], &c["tax_due"]].map(|x| x.as_str().unwrap().to_string())
         };
         let right = [added, taxable, tax].map(String::from);
-        let typed = json!({ "adjustments": { "connected_excess": "60000" }, "ct": {} });
+        let typed = json!({ "adjustments": { "connected_excess": "60000", "connected_excess_purchases": "60000" },
+                            "ct": {} });
         assert_eq!(seen(&b.ok("PUT", &ct, Some(typed)).await), right, "entered, {extra}");
         b.ok("PUT", &ct, Some(json!({ "adjustments": {}, "ct": {} }))).await;
         let values = json!({ "tp_values": { format!("{party}:connected"): { "market_expenditure": "40000" } } });
         b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
         assert_eq!(seen(&b.ok("GET", &ct, None).await), right, "recorded, {extra}");
     }
+}
+
+/// The owner's salary of AED 300,000 is 100,000 above market value (Art. 36(1)), and he billed 50,000 of client
+/// entertainment or of a car he uses privately, with revenue of 1,000,000: profit 650,000. The 100,000 leaves the add-backs
+/// of his bill whole (25,000 or 50,000), and the return asks how much of it is about purchases. Of 30,000 for the bill, half
+/// of the 20,000 left of the entertainment, or the 20,000 of the car, is added back beside the 100,000.
+#[tokio::test]
+async fn an_excess_of_the_salary_leaves_the_add_backs_of_purchases() {
+    let Some(mut b) = owner("ct-salary").await else { return };
+    let code = "ct_connected_excess_purchases";
+    for (extra, whole, part, asked) in [
+        (
+            json!({ "deductibility": "client_entertainment" }),
+            ["125000.00", "775000.00", "36000.00"],
+            ["110000.00", "760000.00", "34650.00"],
+            true,
+        ),
+        (
+            json!({ "private_percent": "100" }),
+            ["150000.00", "800000.00", "38250.00"],
+            ["120000.00", "770000.00", "35550.00"],
+            true,
+        ),
+        (json!({}), ["100000.00", "750000.00", "33750.00"], ["100000.00", "750000.00", "33750.00"], false),
+    ] {
+        let mut bill = json!({ "date": "2026-05-01", "net_amount": "50000" });
+        bill.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (base, ..) = paid_to_the_owner(&mut b, ["1000000", "1000000"], bill, false).await;
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-12-31", "6300", "1010", "300000"))).await;
+        let ct = format!("{base}/filings/ct/2026-01-01");
+        let mut saved = async |about: Option<&str>| {
+            let mut adjustments = json!({ "connected_excess": "100000" });
+            if let Some(about) = about {
+                adjustments["connected_excess_purchases"] = json!(about);
+            }
+            b.call("PUT", &ct, Some(json!({ "adjustments": adjustments, "ct": {} }))).await
+        };
+        for (about, right, asked) in [(None, whole, asked), (Some("0"), whole, false), (Some("30000"), part, false)] {
+            let (status, f) = saved(about).await;
+            assert_eq!(status, 200, "{f}");
+            let c = &f["ct"];
+            let seen = [&c["add_backs"]["total"], &c["taxable_income"], &c["tax_due"]].map(|x| x.as_str().unwrap());
+            assert_eq!((seen, has_check(&f, code)), (right, asked), "{extra} {about:?}");
+        }
+        let (status, err) = saved(Some("100000.01")).await;
+        assert_eq!(status, 422);
+        assert_eq!(err["fields"]["adjustments.connected_excess_purchases"], "out_of_range");
+    }
+}
+
+/// A company of its own with AED 2,000,000 of revenue in 2025 and in 2026 whose director Omar is a Connected Person;
+/// returns the API base path and his tag.
+async fn with_a_director(b: &mut Browser) -> (String, String) {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    let base = company(b, "Falcon Trading LLC", calendar).await;
+    for year in ["2025", "2026"] {
+        let sale = journal(&format!("{year}-02-01"), "1010", "4000", "2000000");
+        b.ok("POST", &format!("{base}/ledger/journals"), Some(sale)).await;
+    }
+    let parties =
+        json!({ "parties": [{ "name": "Omar", "country": "AE", "basis": "director", "connected_person": true }] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    (base, p["related_parties"][0]["id"].as_str().unwrap().to_string())
+}
+
+/// Omar gets AED `advance` ahead on `on`, bills `bill` on 1 June 2026, and the advance is applied to the bill.
+async fn billed_after_an_advance(b: &mut Browser, base: &str, advance: &str, on: &str, bill: &str) {
+    let mut buy = async |extra: Value| {
+        let mut e = json!({ "supplier_name": "Omar", "supplier_country": "AE", "description": "Cost", "currency": "AED",
+                            "vat_amount": "0" });
+        e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b.ok("POST", &format!("{base}/expenses"), Some(e)).await["id"].as_str().unwrap().to_string()
+    };
+    let ahead = buy(json!({ "date": on, "category": "supplier_advance", "net_amount": advance,
+                            "treatment": "out_of_scope", "recoverable_percent": "0" }))
+    .await;
+    let billed = buy(json!({ "date": "2026-06-01", "due_date": "2026-06-30", "category": "professional_fees",
+                             "net_amount": bill, "treatment": "zero", "recoverable_percent": "100" }))
+    .await;
+    let credit = json!({ "credit_note_id": ahead });
+    b.ok("POST", &format!("{base}/expenses/{billed}/apply-credit"), Some(credit)).await;
+}
+
+/// An advance to a Connected Person and the bill that takes it up are one payment (CT Law Arts. 36, 55). Of 300,000 ahead
+/// and a bill of 300,000 worth 240,000, he was paid 300,000 and 60,000 are added back on both bases. Of 400,000 ahead for
+/// that bill, he was paid 400,000 worth 320,000: accrual deducts the 300,000 of the bill, cash all 400,000, and a fifth of
+/// each is added back. Neither is above AED 500,000 (16.2).
+#[tokio::test]
+async fn an_advance_to_a_connected_person_counts_once() {
+    let Some(mut b) = owner("ct-advance").await else { return };
+    for (advance, worth, rows) in [
+        (
+            "300000",
+            "240000",
+            [("accrual", "60000.00", "1760000.00", "124650.00"), ("cash", "60000.00", "1760000.00", "124650.00")],
+        ),
+        (
+            "400000",
+            "320000",
+            [("accrual", "60000.00", "1760000.00", "124650.00"), ("cash", "80000.00", "1680000.00", "117450.00")],
+        ),
+    ] {
+        let (base, omar) = with_a_director(&mut b).await;
+        billed_after_an_advance(&mut b, &base, advance, "2026-03-01", "300000").await;
+        let ct = format!("{base}/filings/ct/2026-01-01");
+        let values = json!({ "tp_values": { format!("{omar}:connected"): { "market_expenditure": worth } } });
+        b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+        for (basis, added, taxable, tax) in rows {
+            // Both years on the basis, so none changes it.
+            for year in ["2025", "2026"] {
+                let body = json!({ "adjustments": {}, "ct": { "basis": basis } });
+                b.ok("PUT", &format!("{base}/filings/ct/{year}-01-01"), Some(body)).await;
+            }
+            let f = b.ok("GET", &ct, None).await;
+            let (c, tp) = (&f["ct"], &f["ct"]["transfer_pricing"]);
+            assert_eq!(tp["connected"].as_array().unwrap().len(), 1, "{tp}");
+            assert_eq!(tp["connected"][0]["value"], format!("{advance}.00"), "{basis}: {tp}");
+            assert_eq!(tp["connected_required"], false, "{basis}");
+            let seen = [&c["add_backs"]["transfer_pricing"], &c["taxable_income"], &c["tax_due"]];
+            assert_eq!(seen, [added, taxable, tax], "{advance} {basis}");
+        }
+    }
+}
+
+/// AED 1,000,000 ahead in December 2025 for a bill of June 2026 worth 600,000: each year's schedule shows what was paid or
+/// billed in it. Accrual adds the 400,000 back in 2026 with the bill, cash in 2025 with the payment (CT Law Art. 36(1)).
+#[tokio::test]
+async fn an_advance_billed_in_the_next_year_counts_in_its_own() {
+    let Some(mut b) = owner("ct-advance-years").await else { return };
+    let (base, omar) = with_a_director(&mut b).await;
+    billed_after_an_advance(&mut b, &base, "1000000", "2025-12-15", "1000000").await;
+    let [first, second] = ["2025", "2026"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
+    for ct in [&first, &second] {
+        let values = json!({ "tp_values": { format!("{omar}:connected"): { "market_expenditure": "600000" } } });
+        b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    }
+    for (basis, taxable) in [("accrual", ["2000000.00", "1400000.00"]), ("cash", ["1400000.00", "2000000.00"])] {
+        for ct in [&first, &second] {
+            b.ok("PUT", ct, Some(json!({ "adjustments": {}, "ct": { "basis": basis } }))).await;
+        }
+        for (ct, taxable) in [&first, &second].into_iter().zip(taxable) {
+            let f = b.ok("GET", ct, None).await;
+            assert_eq!(f["ct"]["transfer_pricing"]["connected"][0]["value"], "1000000.00", "{basis} {ct}");
+            assert_eq!(f["ct"]["taxable_income"], taxable, "{basis} {ct}");
+        }
+    }
+}
+
+/// EUR 100,000 invoiced at 4.00 in November 2025 and received in March 2026 at the closing rate of 2025, with the
+/// realisation basis elected (CT Law Art. 20(3)): 2025 on the accrual basis is taxed on 400,000, not on the unrealised
+/// difference. On the cash basis from 2026, the 400,000 come off what was received and the difference is taxed. The other
+/// way round, 2026 takes in the 400,000 and books the difference as realised.
+#[tokio::test]
+async fn a_change_of_basis_taxes_a_difference_when_it_is_realised() {
+    let Some(mut b) = owner("ct-basis-fx").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    for (rate, path, adjustment, income) in [
+        ("4.5", ["accrual", "cash"], "-400000.00", ["400000.00", "50000.00"]),
+        ("3.5", ["accrual", "cash"], "-400000.00", ["400000.00", "-50000.00"]),
+        ("4.5", ["cash", "accrual"], "400000.00", ["0.00", "450000.00"]),
+        ("3.5", ["cash", "accrual"], "400000.00", ["0.00", "350000.00"]),
+    ] {
+        let base = company(&mut b, "Falcon Export LLC", calendar.clone()).await;
+        let election = json!({ "resident": true,
+            "realisation": { "option": "fair_value", "from": "2025-01-01", "accounts": [] } });
+        b.ok("PUT", &format!("{base}/ct-profile"), Some(election)).await;
+        let buyer = customer(&mut b, &base, "Emirates Buyer").await;
+        let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2025-11-01", "currency": "EUR",
+            "exchange_rate": "4", "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Services", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                        "unit_price": "100000", "tax_category": "Z" }] });
+        let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        let run = json!({ "date": "2025-12-31", "rates": { "EUR": rate } });
+        b.ok("POST", &format!("{base}/ledger/fx-revaluations"), Some(run)).await;
+        let paid = json!({ "date": "2026-03-01", "amount": "100000", "method": "30", "rate": rate });
+        b.ok("POST", &format!("{base}/invoices/{id}/payments"), Some(paid)).await;
+        for (year, basis) in ["2025", "2026"].into_iter().zip(path) {
+            let body = json!({ "adjustments": {}, "ct": { "basis": basis, "basis_change_approved": true } });
+            b.ok("PUT", &format!("{base}/filings/ct/{year}-01-01"), Some(body)).await;
+        }
+        for (year, right) in ["2025", "2026"].into_iter().zip(income) {
+            let f = b.ok("GET", &format!("{base}/filings/ct/{year}-01-01"), None).await;
+            assert_eq!(f["ct"]["income_before_losses"], right, "{rate} {path:?} {year}");
+            if year == "2026" {
+                assert_eq!(f["ct"]["basis_change"]["adjustment"], adjustment, "{rate} {path:?}");
+            }
+        }
+    }
+}
+
+/// A fee of AED 600,000 for October to December 2025, invoiced to a related party on 10 January 2026: 2025 earns it, so its
+/// schedule holds the invoice and its market value moves the income of 2025 alone (CT Law Art. 34(1)): down to 500,000 or up
+/// to 1,000,000, also once 2025 is filed.
+#[tokio::test]
+async fn income_billed_later_is_at_market_value_in_the_year_that_earns_it() {
+    let Some(mut b) = owner("ct-late-fee").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut b, "Falcon Services LLC", calendar).await;
+    let buyer = customer(&mut b, &base, "Emirates Buyer").await;
+    let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-01-10", "currency": "AED",
+        "period_start": "2025-10-01", "period_end": "2025-12-31", "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Fee", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "600000",
+                    "tax_category": "S" }] });
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let parties = json!({ "parties": [{ "name": "Emirates Buyer", "customer_id": buyer, "country": "AE",
+                                        "basis": "ownership", "related_party": true }] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let key = format!("{}:services", p["related_parties"][0]["id"].as_str().unwrap());
+    let [first, second] = ["2025", "2026"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
+    for (worth, taxable, tax) in [("500000", "500000.00", "11250.00"), ("1000000", "1000000.00", "56250.00")] {
+        let value = json!({ "method": "cup", "market_income": worth, "downward_approved": true });
+        b.ok("PUT", &format!("{first}/classification"), Some(json!({ "tp_values": { key.as_str(): value } }))).await;
+        let f = b.ok("GET", &first, None).await;
+        assert_eq!((f["ct"]["taxable_income"].as_str(), f["ct"]["tax_due"].as_str()), (Some(taxable), Some(tax)));
+        assert_eq!(f["ct"]["transfer_pricing"]["across"], json!([id]));
+        assert_eq!(b.ok("GET", &second, None).await["ct"]["income_before_losses"], "0.00", "{worth}");
+    }
+    file(&mut b, &first, "2026-06-30").await;
+    let f = b.ok("GET", &second, None).await;
+    assert_eq!((&f["ct"]["income_before_losses"], &f["ct"]["transfer_pricing"]["rows"]), (&json!("0.00"), &json!([])));
 }
 
 /// AED 1,000,000 billed by the owner or a related party in December 2026 and worth 600,000: the excess is added back

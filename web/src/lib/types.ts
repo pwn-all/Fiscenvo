@@ -1290,6 +1290,7 @@ export const CT_ADJUSTMENTS = [
 	'other_addbacks',
 	'other_deductions',
 	'connected_excess',
+	'connected_excess_purchases',
 	'pension_excess',
 	'interest_specific',
 	'foreign_tax_credit',

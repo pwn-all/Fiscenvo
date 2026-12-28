@@ -151,7 +151,7 @@
 		if (asset)
 			get<FixedAsset[]>(`/api/companies/${cid}/ledger/fixed-assets`).then((list) => {
 				const a = list.find((x) => x.id === asset);
-				if (a) inv.lines = [{ ...emptyLine(), description: t('lg.assets.sale_line', { name: a.name }), item_type: 'G', unit_code: 'H87', asset_id: a.id }];
+				if (a) inv.lines = [{ ...emptyLine(), description: t('lg.assets.sale_line', { name: a.name }), item_type: 'G', unit_code: 'H87', tax_category: app.company?.profile.vat_registered === false ? 'O' : 'S', asset_id: a.id }];
 			}, () => {});
 		// Templates and quotes keep it too, so a recurring invoice issued by automation takes stock from there.
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {

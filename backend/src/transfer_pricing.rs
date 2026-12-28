@@ -217,6 +217,9 @@ pub struct Txn {
     /// It bought a fixed asset.
     #[serde(skip)]
     pub capital: bool,
+    /// An advance: what bills of the same schedule took up of it. They count, `amount` is the rest.
+    #[serde(skip)]
+    pub billed: Vec<(Uuid, Decimal)>,
     /// "default" (from the line or expense), "document" (set by the user) or "manual".
     pub by: &'static str,
 }
@@ -327,13 +330,21 @@ pub(crate) fn collect_checked(
                 income: true,
                 amount: round2(sign * amount),
                 capital: false,
+                billed: Vec::new(),
                 by: if overrides.contains_key(&s.id) { "document" } else { "default" },
             });
         }
     }
     // A release from customs suspension books only import VAT: its goods were counted when they arrived.
-    for e in expenses.iter().filter(|e| !e.data.customs_release) {
-        let Some(p) = matched(e.id, purchase_party(parties, e)) else { continue };
+    let purchases: Vec<(&StoredExpense, &Party)> = expenses
+        .iter()
+        .filter(|e| !e.data.customs_release)
+        .filter_map(|e| Some((e, matched(e.id, purchase_party(parties, e))?)))
+        .collect();
+    let here: HashSet<(Uuid, Uuid)> = purchases.iter().map(|(e, p)| (e.id, p.id)).collect();
+    for (e, p) in purchases {
+        let net = e.data.totals().net_aed;
+        let billed = billed(e, net, |bill| here.contains(&(bill, p.id)));
         let kind = overrides.get(&e.id).cloned().unwrap_or_else(|| default_purchase_type(e).to_string());
         out.push(Txn {
             id: Some(e.id),
@@ -343,8 +354,9 @@ pub(crate) fn collect_checked(
             date: Some(e.data.date.clone()),
             kind,
             income: false,
-            amount: e.data.totals().net_aed,
+            amount: net - billed.iter().map(|x| x.1).sum::<Decimal>(),
             capital: e.data.capitalize,
+            billed,
             by: if overrides.contains_key(&e.id) { "document" } else { "default" },
         });
     }
@@ -358,9 +370,21 @@ pub(crate) fn collect_checked(
         income: m.income,
         amount: round2(m.amount),
         capital: false,
+        billed: Vec::new(),
         by: "manual",
     }));
     (out, ambiguous)
+}
+
+/// Of advance `e` (`net` in AED), what each bill `here` took up: the same payment is not counted twice.
+fn billed(e: &StoredExpense, net: Decimal, here: impl Fn(Uuid) -> bool) -> Vec<(Uuid, Decimal)> {
+    let total = e.payable_amount();
+    if e.data.category != "supplier_advance" || total.is_zero() {
+        return Vec::new();
+    }
+    let paid = e.data.paid().iter().filter_map(|p| Some((p.applied_with?, p.amount))).filter(|(id, _)| here(*id));
+    let mut share = crate::calc::running_shares(net, total);
+    paid.map(|(id, amount)| (id, share(amount))).collect()
 }
 
 /// Expenses whose Connected Person flag disagrees with the tags: flagged but from no tagged
@@ -548,7 +572,8 @@ pub(crate) fn schedule_as(
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);
     let mut rows: BTreeMap<(Uuid, String), (Decimal, Decimal)> = BTreeMap::new();
     let mut paid = BTreeMap::<Uuid, BTreeMap<&str, Decimal>>::new();
-    for t in txns {
+    // An advance the bills took up whole is no payment of its own.
+    for t in txns.iter().filter(|t| t.billed.is_empty() || !t.amount.is_zero()) {
         let Some(p) = party(t.party) else { continue };
         if p.related_party {
             let r = rows.entry((p.id, t.kind.clone())).or_default();
@@ -717,7 +742,8 @@ pub struct Gaps {
     pub income: HashMap<Uuid, Gap>,
     /// Amounts no document carries (manual lines, a row that nets to nothing): in their own period.
     pub at_once: Gap,
-    /// The user's own figure for payments to Connected Persons above Market Value, and the purchases it is about.
+    /// The part of the user's own figure for payments to Connected Persons above Market Value that is about purchases, and
+    /// their purchases.
     pub typed_excess: Decimal,
     pub connected: HashSet<Uuid>,
     /// Purchases a Tax Group eliminates: no payment to a Connected Person of the group's.
@@ -817,6 +843,22 @@ pub fn gaps(s: &Schedule, txns: &[Txn]) -> Gaps {
         let mut share = Gap::default();
         share.add(&gap, Decimal::ONE / booked);
         if income { &mut out.income } else { &mut out.cost }.insert(id, share);
+    }
+    // The cash basis deducts an advance before its bill: the part a bill took up has that bill's share.
+    for t in txns.iter().filter(|t| !t.billed.is_empty()) {
+        let Some(id) = t.id else { continue };
+        let of = |id: &Uuid| out.cost.get(id).copied().unwrap_or_default();
+        let whole = t.amount + t.billed.iter().map(|x| x.1).sum::<Decimal>();
+        if whole.is_zero() {
+            continue;
+        }
+        let mut share = Gap::default();
+        for (from, amount) in t.billed.iter().chain([&(id, t.amount)]) {
+            share.add(&of(from), *amount / whole);
+        }
+        if share != Gap::default() {
+            out.cost.insert(id, share);
+        }
     }
     out
 }
@@ -1089,6 +1131,35 @@ mod tests {
         assert_eq!((later.limited, later.cost[&his].taxed), (HashSet::from([his]), d("0.4")));
     }
 
+    /// An advance of 400 of which a bill of 300 in goods took up 300: the person was paid 400, not 700. Worth 240, the
+    /// bill is 20% above market value; the 100 left, worth 70, are 30% above. Deducted when it is paid, the advance is
+    /// (300 x 20% + 100 x 30%) / 400 = 22.5% above. Taken up whole, it makes no row.
+    #[test]
+    fn an_advance_counts_for_what_no_bill_took_up() {
+        let director = party(false, true);
+        let (bill, advance) = (Uuid::now_v7(), Uuid::now_v7());
+        let txns = |rest: &str| {
+            [
+                Txn { id: Some(bill), ..txn(&director, "goods", false, "300") },
+                Txn { id: Some(advance), billed: vec![(bill, d("300"))], ..txn(&director, "services", false, rest) },
+            ]
+        };
+        let worth = |x: &str| TpValue { market_expenditure: Some(d(x)), ..Default::default() };
+        let key = |kind: &str| format!("{}:{kind}", director.id);
+        let share = |g: &Gaps, id: &Uuid| g.cost[id].up.round_dp(6);
+        let parties = std::slice::from_ref(&director);
+        let values = BTreeMap::from([(key("goods:connected"), worth("240")), (key("services:connected"), worth("70"))]);
+        let s = schedule(parties, &txns("100"), &values);
+        assert_eq!((s.connected.len(), s.connected[0].value, s.upward), (2, d("400"), d("90")));
+        let g = gaps(&s, &txns("100"));
+        assert_eq!((share(&g, &bill), share(&g, &advance)), (d("0.2"), d("0.225")));
+
+        let s = schedule(parties, &txns("0"), &BTreeMap::from([(key("connected"), worth("240"))]));
+        assert_eq!((s.connected.len(), s.connected[0].value, s.upward), (1, d("300"), d("60")));
+        let g = gaps(&s, &txns("0"));
+        assert_eq!((share(&g, &bill), share(&g, &advance)), (d("0.2"), d("0.2")));
+    }
+
     fn txn(p: &Party, kind: &str, income: bool, amount: &str) -> Txn {
         Txn {
             id: None,
@@ -1100,6 +1171,7 @@ mod tests {
             income,
             amount: d(amount),
             capital: false,
+            billed: Vec::new(),
             by: "manual",
         }
     }

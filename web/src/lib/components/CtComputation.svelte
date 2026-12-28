@@ -37,7 +37,7 @@
 		CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'interest_specific', 'exempt_income_costs', 'other'].includes(k) && Number(ct.add_backs[k] ?? 0) !== 0)
 	);
 	// The single foreign tax amount of returns before sources: shown only while a return still holds one.
-	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (!k.startsWith('qfzp_') || ct.qfzp?.tax != null) && (k !== 'foreign_tax_credit' || (!editable && Number(adj[k] ?? 0) !== 0))));
+	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (!k.startsWith('qfzp_') || ct.qfzp?.tax != null) && (k !== 'foreign_tax_credit' || (!editable && Number(adj[k] ?? 0) !== 0)) && (k !== 'connected_excess_purchases' || Number(adj.connected_excess || 0) !== 0 || !!adj[k])));
 
 	// The profile's participations, for the income lines of this return.
 	let held = $state<Participation[]>([]);
@@ -54,7 +54,7 @@
 	const reason = $derived(ct.warnings.find((w) => ['period_before_ct', 'natural_person_below_threshold', 'exempt_person'].includes(w)));
 
 	// A QFZP's own figure is for the income taxed at 9%: its excluded revenue's (Cabinet Decision 100/2023 Art. 3(1)(d)).
-	const adjLabel = (k: string) => (k === 'qfzp_non_qualifying_income' ? t('ct.adj_qfzp_excluded_income') : tc('ct.adj', k));
+	const adjLabel = (k: string) => (k === 'qfzp_non_qualifying_income' ? t('ct.adj_qfzp_excluded_income') : k === 'connected_excess_purchases' ? t('ctx.excess_purchases') : tc('ct.adj', k));
 
 	function setBasis(b: 'accrual' | 'cash') {
 		if (!editable || inputs.basis === b) return;
@@ -132,7 +132,7 @@
 			{#each adjustments as k (k)}
 				{#if editable}
 					<Field id="ct-{k}" label={adjLabel(k)} bind:value={adj[k]} inputmode="decimal" dir="ltr" error={adjErrors[k]} optional />
-				{:else if Number(adj[k] ?? 0) !== 0 || (k.startsWith('qfzp_') && adj[k] != null)}
+				{:else if Number(adj[k] ?? 0) !== 0 || ((k.startsWith('qfzp_') || k === 'connected_excess_purchases') && adj[k] != null)}
 					<div class="stack tight"><span class="label">{adjLabel(k)}</span><span class="num">{money(adj[k])}</span></div>
 				{/if}
 			{/each}

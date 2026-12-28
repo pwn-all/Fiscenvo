@@ -170,7 +170,12 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      private share, then the percentage of the tag. AED 100,000 paid to the owner for client entertainment worth
      40,000 adds back 60,000 and half of 40,000: 80,000. With no tag and a private share of 50% it is 80,000 too; with
      neither, 60,000 (test `a_cost_above_market_value_is_added_back_once`). An excess you enter as `connected_excess`
-     is taken off the period's costs of the connected persons in proportion.
+     may be about a salary or a benefit that no purchase holds, so it leaves the add-backs of purchases whole. How much of
+     it is about purchases is a second figure, `connected_excess_purchases` (at most the first): that part is taken off the
+     period's purchases from connected persons in proportion before their tags and private shares. The return asks for it
+     (`ct_connected_excess_purchases`, a warning) when such a purchase has a tag or a private share. AED 100,000 of the
+     owner's salary above market value and 50,000 of client entertainment billed by him add back 100,000 and 25,000 (test
+     `an_excess_of_the_salary_leaves_the_add_backs_of_purchases`).
    - Payments to connected persons above market value (Art. 36; you assess the excess), or the excess the transfer
      pricing values recorded in the return show ([Transfer pricing values](#transfer-pricing-values)). Not for a
      company whose shares are listed on a Recognised Stock Exchange or one under the regulatory oversight of a
@@ -616,6 +621,11 @@ Example (test
 `foreign_credit_participations_and_realisation`): an unrealised gain of 3,000 on a loan is taxed without the election
 and out with it.
 
+A change between the accrual and the cash basis counts what the earlier returns taxed, so without the unrealised gains
+and losses the election left out (`ct_result.accrual_unrealised`): EUR 100,000 invoiced at 4.00 in 2025, 4.50 at the
+year end and when received in 2026, is taxed on 400,000 in 2025 (accrual) and 450,000 - 400,000 = 50,000 in 2026 (cash;
+test `a_change_of_basis_taxes_a_difference_when_it_is_realised`).
+
 ## Losses moved between companies (Art. 38)
 
 A company can transfer a Tax Loss to another company of the user's group that is not a Tax Group with it (Tax Group
@@ -628,9 +638,11 @@ formed and held since 1 March 2024 can give its first loss to its parent, whose 
 cannot go to that subsidiary. Set its first period from incorporation. If bought on 1 July 2024, neither
 company can transfer a calendar 2024 loss to the other. Re-enter undated transfers when both returns are open. On **Tax → Tax group**, *Losses moved between companies* (`PUT /api/groups/:id/loss-transfers`, owner
 of both companies, both returns open) writes the transfer into both returns (`ct.loss_transfers`; a return's own save
-keeps them). The transferor first uses its own losses, then the transfer leaves its pool, oldest first (Art. 37(4),
-38(2)(c)); a transfer above what is left after its own use is refused (`amount`: `exceeds_available`, CTGTXR1
-17.3.4), and if the books later leave less, the transferor's return raises the error
+keeps them). The transferor first uses its own losses, then the transfer leaves its pool (Art. 37(4), 38(2)(c)): out of
+the losses of the Tax Periods starting on or after the day the ownership has held (`held_since`, Art. 38(1)(d)), the oldest
+of these first. Older losses stay with the company: with 500,000 of 2024, 700,000 of 2025 and an ownership since
+1 January 2025, 700,000 can move (test `a_loss_since_the_ownership_moves_past_an_older_one`). A transfer above what is left
+of them is refused (`amount`: `exceeds_available`, CTGTXR1 17.3.4), and if the books later leave less, the transferor's return raises the error
 `ct_loss_transfer_exceeds_available`. The receiver uses its own losses
 first, then the received ones within what is left of 75% of its taxable income (Art. 38(2)(b)); what it cannot use is
 lost (CTGTXR1 17.3.4; `ct_loss_transfer_unused`). Example (test `losses_transferred_between_companies`): A has
@@ -927,7 +939,10 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    adjustments of its own CT return for the period (add-backs from expense tags included) and the adjustments of the
    transfer pricing values recorded in it ([Transfer pricing values](#transfer-pricing-values)) on its dealings
    outside the group: a document with another member is removed with the group's eliminations (Art. 42(1)), so its
-   rows do not count; manual rows do (`filings::group_tp`).
+   rows do not count; manual rows do (`filings::group_tp`). A fixed asset bought from another member before both were in
+   the group stays in the group's costs, so its depreciation, write-downs and disposal keep the share above or below
+   market value recorded in the return of its purchase (MD134 Art. 3(1); test
+   `an_asset_bought_before_the_group_keeps_its_market_value`).
    Choose the group's own realisation basis in Tax Group setup (CTGTGR1 §8.4.5, MD134 Art. 8). Its decision,
    including no election, overrides previous member elections when computing group periods. Use common
    account codes for the group. With any bank or insurer only capital-account treatment is available.
@@ -1146,8 +1161,14 @@ share from the return the document is in, also when that return claimed Small Bu
 (`{ upward, downward }`) is what the return's taxable income holds, documents of earlier periods included. A return
 approved without it held the whole difference at once: later periods add nothing for its documents, and private use and
 tags apply there to the rest of the cost. The election of
-MD134 Art. 3(2), to recognise the excess on an asset at once, is not offered. Manual rows have no document and count in
-their own period; goods still in stock and the payments of a lease on the balance sheet count when billed.
+MD134 Art. 3(2), to recognise the excess on an asset at once, is not offered. An advance to a supplier counts for what no bill of the
+same schedule has taken up of it (AED 300,000 ahead, applied to a bill of 300,000, is one payment of 300,000, also for the
+disclosure limits); on the cash basis, which deducts it when paid, the part a bill took up has the bill's share. An advance
+of December for a bill of June is in both years' schedules, each with its market value (tests
+`an_advance_to_a_connected_person_counts_once`, `an_advance_billed_in_the_next_year_counts_in_its_own`). Income follows the
+same rule as costs: a fee for October to December invoiced in January is in the schedule of the year that earned it (tests
+`income_billed_later_is_at_market_value_in_the_year_that_earns_it`, `a_members_income_billed_later_is_raised_once`).
+Manual rows have no document and count in their own period; goods still in stock and the payments of a lease on the balance sheet count when billed.
 
 | AED 1,000,000 billed, AED 600,000 of market value | Period of the document | Next period |
 | --- | --- | --- |
@@ -1165,7 +1186,7 @@ Missing confirmation triggers a warning. Corresponding adjustments under Art. 34
 still deductible after the Related Party adjustment for that recipient's expenditure (Art. 36(5)). Income
 adjustments remain separate. When the same person receives different types of payment, enter separate
 market values on the rows for those types (16.2.5–7). Clear an existing combined market value first to
-show the individual rows. Each row uses the same combined disclosure threshold. Enter either these values or the manual `connected_excess` for a Connected Person, not both.
+show the individual rows. Each row uses the same combined disclosure threshold. Enter either these values or the manual `connected_excess` for the same payment to a Connected Person, not both.
 
 ### Master file and local file
 
@@ -1337,7 +1358,8 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // 'dividend'|'disposal'|'fx'|'impairment', date, amount, issuer_deduction?, description? }[]; ip_assets?: { name, overall_income,
 // qualifying_expenditure, overall_expenditure, records_kept }[]; audited?, audit_opinion?, auditor?; qfzp_opex?,
 // qfzp_capex?; loss_transfers (read only: the group writes them). Adjustments may hold `interest_specific` (Art. 31,
-// return 9.2.6) and `exempt_income_costs` (Art. 28(2)(b)).
+// return 9.2.6), `exempt_income_costs` (Art. 28(2)(b)) and `connected_excess_purchases` (the part of `connected_excess`
+// about purchases, at most that: `422 adjustments.connected_excess_purchases: out_of_range`).
 // Profile: qfzp_activities?: string[] (MD229 Art. 2(1)); mne_group_revenue?: string; realisation?: { option:
 // 'fair_value'|'capital_account'|'withdrawn', from, accounts: string[], approved_ref?: string }; participations (own endpoint).
 // Customers: free_zone_person, beneficial_recipient, reseller_evidence (≤ 300); suppliers: outsourcing?: { ct_trn?,
@@ -1363,7 +1385,7 @@ Periods saved before a Tax Group covered their period or this one: an error on a
 on a group period's), `ct_tax_group_not_filed`, `ct_tax_group_ceased_pre_grouping` (warning on an affected Subsidiary's
 and Parent's standalone return right after cessation when a Subsidiary has unused pre-grouping losses: confirm the
 Art. 42(7)(a) reading with a tax adviser),
-`ct_connected_excess_exempt`,
+`ct_connected_excess_exempt`, `ct_connected_excess_purchases`,
 `ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
 `ct_qfzp_aup_due`, and
 `ct_audit_required`, `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,

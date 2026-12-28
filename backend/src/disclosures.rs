@@ -488,8 +488,11 @@ pub(crate) fn ct_corrected(
     // reduction itself.
     if let Some(t) = out.get_mut("loss_transfers").and_then(Value::as_object_mut) {
         let mut given = r.losses_transferred;
-        for l in lines.iter_mut().filter(|l| l["direction"] == "out") {
-            let amount = num(&l["amount"]).min(given);
+        let made = |l: &&mut Value| l["direction"] == "out";
+        // Each transfer has its own losses to come from (`corporate_tax::Given`), unless the return kept only their total.
+        let each = lines.iter_mut().filter(made).count() == r.transfers.len();
+        for (i, l) in lines.iter_mut().filter(made).enumerate() {
+            let amount = if each { r.transfers[i].amount } else { num(&l["amount"]).min(given) };
             given -= amount;
             l["amount"] = json!(amount);
         }
@@ -1896,6 +1899,36 @@ mod tests {
                               "corrected": "200000.00" });
         assert_eq!(transfers_reduced(&filed, &after), [reduced]);
         assert_eq!(transfers_reduced(&filed, &filed), Vec::<Value>::new());
+    }
+
+    /// Two transfers of a year that lost 600,000 with 300,000 older: 600,000 under an ownership of that year only, then
+    /// 300,000 out of any. Corrected by +400,000 the first keeps the 200,000 left of the year's loss, the second its own.
+    #[test]
+    fn a_reduced_transfer_is_the_one_whose_loss_shrank() {
+        use crate::corporate_tax::{Given, LossBlock, Result};
+        let (first, last) = (date!(2026 - 01 - 01), date!(2025 - 12 - 31));
+        let given = |from, amount| Given { from, amount: d(amount) };
+        let mut filed = ct_filed(Result {
+            taxable_person: true,
+            income_before_losses: d("-600000.00"),
+            loss_created: d("600000.00"),
+            losses_available: d("300000.00"),
+            losses_brought_in: vec![LossBlock { origin_end: last, amount: d("300000.00") }],
+            losses_transferred: d("900000.00"),
+            transfers: vec![given(Some(first), "600000.00"), given(None, "300000.00")],
+            zero_rate_band: d("375000.00"),
+            ..Default::default()
+        });
+        let line =
+            |amount: &str| json!({ "direction": "out", "company": Uuid::now_v7(), "name": "Falcon", "amount": amount });
+        filed["loss_transfers"] =
+            json!({ "lines": [line("600000.00"), line("300000.00")], "transferred": "900000.00" });
+        let after = corrected("ct", &filed, &ct_rows("400000"), YEAR, None);
+        let t = &after["loss_transfers"];
+        assert_eq!(
+            (&t["lines"][0]["amount"], &t["lines"][1]["amount"], &t["transferred"]),
+            (&json!("200000.00"), &json!("300000.00"), &json!("500000.00"))
+        );
     }
 
     /// R&D Tax Credits are never refunded (MD 24/2026 Art. 2(2)): 500,000 taxed 11,250, all of it paid by the credit,

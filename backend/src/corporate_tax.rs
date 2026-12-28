@@ -78,7 +78,7 @@ pub(crate) struct BasisHistory {
 }
 
 impl BasisHistory {
-    pub fn bring_forward(&mut self, r: &Result, books: &ledger::Books, start: Date, end: Date) {
+    pub fn bring_forward(&mut self, r: &Result, books: &ledger::Books, profile: &Profile, start: Date, end: Date) {
         // Old snapshots have no parallel-basis comparison. Derive only their
         // timing difference and leave their filed income and loss relief alone.
         let difference = r.timing_difference.unwrap_or_else(|| {
@@ -88,7 +88,15 @@ impl BasisHistory {
             };
             profit(ledger::Basis::Accrual) - profit(ledger::Basis::Cash)
         });
-        self.accrual_less_cash += difference;
+        // What the realisation basis leaves out of the accrual basis was not taxed there (Art. 20(3)).
+        let untaxed = r.accrual_unrealised.unwrap_or_else(|| match r.basis {
+            Basis::Accrual => r.unrealised_excluded,
+            Basis::Cash => {
+                let pl = books.profit_and_loss(start, end, ledger::Basis::Accrual);
+                round2(unrealised(books, &pl, profile.realisation_on(start), start))
+            }
+        });
+        self.accrual_less_cash += difference - untaxed;
         self.previous = Some(r.basis);
     }
 
@@ -596,6 +604,15 @@ pub struct LossTransfer {
     pub held_since: Option<String>,
 }
 
+/// An amount of Tax Losses transferred away, out of those of the Tax Periods starting on or after `from`, the day the common
+/// ownership has held (Art. 38(1)(d)); out of any without it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Given {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "iso_date_opt")]
+    pub from: Option<Date>,
+    pub amount: Decimal,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Input {
     pub start: Date,
@@ -633,7 +650,7 @@ pub struct Input {
     pub interest_carried: Vec<InterestBlock>,
     /// Tax Losses another company transfers to this one for this period, and this one transfers away (Art. 38).
     pub losses_received: Decimal,
-    pub losses_transferred: Decimal,
+    pub losses_transferred: Vec<Given>,
     /// A Bank or Insurance Provider: the interest limitation rule does not apply (Art. 30(6)).
     pub interest_excluded: bool,
     /// Tax Group: members' pre-grouping losses usable this period, already limited to the income
@@ -669,6 +686,10 @@ pub struct Result {
     /// This period only, before any opening adjustment. Freeze both methods' timing difference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_difference: Option<Decimal>,
+    /// Of it, the unrealised gains less losses the accrual basis leaves out of Taxable Income, whichever basis applied.
+    /// Results kept before leave it out (`BasisHistory::bring_forward`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accrual_unrealised: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_change: Option<BasisChange>,
     pub revenue: Decimal,
@@ -757,6 +778,9 @@ pub struct Result {
     pub losses_received_unused: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub losses_transferred: Decimal,
+    /// The same by transfer, in the return's order. Results kept before leave it out (`given`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<Given>,
     /// The R&D Tax Credit used against this period's tax, after the foreign tax credit (Art. 44(3)), its schedule, and
     /// what it carries into the next period.
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
@@ -782,6 +806,14 @@ impl Result {
     /// pre-grouping losses lost (`pre_grouping_forfeited`) leave the group's pool alone.
     pub(crate) fn lost_all(&self) -> bool {
         self.continuity_failed || (self.losses_forfeited > self.pre_grouping_forfeited && self.continuity_cut.is_none())
+    }
+
+    /// The transfers it made; those of a result kept before each had its day, out of any loss.
+    pub(crate) fn given(&self) -> Vec<Given> {
+        if self.transfers.is_empty() && !self.losses_transferred.is_zero() {
+            return vec![Given { from: None, amount: self.losses_transferred }];
+        }
+        self.transfers.clone()
     }
 
     /// The losses the next Tax Period carries in.
@@ -932,6 +964,7 @@ pub(crate) fn compute_with_attribution(
     let adjusted =
         |f: &BasisFigures| f.accounting_income + f.add_backs.total() - round2(f.tp_downward.max(Decimal::ZERO));
     out.timing_difference = inp.cash.as_ref().map(|cash| round2(adjusted(&inp.accrual) - adjusted(cash)));
+    out.accrual_unrealised = out.timing_difference.map(|_| round2(inp.accrual.unrealised));
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
@@ -1050,10 +1083,11 @@ pub(crate) fn compute_with_attribution(
         continuity,
         (pre_grouping, &out.joined_income),
         inp.losses_received,
-        inp.losses_transferred,
+        &inp.losses_transferred,
         inp.end,
         before,
     );
+    let asked: Decimal = inp.losses_transferred.iter().map(|t| round2(t.amount.max(Decimal::ZERO))).sum();
     if out.sbr_applied {
         // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4), deductions and loss relief
         // (interest limitation, transfers of losses) do not apply (Art. 21(2)).
@@ -1063,7 +1097,7 @@ pub(crate) fn compute_with_attribution(
         if before_interest < Decimal::ZERO {
             w.push("sbr_forfeits_loss".into());
         }
-        if !(inp.losses_received.is_zero() && inp.losses_transferred.is_zero()) {
+        if !(inp.losses_received.is_zero() && asked.is_zero()) {
             w.push("loss_transfer_under_sbr".into());
         }
         out.taxable_income = zero;
@@ -1089,14 +1123,15 @@ pub(crate) fn compute_with_attribution(
         out.losses_after = a.after;
         out.losses_received = a.received;
         out.losses_received_unused = a.received_unused;
-        out.losses_transferred = a.transferred;
+        out.losses_transferred = total_given(&a.transferred);
+        out.transfers = a.transferred;
         out.tax = tax_on(a.taxable);
         out.interest_after = carried;
         out.interest = cap.filter(|c| c.applies || !c.brought_forward.is_zero() || !c.expired.is_zero());
         if a.received_unused > Decimal::ZERO {
             w.push("loss_transfer_unused".into());
         }
-        if a.transferred < round2(inp.losses_transferred.max(Decimal::ZERO)) {
+        if out.losses_transferred < asked {
             w.push("loss_transfer_exceeds_available".into());
         }
     }
@@ -1542,15 +1577,7 @@ pub(crate) fn relieve_again(
     // Each loss meets the period's ownership test from the period it arose in (`compute`).
     let cut_off = |p: &[LossBlock]| p.iter().filter(|b| !r.passes(b.origin_end)).map(|b| b.amount).sum::<Decimal>();
     let kept: Vec<LossBlock> = pool.iter().filter(|b| r.passes(b.origin_end)).cloned().collect();
-    let a = apply_losses(
-        kept.clone(),
-        continuity,
-        (pre_grouping, &r.joined_income),
-        received,
-        r.losses_transferred,
-        end,
-        before,
-    );
+    let a = apply_losses(kept.clone(), continuity, (pre_grouping, &r.joined_income), received, &r.given(), end, before);
     out.income_before_losses = before;
     // What the pool lost to continuity follows the pool; a Tax Group's pre-grouping losses lost are the caller's.
     let lost = if continuity { cut_off(&r.losses_brought_in) } else { r.losses_available };
@@ -1569,7 +1596,8 @@ pub(crate) fn relieve_again(
     } else {
         (out.taxable_income, out.losses_used, out.pre_grouping_used, out.loss_created) =
             (a.taxable, a.used, a.pre, a.created);
-        (out.losses_after, out.losses_received, out.losses_received_unused, out.losses_transferred) =
+        out.losses_transferred = total_given(&a.transferred);
+        (out.losses_after, out.losses_received, out.losses_received_unused, out.transfers) =
             (a.after, a.received, a.received_unused, a.transferred);
     }
     out
@@ -1612,7 +1640,7 @@ pub(crate) fn losses_through(r: &Result, carried: &[LossBlock], end: Date) -> (V
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
-    short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
+    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given()));
     pool.extend(r.losses_settled.iter().cloned());
     let too_little = !r.sbr_applied && used < allowed;
     (pool, short.is_zero() && !too_little)
@@ -1649,7 +1677,7 @@ pub(crate) fn losses_through_exit(
     if r.loss_created > Decimal::ZERO {
         pool.push(LossBlock { origin_end: end, amount: r.loss_created });
     }
-    short += r.losses_transferred - take_losses(&mut pool, r.losses_transferred, Decimal::ZERO, &[]);
+    short += r.losses_transferred - total_given(&give_losses(&mut pool, &r.given()));
     (pool, short.is_zero())
 }
 
@@ -1791,7 +1819,7 @@ struct Applied {
     /// Losses received from another company: used, and beyond what this period could take (lost: CTGTXR1 17.3.4).
     received: Decimal,
     received_unused: Decimal,
-    transferred: Decimal,
+    transferred: Vec<Given>,
 }
 
 /// CT Law Art. 42(4), MD 301/2024 Art. 7 and CTGTGR1 section 10.3. Losses
@@ -1817,42 +1845,33 @@ fn take_losses(pool: &mut Vec<LossBlock>, limit: Decimal, after_pre: Decimal, jo
     used
 }
 
-/// Art. 38(1)(d), CTP014. Test each transfer against the oldest
-/// remaining loss after the donor’s own use. Later blocks start no earlier.
-pub(crate) fn transfer_dates_ok(
-    r: &Result,
-    end: Date,
-    transfers: &[LossTransfer],
-    start: impl Fn(Date) -> Date,
-) -> bool {
-    let mut pool: Vec<_> = brought_in(r, end).into_iter().filter(|b| !r.lost_all() && r.passes(b.origin_end)).collect();
-    pool.sort_by_key(|b| b.origin_end);
-    take_losses(&mut pool, r.losses_used, Decimal::ZERO, &[]);
-    if r.loss_created > Decimal::ZERO {
-        pool.push(LossBlock { origin_end: end, amount: r.loss_created });
-    }
-    for t in transfers.iter().filter(|t| t.direction == "out") {
-        if let Some(since) = t.held_since.as_deref()
-            && let Some(oldest) = pool.first()
-            && crate::validate::parse_date(since).is_none_or(|day| day > start(oldest.origin_end))
-        {
-            return false;
-        }
-        take_losses(&mut pool, t.amount, Decimal::ZERO, &[]);
-    }
-    true
+/// Art. 38(1)(d), (2)(c). Takes each transfer out of the losses it may be made of, the oldest of them first (`pool`: oldest
+/// first); the older ones stay. Returns what each took.
+fn give_losses(pool: &mut Vec<LossBlock>, transfers: &[Given]) -> Vec<Given> {
+    let mut take = |t: &Given| {
+        let older = pool.partition_point(|b| t.from.is_some_and(|from| b.origin_end < from));
+        let mut held = pool.split_off(older);
+        let amount = take_losses(&mut held, round2(t.amount.max(Decimal::ZERO)), Decimal::ZERO, &[]);
+        pool.append(&mut held);
+        Given { amount, ..t.clone() }
+    };
+    transfers.iter().map(&mut take).collect()
+}
+
+fn total_given(transfers: &[Given]) -> Decimal {
+    transfers.iter().map(|t| t.amount).sum()
 }
 
 /// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of taxable income,
 /// provided continuity holds (natural persons are not tested). A Tax Group's pre-grouping losses go first (MD 301/2024
 /// Art. 7(2)). Losses received from another company come after the company's own, within what is left of the 75%
-/// (Art. 37(4), 38(2)(b)); losses transferred away leave the pool after its own use, oldest first (Art. 38(2)(c)).
+/// (Art. 37(4), 38(2)(b)); losses transferred away leave the pool after its own use (Art. 38(2)(c); `give_losses`).
 fn apply_losses(
     mut pool: Vec<LossBlock>,
     continuity: bool,
     (pre_grouping, joined): (Decimal, &[(Date, Decimal)]),
     received: Decimal,
-    transferred: Decimal,
+    transferred: &[Given],
     end: Date,
     before: Decimal,
 ) -> Applied {
@@ -1872,7 +1891,7 @@ fn apply_losses(
         pre: zero,
         received: zero,
         received_unused: received,
-        transferred: zero,
+        transferred: Vec::new(),
     };
     if before <= Decimal::ZERO {
         out.created = round2(-before);
@@ -1892,8 +1911,7 @@ fn apply_losses(
         out.received_unused = received - out.received;
         (out.taxable, out.used, out.pre) = (round2(before - used - out.received), round2(used), pre);
     }
-    let give = round2(transferred.max(Decimal::ZERO));
-    out.transferred = take_losses(&mut pool, give, Decimal::ZERO, &[]);
+    out.transferred = give_losses(&mut pool, transferred);
     out.after = pool;
     out
 }
@@ -2098,13 +2116,15 @@ pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "di
 
 /// Manual adjustments a CT return accepts (AED). `qfzp_non_qualifying_income` is the signed
 /// result of the taxable operations before the general interest limitation and losses;
+/// `connected_excess_purchases` how much of `connected_excess` is about purchases;
 /// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6);
 /// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)).
-pub const ADJUSTMENTS: [&str; 11] = [
+pub const ADJUSTMENTS: [&str; 12] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
     "connected_excess",
+    "connected_excess_purchases",
     "pension_excess",
     "qfzp_non_qualifying_income",
     "qfzp_interest_expense",
@@ -2595,7 +2615,7 @@ pub fn period_input(
     if !gaps.whole
         && let Some(typed) = adj.get("connected_excess")
     {
-        gaps.typed_excess = *typed;
+        gaps.typed_excess = adj.get("connected_excess_purchases").copied().unwrap_or_default().min(*typed);
         gaps.connected = transfer_pricing::connected_purchases(&profile.related_parties, books.expenses());
         gaps.connected.retain(|id| !gaps.internal.contains(id));
     }
@@ -2629,9 +2649,8 @@ pub fn period_input(
     };
     // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.
     let foreign_tax = period.foreign_tax.clone();
-    let transfers = |direction: &str| -> Decimal {
-        period.loss_transfers.iter().filter(|t| t.direction == direction).map(|t| t.amount).sum()
-    };
+    let transfers = |direction: &'static str| period.loss_transfers.iter().filter(move |t| t.direction == direction);
+    let since = |t: &LossTransfer| t.held_since.as_deref().and_then(crate::validate::parse_date);
     let input = Input {
         start,
         end,
@@ -2655,8 +2674,8 @@ pub fn period_input(
         listed: profile.listed,
         foreign_tax,
         interest_carried,
-        losses_received: transfers("in"),
-        losses_transferred: transfers("out"),
+        losses_received: transfers("in").map(|t| t.amount).sum(),
+        losses_transferred: transfers("out").map(|t| Given { from: since(t), amount: t.amount }).collect(),
         interest_excluded: profile.bank_or_insurer,
         pre_grouping: Decimal::ZERO,
         joined_income: Vec::new(),
@@ -2717,7 +2736,7 @@ mod tests {
             foreign_tax: vec![],
             interest_carried: vec![],
             losses_received: Decimal::ZERO,
-            losses_transferred: Decimal::ZERO,
+            losses_transferred: vec![],
             interest_excluded: false,
             pre_grouping: Decimal::ZERO,
             joined_income: Vec::new(),
@@ -3177,7 +3196,7 @@ mod tests {
         let (s, e) = year(2026);
         let mut a = input(s, e, "0", "5000000");
         a.losses = vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("1000000") }];
-        a.losses_transferred = d("600000");
+        a.losses_transferred = vec![Given { from: None, amount: d("600000") }];
         let r = compute(&a);
         assert_eq!((r.losses_transferred, r.losses_after[0].amount), (d("600000.00"), d("400000.00")));
         let mut b = input(s, e, "800000", "5000000");
@@ -3193,10 +3212,36 @@ mod tests {
         );
         assert!(r.warnings.contains(&"loss_transfer_unused".to_string()));
         // More than A has: only what is there leaves, and the return says so.
-        a.losses_transferred = d("1000000.01");
+        a.losses_transferred = vec![Given { from: None, amount: d("1000000.01") }];
         let r = compute(&a);
         assert_eq!((r.losses_transferred, r.losses_after.len()), (d("1000000.00"), 0));
         assert!(r.warnings.contains(&"loss_transfer_exceeds_available".to_string()));
+    }
+
+    /// Losses of 500,000 (2024) and 700,000 (2025) under an ownership held since 1 January 2025 (Art. 38(1)(d)): the
+    /// 700,000 can move and the older ones stay; one fils more cannot. 300,000 more income in 2025 leaves 400,000 to move,
+    /// whatever an undated transfer takes of the older loss, and a filed return takes the same from a changed pool.
+    #[test]
+    fn a_transfer_is_made_of_losses_since_the_ownership() {
+        let ((s, e), old) = (year(2025), date(2024, Month::December, 31));
+        let block = |origin_end, amount| LossBlock { origin_end, amount: d(amount) };
+        let since = |amount| Given { from: Some(s), amount: d(amount) };
+        let mut i = input(s, e, "-700000", "5000000");
+        i.losses = vec![block(old, "500000")];
+        for (asked, over) in [("700000", false), ("700000.01", true)] {
+            i.losses_transferred = vec![since(asked)];
+            let r = compute(&i);
+            assert_eq!((r.losses_transferred, &r.losses_after), (d("700000.00"), &i.losses), "{asked}");
+            assert_eq!(r.warnings.contains(&"loss_transfer_exceeds_available".to_string()), over, "{asked}");
+        }
+        i.losses_transferred = vec![since("700000"), Given { from: None, amount: d("200000") }];
+        let filed = compute(&i);
+        assert_eq!((filed.losses_transferred, &filed.losses_after), (d("900000.00"), &vec![block(old, "300000.00")]));
+        let again = relieve_again(&filed, d("300000"), e, brought_in(&filed, e), Decimal::ZERO);
+        assert_eq!(again.transfers, [since("400000.00"), Given { from: None, amount: d("200000.00") }]);
+        assert_eq!(again.losses_after, [block(old, "300000.00")]);
+        assert_eq!(losses_through(&filed, &[block(old, "600000")], e), (vec![block(old, "400000.00")], true));
+        assert_eq!(losses_through(&filed, &[block(old, "100000")], e), (vec![], false), "100,000 short");
     }
 
     /// Participation income, unrealised gains under the realisation basis and downward transfer pricing
@@ -3392,7 +3437,7 @@ mod tests {
             ("1000000", |_| {}),
             ("-200000", |_| {}),
             ("400000", |i| i.losses_received = d("200000")),
-            ("400000", |i| i.losses_transferred = d("100000")),
+            ("400000", |i| i.losses_transferred = vec![Given { from: None, amount: d("100000") }]),
             ("900000", |i| i.loss_continuity = false),
             ("100000", |i| (i.sbr_elected, i.accrual.revenue) = (true, d("2000000"))),
         ];

@@ -18,7 +18,7 @@
 //!
 //! Losses moved between two companies of the user's group that are not a Tax Group (Art. 38) are written into both
 //! companies' returns here ([`put_loss_transfer`]): each return then computes its own side.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -37,7 +37,7 @@ use crate::consolidation::{self, Side, load_group, session_only};
 use crate::corporate_tax::{self, AddBacks, BasisFigures, ForeignSource, InterestBlock, LossBlock, PriorPeriod};
 use crate::error::{AppError, AppResult};
 use crate::filings::{self, Period, ct_period};
-use crate::ledger::{Basis, Books, Posting};
+use crate::ledger::{self, Basis, Books, Posting};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, io};
 
@@ -2642,7 +2642,7 @@ pub fn compute(
         foreign_tax: members.iter().flat_map(|m| m.foreign_tax.clone()).collect(),
         interest_carried: interest,
         losses_received: Decimal::ZERO,
-        losses_transferred: Decimal::ZERO,
+        losses_transferred: Vec::new(),
         interest_excluded: false,
         pre_grouping: Decimal::ZERO,
         joined_income: Vec::new(),
@@ -3448,10 +3448,27 @@ impl<'a> OpenEnv<'a> {
             if m.profile.connected_limit_exempt() {
                 adj.remove("connected_excess"); // Art. 36(6)
             }
-            // The member's transfer pricing values on its dealings outside the group (Art. 34-36).
-            let (mut gaps, tp_across) =
-                filings::group_tp(st, &m.ctx, &m.profile, p.start, |id| ic[i].contains_key(&id)).await?;
+            // The member's transfer pricing values on its dealings outside the group (Art. 34-36), those with another
+            // member before both were in it among them.
+            let sales = self.books[i].invoices().iter().map(|s| (s.id, ledger::sale_from(s)));
+            let purchases = self.books[i].expenses().iter().map(|e| (e.id, ledger::purchase_from(e)));
+            let before: HashSet<Uuid> = sales
+                .chain(purchases)
+                .filter_map(|(id, from)| {
+                    let both = Some(stay_start).max(stays_now[ic[i].get(&id)?.0]);
+                    (Some(from?.0) < both).then_some(id)
+                })
+                .collect();
+            let within = |id| ic[i].contains_key(&id) && !before.contains(&id);
+            let (mut gaps, tp_across) = filings::group_tp(st, &m.ctx, &m.profile, p.start, within).await?;
+            // The group eliminates what a document between members books, whatever its day, but keeps the depreciation and
+            // the disposal of an asset bought before (`consolidation::Side::link`): MD 134/2023 Art. 3(1) limits those.
             gaps.internal = ic[i].keys().copied().collect();
+            for e in self.books[i].expenses().iter().filter(|e| e.data.capitalize && before.contains(&e.id)) {
+                gaps.internal.remove(&e.id);
+            }
+            gaps.cost.retain(|id, _| !gaps.internal.contains(id));
+            gaps.income.retain(|id, _| !gaps.internal.contains(id));
             if i == self.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
