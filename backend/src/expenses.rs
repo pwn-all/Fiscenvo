@@ -299,7 +299,8 @@ pub struct BillPayment {
     /// The application uses 1450 in the ledger. For the cash limit the advance's original funding still counts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cash_funded: bool,
-    /// The day an advance applied to this bill was paid (`ledger::paid_ahead`). Applied without it: before the bill.
+    /// The day an advance applied to this bill was paid (`ledger::paid_ahead`). Applied without it: the advance's own day,
+    /// read with the bill (`date_advances`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paid_on: Option<String>,
     /// Applied share of a credit correcting this bill. Direct and residual VAT by box, in AED.
@@ -753,6 +754,11 @@ fn filled<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ExpenseData, D::Erro
     ExpenseData::asked(&asked).map_err(serde::de::Error::custom)
 }
 
+/// Whether a new line names neither its treatment nor its VAT (`ExpenseData::abroad`).
+fn unsaid(asked: &Value) -> bool {
+    asked["treatment"].is_null() && asked["vat_amount"].is_null()
+}
+
 /// VAT paid to a supplier or Customs, not self-assessed.
 fn vat_charged(treatment: &str, customs: &str) -> bool {
     treatment == "standard" || (treatment == "import_goods" && customs == "paid_at_customs")
@@ -763,15 +769,11 @@ impl ExpenseData {
     pub(crate) fn asked(asked: &Value) -> serde_json::Result<Self> {
         let mut d: Self = serde_json::from_value(asked.clone())?;
         let currency = d.currency.to_ascii_uppercase();
-        // A supplier abroad without a TRN charges no UAE VAT: nothing says whether the purchase is under the reverse
-        // charge, imported or out of scope, so the treatment is asked for (`validate_line`: `required`).
-        let unregistered = d.supplier_trn.as_deref().is_none_or(|t| t.trim().is_empty());
-        let abroad = unregistered && !d.supplier_country.trim().eq_ignore_ascii_case("AE");
-        let unsaid = |x: &Value| abroad && x["treatment"].is_null() && x["vat_amount"].is_null();
-        if d.lines.is_empty() && unsaid(asked) {
+        let abroad = d.abroad();
+        if d.lines.is_empty() && abroad && unsaid(asked) {
             d.treatment.clear();
         }
-        for (_, l) in d.lines.iter_mut().enumerate().filter(|(i, _)| unsaid(&asked["lines"][*i])) {
+        for (_, l) in d.lines.iter_mut().enumerate().filter(|(i, _)| abroad && unsaid(&asked["lines"][*i])) {
             l.treatment.clear();
         }
         let mut head = d.head_line();
@@ -781,6 +783,14 @@ impl ExpenseData {
             fill_line(l, &asked["lines"][i], &currency);
         }
         Ok(d)
+    }
+
+    /// From a supplier abroad without a TRN, who charges no UAE VAT: whether the purchase is under the reverse charge,
+    /// imported or out of scope is not guessed. A new line that says neither (`unsaid`) is asked for its treatment
+    /// (`validate_line`: `required`).
+    fn abroad(&self) -> bool {
+        let unregistered = self.supplier_trn.as_deref().is_none_or(|t| t.trim().is_empty());
+        unregistered && !self.supplier_country.trim().eq_ignore_ascii_case("AE")
     }
 
     /// A one-line purchase as its line (its project and dimensions stay the document's).
@@ -829,7 +839,10 @@ impl ExpenseData {
                         line
                     }
                     None => {
-                        let mut line = serde_json::from_value(l.clone()).map_err(invalid)?;
+                        let mut line: PurchaseLine = serde_json::from_value(l.clone()).map_err(invalid)?;
+                        if d.abroad() && unsaid(l) {
+                            line.treatment.clear();
+                        }
                         fill_line(&mut line, l, &currency);
                         line
                     }
@@ -1108,12 +1121,20 @@ impl ExpenseData {
         !self.credit_note
             && credit.credit_note
             && number(&self.document_number).is_some_and(|n| number(&credit.original_document) == Some(n))
-            && crate::suppliers::same(
+            && self.same_supplier(credit)
+    }
+
+    /// Whether both are of one supplier: its profile where both name one, else its TRN or name.
+    fn same_supplier(&self, other: &Self) -> bool {
+        match (self.supplier_id, other.supplier_id) {
+            (Some(x), Some(y)) => x == y,
+            _ => crate::suppliers::same(
                 self.supplier_trn.as_deref(),
                 &self.supplier_name,
-                credit.supplier_trn.as_deref(),
-                &credit.supplier_name,
-            )
+                other.supplier_trn.as_deref(),
+                &other.supplier_name,
+            ),
+        }
     }
 
     /// Art. 63(2). Only a credit naming this bill reduces the underlying supply.
@@ -2186,7 +2207,9 @@ pub async fn load_range(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(&st.db, ctx, from, to, false, None).await
+    let mut list = load(&st.db, ctx, from, to, false, None).await?;
+    date_advances(&st.db, ctx, &mut list).await?;
+    Ok(list)
 }
 
 /// Lock selected purchases in a stable order before checking their billing links.
@@ -2205,7 +2228,28 @@ pub(crate) async fn lock_for_billing(
 
 /// Booked expenses with these ids, whatever their date (the purchases behind fixed assets).
 pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<StoredExpense>> {
-    load_ids_in(&st.db, ctx, ids).await
+    let mut list = load_ids_in(&st.db, ctx, ids).await?;
+    date_advances(&st.db, ctx, &mut list).await?;
+    Ok(list)
+}
+
+/// An advance applied before its day was kept with the application (`BillPayment::paid_on`) says it itself.
+async fn date_advances(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, bills: &mut [StoredExpense]) -> AppResult<()> {
+    let undated = bills.iter().flat_map(|e| e.data.paid()).filter(|p| p.method == "advance" && p.paid_on.is_none());
+    let ids: Vec<Uuid> = undated.filter_map(|p| p.applied_with).collect();
+    if !ids.is_empty() {
+        take_days(bills, &load(db, ctx, None, None, true, Some(&ids)).await?);
+    }
+    Ok(())
+}
+
+/// `date_advances` from the advances read.
+pub(crate) fn take_days(bills: &mut [StoredExpense], advances: &[StoredExpense]) {
+    let payments = bills.iter_mut().flat_map(|e| e.data.payments.iter_mut().flatten());
+    for p in payments.filter(|p| p.method == "advance" && p.paid_on.is_none()) {
+        let advance = advances.iter().find(|a| p.applied_with == Some(a.id));
+        p.paid_on = advance.and_then(|a| a.data.paid_date()).map(|d| d.to_string());
+    }
 }
 
 /// `load_ids` as the caller's connection (or open transaction) sees them.
@@ -2574,7 +2618,9 @@ pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<St
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(AppError::not_found)?;
-    decode(ctx, &r)
+    let mut e = decode(ctx, &r)?;
+    date_advances(&st.db, ctx, std::slice::from_mut(&mut e)).await?;
+    Ok(e)
 }
 
 async fn read(
@@ -3408,6 +3454,7 @@ impl Paid {
 /// bank line is matched to an imported bill whose payment only posts once it has a paid date, or to a bill of a
 /// supplier payment batch, in the caller's transaction.
 /// `undo` (a match undone) reaches a bill in the trash too, or restoring it would bring the payment back.
+/// Returns whether it moved the day of an advance (`follow_advance`).
 pub(crate) async fn set_paid_tx(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -3415,7 +3462,7 @@ pub(crate) async fn set_paid_tx(
     paid: Paid,
     undo: bool,
     retire_voucher: bool,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
     // write fails its version check (`expense_changed`) instead of dropping the paid date.
     let (sealed, trashed): (Vec<u8>, bool) = sqlx::query_as(
@@ -3453,6 +3500,26 @@ pub(crate) async fn set_paid_tx(
     .await?;
     if !trashed {
         movements(tx, ctx, id, Some(&before), Some(&data)).await?;
+    }
+    Ok(data.category == "supplier_advance" && data.paid_date() != before.paid_date())
+}
+
+/// The bills advance `id` is applied to take the day it is now paid on: it decides what they cost (`ledger::paid_ahead`).
+pub(crate) async fn follow_advance(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+) -> AppResult<()> {
+    let advance = load_locked(&mut *tx, ctx, id, true).await?;
+    let on = advance.data.paid_date().map(|d| d.to_string());
+    for p in advance.data.paid() {
+        let Some(bill) = p.applied_with else { continue };
+        change_payments(st, &mut *tx, ctx, bill, true, |_, list| {
+            list.iter_mut().filter(|x| x.id == p.id).for_each(|x| x.paid_on.clone_from(&on));
+            Ok(())
+        })
+        .await?;
     }
     Ok(())
 }
@@ -3528,7 +3595,9 @@ pub(crate) async fn load_locked(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
-    decode(ctx, &r)
+    let mut e = decode(ctx, &r)?;
+    date_advances(&mut *tx, ctx, std::slice::from_mut(&mut e)).await?;
+    Ok(e)
 }
 
 /// Changes the payments of purchase `id` under its row lock inside `tx`: `f` edits them; nothing may be paid beyond
@@ -3577,6 +3646,16 @@ pub(crate) async fn change_settlement(
         ));
     }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
+    // What an advance does to the cost of goods or of an asset changes every later cost of sales and depreciation.
+    if crate::ledger::paid_ahead(&before) != crate::ledger::paid_ahead(&after) {
+        let was = crate::items::bill_effects(&mut *tx, ctx, &before).await?;
+        let will = crate::items::bill_effects(&mut *tx, ctx, &after).await?;
+        crate::items::ensure_effects_open(st, ctx, &was, &will).await?;
+        if after.data.capitalize {
+            let days = crate::ledger::register_changes(st, ctx, &before, &after).await?;
+            filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
+        }
+    }
     save_locked(&mut *tx, ctx, &mut after).await?;
     movements(tx, ctx, id, Some(&before.data), Some(&after.data)).await?;
     Ok((before, after))
@@ -4073,20 +4152,11 @@ pub(crate) async fn apply_in(
     let bill = load_locked(tx, ctx, id, false).await?;
     ensure_payable_on(&bill, today)?;
     let (b, c) = (&bill.data, &credit.data);
-    let same_supplier = match (b.supplier_id, c.supplier_id) {
-        (Some(x), Some(y)) => x == y,
-        _ => crate::suppliers::same(
-            b.supplier_trn.as_deref(),
-            &b.supplier_name,
-            c.supplier_trn.as_deref(),
-            &c.supplier_name,
-        ),
-    };
     if b.credit_note
         || !credit.booked()
         || (advance_only && !advance)
         || !(advance || (c.credit_note && credit.is_bill()))
-        || !same_supplier
+        || !b.same_supplier(c)
         || b.currency != c.currency
     {
         return Err(AppError::field("credit_note_id", "not_applicable"));
@@ -5372,6 +5442,41 @@ mod tests {
         let shown: Vec<_> = e.lines.iter().map(|l| (l.net_amount, l.vat_amount, l.recoverable_percent)).collect();
         assert_eq!(shown, [(d("100"), d("5"), d("100")), (d("200"), d("10"), d("0")), (d("10"), d("0.50"), d("100"))]);
         assert_eq!((e.lines[1].description.as_str(), e.lines[1].account.as_deref()), ("B", Some("6200")));
+
+        // A line added to a purchase from a supplier abroad without a TRN is asked for its treatment, as a new purchase is.
+        let hosting = json!({ "supplier_name": "Hetzner", "supplier_country": "DE", "description": "Hosting", "date": "2026-11-02",
+            "category": "software", "currency": "EUR", "exchange_rate": "4", "net_amount": "500", "treatment": "reverse_charge" });
+        let hosting = ExpenseData::asked(&hosting).unwrap();
+        let add = |line: Value| {
+            let lines = json!({ "lines": [{ "description": "Hosting" }, line] });
+            hosting.changed(&lines, &[Some(0), None], true).unwrap()
+        };
+        let support = json!({ "description": "Support", "category": "software", "net_amount": "100", "new": true });
+        assert!(matches!(add(support.clone()).validate(),
+            Err(AppError::Validation(f)) if f == [("lines.1.treatment".to_string(), "required")]));
+        let mut said = support;
+        said["treatment"] = json!("reverse_charge");
+        let e = add(said);
+        assert!(e.validate().is_ok());
+        assert_eq!(e.totals().total_aed, d("2400"), "EUR 600 owed at 4.00, no VAT to the supplier");
+    }
+
+    /// One number under two suppliers of one name, each with its profile: the credit note is for the bill of its own. A bill
+    /// linked to none is found by name.
+    #[test]
+    fn a_credit_note_is_for_the_bill_of_its_own_supplier() {
+        let of = |supplier: Option<u128>, credit_note: bool| ExpenseData {
+            supplier_name: "Gulf Timber".into(),
+            supplier_id: supplier.map(Uuid::from_u128),
+            document_number: Some(if credit_note { "CN-1" } else { "INV1" }.into()),
+            original_document: credit_note.then(|| "inv1".into()),
+            credit_note,
+            ..Default::default()
+        };
+        let note = of(Some(1), true);
+        assert!(of(Some(1), false).corrected_by(&note));
+        assert!(!of(Some(2), false).corrected_by(&note));
+        assert!(of(None, false).corrected_by(&note));
     }
 
     #[test]

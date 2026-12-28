@@ -287,6 +287,7 @@ entry would land in a closed period.
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | The bill changes the price of units written down: the share still in stock, up to their loss when it charges less | 5100 Stock adjustments / 2000 | 2000 Payables / 5100 |
 | An advance paid before the bill at a lower rate (the other way round at a higher one), from the day it is applied: as a bill that charges less; its clearing, on both bases | 2000 / the line's account | 1200, 5000 or 5100 / 2000 |
+| The same on goods that came in before their bill: the exchange difference of the part paid ahead goes, as nothing was owed for it (the other way round when the rate fell) | 1200, 5000 or 5100 | 7300 Exchange differences |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
@@ -325,6 +326,22 @@ A cheque counts on bank clearance and undoing a payment removes its share. Exist
 in full under the earlier cash method keep that posting. See [Ministerial Decision 114/2023 Arts. 1–2](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-114-of-2023-on-the-Accounting-Standards-and-Methods-for-Corporate-Tax-Purposes.pdf#page=1) on
 cash accounting and eligibility. A supplier credit note applied to the bill settles its part of the goods: once nothing is
 left to pay, the whole receipt is cleared.
+
+**Goods paid ahead in another currency** cost what was paid for the part paid before the bill, and for the rest the rate of the day
+they were first in the books: the receipt's, or the bill's when it came first (IAS 21.21-22, IFRIC 22.8). EUR 10,000 with 4,000 paid
+at 3.90, received at 4.00 and billed at 4.10:
+
+| First to last | Goods | 7300 |
+| ------------- | ----- | ---- |
+| Advance and receipt in either order, then the bill | 15,600 + 24,000 = 39,600 | 600 |
+| Advance, bill, receipt | 15,600 + 24,600 = 40,200 | – |
+| Receipt, bill, advance | 40,000 | 1,000 - 800 = 200 |
+| Bill, then the advance and the receipt in either order | 41,000 | -800 |
+
+Goods and exchange differences come to the 15,600 paid and the 24,600 owed each time (test
+`goods_cost_what_was_paid_ahead_in_any_order`). A receipt that keeps its own price (entered on the item, `expense_id`) takes the part of
+the bill's difference that it is of the bill's cost. An advance whose application or removal would change goods sold, or an asset
+depreciated, in a closed period is refused (`409 period_locked`), as a change of the bill is.
 
 A manual receipt linked with `expense_id` and a landed cost share one limit. Both draw on the posted cost
 in the first purchase line's account and dimensions. The server checks availability under a purchase lock.
@@ -583,7 +600,10 @@ rounding when stock history is replayed.
   amount: rebates are deducted from the cost of purchase (IAS 2.11). What is still in stock gets cheaper, what was sold lowers the
   cost of sales. Of 100 units billed at 10, half sold, a credit note of 200 leaves 400 in stock and 400 in cost of sales (test
   `a_price_the_supplier_credits_comes_off_the_goods`). No receipt goes below zero (`422 amount: out_of_range`); on the cash
-  basis it counts as the supplier pays the credit note or a bill takes it. Until it is allocated, the credit note stays in its own account.
+  basis it counts as the supplier pays the credit note; applied to a bill it is no expense, it goes with that bill's payments. Until it
+  is allocated, the credit note stays in its own account. It is for the bill of its own supplier (`supplier_id` where both have
+  one); when several bills have its number, the form proposes no receipts and the user chooses. What was sold written down gets
+  less of a loss first, so goods that come back are held at the same value whether the credit came before or after them.
 - Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`). It is split
   **once, on its date**, the way mainstream systems value it (Odoo applies a landed cost to the receipt's remaining
   valuation layers): the share of the receipt's units still in stock is capitalised into the stock value where they
@@ -617,7 +637,7 @@ rounding when stock history is replayed.
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/landed-costs` | viewer / accountant | List; create `{ expense_id, charge: freight\|duty\|insurance\|clearing\|other, method: quantity\|value\|weight, amount? (default all available; negative for a supplier credit note), date?, movement_ids: [] (1–200 receipts), notes?, preview? }` → `201 LandedCost` (`200`, nothing saved, with `preview`) |
 | GET | `/stock/landed-costs/:id` · POST `/stock/landed-costs/:id/cancel` | viewer · accountant | `LandedCost = { id, number, status: posted\|cancelled, expense_id, charge, method, amount, date, lines: [{ movement_id, item_id, location_id, quantity, value, amount }], notes, created_by }` |
-| GET | `/stock/landed-costs/expenses` | viewer | Every purchase with a cost for stock, newest first (a manual receipt links to one of them too): `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }`. Also each supplier credit note for a bill with received goods (`original_document`), with negative amounts, `credit_note: true` and `movement_ids`, the receipts of that bill |
+| GET | `/stock/landed-costs/expenses` | viewer | Every purchase with a cost for stock, newest first (a manual receipt links to one of them too): `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }`. Also each supplier credit note for a bill with received goods (`original_document`), with negative amounts, `credit_note: true` and `movement_ids`, the receipts of that bill (none when several bills have its number) |
 | GET | `/stock/receipts?q=` | viewer | Stock receipts to choose from, newest first: `{ receipts: [{ movement_id, item_id, name, sku, date, quantity, unit_cost, value, location_id, reference }] }` |
 
 An advance in another currency that paid part of a freight bill ahead changes that bill's own account, not the landed cost

@@ -5094,7 +5094,9 @@ async fn record_links(
             account: Some(ledger_code.into()),
             method: if a.cash() { Some("cash".into()) } else { b.method },
         };
-        expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, false, false).await?;
+        if expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, false, false).await? {
+            expenses::follow_advance(st, &mut *tx, ctx, l.id).await?;
+        }
     }
     let claims: Vec<Uuid> = t.data.links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
@@ -5241,7 +5243,10 @@ async fn undo_links(
                 Err(AppError::Api { code: "not_found", .. }) => {} // in the trash: it posts nothing
                 Err(e) => return Err(e),
             }
-            expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, true, false).await
+            match expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, true, false).await {
+                Ok(true) => expenses::follow_advance(st, &mut *tx, ctx, l.id).await,
+                other => other.map(|_| ()),
+            }
         };
         match done {
             Ok(()) => {

@@ -1336,6 +1336,94 @@ async fn a_price_the_supplier_credits_comes_off_the_goods() {
     assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, before);
 }
 
+/// 100 units billed at 10, all held, and a price credit of 200 applied to the unpaid bill: on the cash basis nothing is an
+/// expense, 800 of goods are owed for (their VAT comes with the payments). Half of the 840 left paid, then the rest: the cost
+/// of sales stays at nothing and 2000 goes down to it.
+#[tokio::test]
+async fn a_price_credit_on_an_unpaid_bill_is_no_cash_expense() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "cashrebate").await;
+    let main = main_location(&mut ceo, &base).await;
+    let tiles = stock_item(&mut ceo, &base, "Tiles").await;
+    let expenses = format!("{base}/expenses");
+    let purchase = |date: &str, number: &str, net: &str, vat: &str| {
+        json!({ "date": date, "due_date": "2027-12-20", "supplier_name": "Gulf Timber LLC", "supplier_trn": "100222333444003",
+            "supplier_country": "AE", "document_number": number, "description": "Tiles", "category": "cost_of_sales",
+            "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard" })
+    };
+    let bill = ceo.ok("POST", &expenses, Some(purchase("2026-11-05", "GT-7", "1000", "50"))).await["id"].clone();
+    let receipt = json!({ "kind": "receipt", "date": "2026-11-05", "quantity": "100", "unit_cost": "10", "expense_id": bill,
+        "location_id": main });
+    ceo.ok("POST", &format!("{base}/items/{tiles}/movements"), Some(receipt)).await;
+    let mut note = purchase("2026-11-20", "CN-7", "200", "10");
+    (note["credit_note"], note["original_document"]) = (json!(true), json!("GT-7"));
+    let note = ceo.ok("POST", &expenses, Some(note)).await["id"].clone();
+    let offered = ceo.ok("GET", &format!("{base}/stock/landed-costs/expenses"), None).await;
+    let offered = offered["expenses"].as_array().unwrap().iter().find(|e| e["id"] == note).unwrap().clone();
+    let landed = json!({ "expense_id": note, "charge": "other", "method": "value", "movement_ids": offered["movement_ids"],
+        "date": "2026-11-20" });
+    ceo.ok("POST", &format!("{base}/stock/landed-costs"), Some(landed)).await;
+    let bill = format!("{expenses}/{}", bill.as_str().unwrap());
+    ceo.ok("POST", &format!("{bill}/apply-credit"), Some(json!({ "credit_note_id": note }))).await;
+    let today = fiscenvo::invoices::today().to_string();
+    // 1200, 5000, 1300, 2000 and 1010.
+    let books = async |b: &mut Browser, basis: &str| {
+        let tb = format!("{base}/ledger/reports/trial-balance?as_of={today}&basis={basis}");
+        let tb = b.ok("GET", &tb, None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+        let rows = tb["rows"].as_array().unwrap();
+        ["1200", "5000", "1300", "2000", "1010"].map(|code| {
+            let row = rows.iter().find(|r| r["code"] == code);
+            row.map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
+        })
+    };
+    assert_eq!(books(&mut ceo, "accrual").await, aed(["800", "0", "40", "-840", "0"]));
+    assert_eq!(books(&mut ceo, "cash").await, aed(["800", "0", "0", "-800", "0"]));
+    for right in [["800", "0", "20", "-400", "-420"], ["800", "0", "40", "0", "-840"]] {
+        let paid = json!({ "date": today, "amount": "420", "allow_duplicate": true });
+        ceo.ok("POST", &format!("{bill}/payments"), Some(paid)).await;
+        assert_eq!(books(&mut ceo, "cash").await, aed(right));
+    }
+    assert_eq!(books(&mut ceo, "accrual").await, aed(["800", "0", "40", "0", "-840"]));
+}
+
+/// A supplier numbers its bills anew each year: two bills INV-1 with goods of their own. Its credit note for INV-1 names both,
+/// so the form proposes the receipts of neither; the ones chosen take all of it.
+#[tokio::test]
+async fn a_credit_for_a_number_of_two_bills_proposes_no_receipts() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "twonumbers").await;
+    let expenses = format!("{base}/expenses");
+    let purchase = |date: &str, number: &str, net: &str, vat: &str| {
+        json!({ "date": date, "due_date": "2027-12-20", "supplier_name": "Gulf Timber LLC", "supplier_trn": "100222333444003",
+            "supplier_country": "AE", "document_number": number, "description": "Goods", "category": "cost_of_sales",
+            "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard", "allow_duplicate": true })
+    };
+    let mut items = Vec::new();
+    for (day, name) in [("2026-11-05", "Tiles"), ("2026-11-15", "Boards")] {
+        let item = stock_item(&mut ceo, &base, name).await;
+        let bill = ceo.ok("POST", &expenses, Some(purchase(day, "INV-1", "1000", "50"))).await["id"].clone();
+        let receipt =
+            json!({ "kind": "receipt", "date": day, "quantity": "100", "unit_cost": "10", "expense_id": bill });
+        ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(receipt)).await;
+        items.push(item);
+    }
+    let mut note = purchase("2026-11-20", "CN-1", "200", "10");
+    (note["credit_note"], note["original_document"]) = (json!(true), json!("INV-1"));
+    let note = ceo.ok("POST", &expenses, Some(note)).await["id"].clone();
+    let offered = ceo.ok("GET", &format!("{base}/stock/landed-costs/expenses"), None).await;
+    let offered = offered["expenses"].as_array().unwrap().iter().find(|e| e["id"] == note).unwrap().clone();
+    assert_eq!((&offered["credit_note"], &offered["movement_ids"]), (&json!(true), &json!([])));
+    let receipts = ceo.ok("GET", &format!("{base}/stock/receipts?q=Boards"), None).await;
+    let landed = json!({ "expense_id": note, "charge": "other", "method": "value", "date": "2026-11-20",
+        "movement_ids": [receipts["receipts"][0]["movement_id"]] });
+    ceo.ok("POST", &format!("{base}/stock/landed-costs"), Some(landed)).await;
+    for (item, value) in items.iter().zip(["1000", "800"]) {
+        let shown = ceo.ok("GET", &format!("{base}/items/{item}"), None).await;
+        assert_eq!(num(&shown["stock"]["value"]), d(value), "{shown}");
+    }
+}
+
 /// Goods of an order left stock with their delivery note: credited, they come back at what they cost that day.
 #[tokio::test]
 async fn delivered_goods_come_back_at_the_cost_of_their_delivery() {

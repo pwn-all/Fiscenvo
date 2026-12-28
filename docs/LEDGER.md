@@ -254,7 +254,8 @@ was paid for it (IFRIC 22.8, `ledger::paid_ahead`): the difference is in the bil
 month by month over its service period), shared over its lines by their cost, from the day it is applied, and in the price of the
 goods the bill covers ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Only an advance paid after the bill, which settles a
 debt, makes an exchange difference. Example: EUR 10,000 of goods billed at 4.104286, 4,000 of it paid ahead at 3.90, cost
-15,600.00 + 24,625.72 = 40,225.72. Advances applied before `ledger_rules2_from`, on a bill brought over or on a lease's bill keep
+15,600.00 + 24,625.72 = 40,225.72. An application saved without the day its advance was paid (`paid_on`) takes it from the advance, and
+a bank match that dates the advance dates it on its bills too. Advances applied before `ledger_rules2_from`, on a bill brought over or on a lease's bill keep
 the difference on 7300. On the cash basis applied credit books no exchange difference, unless one side was brought over (its opening balance is in 1100 or 2000). Payments recorded before rates were kept have none and post at
 the document's rate.
 
@@ -320,6 +321,8 @@ and optionally record `tag`, `location` and `custodian`. A blank method inherits
   accumulated impairment. Negative amounts reverse losses up to the carrying amount without impairment
   (IAS 36.117). For a partial retirement without proceeds, enter the component's original cost. Its share of
   accumulated charges is released and its net carrying amount expensed. Future depreciation uses the revised base.
+- What an advance adds to or takes off the cost after the last month of the asset's life, and what it takes off beyond the
+  carrying amount, is depreciation of the day it is applied: the carrying amount never goes below zero.
 - The [IAS 16](https://www.ifrs.org/issued-standards/list-of-standards/ias-16-property-plant-and-equipment/)
   paragraph 73 roll-forward reconciles opening net book value, additions, disposals, depreciation and impairment
   to closing book value by class. Compare dedicated class accounts against the accrual trial balance, excluding

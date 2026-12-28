@@ -1043,9 +1043,11 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
             continue;
         };
         if e.data.credit_note {
-            let bills = list.iter().filter(|b| b.data.corrected_by(&e.data));
-            let goods: Vec<Uuid> = bills.filter_map(|b| received.get(&b.id)).flatten().copied().collect();
+            let bills: Vec<_> = list.iter().filter(|b| b.data.corrected_by(&e.data)).collect();
+            let goods: Vec<Uuid> = bills.iter().filter_map(|b| received.get(&b.id)).flatten().copied().collect();
             if !goods.is_empty() {
+                // Of several bills of one number (a supplier that starts again each year) the user says which.
+                let goods = if bills.len() == 1 { goods } else { Vec::new() };
                 out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                                  "document_number": e.data.document_number, "description": e.data.description,
                                  "cost": -cost, "allocated": -taken, "available": -(cost - taken).max(Decimal::ZERO),

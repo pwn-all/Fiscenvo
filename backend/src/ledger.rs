@@ -1964,7 +1964,7 @@ pub(crate) struct Credits<'a> {
 impl Credits<'_> {
     const NONE: Credits<'static> = Credits { from: None, purchase: &|_| None };
 
-    fn current(&self, day: Date) -> bool {
+    pub(crate) fn current(&self, day: Date) -> bool {
         self.from.is_none_or(|from| day >= from)
     }
 
@@ -2280,9 +2280,16 @@ pub(crate) fn cash_vat_shares(e: &StoredExpense, amount: Decimal, credits: &Cred
         .collect()
 }
 
-/// An advance paid before the bill it is applied to: the payment, its day and, by line of the bill, what the advance was
-/// paid at above or below what it settles.
-pub(crate) type PaidAhead = (Uuid, Date, Vec<Decimal>);
+/// An advance paid before the bill it is applied to.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PaidAhead {
+    pub payment: Uuid,
+    pub day: Date,
+    /// What it was paid at above or below what it settles, by line of the bill.
+    pub added: Vec<Decimal>,
+    /// The part of the bill it settles.
+    pub part: Decimal,
+}
 
 /// The part of a bill paid ahead costs what was paid for it, at the rate of that day (IFRIC 22.8): the difference to the
 /// bill's rate is in its cost, shared over its lines by what they cost. Money given after the bill settles a debt, and the
@@ -2290,27 +2297,29 @@ pub(crate) type PaidAhead = (Uuid, Date, Vec<Decimal>);
 /// brought over (its cost is not here) and for a lease.
 pub(crate) fn paid_ahead(e: &StoredExpense) -> Vec<PaidAhead> {
     let d = &e.data;
-    let advance = |p: &crate::expenses::BillPayment| p.method == "advance" && p.rate.is_some();
+    let advance = |p: &crate::expenses::BillPayment| p.method == "advance" && d.currency != "AED";
     if !d.paid().iter().any(advance) || !e.is_bill() || d.credit_note || e.imported.is_some() || d.lease_id.is_some() {
         return Vec::new();
     }
     let Some(billed) = d.tax_point() else { return Vec::new() };
     let weights: Vec<Decimal> = (0..d.parts().len()).map(|part| part_cost(d, part)).collect();
+    let total = d.totals().total_aed;
     d.paid()
         .iter()
-        .zip(bill_values(e, d.totals().total_aed, None))
+        .zip(bill_values(e, total, None))
         .filter(|(p, _)| advance(p) && p.paid_on.as_deref().and_then(v::parse_date).is_none_or(|on| on <= billed))
         .filter_map(|(p, (aed, money))| {
             let day = v::parse_date(&p.date).filter(|day| e.rules_from.is_none_or(|from| *day >= from))?;
-            let lines = crate::assembly::shares(money - aed, &weights);
-            lines.iter().any(|x| !x.is_zero()).then_some((p.id, day, lines))
+            let added = crate::assembly::shares(money - aed, &weights);
+            Some(PaidAhead { payment: p.id, day, added, part: aed.checked_div(total)? })
         })
         .collect()
 }
 
-/// What payment `id` of the bill adds to its cost, by line (`paid_ahead`).
+/// What payment `id` of the bill adds to its cost, by line (`paid_ahead`); empty when nothing.
 fn ahead_of(e: &StoredExpense, id: Uuid) -> Vec<Decimal> {
-    paid_ahead(e).into_iter().find(|a| a.0 == id).map(|a| a.2).unwrap_or_default()
+    let adds = |a: &PaidAhead| a.payment == id && a.added.iter().any(|x| !x.is_zero());
+    paid_ahead(e).into_iter().find(adds).map(|a| a.added).unwrap_or_default()
 }
 
 /// `amounts` by line on the accounts, dimensions and tax tags of the bill's lines.
@@ -2559,7 +2568,20 @@ pub(crate) fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decima
 }
 
 /// The day, what is paid by then and what is left to pay.
-type Step = (Date, Decimal, Decimal);
+pub(crate) type Step = (Date, Decimal, Decimal);
+
+/// After each payment of bill `e` and each credit note applied to it since the rule (`Credits`): what is paid and what the
+/// notes leave to pay.
+pub(crate) fn cash_steps(e: &StoredExpense, credits: &Credits) -> Vec<Step> {
+    let total = e.data.totals().total_aed;
+    let cash = CashEvents::of(e, &bill_values(e, total, None), credits);
+    let mut paid = Decimal::ZERO;
+    let steps = cash.events.iter().map(|(day, m)| {
+        paid += m.as_ref().map_or(Decimal::ZERO, |m| m.aed);
+        (*day, paid, total - cash.taken(*day, credits).map(|n| n.aed).sum::<Decimal>())
+    });
+    steps.filter(|s| credits.current(s.0)).collect()
+}
 
 /// The cash cost still available to receipts and landed charges in one
 /// account and dimension set. The bill has already rounded its VAT and each
@@ -2600,17 +2622,9 @@ impl CashStock {
                 (p.date, amount)
             })
             .collect();
-        let total = e.data.totals().total_aed;
-        let cash = CashEvents::of(e, &bill_values(e, total, None), credits);
+        let cash = CashEvents::of(e, &bill_values(e, e.data.totals().total_aed, None), credits);
         let settled = cash.events.iter().filter_map(|(day, m)| Some((*day, m.as_ref()?.aed))).collect();
-        let mut paid = Decimal::ZERO;
-        let credited = (!cash.notes.is_empty()).then(|| {
-            let steps = cash.events.iter().map(|(day, m)| {
-                paid += m.as_ref().map_or(Decimal::ZERO, |m| m.aed);
-                (*day, paid, total - cash.taken(*day, credits).map(|n| n.aed).sum::<Decimal>())
-            });
-            (credits.from, steps.filter(|s| credits.current(s.0)).collect())
-        });
+        let credited = (!cash.notes.is_empty()).then(|| (credits.from, cash_steps(e, credits)));
         Self { remaining, payments, settled, credited }
     }
 
@@ -2997,7 +3011,7 @@ fn asset_entries(a: &Asset, basis: Basis) -> Vec<Posting> {
             a.id,
             &reference,
             &format!("Depreciation: {}", a.name),
-            vec![PostLine::debit(expense, *amount), PostLine::credit(acc, *amount)],
+            vec![signed(expense, *amount), signed(acc, -*amount)],
         ));
     }
     // Sold on an invoice: the invoice credited the proceeds to other income and the receivable holds the money,
@@ -3300,6 +3314,18 @@ pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredEx
     Ok(changed_dates(register.iter().find(|a| a.id == e.id), None))
 }
 
+/// The dates of the register's entries that differ between two versions of a capitalised purchase.
+pub(crate) async fn register_changes(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    before: &StoredExpense,
+    after: &StoredExpense,
+) -> AppResult<Vec<Date>> {
+    let stored = load_assets(st, ctx).await?;
+    let of = |e: &StoredExpense| assets(&stored, std::slice::from_ref(e)).into_iter().find(|a| a.id == e.id);
+    Ok(changed_dates(of(before).as_ref(), of(after).as_ref()))
+}
+
 /// Under "corrections by adjusting entries only" a posted asset keeps its acquisition, depreciation and a recorded
 /// disposal: only its notes change, and a disposal is recorded once (docs/LEDGER.md).
 fn posted_changed(before: &Asset, after: &Asset) -> bool {
@@ -3374,7 +3400,11 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
             .filter(|x| !x.is_empty())
             .or_else(|| e.data.parts().into_iter().next().map(|p| p.dims))
             .unwrap_or_default(),
-        ahead: paid_ahead(e).into_iter().map(|(_, day, by)| (day.max(acquired), by.iter().sum())).collect(),
+        ahead: paid_ahead(e)
+            .iter()
+            .map(|a| (a.day.max(acquired), a.added.iter().sum::<Decimal>()))
+            .filter(|x| !x.1.is_zero())
+            .collect(),
     }))
 }
 
@@ -8466,7 +8496,15 @@ mod tests {
             (e.capitalize, e.useful_life_months) = (true, Some(10));
         });
         let scrapped = AssetData { disposed: Some("2026-12-15".into()), ..Default::default() };
-        let overlay = StoredAsset { id: Uuid::now_v7(), expense_id: Some(bill.id), data: scrapped };
+        let mut impaired = AssetData::default();
+        impaired.terms.impairments = vec![assets::Change { date: "2026-09-30".into(), amount: d("36500") }];
+        let kept = |data: AssetData| StoredAsset {
+            id: Uuid::now_v7(),
+            expense_id: Some(bill.id),
+            data,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let (overlay, impaired) = (kept(scrapped), kept(impaired));
         let mut src = sources_of(vec![], vec![advance, bill]);
         let at = |src: &Sources, to: &str| {
             let ps = derive(src, Basis::Accrual);
@@ -8478,11 +8516,54 @@ mod tests {
         assert_eq!(at(&src, "2026-09-30"), ["41000", "-4100", "4100", "0"].map(d));
         assert_eq!(at(&src, "2026-10-31"), ["40200", "-8111.11", "8111.11", "0"].map(d));
         assert_eq!(at(&src, "2027-12-31"), ["40200", "-40200", "40200", "0"].map(d));
-        src.assets.push(overlay);
+        // Impaired to 400 in September: 400 of the 800 take it to nothing, the other 400 are less depreciation of the day.
+        src.assets.push(impaired);
+        assert_eq!(at(&src, "2026-10-31"), ["40200", "-40200", "3700", "0"].map(d));
+        assert_eq!(at(&src, "2027-12-31"), ["40200", "-40200", "3700", "0"].map(d));
+        src.assets = vec![overlay];
         // Three months: 4,100 + 2 x 4,011.11.
         assert_eq!(at(&src, "2026-12-31"), ["0", "0", "12122.22", "0"].map(d));
         let left = by_account(&derive(&src, Basis::Accrual), "2026-12-31")[acct::OTHER_EXPENSES];
         assert_eq!(left, d("28077.78"));
+    }
+
+    /// Used for one month only, the machine is depreciated in full, 41,000, when the advance is applied: the 800 less come off
+    /// the depreciation of that day and nothing is left, never -800.
+    #[test]
+    fn an_asset_past_its_life_takes_an_advance_at_once() {
+        let (advance, bill) = paid_partly_ahead("equipment", "2026-08-01", "4000", |e| {
+            (e.capitalize, e.useful_life_months) = (true, Some(1));
+        });
+        let src = sources_of(vec![], vec![advance, bill]);
+        let ps = derive(&src, Basis::Accrual);
+        all_balanced(&ps);
+        assert!(ps.iter().flat_map(|p| &p.lines).all(|l| !l.debit.is_sign_negative() && !l.credit.is_sign_negative()));
+        let at = |to: &str| {
+            let b = by_account(&ps, to);
+            [acct::FIXED_ASSETS, acct::ACCUMULATED_DEPRECIATION, acct::DEPRECIATION]
+                .map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        assert_eq!(at("2026-10-04"), ["41000", "-41000", "41000"].map(d));
+        assert_eq!(at("2026-10-05"), ["40200", "-40200", "40200"].map(d));
+        let shown = asset_json(&register(&src)[0], day("2026-12-31"));
+        assert_eq!(d(shown["net_book_value"].as_str().unwrap()), Decimal::ZERO);
+    }
+
+    /// An application saved without the day its advance was paid takes it from the advance: paid on 20 September, after the
+    /// bill, it settles a debt (41,000 and a gain of 800); paid in August it is part of the cost (40,200).
+    #[test]
+    fn an_application_takes_the_day_of_its_advance() {
+        for (paid, books) in [("2026-09-20", ["41000", "-800"]), ("2026-08-01", ["40200", "0"])] {
+            let (advance, mut bill) = paid_partly_ahead("office", paid, "4000", |_| {});
+            bill.data.payments.as_mut().unwrap()[0].paid_on = None;
+            let mut list = vec![bill];
+            crate::expenses::take_days(&mut list, std::slice::from_ref(&advance));
+            assert_eq!(list[0].data.paid()[0].paid_on.as_deref(), Some(paid));
+            list.push(advance);
+            let b = by_account(&derive(&sources_of(vec![], list), Basis::Accrual), "2026-12-31");
+            let got = [expense_account("office"), "7300"].map(|c| b.get(c).copied().unwrap_or_default());
+            assert_eq!(got, books.map(d), "{paid}");
+        }
     }
 
     /// Bank lines booked to 1450 without a purchase: 1,000 paid and 1,500 given back on the cash basis, with 700 still held

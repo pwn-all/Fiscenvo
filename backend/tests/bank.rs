@@ -2342,6 +2342,38 @@ async fn immediate_foreign_expenses_match_their_booked_dirhams() {
     assert_eq!(balance(&mut b, &base, "2026-12-04", "1010").await, dec("-1098.08"));
 }
 
+/// A bill of EUR 1,000 at 4.10 on 10 December and EUR 400 of it paid at 3.90, entered as paid on the 15th: a debt settled, 4,100
+/// of cost and a gain of 80. The statement says the money left on the 5th: paid ahead, the cost is 4,020. The match undone,
+/// the advance has its own day again.
+#[tokio::test]
+async fn a_bank_line_that_dates_an_advance_dates_it_on_its_bill() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("advance-day").await else { return };
+    let expenses = format!("{base}/expenses");
+    let purchase = |date: &str, category: &str, rate: &str, net: &str| {
+        json!({ "date": date, "supplier_name": "Hetzner", "supplier_country": "DE", "description": "Hosting", "category": category,
+            "treatment": "out_of_scope", "currency": "EUR", "exchange_rate": rate, "net_amount": net, "vat_amount": "0" })
+    };
+    let mut bill = purchase("2026-12-10", "office", "4.1", "1000");
+    bill["due_date"] = json!("2027-12-31");
+    let bill = b.ok("POST", &expenses, Some(bill)).await;
+    let mut advance = purchase("2026-12-15", "supplier_advance", "3.9", "400");
+    advance["paid_at"] = json!("2026-12-15");
+    let advance = b.ok("POST", &expenses, Some(advance)).await;
+    let apply = format!("{expenses}/{}/apply-credit", bill["id"].as_str().unwrap());
+    b.ok("POST", &apply, Some(json!({ "credit_note_id": advance["id"] }))).await;
+    let books = async |b: &mut Browser| {
+        [balance(b, &base, &ahead(0), "7000").await, balance(b, &base, &ahead(0), "7300").await]
+    };
+    assert_eq!(books(&mut b).await, ["4100", "-80"].map(dec));
+    let lines = statement(&mut b, &base, &acc, "05/12/2026;Hetzner deposit;D1;1560.00;\n").await;
+    let line = format!("{base}/bank/transactions/{}", lines["D1"]["id"].as_str().unwrap());
+    let links = json!({ "links": [{ "kind": "expense", "id": advance["id"] }] });
+    b.ok("POST", &format!("{line}/match"), Some(links)).await;
+    assert_eq!(books(&mut b).await, ["4020", "0"].map(dec));
+    b.ok("POST", &format!("{line}/reset"), None).await;
+    assert_eq!(books(&mut b).await, ["4100", "-80"].map(dec));
+}
+
 #[tokio::test]
 async fn a_close_expense_match_requires_an_explicit_difference() {
     let Some((_, mut b, base, _, acc)) = bank_fixture("expense-gap").await else { return };
