@@ -18,6 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
 use base64::Engine;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -29,6 +30,7 @@ use crate::auth::ReqMeta;
 use crate::company::{CompanyCtx, CompanyProfile, Role};
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
+use crate::expenses::{self, StoredExpense};
 use crate::mail::Outgoing;
 use crate::portal::{private, proof};
 use crate::purchasing::{self, Po};
@@ -37,7 +39,7 @@ use crate::sales::{self, SendReq};
 use crate::supplier_payments::{self, Batch, BillRow};
 use crate::suppliers::{self, Profile};
 use crate::validate::Input;
-use crate::{AppState, rfc3339};
+use crate::{AppState, invoices, rfc3339, statements};
 
 /// Expiry of a new link unless the member picks another (0: never).
 const DEFAULT_DAYS: u32 = 90;
@@ -92,6 +94,8 @@ struct Books {
     suppliers: Vec<Profile>,
     orders: Vec<Po>,
     bills: Vec<BillRow>,
+    /// Every purchase in the books, for what the supplier's statement says.
+    purchases: Vec<StoredExpense>,
     batches: Vec<Batch>,
 }
 
@@ -103,6 +107,7 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
         suppliers: suppliers::load_all(st, ctx).await?,
         orders: purchasing::load_all(st, ctx).await?,
         bills: supplier_payments::linked_bills(st, ctx).await?,
+        purchases: expenses::load_range(st, ctx, None, None).await?,
         batches: supplier_payments::load_batches(st, ctx).await?,
     })
 }
@@ -157,6 +162,21 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
                     "paid_at": (state == "paid").then(|| r.e.settled_on().map(|d| d.to_string())).flatten() })
         })
         .collect();
+    // What is still to be paid is what our own statement of the supplier says: the bills less its credit notes and the
+    // advances still open.
+    let today = invoices::today();
+    let accounts = statements::supplier_statement(&b.purchases, &b.suppliers, p, today, today).accounts;
+    let balances: Vec<Value> =
+        accounts.iter().map(|a| json!({ "currency": a.currency, "amount": a.closing })).collect();
+    let credits: Vec<Value> = accounts
+        .iter()
+        .flat_map(|a| &a.items)
+        .filter(|i| matches!(i.kind, "credit_note" | "advance") && i.open < Decimal::ZERO)
+        .map(|i| {
+            json!({ "id": i.doc_id, "kind": i.kind, "number": Some(&i.number).filter(|n| !n.is_empty()), "date": i.date,
+                    "currency": i.currency, "amount": i.open })
+        })
+        .collect();
     let mut remittances = Vec::new();
     for batch in b.batches.iter().filter(|x| matches!(x.status.as_str(), "sent" | "paid")) {
         for t in supplier_payments::remittances(&batch.data.items) {
@@ -182,7 +202,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
         "buyer": { "name": s.display_name(), "legal_name_ar": s.legal_name_ar, "trn": s.trn, "email": s.email,
                    "phone": s.phone, "website": s.website, "brand_color": s.brand_color },
         "logo": b.logo, "supplier": { "name": d.name },
-        "orders": orders, "bills": bills, "remittances": remittances,
+        "orders": orders, "bills": bills, "credits": credits, "balances": balances, "remittances": remittances,
     });
     let plain = Zeroizing::new(serde_json::to_vec(&page).expect("supplier portal snapshot serialises"));
     Snapshot { plain, open: Value::Array(open), billable: Value::Array(billable) }

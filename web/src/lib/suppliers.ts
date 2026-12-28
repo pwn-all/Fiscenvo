@@ -2,6 +2,7 @@
 // The public supplier page uses the customer portal's link and decryption (portal.ts): the key is in the URL
 // fragment and only a hash of it reaches the server.
 import { open, PortalError, type Link } from './portal.ts';
+import { sumAmounts } from './calc.ts';
 import type { Address } from './types.ts';
 
 export type Supplier = {
@@ -346,8 +347,21 @@ export type SupplierPage = {
 	supplier: { name: string };
 	orders: SupplierOrder[];
 	bills: SupplierBill[];
+	/** Credit notes and advances the buyer has not used yet (negative amounts). Pages made before them have none. */
+	credits?: { id: string; kind: 'credit_note' | 'advance'; number: string | null; date: string; currency: string; amount: string }[];
+	/** What the buyer's own statement says is still to be paid, per currency. */
+	balances?: { currency: string; amount: string }[];
 	remittances: Remittance[];
 };
+
+/** What a buyer still pays per currency: its statement's balance, else (a page made before it) its open bills. */
+export function stillOwed(p: Pick<SupplierPage, 'bills' | 'balances'>): { currency: string; amount: string }[] {
+	if (p.balances) return p.balances.filter((b) => Number(b.amount));
+	const open = p.bills.filter((b) => b.state !== 'paid');
+	return [...new Set(open.map((b) => b.currency))]
+		.sort()
+		.map((currency) => ({ currency, amount: sumAmounts(open.filter((b) => b.currency === currency).map((b) => b.outstanding ?? b.amount)) }));
+}
 export type SupplierPortal = {
 	page: SupplierPage;
 	refreshed_at: string;

@@ -1538,6 +1538,7 @@ type BillPayment = {            // set by the server; in the bill's currency
   method: "bank_transfer" | "cheque" | "cash" | "card" | "set_off" | "credit_note" | "advance" | "applied" | "marketplace";
   reference?: string; account?: string; applied_with?: string; // the credit note, advance or bill of an application
   credited_vat?: string[][];    // server-recorded direct and residual VAT applied against the named original bill, by box 9 and 10
+  paid_on?: string;             // of an advance applied: the day it was paid, recorded by the server; before the bill, that part of the bill costs what was paid
   by?: string;                  // the bank line or payment batch that recorded it (undone there)
 };
 
@@ -1676,6 +1677,10 @@ the rows in `duplicates`, `allow_duplicates` imports the confirmed ones). The sa
 an expense from a bank line or with a manual bank entry, restoring an expense from Trash (optional body
 `{ allow_duplicate: true }`), and [approving employee claims](EXPENSE-CLAIMS.md) (confirm individual
 receipt IDs with `allow_duplicates`). Expenses without a document number are checked in imports only: one with the same supplier, date, amounts, currency and description as another is listed too.
+
+**A supplier abroad.** A purchase (or a line) of a supplier outside the UAE without a TRN that names neither `treatment` nor
+`vat_amount` is refused, `422 treatment: required` (`lines.<i>.treatment`), in the import too: such a supplier charges no UAE VAT,
+and only you know whether it is the reverse charge, imported goods or out of scope.
 
 **VAT and recovery left out.** A request for a new purchase that names no `vat_amount` or `recoverable_percent` (per line
 with `lines`) gets what the purchase form fills in: 5% of the net where the treatment bears VAT, of imported goods 5% of

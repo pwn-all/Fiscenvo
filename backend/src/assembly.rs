@@ -10,7 +10,8 @@
 //!   taken apart goes to cost of sales on the order's date: a disassembly keeps the cost it was recorded with.
 //! - A **landed cost** adds freight, duty, insurance or clearing charges from a purchase to the cost of
 //!   received goods (IAS 2.10–11), shared by quantity, value or weight. Only what the purchase booked as
-//!   cost can be added: recoverable VAT (import VAT included) is never part of it.
+//!   cost can be added: recoverable VAT (import VAT included) is never part of it. A supplier's credit note for a price
+//!   is taken off the same way, with a negative amount (IAS 2.11).
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
@@ -438,7 +439,7 @@ pub struct LandedIn {
 
 /// Cost by ledger account and dimensions. Manual receipts and landed charges
 /// use the first group. Ordered goods use the line billed for those units.
-/// Recoverable VAT is never cost (IAS 2.11).
+/// Recoverable VAT is never cost (IAS 2.11). Of a supplier credit note: what it takes back, as positive amounts.
 #[derive(Default)]
 struct StockCost {
     cost: Decimal,
@@ -463,7 +464,7 @@ async fn stock_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid,
 }
 
 /// The first line's group and what stock takes beyond the cost of all of them; `None` when a line a receipt is billed
-/// on is gone.
+/// on is gone, or a bill became a credit note.
 fn stock_cost(
     e: &StoredExpense,
     landed: &[Stored<LandedDoc>],
@@ -473,16 +474,21 @@ fn stock_cost(
     let group = |part: &expenses::ExpenseData| (part.cost_account(), part.dims.clone());
     let first = group(parts.first()?);
     let mut groups: BTreeMap<_, StockCost> = BTreeMap::new();
-    if e.booked() && !e.data.credit_note && !e.data.capitalize && e.imported.is_none() {
+    let sign = if e.data.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+    if e.booked() && !e.data.capitalize && e.imported.is_none() {
         for p in ledger::expense_postings(e, Basis::Accrual).into_iter().filter(|p| p.source == "expense") {
             for l in p.lines {
-                groups.entry((l.account, l.dims)).or_default().cost += l.debit - l.credit;
+                groups.entry((l.account, l.dims)).or_default().cost += sign * (l.debit - l.credit);
             }
         }
     }
     let used: Decimal =
         landed.iter().filter(|l| l.status == "posted" && l.doc.expense_id == e.id).map(|l| l.doc.amount).sum();
-    groups.entry(first.clone()).or_default().taken += used;
+    // Taken as a bill: a credit note covers no receipt and adds no cost, nor the other way round.
+    if sign * used < Decimal::ZERO || (e.data.credit_note && links.contains_key(&e.id)) {
+        return None;
+    }
+    groups.entry(first.clone()).or_default().taken += sign * used;
     for link in links.get(&e.id).into_iter().flatten() {
         groups.entry(group(parts.get(link.part)?)).or_default().taken += link.cost(e);
     }
@@ -548,7 +554,8 @@ pub async fn ensure_cost_kept(
 }
 
 /// Serialize receipts, landed costs and purchase edits on the same purchase.
-/// Re-read it after acquiring the lock so a concurrent change cannot reuse cost.
+/// Re-read it after acquiring the lock so a concurrent change cannot reuse cost. `amount`: negative of a supplier credit
+/// note, which only takes off.
 pub(crate) async fn reserve_cost(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -560,7 +567,10 @@ pub(crate) async fn reserve_cost(
     lock_purchase(conn, expense).await?;
     let e = expenses::load_locked(conn, ctx, expense, false).await?;
     let left = available(st, ctx, &e).await?.filter(|g| g.cost > Decimal::ZERO).map(|g| g.available());
-    left.filter(|v| *v >= amount).map(|v| v - amount).ok_or_else(|| AppError::field(field, "out_of_range"))
+    let (credit, size) = (e.data.credit_note, amount.abs());
+    left.filter(|v| *v >= size && credit == (amount < Decimal::ZERO))
+        .map(|v| if credit { size - v } else { v - size })
+        .ok_or_else(|| AppError::field(field, "out_of_range"))
 }
 
 fn landed_json(l: &Stored<LandedDoc>) -> Value {
@@ -590,6 +600,8 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
         .filter(|g| g.cost > Decimal::ZERO)
         .ok_or_else(|| AppError::field("expense_id", "invalid"))?
         .available();
+    let credit = expense.data.credit_note;
+    let left = if credit { -available } else { available };
     let movements = items::load_movements(st, ctx).await?;
     let catalogue = items::load_items(st, ctx).await?;
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
@@ -628,12 +640,20 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     if weights.iter().all(Decimal::is_zero) {
         return Err(AppError::field("method", "invalid"));
     }
-    let amount = req.amount.unwrap_or(available);
-    if amount <= Decimal::ZERO || amount > available || amount.round_dp(2) != amount {
+    let amount = req.amount.unwrap_or(left);
+    if amount.is_zero()
+        || credit != (amount < Decimal::ZERO)
+        || amount.abs() > available
+        || amount.round_dp(2) != amount
+    {
         return Err(AppError::field("amount", "out_of_range"));
     }
     for (l, s) in lines.iter_mut().zip(shares(amount, &weights)) {
         l.amount = s;
+        // No goods cost less than nothing: the credit is for more receipts than these.
+        if l.value + s < Decimal::ZERO {
+            return Err(AppError::field("amount", "out_of_range"));
+        }
     }
     let receipts = latest.unwrap_or_else(crate::invoices::today);
     let date = match req.date.filter(|d| !d.is_empty()) {
@@ -658,7 +678,7 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     };
     if req.preview {
         let mut out = serde_json::to_value(&doc).expect("serialises");
-        out["available"] = json!(available);
+        out["available"] = json!(left);
         return Ok((false, out));
     }
     ensure_landed_open(st, ctx, &expense, &doc, date).await?;
@@ -940,12 +960,35 @@ async fn post_cancel_landed(
     Ok(Json(landed_json(&cancel_landed(&st, &ctx, id).await?)))
 }
 
-/// Purchases whose booked cost can still go to stock, newest first (the landed cost form).
+/// The supplier credit notes whose cost landed costs take off receipts, by landed cost (`consolidation`).
+pub(crate) async fn landed_credits(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    credits: &HashSet<Uuid>,
+) -> AppResult<HashMap<Uuid, Uuid>> {
+    if credits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
+    let mine = |l: &&Stored<LandedDoc>| l.status == "posted" && credits.contains(&l.doc.expense_id);
+    Ok(landed.iter().filter(mine).map(|l| (l.id, l.doc.expense_id)).collect())
+}
+
+/// Purchases whose booked cost can still go to stock, newest first (the landed cost form), and the supplier credit notes
+/// for a bill with received goods, with negative amounts and the receipts of that bill.
 async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let mut list = expenses::load_range(&st, &ctx, None, None).await?;
     list.sort_by(|a, b| b.data.date.cmp(&a.data.date));
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(&st, &ctx, LANDED, None).await?;
     let links = stock_links(&st, &ctx).await?;
+    let mut received = HashMap::<Uuid, Vec<Uuid>>::new();
+    if list.iter().any(|e| e.data.credit_note) {
+        for m in items::load_movements(&st, &ctx).await?.iter().filter(|m| m.data.kind == "receipt") {
+            for share in m.data.shares() {
+                received.entry(share.expense_id).or_default().push(m.id);
+            }
+        }
+    }
     let mut out = Vec::new();
     for e in &list {
         let Some(StockCost { cost, taken }) =
@@ -953,6 +996,17 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
         else {
             continue;
         };
+        if e.data.credit_note {
+            let bills = list.iter().filter(|b| b.data.corrected_by(&e.data));
+            let goods: Vec<Uuid> = bills.filter_map(|b| received.get(&b.id)).flatten().copied().collect();
+            if !goods.is_empty() {
+                out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
+                                 "document_number": e.data.document_number, "description": e.data.description,
+                                 "cost": -cost, "allocated": -taken, "available": -(cost - taken).max(Decimal::ZERO),
+                                 "credit_note": true, "movement_ids": goods }));
+            }
+            continue;
+        }
         out.push(json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
                          "document_number": e.data.document_number, "description": e.data.description,
                          "cost": cost, "allocated": taken, "available": (cost - taken).max(Decimal::ZERO) }));

@@ -602,6 +602,22 @@ impl ReceiptBill {
         (!exchange.is_zero()).then_some((day, exchange))
     }
 
+    /// What advances paid before `bill` add to the units' cost (`ledger::paid_ahead`), each from the day they are in, the
+    /// bill is booked and the advance is applied.
+    pub(crate) fn ahead(&self, bill: &StoredExpense, received: Date) -> Vec<(Date, Decimal)> {
+        let Some(from) = bill.data.tax_point().filter(|_| self.billed.is_some()) else { return Vec::new() };
+        ledger::paid_ahead(bill)
+            .into_iter()
+            .filter_map(|(_, day, lines)| Some((day.max(from).max(received), self.share(*lines.get(self.part)?))))
+            .filter(|x| !x.1.is_zero())
+            .collect()
+    }
+
+    /// Everything the bill changes of the price the units came in at: `price` and `ahead`.
+    fn prices(&self, bill: &StoredExpense, received: Date) -> Vec<(Date, Decimal)> {
+        self.price(bill, received).into_iter().chain(self.ahead(bill, received)).collect()
+    }
+
     /// The same link once its bill's lines are where `lines` says (`purchasing::kept_lines`). A line that is gone no longer
     /// says what the units cost: they keep the price they came in at.
     pub(crate) fn moved(mut self, lines: &[Option<usize>]) -> Self {
@@ -901,15 +917,21 @@ pub struct Applied {
     /// Part of `value` that corrects cost of sales: a receipt settling units sold before they arrived.
     #[serde(skip)]
     pub variance: Decimal,
-    /// Part of a supplier's price that changed the write-down of the units held, not their value.
+    /// Part of a supplier's price, or of a cost taken back, that changed the write-down of the units held, not their value.
     #[serde(skip)]
     pub written_down: Decimal,
     /// The costing pool it changed (`Valuation::pools`).
     #[serde(skip)]
     pub pool: Uuid,
-    /// Of a supplier's price: what it changed of each pool's value and of its write-down.
+    /// Of a supplier's price or another cost: what it changed of each pool's value and of its write-down.
     #[serde(skip)]
     pub priced: Vec<(Uuid, Decimal, Decimal)>,
+    /// The receipt such a cost belongs to (`Event::receipt`).
+    #[serde(skip)]
+    pub receipt: Option<Uuid>,
+    /// Goods taken back: the documents they left with and the units of each.
+    #[serde(skip)]
+    pub back: Vec<(Uuid, Decimal)>,
     #[serde(skip)]
     pub dims: crate::dimensions::Dims,
 }
@@ -984,7 +1006,14 @@ impl Sold {
     /// Up to `quantity` units back from the documents in `from`, by their units on each, at the cost they left at. `short`:
     /// what each still owes where they come back (`Pool::short`); those come back first and carry no write-down, as they
     /// were not there when it was made. Returns how many of them with the units.
-    fn take_back(&mut self, from: &[(Uuid, Decimal)], quantity: Decimal, short: &[(Uuid, Decimal)]) -> (Left, Decimal) {
+    /// `units_of` takes the units of each document.
+    fn take_back(
+        &mut self,
+        from: &[(Uuid, Decimal)],
+        quantity: Decimal,
+        short: &[(Uuid, Decimal)],
+        units_of: &mut Vec<(Uuid, Decimal)>,
+    ) -> (Left, Decimal) {
         let all: Decimal = from.iter().map(|f| f.1).sum();
         let (mut out, mut through) = (Left::default(), Decimal::ZERO);
         let mut owed: BTreeMap<Uuid, Decimal> = BTreeMap::new();
@@ -1001,6 +1030,7 @@ impl Sold {
             if n <= Decimal::ZERO {
                 continue;
             }
+            units_of.push((*source, n));
             let cost = round2(l.cost * (l.units - n) / l.units);
             let owes = owed.entry(*source).or_default();
             let (here, back) = (l.units - *owes, n.min(*owes));
@@ -1153,6 +1183,17 @@ impl Pool {
         self.qty += quantity;
         self.val += change;
         change
+    }
+
+    /// `amount` (negative) comes off the units' cost: off their write-down first, as they are held at what they will sell
+    /// for (IAS 2.9), then off the value, never below zero. Returns the change of the value and of the write-down.
+    fn lower(&mut self, amount: Decimal) -> (Decimal, Decimal) {
+        let written_down = amount.max(-self.written_down);
+        self.written_down += written_down;
+        if !written_down.is_zero() && self.written_down.is_zero() {
+            self.traces.values_mut().for_each(|t| t.written_down = false);
+        }
+        ((amount - written_down).max(-self.val.max(Decimal::ZERO)), written_down)
     }
 
     /// The bill of receipt `r` makes its units cost `per_unit` more, `share` in all for those here. Units written down
@@ -1410,7 +1451,7 @@ fn value_pools(
         }
         let mut variance = Decimal::ZERO;
         let mut written_down = Decimal::ZERO;
-        let mut priced = Vec::new();
+        let (mut priced, mut returned) = (Vec::new(), Vec::new());
         let (unit_cost, change) = match e.kind {
             EventKind::Move => (pools[&key].avg, Decimal::ZERO),
             EventKind::Transfer if !split => (pools[&key].avg, Decimal::ZERO),
@@ -1529,7 +1570,7 @@ fn value_pools(
                             for (source, layers) in &fifo.sold {
                                 let share = share(layers);
                                 if let Some(l) = sold.0.get_mut(source) {
-                                    l.cost += share;
+                                    l.cost = (l.cost + share).max(Decimal::ZERO);
                                 }
                             }
                             for (order, layers) in &fifo.used {
@@ -1548,9 +1589,14 @@ fn value_pools(
                 let mut change = Decimal::ZERO;
                 for (pool, share) in shares {
                     if let Some(p) = pools.get_mut(&pool).filter(|p| p.qty > Decimal::ZERO) {
-                        p.val += share;
+                        let (value, loss) = match share < Decimal::ZERO && links.current(e.date) {
+                            true => p.lower(share),
+                            false => (share, Decimal::ZERO),
+                        };
+                        p.val += value;
                         p.avg = p.val / p.qty;
-                        change += share;
+                        (change, written_down) = (change + value, written_down + loss);
+                        priced.push((pool, value, loss));
                     }
                 }
                 (amount, change)
@@ -1581,7 +1627,7 @@ fn value_pools(
             EventKind::Return if !links.origins(&e).is_empty() => {
                 let from = links.origins(&e);
                 let p = pools.get_mut(&key).expect("pool");
-                let (back, short) = sold.take_back(from, e.quantity, &p.short);
+                let (back, short) = sold.take_back(from, e.quantity, &p.short, &mut returned);
                 let mut change = back.cost;
                 if back.units > Decimal::ZERO {
                     let unit = back.cost / back.units;
@@ -1642,6 +1688,8 @@ fn value_pools(
             written_down,
             pool: key,
             priced,
+            receipt: e.receipt.map(|r| r.id),
+            back: returned,
             on_hand: qty,
             average: pools.get(&key).map_or(start_average, |p| p.avg).round_dp(4),
             location_id: e.location,
@@ -2123,9 +2171,9 @@ async fn valuations_with(
     let bills = expenses::load_ids(st, ctx, &Vec::from_iter(ids)).await?;
     let bills: HashMap<Uuid, StoredExpense> = bills.into_iter().map(|b| (b.id, b)).collect();
     for (item, e, b) in priced {
-        if let Some((date, difference)) = bills.get(&b.expense_id).and_then(|bill| b.price(bill, e.date)) {
+        for (date, difference) in bills.get(&b.expense_id).map(|bill| b.prices(bill, e.date)).unwrap_or_default() {
             let receipt = Some(LandedReceipt { id: e.source_id, largest_remainder: true });
-            push(item, Event { date, unit_cost: Some(difference), receipt, ..e });
+            push(item, Event { date, unit_cost: Some(difference), receipt, ..e.clone() });
         }
     }
     let invoices = invoices::load_all(st, ctx).await?;
@@ -2327,6 +2375,24 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
                 }
                 (owed, "stock", what)
             }
+            EventKind::Excise if !a.written_down.is_zero() => {
+                let lines = [(acct::STOCK_ADJUSTMENTS, a.written_down), (acct::EXCISE_TAX, -a.written_down - a.value)];
+                let stock = (acct::INVENTORY, a.value);
+                out.push(Posting {
+                    date: a.date,
+                    source: "excise",
+                    source_id: Some(a.source_id),
+                    reference: a.reference.clone(),
+                    memo: format!("Excise deducted from goods written down: {}", item.data.name),
+                    lines: lines
+                        .into_iter()
+                        .chain([stock])
+                        .filter(|l| !l.1.is_zero())
+                        .map(|(account, x)| ledger::signed(account, x))
+                        .collect(),
+                });
+                continue;
+            }
             EventKind::Excise if a.value > Decimal::ZERO => (acct::EXCISE_TAX, "excise", "Excise capitalised"),
             // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
             EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
@@ -2407,7 +2473,8 @@ fn clearings(
     let mut out = Vec::new();
     let mut cash = HashMap::new();
     for c in costs {
-        let Some(e) = bills.get(&c.bill).filter(|e| !e.data.credit_note && e.imported.is_none()) else { continue };
+        // A supplier credit note has only landed costs (`assembly::create_landed`).
+        let Some(e) = bills.get(&c.bill).filter(|e| e.imported.is_none()) else { continue };
         let Some(part) = e.data.parts().into_iter().nth(c.part) else { continue };
         let account = if c.legacy { e.data.cost_account() } else { part.cost_account() };
         let dims = if c.legacy && c.landed_number.is_some() { Default::default() } else { part.dims };
@@ -2429,6 +2496,20 @@ fn clearings(
             ));
         };
         for basis in [Basis::Accrual, Basis::Cash] {
+            if basis == Basis::Cash && e.data.credit_note && e.is_bill() {
+                // Its cost is taken back as the supplier pays it or a bill takes it.
+                let mut paid: Vec<_> =
+                    e.data.paid().iter().filter_map(|p| Some((v::parse_date(&p.date)?, p.amount))).collect();
+                paid.sort_by_key(|p| p.0);
+                let (mut settled, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+                for (day, amount) in paid {
+                    settled += amount;
+                    let through = ledger::paid_share(c.amount, settled, e.payable_amount());
+                    post(basis, day, through - booked);
+                    booked = through;
+                }
+                continue;
+            }
             // Existing links already cleared in full keep their posting (CD 74/2023 Art. 4).
             if basis == Basis::Cash
                 && (!c.legacy || e.data.stock_by_payment)
@@ -2480,7 +2561,7 @@ pub(crate) async fn bill_effects(
     for m in movements_on(db, ctx).await? {
         let Some(date) = v::parse_date(&m.data.date) else { continue };
         for b in m.data.shares().iter().filter(|b| b.expense_id == bill.id) {
-            if let Some((day, difference)) = b.price(bill, date) {
+            for (day, difference) in b.prices(bill, date) {
                 out.push((None, day, m.id, vec![ledger::signed(acct::INVENTORY, difference)]));
             }
             if let Some((day, exchange)) = b.exchange(bill, date) {
@@ -2589,6 +2670,20 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
                             reference: a.reference.clone(),
                             memo: format!("Exchange difference on goods received: {}", i.data.name),
                             lines: vec![loss, ledger::signed(acct::PAYABLES, -exchange)],
+                        };
+                        out.push((None, posting));
+                    }
+                    // The bill's account has them with the payment (`ledger::on_cost`), on either basis.
+                    for (date, added) in share.ahead(bill, a.date) {
+                        let Some(part) = bill.data.parts().into_iter().nth(share.part) else { continue };
+                        let cost = ledger::signed(&part.cost_account(), -added).with_dims(&part.dims);
+                        let posting = Posting {
+                            date,
+                            source: "stock",
+                            source_id: Some(a.source_id),
+                            reference: a.reference.clone(),
+                            memo: format!("Goods paid ahead: {}", i.data.name),
+                            lines: vec![ledger::signed(acct::PAYABLES, added), cost],
                         };
                         out.push((None, posting));
                     }
@@ -4411,6 +4506,88 @@ mod tests {
         let v = value_pools(vec![r, back, sale], Decimal::ZERO, None, true, &links);
         assert_eq!(v.history.iter().map(|a| a.kind).collect::<Vec<_>>()[1..], [EventKind::Sale, EventKind::Return]);
         assert_eq!((v.on_hand, v.value), (d("11"), d("110")));
+    }
+
+    /// Ten cans that came in at 4 with 5 of duty each, 90, are written down to 30. Duty taken back lowers the write-down
+    /// first, then the value, never below nothing; what is left of it stays on the excise account.
+    #[test]
+    fn duty_taken_back_lowers_the_write_down_first() {
+        let books = |duty: &str, rules_from: Option<Date>| {
+            let events = vec![
+                ev(1, EventKind::Receipt, "10", Some("4")),
+                ev(1, EventKind::Excise, "0", Some("50")),
+                ev(2, EventKind::Value, "0", Some("-60")),
+                ev(3, EventKind::Excise, "0", Some(duty)),
+            ];
+            let links = Links { rules_from, ..Default::default() };
+            let v = value_pools(events, Decimal::ZERO, None, true, &links);
+            let books = balances(&v, [acct::INVENTORY, acct::STOCK_ADJUSTMENTS, acct::EXCISE_TAX]);
+            assert_eq!(books[0], v.value);
+            books
+        };
+        assert_eq!(books("-50", None), ["30", "10", "0"].map(d));
+        assert_eq!(books("-70", None), ["20", "0", "20"].map(d));
+        assert_eq!(books("-100", None), ["0", "0", "40"].map(d));
+        let later = Date::from_calendar_date(2026, time::Month::March, 4).unwrap();
+        assert_eq!(books("-50", Some(later)), ["-20", "60", "0"].map(d), "days closed before the rule keep theirs");
+    }
+
+    /// A supplier credits 200 of its price on 100 units at 10, half of them sold: 100 off the stock, 100 off the cost of
+    /// sales. On the cash basis the credit note's own account gets it back as the supplier pays: 105 of 210, then the rest.
+    #[test]
+    fn a_price_credited_later_comes_off_the_goods() {
+        let r = ev(1, EventKind::Receipt, "100", Some("10"));
+        let credit = Event {
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
+            ..ev(3, EventKind::Landed, "0", Some("-200"))
+        };
+        let v = value(vec![r, ev(2, EventKind::Sale, "-50", None), credit], Decimal::ZERO);
+        let books = balances(&v, [acct::INVENTORY, acct::COST_OF_SALES, acct::PAYABLES]);
+        assert_eq!(books, ["400", "400", "-800"].map(d));
+
+        let paid = |date: &str| expenses::BillPayment { date: date.into(), amount: d("105"), ..Default::default() };
+        let note = StoredExpense {
+            id: Uuid::now_v7(),
+            data: expenses::ExpenseData {
+                date: "2026-03-03".into(),
+                due_date: Some("2026-04-30".into()),
+                category: "cost_of_sales".into(),
+                credit_note: true,
+                net_amount: d("200"),
+                vat_amount: d("10"),
+                payments: Some(vec![paid("2026-03-10"), paid("2026-04-10")]),
+                ..Default::default()
+            },
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            deferral: None,
+            rules_from: None,
+        };
+        let cost = LinkedCost {
+            id: Uuid::now_v7(),
+            bill: note.id,
+            date: Date::from_calendar_date(2026, time::Month::March, 3).unwrap(),
+            amount: d("-200"),
+            part: 0,
+            legacy: false,
+            landed_number: Some("LC-1".into()),
+            memo: String::new(),
+        };
+        let entries = clearings(vec![cost], &HashMap::from([(note.id, note)]), None);
+        let of = |basis: Basis| -> Vec<(String, Decimal)> {
+            let cost = |p: &Posting| -> Decimal {
+                p.lines.iter().filter(|l| l.account == acct::COST_OF_SALES).map(|l| l.debit - l.credit).sum()
+            };
+            entries.iter().filter(|e| e.0 == Some(basis)).map(|(_, p)| (p.date.to_string(), cost(p))).collect()
+        };
+        assert_eq!(of(Basis::Accrual), [("2026-03-03".to_string(), d("200"))]);
+        assert_eq!(of(Basis::Cash), [("2026-03-10".to_string(), d("100")), ("2026-04-10".to_string(), d("100"))]);
     }
 
     /// Goods written down bring their loss back with them: it can be reversed, and a dearer bill raises it (IAS 2.9, 2.33).

@@ -1267,6 +1267,75 @@ async fn finished_goods_carry_the_later_cost_of_their_components() {
     assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("1000"), d("350")));
 }
 
+/// 100 units billed at 10, half of them sold, then the supplier credits 200 of the price: 400 stay in stock and 400 are the
+/// cost of sales (IAS 2.11, 2.34). The form offers the credit note with the receipts of its bill; it takes no positive amount,
+/// covers no receipt, and stays while the goods hold it. Cancelled, the books are as before.
+#[tokio::test]
+async fn a_price_the_supplier_credits_comes_off_the_goods() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "rebate").await;
+    let stock = format!("{base}/stock");
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let tiles = stock_item(&mut ceo, &base, "Tiles").await;
+    let supplier = json!({ "name": "Gulf Timber LLC", "trn": "100222333444003" });
+    let order = json!({ "supplier": supplier, "issue_date": "2026-11-01", "currency": "AED", "lines": [{ "item_id": tiles,
+        "description": "Tiles", "quantity": "100", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] });
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+    let arrived = json!({ "date": "2026-11-05", "receive_all": true });
+    let arrived = ceo.ok("POST", &format!("{po}/receive"), Some(arrived)).await;
+    let receipt = arrived["receipts"][0]["movements"][0].clone();
+    let bill = json!({ "date": "2026-11-05", "document_number": "GT-1" });
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    let sold = draft(&mut ceo, &base, &cust, "2026-11-07", &main, (&tiles, "50", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sold}/issue"), None).await;
+    let note = |number: &str, original: &str| {
+        json!({ "date": "2026-11-20", "due_date": "2026-12-20", "supplier_name": "Gulf Timber LLC", "supplier_trn": "100222333444003",
+            "supplier_country": "AE", "credit_note": true, "document_number": number, "original_document": original,
+            "description": "Volume rebate", "category": "cost_of_sales", "currency": "AED", "net_amount": "200", "vat_amount": "10",
+            "treatment": "standard" })
+    };
+    let credit = ceo.ok("POST", &format!("{base}/expenses"), Some(note("CN-1", "GT-1"))).await;
+    ceo.ok("POST", &format!("{base}/expenses"), Some(note("CN-2", "unknown"))).await;
+    let before = (d("500"), d("100"));
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, before, "500 sold less both credits");
+    let offered = ceo.ok("GET", &format!("{stock}/landed-costs/expenses"), None).await;
+    let offered: Vec<&Value> =
+        offered["expenses"].as_array().unwrap().iter().filter(|e| e["credit_note"] == true).collect();
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!((&offered[0]["id"], num(&offered[0]["available"])), (&credit["id"], d("-200")));
+    assert_eq!(offered[0]["movement_ids"], json!([receipt]));
+
+    let landed = |amount: Option<&str>| {
+        json!({ "expense_id": credit["id"], "charge": "other", "method": "value", "movement_ids": [receipt], "date": "2026-11-20",
+                "amount": amount })
+    };
+    for amount in ["200", "-200.01", "0"] {
+        let r = ceo.call("POST", &format!("{stock}/landed-costs"), Some(landed(Some(amount)))).await;
+        let refused = (r.0, r.1["fields"]["amount"].as_str());
+        assert_eq!(refused, (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")), "{amount}: {r:?}");
+    }
+    let wrong = json!({ "kind": "receipt", "date": "2026-11-21", "quantity": "1", "unit_cost": "10", "expense_id": credit["id"] });
+    let r = ceo.call("POST", &format!("{base}/items/{tiles}/movements"), Some(wrong)).await;
+    assert_eq!(
+        (r.0, r.1["fields"]["expense_id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{r:?}"
+    );
+    let lc = ceo.ok("POST", &format!("{stock}/landed-costs"), Some(landed(None))).await;
+    assert_eq!((num(&lc["amount"]), num(&lc["available"])), (d("-200"), Decimal::ZERO), "{lc}");
+    // 500 - 100 in stock; 500 - 100, with the other credit note of 200 still on cost of sales.
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("400"), d("200")));
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of=2026-11-30"), None).await;
+    assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+    let r = ceo.call("DELETE", &format!("{base}/expenses/{}", credit["id"].as_str().unwrap()), None).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("landed_cost")), "{r:?}");
+    ceo.ok("POST", &format!("{stock}/landed-costs/{}/cancel", lc["id"].as_str().unwrap()), None).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, before);
+}
+
 /// Goods of an order left stock with their delivery note: credited, they come back at what they cost that day.
 #[tokio::test]
 async fn delivered_goods_come_back_at_the_cost_of_their_delivery() {

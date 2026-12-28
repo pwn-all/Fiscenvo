@@ -559,6 +559,7 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                     cheque: None,
                     reverse_settlement: false,
                     cash_funded: false,
+                    paid_on: None,
                     credited_vat: None,
                     cleared: None,
                     voucher: None,

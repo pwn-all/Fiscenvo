@@ -1668,6 +1668,30 @@ impl Warehouse {
     }
 }
 
+/// Ten cans imported at 4 with 5 of duty each, 90, are written down to 30, then moved into the designated zone: the 50 of duty
+/// taken back lower the write-down from 60 to 10, and the goods stay worth 30.
+#[tokio::test]
+async fn duty_taken_back_on_goods_written_down_leaves_their_value() {
+    let Some(mut w) = warehouse("2026-08-01").await else { return };
+    let (main, zone, energy) = (w.main.clone(), w.zone.clone(), w.energy.clone());
+    for body in [
+        json!({ "kind": "receipt", "date": "2026-09-05", "quantity": "10", "unit_cost": "4", "excise": "import", "location_id": main }),
+        json!({ "kind": "value", "date": "2026-09-30", "value": "-60", "reason": "NRV review", "location_id": main }),
+    ] {
+        movement(&mut w.b, &w.base, &energy, body).await;
+    }
+    let books = async |w: &mut Warehouse, day: &str| {
+        let reports = format!("{}/ledger/reports", w.base);
+        let bs = w.b.ok("GET", &format!("{reports}/balance-sheet?as_of={day}"), None).await;
+        let pl = w.b.ok("GET", &format!("{reports}/profit-and-loss?from=2026-09-01&to={day}"), None).await;
+        (line(&bs["assets"], "1200"), line(&pl["lines"], "5100"))
+    };
+    assert_eq!(books(&mut w, "2026-09-30").await, (d("30"), d("60")));
+    w.transfer(&main, &zone, &energy, "10", "2026-10-08", "2026-10-08").await;
+    assert_eq!(boxed(&w.period("2026-10").await, "7").1, d("50"));
+    assert_eq!(books(&mut w, "2026-10-31").await, (d("30"), d("10")));
+}
+
 #[tokio::test]
 async fn deductions_follow_paid_units_between_warehouses() {
     let Some(mut w) = warehouse("2025-12-01").await else { return };

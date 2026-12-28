@@ -141,8 +141,20 @@ sold the goods inside the group, and goods sold before both were members (before
 later subsidiary's `joined_on`) defer nothing. Example (scenario test
 `intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
 AED 100 carry at AED 80 in the group's stock and no profit; when the buyer resells them outside the group, the group's
-profit includes the AED 20 in that period. Not traced: receipts beyond the purchase's net amount, returns, and goods
-sold on to a third member (their margin stays deferred).
+profit includes the AED 20 in that period.
+
+**Goods made into others, and goods that come back.** An assembly order takes the margin of its components into what it makes
+(taken apart, shared by value), and it is released as those goods are sold: a scanner that cost the group 80, bought inside it
+for 100 and sold in a desk at 150, earns it 70 (scenario `intercompany_goods_made_into_others_release_their_margin`). Goods a
+customer returns bring back the part of the margin their sale released. Goods sent back to the member that sold them are no loss
+of the group: when its credit note takes units back, the buyer's stock adjustment of as many units of that item, the nearest within
+31 days, is taken out with the credit notes (scenario `intercompany_goods_that_come_back_leave_no_profit`). An adjustment of
+another quantity or later stays a loss, with the difference among the intercompany differences to reconcile. A seller's credit note
+for a price that the buyer takes off its receipts ([ITEMS.md](ITEMS.md#landed-costs)) lowers the margin held, not the group's cost.
+
+Not traced: receipts beyond the purchase's net amount, goods sold on to a third member (their margin stays deferred), returns
+that name no sale, returns on days before a member's `ledger_rules2_from`, and what a bill that came between a sale and its
+return changed of the goods' price.
 
 **Intercompany reconciliation.** On the group page, **Intercompany reconciliation** (as at the report's end date)
 shows, for each seller and buyer, the receivable in the seller's books on its intercompany sales (payments included)

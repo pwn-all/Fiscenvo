@@ -2783,6 +2783,57 @@ async fn a_supplier_changed_meanwhile_is_not_overwritten() {
     assert_eq!((status, err["fields"]["updated_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }
 
+/// Bills of 1,260 and 735, an open credit note of 210 and an advance of 100: the supplier's page says what our statement of
+/// the supplier does, 1,685, and lists what is not used yet. Applied to a bill, the credit note is off the list.
+#[tokio::test]
+async fn the_supplier_page_says_what_the_statement_does() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "owed").await;
+    let sup = format!("{base}/suppliers");
+    let gulf = ceo.ok("POST", &sup, Some(json!({ "name": "Gulf Paper", "trn": "100123456700003" }))).await;
+    let one = format!("{sup}/{}", gulf["id"].as_str().unwrap());
+    let page = link(ceo.ok("POST", &format!("{one}/portal"), Some(json!({}))).await["url"].as_str().unwrap());
+    let purchase = |number: &str, net: &str, vat: &str, more: Value| {
+        let mut e = json!({ "date": day(-20), "due_date": day(10), "supplier_id": gulf["id"], "supplier_name": "Gulf Paper",
+            "supplier_trn": "100123456700003", "document_number": number, "description": "Paper", "category": "office",
+            "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard" });
+        e.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        e.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        e
+    };
+    let mut ids = Vec::new();
+    for e in [
+        purchase("B-1", "1200", "60", json!({})),
+        purchase("B-2", "700", "35", json!({})),
+        purchase("CN-1", "200", "10", json!({ "credit_note": true, "original_document": "B-1" })),
+        purchase(
+            "ADV",
+            "100",
+            "0",
+            json!({ "category": "supplier_advance", "treatment": "out_of_scope", "due_date": null }),
+        ),
+    ] {
+        ids.push(ceo.ok("POST", &format!("{base}/expenses"), Some(e)).await["id"].as_str().unwrap().to_string());
+    }
+    let shown = async |ceo: &mut Browser| {
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+        let p = view(&app, &page).await.1.unwrap();
+        let statement = ceo.ok("GET", &format!("{one}/statement?from={}&to={}", day(-30), day(0)), None).await;
+        assert_eq!(p["balances"][0]["amount"], statement["accounts"][0]["closing"], "{p} {statement}");
+        (dec(&p["balances"][0]["amount"]), numbers(&p["credits"]))
+    };
+    let names = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(shown(&mut ceo).await, (Decimal::from(1685), names(&["ADV", "CN-1"])));
+    let apply = json!({ "credit_note_id": ids[2] });
+    ceo.ok("POST", &format!("{base}/expenses/{}/apply-credit", ids[0]), Some(apply)).await;
+    assert_eq!(shown(&mut ceo).await, (Decimal::from(1685), names(&["ADV"])));
+}
+
 #[tokio::test]
 async fn an_order_shows_in_the_portal_of_one_supplier() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
