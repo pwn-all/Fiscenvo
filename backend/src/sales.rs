@@ -3132,12 +3132,14 @@ async fn issue_run(
     }
     // The company's approval rules apply to a run as to the member who set the schedule up: the draft then waits.
     let ctx = &on_behalf(st, ctx, data).await?;
-    let unchecked = data.template.currency != "AED" && invoices::load(st, ctx, inv).await?.doc.rate_unchecked;
+    // The draft's own mark: its schedule may name another currency by now.
+    let draft = invoices::load(st, ctx, inv).await?;
+    let unchecked = draft.doc.rate_unchecked;
     let mut attempt = if unchecked {
         // A rate nobody checked never goes to a customer by itself: the draft waits, the schedule goes on.
         let message = format!(
             "{date}: no Central Bank rate for {} was found. Check the exchange rate of the draft invoice and issue it",
-            data.template.currency
+            draft.doc.input.currency
         );
         recurring_error(st, ctx, rid, message, false, None).await?;
         Ok(false)

@@ -846,11 +846,11 @@ async fn the_return_of_the_quarter_of_a_move_takes_the_previous_apps_figures() {
     assert_eq!(boxed(&r, "1b"), ["2000.00", "100.00"]);
     assert_eq!(severity(&r, "previous_app_figures_missing").as_deref(), Some("error"), "{}", r["checks"]);
     assert_eq!(r["previous_app_days"], json!([{ "company": cid, "from": "2026-07-01", "to": "2026-08-31" }]));
-    // The opening entry: 5,000 of this quarter and the 150 of March. Not timing.
+    // The opening entry: 5,000 of this quarter and the 150 of March, in a column of their own. Not timing.
     let out = r["vat_accounts"]["output"].clone();
     assert_eq!(
-        [&out["books"], &out["return"], &out["timing"], &out["previous_app"], &out["unexplained"]],
-        ["5250.00", "100.00", "0.00", "-5150.00", "0.00"],
+        ["books", "return", "timing", "previous_app", "opening", "unexplained"].map(|k| &out[k]),
+        ["100.00", "100.00", "0.00", "0.00", "5150.00", "0.00"],
         "{out}"
     );
     for item in fiscenvo::filings::VAT_CHECKLIST {
@@ -881,9 +881,9 @@ async fn the_return_of_the_quarter_of_a_move_takes_the_previous_apps_figures() {
     assert_eq!(r["vat"]["payable"], "4900.00");
     let (out, inp) = (&r["vat_accounts"]["output"], &r["vat_accounts"]["input"]);
     assert_eq!(
-        [&out["books"], &out["return"], &out["timing"], &out["previous_app"], &out["unexplained"]],
-        ["5250.00", "5100.00", "0.00", "-150.00", "0.00"],
-        "what is left is March's, filed from the old app: {out}"
+        ["books", "return", "timing", "previous_app", "opening", "unexplained"].map(|k| &out[k]),
+        ["100.00", "5100.00", "0.00", "5000.00", "5150.00", "0.00"],
+        "the 150 brought over beyond the figures are March's, filed from the old app: {out}"
     );
     assert_eq!([&inp["books"], &inp["return"], &inp["previous_app"]], ["0.00", "200.00", "200.00"], "{inp}");
     // Saved without them, they stay.
@@ -915,10 +915,8 @@ async fn the_return_of_the_quarter_of_a_move_takes_the_previous_apps_figures() {
     let (_, base) = moved(&mut ceo, "Falcon Quarter End LLC", "2026-06-30", TALLY).await;
     let r = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     assert_eq!((severity(&r, "previous_app_figures_missing"), &r["previous_app_days"]), (None, &json!([])));
-    assert_eq!(
-        [&r["vat_accounts"]["output"]["previous_app"], &r["vat_accounts"]["output"]["timing"]],
-        ["-150.00", "0.00"]
-    );
+    let out = &r["vat_accounts"]["output"];
+    assert_eq!([&out["previous_app"], &out["timing"], &out["opening"]], ["0.00", "0.00", "150.00"], "{out}");
 
     // An opening journal typed by hand is a cut-over too, until something of the company's own comes before it.
     let cid = company(&mut ceo, "Falcon By Hand LLC").await;
