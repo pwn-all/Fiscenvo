@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { ApiError, del, get, post, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, monthLabel } from '#lib/format.ts';
 	import type { AiSettings } from '#lib/types.ts';
@@ -140,6 +140,29 @@
 		} catch (err) {
 			reasonErr = fieldErrors(err).comment ?? '';
 			if (!reasonErr) toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	/** An approval given by mistake: the purchases leave the books and the claim is its owner's again. */
+	async function reopen() {
+		if (!current) return;
+		const claim = current;
+		const comment = await ask({
+			title: t('ecl.reopen'),
+			body: t('ecl.reopen_body', { name: claim.claimant_name ?? '' }),
+			confirm: t('ecl.reopen'),
+			danger: true,
+			reason: t('ecl.reject_reason')
+		});
+		if (typeof comment !== 'string') return;
+		busy = true;
+		try {
+			replace(await post<Claim>(`${base}/${claim.id}/reopen`, { updated_at: claim.updated_at, comment }));
+			toast(t('ecl.reopened_toast'));
+		} catch (e) {
+			toastError(e);
 		} finally {
 			busy = false;
 		}
@@ -388,6 +411,8 @@
 						disabled={busy}>{t('ecl.reject')}</button
 					>
 					<button class="btn primary" onclick={approve} disabled={busy}><Icon name="check" size={18} />{t('ecl.approve')}</button>
+				{:else if c.status === 'approved' && isAdmin() && (!c.mine || isOwner())}
+					<button class="btn ghost danger" onclick={reopen} disabled={busy}>{t('ecl.reopen')}</button>
 				{:else if c.status === 'submitted' && c.mine && isAdmin()}
 					<span class="small muted">{t('ecl.own')}</span>
 				{/if}

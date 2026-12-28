@@ -816,19 +816,35 @@ struct DecisionIn {
     allow_duplicates: Vec<Uuid>,
 }
 
-/// The claim an approver decides on now: submitted, and not their own (unless they are the owner).
+/// The claim an approver decides on now: submitted (approved, to `reopen` it), and not their own (unless they are the
+/// owner). Only an approval needs no reason.
 async fn decidable(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
-    approve: bool,
+    decision: &str,
     updated_at: Option<&str>,
     comment: &Option<String>,
 ) -> AppResult<Claim> {
     ctx.require(Role::Admin)?;
     let c = load_one(st, ctx, id).await?;
-    if c.status != "submitted" {
-        return Err(AppError::conflict("not_submitted", "This claim is not waiting for approval"));
+    match (decision, c.status.as_str()) {
+        ("reopen", "approved") => {}
+        ("reopen", "reimbursed") => {
+            let paid = c.doc.reimbursement.as_ref();
+            let message = match paid.map(|p| (p.via.as_str(), p.date.as_str())) {
+                Some(("payroll", on)) => format!("This claim was reimbursed with a pay run: {on}"),
+                Some((_, on)) => format!("This claim was reimbursed by a bank payment: {on}"),
+                None => "This claim was reimbursed".into(),
+            };
+            let by_run = paid.is_some_and(|p| p.via == "payroll");
+            return Err(AppError::conflict(if by_run { "claim_paid_by_run" } else { "claim_paid_by_bank" }, message));
+        }
+        ("reopen", _) => {
+            return Err(AppError::conflict("claim_not_approved", "Only an approved claim can be taken back"));
+        }
+        (_, "submitted") => {}
+        _ => return Err(AppError::conflict("not_submitted", "This claim is not waiting for approval")),
     }
     if !can_decide(ctx, &c) {
         return Err(AppError::conflict("own_claim", "Another admin or the owner must decide on your own claim"));
@@ -838,7 +854,7 @@ async fn decidable(
         return Err(AppError::conflict("claim_changed", "Reload the claim and review the current submission"));
     }
     let mut e = Errors::default();
-    if approve {
+    if decision == "approve" {
         e.opt_text("comment", comment, 500);
     } else {
         e.text("comment", comment.as_deref().unwrap_or(""), 1, 500);
@@ -875,7 +891,7 @@ async fn approve(
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let confirmed = std::mem::take(&mut req.allow_duplicates);
     let comment = comment_of(&req);
-    let mut c = decidable(&st, &ctx, id, true, req.updated_at.as_deref(), &comment).await?;
+    let mut c = decidable(&st, &ctx, id, "approve", req.updated_at.as_deref(), &comment).await?;
     let registration = filings::purchase_registration(&st, &ctx).await?;
     let claimant = c.claimant_name.clone().unwrap_or_default();
     let submitted = c.submitted_on()?;
@@ -975,12 +991,77 @@ async fn reject(
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
     let comment = comment_of(&req);
-    let mut c = decidable(&st, &ctx, id, false, req.updated_at.as_deref(), &comment).await?;
+    let mut c = decidable(&st, &ctx, id, "reject", req.updated_at.as_deref(), &comment).await?;
     c.doc.decision = Some(decision(&ctx, false, comment.clone()));
     c.status = "rejected".into();
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &c, "submitted").await?;
     ctx.audit_tx(&mut tx, "claim.rejected", json!({ "claim_id": id })).await?;
+    tx.commit().await?;
+    notify_decided(&st, &ctx, &c, false, comment.as_deref()).await;
+    reply(&st, &ctx, id).await
+}
+
+/// Takes the approval of a claim not reimbursed yet back: the purchases it booked leave the books, on days that are still
+/// open, their photos return to the receipts, and the claim is the claimant's again, rejected with the reason.
+async fn reopen(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    let comment = comment_of(&req);
+    let mut c = decidable(&st, &ctx, id, "reopen", req.updated_at.as_deref(), &comment).await?;
+    if let Some(run) = c.payroll_run_id.filter(|_| !c.in_draft) {
+        let run = crate::payroll::run_month(&st, &ctx, run).await?;
+        return Err(AppError::conflict("claim_in_run", format!("This claim is in an approved pay run: {run}")));
+    }
+    if !c.doc.fx_aed.is_zero()
+        && let Some(day) = c.doc.decision.as_ref().and_then(Decision::day)
+    {
+        filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    }
+    if c.payroll_run_id.is_some() {
+        ctx.need(crate::access::Area::Payroll, true)?; // it leaves that draft, as in `put_payroll`
+    }
+    let mut booked = Vec::new();
+    for r in &c.receipts {
+        let Some(eid) = r.expense_id else { continue };
+        let e = match expenses::load_one(&st, &ctx, eid).await {
+            // Deleted while that was still possible: nothing of it is in the books.
+            Err(AppError::Api { code: "not_found", .. }) => {
+                booked.push((r.id, None, None));
+                continue;
+            }
+            e => e?,
+        };
+        expenses::ensure_claim_taken_back(&st, &ctx, &e).await?;
+        booked.push((r.id, expenses::attachment(&st, &ctx, eid).await?, Some(e)));
+    }
+    booked.sort_by_key(|(_, _, e)| e.as_ref().map(|e| e.id)); // the order `settle` locks them in
+    c.doc.decision = Some(decision(&ctx, false, comment.clone()));
+    let run = c.payroll_run_id.take();
+    (c.doc.total_aed, c.doc.fx_aed, c.doc.employee_id) = (None, Decimal::ZERO, None);
+    c.status = "rejected".into();
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::payroll::change_reimbursement(&mut tx, &ctx, run, None).await?;
+    save(&mut tx, &ctx, &c, "approved").await?;
+    let purchases: Vec<Uuid> = booked.iter().filter_map(|(_, _, e)| Some(e.as_ref()?.id)).collect();
+    for (rid, file, e) in booked {
+        if let Some(e) = e {
+            expenses::take_back_in(&st, &mut tx, &ctx, &e).await?;
+        }
+        let sealed = file.as_ref().map(|(bytes, _)| {
+            crypto::encrypt(&ctx.dek, format!("expense_claim_receipts-file:{rid}").as_bytes(), bytes)
+        });
+        sqlx::query("UPDATE expense_claim_receipts SET expense_id = NULL, file_enc = $2, file_type = $3 WHERE id = $1")
+            .bind(rid)
+            .bind(sealed)
+            .bind(file.map(|(_, mime)| mime))
+            .execute(&mut *tx)
+            .await?;
+    }
+    ctx.audit_tx(&mut tx, "claim.reopened", json!({ "claim_id": id, "expenses": purchases })).await?;
     tx.commit().await?;
     notify_decided(&st, &ctx, &c, false, comment.as_deref()).await;
     reply(&st, &ctx, id).await
@@ -1309,7 +1390,7 @@ pub(crate) async fn ensure_owed_kept(
         _ => Err(AppError::conflict(
             "claim_expense",
             "This expense was booked from an approved expense claim, which fixes what the employee is owed: \
-             its amount, payment and deletion follow the claim. Record a difference with a journal entry.",
+             its amount, payment and deletion follow the claim. Take the approval of the claim back to correct it.",
         )),
     }
 }
@@ -1431,6 +1512,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/claims/{id}/submit", post(submit))
         .route("/api/companies/{cid}/claims/{id}/approve", post(approve))
         .route("/api/companies/{cid}/claims/{id}/reject", post(reject))
+        .route("/api/companies/{cid}/claims/{id}/reopen", post(reopen))
         .route("/api/companies/{cid}/claims/{id}/payroll", put(put_payroll))
 }
 

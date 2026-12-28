@@ -3542,7 +3542,7 @@ fn ensure_not_opening(e: &StoredExpense) -> AppResult<()> {
     if e.imported.is_some() {
         return Err(AppError::conflict(
             "opening_balance",
-            "This bill was brought over with the opening balances: correct it with a journal",
+            "This bill was brought over with the opening balances: delete it with a reason and import the right one",
         ));
     }
     Ok(())
@@ -4292,6 +4292,7 @@ pub(crate) async fn remove_shown(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_removable(st, ctx, &e).await?;
     // The payment and deletion must observe each other. A payment that won
     // this lock stays in the books. An edit also invalidates the checks above.
@@ -4307,13 +4308,17 @@ async fn ensure_removable(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) ->
     if reversed_only(st, ctx, e).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
-    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_no_payments(e)?;
     ensure_open(st, ctx, &e.data, e.imported).await
 }
 
 /// Moves `e`, still the version checked (`ensure_removable`), to the trash in the caller's transaction.
-async fn trash_in(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+pub(crate) async fn trash_in(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+) -> AppResult<()> {
     // As a reversal: landed costs took part of its cost into stock and are cancelled first. Before its row is locked, as a
     // landed cost being created locks them (`assembly::reserve_cost`).
     let out_of_books = StoredExpense { approval: Some("deleted".into()), ..e.clone() };
@@ -4337,11 +4342,26 @@ pub(crate) async fn reversed_only(st: &AppState, ctx: &CompanyCtx, e: &StoredExp
 /// Whether purchase `e`, which a bank line created, can go with the undo of that line (`take_back_in`): checked before
 /// the transaction, holding its lease (`bank::claim`).
 pub(crate) async fn ensure_taken_back(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
+    ensure_out(st, ctx, e).await
+}
+
+async fn ensure_out(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
     if reversed_only(st, ctx, e).await? {
         ensure_reversible_as(st, ctx, e, true).await
     } else {
         ensure_removable(st, ctx, e).await
     }
+}
+
+/// [`ensure_taken_back`] for the purchase of an approved claim, which goes with that approval (`claims::reopen`): the
+/// Corporate Tax return that counted it must be open too, as for the approval of a pay run.
+pub(crate) async fn ensure_claim_taken_back(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    ensure_out(st, ctx, e).await?;
+    if let Some(day) = e.data.tax_point() {
+        filings::ensure_ct_open(st, ctx, day).await?;
+    }
+    Ok(())
 }
 
 /// Takes purchase `e` out of the books in the transaction that undoes the bank line which created it: to the trash, or
@@ -4392,6 +4412,7 @@ async fn reverse(
         // Moving the bank match writes the bank line too.
         ctx.need(crate::access::Area::Bank, true)?;
     }
+    crate::claims::ensure_owed_kept(&st, &ctx, e.id, &e.data, None).await?;
     ensure_reversible_as(&st, &ctx, &e, body.rematch).await?;
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
     if version != e.updated_at {
@@ -4524,6 +4545,7 @@ async fn ensure_no_pending_correction(tx: &mut sqlx::PgConnection, ctx: &Company
 
 /// `409` unless posted purchase `e` can be reversed now; checked again when an approver approves its corrected copy.
 pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_reversible_as(st, ctx, e, false).await
 }
 
@@ -4537,7 +4559,6 @@ async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense
         return Err(AppError::conflict("not_posted", "This purchase is not in the books: edit or delete it instead"));
     }
     ensure_not_opening(e)?;
-    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_no_payments(e)?;
     // A matched purchase is reversed with its corrected copy, the match moving to it (`rematch`), or after the line is
     // reset.
@@ -4649,7 +4670,7 @@ async fn corrected(
 }
 
 /// The purchase's file and its type, decrypted.
-async fn attachment(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<(Vec<u8>, String)>> {
+pub(crate) async fn attachment(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<(Vec<u8>, String)>> {
     let r = sqlx::query(
         "SELECT attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
     )

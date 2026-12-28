@@ -399,6 +399,8 @@ test('retention deductions on credits are negative while releases are positive',
 import * as calculate from './calc.ts';
 
 test('purchase order remainders keep four decimal places without float errors', () => {
+	// The till's refund field: 1.5 sold, 0.5 returned, 1 left (docs/POS.md).
+	assert.deepEqual(['1.5', '1', '0.25', '1.0001', '', '1.'].map((typed) => calculate.atMost(typed, '1')), ['1', '1', '0.25', '1', '', '1.']);
 	assert.equal(calculate.quantityLeft('0.3', '0.1'), '0.2');
 	assert.equal(calculate.quantityLeft('2.01', '2.0099'), '0.0001');
 	assert.equal(calculate.quantityLeft('1000000000', '999999999.9999'), '0.0001');

@@ -1350,6 +1350,11 @@ pub(crate) async fn report_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<V
         .collect())
 }
 
+/// The month of run `id` (`2026-11`), which names it in a refusal elsewhere.
+pub(crate) async fn run_month(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    Ok(month_key(load_run(st, ctx, id).await?.month))
+}
+
 async fn load_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Run> {
     let r = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM payroll_runs WHERE id = $1 AND company_id = $2"

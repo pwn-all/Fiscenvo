@@ -2288,6 +2288,7 @@ async fn charging_an_overdue_export_adds_the_vat_only() {
     let mut unnamed = invoice(&nameless, "2026-06-03", json!([line("Cars", "G", "10000", "Z")]));
     unnamed["transaction_flags"] = json!("00000001");
     let unnamed = id(&issued(&mut b, &base, unnamed).await);
+    b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
     let count = async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
     let before = count(&mut b).await;
     let res = b.call("POST", &format!("{base}/invoices/{unnamed}/charge-vat"), None).await;

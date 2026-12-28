@@ -4300,11 +4300,12 @@ async fn receipt_link(
     if moved.is_some() {
         // Its entries leave the day they were recorded on.
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, v::parse_date(&p.date)).await?;
-        if v::parse_date(&p.date) != Some(t.date) {
-            invoices::check_receipt_date(&doc, t.date)?; // as if it were entered on the line's day
-        }
         let to = (Some(a.ledger_code.clone()), t.date.to_string(), cash.then(|| CASH_MEANS.into()));
         move_receipt(st, ctx, &mut doc, pid, to).await?;
+        if v::parse_date(&p.date) != Some(t.date) {
+            // As if it were entered on the line's day (it is among the payments already).
+            invoices::check_receipt_date(st, ctx, &doc, t.date, Decimal::ZERO).await?;
+        }
         // The customer is identified as for the same money entered on the line's day.
         if let Some(p) = doc.doc.payments.iter().find(|p| p.id == pid) {
             crate::aml::before_save(st, ctx, &invoices::payment_movement(&doc.doc, p)).await?;

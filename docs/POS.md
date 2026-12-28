@@ -34,7 +34,7 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
    with a decimal point or a decimal comma ([Amounts](#amounts)).
 5. **Print the receipt** (80 mm, English and Arabic) or start the next sale.
 6. **Refund** from a receipt number or from the session's recent receipts. Choose quantities per line and
-   pay back in cash or by card. The lookup and the refund amount show the original receipt currency.
+   pay back in cash or by card. Each line says how much is left to return, and its field stops there. The lookup and the refund amount show the original receipt currency.
    This issues a credit note and a refund receipt.
 7. **Cash in / out** for change from the safe or a bank deposit.
 8. **Close the register** with the counted cash. The difference is booked and the session's Z report is
@@ -119,8 +119,9 @@ The limit applies to the **combined discount of each line**. Line and order disc
 - **Goods without an HS code (decision).** PINT AE asks every goods line of an e-invoice for its customs
   tariff (HS) code (ibr-184/186-ae). A consumer's simplified tax invoice is not an e-invoice: it needs a
   description of the goods (Executive Regulation Art. 59(2)), not an HS code. So the invoice engine asks for
-  the HS code when it issues a document **to a business** (`pint_ae::check`), not when it is saved, and the
-  till sells goods without one to walk-in customers. A sale to a business buyer still needs it
+  the HS code when it issues a document **to a business** from the company's go-live on (`pint_ae::check_issue`,
+  [E-INVOICING.md](E-INVOICING.md#before-the-go-live)), not when it is saved, and the
+  till sells goods without one to walk-in customers. A sale to a business buyer then needs it
   (`422 lines.N.hs_code`).
 - **Exempt items** carry their exemption reason in the catalogue (`exemption_code`, Decree-Law Art. 46:
   `DL8.46.1` financial services, `.2` residential property, `.3` bare land, `.4` local passenger

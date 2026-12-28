@@ -119,7 +119,8 @@ invoiced need a voluntary disclosure.
 Record the advance on its actual receipt date. A receipt before an issued invoice's tax point is refused
 (`422 date: advance_required`), including a partial payment or cheque. Correct an already issued invoice
 and account for the advance on its own document so the VAT and e-invoicing deadlines are preserved
-(MD 243/2025 Art. 1 and Art. 6 as amended by MD 197/2026).
+(MD 243/2025 Art. 1 and Art. 6 as amended by MD 197/2026). A payment of an invoice that was credited and re-issued is no
+advance for its replacement ([E-INVOICING.md](E-INVOICING.md#credit-and-re-issue)).
 
 An advance payment is a date of supply in its own right (Art. 25(7): "the date of receipt of payment or the
 date on which the Tax Invoice was issued"), to the extent of the payment (Executive Regulation Art. 19: the

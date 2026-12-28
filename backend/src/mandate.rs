@@ -465,6 +465,10 @@ fn base_date(s: &Stored) -> Option<Date> {
     if s.doc.period_is_reference {
         return Some(day(&s.doc.debit_tax_date).unwrap_or(issue));
     }
+    // The supply was invoiced in its time by the invoice this one replaces.
+    if s.doc.replaces.is_some() {
+        return Some(issue);
+    }
     let summary = input.flag(pint_ae::FLAG_SUMMARY);
     Some(day(&input.supply_date).or_else(|| day(&input.period_end).filter(|_| summary)).unwrap_or(issue))
 }
@@ -621,14 +625,7 @@ pub(crate) async fn elect_voluntary(st: &AppState, ctx: &CompanyCtx, s: &mut Sto
                 }
             }
         }
-        for l in s.doc.input.lines.iter_mut().filter(|l| l.item_type != "S" && l.hs_code.is_none()) {
-            let Some(id) = l.item_id else { continue };
-            match crate::items::load_item(st, ctx, id).await {
-                Ok(item) => l.hs_code = item.data.hs_code,
-                Err(AppError::Api { code: "not_found", .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        crate::items::take_hs_codes(st, ctx, &mut s.doc.input.lines).await?;
         if pint_ae::check(&s.doc).is_err()
             && let Some(customer) = s.doc.customer.as_mut()
         {
@@ -1450,6 +1447,12 @@ mod tests {
     fn issued_late_counts_days_past_the_vat_period() {
         assert_eq!(issued_late(&doc("invoice", "2027-02-15", Some("2027-02-01"), true)), None, "on the 14th day");
         assert_eq!(issued_late(&doc("invoice", "2027-02-16", Some("2027-02-01"), true)), Some(1));
+        // An invoice that replaces one of that supply keeps its day and is not late: 14 days from its own.
+        let mut again = doc("invoice", "2027-12-28", Some("2027-10-10"), true);
+        assert_eq!(issued_late(&again), Some(65));
+        again.doc.replaces = Some(Uuid::nil());
+        assert_eq!(issued_late(&again), None);
+        assert_eq!(deadline(&again, &Holidays::default()), Some(date!(2028 - 01 - 11)));
         assert_eq!(issued_late(&doc("invoice", "2026-11-15", Some("2026-11-01"), true)), None);
         assert_eq!(issued_late(&doc("invoice", "2026-11-16", Some("2026-11-01"), true)), Some(1));
         // A consumer's simplified tax invoice is due on the date of supply.

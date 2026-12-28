@@ -702,9 +702,9 @@ signed-off statement shows does not change under it.
 
 Not reversed so, and why: a purchase matched to a bank line without `rematch` (`409 reconciled`), one booked from an
 approved expense claim (`409 claim_expense`: the claim fixes
-what the employee is owed; a journal records a difference), one whose cost landed costs took into stock
+what the employee is owed; its [approval can be taken back](EXPENSE-CLAIMS.md#taking-an-approval-back)), one whose cost landed costs took into stock
 (`409 landed_cost`: cancel them first), and an open bill brought over at a cut-over (`409 opening_balance`: the
-opening journal holds it; correct it with a journal).
+opening journal holds it; [delete it and import the right one](MIGRATION.md#correcting-what-was-brought-over)).
 
 Every write path goes through these checks: the API, the AI assistant and MCP tools (they call the same
 handlers), imports (they only add purchases), bank matching, payment batches and claims (payment fields only),

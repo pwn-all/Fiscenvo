@@ -596,8 +596,6 @@
 			e[p + 'unit_price'] = decimal(l.unit_price, 4);
 			e[p + 'discount_percent'] =
 				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
-			// PINT AE asks goods for an HS code; a consumer's simplified tax invoice is no e-invoice (docs/POS.md).
-			e[p + 'hs_code'] = l.item_type !== 'S' && !l.hs_code?.trim() && !consumerBuyer ? 'required' : null;
 			e[p + 'exemption_code'] = l.tax_category === 'E' && !l.exemption_code ? 'required' : null;
 			e[p + 'rc_goods_type'] = l.tax_category === 'AE' && !l.rc_goods_type ? 'required' : null;
 			e[p + 'gtin'] = l.tax_category === 'AE' && !/^\d{8,14}$/.test(l.gtin ?? '') ? (l.gtin ? 'invalid' : 'required') : null;
@@ -798,6 +796,9 @@
 				{/if}
 				{#if (mode === 'invoice' || (mode !== 'template' && flags[3])) && !isDebit && !isCredit}
 					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional={!flags[3]} hint={flags[3] ? t('cs.summary_supply') : t('ed.supply_hint')} error={errors.supply_date} />
+				{/if}
+				{#if mode === 'invoice' && invoice?.supply_dropped && !inv.supply_date}
+					<p class="alert warn small" role="status" style="grid-column: 1 / -1">{t('einv.supply_dropped', { date: date(invoice.supply_dropped) })}</p>
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}

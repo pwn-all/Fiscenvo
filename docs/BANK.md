@@ -90,7 +90,7 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   amount_required` without it): the line's AED makes the payment's rate, and the difference from the invoice's rate is
   a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)).
   A match follows the rules of a payment entered by hand on the line's day: not before the supply (`422 date:
-  advance_required`), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
+  advance_required`; a payment of the invoice it [replaces](E-INVOICING.md#credit-and-re-issue) fits on its own day), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
   off brings it back. A [cash float](#cash-floats-and-entries-by-hand) receives in cash (means 10).
 - **Matched to recorded payments** (`payment`, see [Recorded receipts](#recorded-receipts)).
 - **Money back on a supplier credit note** (money in, `{ kind: "expense", id: <credit note> }`): a supplier's refund of

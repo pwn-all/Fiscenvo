@@ -2897,6 +2897,9 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
     let mug1 = json!([{ "item_id": mug, "quantity": "1" }]);
     let mut b2b = sale(mug1.clone(), json!([card(b, "52.50")]));
     b2b["customer_id"] = json!(firm);
+    // From the company's go-live on, an e-invoice of goods needs their HS code.
+    let live = json!({ "voluntary_from": "2026-07-01" });
+    w.owner.ok("PUT", &format!("{base}/einvoicing/profile"), Some(live)).await;
     let (status, body) = cashier.call("POST", &format!("{pos}/sales"), Some(b2b)).await;
     assert_eq!(
         (status, body["fields"]["lines.0.hs_code"].as_str()),

@@ -106,6 +106,12 @@ function units4(input?: string | null): bigint {
 	return d ? (d.v * 10000n) / pow10(d.s) : 0n;
 }
 
+/** A quantity as typed, stopped at what is `left` of it. */
+export function atMost(typed: string, left: string): string {
+	const [a, b] = [parseDec(typed), parseDec(left)];
+	return a && b && a.v * 10n ** BigInt(b.s) > b.v * 10n ** BigInt(a.s) ? left : typed;
+}
+
 /** Ordered or received quantity less what was already received or billed, to four decimal places. */
 export function quantityLeft(total?: string | null, used?: string | null): string {
 	const left = units4(total) - units4(used);

@@ -207,7 +207,7 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         ),
         (
             "invoice",
-            "SELECT t.id, t.data, t.deleted_at, u.name FROM invoices t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+            "SELECT t.id, t.data, t.deleted_at, u.name, t.status = 'issued' AS kept FROM invoices t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
         ),
         (
             "expense",
@@ -302,6 +302,11 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     Ok(Json(out.into_iter().map(|(_, v)| v).collect()))
 }
 
+/// A document of the opening balances is not restored: the import brings the right one.
+fn opening_stays() -> AppError {
+    AppError::conflict("opening_deleted", "This document came with the opening balances: import it again instead")
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 pub struct RestoreIn {
@@ -343,6 +348,24 @@ pub async fn restore(
         let all =
             if req.allow_duplicate { Vec::new() } else { crate::expenses::documents_locked(&mut tx, &ctx).await? };
         let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
+        if e.imported.is_some() {
+            return Err(opening_stays());
+        }
+        // Owed to nobody any more: its claim books it again once it is approved (`claims::reopen`).
+        let taken_back: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'claim.reopened' \
+             AND details->'expenses' @> to_jsonb($2::text))",
+        )
+        .bind(ctx.id)
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken_back {
+            return Err(AppError::conflict(
+                "claim_expense",
+                "The approval of the claim that booked this purchase was taken back: approve the claim again instead",
+            ));
+        }
         if crate::expenses::recorded_purchase(&all, &e.data, Some(id)).is_some() {
             return Err(AppError::conflict(
                 "duplicate",
@@ -359,6 +382,16 @@ pub async fn restore(
         crate::expenses::movements(&mut tx, &ctx, id, None, Some(&e.data)).await?;
     }
     if kind == "invoice" {
+        // One brought over and deleted gave up its number (`opening::remove`).
+        let issued: Option<bool> =
+            sqlx::query_scalar("SELECT status = 'issued' FROM invoices WHERE id = $1 AND company_id = $2")
+                .bind(id)
+                .bind(ctx.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if issued == Some(true) {
+            return Err(opening_stays());
+        }
         crate::projects::check_sources(&mut tx, &ctx, id).await?;
     }
     if kind == "customer" && !req.allow_duplicate {

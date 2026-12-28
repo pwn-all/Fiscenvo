@@ -590,6 +590,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/retention/",
     "invoices/{id}/write-offs/",
     "items/",
+    "opening-items/",
     "price-lists/",
     "ledger/accounts/",
     "ledger/leases/",
@@ -962,6 +963,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "rows": [{ "number": format!("{m}-OPEN-1"), "date": "2026-09-01", "due_date": "2026-10-01",
                            "contact": format!("{m} Oasis"), "trn": "100765432100003", "open": "100" }] })
     );
+    ids.insert("opening-items/".into(), ids["invoices/"].clone());
     let asset = post!(
         "ledger/fixed-assets",
         json!({ "name": format!("{m} van"), "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })

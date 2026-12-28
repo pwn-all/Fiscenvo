@@ -525,6 +525,18 @@ pub(crate) async fn is_filed(db: &PgPool, company: Uuid, date: Option<Date>) -> 
     Ok(filed_vat_returns(db, company).await?.iter().any(|(s, e)| *s <= date && date <= *e))
 }
 
+/// Whether an approved or filed VAT return covers one of `days`.
+pub(crate) async fn in_vat_return(db: &PgPool, company: Uuid, days: &[Date]) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings, unnest($2::date[]) AS day WHERE company_id = $1 AND kind = 'vat' \
+         AND status IN ('approved', 'submitted', 'filed') AND day BETWEEN period_start AND period_end)",
+    )
+    .bind(company)
+    .bind(days)
+    .fetch_one(db)
+    .await?)
+}
+
 async fn filed_vat_returns(db: &PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
     let rows = sqlx::query(
         // A VAT group member's periods are filed by its representative (`vat_group_periods`); its own return of a period
@@ -790,8 +802,8 @@ async fn cut_over(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Opti
     let marked: Option<Date> = sqlx::query_scalar(
         "SELECT min(day) FROM ( \
            SELECT to_date(source_id, 'YYYY-MM-DD') AS day FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
-           UNION ALL SELECT imported_cutover FROM invoices WHERE company_id = $1 \
-           UNION ALL SELECT imported_cutover FROM expenses WHERE company_id = $1) days",
+           UNION ALL SELECT imported_cutover FROM invoices WHERE company_id = $1 AND deleted_at IS NULL \
+           UNION ALL SELECT imported_cutover FROM expenses WHERE company_id = $1 AND deleted_at IS NULL) days",
     )
     .bind(ctx.id)
     .fetch_one(&st.db)

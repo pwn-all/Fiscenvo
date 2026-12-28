@@ -36,6 +36,7 @@
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import BadDebtCard from '#lib/components/BadDebtCard.svelte';
 	import OpeningVat from '#lib/components/OpeningVat.svelte';
+	import OpeningDelete from '#lib/components/OpeningDelete.svelte';
 	import RetentionCard from '#lib/components/RetentionCard.svelte';
 	import ExportEvidenceCard from '#lib/components/ExportEvidenceCard.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
@@ -728,6 +729,9 @@
 		{#if inv.rate_unchecked && inv.status === 'draft'}
 			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t(inv.exchange_rate ? 'inv.rate_unchecked' : 'inv.rate_missing', { currency: inv.currency })}</p>
 		{/if}
+		{#if inv.supply_dropped && !inv.supply_date && inv.status === 'draft'}
+			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t('einv.supply_dropped', { date: date(inv.supply_dropped) })}</p>
+		{/if}
 		{#if inv.retention_outside_registration}
 			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t('ret.outside_registration')}</p>
 		{/if}
@@ -1027,6 +1031,7 @@
 				{#if inv.imported_cutover && inv.kind === 'invoice' && inv.lines.length === 1 && inv.lines[0]?.tax_category === 'O' && !inv.write_offs?.length && app.company?.profile.vat_registered && canWrite()}
 					<OpeningVat path={base} total={inv.totals.tax_inclusive} currency={inv.currency} onchange={(saved: Invoice) => setInv(saved)} />
 				{/if}
+				{#if inv.imported_cutover}<OpeningDelete {cid} doc={inv} ondeleted={() => goto(`/c/${cid}/invoices`)} />{/if}
 				{#if inv.status === 'issued' && inv.kind === 'invoice' && !inv.deemed && !inv.deposit && !inv.principal_id && (Number(inv.totals.due) > 0 || inv.write_offs?.length)}
 					<BadDebtCard {cid} {inv} onchange={setInv} />
 				{/if}

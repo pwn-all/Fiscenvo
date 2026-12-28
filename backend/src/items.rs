@@ -2698,6 +2698,19 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
     Ok(id)
 }
 
+/// Goods lines without an HS code take the one their item has now.
+pub(crate) async fn take_hs_codes(st: &AppState, ctx: &CompanyCtx, lines: &mut [invoices::Line]) -> AppResult<()> {
+    for l in lines.iter_mut().filter(|l| l.item_type != "S" && l.hs_code.is_none()) {
+        let Some(id) = l.item_id else { continue };
+        match load_item(st, ctx, id).await {
+            Ok(item) => l.hs_code = item.data.hs_code,
+            Err(AppError::Api { code: "not_found", .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// A movement changes the average cost of every later sale of the item, so it may not be dated in or
 /// before a closed period (a filed VAT period or closed books): the cost of sales filed there would move.
 pub(crate) async fn ensure_after_locked(st: &AppState, ctx: &CompanyCtx, date: Date) -> AppResult<()> {

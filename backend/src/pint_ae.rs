@@ -279,10 +279,17 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     check_document(doc, false, true)
 }
 
-/// [`check`] before issuing. Until e-invoicing applies to the company (`live`), a buyer that is no Registrant needs no
-/// TIN: a simplified tax invoice, which does not name it, is lawful (Executive Regulation Art. 59(5)(a)).
+/// [`check`] before issuing. Until e-invoicing applies to the company (`live`), only what the VAT law asks of the document
+/// is needed: Executive Regulation Art. 59(1) names the buyer by its name, address and TRN and the goods by a description,
+/// and asks for no TIN, legal registration, HS code, delivery address or IBAN. A self-billed document needs them always:
+/// our purchase is booked from its e-invoice.
 pub fn check_issue(doc: &InvoiceDoc, live: bool) -> AppResult<()> {
     check_document(doc, false, live)
+}
+
+/// Issued before the go-live with less than an e-invoice needs: it has no XML until that is there.
+pub(crate) fn incomplete(doc: &InvoiceDoc) -> bool {
+    buyer_unnamed(doc) || (doc.before_einvoicing && check(doc).is_err())
 }
 
 fn check_document(doc: &InvoiceDoc, for_xml: bool, live: bool) -> AppResult<()> {
@@ -296,7 +303,8 @@ fn check_document(doc: &InvoiceDoc, for_xml: bool, live: bool) -> AppResult<()> 
     let mut e = Errors::default();
     // A natural person's excluded commercial sale may have no TIN or participant details.
     // Always check VAT. Voluntary transmission checks the complete PINT document.
-    let electronic = !doc.b2c
+    let electronic = live
+        && !doc.b2c
         && (for_xml || vat_document || !matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")));
     let legacy = legacy(doc) && electronic;
     if legacy {
@@ -359,16 +367,14 @@ fn check_document(doc: &InvoiceDoc, for_xml: bool, live: bool) -> AppResult<()> 
         if !seller.vat_registered {
             e.add(field, "requires_vat_registration");
         } else if (a.tax_category == "AE" && !doc.input.lines.iter().any(|l| l.tax_category == "AE"))
-            || (all_untaxed && !doc.b2c)
+            || (all_untaxed && !doc.b2c && live)
         {
             e.add(field, "invalid");
         }
     }
     if electronic {
         let uae_buyer = buyer.address.country == "AE";
-        let unnamed = buyer_unnamed(doc);
-        let named_later = unnamed && !live && buyer.trn.is_none();
-        if unnamed && !named_later {
+        if buyer_unnamed(doc) {
             e.add("customer.tin", "required");
         }
         match buyer_endpoint(doc, buyer) {
@@ -415,7 +421,7 @@ fn check_document(doc: &InvoiceDoc, for_xml: bool, live: bool) -> AppResult<()> 
         if buyer.kind != "individual" && buyer.legal_name.is_none() {
             e.add("customer.legal_name", "required");
         }
-        if flag(doc, FLAG_FREE_ZONE) && beneficiary_id(&doc.input, buyer).is_none() && !named_later {
+        if flag(doc, FLAG_FREE_ZONE) && beneficiary_id(&doc.input, buyer).is_none() {
             e.add("beneficiary.id", "required"); // ibr-007-ae
         }
         // Deliver-to (IBG-13): an e-commerce supply names where the goods go (ibr-142-ae), and so does an export
@@ -1000,7 +1006,7 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
 /// `to_xml` with the files it embeds (IBG-24: `InvoiceDoc::embedded`, the invoice's PDF).
 pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppResult<String> {
     // Issued with less than an e-invoice needs.
-    if matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")) || buyer_unnamed(doc) {
+    if matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")) || incomplete(doc) {
         check_document(doc, true, true)?;
     }
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("not issued"))?;
@@ -2521,8 +2527,8 @@ pub mod tests {
         }
     }
 
-    /// A UAE business without a TIN: refused by an e-invoice, and before the company's go-live only while it is a
-    /// Registrant or the reverse charge needs its TRN (Executive Regulation Art. 59(5)(a)).
+    /// A UAE business without a TIN: refused by an e-invoice, and before the company's go-live only where the reverse
+    /// charge needs its TRN (Executive Regulation Art. 59(1)(l), 59(5)).
     #[test]
     fn a_buyer_without_a_tin_before_and_after_the_go_live() {
         let s = |c: &str| vec![l("x", "S", None, "1", "100", None, c)];
@@ -2540,8 +2546,53 @@ pub mod tests {
             assert!(to_xml("T-1", &doc).is_err(), "never an e-invoice without it");
         }
         let registrant = CustomerData { trn: Some("100765432100003".into()), ..bakery.clone() };
-        assert_eq!(issue(&doc_for(registrant, "00000000", s("S")), false), ["customer.tin=required"]);
+        // Art. 59(1) names a Registrant by its TRN: its TIN is the e-invoice's.
+        let named = doc_for(registrant, "00000000", s("S"));
+        assert!(issue(&named, false).is_empty());
+        assert_eq!(issue(&named, true), ["customer.tin=required"]);
         assert_eq!(issue(&doc_for(bakery, "00000000", s("AE")), false)[..1], ["customer.trn=required"]);
+    }
+
+    /// What only an e-invoice asks for is not asked before the go-live, and keeps the document without XML; what the VAT
+    /// law asks for always is.
+    #[test]
+    fn before_the_go_live_only_the_vat_law_is_asked() {
+        let issue = |doc: &InvoiceDoc, live: bool| match check_issue(doc, live) {
+            Ok(()) => Vec::new(),
+            Err(AppError::Validation(f)) => f.into_iter().map(|(f, c)| format!("{f}={c}")).collect(),
+            Err(e) => panic!("{e:?}"),
+        };
+        let lamp = || vec![l("Lamp", "G", None, "1", "100", None, "S")];
+        // Goods without an HS code: Art. 59(1)(g) asks for "a description of the Goods".
+        let goods = doc_for(buyer().data, "00000000", lamp());
+        assert_eq!(issue(&goods, true), ["lines.0.hs_code=required"]);
+        assert!(issue(&goods, false).is_empty());
+        // Once issued it says it was before the go-live: no XML until it has the code.
+        let mut issued = InvoiceDoc { before_einvoicing: true, uuid: Some(uuid::Uuid::nil()), ..goods.clone() };
+        assert!(incomplete(&issued) && to_xml("T-1", &issued).is_err());
+        issued.input.lines[0].hs_code = Some("940511".into());
+        assert!(!incomplete(&issued) && to_xml("T-1", &issued).is_ok());
+        // A document issued before that was recorded keeps its XML.
+        assert!(!incomplete(&goods));
+        // The company's TIN, the buyer's licence, the delivery address of an online sale and the IBAN are the e-invoice's.
+        let licence = CustomerData { legal_id: None, legal_id_type: None, ..buyer().data };
+        let mut shop = doc_for(licence, "00000010", vec![l("x", "S", None, "1", "100", None, "S")]);
+        shop.input.payment_means = "30".into();
+        let us = shop.seller.as_mut().unwrap();
+        (us.tin, us.bank) = (None, None);
+        assert_eq!(
+            issue(&shop, true),
+            [
+                "company.tin=required",
+                "customer.legal_id=required",
+                "delivery.address.street=required",
+                "payment_means=requires_iban"
+            ]
+        );
+        assert!(issue(&shop, false).is_empty());
+        // The seller's TRN is the VAT law's (Art. 59(1)(b)).
+        shop.seller.as_mut().unwrap().trn = None;
+        assert_eq!(issue(&shop, false), ["company.trn=required"]);
     }
 
     fn doc_for(buyer: CustomerData, flags: &str, lines: Vec<Line>) -> InvoiceDoc {

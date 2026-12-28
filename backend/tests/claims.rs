@@ -768,3 +768,114 @@ async fn undone_reimbursement_retires_an_earlier_voucher() {
     let kept = ceo.ok("GET", &path, None).await;
     assert_eq!((kept["paid_at"].as_str(), kept["voucher"].as_str()), (Some("2026-11-05"), Some("PV-00002")));
 }
+
+/// A hotel receipt typed 5,250 instead of 525 and approved: taken back, corrected and approved again, the books and the
+/// input tax are those of a claim right at once (500 of cost, 25 of VAT, 525 owed). Refused once a bank payment
+/// reimbursed it or its pay run is approved.
+#[tokio::test]
+async fn an_approval_given_by_mistake_is_taken_back() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@back.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let base = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", id(&base["company"]));
+    let today = fiscenvo::invoices::today().to_string();
+    let png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nnot really a picture")
+    );
+    let hotel = |amount: &str, vat: &str| {
+        json!({ "date": today, "supplier_name": "Hotel", "supplier_trn": "100111222333003", "amount": amount,
+                "vat_amount": vat, "vat_document": "full", "category": "travel", "document_number": "H-1" })
+    };
+    let c = ceo.ok("POST", &format!("{base}/claims"), Some(json!({}))).await;
+    let claim = format!("{base}/claims/{}", id(&c));
+    let mut wrong = hotel("5250", "250");
+    wrong["file"] = json!(png);
+    let c = ceo.ok("POST", &format!("{claim}/receipts"), Some(wrong)).await;
+    let receipt = format!("{claim}/receipts/{}", id(&c["receipts"][0]));
+    let approve = async |b: &mut Browser| {
+        let c = b.ok("POST", &format!("{claim}/submit"), None).await;
+        b.ok("POST", &format!("{claim}/approve"), Some(json!({ "updated_at": c["updated_at"] }))).await
+    };
+    let books = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
+        let of = |code: &str| -> Decimal {
+            let rows = tb["rows"].as_array().unwrap().iter().filter(|r| r["code"] == code);
+            rows.map(|r| num(&r["debit"]) - num(&r["credit"])).sum()
+        };
+        [of("1300"), of("2210")]
+    };
+    let c = approve(&mut ceo).await;
+    assert_eq!(books(&mut ceo).await, [Decimal::from(250), Decimal::from(-5250)]);
+    let expense = c["receipts"][0]["expense_id"].as_str().unwrap().to_string();
+    let back = |c: &Value, why: &str| json!({ "updated_at": c["updated_at"], "comment": why });
+    let reopen = format!("{claim}/reopen");
+    let (status, err) = ceo.call("POST", &reopen, Some(back(&c, " "))).await;
+    assert_eq!((status, err["fields"]["comment"].is_string()), (StatusCode::UNPROCESSABLE_ENTITY, true), "{err}");
+    // In an approved pay run it stays, and the run is named; a draft lets it go.
+    let employer = json!({ "employer_id": "1234567", "routing_code": "803320101" });
+    ceo.ok("PUT", &format!("{base}/payroll/settings"), Some(employer)).await;
+    let staff = json!({ "name": "Omar Saleh", "person_id": "12345678", "nationality": "EG", "joining_date": "2025-01-01",
+        "routing_code": "803320101", "iban": "AE070331234567890123456", "basic": "6000", "housing": "0", "transport": "0",
+        "other_allowances": "0" });
+    let staff = ceo.ok("POST", &format!("{base}/employees"), Some(staff)).await;
+    let pay = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": &today[..7] }))).await;
+    let pay = format!("{base}/payroll/runs/{}", id(&pay));
+    let link = json!({ "run_id": pay.rsplit('/').next(), "employee_id": staff["id"] });
+    ceo.ok("PUT", &format!("{claim}/payroll"), Some(link)).await;
+    ceo.approve_payroll(&pay).await;
+    let c = ceo.ok("GET", &claim, None).await;
+    let (status, err) = ceo.call("POST", &reopen, Some(back(&c, "525, not 5,250"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_in_run")));
+    assert!(err["message"].as_str().unwrap().ends_with(&today[..7]), "{err}");
+    ceo.ok("POST", &format!("{pay}/reopen"), Some(json!({ "reason": "A wrong claim in it" }))).await;
+    let c = ceo.ok("GET", &claim, None).await;
+    let c = ceo.ok("POST", &reopen, Some(back(&c, "525, not 5,250"))).await;
+    assert_eq!(
+        (c["status"].as_str(), c["decision"]["comment"].as_str(), c["total_aed"].as_str()),
+        (Some("rejected"), Some("525, not 5,250"), Some("5250.00"))
+    );
+    assert!(c["receipts"][0]["expense_id"].is_null() && c["payroll_run_id"].is_null(), "{c}");
+    assert_eq!(books(&mut ceo).await, [Decimal::ZERO, Decimal::ZERO]);
+    // The photo is the receipt's again; the purchase cannot come back from the trash beside the corrected one.
+    assert_eq!(ceo.call("GET", &format!("{receipt}/file"), None).await.0, StatusCode::OK);
+    let (status, err) = ceo.call("POST", &format!("{base}/trash/expense/{expense}/restore"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_expense")));
+    let (status, err) = ceo.call("POST", &reopen, Some(back(&c, "again"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_not_approved")));
+
+    ceo.ok("PUT", &receipt, Some(hotel("525", "25"))).await;
+    let c = approve(&mut ceo).await;
+    assert_eq!(
+        (c["total_aed"].as_str(), books(&mut ceo).await),
+        (Some("525.00"), [Decimal::from(25), Decimal::from(-525)])
+    );
+
+    // Reimbursed by a bank line: that match is undone first.
+    let account = json!({ "name": "Current", "opening_balance": "50000" });
+    let account = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(account)).await;
+    let d: Vec<&str> = today.split('-').collect();
+    let csv = format!("Date;Description;Reference;Debit;Credit\n{}/{}/{};TRANSFER;T1;525.00;\n", d[2], d[1], d[0]);
+    let import = format!("{base}/bank/accounts/{}/import", id(&account));
+    ceo.ok("POST", &import, Some(json!({ "content": csv }))).await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={}", id(&account)), None).await;
+    let link = json!({ "links": [{ "kind": "claim", "id": id(&c) }] });
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/match", id(&lines["items"][0])), Some(link)).await;
+    let c = ceo.ok("GET", &claim, None).await;
+    let (status, err) = ceo.call("POST", &reopen, Some(back(&c, "paid already"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("claim_paid_by_bank")));
+    assert!(err["message"].as_str().unwrap().ends_with(&today), "{err}");
+}

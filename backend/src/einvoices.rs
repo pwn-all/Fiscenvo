@@ -992,16 +992,31 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     } {
         input.einvoice_excluded = None;
     }
-    (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
+    let today = invoices::today();
+    (input.issue_date, input.due_date, input.supply_date) = (today.to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
     let old = &orig.doc.input;
     let rated_on = old.supply_date.as_deref().unwrap_or(&old.issue_date);
+    // It bills the same supply, so it states its day (Executive Regulation Art. 59(1)(f)), unless its return is approved or
+    // nothing can be booked there any more: the draft then says which day it left off.
+    let supplied = crate::validate::parse_date(rated_on).filter(|d| *d < today);
+    let closed = crate::filings::is_locked(&st.db, ctx.id, supplied).await?
+        || crate::filings::in_vat_return(&st.db, ctx.id, supplied.as_slice()).await?;
+    let dropped = supplied.filter(|_| closed).map(|d| d.to_string());
+    input.supply_date = supplied.filter(|_| !closed).map(|d| d.to_string());
+    // Its goods came back with today's credit note: where the day they first left is closed, they leave again today.
+    let left = crate::validate::parse_date(invoices::stock_day(&orig));
+    let shut = crate::filings::locked_until(&st.db, ctx.id).await?;
+    if input.lines.iter().any(|l| l.item_id.is_some()) && left.is_some_and(|day| shut.is_some_and(|until| day <= until))
+    {
+        input.stock_release_date = Some(today.to_string());
+    }
     let (_, unchecked) = invoices::generated_rate(st, ctx, &mut input, Some(rated_on)).await?;
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
     let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false, None).await?;
-    (copy.doc.replaces, copy.doc.rate_unchecked) = (Some(id), unchecked);
+    (copy.doc.replaces, copy.doc.rate_unchecked, copy.doc.supply_dropped) = (Some(id), unchecked, dropped);
     let mut tx = ctx.begin(&st.db).await?;
     invoices::save_in(&mut tx, ctx, &mut [&mut copy]).await?;
     crate::projects::copy_links(&mut tx, ctx, id, copy.id).await?;

@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::{Json, Router, routing::post};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -285,7 +286,9 @@ pub(crate) async fn cutover_conflict(
         "SELECT fixed FROM ( \
             SELECT source_id AS fixed FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
             UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM invoices WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+              AND deleted_at IS NULL \
             UNION ALL SELECT to_char(imported_cutover, 'YYYY-MM-DD') FROM expenses WHERE company_id = $1 AND imported_cutover IS NOT NULL \
+              AND deleted_at IS NULL \
          ) openings WHERE $3 OR fixed <> $2 LIMIT 1",
     )
     .bind(ctx.id)
@@ -312,6 +315,11 @@ pub(crate) async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> A
     if let Some(reason) = cutover_conflict(&st.db, ctx, cutover, false).await? {
         return Err(AppError::conflict("cutover_fixed", reason));
     }
+    ensure_nothing_before(st, ctx, cutover).await
+}
+
+/// No closed books, filed VAT return or document of the company's own on or before `cutover`.
+async fn ensure_nothing_before(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()> {
     if filings::books_closed_until(&st.db, ctx.id).await?.is_some_and(|c| c >= cutover) {
         return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));
     }
@@ -749,8 +757,249 @@ async fn expense_vat(
     expenses::one(&st, &ctx, id).await.map(Json)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CorrectIn {
+    /// Goes into the audit log.
+    reason: String,
+    /// The version of the document a person confirmed.
+    updated_at: Option<String>,
+    /// The right cut-over (`change_cutover`).
+    cutover: String,
+}
+
+fn reason(ctx: &CompanyCtx, req: &CorrectIn) -> AppResult<String> {
+    guard(ctx)?;
+    let reason = req.reason.trim().to_string();
+    let mut e = Errors::default();
+    e.text("reason", &reason, 3, 500);
+    e.finish()?;
+    Ok(reason)
+}
+
+/// Deletes a document brought over wrongly that nothing was paid, credited, matched or declared on, so that an import can
+/// bring the right one. It posted nothing: the books and the returns stay. An invoice gives up its number; the sealed row
+/// is kept, as a deleted purchase's is.
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CorrectIn>,
+) -> AppResult<StatusCode> {
+    let reason = reason(&ctx, &req)?;
+    let shown = v::version(&req.updated_at)?;
+    let used = || {
+        AppError::conflict(
+            "opening_in_use",
+            "A payment, a credit note, a bank match, a write-off or a VAT return counts on this document: undo that first",
+        )
+    };
+    let not_opening =
+        || AppError::conflict("not_opening", "This document was not brought over with the opening balances");
+    // Exclusive, as an import: a payment or a credit note waits and finds the document gone.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let sale = match invoices::load_in(&mut tx, &ctx, id).await {
+        Err(AppError::Api { code: "not_found", .. }) => None,
+        s => Some(s?),
+    };
+    let bill = if sale.is_none() { Some(expenses::load_locked(&mut tx, &ctx, id, false).await?) } else { None };
+    let imported = sale.as_ref().map_or_else(|| bill.as_ref().and_then(|b| b.imported), |s| s.imported);
+    let cutover = imported.ok_or_else(not_opening)?;
+    let version = sale.as_ref().map(|s| s.updated_at).or(bill.as_ref().map(|b| b.updated_at));
+    if shown.is_some_and(|shown| Some(shown) != version) {
+        return Err(crate::agent::changed());
+    }
+    if let Some(s) = &sale {
+        let d = &s.doc;
+        let settled = d.payments.iter().any(|p| after_day(&p.date, cutover));
+        let asked = d.online_payment.as_ref().is_some_and(|p| p.active) || !d.online_refunds.is_empty();
+        let collected: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dd_collections WHERE invoice_id = $1 AND status NOT IN ('rejected', 'cancelled'))",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let noted = invoices::load_kinds(&mut *tx, &ctx, false).await?.iter().any(|n| {
+            invoices::credits::references(n).contains(&id)
+                || n.doc.input.debit_note.as_ref().and_then(|r| r.original_invoice_id) == Some(id)
+        });
+        if settled || asked || collected || noted || !d.write_offs.is_empty() {
+            return Err(used());
+        }
+    }
+    if let Some(b) = &bill {
+        let d = &b.data;
+        let given_back = expenses::vat_change_dates(d, cutover);
+        if !d.paid().is_empty()
+            || d.has_application()
+            || d.bad_debt_notice.is_some()
+            || crate::bank::linked_expenses(&st, &ctx).await?.contains(&id)
+            || filings::in_vat_return(&st.db, ctx.id, &given_back).await?
+        {
+            return Err(used());
+        }
+        expenses::lock_unbatched(&mut tx, &ctx, &[id]).await?;
+        filings::ensure_unlocked_all(&st.db, ctx.id, given_back).await?;
+    }
+    // Where an import could no longer bring the right one, this one stays.
+    ensure_nothing_before(&st, &ctx, cutover).await?;
+    if let Some(b) = &bill {
+        expenses::trash_in(&st, &mut tx, &ctx, b).await?;
+    } else {
+        sqlx::query(
+            "UPDATE invoices SET number = NULL, deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE shares SET revoked_at = now() WHERE company_id = $1 AND doc_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // A move run again brings it too.
+    sqlx::query("DELETE FROM migration_records WHERE company_id = $1 AND target = $2")
+        .bind(ctx.id)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let kind = sale.as_ref().map_or("expense", |s| s.kind.as_str());
+    ctx.audit_tx(&mut tx, "opening_items.deleted", json!({ "id": id, "kind": kind, "reason": reason })).await?;
+    tx.commit().await?;
+    if let Some(customer) = sale.and_then(|s| s.doc.input.customer_id) {
+        crate::portal::touch(&st, &ctx, Some(customer)).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Corrects a cut-over typed wrong while no return is approved or filed and no books are closed on or after it: the
+/// documents brought over, what was settled on them before, and the opening journals (a reversal on the wrong day, a copy
+/// on the right one) move to the right day with their amounts.
+async fn change_cutover(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<CorrectIn>,
+) -> AppResult<Json<Value>> {
+    let reason = reason(&ctx, &req)?;
+    let to = v::parse_date(&req.cutover).ok_or_else(|| AppError::field("cutover", "invalid_date"))?;
+    if to > invoices::today() {
+        return Err(AppError::field("cutover", "in_future"));
+    }
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let from: Option<Date> = sqlx::query_scalar(
+        "SELECT min(day) FROM ( \
+           SELECT to_date(source_id, 'YYYY-MM-DD') AS day FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
+           UNION ALL SELECT imported_cutover FROM invoices WHERE company_id = $1 AND deleted_at IS NULL \
+           UNION ALL SELECT imported_cutover FROM expenses WHERE company_id = $1 AND deleted_at IS NULL) days",
+    )
+    .bind(ctx.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let from = from.ok_or_else(|| {
+        AppError::conflict("not_opening", "Nothing was brought over at a cut-over yet: import with the right date")
+    })?;
+    if from == to {
+        return Err(AppError::field("cutover", "invalid"));
+    }
+    let first = from.min(to);
+    let counted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind IN ('vat', 'ct') AND period_end >= $2 \
+             AND status IN ('approved', 'submitted', 'filed')) \
+         OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_end >= $2)",
+    )
+    .bind(ctx.id)
+    .bind(first)
+    .fetch_one(&mut *tx)
+    .await?;
+    if counted {
+        return Err(AppError::conflict(
+            "cutover_declared",
+            "A return approved or filed since counts on this cut-over: it stays",
+        ));
+    }
+    if filings::books_closed_until(&mut *tx, ctx.id).await?.is_some_and(|c| c >= first) {
+        return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));
+    }
+    for day in [from, to] {
+        filings::ensure_ct_open(&st, &ctx, day).await?;
+    }
+    ensure_nothing_before(&st, &ctx, to).await?;
+
+    let mut sales = invoices::load_all(&st, &ctx).await?;
+    sales.retain(|s| s.imported.is_some());
+    let bills: Vec<StoredExpense> =
+        expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
+    // On or before the new day: each document; after it: all that happened to it here.
+    let after = |day: &str| after_day(day, to);
+    let mut wrong: Vec<&str> = Vec::new();
+    for s in &sales {
+        let later = s.doc.payments.iter().filter(|p| after_day(&p.date, from)).any(|p| !after(&p.date));
+        if after(&s.doc.input.issue_date) || later || s.doc.write_offs.iter().any(|w| !after(&w.date)) {
+            wrong.push(s.number.as_deref().unwrap_or_default());
+        }
+    }
+    for b in &bills {
+        if after(&b.data.date) || b.data.paid().iter().any(|p| !after(&p.date)) {
+            wrong.push(b.data.document_number.as_deref().unwrap_or(&b.data.supplier_name));
+        }
+    }
+    if !wrong.is_empty() {
+        wrong.truncate(20);
+        return Err(AppError::conflict(
+            "cutover_documents",
+            format!("Dated after the new cut-over, or paid on or before it: {}", wrong.join(", ")),
+        ));
+    }
+    let documents = sales.len() + bills.len();
+    for s in &mut sales {
+        let settled = s.doc.payments.iter_mut().filter(|p| !after_day(&p.date, from));
+        let mut moved = settled.map(|p| p.date = to.to_string()).count() > 0;
+        if s.doc.input.notes.as_deref() == Some(&format!("Open at the cut-over {from}")) {
+            s.doc.input.notes = Some(format!("Open at the cut-over {to}"));
+            moved = true;
+        }
+        if moved {
+            invoices::save_in(&mut tx, &ctx, &mut [s]).await?;
+        }
+    }
+    for sql in [
+        "UPDATE invoices SET imported_cutover = $2, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE company_id = $1 AND imported_cutover IS NOT NULL",
+        "UPDATE expenses SET imported_cutover = $2, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE company_id = $1 AND imported_cutover IS NOT NULL",
+        "UPDATE migration_records SET source_id = to_char($2::date, 'YYYY-MM-DD') WHERE company_id = $1 AND kind = 'opening'",
+    ] {
+        sqlx::query(sql).bind(ctx.id).bind(to).execute(&mut *tx).await?;
+    }
+    let journals = ledger::move_openings(&st, &mut tx, &ctx, from, to).await?;
+    ctx.audit_tx(
+        &mut tx,
+        "opening_items.cutover_changed",
+        json!({ "from": from.to_string(), "to": to.to_string(), "documents": documents, "journals": journals,
+                "reason": reason }),
+    )
+    .await?;
+    tx.commit().await?;
+    for c in sales.iter().filter_map(|s| s.doc.input.customer_id).collect::<HashSet<_>>() {
+        crate::portal::touch(&st, &ctx, Some(c)).await;
+    }
+    Ok(Json(json!({ "cutover": to.to_string(), "documents": documents, "journals": journals })))
+}
+
+/// Whether `day`, as a document states it, is after `cutover`.
+fn after_day(day: &str, cutover: Date) -> bool {
+    v::parse_date(day).is_none_or(|d| d > cutover)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/companies/{cid}/opening-items/{id}/delete", post(remove))
+        .route("/api/companies/{cid}/opening-items/cutover", post(change_cutover))
         .route("/api/companies/{cid}/invoices/{id}/opening-vat", post(invoice_vat))
         .route("/api/companies/{cid}/expenses/{id}/opening-vat", post(expense_vat))
         .route("/api/companies/{cid}/opening-items/preview", post(preview))
