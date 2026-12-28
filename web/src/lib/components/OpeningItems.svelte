@@ -2,7 +2,8 @@
 	// Opening balances by customer and supplier (docs/MIGRATION.md "Open items from a spreadsheet"): the invoices and
 	// bills still open at the cut-over, from a CSV or XLSX of the old app, step by step. They post nothing (the opening
 	// journal holds them) and stay out of VAT; statements, ageing, reminders and later payments use them.
-	import { post } from '#lib/api.ts';
+	import { ApiError, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -37,6 +38,8 @@
 	let error = $state('');
 	let rowErrors = $state<[string, string][]>([]);
 	let busy = $state(false);
+	/** The company's cut-over is another day than the one entered. */
+	let otherCutover = $state(false);
 
 	const fields = $derived(Object.keys(SYNONYMS.opening).filter((f) => kind === 'bills' || f !== 'vat_taken_back'));
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
@@ -77,11 +80,31 @@
 		}
 	}
 
+	/** A cut-over entered wrong the first time: the documents and the opening journal move to the day entered now. */
+	async function changeCutover() {
+		const to = cutover;
+		const reason = await ask({ title: t('ob.change_cutover', { date: date(to) }), body: t('ob.change_cutover_body'), confirm: t('ob.change_cutover', { date: date(to) }), danger: true, reason: t('ob.reason') });
+		if (typeof reason !== 'string') return;
+		busy = true;
+		try {
+			await post(`/api/companies/${cid}/opening-items/cutover`, { cutover: to, reason });
+			error = '';
+			otherCutover = false;
+			toast(t('ob.cutover_changed', { date: date(to) }));
+		} catch (err) {
+			error = errorText(err);
+			if (fieldErrors(err).cutover) error = tc('ob.err', fieldErrors(err).cutover!);
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function send(path: 'preview' | 'import') {
 		if (busy || (path === 'import' && !report)) return;
 		const sent = request;
 		if (path === 'preview') checked = null;
 		error = '';
+		otherCutover = false;
 		rowErrors = rows.flatMap((row, i): [string, string][] =>
 			row.credit === null
 				? [[t('ob.row_field', { line: file?.rows[i]?.line ?? i + 2, field: t('ob.field.credit') }), 'invalid']]
@@ -105,6 +128,7 @@
 		} catch (err) {
 			if (sent !== request) return;
 			error = errorText(err);
+			otherCutover = err instanceof ApiError && err.error === 'cutover_fixed';
 			// Row problems point at the line of the file: rows.3.date → line 5 (the header is line 1).
 			rowErrors = Object.entries(fieldErrors(err)).map(([k, v]) => {
 				const m = k.match(/^rows\.(\d+)\.(.+)$/);
@@ -130,6 +154,7 @@
 	</div>
 	<Stepper {steps} current={step} onpick={(n) => (step = n)} />
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+	{#if otherCutover}<div class="row"><button class="btn sm" type="button" onclick={changeCutover} disabled={busy}>{t('ob.change_cutover', { date: date(cutover) })}</button></div>{/if}
 	{#if rowErrors.length}
 		<ul class="small errs">
 			{#each rowErrors.slice(0, 20) as [where, code]}<li>{where}: {tc('ob.err', code)}</li>{/each}

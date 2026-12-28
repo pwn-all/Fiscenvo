@@ -814,6 +814,8 @@ async fn buyers_not_on_peppol_and_abroad() {
     german["foreign_tax_id"] = Value::Null;
     ceo.ok("PUT", &format!("{base}/customers/{berlin}"), Some(german)).await;
     let sale = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000000", work("500"))).await;
+    let live = json!({ "voluntary_from": "2027-01-01" });
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(live)).await;
     assert_eq!(refused(&mut ceo, &base, &sale).await["customer.foreign_tax_id"], "required");
     // An export to it goes to 9900000099, delivered at its address abroad (ibr-152-ae).
     let export = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000001", goods("900", "Z"))).await;
@@ -828,6 +830,8 @@ async fn buyers_not_on_peppol_and_abroad() {
 #[tokio::test]
 async fn deliver_to_and_free_zone_beneficiaries() {
     let Some((_app, mut ceo, base)) = company("deliver").await else { return };
+    // Asked for from the company's go-live on.
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
     // E-commerce (flag 7) needs where the goods go (ibr-142-ae): refused before a number is taken.
     let shop = draft(&mut ceo, &base, invoice(&oasis, "2027-01-20", "00000010", goods("100", "S"))).await;

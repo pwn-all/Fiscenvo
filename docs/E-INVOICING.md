@@ -128,9 +128,8 @@ profile never changes a filed return (it keeps its approved figures and checks).
 follow (go-live known, which books without any income in that year are not: enter the Revenue then; ASP
 appointed, TIN on file, EmaraTax onboarding, participant identifier, a live provider connected here, received
 e-invoices fetched) and the data e-invoices still need: the company's TIN,
-TRN and licence; business customers in the UAE without a TIN (until the go-live a warning only, [Sales to
-consumers](#sales-to-consumers-b2c)), licence or registration number, or emirate;
-goods without an HS code; units outside UN/ECE Recommendation 20.
+TRN and licence; business customers in the UAE without a TIN, licence or registration number, or emirate;
+goods without an HS code (all of it a warning only [until the go-live](#before-the-go-live)); units outside UN/ECE Recommendation 20.
 
 ## The 5-corner model and where this app sits
 
@@ -170,7 +169,7 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Retention (contracting) | `retention` on an invoice or a sales order (docs/SALES-ORDERS.md) | withheld with VAT: a note in the payment terms (IBT-020); with VAT on release: a negative line, and its release a tax invoice of its own, see below |
 | Deliver to (triangular sales, e-commerce, exports) | a delivery address, recipient and date on the document, or one of the customer's (see below) | `Delivery` (IBG-13): `ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty` |
 | Payment means | the UAE list: 1, 10, 20, 21, 30, 49, 54, 55, 68 | `PaymentMeans` (UNCL 4461); a credit transfer names the payee's IBAN (ibr-192-ae) |
-| Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods (checked on issue; not on a consumer's simplified invoice) |
+| Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods from the go-live (checked on issue; [before it](#before-the-go-live) and on a consumer's simplified invoice it is not) |
 | Line discounts | `discount_percent` | line `AllowanceCharge` reason 95 |
 | Seller not VAT registered | `vat_registered=false` | TIN as `PartyTaxScheme` (IBT-032), `480` documents |
 | Sale to a consumer (B2C) | customer kind `individual` without TRN, TIN or Peppol endpoint | not an e-invoice: a simplified tax invoice, see below |
@@ -233,7 +232,7 @@ abroad), a recipient (IBT-070) and its TRN or TIN ("Delivery to Party ID", the r
 MoF guidelines §12.2(12)), and the delivery date (IBT-072). The editor offers the buyer's address and the
 customer's saved **delivery addresses** (customer form). PINT AE needs one for an e-commerce supply (flag 7,
 ibr-142-ae) and for an export to a buyer whose address is in the UAE (flag 8, ibr-152-ae; to a buyer abroad its
-own address stands for it): without it, issuing is refused before a number is taken
+own address stands for it): without it, issuing is refused from the go-live on, before a number is taken
 (`delivery.address.street: required`). An invoice drafted from a delivery note carries the delivery date, one
 from a sales order the order's deliver-to; a credit note keeps its invoice's. The PDF prints it under *Bill to*.
 
@@ -310,16 +309,26 @@ Finance's consolidated text of the Executive Regulation on 11 December 2026.
 A customer is a **consumer** when its kind is `individual` and it has no TRN, TIN or Peppol endpoint
 (the customer form says so). The reporting address 9900000098 as its endpoint marks an individual without a TIN as a
 business buyer not on e-invoicing yet: it stays on the contact and its invoices are reported e-invoices. An individual with a TRN (a sole trader registered for VAT) is a business
-buyer and gets an e-invoice. A business or government buyer without a TIN:
+buyer and gets an e-invoice.
 
-| The buyer | Before the company's go-live | From the go-live |
+### Before the go-live
+
+What only the e-invoice asks for is needed from the company's own go-live on ([Your phase and
+go-live](#your-phase-and-go-live)), compared with the date of supply:
+
+| What | Before the go-live | From the go-live |
 | --- | --- | --- |
-| is not registered for VAT (no TRN) | issued: Art. 59(5)(a) allows a simplified tax invoice, which does not name it. The readiness list shows the missing TIN | refused (`422 customer.tin: required`) |
-| is registered for VAT (has a TRN) | refused | refused |
+| HS code of goods; service code under PINT AE 1.0.4 | issued without; the readiness list names the items | refused (`422 lines.N.hs_code: required`) |
+| The buyer's TIN (a tax number abroad for a buyer there), legal registration and its type, legal name | issued without; the readiness list names the customers | refused (`customer.tin`, `customer.foreign_tax_id`, `customer.legal_id`…) |
+| The company's TIN; the IBAN of a credit transfer; the deliver-to address of an online sale or an export; a free-zone beneficiary | issued without | refused |
+| The company's TRN and the buyer's under the reverse charge; VAT registration for a taxed line; the purchase price of a margin sale; the principal's TRN | refused | refused |
 
-The go-live is the company's own ([Your phase and go-live](#your-phase-and-go-live)), compared with the date of supply.
-The e-invoice itself always needs the TIN: the XML of an invoice issued without one answers `422 customer.tin: required`,
-it is not sent, and emails and share links carry the PDF only. The reverse charge always needs the buyer's TRN.
+The VAT law asks a tax invoice for the supplier's and a registered buyer's name, address and TRN and "a description of the
+Goods or Services supplied" (Executive Regulation Art. 59(1)), and a simplified one for a description only (Art. 59(2)).
+An invoice issued this way is marked (`before_einvoicing`). Its XML and its sending ask for everything (`422` names it),
+and until it is there emails and share links carry the PDF only. A credit note of an e-invoice already handed over is an
+e-invoice on any date. From the go-live on, a goods line without an HS code takes its item's when it is issued. A
+self-billed document needs everything on any date: the purchase is booked from its e-invoice.
 
 Invoices and credit notes to a consumer (not deemed supplies):
 
@@ -1286,12 +1295,21 @@ An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(
 errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit note for the whole invoice, issued at
 once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to
 stock with the credit note and leave again with the new invoice), which settles what is still owed on it; and a
-draft copy dated today, without the old date of supply (the credit note and the new invoice fall in the same
-period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once: it is
+draft copy dated today, to correct and issue. The copy keeps the invoice's date of supply (Executive Regulation Art.
+59(1)(f)) and its rate while that day lies in the VAT return of today: its VAT and revenue then count on that day, those of
+the credit note on the day it is issued. When the day belongs to an earlier VAT return, or a return with it is approved or the
+books are closed over it, the copy states no date of
+supply and says which one it left off (`supply_dropped`); goods whose release day is closed leave stock again today. The
+copy is not counted as issued late for a supply the first invoice declared: its deadline runs from its own date. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once: it is
 marked before its credit note is issued, so when the mark cannot be saved (the invoice kept changing meanwhile,
 `409 invoice_changed`) nothing is issued and a retry never credits it twice. Where
 the member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)) it is refused (`409
 approval_required`): the credit note is then made and issued for approval on its own.
+
+**A payment of the invoice it replaces** fits the new one on the day the money came, also before the new invoice's date:
+undo the bank match (or delete the payment) on the old invoice and match or enter it on the new one. The old invoice
+declared the VAT on it, so this is no advance. That holds from the old invoice's date of supply on and up to its total; more
+than that before the new invoice's date is an advance (`422 date: advance_required`).
 
 ## Excluded transactions and VAT groups
 

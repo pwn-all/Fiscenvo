@@ -854,7 +854,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         // Check the actual receipt before capture or a move to the next open day.
         // Leave this link for reconciliation without losing the other links' payments.
         if let Some(day) = crate::validate::parse_date(&date)
-            && let Err(error) = invoices::check_receipt_date(s, day)
+            && let Err(error) = invoices::check_receipt_date(st, ctx, s, day, amount).await
         {
             let why = if s.imported.is_some_and(|cut| day <= cut) {
                 "This receipt is on or before the import cut-over. Check the opening balance."

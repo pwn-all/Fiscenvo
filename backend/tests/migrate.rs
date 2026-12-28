@@ -1494,3 +1494,98 @@ async fn a_tally_bill_falls_due_by_its_terms() {
     let days: Vec<_> = changes.iter().map(|c| c["date"].as_str().unwrap()).collect();
     assert_eq!(days, ["2026-08-01", "2026-08-10"], "{changes:?}");
 }
+
+/// Two bills brought over with each other's amounts, and an invoice of the wrong customer: deleted with a reason and
+/// imported right. Nothing was posted, so the ledger stays, and the check matches again. Once something counts on a
+/// document it stays. A cut-over typed ten days late moves with its documents and its journal while no books are closed.
+#[tokio::test]
+async fn what_was_brought_over_wrongly_is_deleted_and_imported_right() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("undo-{run}@migrate.ae"), PW).await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon Undo LLC").await);
+    let day = |n: i64| (fiscenvo::invoices::today() + time::Duration::days(n)).to_string();
+    let (cut, right_cut) = (day(-100), day(-110));
+    // Receivables 1,050 and payables 10,500.
+    let lines = json!([{ "account": "1100", "debit": "1050" }, { "account": "3000", "debit": "9450" },
+                       { "account": "2000", "credit": "10500" }]);
+    let journal = json!({ "date": cut, "memo": "Opening balances", "lines": lines });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let row = |number: &str, contact: &str, open: &str| json!({ "number": number, "date": day(-120), "due_date": day(-90), "contact": contact, "open": open });
+    let items = format!("{base}/opening-items");
+    let body = |cutover: &str, kind: &str, rows: Value| json!({ "cutover": cutover, "kind": kind, "vat": "included", "rows": rows });
+    let import = async |ceo: &mut Browser, kind: &str, rows: Value| {
+        let r = ceo.ok("POST", &format!("{items}/import"), Some(body(&cut, kind, rows))).await;
+        assert_eq!(r["checks"]["matches"], true, "{r}");
+        r["new"].as_u64().unwrap()
+    };
+    let bill = async |ceo: &mut Browser, supplier: &str| {
+        let all = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+        all.as_array().unwrap().iter().find(|e| e["supplier_name"] == supplier).cloned().unwrap()
+    };
+    let delete = |doc: &Value| format!("{items}/{}/delete", doc["id"].as_str().unwrap());
+    let because = json!({ "reason": "The rows were swapped" });
+    let books = async |ceo: &mut Browser, as_of: &str| {
+        let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
+        (tb_row(&tb, "1100"), tb_row(&tb, "2000"))
+    };
+    let opening = ((d("1050"), Decimal::ZERO), (Decimal::ZERO, d("10500")));
+
+    let swapped = json!([row("L-1", "Lamps", "8400"), row("C-1", "Chairs", "2100")]);
+    assert_eq!(import(&mut ceo, "bills", swapped).await, 2);
+    let lamps = bill(&mut ceo, "Lamps").await;
+    let (status, err) = ceo.call("POST", &delete(&lamps), Some(json!({}))).await;
+    assert_eq!((status, err["fields"]["reason"].is_string()), (StatusCode::UNPROCESSABLE_ENTITY, true), "{err}");
+    ceo.ok("POST", &delete(&lamps), Some(because.clone())).await;
+    let chairs = bill(&mut ceo, "Chairs").await;
+    ceo.ok("POST", &delete(&chairs), Some(because.clone())).await;
+    assert_eq!(books(&mut ceo, &cut).await, opening, "nothing was posted");
+    let restore = format!("{base}/trash/expense/{}/restore", lamps["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &restore, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("opening_deleted")));
+    let right = json!([row("L-1", "Lamps", "2100"), row("C-1", "Chairs", "8400")]);
+    assert_eq!(import(&mut ceo, "bills", right).await, 2);
+    // What is owed can be paid now; then the bill stays.
+    let chairs = bill(&mut ceo, "Chairs").await;
+    let pay = json!({ "date": day(-5), "amount": "8400", "method": "bank_transfer" });
+    ceo.ok("POST", &format!("{base}/expenses/{}/payments", chairs["id"].as_str().unwrap()), Some(pay)).await;
+    let (status, err) = ceo.call("POST", &delete(&chairs), Some(because.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("opening_in_use")));
+
+    // The invoice gives its number back.
+    assert_eq!(import(&mut ceo, "invoices", json!([row("INV-7", "Oasis", "1050")])).await, 1);
+    let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    ceo.ok("POST", &delete(&list[0]), Some(because.clone())).await;
+    assert_eq!(import(&mut ceo, "invoices", json!([row("INV-7", "Desert Rose", "1050")])).await, 1);
+    let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    assert_eq!((list.as_array().unwrap().len(), list[0]["number"].as_str()), (1, Some("INV-7")));
+    let invoice = list[0]["id"].as_str().unwrap().to_string();
+
+    // The old books ended ten days earlier.
+    let change = |to: &str| json!({ "cutover": to, "reason": "Typed the wrong day" });
+    let (status, err) = ceo.call("POST", &format!("{items}/cutover"), Some(change(&day(-121)))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_documents")), "{err}");
+    let moved = ceo.ok("POST", &format!("{items}/cutover"), Some(change(&right_cut))).await;
+    assert_eq!((moved["documents"].as_u64(), moved["journals"].as_u64()), (Some(3), Some(1)), "{moved}");
+    assert_eq!(books(&mut ceo, &right_cut).await, opening);
+    assert_eq!(books(&mut ceo, &cut).await, opening, "once, not twice");
+    let doc = ceo.ok("GET", &format!("{base}/invoices/{invoice}"), None).await;
+    assert_eq!(doc["imported_cutover"], right_cut);
+    let rows = json!([row("L-1", "Lamps", "2100"), row("C-1", "Chairs", "8400")]);
+    let again = ceo.ok("POST", &format!("{items}/preview"), Some(body(&right_cut, "bills", rows))).await;
+    assert_eq!((again["already"].as_u64(), again["checks"]["matches"].as_bool()), (Some(2), Some(true)), "{again}");
+    // Closed over it, the cut-over and its documents stay.
+    let close = json!({ "books_closed_until": day(-105) });
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(close)).await;
+    let (status, err) = ceo.call("POST", &format!("{items}/cutover"), Some(change(&cut))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let (status, err) = ceo.call("POST", &format!("{items}/{invoice}/delete"), Some(because)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}

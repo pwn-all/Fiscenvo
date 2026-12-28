@@ -637,6 +637,8 @@ export type Invoice = InvoiceInput & {
 	/** Credit and re-issue: the invoice this draft replaces, and on that invoice its replacement. */
 	replaces?: string;
 	reissued_as?: string;
+	/** On that draft: the date of supply left off because its VAT return is approved or filed or the books are closed over it. */
+	supply_dropped?: string;
 	/** A replacement cannot take over a delivery or an asset disposal. */
 	reissue_blocked?: boolean;
 	created_at: string;

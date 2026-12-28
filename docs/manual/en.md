@@ -775,9 +775,9 @@ mandatory date. Record the day you appointed your provider and the day you onboa
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
 
-**Customers without a TIN.** Until your own date above, you can invoice a business that is not registered for VAT without its
-TIN; the readiness list reminds you of it. From your date its TIN is required. A customer registered for VAT always needs
-its TRN and TIN on the invoice.
+**Before your date.** Until your own date above, an invoice needs only what the VAT law asks for: goods can be invoiced without
+an HS code, and a customer without its TIN or licence number (a customer registered for VAT still needs its TRN). The readiness
+list reminds you of what is missing. From your date on it is required, and it always is for sending an e-invoice.
 
 **Natural persons.** If you are neither VAT registered nor required to register, enter the first eligible
 day under the Revenue option after confirming MD 269/2026 is in force. Enter the first day VAT registration
@@ -866,9 +866,12 @@ that **failed** while its delivery to the buyer or its report to the FTA is stil
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
-credit note cancels it and a copy opens as a new draft to correct and issue. The copy of a sales order's invoice bills
-the order in its place, without moving stock. For invoices that sell a fixed asset, handle the credit separately and check
-the asset register before invoicing again. Automatic reissue is unavailable for those invoices.
+credit note cancels it and a copy opens as a new draft to correct and issue. The copy keeps the date of supply; if that day
+belongs to an earlier VAT return or the books are closed, it is left off and the draft says so. If the first invoice was paid,
+undo its match in **Bank** and match the same line to the new invoice: it counts on the day the money came, without a second
+VAT. The copy of a sales order's invoice bills the order in its place, without moving stock. For invoices that sell a fixed
+asset, handle the credit separately and check the asset register before invoicing again. Automatic reissue is unavailable for
+those invoices.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
@@ -1459,8 +1462,9 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
   returns and e-invoicing and later payments clear them. The opening journal is the only journal that may use the VAT
   accounts 1300 and 2100: enter it before your first document, with the VAT you still owe or recover from earlier
   periods. For an imported purchase you can change the
-  notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
-  original supplier statement. If your company is registered for VAT, say what VAT the totals hold: choose the column
+  notes or due date. A document brought over wrongly is deleted on its page (owner or admin, with a reason) while nothing was
+  paid, credited or matched on it; then import the right row again. A wrong cut-over date is corrected by entering the right
+  one in the import and choosing **Change the cut-over**, while no return is approved or filed and no books are closed since. If your company is registered for VAT, say what VAT the totals hold: choose the column
   with the VAT, or answer **These totals include 5% VAT** or **These totals include no VAT**. The VAT is not declared again,
   but a credit note, a bad debt or a bill unpaid for six months needs it. If your old app had already taken back input
   VAT on some unpaid bills, map the column **Input VAT already taken back**; without it Fiscenvo assumes it did when six
@@ -1809,7 +1813,9 @@ day is in a filed return or closed books by the time you approve, they count on 
 services imported by a VAT-registered business and taxable in the UAE, choose **Reverse charge
 on services**. The company accounts for 5% separately. Select recovery only if the company has
 kept the required documents and the purchase qualifies. Check the treatment and the employee's
-total before approving. If a claim changes, reopen it to check the resubmission.
+total before approving. If a claim changes, reopen it to check the resubmission. Approved one by mistake? **Take back the
+approval** with a reason: its purchases leave the books and the claim goes back to its owner to be corrected. Once it is
+reimbursed or in an approved pay run, undo that first.
 
 ### 5.5 Purchase orders
 

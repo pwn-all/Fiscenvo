@@ -1056,6 +1056,68 @@ async fn falcon(app: &axum::Router, who: &str) -> (Browser, String, Value, Strin
     (ceo, base, customer, acc["id"].as_str().unwrap().to_string())
 }
 
+/// An invoice of 60 days ago to the wrong customer, paid by a bank line 40 days ago: credited and re-issued to the right
+/// one. The new invoice states the day of the supply, or none in closed books or where that day belongs to an earlier VAT
+/// return (the credit note counts in today's), and then says which it left off; the line pays it
+/// on its own day either way, without a second VAT, and the books end as if it had been right at once.
+#[tokio::test]
+async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
+    for (closed, monthly) in [(false, false), (true, false), (false, true)] {
+        let Some((_db, mut b, base, wrong, acc)) = bank_fixture("replaced").await else { return };
+        let right = json!({ "kind": "business", "name": "Desert Rose", "legal_name": "Desert Rose LLC", "trn": "100222333400003",
+            "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        let right = b.ok("POST", &format!("{base}/customers"), Some(right)).await;
+        let (supplied, paid) = (ahead(-60), ahead(-40));
+        if monthly {
+            let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+            b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+        }
+        let csv = {
+            let d: Vec<&str> = paid.split('-').collect();
+            format!("{}/{}/{};DESERT ROSE;R1;;1050.00\n", d[2], d[1], d[0])
+        };
+        let line = statement(&mut b, &base, &acc, &csv).await["R1"]["id"].as_str().unwrap().to_string();
+        let line = format!("{base}/bank/transactions/{line}");
+        let first = sale(&mut b, &base, &wrong, &supplied, "1000").await;
+        let link = |id: &Value| json!({ "links": [{ "kind": "invoice", "id": id }] });
+        b.ok("POST", &format!("{line}/match"), Some(link(&first["id"]))).await;
+        if closed {
+            let close = json!({ "books_closed_until": ahead(-50) });
+            b.ok("PUT", &format!("{base}/ledger/settings"), Some(close)).await;
+        }
+        let first = format!("{base}/invoices/{}", first["id"].as_str().unwrap());
+        let mut draft = b.ok("POST", &format!("{first}/reissue"), Some(json!({}))).await["draft"].clone();
+        let said = (draft["supply_date"].as_str(), draft["supply_dropped"].as_str());
+        let day = Some(supplied.as_str());
+        assert_eq!(said, if closed || monthly { (None, day) } else { (day, None) }, "{draft}");
+        draft["customer_id"] = right["id"].clone();
+        // Twice as much sold in the closed case: only what the first invoice declared was paid before it.
+        draft["lines"][0]["quantity"] = json!(if closed { "2" } else { "1" });
+        let new = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+        b.ok("PUT", &new, Some(draft.clone())).await;
+        let issued = b.ok("POST", &format!("{new}/issue"), None).await;
+        assert!(issued["supply_dropped"].is_null() && issued["issued_late_days"].is_null(), "{issued}");
+        b.ok("POST", &format!("{line}/reset"), None).await;
+        b.ok("POST", &format!("{line}/match"), Some(link(&draft["id"]))).await;
+        let settled = b.ok("GET", &new, None).await;
+        assert_eq!(settled["payments"][0]["date"], paid, "on its own day");
+        // Bank 1,050, sales 1,000 and VAT 50; nobody owes anything. Twice as much: 2,000, 100, and 1,050 owed.
+        let twice = if closed { ["1050", "-2000", "-100", "1050"] } else { ["1050", "-1000", "-50", "0"] };
+        for (code, want) in ["1010", "4000", "2100", "1100"].into_iter().zip(twice) {
+            assert_eq!(balance(&mut b, &base, &ahead(0), code).await, dec(want), "{code}, closed: {closed}");
+        }
+        if closed {
+            // A receipt beyond the first invoice's 1,050 before the new one is an advance.
+            let more = json!({ "date": paid, "amount": "1", "method": "30" });
+            let (status, err) = b.call("POST", &format!("{new}/payments"), Some(more)).await;
+            assert_eq!(
+                (status, err["fields"]["date"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("advance_required"))
+            );
+        }
+    }
+}
+
 /// The debit-less-credit balance of `code` in the accrual trial balance at `as_of`.
 async fn balance(b: &mut Browser, base: &str, as_of: &str, code: &str) -> rust_decimal::Decimal {
     let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;

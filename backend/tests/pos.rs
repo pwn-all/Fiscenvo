@@ -509,6 +509,8 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
         .to_string();
     let mut b2b = sale(json!([{ "item_id": dates, "quantity": "1" }]), cash("42"));
     b2b["customer_id"] = json!(firm);
+    // From the company's go-live on (docs/E-INVOICING.md).
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
     let (status, body) = ceo.call("POST", &format!("{pos}/sales"), Some(b2b)).await;
     assert_eq!(
         (status, body["fields"]["lines.0.hs_code"].as_str()),

@@ -62,9 +62,9 @@ a document entered here, so it cannot be used to keep a document out of VAT.
   imported supplier credit. This includes credit applied by a payment batch. An application on the
   cut-over date returns `422 date: before_cutover`.
 - **Corrections.** An imported purchase keeps its posted details even before any payment. You can
-  change notes and due dates and record payments. Deleting, reversing or changing its principal
-  would leave the opening journal out of step with payables. Reconcile any correction with the
-  source records and enter an adjustment in an open period.
+  change notes and due dates and record payments. A wrong document is
+  [deleted and imported right](#correcting-what-was-brought-over); what already counts on one is corrected by an
+  adjustment in an open period.
 - **Bank.** Matching a bank line dated after the cut-over to an open imported bill sets its paid date
   (bank transfer), so the payment posts; undoing the match clears it again. The line must pay the
   whole bill in its currency; part payments of imported bills are not supported.
@@ -132,8 +132,8 @@ The first opening fixes **one cut-over date per company**, including a move with
 and no open documents. Repeat the move with the same source and date. The import remembers each
 source id in `migration_records` and skips the existing opening. A second trial balance from another
 connector or a different cut-over appears in `report.blocking` and cannot be applied (`409 cannot_import`).
-Spreadsheets share the date. If an old opening is wrong, reconcile the control accounts and correct
-the books in an open period. Re-importing does not replace an earlier opening or a filed return.
+Spreadsheets share the date, which can be [corrected](#correcting-what-was-brought-over) while nothing counts on it. If an old
+opening is wrong after that, reconcile the control accounts and correct the books in an open period. Re-importing does not replace an earlier opening or a filed return.
 Keep the source trial balance and supporting documents (Tax Procedures Executive Regulation,
 Cabinet Decision 74 of 2023, Article 2).
 
@@ -174,7 +174,8 @@ refused (`422 vat: requires_vat_registration`).
 Safeguards, because such a document never reaches a VAT return:
 
 - Owners and admins only, in a signed-in session (never an API token or a messenger link: `403`).
-- **One cut-over per company.** The first import (or move) fixes it; another date answers `409 cutover_fixed`.
+- **One cut-over per company.** The first import (or move) fixes it; another date answers `409 cutover_fixed`
+  ([correcting it](#correcting-what-was-brought-over)).
 - **An opening journal on that day** (the old app's trial balance) must be posted first (`409 no_opening_journal`).
   The check compares it with the documents (1100 for invoices, 2000 for bills; those already brought in count with
   what they had open at the cut-over, whatever was paid since) and shows the difference (AED 1 tolerance); importing
@@ -199,6 +200,34 @@ currency?, rate?, total?, vat?, vat_taken_back?, open, credit? }] }` (at most 2,
 input tax on what is open, `422 rows.N.vat_taken_back: out_of_range` above it) and answer `{ cutover, kind, new, customers_new,
 already, amount, due_by_terms: { count, days, numbers }, checks: { account,
 journal, documents, difference, matches } }`.
+
+## Correcting what was brought over
+
+**A wrong document** (two rows swapped, another customer, a wrong amount) is deleted on its own page by an owner or admin, in a
+signed-in session, with a reason: `POST /api/companies/:cid/opening-items/:id/delete` `{ reason, updated_at? }` → `204`, for an
+invoice, a credit note or a bill. It posted nothing, so the ledger and the VAT returns stay. Run the import again with the
+corrected rows: those still here count as `already`, the deleted ones come in, and the check compares the totals again. An
+invoice gives its number back, and a move run again brings the document too. The deleted row stays encrypted in the trash
+without being restorable (`409 opening_deleted`). Refused:
+
+- `409 opening_in_use`: a payment after the cut-over, a refund, applied credit, a credit or debit note (a draft too), a bank
+  match, a write-off, a supplier's notice, an active payment link, a direct debit, or an approved or filed return that gave the
+  bill's input tax back. Undo that first;
+- `409 in_payment_batch`: a payment batch pays the bill;
+- `409 period_locked`, `409 documents_before_cutover`: an import could not bring the right document any more.
+
+**A wrong cut-over date.** Enter the right date in the import: it answers `409 cutover_fixed`, and **Change the cut-over**
+moves everything there: `POST /api/companies/:cid/opening-items/cutover` `{ cutover, reason }` → `{ cutover, documents,
+journals }`. The documents and what was settled on them before take the new day. Each journal dated on the old cut-over is
+reversed on that day and entered again on the new one. Amounts stay: they are those of the old app on the right day. Refused:
+
+- `409 cutover_declared`: a VAT or Corporate Tax return ending on or after either day is approved or filed;
+- `409 ct_return_approved`, `409 period_locked`: a Tax Group's return counted one of the days, or the books are closed over one;
+- `409 documents_before_cutover`: the company has a document of its own on or before the new day;
+- `409 cutover_documents`: documents brought over are dated after the new day or were paid on or before it (the first 20 are
+  named).
+
+Both are audited with the reason (`opening_items.deleted`, `opening_items.cutover_changed`).
 
 ## Choosing the cut-over date
 

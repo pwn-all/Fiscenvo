@@ -1012,9 +1012,9 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
             Ok(DocView {
                 kind,
                 id,
-                // Consumers, unelected exclusions and, before the go-live, buyers without a TIN can be issued without the
-                // identifiers needed for XML.
-                xml: if s.doc.b2c || s.doc.excluded().is_some() || crate::pint_ae::buyer_unnamed(&s.doc) {
+                // Consumers, unelected exclusions and, before the go-live, any document can be issued without what
+                // its XML needs.
+                xml: if s.doc.b2c || s.doc.excluded().is_some() || crate::pint_ae::incomplete(&s.doc) {
                     None
                 } else {
                     Some(crate::einvoices::xml(st, ctx, &s).await?)

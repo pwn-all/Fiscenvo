@@ -1047,6 +1047,10 @@ pub struct InvoiceDoc {
     pub replaces: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reissued_as: Option<Uuid>,
+    /// On that draft: the date of supply of the invoice it replaces, left off because its VAT return is approved or filed or
+    /// the books are closed over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply_dropped: Option<String>,
     /// A deemed supply booked as its VAT only (docs/LEDGER.md "Deemed supplies"): no revenue and nothing to collect.
     /// Set on issue (a credit or debit note as the invoice it corrects); documents issued before it was recorded keep
     /// their sale and receivable.
@@ -1079,6 +1083,10 @@ pub struct InvoiceDoc {
     /// company's setting (`pint_ae::VERSIONS`); none: issued before it was kept, under 1.0.5.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pint_version: Option<String>,
+    /// Set on issue: supplied before the company's go-live and lacking what only an e-invoice needs
+    /// (`pint_ae::check_issue`): it has no XML while it does (`pint_ae::incomplete`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub before_einvoicing: bool,
     /// An excluded transaction sent all the same (MD 243/2025 Art. 4(3)): an e-invoice like any other from then on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub einvoice_voluntary: bool,
@@ -3614,13 +3622,18 @@ async fn ready(
         let field = if s.doc.input.supply_date.is_some() { "supply_date" } else { "issue_date" };
         return Err(AppError::field(field, "before_vat"));
     }
-    // The company's own go-live counts only for a buyer an e-invoice could not name; a note of one handed over is one too.
+    // What only an e-invoice needs is asked from the company's own go-live on; a note of one handed over is one too.
     let handed_over = corrected.as_ref().is_some_and(|o| o.doc.einvoice.handed_over());
-    let live = match crate::filings::tax_date(&s).filter(|_| !handed_over && pint_ae::buyer_unnamed(&s.doc)) {
+    let live = match crate::filings::tax_date(&s).filter(|_| !handed_over) {
         Some(on) => on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?,
         None => true,
     };
+    if live {
+        crate::items::take_hs_codes(st, ctx, &mut s.doc.input.lines).await?;
+    }
     pint_ae::check_issue(&s.doc, live)?;
+    s.doc.before_einvoicing = !live && pint_ae::check(&s.doc).is_err();
+    s.doc.supply_dropped = None;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -4968,15 +4981,42 @@ pub(crate) struct NewPayment {
 }
 
 /// A receipt before the sale is a separate tax point to the extent paid (VAT Arts. 25, 26,
-/// ER Art. 19; MD 243/2025 Art. 1). The issued document and its transmission deadline are fixed.
-pub(crate) fn check_receipt_date(s: &Stored, day: Date) -> AppResult<()> {
+/// ER Art. 19; MD 243/2025 Art. 1). The issued document and its transmission deadline are fixed. A payment of `amount` for
+/// an invoice this one replaces is none: that invoice declared its VAT, up to its own total.
+pub(crate) async fn check_receipt_date(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    day: Date,
+    amount: Decimal,
+) -> AppResult<()> {
     if s.imported.is_some_and(|cut| day <= cut) {
         return Err(AppError::field("date", "before_cutover"));
     }
-    if !s.doc.input.credit() && crate::filings::tax_date(s).is_some_and(|supply| day < supply) {
-        return Err(AppError::field("date", "advance_required"));
+    let Some(supply) = crate::filings::tax_date(s).filter(|supply| !s.doc.input.credit() && day < *supply) else {
+        return Ok(());
+    };
+    let early = s.doc.payments.iter().filter(|p| p.applied_with.is_none());
+    let early = early.filter(|p| v::parse_date(&p.date).is_some_and(|d| d < supply)).map(|p| p.amount);
+    let paid = early.sum::<Decimal>() + amount;
+    let (mut child, mut next) = (s.id, s.doc.replaces);
+    while let Some(id) = next {
+        let old = load(st, ctx, id).await?;
+        let total = old.doc.totals();
+        let within = if old.doc.input.currency == s.doc.input.currency {
+            paid <= total.tax_inclusive
+        } else {
+            round2(paid * s.doc.fx()) <= total.tax_inclusive_aed
+        };
+        if old.doc.reissued_as != Some(child) || !within {
+            break;
+        }
+        if crate::filings::tax_date(&old).is_some_and(|supply| supply <= day) {
+            return Ok(());
+        }
+        (child, next) = (old.id, old.doc.replaces);
     }
-    Ok(())
+    Err(AppError::field("date", "advance_required"))
 }
 
 /// Checks payment `req` on the version `s` the caller loaded, in place of `replacing` (one an interrupted bank match
@@ -5037,7 +5077,7 @@ pub(crate) async fn check_payment(
     let (mut rate, mut rate_missing) = (req.rate, None);
     if let Some(d) = v::parse_date(&req.date) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
-        check_receipt_date(&s, d)?;
+        check_receipt_date(st, ctx, &s, d, req.amount).await?;
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
         if rate.is_none() {

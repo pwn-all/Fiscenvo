@@ -32,7 +32,8 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
   identifier, note, receipt, logo, tax figure or credential contains is encrypted.
   The audit log (`audit_log.details`) is plaintext too, so it holds only row ids, statuses, counts
   and such metadata; migration 0035 stripped amounts, file names, filing references and mail server
-  hosts that older versions logged there.
+  hosts that older versions logged there. One free text is in it: the reason an admin types to delete a document of the
+  opening balances or to correct the cut-over, and the form says so.
 - Browser fingerprinting is a weak signal on its own. It is one layer among several (see below).
 
 ## Primitives

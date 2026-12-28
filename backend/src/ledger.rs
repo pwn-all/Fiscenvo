@@ -3550,6 +3550,39 @@ pub(crate) async fn income_journals(st: &AppState, ctx: &CompanyCtx, from: Date,
         .collect())
 }
 
+/// Moves the opening of a company from day `from` to `to` (`opening::change_cutover`): each journal in the books dated on
+/// that cut-over, where nothing else was yet, is reversed on its day and entered again on the right one. How many.
+pub(crate) async fn move_openings(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<usize> {
+    let all = load_journals(st, ctx).await?;
+    let reversed: std::collections::HashSet<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
+    let day = from.to_string();
+    let openings = all.iter().filter(|j| j.data.date == day && j.data.reverses.is_none() && !reversed.contains(&j.id));
+    let mut n = 0;
+    for j in openings {
+        let copy = JournalData { date: to.to_string(), ..j.data.clone() };
+        for data in [reversal_of(j, day.clone()), copy] {
+            let id = Uuid::now_v7();
+            let sealed = crate::chain::seal(&mut *tx, ctx, "journals", id, &data).await?;
+            sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(sealed)
+                .execute(&mut *tx)
+                .await?;
+            crate::review::consider_in(&mut *tx, ctx, "journal", id, Some("import")).await?;
+            ctx.audit_tx(&mut *tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// The day of the company's first opening journal typed by hand and not reversed: equity with receivables, payables, VAT
 /// or earnings of earlier years (3100 in credit), which a new business has none of. `filings::cut_over` asks that nothing of
 /// the company's own comes before it.
@@ -6005,6 +6038,22 @@ async fn reverse_journal(
     Ok((status, Json(json!({ "id": rid, "approval": if pending { Some("pending") } else { None } }))).into_response())
 }
 
+fn reversal_of(j: &Journal, date: String) -> JournalData {
+    JournalData {
+        date,
+        reference: j.data.reference.clone(),
+        memo: format!("Reversal: {}", j.data.memo).chars().take(300).collect(),
+        lines: j
+            .data
+            .lines
+            .iter()
+            .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit, dims: l.dims.clone() })
+            .collect(),
+        reverses: Some(j.id),
+        auto_reversal: false,
+    }
+}
+
 async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: ReverseIn) -> AppResult<(Uuid, bool)> {
     // Posted journals only; a reversal waiting for approval counts (it is not made twice), a rejected one does not.
     let all = all_journals(&st.db, ctx).await?;
@@ -6020,19 +6069,7 @@ async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: Reverse
     if all.iter().any(|x| x.data.reverses == Some(id) && state(x.id) != Some("rejected")) || j.data.reverses.is_some() {
         return Err(AppError::conflict("already_reversed", "This journal is already reversed"));
     }
-    let data = JournalData {
-        date: body.date.unwrap_or_else(|| invoices::today().to_string()),
-        reference: j.data.reference.clone(),
-        memo: format!("Reversal: {}", j.data.memo).chars().take(300).collect(),
-        lines: j
-            .data
-            .lines
-            .iter()
-            .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit, dims: l.dims.clone() })
-            .collect(),
-        reverses: Some(id),
-        auto_reversal: false,
-    };
+    let data = reversal_of(j, body.date.unwrap_or_else(|| invoices::today().to_string()));
     data.validate(&Chart::load(st, ctx).await?)?;
     insert_journal(st, ctx, &data, None).await
 }

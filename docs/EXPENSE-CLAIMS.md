@@ -13,7 +13,7 @@ UI: **Purchases → Expense claims** (`/c/:cid/claims`). Code: `backend/src/clai
 | - | - | - |
 | Role | Any member, down to the **employee** role | Admins and the owner |
 | Sees | Their own claims only | Every claim |
-| Can | Create, fill, submit and delete their drafts; change and resubmit a rejected claim | Approve or reject (a reason is required to reject); pay a claim with a payroll run |
+| Can | Create, fill, submit and delete their drafts; change and resubmit a rejected claim | Approve or reject (a reason is required to reject); take an approval back; pay a claim with a payroll run |
 
 - **The employee role** is for staff who only claim expenses. Owners and admins invite with it.
   - An employee reaches the company's name, their own claims, their own time and leave when linked to an
@@ -36,7 +36,8 @@ UI: **Purchases → Expense claims** (`/c/:cid/claims`). Code: `backend/src/clai
 
 ## Statuses
 
-draft → submitted → approved → reimbursed, or submitted → rejected → (changed) → submitted.
+draft → submitted → approved → reimbursed, or submitted → rejected → (changed) → submitted. An approval taken back makes the
+claim rejected again.
 
 - Only the claimant changes a claim, and only a draft or a rejected one (`409 not_editable` otherwise).
 - Submitting needs at least one receipt (`422 receipts: required`).
@@ -161,8 +162,25 @@ The claim's total is frozen at approval: the expenses' totals in AED. Reimbursem
 - everything else stays editable: category, VAT split and recoverable share, project, Corporate Tax tags,
   service period, notes.
 
-A claim that was approved with a wrong amount cannot be reopened. Record the difference with a journal
-entry.
+### Taking an approval back
+
+An admin or the owner takes back an approval given by mistake with a reason (**Take back the approval**, `POST
+/claims/:id/reopen`), under the same rules as a decision: not on their own claim, except the owner. In one transaction:
+
+- the purchases it booked leave the books: they go to the trash, or are reversed with **corrections by adjusting entries
+  only**. An accountant's later changes to them (category, VAT split) go with them. They cannot be restored from the trash
+  (`409 claim_expense`): the next approval books the claim again;
+- the photos return to the receipts;
+- the claim leaves the draft pay run it was in;
+- it is `rejected` with the reason, the claimant is emailed, corrects it and submits it again.
+
+Every day the purchases post on must be open (`409 period_locked`), and no approved or filed Corporate Tax return may have
+counted them (`409 ct_return_approved`). A claim already reimbursed stays: undo the bank match first (`409
+claim_paid_by_bank`, with the day) or the payment and the approval of the pay run (`409 claim_paid_by_run`). So does one in an
+approved pay run (`409 claim_in_run`, with the month): take that approval back first. A purchase linked to something else, such
+as a landed cost, is refused as its deletion would be.
+
+### Days and decisions
 
 - A receipt keeps its date and counts from the day the claim was submitted, whatever is closed: the purchase gets that day
   as `received_on` (the company holds the tax invoice from then, Decree-Law Art. 55(1)), so its cost and input tax are in
@@ -257,6 +275,7 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | POST | `/claims/:id/submit` | claimant | draft or rejected → submitted |
 | POST | `/claims/:id/approve` | admin | `{ updated_at, comment?, allow_duplicates?: uuid[] }` books all receipts together. On `409 duplicate`, `duplicates` lists receipt IDs matching a recorded purchase or a preceding receipt. Include only IDs the approver confirms as separate documents (FTA checklist 2.17, VAT Decree-Law Art. 55). |
 | POST | `/claims/:id/reject` | admin | `{ updated_at, comment }` (both required) |
+| POST | `/claims/:id/reopen` | admin | `{ updated_at, comment }` (both required): takes the approval back → `Claim` (`rejected`) |
 | PUT | `/claims/:id/payroll` | admin | `{ run_id, employee_id }`, or `{ run_id: null }` to take it out |
 
 ```ts
@@ -294,6 +313,8 @@ type Claim = {
 | `409 not_draft` | The payroll run is no longer a draft |
 | `409 claim_changed` | Someone else changed the claim at the same moment |
 | `409 claim_expense` | An expense booked from an approved claim: its total, payment and existence follow the claim |
+| `409 claim_not_approved` | Only an approved claim can be taken back |
+| `409 claim_paid_by_bank`, `claim_paid_by_run`, `claim_in_run` | The approval stays: the bank payment, the paid pay run or the approved pay run named in the message counts on it |
 | `409 period_locked` | The day the receipts would count on is in a filed VAT period or closed books |
 | `409 reverse_charge_filed` | A reverse-charge receipt is dated in a filed VAT period |
 | `409 reverse_charge_books_closed` | A reverse-charge receipt is dated in closed books whose VAT return is not filed |
@@ -307,7 +328,7 @@ type Claim = {
 
 **API tokens:**
 
-- `submit` and `approve` need the `full` scope, like every critical verb.
+- `submit`, `approve` and `reopen` need the `full` scope, like every critical verb.
 - Reading needs `read`. Other writes need `write`.
 
 **Assistant and MCP:** `list_expense_claims` (read; an optional `status` filter) lists what the member
@@ -321,7 +342,7 @@ may see. Deciding stays a human action in the app.
   - receipt photos (`expense_claim_receipts.file_enc`, until approval moves them to the expense).
 - **Plaintext metadata:** the claim number, status, claimant, payroll run link and timestamps.
 - **Audit log** (identifiers only): `claim.created`, `claim.submitted`, `claim.approved`,
-  `claim.rejected`, `claim.deleted`, `claim.payroll_set`, `claim.reimbursed`, plus `expense.created` per
+  `claim.rejected`, `claim.reopened`, `claim.deleted`, `claim.payroll_set`, `claim.reimbursed`, plus `expense.created` per
   booked receipt.
 - **Migration:** `0055_expense_claims.sql` adds the two tables and `companies.claim_seq`, and allows the
   `employee` role in `memberships` and `invitations`. It is safe on existing data.

@@ -9,7 +9,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num, today } from '#lib/format.ts';
 	import { registeredForPurchase } from '#lib/purchasing.ts';
-	import { fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
+	import { atMost, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import {
 		AED, byCode, cardDue, cardRefund, cartTotals, compound, hasPrice, isNetwork, lineGross, offlineReceipt, percentOk, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh,
@@ -1283,9 +1283,9 @@
 					<div class="row between rline">
 						<span class="grow stack tiny">
 							<span>{l.name || l.description}</span>
-							<span class="small muted">{t('pos.sold_qty', { n: num(l.quantity) })}{Number(sale.returned[i]) > 0 ? ` · ${t('pos.returned_qty', { n: num(sale.returned[i]!) })}` : ''}</span>
+							<span class="small muted">{t('pos.sold_qty', { n: num(l.quantity) })}{Number(sale.returned[i]) > 0 ? ` · ${t('pos.returned_qty', { n: num(sale.returned[i]!) })}` : ''} · {t('pos.left_to_return', { n: num(left(i)) })}</span>
 						</span>
-						<input class="qty" bind:value={back[i]} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" aria-invalid={badReturn(back[i]!)} disabled={refundLocked || Number(left(i)) <= 0} />
+						<input class="qty" bind:value={() => back[i], (typed) => (back[i] = atMost(typed ?? '', left(i)))} inputmode="decimal" dir="ltr" placeholder="0" aria-label="{t('pos.return_qty')}: {l.name || l.description}" aria-invalid={badReturn(back[i]!)} disabled={refundLocked || Number(left(i)) <= 0} />
 						<button class="btn sm" onclick={() => (back[i] = left(i))} disabled={refundLocked || Number(left(i)) <= 0}>{t('pos.all')}</button>
 					</div>
 				{/each}

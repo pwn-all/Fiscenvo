@@ -402,7 +402,7 @@ async fn on_document(
                     return Err(invalid("amount_exceeds_due"));
                 }
                 if amount > Decimal::ZERO {
-                    invoices::check_receipt_date(&s, *date)?;
+                    invoices::check_receipt_date(st, ctx, &s, *date, amount).await?;
                 } else if s.imported.is_some_and(|cut| *date <= cut) {
                     return Err(AppError::field("date", "before_cutover"));
                 }

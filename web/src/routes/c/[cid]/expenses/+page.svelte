@@ -21,6 +21,7 @@
 	import PayeePicker from '#lib/components/PayeePicker.svelte';
 	import BillPayments from '#lib/components/BillPayments.svelte';
 	import OpeningVat from '#lib/components/OpeningVat.svelte';
+	import OpeningDelete from '#lib/components/OpeningDelete.svelte';
 	import SupplyCheck from '#lib/components/SupplyCheck.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -330,6 +331,7 @@
 		{#if editing?.imported_cutover && !editing.credit_note && editing.treatment === 'out_of_scope' && app.company?.profile.vat_registered && canWrite()}
 			<OpeningVat bill path={`/api/companies/${cid}/expenses/${editing.id}`} total={editing.net_amount} currency={editing.currency} onchange={relinked} />
 		{/if}
+		{#if editing?.imported_cutover}<OpeningDelete {cid} doc={editing} ondeleted={() => ((open = false), load())} />{/if}
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
 			<BillPayments {cid} expense={editing} onchange={relinked} />
 		{/if}

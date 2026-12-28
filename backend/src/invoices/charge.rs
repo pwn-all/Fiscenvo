@@ -306,7 +306,7 @@ async fn chargeable(st: &AppState, ctx: &CompanyCtx, orig: &Stored, charge: &Sto
     doc.customer = Some(customers::of_document(&st.db, ctx, customer).await?);
     (doc.b2c, doc.type_code) = (orig.doc.b2c, Some("380".into()));
     let on = today();
-    let live = !pint_ae::buyer_unnamed(&doc) || on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?;
+    let live = on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?;
     pint_ae::check_issue(&doc, live)
 }
 
