@@ -493,6 +493,7 @@ async fn on_document(
                     // Recorded by the register: changed only there (`expenses::delete_payment`).
                     by: Some(id),
                     cheque: Some(id),
+                    cheque_date: Some(c.cheque_date.to_string()),
                     reverse_settlement: amount < Decimal::ZERO,
                     ..Default::default()
                 });

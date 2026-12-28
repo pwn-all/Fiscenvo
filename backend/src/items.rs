@@ -25,7 +25,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::expenses::StoredExpense;
 use crate::ledger::{self, Basis, PostLine, Posting, acct};
-use crate::purchasing::Supplier;
+use crate::purchasing::{OrderStock, Supplier};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, expenses, inventory, invoices, rfc3339};
@@ -426,9 +426,13 @@ fn item_from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Item>
 
 /// Every item of the company (archived ones included), sorted by name.
 pub async fn load_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Item>> {
+    items_on(&st.db, ctx).await
+}
+
+async fn items_on(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Item>> {
     let rows = sqlx::query("SELECT id, data, created_at, updated_at FROM items WHERE company_id = $1")
         .bind(ctx.id)
-        .fetch_all(&st.db)
+        .fetch_all(db)
         .await?;
     let mut out = rows.iter().map(|r| item_from_row(ctx, r)).collect::<AppResult<Vec<_>>>()?;
     out.sort_by_key(|i| i.data.name.to_lowercase());
@@ -562,6 +566,9 @@ pub struct ReceiptBill {
     /// The receipt's `MovementData::exchange_rate`. Links saved without it take the bill's whole difference as price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
+    /// The receipt's share in the order currency, read with its AED share (MovementData::shares).
+    #[serde(skip)]
+    pub foreign: Option<Decimal>,
     #[serde(skip)]
     pub legacy_cash: bool,
 }
@@ -598,7 +605,13 @@ impl ReceiptBill {
         self.billed.filter(|_| !bill.data.credit_note && bill.data.currency != "AED")?;
         let (rate, day) = (self.rate?, bill.data.tax_point().filter(|d| *d > received)?);
         let cost = self.cost(bill);
-        let exchange = cost - round2((cost * rate).checked_div(bill.data.fx())?);
+        // At the order price keep the receipt's own rounding, even for one share of a delivery.
+        // Reprice in the order currency first. Only blocked tax has just an AED amount here.
+        let part = bill.data.parts().into_iter().nth(self.part)?;
+        let net = self.share(part.net_amount);
+        let goods = if self.foreign == Some(net) { self.amount } else { round2(net * rate) };
+        let tax = cost - self.share(part.totals().net_aed);
+        let exchange = cost - goods - round2((tax * rate).checked_div(bill.data.fx())?);
         (!exchange.is_zero()).then_some((day, exchange))
     }
 
@@ -788,10 +801,19 @@ impl MovementData {
                 part: 0,
                 billed: None,
                 rate: None,
+                foreign: None,
                 legacy_cash: true,
             }];
         }
-        self.receipt_bills.clone()
+        let mut shares = self.receipt_bills.clone();
+        if let Some(unit) = self.foreign.and_then(|a| a.checked_div(self.quantity)) {
+            let mut used = Decimal::ZERO;
+            for b in &mut shares {
+                b.foreign = Some(round2((used + b.quantity) * unit) - round2(used * unit));
+                used += b.quantity;
+            }
+        }
+        shares
     }
 
     fn validate(&mut self) -> AppResult<()> {
@@ -2566,6 +2588,13 @@ pub(crate) struct LinkedCost {
     pub memo: String,
 }
 
+#[derive(Default)]
+struct Transit {
+    received: Decimal,
+    awaited: Decimal,
+    closed: Option<Date>,
+}
+
 /// Clear each cost against the account that booked it, never before the
 /// goods arrived. Earlier dates take their shares first, so adding a later
 /// receipt cannot move an earlier period's rounding.
@@ -2574,8 +2603,22 @@ fn clearings(
     mut costs: Vec<LinkedCost>,
     bills: &HashMap<Uuid, StoredExpense>,
     rules_from: Option<Date>,
-) -> Vec<(Option<Basis>, Posting)> {
+    orders: OrderStock,
+    custom: &[ledger::CustomAccount],
+) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let credits = ledger::Credits { from: rules_from, purchase: &|id| bills.get(&id) };
+    let mut transit = BTreeMap::<_, Transit>::new();
+    let booked = |e: &StoredExpense| {
+        e.data
+            .tax_point()
+            .filter(|day| e.booked() && e.imported.is_none() && !e.data.credit_note && credits.current(*day))
+    };
+    for (link, closed) in orders.pending {
+        let Some(e) = bills.get(&link.expense_id).filter(|e| booked(e).is_some()) else { continue };
+        let line = transit.entry((e.id, link.part)).or_default();
+        line.awaited += link.cost(e);
+        line.closed = closed;
+    }
     costs.sort_by_key(|c| (c.date, c.id));
     let mut out = Vec::new();
     let mut cash = HashMap::new();
@@ -2585,8 +2628,20 @@ fn clearings(
         let Some(part) = e.data.parts().into_iter().nth(c.part) else { continue };
         let account = if c.legacy { e.data.cost_account() } else { part.cost_account() };
         let dims = if c.legacy && c.landed_number.is_some() { Default::default() } else { part.dims };
+        let via =
+            c.landed_number.is_none() && orders.receipts.contains(&c.id) && booked(e).is_some_and(|day| day < c.date);
+        let held = if via {
+            transit.entry((e.id, c.part)).or_default().received += c.amount;
+            Some(ledger::role_code_for(custom, acct::GOODS_IN_TRANSIT)?)
+        } else {
+            None
+        };
         let reference = c.landed_number.or_else(|| e.data.document_number.clone()).unwrap_or_default();
-        let mut post = |basis, day: Date, amount| {
+        let mut post = |basis, day: Date, amount: Decimal| {
+            let credit = match &held {
+                Some(code) if basis == Basis::Accrual => ledger::signed(code, -amount),
+                _ => ledger::signed(&account, -amount).with_dims(&dims),
+            };
             out.push((
                 Some(basis),
                 Posting {
@@ -2595,10 +2650,7 @@ fn clearings(
                     source_id: Some(c.id),
                     reference: reference.clone(),
                     memo: c.memo.clone(),
-                    lines: vec![
-                        ledger::signed(acct::PAYABLES, amount),
-                        ledger::signed(&account, -amount).with_dims(&dims),
-                    ],
+                    lines: vec![ledger::signed(acct::PAYABLES, amount), credit],
                 },
             ));
         };
@@ -2647,7 +2699,37 @@ fn clearings(
             }
         }
     }
-    out
+    // One entry per bill line, independent of how many deliveries follow it. Their cumulative shares
+    // and the unfilled tail always add up to the same amount, down to the last fils.
+    for ((id, part), line) in transit {
+        let e = &bills[&id];
+        let Some(day) = booked(e) else { continue };
+        let Some(part) = e.data.parts().into_iter().nth(part) else { continue };
+        let held = line.received + line.awaited;
+        if held.is_zero() {
+            continue;
+        }
+        let code = ledger::role_code_for(custom, acct::GOODS_IN_TRANSIT)?;
+        let mut post = |date, amount: Decimal, memo: &str| {
+            let cost = ledger::signed(&part.cost_account(), -amount).with_dims(&part.dims);
+            out.push((
+                Some(Basis::Accrual),
+                Posting {
+                    date,
+                    source: "stock",
+                    source_id: Some(id),
+                    reference: e.data.document_number.clone().unwrap_or_default(),
+                    memo: format!("{memo}: {}", part.description),
+                    lines: vec![ledger::signed(&code, amount), cost],
+                },
+            ));
+        };
+        post(day, held, "Goods in transit");
+        if let Some(closed) = line.closed.filter(|_| !line.awaited.is_zero()) {
+            post(day.max(closed), -line.awaited, "Short delivery");
+        }
+    }
+    Ok(out)
 }
 
 /// Check every day on which this purchase could clear a receipt or freight charge.
@@ -2690,7 +2772,15 @@ pub(crate) async fn bill_effects(
             costs.extend(b.linked(bill, m.id, date, String::new()));
         }
     }
-    let entries = clearings(costs, &HashMap::from([(bill.id, bill.clone())]), None);
+    let mut orders = OrderStock::default();
+    let mut custom = Vec::new();
+    if let Some(po) = crate::purchasing::order_for_bill(db, ctx, bill.id, None).await? {
+        let tracked = items_on(&mut *db, ctx).await?.into_iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
+        orders.add(&po, &tracked)?;
+        custom = ledger::settings_on(&mut *db, ctx).await?.accounts;
+    }
+    let bills = HashMap::from([(bill.id, ledger::with_role_accounts(bill.clone(), &custom))]);
+    let entries = clearings(costs, &bills, bill.rules_from, orders, &custom)?;
     out.extend(entries.into_iter().map(|(basis, p)| (basis, p.date, p.source_id.unwrap_or_default(), p.lines)));
     Ok(out)
 }
@@ -2775,9 +2865,11 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
     out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
     // A pending or deleted bill leaves its receipts owed.
     let linked = vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked);
+    let orders = crate::purchasing::order_stock(st, ctx, &items).await?;
     let mut bills = HashMap::new();
-    if linked || !costs.is_empty() {
-        let custom = ledger::settings(st, ctx).await?.accounts;
+    let mut custom = Vec::new();
+    if linked || !costs.is_empty() || !orders.pending.is_empty() {
+        custom = ledger::settings(st, ctx).await?.accounts;
         for e in expenses::load_range(st, ctx, None, None).await? {
             bills.insert(e.id, ledger::with_role_accounts(e, &custom));
         }
@@ -2831,7 +2923,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
             }
         }
     }
-    out.extend(clearings(costs, &bills, ledger::rules(st, ctx).await?.credited));
+    out.extend(clearings(costs, &bills, ledger::rules(st, ctx).await?.credited, orders, &custom)?);
     Ok(out)
 }
 
@@ -3276,6 +3368,7 @@ pub async fn link_bill(st: &AppState, ctx: &CompanyCtx, item: &Item, id: Uuid, e
         part: 0,
         billed: (left < worth).then_some((m.quantity, m.quantity)),
         rate: None,
+        foreign: None,
         legacy_cash: false,
     }];
     save_movement(&mut tx, ctx, id, &m).await?;
@@ -5308,7 +5401,8 @@ mod tests {
             landed_number: Some("LC-1".into()),
             memo: String::new(),
         };
-        let entries = clearings(vec![cost], &HashMap::from([(note.id, note)]), None);
+        let entries =
+            clearings(vec![cost], &HashMap::from([(note.id, note)]), None, OrderStock::default(), &[]).unwrap();
         let of = |basis: Basis| -> Vec<(String, Decimal)> {
             let cost = |p: &Posting| -> Decimal {
                 p.lines.iter().filter(|l| l.account == acct::COST_OF_SALES).map(|l| l.debit - l.credit).sum()
@@ -5343,6 +5437,96 @@ mod tests {
             deferral: None,
             rules_from: None,
         }
+    }
+
+    #[test]
+    fn goods_in_transit_follow_the_bills_booking_day() {
+        let day = |s: &str| v::parse_date(s).unwrap();
+        let bill = purchase("2026-03-01", "1000", |e| {
+            e.received_on = Some("2026-03-04".into());
+            e.dims.insert(Uuid::now_v7(), d("1"));
+        });
+        let custom =
+            ledger::CustomAccount { code: "1250".into(), name: "Deposits".into(), kind: ledger::AccountType::Asset };
+        let (id, receipt) = (bill.id, Uuid::now_v7());
+        let bills = HashMap::from([(id, bill)]);
+        let run = |from: &str, received: &str| {
+            let cost = LinkedCost {
+                id: receipt,
+                bill: id,
+                date: day(received),
+                amount: d("1000"),
+                part: 0,
+                legacy: false,
+                landed_number: None,
+                memo: String::new(),
+            };
+            let orders = OrderStock { receipts: BTreeSet::from([receipt]), ..Default::default() };
+            let entries =
+                clearings(vec![cost], &bills, Some(day(from)), orders, std::slice::from_ref(&custom)).unwrap();
+            let mut lines = Vec::new();
+            for (basis, p) in entries {
+                assert_eq!(basis, Some(Basis::Accrual));
+                assert_eq!(p.lines[0].debit, d("1000"));
+                assert_eq!(p.lines[1].credit, d("1000"));
+                assert_eq!(p.lines[1].dims.is_empty(), p.lines[1].account != "5000");
+                lines.push((p.date, p.lines[0].account.clone(), p.lines[1].account.clone()));
+            }
+            lines.sort();
+            lines
+        };
+        let booked = day("2026-03-04");
+        let later = day("2026-03-05");
+        assert_eq!(
+            run("2026-03-04", "2026-03-05"),
+            [(booked, "1251".into(), "5000".into()), (later, "2000".into(), "1251".into())]
+        );
+        assert_eq!(run("2026-03-05", "2026-03-05"), [(later, "2000".into(), "5000".into())]);
+        assert_eq!(run("2026-03-04", "2026-03-04"), [(booked, "2000".into(), "5000".into())]);
+    }
+
+    #[test]
+    fn later_deliveries_leave_the_bills_entry_intact() {
+        let bill = purchase("2026-03-02", "100", |e| e.due_date = None);
+        let id = bill.id;
+        let bills = HashMap::from([(id, bill)]);
+        let share = |through: i64, quantity: i64| ReceiptBill {
+            expense_id: id,
+            quantity: quantity.into(),
+            amount: Decimal::ZERO,
+            part: 0,
+            billed: Some((through.into(), d("3"))),
+            rate: None,
+            foreign: None,
+            legacy_cash: false,
+        };
+        let day = |n| Date::from_calendar_date(2026, time::Month::March, n).unwrap();
+        let run = |arrived: i64, closed| {
+            let mut orders = OrderStock::default();
+            orders.pending.push((share(3, 3 - arrived), closed));
+            let mut costs = Vec::new();
+            for unit in 1..=arrived {
+                let receipt = Uuid::now_v7();
+                orders.receipts.insert(receipt);
+                let on = if unit == 1 { day(1) } else { day(3) };
+                costs.extend(share(unit, 1).linked(&bills[&id], receipt, on, String::new()));
+            }
+            let mut held = Vec::new();
+            for (basis, p) in clearings(costs, &bills, None, orders, &[]).unwrap() {
+                assert!(p.is_balanced());
+                for l in p.lines.iter().filter(|l| l.account == "1250") {
+                    assert_eq!(basis, Some(Basis::Accrual));
+                    held.push((p.date, l.debit - l.credit));
+                }
+            }
+            held.sort();
+            held
+        };
+        let booked = (day(2), d("66.67"));
+        let received = (day(3), d("-33.34"));
+        assert_eq!(run(1, None), [booked]);
+        assert_eq!(run(2, None), [booked, received]);
+        assert_eq!(run(2, Some(day(4))), [booked, received, (day(4), d("-33.33"))]);
     }
 
     /// A credit note of 200 applied on 5 March to a bill of 1,000 is no cost on the cash basis while the bill is not paid: its
@@ -5381,7 +5565,7 @@ mod tests {
                 memo: String::new(),
             };
             let bills = HashMap::from([(note.id, note), (bill.id, bill)]);
-            let entries = clearings(vec![cost], &bills, rules_from);
+            let entries = clearings(vec![cost], &bills, rules_from, OrderStock::default(), &[]).unwrap();
             let cash = entries.iter().filter(|e| e.0 == Some(Basis::Cash));
             let cost = |p: &Posting| -> Decimal {
                 p.lines.iter().filter(|l| l.account == acct::COST_OF_SALES).map(|l| l.debit - l.credit).sum()
@@ -5396,6 +5580,56 @@ mod tests {
         assert_eq!(run(&["2026-03-04"], None), [on("2026-03-05", "100")]);
         let from = Date::from_calendar_date(2026, time::Month::March, 6).unwrap();
         assert_eq!(run(&["2026-03-10"], Some(from)), [on("2026-03-05", "200")]);
+    }
+
+    #[test]
+    fn exchange_keeps_the_receipts_own_rounding() {
+        let received = v::parse_date("2026-03-01").unwrap();
+        for (net, fx, price) in [("1000", "-24.28", "0"), ("1050", "-25.50", "205.79")] {
+            let bill = purchase("2026-03-03", net, |e| {
+                (e.currency, e.exchange_rate) = ("EUR".into(), Some(d("4.091429")));
+            });
+            let link = ReceiptBill {
+                expense_id: bill.id,
+                quantity: d("50"),
+                amount: d("4115.71"),
+                part: 0,
+                billed: Some((d("50"), d("50"))),
+                rate: Some(d("4.115714")),
+                foreign: Some(d("1000")),
+                legacy_cash: false,
+            };
+            let exchange = link.exchange(&bill, received).unwrap().1;
+            let difference = link.price(&bill, received).map_or(Decimal::ZERO, |p| p.1);
+            assert_eq!((exchange, difference), (d(fx), d(price)));
+            assert_eq!(link.amount + exchange + difference, link.cost(&bill));
+        }
+    }
+
+    #[test]
+    fn exchange_keeps_each_share_of_a_split_receipt() {
+        let bill = purchase("2026-03-03", "3.33", |e| {
+            (e.currency, e.exchange_rate) = ("EUR".into(), Some(d("4.1")));
+        });
+        let receipt = MovementData {
+            quantity: d("3"),
+            foreign: Some(d("10")),
+            receipt_bills: vec![ReceiptBill {
+                expense_id: bill.id,
+                quantity: d("1"),
+                amount: d("13.33"),
+                part: 0,
+                billed: Some((d("1"), d("1"))),
+                rate: Some(d("4")),
+                foreign: None,
+                legacy_cash: false,
+            }],
+            ..Default::default()
+        };
+        let received = v::parse_date("2026-03-01").unwrap();
+        let link = &receipt.shares()[0];
+        assert_eq!(link.price(&bill, received), None);
+        assert_eq!(link.exchange(&bill, received).unwrap().1, d("0.32"));
     }
 
     /// EUR 10,000 of goods billed at 4.10, received at 4.00, and an advance of EUR 4,000 at 3.90 applied on 20 March, in every
@@ -5427,6 +5661,7 @@ mod tests {
                 part: 0,
                 billed: (!linked_by_hand).then(|| (d("100"), d("100"))),
                 rate: (!linked_by_hand).then(|| d("4")),
+                foreign: None,
                 legacy_cash: linked_by_hand,
             };
             let sum = |list: Vec<(Date, Decimal)>| list.iter().map(|x| x.1).sum::<Decimal>();

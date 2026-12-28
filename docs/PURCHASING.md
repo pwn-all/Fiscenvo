@@ -84,13 +84,17 @@ the order is billed (turned into a purchase).
     reserves its units and leaves the goods owed until approval ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
     Each stock allocation credits the matching purchase line's account and dimensions. For a service of AED 100
     followed by goods of AED 1,000, receiving and billing all the goods leaves AED 100 in service expense.
-    A bill received ahead of the goods reserves their cost until delivery. Closing a short delivery
-    releases the unused amount for other receipts or landed costs. Earlier whole-receipt links stay as posted.
+    On the accrual basis, ordered stock billed before delivery goes to 1250 Goods in transit on the bill's
+    booking day (IAS 2.34). This applies to bills booked from the company's `ledger_rules2_from` date, including
+    received e-invoices. Each delivery takes its share into 1200. Of 100 units billed at AED 10 on 28 September,
+    all AED 1,000 are an asset at 30 September. Receiving 60 on 3 October leaves AED 400 in transit and no cost
+    of sales. Closing the delivery short charges that AED 400 to the bill line's account and dimensions on the
+    closing day and releases it for other receipts or landed costs. The cash basis follows payments and receipts.
   - goods of an order in another currency come in at the order's price and the Central Bank's rate of the day they are
     received (IAS 21.21-22; the order's rate on its own day, and when none can be had), kept on the receipt
     (`exchange_rate`) with the line's amount in that currency (`foreign`), which is converted and rounded once. When their bill comes later, what the rate moved in between is an exchange difference on 7300 on the
-    bill's day (IAS 21.28), never a price of the goods: EUR 1,000 received at 4.00 and billed at 4.108401 stays 4,000.00 in
-    stock and books 108.40 to 7300. Goods billed before they arrive cost what the bill booked. Receipts recorded without a
+    bill's day (IAS 21.28). At the order price the receipt keeps its own rounded value. EUR 1,000 received at 4.115714
+    and billed at 4.091429 stays AED 4,115.71 in stock and credits AED 24.28 to 7300. Goods billed before they arrive cost what the bill booked. Receipts recorded without a
     rate keep the bill's whole difference as price;
   - stock costs what the supplier charges (IAS 2.10-11). When the bill's price or VAT that cannot be
     recovered makes the goods cost more or less than the order's price they came in at, the difference moves to the goods

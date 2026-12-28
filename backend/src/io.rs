@@ -968,6 +968,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
         applied_with: None,
         by: None,
         cheque: None,
+        cheque_date: None,
         reverse_settlement: false,
         credited_vat: None,
         cleared: None,

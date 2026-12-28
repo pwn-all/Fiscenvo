@@ -1772,7 +1772,7 @@ fn bill_data(
         lines.push(PurchaseLine {
             description: if l.description.trim().is_empty() { po.number.clone() } else { l.description.clone() },
             category: if stock(l) { "cost_of_sales" } else { "other" }.into(),
-            // The item's purchase account (B116); stock stays on cost of sales until its receipt moves it to stock.
+            // Stock clears against the matching bill line, including its dimensions.
             account: item(l).filter(|_| !stock(l)).and_then(|i| i.data.purchase_account.clone()),
             dims: item(l).map(|i| i.data.dims.clone()).unwrap_or_default(),
             net_amount: b.net,
@@ -2138,6 +2138,7 @@ fn receipt_shares(
             amount: through - cost,
             billed: b.of.map(|of| (of - b.left, of)),
             rate: None,
+            foreign: None,
             legacy_cash: false,
         });
         cost = through;
@@ -2190,9 +2191,34 @@ fn bill_queues(po: &Po) -> Vec<VecDeque<Billed>> {
     queues
 }
 
-/// A bill may arrive first. Its undelivered units still need their cost, so
-/// another receipt or a landed charge cannot take it while the order is open.
-pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<items::ReceiptBill>> {
+/// Stock on billed orders. A manual receipt against the same purchase has no part in the delivery.
+#[derive(Default)]
+pub(crate) struct OrderStock {
+    pub receipts: BTreeSet<Uuid>,
+    pub pending: Vec<(items::ReceiptBill, Option<time::Date>)>,
+}
+
+impl OrderStock {
+    pub fn add(&mut self, po: &Po, tracked: &BTreeSet<Uuid>) -> AppResult<()> {
+        self.receipts.extend(po.doc.receipts.iter().flat_map(|r| &r.movements));
+        let closed = v::version(&po.doc.closed_at)?.map(|t| t.to_offset(time::macros::offset!(+4)).date());
+        if closed.is_none() && !po.can_receive() {
+            return Ok(());
+        }
+        for (line, mut queue) in po.doc.input.lines.iter().zip(bill_queues(po)) {
+            let expected = line.billed.min(line.quantity) - line.received;
+            if expected > Decimal::ZERO && line.item_id.is_some_and(|id| tracked.contains(&id)) {
+                receipt_shares(&mut queue, NONE, line.received, Decimal::ZERO);
+                let cost = line.unit_price * po.doc.input.fx();
+                let links = receipt_shares(&mut queue, NONE, expected, cost);
+                self.pending.extend(links.into_iter().map(|b| (b, closed)));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn order_stock(st: &AppState, ctx: &CompanyCtx, items: &[items::Item]) -> AppResult<OrderStock> {
     let rows = sqlx::query(
         "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders
          WHERE company_id=$1 AND expense_id IS NOT NULL AND status IN ('partially_billed','billed')",
@@ -2200,28 +2226,18 @@ pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    let mut pending = Vec::new();
+    let tracked = items.iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
+    let mut stock = OrderStock::default();
     for row in &rows {
-        let po = decode(ctx, row)?;
-        if !po.can_receive() {
-            continue;
-        }
-        for (line, mut queue) in po.doc.input.lines.iter().zip(bill_queues(&po)) {
-            let Some(item) = line.item_id else { continue };
-            let expected = line.billed.min(line.quantity) - line.received;
-            if expected > Decimal::ZERO {
-                receipt_shares(&mut queue, NONE, line.received, Decimal::ZERO);
-                let cost = line.unit_price * po.doc.input.fx();
-                pending.push((item, receipt_shares(&mut queue, NONE, expected, cost)));
-            }
-        }
+        stock.add(&decode(ctx, row)?, &tracked)?;
     }
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tracked: BTreeSet<_> =
-        items::load_items(st, ctx).await?.into_iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
-    Ok(pending.into_iter().filter(|(id, _)| tracked.contains(id)).flat_map(|(_, links)| links).collect())
+    Ok(stock)
+}
+
+/// Undelivered units reserve their cost against other receipts and landed charges while the order is open.
+pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<items::ReceiptBill>> {
+    let stock = order_stock(st, ctx, &items::load_items(st, ctx).await?).await?;
+    Ok(stock.pending.into_iter().filter(|x| x.1.is_none()).map(|x| x.0).collect())
 }
 
 /// Save new allocations inside the order transaction. A pending bill reserves
@@ -2513,10 +2529,13 @@ async fn close(
     if !(allowed(&po.status, "close") || (po.status == "billed" && po.can_receive())) {
         return Err(not_allowed(&po.status));
     }
+    let mut tx = ctx.begin(&st.db).await?;
+    let before = effects(&mut tx, &ctx, &po).await?;
     po.status = "billed".into();
     po.doc.closed_at = Some(now());
-    let mut tx = ctx.begin(&st.db).await?;
     save_in(&mut tx, &ctx, &mut po).await?;
+    let after = effects(&mut tx, &ctx, &po).await?;
+    items::ensure_effects_open(&st, &ctx, &before, &after).await?;
     ctx.audit_tx(&mut tx, "purchase_order.closed", json!({ "purchase_order_id": id })).await?;
     tx.commit().await?;
     Ok(Json(with_holds(&st, &ctx, &po).await?))
@@ -3398,6 +3417,7 @@ mod tests {
             part: 0,
             billed: None,
             rate: Some(d("4")),
+            foreign: None,
             legacy_cash: false,
         };
         let lot = |code: &str| items::LotLine { lot: Some(code.into()), quantity: d("1"), ..Default::default() };

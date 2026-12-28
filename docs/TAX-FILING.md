@@ -433,6 +433,11 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
 - What is taken back is the input tax on the unpaid share of the consideration: a bill half paid before the six months
   end gives back half its input tax, and each later payment recovers its share, in the return of the day it is paid,
   until the last one recovers the rest (each step rounded on the running total, so the pieces add up exactly).
+- For each instalment settled by a [register cheque](BANK.md#cheques), the six months run from the later
+  of the bill's due date and the date written on that cheque. Payment counts when the bank clears it.
+  A returned, bounced or cancelled cheque leaves its share subject to the bill's due date, as does a payment
+  without a recorded cheque date. On rent due 1 January, a cheque dated 1 October and cleared 15 October
+  leaves the input tax on its instalment in place.
 - For [partial exemption](#partial-exemption), the reduction uses the amount recovered in the original VAT period
   (Executive Regulation Art. 55(7)). A bill due 31 March with AED 50 residual VAT recovered at 50% gives back AED 25
   in the return covering 1 October. Paying the full bill restores AED 25. For a VAT group, the original group

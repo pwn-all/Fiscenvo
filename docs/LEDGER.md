@@ -23,7 +23,7 @@ Regulation Art. 61).
 ## Chart of accounts
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
-1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1450 Advances to suppliers ([PURCHASING.md](PURCHASING.md#supplier-advances)), 1460 Employee advances and loans ([PAYROLL.md](PAYROLL.md#loans-and-advances)), 1500 Property and equipment,
+1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1250 Goods in transit (current asset, working capital), 1300 VAT recoverable, 1400 Prepaid expenses, 1450 Advances to suppliers ([PURCHASING.md](PURCHASING.md#supplier-advances)), 1460 Employee advances and loans ([PAYROLL.md](PAYROLL.md#loans-and-advances)), 1500 Property and equipment,
 1590 Accumulated depreciation, 2000 Payables (also stock received and landed costs owed until their purchase posts, [ITEMS.md](ITEMS.md#ledger-postings-itemspostings)), 2050 Due to principals (what a disclosed agent billed for its
 principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
 2210 Employee reimbursements payable, 2300 Gratuity provision, 2310 Pension contributions payable ([PAYROLL.md](PAYROLL.md#pensions)), 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
@@ -44,7 +44,7 @@ document line (branch, cost centre, department), and every report can be filtere
 
 ### Accounts reserved for a role
 
-1105 Retention receivable, 2010 Retention payable, 1120 PDC receivable (cheques in hand), 1170 Undeposited funds, 1190 Margin deposits (restricted cash), 1310 Input VAT
+1105 Retention receivable, 2010 Retention payable, 1120 PDC receivable (cheques in hand), 1170 Undeposited funds, 1190 Margin deposits (restricted cash), 1250 Goods in transit, 1310 Input VAT
 suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2060 PDC payable (cheques issued), 2310 Pension
 contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air ticket
 provision, 2610 Bank borrowings, 2620 Accrued interest payable, 4150 Interest income, 6305 Employer pension
@@ -55,8 +55,8 @@ penalties (`ledger::ROLE_ACCOUNTS`) are kept for a role: retention customers hol
 retention held back on subcontractors' bills ([below](#retention)), cheques of the register held until they clear, and those
 issued until the bank pays them ([BANK.md](BANK.md#cheques)), cheques and cash received and not yet deposited
 ([BANK.md](BANK.md#recorded-receipts)), margins, loans and their interest accrued ([FACILITIES.md](FACILITIES.md)),
-input VAT of
-bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
+ordered stock billed before delivery ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)), input VAT of
+bills unpaid six months after the agreed payment date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
 revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
 ([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans
 ([PAYROLL.md](PAYROLL.md)), receivables written off ([Bad debts](#bad-debts); the code is computed when written off and
@@ -71,7 +71,7 @@ chart shows every role account; `GET /ledger/accounts` gives it with `role`, its
 their codes under the same lock as `POST /ledger/accounts`, so a company's role codes never change. Every posting and
 check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
-to it is refused with `409 no_free_code` (an invoice with retention or releasing it, a bill's retention, a supplier advance or its application to a bill, a loan, a payroll run with
+to it is refused with `409 no_free_code` (an invoice with retention or releasing it, a bill's retention, goods billed ahead of delivery, a supplier advance or its application to a bill, a loan, a payroll run with
 pensions, instalments, savings-scheme contributions, leave or ticket provisions, a staff-benefits line without an
 account of its own, a bill to pay later, a supplier's bad-debt notice, or a bank facility's posting or bank line).
 
@@ -81,7 +81,7 @@ Bank-module codes: bank accounts 1010–1099, cash floats 1001–1009, credit ca
 
 A bill whose input VAT changes after its tax point (`StoredExpense::input_vat_changes`, [TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments))
 books each change on its day, accrual basis, source `input_vat`: VAT taken back while the bill is unpaid six months
-after its due date, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
+after the agreed payment date of each instalment, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
 code of it), and back as the bill is paid; VAT the cash limit takes from a supply after its tax point, or gives back to
 it, moves between 1300 and each eligible purchase line's cost account. Each line keeps its dimensions and its
 Corporate Tax deductibility tag, even on a shared account (CT Law Arts. 32–33). Residual recovery is allocated by
@@ -104,6 +104,7 @@ default account stays out of that company's chart. Moving them now would move po
 |---|---|---|
 | Revenue | On the date of supply ([below](#date-of-supply)), or spread by days over the invoice's service period (`period_start`–`period_end`) | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); credit applied from a credit note takes that note's own lines, accounts and VAT off first ([below](#credit-applied-on-the-cash-basis)); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
+| Ordered stock billed before delivery | From `ledger_rules2_from`, 1250 holds the billed cost until delivery or a short close | The payment clears its share of the goods from the day both payment and receipt are in the books |
 | Advances to suppliers | An asset (1450) until applied to a bill | A cost of the day they are paid (7900 Other expenses); applied to a bill, they move to its accounts and 1300 ([PURCHASING.md](PURCHASING.md#supplier-advances)) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
 | Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision: gratuity is a cost when, and only as far as, money leaves a bank or cash account (10xx) against it, paid from 2300 or from another liability a journal moved it to first (e.g. 2200); money coming back (e.g. a reversed payment) undoes the cost |

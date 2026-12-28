@@ -65,6 +65,7 @@ pub mod acct {
     /// `ROLE_ACCOUNTS`; docs/FACILITIES.md).
     pub const MARGIN_DEPOSITS: &str = "1190";
     pub const INVENTORY: &str = "1200";
+    pub const GOODS_IN_TRANSIT: &str = "1250";
     pub const VAT_INPUT: &str = "1300";
     /// Input VAT a bill recovered and took back while unpaid (Executive Regulation Art. 54(2), Decree-Law Art. 64(2)):
     /// recovered again when paid (`input_vat_postings`).
@@ -235,6 +236,7 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::PDC_RECEIVABLE, "PDC receivable (cheques in hand)", AccountType::Asset),
     (acct::UNDEPOSITED_FUNDS, "Undeposited funds", AccountType::Asset),
     (acct::MARGIN_DEPOSITS, "Margin deposits (restricted cash)", AccountType::Asset),
+    (acct::GOODS_IN_TRANSIT, "Goods in transit", AccountType::Asset),
     (acct::VAT_SUSPENDED, "Input VAT suspended", AccountType::Asset),
     (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
     (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
@@ -494,9 +496,13 @@ pub struct Account {
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
+    settings_on(&st.db, ctx).await
+}
+
+pub(crate) async fn settings_on(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
     let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM ledger_settings WHERE company_id = $1")
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?;
     row.map(|d| open_doc(&ctx.dek, "ledger_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
 }

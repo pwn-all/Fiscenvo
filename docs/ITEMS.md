@@ -287,7 +287,10 @@ entry would land in a closed period, `409 ct_return_approved` when an approved C
 | Opening stock | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
 | Receipt of goods produced (excise event `production`): owed to nobody | 1200 Inventory | 5180 Production costs absorbed |
-| Its purchase posts (receipt linked to an approved expense; on the expense's posting date: its date, or the payment date on the cash basis, but never before the receipt) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
+| Ordered stock billed before arrival, on the bill's booking day (accrual) | 1250 Goods in transit | the bill line's account and dimensions |
+| Those units arrive, on the receipt date (accrual) | 2000 Payables | 1250 Goods in transit |
+| Delivery closed short, for the units still outstanding (accrual) | the bill line's account and dimensions | 1250 Goods in transit |
+| Other linked receipts, when both the receipt and purchase have posted (on payment for the cash basis) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
 | Goods of an order in another currency billed after they came in: what the rate rose by between the two days (the other way round when it fell), on the bill's posting date ([PURCHASING.md](PURCHASING.md)) | 7300 Exchange differences | 2000 Payables |
 | The bill charges more than the price the goods came in at (`price`, on the later of the receipt and the bill's posting date): the share still in the average cost of the stock / the rest | 1200 Inventory / 5000 Cost of sales | 2000 Payables |
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
@@ -318,9 +321,14 @@ the stock valuation (unit-tested). A receipt's own posting never changes when it
 receipt in one period and its bill in the next leave no negative cost of sales behind: the goods are
 owed in between. A bill covering 40 of 100 received units clears the cost of 40 units. Later bills can clear the
 rest. Each receipt's last share takes its remaining fils (IAS 2 paragraphs 10–11 and 34, Cabinet Decision 74/2023
-Art. 2 on inventory and transaction records). A pending, rejected or deleted purchase leaves the receipt owed. Goods paid for before
-they arrive are reclassified on arrival: a purchase booked in a filed VAT period is settled in the
-receipt's open period, and the filed period never changes. Linking a receipt to a purchase is refused
+Art. 2 on inventory and transaction records). A pending, rejected or deleted purchase leaves the receipt owed.
+
+On accrual books, 1250 holds the cost of ordered units outstanding on the bill's booking day (IAS 2.34).
+Each line has one entry for the units received later and those still awaited together. Later deliveries leave
+that entry intact, including in a closed month. Only receipts add to 1200 and stock on hand. The transit
+entries apply from the company's `ledger_rules2_from` date by booking day. Earlier bills clear directly
+against the line's account on delivery. Landed costs and bills brought over at cut-over bypass 1250.
+Linking a receipt to a purchase is refused
 (`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before
 a purchase in a filed period).
 

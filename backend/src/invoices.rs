@@ -4806,6 +4806,7 @@ async fn book_self_billed(
             rate: None,
             rate_missing: None,
             cheque: None,
+            cheque_date: None,
             reverse_settlement: false,
             cash_funded: false,
             paid_on: None,

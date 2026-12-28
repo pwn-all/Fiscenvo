@@ -8331,6 +8331,7 @@ export const zh: Record<string, string> = {
   "err.leases_exist": "租赁登记簿采用完整的国际财务报告准则（IFRS）：请先删除租赁记录。",
   "err.lease_in_use": "租金采购已关联到此租赁：请先解除关联。",
   "lg.assets.needs_accounting": "出售或退回固定资产会更改资产登记簿：此操作需要完整的“会计”访问权限。",
+  "lg.role.1250": "在途物资",
   "lg.role.1450": "向供应商预付款",
   "lg.role.1460": "员工预支款和贷款",
   "lg.role.2310": "应缴养老金供款",

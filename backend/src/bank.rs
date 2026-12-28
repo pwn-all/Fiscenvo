@@ -5400,6 +5400,7 @@ async fn record_links(
             rate: l.rate.or((a.currency != AED).then(|| a.rate())),
             rate_missing: None,
             cheque: None,
+            cheque_date: None,
             reverse_settlement: false,
             cash_funded: false,
             paid_on: None,

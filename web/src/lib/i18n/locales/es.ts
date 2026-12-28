@@ -8938,6 +8938,7 @@ export const es: Record<string, string> = {
   "err.leases_exist": "El registro de arrendamientos utiliza las NIIF completas: elimine primero los arrendamientos.",
   "err.lease_in_use": "Las compras de alquiler están vinculadas a este contrato de arrendamiento: desvincúlelas primero.",
   "lg.assets.needs_accounting": "La venta o devolución de un activo fijo modifica el registro de activos: para ello se requiere acceso completo a la contabilidad.",
+  "lg.role.1250": "Mercancías en tránsito",
   "lg.role.1450": "Anticipos a proveedores",
   "lg.role.1460": "Anticipos y préstamos a empleados",
   "lg.role.2310": "Contribuciones a planes de pensiones a pagar",

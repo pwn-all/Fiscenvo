@@ -1345,6 +1345,31 @@ async fn cheques_settle_imported_documents_only_after_the_cutover() {
     assert_eq!(u.get(&p(&format!("expenses/{bill}"))).await["open_balance"], "0.00");
 }
 
+#[tokio::test]
+async fn quarterly_rent_cheques_keep_the_input_tax() {
+    let Some((mut co, account, _, _)) = start("Oasis Rent Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let supplier = id(&u.post(&p("suppliers"), json!({ "name": "Delta Properties" })).await);
+    let bill = json!({ "date": "2026-01-01", "supplier_name": "Delta Properties", "document_number": "R-11",
+                       "description": "Rent", "category": "rent", "currency": "AED", "net_amount": "12000",
+                       "vat_amount": "600", "treatment": "standard", "due_date": "2026-01-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let schedule = json!({ "direction": "out", "number": "000801", "contact_id": supplier, "amount": "3150",
+                           "date": "2026-01-01", "cheque_date": "2026-01-01", "count": 4, "every_months": 3,
+                           "account_id": account, "links": [{ "id": bill }] });
+    let made = u.post(&p("cheques/schedule"), schedule).await;
+    assert_eq!(made.as_array().unwrap().len(), 4);
+    for c in made.as_array().unwrap() {
+        u.post(&p(&format!("cheques/{}/clear", id(c))), json!({ "date": c["cheque_date"] })).await;
+    }
+    let expense = u.get(&p(&format!("expenses/{bill}"))).await;
+    assert_eq!(expense["input_vat_changes"], json!([]), "{expense}");
+    let t = tb(u, &base, "2026-09-30").await;
+    assert_eq!((t.get("1300"), t.get("1310")), (dec("600"), dec("0")));
+}
+
 /// Issued cheques by schedule pay one bill in instalments, never more than it owes; a cheque the bank paid only in
 /// part gives the rest back to the bill and clears for what was paid.
 #[tokio::test]

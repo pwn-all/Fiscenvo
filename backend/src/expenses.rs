@@ -293,6 +293,9 @@ pub struct BillPayment {
     /// bank when the bank pays the cheque (`cleared`); recorded and changed only by the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cheque: Option<Uuid>,
+    /// Agreed payment date of this instalment, distinct from handover and bank clearance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheque_date: Option<String>,
     /// On new returns only. Keep earlier settlements as posted, including their exchange rounding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverse_settlement: bool,
@@ -328,6 +331,7 @@ impl Default for BillPayment {
             rate: None,
             rate_missing: None,
             cheque: None,
+            cheque_date: None,
             reverse_settlement: false,
             cash_funded: false,
             paid_on: None,
@@ -1947,7 +1951,7 @@ pub struct StoredExpense {
     /// Under "defer input VAT until verified" (B177): its box 9 input tax is out of the returns from its tax point until
     /// the release day (`None`: still deferred). Set by `filings::deferrals` where returns and the books are worked out.
     pub deferral: Option<Deferral>,
-    /// `ledger::Rules::credited` of its company, for a bill brought over (`input_vat_changes_with`).
+    /// The company's `ledger::Rules::credited` for input VAT and stock clearings.
     pub(crate) rules_from: Option<time::Date>,
 }
 
@@ -2059,10 +2063,37 @@ impl StoredExpense {
             "retention" if six && p.amount < Decimal::ZERO => v::parse_date(&p.date).map(unpaid_reduced_on),
             _ => p.money_day(),
         };
+        // Only a live instalment extends the bill's terms. A return cancels the holding before it, leaving
+        // earlier collections and any fresh presentation on their own dates (cheques::live).
+        let mut returned = std::collections::HashSet::new();
+        let instalments: Vec<_> = d
+            .paid()
+            .iter()
+            .rev()
+            .filter_map(|p| {
+                let id = p.cheque?;
+                if p.amount < Decimal::ZERO {
+                    returned.insert(id);
+                    return None;
+                }
+                if returned.contains(&id) && p.cleared.is_none() {
+                    return None;
+                }
+                let until = unpaid_reduced_on(v::parse_date(p.cheque_date.as_deref()?)?);
+                Some((until, p.money_day(), p.amount))
+            })
+            .collect();
         let unpaid = |t: Date, six: bool| {
             let paid: Decimal =
                 d.paid().iter().filter(|p| dated(p, six).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
-            (payable - paid).max(Decimal::ZERO)
+            // The bill's own deadline applies to all of it. Until a later cheque deadline only the
+            // uncleared share waits, so a collection never counts twice.
+            let waiting: Decimal = instalments
+                .iter()
+                .filter(|(until, paid, _)| six && t < *until && paid.is_none_or(|day| t < day))
+                .map(|x| x.2)
+                .sum();
+            (payable - paid - waiting).max(Decimal::ZERO)
         };
         let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
         let reduced_on = reduced_on.filter(|r| current || self.imported.is_none_or(|cut| *r > cut));
@@ -2120,6 +2151,7 @@ impl StoredExpense {
                 .into_iter()
                 .flatten()
                 .chain(d.paid().iter().flat_map(|p| [dated(p, true), dated(p, false)]).flatten())
+                .chain(instalments.iter().map(|x| x.0))
                 .chain(credits.iter().map(|c| c.0))
                 .map(|t| t.max(first))
                 .collect();
@@ -2708,7 +2740,8 @@ pub(crate) async fn insert_row(
     let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", id, &data).await?;
     let r = sqlx::query(
         "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by, liability_on) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING created_at, updated_at",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING created_at, updated_at, \
+         (SELECT ledger_rules2_from FROM companies WHERE id = $2) AS rules_from",
     )
     .bind(id)
     .bind(ctx.id)
@@ -2741,7 +2774,7 @@ pub(crate) async fn insert_row(
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
         deferral: None,
-        rules_from: None,
+        rules_from: r.get("rules_from"),
     })
 }
 
@@ -4225,6 +4258,7 @@ pub(crate) async fn apply_in(
         rate: (c.fx() != b.fx()).then(|| c.fx()),
         rate_missing: None,
         cheque: None,
+        cheque_date: None,
         reverse_settlement: false,
         cleared: None,
         voucher: None,
@@ -6034,6 +6068,50 @@ mod tests {
             holidays: Default::default(),
         };
         assert_eq!(crate::filings::vat_period(&quarters, reduced).start, day("2027-07-01"));
+    }
+
+    #[test]
+    fn rent_instalments_have_their_own_six_months() {
+        let due = "2026-01-01";
+        let mut bill = unpaid_bill("12000", due, &[]);
+        bill.data.date = due.into();
+        let payment = |day: &str| BillPayment {
+            id: Uuid::now_v7(),
+            date: due.into(),
+            amount: d("3150"),
+            method: "cheque".into(),
+            cheque: Some(Uuid::now_v7()),
+            cheque_date: Some(day.into()),
+            cleared: Some(crate::invoices::Deposit { date: day.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        bill.data.payments = Some([due, "2026-04-01", "2026-07-01", "2026-10-01"].map(payment).to_vec());
+        assert!(changes(&bill).is_empty());
+        let last = |e: &mut StoredExpense, on: &str| {
+            e.data.payments.as_mut().unwrap()[3].cleared.as_mut().unwrap().date = on.into();
+        };
+        last(&mut bill, "2026-10-15");
+        assert!(changes(&bill).is_empty());
+        last(&mut bill, "2027-04-15");
+        assert_eq!(
+            changes(&bill),
+            [("2027-04-02".into(), "unpaid", d("-150")), ("2027-04-15".into(), "paid", d("150"))]
+        );
+        let payments = bill.data.payments.as_mut().unwrap();
+        payments[3].cleared = None;
+        let cheque = payments[3].cheque;
+        let mut undated = bill.clone();
+        undated.data.payments.as_mut().unwrap()[3].cheque_date = None;
+        let reduced = [("2026-07-02".into(), "unpaid", d("-150"))];
+        assert_eq!(changes(&undated), reduced);
+        bill.data.payments.as_mut().unwrap().push(BillPayment {
+            cheque,
+            date: "2026-10-01".into(),
+            amount: d("-3150"),
+            method: "cheque".into(),
+            ..Default::default()
+        });
+        assert_eq!(changes(&bill), reduced);
     }
 
     /// B040 (Executive Regulation Art. 54(2); VATP017; Decree-Law Art. 64(2)-(3)): input tax on what a bill still owes

@@ -1662,6 +1662,7 @@ mod tests {
         assert_eq!(default_subtype("1001", None, Asset), "cash", "a cash float");
         assert_eq!(default_subtype("1171", Some("1170"), Asset), "cash", "undeposited funds on a moved code");
         assert_eq!(default_subtype("1120", Some("1120"), Asset), "current", "post-dated cheques are not cash yet");
+        assert_eq!(default_subtype("1251", Some("1250"), Asset), "current");
         assert_eq!(default_subtype("1590", None, Asset), "ppe");
         assert_eq!(default_subtype("1600", None, Asset), "non_current");
         assert_eq!(default_subtype("2640", Some("2640"), Liability), "borrowings_non_current");
@@ -1689,6 +1690,18 @@ mod tests {
         let all = chart(&s);
         let of = |c: &str| all.iter().find(|a| a.code == c).unwrap().subtype;
         assert_eq!((of("2610"), of("1010")), ("borrowings_non_current", "cash"));
+    }
+
+    #[test]
+    fn goods_in_transit_are_working_capital() {
+        let postings = [
+            post("2026-09-28", "expense", &[("5000", "1000"), ("2000", "-1000")]),
+            post("2026-09-28", "stock", &[("1250", "1000"), ("5000", "-1000")]),
+        ];
+        let period = [(day("2026-09-01"), day("2026-09-30"))];
+        let rows = cash_flow(&fixture(), &postings, &period, &CashDocuments::default(), false);
+        assert_eq!((amount(&rows, "1250", 0), amount(&rows, "2000", 0)), (d("-1000"), d("1000")));
+        assert_eq!(amount(&rows, "operating_activities", 0), Decimal::ZERO);
     }
 
     #[test]

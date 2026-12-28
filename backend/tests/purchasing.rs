@@ -1911,7 +1911,7 @@ async fn received_lines_bill_the_order_line_of_their_item() {
             "POST",
             &format!("{base}/items"),
             Some(json!({ "name": "Toner TN-2420", "item_type": "G", "unit_code": "H87", "price": "120",
-                         "barcode": "5901234123457" })),
+                         "track_stock": true, "barcode": "5901234123457" })),
         )
         .await["id"]
         .clone();
@@ -1952,6 +1952,17 @@ async fn received_lines_bill_the_order_line_of_their_item() {
     .await;
     let o = ceo.ok("GET", &format!("{pos}/{po_id}"), None).await;
     assert_eq!((o["lines"][0]["billed"].as_str(), o["lines"][1]["billed"].as_str()), (Some("0"), Some("12")), "{o}");
+    let day = fiscenvo::invoices::today();
+    let books = async |b: &mut Browser, on: time::Date| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={on}"), None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+        ["1200", "1250", "5000", "7900"].map(|code| tb_amount(&tb, code))
+    };
+    assert_eq!(books(&mut ceo, day).await, aed(["0", "1200", "0", "0"]));
+    let arrival = day.next_day().unwrap();
+    let receipt = json!({ "date": arrival.to_string(), "lines": [{ "line": 1, "quantity": "12" }] });
+    ceo.ok("POST", &format!("{pos}/{po_id}/receive"), Some(receipt)).await;
+    assert_eq!(books(&mut ceo, arrival).await, aed(["1200", "0", "0", "0"]));
 }
 
 #[tokio::test]
@@ -2161,18 +2172,63 @@ async fn purchases_are_checked_field_by_field() {
     assert_eq!(list.as_array().map(Vec::len), Some(0), "nothing was recorded");
 }
 
-/// An order of 100 units of a stock item at AED 10, sent and received in full on 5 November 2026.
-async fn received(b: &mut Browser, base: &str) -> (String, Value) {
+/// An order of 100 units of a stock item at AED 10.
+async fn ordered(b: &mut Browser, base: &str, date: &str) -> (String, Value) {
     let item = json!({ "name": "Toner", "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": true });
     let item = b.ok("POST", &format!("{base}/items"), Some(item)).await;
-    let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+    let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" }, "issue_date": date,
         "currency": "AED", "lines": [{ "item_id": item["id"], "description": "Toner", "quantity": "100", "unit_code": "H87",
         "unit_price": "10", "tax_category": "S" }] });
     let po = b.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
     let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
     b.ok("POST", &format!("{url}/mark-sent"), None).await;
-    b.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-11-05", "receive_all": true }))).await;
     (url, item["id"].clone())
+}
+
+async fn received(b: &mut Browser, base: &str) -> (String, Value) {
+    let (url, item) = ordered(b, base, "2026-11-01").await;
+    b.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-11-05", "receive_all": true }))).await;
+    (url, item)
+}
+
+#[tokio::test]
+async fn billed_goods_stay_in_transit_until_delivery_or_close() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut b, base, _) = company(&app, &inbox, "intransit").await;
+    let (po, item) = ordered(&mut b, &base, "2026-09-01").await;
+    let reports = format!("{base}/ledger/reports");
+    let books = async |b: &mut Browser, day: &str, balances: [i64; 5]| {
+        let tb = b.ok("GET", &format!("{reports}/trial-balance?as_of={day}"), None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+        let got = ["1200", "1250", "5000", "1300", "2000"].map(|c| tb_amount(&tb, c));
+        assert_eq!(got, balances.map(Decimal::from), "{tb}");
+        let aged = b.ok("GET", &format!("{reports}/aged-payables?as_of={day}"), None).await;
+        assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+        assert!(aged["reconciliation"]["unbilled"].as_array().unwrap().is_empty(), "{aged}");
+    };
+    let profit = async |b: &mut Browser, from: &str, to: &str| {
+        let pl = b.ok("GET", &format!("{reports}/profit-and-loss?from={from}&to={to}"), None).await;
+        num(&pl["net_profit"])
+    };
+    let bill = json!({ "date": "2026-09-28", "document_number": "R-100" });
+    b.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    let september = [0, 1000, 0, 50, -1050];
+    books(&mut b, "2026-09-28", september).await;
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-09-30" }))).await;
+    let receipt = json!({ "date": "2026-10-03", "lines": [{ "line": 0, "quantity": "60" }] });
+    b.ok("POST", &format!("{po}/receive"), Some(receipt)).await;
+    let october = [600, 400, 0, 50, -1050];
+    books(&mut b, "2026-10-03", october).await;
+    assert_eq!(profit(&mut b, "2026-10-01", "2026-10-03").await, Decimal::ZERO);
+    let stock = b.ok("GET", &format!("{base}/items/{}", item.as_str().unwrap()), None).await;
+    assert_eq!(num(&stock["stock"]["value"]), 600.into());
+    b.ok("POST", &format!("{po}/close"), None).await;
+    let closed = fiscenvo::invoices::today();
+    books(&mut b, "2026-09-30", september).await;
+    books(&mut b, &closed.previous_day().unwrap().to_string(), october).await;
+    books(&mut b, &closed.to_string(), [600, 0, 400, 50, -1050]).await;
+    assert_eq!(profit(&mut b, "2025-10-01", "2026-09-30").await, Decimal::ZERO);
+    assert_eq!(profit(&mut b, "2026-10-01", &closed.to_string()).await, Decimal::from(-400));
 }
 
 /// 1200 Inventory, 5000 Cost of sales, 1300 Input VAT and 2000 Payables at the end of November 2026.
