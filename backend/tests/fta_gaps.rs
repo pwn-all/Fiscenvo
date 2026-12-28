@@ -5395,6 +5395,84 @@ async fn purchase_csv_keeps_customs_value_and_the_original_supply_date() {
     assert_eq!(field("supply_date"), Some("2026-03-31"));
 }
 
+/// Purchases exported from one company and read into another as the import page sends them: an unpaid bill of 420, a client
+/// dinner of 315 paid when bought and a bill of 210 with 60 paid leave the same trial balance: 570 owed, 375 paid.
+#[tokio::test]
+async fn exported_purchases_keep_what_is_owed_and_their_category() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let Some((_, mut other, copy, _)) = setup(true).await else { return };
+    let bought = |n: &str, category: &str, net: &str, vat: &str| {
+        json!({ "date": "2026-03-10", "supplier_name": "Gulf Paper", "document_number": n, "description": n,
+                "category": category, "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard" })
+    };
+    let mut unpaid = bought("B-1", "office", "400", "20");
+    unpaid["due_date"] = json!("2026-04-10");
+    b.ok("POST", &format!("{base}/expenses"), Some(unpaid)).await;
+    b.ok("POST", &format!("{base}/expenses"), Some(bought("B-2", "entertainment", "300", "15"))).await;
+    let mut part = bought("B-3", "cost_of_sales", "200", "10");
+    part["due_date"] = json!("2026-04-10");
+    let part = b.ok("POST", &format!("{base}/expenses"), Some(part)).await;
+    let pay = json!({ "date": "2026-03-20", "amount": "60", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{}/payments", part["id"].as_str().unwrap()), Some(pay)).await;
+
+    let csv = String::from_utf8(download(&b, &format!("{base}/export/expenses.csv")).await).unwrap();
+    let cells = |line: &str| line.split(',').map(|c| c.trim_matches('"').to_string()).collect::<Vec<_>>();
+    let mut lines = csv.trim_start_matches('\u{feff}').lines();
+    let head = cells(lines.next().unwrap());
+    let mut said = Vec::new();
+    let rows: Vec<Value> = lines
+        .map(|l| {
+            let row = cells(l);
+            let get = |k: &str| row[head.iter().position(|h| h == k).unwrap()].clone();
+            said.push((get("document_number"), get("category"), get("due_date"), get("paid"), get("paid_at")));
+            // As `mapExpense` (web/src/lib/importers.ts) reads them.
+            let mut out = json!({ "date": get("date"), "supplier_name": get("supplier_name"), "description": get("description"),
+                "document_number": get("document_number"), "category": get("category"), "currency": "AED",
+                "net_amount": get("net_amount"), "vat_amount": get("vat_amount"), "treatment": get("treatment"),
+                "recoverable_percent": get("recoverable_percent") });
+            if get("due_date").is_empty() {
+                out["paid_at"] = json!(get("paid_at"));
+            } else {
+                out["due_date"] = json!(get("due_date"));
+                if get("paid") != "0" {
+                    out["payments"] = json!([{ "date": get("paid_at"), "amount": get("paid"), "method": "bank_transfer" }]);
+                }
+            }
+            out
+        })
+        .collect();
+    said.sort();
+    let s = |v: [&str; 5]| (v[0].into(), v[1].into(), v[2].into(), v[3].into(), v[4].into());
+    let expected: [(String, String, String, String, String); 3] = [
+        s(["B-1", "office", "2026-04-10", "0", ""]),
+        s(["B-2", "entertainment", "", "315", "2026-03-10"]),
+        s(["B-3", "cost_of_sales", "2026-04-10", "60", "2026-03-20"]),
+    ];
+    assert_eq!(said, expected);
+    let done = other.ok("POST", &format!("{copy}/import/expenses"), Some(json!({ "rows": rows }))).await;
+    assert_eq!((done["created"]["expenses"].as_u64(), &done["errors"]), (Some(3), &json!([])), "{done}");
+    let balances = async |b: &mut Browser, base: &str| {
+        let r = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-03-31&basis=accrual"), None).await;
+        let mut rows: Vec<(String, rust_decimal::Decimal)> = r["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{r}"))
+            .iter()
+            .map(|a| {
+                let n = |k: &str| a[k].as_str().and_then(|x| x.parse().ok()).unwrap_or(rust_decimal::Decimal::ZERO);
+                (a["code"].as_str().unwrap().to_string(), n("debit") - n("credit"))
+            })
+            .collect();
+        rows.retain(|(_, net)| !net.is_zero());
+        rows.sort();
+        rows
+    };
+    let (first, second) = (balances(&mut b, &base).await, balances(&mut other, &copy).await);
+    assert_eq!(first, second);
+    let of = |code: &str| first.iter().find(|(c, _)| c == code).map(|(_, net)| net.to_string().parse::<f64>().unwrap());
+    // 420 + 150 owed; 315 + 60 out of the bank; no VAT is recovered on the dinner, so it costs 315.
+    assert_eq!((of("2000"), of("1010"), of("6500")), (Some(-570.0), Some(-375.0), Some(315.0)), "{first:?}");
+}
+
 #[tokio::test]
 async fn faf_preserves_signed_foreign_income_parts_from_the_bank() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };

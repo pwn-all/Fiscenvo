@@ -215,7 +215,20 @@ export const en = {
 	'v.bad_signature': 'The package signature is broken: it was changed after signing or signed with another key.',
 	'v.not_wasm': 'The package does not contain a WebAssembly module.',
 	'v.manifest_invalid': 'The package manifest cannot be read.',
-	'fprov.plugin': 'Through the filing plugin {name}'
+	'fprov.plugin': 'Through the filing plugin {name}',
+	'plg.last_error': '{job} failed on {date}: {error}.',
+	'plg.given_up': 'It is not tried again.',
+	'plg.job.event': 'Event',
+	'plg.job.webhook': 'Webhook',
+	'plg.job.schedule': 'Schedule',
+	'plg.err.not_supported': 'the plugin does not implement it',
+	'plg.err.plugin_failed': 'the plugin stopped with an error',
+	'plg.err.not_permitted': 'it is switched off or lacks the permission',
+	'plg.err.no_background_grant': 'its background access has ended: allow the permissions again',
+	'plg.err.validation_failed': 'Fiscenvo refused the data it sent',
+	'plg.err.internal': 'an internal error',
+	'notice.plugin_failed': 'Background work of the plugin {title} failed and was given up on {date}.',
+	'notice_cta.plugin_failed': 'Open the plugin',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -425,5 +438,18 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.bad_signature': 'توقيع الحزمة غير صالح: عُدّلت بعد التوقيع أو وُقّعت بمفتاح آخر.',
 	'v.not_wasm': 'لا تحتوي الحزمة على وحدة WebAssembly.',
 	'v.manifest_invalid': 'تعذّرت قراءة ملف تعريف الحزمة.',
-	'fprov.plugin': 'من خلال المكون الإضافي لتقديم الإقرارات الضريبية {name}'
+	'fprov.plugin': 'من خلال المكون الإضافي لتقديم الإقرارات الضريبية {name}',
+	'plg.last_error': 'فشل {job} في {date}: {error}.',
+	'plg.given_up': 'لن تُعاد المحاولة.',
+	'plg.job.event': 'الحدث',
+	'plg.job.webhook': 'الويب هوك',
+	'plg.job.schedule': 'الجدولة',
+	'plg.err.not_supported': 'الإضافة لا تدعم ذلك',
+	'plg.err.plugin_failed': 'توقفت الإضافة بسبب خطأ',
+	'plg.err.not_permitted': 'الإضافة متوقفة أو تنقصها الصلاحية',
+	'plg.err.no_background_grant': 'انتهت صلاحية عملها في الخلفية: امنح الصلاحيات مجددًا',
+	'plg.err.validation_failed': 'رفض Fiscenvo البيانات التي أرسلتها',
+	'plg.err.internal': 'خطأ داخلي',
+	'notice.plugin_failed': 'فشل عمل الإضافة {title} في الخلفية وتوقفت محاولاته في {date}.',
+	'notice_cta.plugin_failed': 'فتح الإضافة',
 };

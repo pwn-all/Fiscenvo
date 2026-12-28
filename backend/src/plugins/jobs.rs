@@ -429,6 +429,53 @@ pub async fn hook_urls(st: &AppState, i: &Install) -> AppResult<Vec<Value>> {
         .collect())
 }
 
+/// The latest failure of an install's background work, for its page: what ran, the error's code and when. Jobs are kept
+/// for a week.
+pub async fn last_failure(st: &AppState, install: Uuid) -> AppResult<Option<Value>> {
+    let row = sqlx::query(
+        "SELECT kind, name, state, last_error, COALESCE(error_at, created_at) AS at FROM plugin_jobs \
+         WHERE install_id = $1 AND last_error IS NOT NULL ORDER BY COALESCE(error_at, created_at) DESC, id DESC LIMIT 1",
+    )
+    .bind(install)
+    .fetch_optional(&st.db)
+    .await?;
+    Ok(row.map(|r| {
+        // Kept by an earlier version as the server's own words.
+        let code =
+            |e: String| if e.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') { e } else { "internal".into() };
+        json!({ "kind": r.get::<String, _>("kind"), "name": r.get::<String, _>("name"),
+                "error": code(r.get("last_error")), "given_up": r.get::<String, _>("state") == "failed",
+                "at": crate::rfc3339(r.get("at")) })
+    }))
+}
+
+/// The bell's notices for owners and admins: an event or webhook job of a plugin that is on was given up. One per plugin
+/// and job (`key`), so it rings once.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if ctx.role < Role::Admin {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for i in super::load_all(st, ctx.id).await?.iter().filter(|i| i.enabled) {
+        let failed: Option<(Uuid, time::OffsetDateTime)> = sqlx::query_as(
+            "SELECT id, COALESCE(error_at, created_at) FROM plugin_jobs WHERE install_id = $1 AND state = 'failed' \
+             AND last_error IS NOT NULL \
+             ORDER BY COALESCE(error_at, created_at) DESC, id DESC LIMIT 1",
+        )
+        .bind(i.id)
+        .fetch_optional(&st.db)
+        .await?;
+        if let Some((job, at)) = failed {
+            out.push(json!({
+                "code": "plugin_failed", "key": format!("plugin_failed:{job}"), "tone": "warn",
+                "date": at.to_offset(crate::crm::UAE).date().to_string(), "title": i.manifest.name,
+                "href": format!("/c/{}/settings/plugins/{}", ctx.id, i.id),
+            }));
+        }
+    }
+    Ok(out)
+}
+
 /// `POST /api/plugin-hooks/:install/:name/:secret`: queued for the plugin's `on_webhook` (which checks
 /// the sender's own signature). Unknown, revoked or switched-off addresses get 404.
 pub async fn receive(
@@ -501,7 +548,8 @@ async fn ensure_schedules(st: &AppState, install: Uuid, completed: Option<(Uuid,
     .await?;
     if let Some((id, attempts, error)) = completed {
         let changed = sqlx::query(
-            "UPDATE plugin_jobs SET state = 'done', lease_until = NULL, last_error = $2 \
+            "UPDATE plugin_jobs SET state = 'done', lease_until = NULL, last_error = $2, \
+                    error_at = CASE WHEN $2::text IS NOT NULL THEN now() END \
              WHERE id = $1 AND state = 'running' AND attempts = $3",
         )
         .bind(id)
@@ -639,7 +687,12 @@ async fn run_one(st: &AppState, r: &sqlx::postgres::PgRow) -> AppResult<bool> {
         Ok(ctx) => match runtime::call(st, &ctx, &i, export, &input, runtime::Trigger::Background, Some(lease)).await {
             Ok(_) => Ok(()),
             Err(AppError::Api { code, .. }) => Err(code.to_string()),
-            Err(e) => Err(format!("{e:?}").chars().take(200).collect()),
+            Err(AppError::Validation(_)) => Err("validation_failed".into()),
+            // The company's admins read the code on the plugin's page: what went wrong here is for the server's log.
+            Err(e) => {
+                tracing::warn!("plugin job {id}: {e:?}");
+                Err("internal".into())
+            }
         },
     };
     let details = json!({ "install_id": install, "plugin": i.plugin_id, "job": kind, "name": name,
@@ -662,6 +715,7 @@ async fn finish(st: &AppState, id: Uuid, attempts: i32, outcome: Result<(), Stri
     // A handled webhook's body is deleted with its result.
     sqlx::query(
         "UPDATE plugin_jobs SET state = $2, last_error = $3, lease_until = NULL, \
+                error_at = CASE WHEN $3::text IS NOT NULL THEN now() END, \
                 payload = CASE WHEN $2 = 'pending' THEN payload ELSE NULL END, \
                 run_at = now() + make_interval(mins => $4) WHERE id = $1 AND state = 'running' AND attempts = $5",
     )

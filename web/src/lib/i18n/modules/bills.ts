@@ -120,6 +120,15 @@ export const en = {
 	'v.below_paid': 'Less than what was already paid',
 	'v.not_applicable': 'Not an open credit note or advance of this supplier in this currency',
 	'chk.expense_dated_ahead': 'Purchases dated after today (a mistyped year leaves them out of every return)',
+	'io.field.due_date': 'Due date',
+	'io.field.paid': 'Amount paid',
+	'io.field.open': 'Balance due',
+	'io.field.paid_at': 'Payment date',
+	'io.paid_label': 'Purchases without a due date',
+	'io.paid_ask': 'Rows that say neither when they are due nor what was paid: {n}. Were they paid already?',
+	'io.paid_yes': 'Paid already, on their date',
+	'io.paid_no': 'Not paid yet: bills to pay',
+	'io.paid_full': 'In full',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -242,4 +251,13 @@ export const ar: Record<keyof typeof en, string> = {
 	'v.below_paid': 'أقل مما تم دفعه بالفعل',
 	'v.not_applicable': 'ليست إشعار دائن مفتوح أو سلفة من هذا المورد بهذه العملة',
 	'chk.expense_dated_ahead': 'مشتريات بتاريخ لاحق لليوم (السنة المكتوبة خطأً تُبقيها خارج كل الإقرارات)',
+	'io.field.due_date': 'تاريخ الاستحقاق',
+	'io.field.paid': 'المبلغ المدفوع',
+	'io.field.open': 'الرصيد المستحق',
+	'io.field.paid_at': 'تاريخ الدفع',
+	'io.paid_label': 'المشتريات بدون تاريخ استحقاق',
+	'io.paid_ask': 'صفوف لا تذكر تاريخ الاستحقاق ولا المبلغ المدفوع: {n}. هل دُفعت بالفعل؟',
+	'io.paid_yes': 'دُفعت بالفعل، في تاريخها',
+	'io.paid_no': 'لم تُدفع بعد: فواتير مستحقة الدفع',
+	'io.paid_full': 'بالكامل',
 };

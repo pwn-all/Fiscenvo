@@ -2,11 +2,11 @@
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, dateTime } from '#lib/format.ts';
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
 
-	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; status: string; deadline: string | null; reason: string | null };
+	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; alias: string | null; alias_low: boolean; status: string; deadline: string | null; reason: string | null };
 
 	let { cid }: { cid: string } = $props();
 	let version = $state('');
@@ -14,12 +14,15 @@
 	let hits = $state<Hit[]>([]);
 	// Screening is on, but this server holds no list for the company (after a restore).
 	let missing = $state(false);
+	// When the list was loaded, if that was before every name and date of birth on it was read.
+	let outdated = $state('');
 	let reason = $state('');
 	let busy = $state(false);
 
 	async function load() {
-		const list = await get<{ enabled: boolean; loaded: boolean }>(`/api/companies/${cid}/screening/lists`);
+		const list = await get<{ enabled: boolean; loaded: boolean; complete: boolean; loaded_at: string | null }>(`/api/companies/${cid}/screening/lists`);
 		missing = list.enabled && !list.loaded;
+		outdated = list.enabled && !list.complete ? (list.loaded_at ?? '') : '';
 		hits = await get<Hit[]>(`/api/companies/${cid}/screening/hits`);
 	}
 	onMount(() => load().catch(toastError));
@@ -68,6 +71,7 @@
 	<h2>{t('scr.title')}</h2>
 	<p class="small muted">{t('scr.sub')}</p>
 	{#if missing}<div class="alert warn" role="status">{t('scr.reload')}</div>{/if}
+	{#if outdated}<div class="alert warn" role="status">{t('scr.outdated', { date: dateTime(outdated) })}</div>{/if}
 	<form class="stack" onsubmit={upload}>
 		<Field id="scr-version" label={t('scr.version')} bind:value={version} dir="ltr" />
 		<label class="stack tight">
@@ -86,7 +90,7 @@
 				<li class="row between wrap">
 					<span class="stack tiny">
 						<span><strong>{h.name ?? '—'}</strong> · {tc('scr.kind', h.kind)} · {tc('scr.status', h.status)}{#if h.deadline}{' · '}<bdi>{date(h.deadline)}</bdi>{/if}</span>
-						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}</span>{/if}
+						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}{#if h.alias}{' · '}{t(h.alias_low ? 'scr.alias_low' : 'scr.alias', { name: h.alias })}{/if}</span>{/if}
 					</span>
 					<span class="row">
 						<button class="btn sm" type="button" disabled={busy} onclick={() => decide(h.id, 'false_positive')}>{t('scr.clear')}</button>

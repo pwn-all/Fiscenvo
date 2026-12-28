@@ -102,6 +102,11 @@ export const en = {
 	'inb.kept_hint': 'You entered these for the expected bill. Change what does not fit this invoice.',
 	'inb.kept_from': 'The cost covers from',
 	'inb.kept_to': 'The cost covers to',
+	'inberr.http_error': 'Not brought in: the provider answered with an error (HTTP {status}) for this document. It is asked for again at every check; ask your provider when it does not come.',
+	'inberr.left': 'Not brought in, and no longer asked for: upload its XML here, or ask your provider for it.',
+	'inb.upload_this': 'Upload its XML',
+	'notice.einvoice_in_left': 'Received e-invoices that never came from the provider and are no longer asked for: {n}. Upload their XML or dismiss them.',
+	'notice_cta.einvoice_in_left': 'Open',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -207,4 +212,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'inb.kept_hint': 'أدخلت هذه البيانات للفاتورة المتوقعة. غيّر ما لا يناسب هذه الفاتورة.',
 	'inb.kept_from': 'تغطي التكلفة من',
 	'inb.kept_to': 'تغطي التكلفة إلى',
+	'inberr.http_error': 'لم يتم استيرادها: رد المزود بخطأ (HTTP {status}) لهذا المستند. يُطلب مجددًا عند كل تحقق؛ راجع المزود إذا لم يصل.',
+	'inberr.left': 'لم يتم استيرادها ولم تعد تُطلب: ارفع ملف XML الخاص بها هنا، أو اطلبه من المزود.',
+	'inb.upload_this': 'رفع ملف XML الخاص بها',
+	'notice.einvoice_in_left': 'فواتير إلكترونية واردة لم تصل من المزود ولم تعد تُطلب: {n}. ارفع ملفات XML الخاصة بها أو تجاهلها.',
+	'notice_cta.einvoice_in_left': 'فتح',
 };

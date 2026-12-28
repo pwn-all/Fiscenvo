@@ -697,7 +697,7 @@ prints the difference as *VAT rounding difference* (`totals.vat_rounding`) betwe
 
 The net of each line is rounded too: 3 × 10.25 less 5% is 29.21, one alone 9.74. The note that takes back the last units
 of a VAT category takes the net that is left, 9.73: it carries what the roundings of the lines and percentages add up to as
-an allowance or charge, *Rounding of the earlier credit notes*, and its lines stay as sold. An allowance entered on the
+an allowance (reason code 95) or charge (ABK), *Rounding of the earlier credit notes*, and its lines stay as sold. An allowance entered on the
 note itself is no rounding: it stays, and as much is left to credit. Anything else beyond what is left is refused, and the refusal says what is left. Margin-scheme
 notes and notes of advances are not adjusted.
 

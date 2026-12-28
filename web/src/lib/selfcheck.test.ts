@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { amountReadings, asTyped, normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
-import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
+import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, paidUnsaid, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, fetchNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, namedSupplier, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
@@ -567,7 +567,7 @@ test('digits of every script are read alike, and a cell without a number is an e
 		assert.equal(mapOpening([trn], { trn: 0 }, 'DMY').trn, '100222333400003', trn);
 		assert.equal(mapPayroll([trn], { person_id: 0 }, 'DMY').person_id, '100222333400003', trn);
 	}
-	assert.equal(mapCustomer(['n/a'], { trn: 0 }).trn, '#VALUE!');
+	assert.equal(mapCustomer(['applied for'], { trn: 0 }).trn, '#VALUE!');
 	assert.equal(mapCustomer([''], { trn: 0 }).trn, undefined);
 	assert.equal(mapCustomer(['+٩٧١ ٥٠ ١٢٣ ٤٥٦٧'], { phone: 0 }).phone, '+971501234567');
 	assert.equal(normDate('٠٥/١٢/٢٠٢٦', 'DMY'), '2026-12-05');
@@ -583,6 +583,79 @@ test('the bell says what the provider gave without its XML, and that a fetch fai
 	const left = fetchNotice({ incomplete: 2 }, '2026-12-28', '/x', 'Open')!;
 	assert.deepEqual([left.code, left.n], ['einvoice_in_incomplete', 2]);
 	assert.notEqual(left.key, fetchNotice({ incomplete: 3 }, '2026-12-28', '/x', 'Open')!.key, 'another one shows again');
+});
+
+test('a tax number abroad is kept as typed, a dash is an empty cell and a wrong UAE number an error', () => {
+	const csv = parseCsv(`Display Name,Company Name,Tax Registration Number,Billing Country
+Noor,Noor LLC,100222333400003,United Arab Emirates
+Dash,Dash LLC,-,United Arab Emirates
+NA,NA LLC,N/A,United Arab Emirates
+None,None LLC,none,
+Berlin,Berlin GmbH,DE811234567,Germany
+Riyadh,Riyadh Co,300055184400003,Saudi Arabia
+Paris,Paris SARL,100222333500003,France
+Vienna,Vienna GmbH,DE 811 234 567,
+Old,Old LLC,1002223334,United Arab Emirates
+Text,Text LLC,DE811234567,United Arab Emirates`);
+	const map = autoMap(csv.headers, 'customers');
+	assert.deepEqual(csv.rows.map((r) => mapCustomer(r.cells, map)).map((c) => [c.trn, c.foreign_tax_id, c.address.country]), [
+		['100222333400003', undefined, 'AE'],
+		[undefined, undefined, 'AE'],
+		[undefined, undefined, 'AE'],
+		[undefined, undefined, 'AE'],
+		[undefined, 'DE811234567', 'DE'],
+		[undefined, '300055184400003', 'SA'],
+		['100222333500003', undefined, 'FR'], // a business abroad registered here as well
+		[undefined, 'DE 811 234 567', 'DE'],
+		['1002223334', undefined, 'AE'],
+		['811234567', undefined, 'AE']
+	]);
+	const bought = (supplier_trn: string, country = '') => {
+		const e = mapExpense(['2026-12-01', 'X', supplier_trn, country, '100'], { date: 0, supplier_name: 1, supplier_trn: 2, supplier_country: 3, net: 4 }, 'YMD');
+		return [e.supplier_trn, e.supplier_country];
+	};
+	assert.deepEqual(bought('LU26888617'), [undefined, 'LU']);
+	assert.deepEqual(bought('26888617', 'Luxembourg'), [undefined, 'LU']);
+	assert.deepEqual(bought('-'), [undefined, 'AE']);
+	assert.deepEqual(bought('100222333400003', 'AE'), ['100222333400003', 'AE']);
+	assert.deepEqual(bought('TRN 1002223334'), ['1002223334', 'AE'], 'refused on its row');
+});
+
+test('a purchase file keeps what is owed, what was paid and the category', () => {
+	// As the purchases export writes them: an unpaid bill, a client dinner paid when bought, a bill paid in part.
+	const csv = parseCsv(`date,supplier_name,document_number,description,category,treatment,currency,net_amount,vat_amount,recoverable_percent,due_date,paid,paid_at
+2026-12-18,Gulf Paper,B-1,Paper,office,standard,AED,400,20,100,2027-01-17,0,
+2026-12-10,Bistro,B-2,Client dinner,entertainment,standard,AED,300,15,0,,315,2026-12-10
+2026-12-05,Desert Ink,B-3,Ink,cost_of_sales,standard,AED,200,10,100,2027-01-04,60,2026-12-20
+2026-12-06,Desert Ink,B-4,Deposit,supplier_advance,out_of_scope,AED,500,0,100,,500,2026-12-06`);
+	const map = autoMap(csv.headers, 'expenses');
+	assert.ok(csv.rows.every((r) => !paidUnsaid(r.cells, map)), 'nothing to ask');
+	assert.deepEqual(csv.rows.map((r) => mapExpense(r.cells, map, '')).map((e) => [e.category, e.due_date, e.payments, e.paid_at]), [
+		['office', '2027-01-17', undefined, undefined],
+		['entertainment', undefined, undefined, '2026-12-10'],
+		['cost_of_sales', '2027-01-04', [{ date: '2026-12-20', amount: '60.00', method: 'bank_transfer' }], undefined],
+		['supplier_advance', undefined, undefined, '2026-12-06']
+	]);
+	// Another app's bills: what is left of the total, and one that says nothing.
+	const bills = parseCsv(`Bill Date,Due Date,Vendor Name,Category,SubTotal,Tax Amount,Total,Balance
+2026-11-01,2026-12-01,A,Cost of sales,100,5,105,0
+2026-11-02,,B,Something else,100,5,105,105
+2026-11-03,,C,,100,5,105,45.50
+2026-11-04,,D,,100,5,105,0
+2026-11-05,,E,,100,5,105,-
+2026-11-06,2026-12-06,F,,100,5,105,open`);
+	const m = autoMap(bills.headers, 'expenses');
+	assert.deepEqual(bills.rows.map((r) => paidUnsaid(r.cells, m)), [false, false, false, false, true, false]);
+	const read = (owed: boolean) => bills.rows.map((r) => mapExpense(r.cells, m, '', owed)).map((e) => [e.category, e.due_date, e.payments?.[0]?.date, e.payments?.[0]?.amount]);
+	const same = [
+		['cost_of_sales', '2026-12-01', '2026-11-01', '105.00'],
+		['other', '2026-11-02', undefined, undefined],
+		['other', '2026-11-03', '2026-11-03', '59.50'],
+		['other', undefined, undefined, undefined]
+	];
+	assert.deepEqual(read(false), [...same, ['other', undefined, undefined, undefined], ['other', '2026-12-06', '2026-11-06', '#VALUE!']]);
+	assert.deepEqual(read(true)[4], ['other', '2026-11-05', undefined, undefined], 'still owed, as the person said');
+	assert.ok(paidUnsaid(['2026-11-05', '100'], { date: 0, net: 1 }));
 });
 
 test('row mapping: customers and expenses', () => {

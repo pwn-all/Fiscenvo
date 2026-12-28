@@ -31,6 +31,8 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// "END!": the fake model's last audio chunk. The fake phone line hangs up when it arrives.
 const END: &str = "RU5EIQ==";
 const PHONE: &str = "+971501234567";
+/// The fake Twilio refuses to call this number.
+const REFUSED: &str = "+971502220400";
 /// A company's own Twilio account, set in Settings (the operator's is AC0001).
 const OWN_SID: &str = concat!("AC", "0123456789abcdef0123456789abcdef");
 const OWN_TOKEN: &str = "f00dfeedf00dfeedf00dfeedf00dfeed";
@@ -184,8 +186,16 @@ async fn fakes() -> Fakes {
         .route(
             "/2010-04-01/Accounts/{sid}/Calls.json",
             post(move |Path(sid): Path<String>, body: String| {
-                t1.lock().unwrap().push(json!({ "create": sid, "form": form(&body) }));
-                async { Json(json!({ "sid": "CA0001", "status": "queued" })) }
+                let form = form(&body);
+                let refused = form.iter().any(|(k, v)| k == "To" && v == REFUSED);
+                t1.lock().unwrap().push(json!({ "create": sid, "form": form }));
+                async move {
+                    if refused {
+                        let e = json!({ "code": 21215, "message": "Account not authorized to call +97150" });
+                        return (StatusCode::BAD_REQUEST, Json(e));
+                    }
+                    (StatusCode::OK, Json(json!({ "sid": "CA0001", "status": "queued" })))
+                }
             }),
         )
         .route(
@@ -709,6 +719,31 @@ async fn a_phone_call_runs_tools_and_leaves_a_sealed_record() {
         )
         .await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("realtime_unsupported")));
+}
+
+/// The provider refuses to place a call, twice on one day: the number never rang, so its one attempt a day and two a week
+/// are still there. A call that was placed uses them up.
+#[tokio::test]
+async fn a_call_the_provider_refused_is_no_attempt() {
+    let Some(mut s) = setup(|_| {}).await else { return };
+    let path = format!("{}/calls", s.base);
+    let call = json!({ "customer_id": s.customer, "goal": "Say hello", "phone": REFUSED });
+    for _ in 0..3 {
+        let (status, err) = s.ceo.call("POST", &path, Some(call.clone())).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("telephony_failed")), "{err}");
+    }
+    // As placed after all, or without the provider's answer: the phone may have rung.
+    let company: Uuid = s.base.rsplit('/').next().unwrap().parse().unwrap();
+    let done = sqlx::query(
+        "UPDATE calls SET provider_ref = 'unanswered' WHERE id = (SELECT max(id::text)::uuid FROM calls WHERE company_id = $1)",
+    )
+    .bind(company)
+    .execute(&s.db)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let (status, err) = s.ceo.call("POST", &path, Some(call)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("attempt_limit")), "{err}");
 }
 
 /// An accountant whose sales access is `sales` (CRM stays full).

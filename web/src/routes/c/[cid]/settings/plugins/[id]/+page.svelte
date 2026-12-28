@@ -7,7 +7,7 @@
 	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
-	import { i18n, t } from '#lib/i18n/index.svelte.ts';
+	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { concreteGrant, describe, loc, type Install, type Policy } from '#lib/plugins.ts';
 	import { errorText, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -179,6 +179,13 @@
 						<button type="button" class="btn danger" onclick={kill} disabled={!!busy}><Icon name="x" size={18} />{t('plg.kill')}</button>
 					{/if}
 				</div>
+				{#if p.last_error}
+					{@const e = p.last_error}
+					<div class="alert {e.given_up ? 'danger' : 'warn'}" role="status">
+						{t('plg.last_error', { job: `${tc('plg.job', e.kind)} ${e.name}`, date: dateTime(e.at), error: tc('plg.err', e.error) })}
+						{#if e.given_up}{t('plg.given_up')}{/if}
+					</div>
+				{/if}
 			</section>
 
 			<section class="card stack" aria-labelledby="plg-settings">

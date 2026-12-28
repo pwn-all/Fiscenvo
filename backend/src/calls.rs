@@ -548,8 +548,9 @@ async fn check_rules(
         return Err(AppError::conflict("do_not_call", "This number is on the do-not-call list"));
     }
     let rows = sqlx::query(
+        // Refused by the provider: never dialled (`place_call`).
         "SELECT id, data, created_at FROM calls WHERE company_id = $1 AND provider <> 'browser' \
-         AND created_at > now() - interval '7 days'",
+         AND created_at > now() - interval '7 days' AND (status <> 'failed' OR provider_ref IS NOT NULL)",
     )
     .bind(ctx.id)
     .fetch_all(&mut *db)
@@ -762,6 +763,13 @@ pub async fn place_call(st: &AppState, ctx: CompanyCtx, req: CallRequest) -> App
                 .await?;
         }
         Err(e) => {
+            // Without the provider's answer the phone may have rung: it counts as an attempt (`check_rules`).
+            if matches!(e, AppError::Api { code: "telephony_unavailable", .. }) {
+                sqlx::query("UPDATE calls SET provider_ref = 'unanswered' WHERE id = $1")
+                    .bind(id)
+                    .execute(&st.db)
+                    .await?;
+            }
             end_without_stream(st, id, "failed").await?;
             return Err(e);
         }
@@ -818,7 +826,8 @@ async fn end_without_stream(st: &AppState, id: Uuid, status: &str) -> AppResult<
 pub async fn expire_stale(st: &AppState) -> AppResult<()> {
     let rows = sqlx::query(
         "UPDATE calls SET status = 'failed', outcome = COALESCE(outcome, 'failed'), ended_at = now(), \
-         voicemail = NULL, token_id = NULL WHERE ended_at IS NULL AND created_at < now() - interval '2 hours' \
+         provider_ref = COALESCE(provider_ref, 'unanswered'), voicemail = NULL, token_id = NULL \
+         WHERE ended_at IS NULL AND created_at < now() - interval '2 hours' \
          RETURNING id, company_id, outcome",
     )
     .fetch_all(&st.db)

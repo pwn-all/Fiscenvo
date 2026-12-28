@@ -48,6 +48,8 @@ export type Install = {
 	actions: { id: string; context: string; label: Label }[];
 	provides: { payment?: { currencies: string[] }; filing?: object; terminal?: { currencies: string[]; refunds: boolean } };
 	webhooks: { name: string; url: string }[];
+	/** The latest failure of its background work within a week; `given_up`: an event or webhook is not tried again. */
+	last_error: { kind: 'event' | 'webhook' | 'schedule'; name: string; error: string; given_up: boolean; at: string } | null;
 	installed_by: string | null;
 	installed_at: string;
 	updated_at: string;

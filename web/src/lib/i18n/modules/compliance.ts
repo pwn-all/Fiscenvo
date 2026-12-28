@@ -166,6 +166,11 @@ export const en = {
 	'uae.env.production': 'Production (id.uaepass.ae)',
 	'uae.env.staging': 'Staging, for trying it out (stg-id.uaepass.ae)',
 	'uae.env_hint': 'Use the environment your UAE PASS client was issued for.',
+	'scr.outdated': 'Load the sanctions list again: the one in use was loaded on {date}, before aliases, names in their original script and further dates of birth were read. People and businesses listed under them are not found until you do.',
+	'scr.alias': 'also known as {name}',
+	'scr.alias_low': 'also known as {name} (a weak alias: check carefully)',
+	'notice.sanctions_reload': 'The sanctions list has to be loaded again: until then some listed names are not found.',
+	'notice_cta.sanctions_reload': 'Load the list',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -335,4 +340,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'uae.env.production': 'الإنتاج (id.uaepass.ae)',
 	'uae.env.staging': 'بيئة الاختبار، لتجربة البرنامج (stg-id.uaepass.ae)',
 	'uae.env_hint': 'استخدم البيئة التي أُصدر لها عميل UAE PASS الخاص بك.',
+	'scr.outdated': 'أعد تحميل قائمة العقوبات: القائمة المستخدمة حُمِّلت في {date}، قبل قراءة الأسماء المستعارة والأسماء بالكتابة الأصلية وتواريخ الميلاد الإضافية. لن يُعثر على الأشخاص والمنشآت المدرجين بها حتى تقوم بذلك.',
+	'scr.alias': 'يُعرف أيضًا باسم {name}',
+	'scr.alias_low': 'يُعرف أيضًا باسم {name} (اسم مستعار ضعيف الموثوقية: تحقق بعناية)',
+	'notice.sanctions_reload': 'يجب إعادة تحميل قائمة العقوبات: حتى ذلك الحين لن يُعثر على بعض الأسماء المدرجة.',
+	'notice_cta.sanctions_reload': 'تحميل القائمة',
 };

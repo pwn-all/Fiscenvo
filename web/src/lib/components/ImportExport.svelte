@@ -6,7 +6,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { asTyped, decimalInput } from '#lib/calc.ts';
 	import { date, today } from '#lib/format.ts';
-	import { autoMap, columnCells, dateOrder, INVALID_CELL, mapCustomer, mapExpense, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import { autoMap, columnCells, dateOrder, INVALID_CELL, mapCustomer, mapExpense, paidUnsaid, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
 	import DateOrder from './DateOrder.svelte';
@@ -87,6 +87,8 @@
 	let kind = $state<ImportKind>('customers');
 	let preset = $state<Preset>('zoho');
 	let dateAnswer = $state<DateFormat | ''>('');
+	// Whether the purchases that do not say it are paid already: asked once per file.
+	let paidAnswer = $state<'paid' | 'owed' | ''>('');
 	let csv = $state<(Csv & { name: string }) | null>(null);
 	let mapping = $state<Mapping>({});
 	let csvResult = $state<ImportResult | null>(null);
@@ -107,6 +109,7 @@
 		}
 		csv = { ...parsed, name: picked.name };
 		dateAnswer = '';
+		paidAnswer = '';
 		mapping = autoMap(parsed.headers, kind);
 	}
 
@@ -118,9 +121,10 @@
 			if (csv) mapping = autoMap(csv.headers, k);
 		});
 	});
-	const order = $derived(dateOrder(csv && kind === 'expenses' ? columnCells(csv.rows, [mapping.date ?? -1, mapping.supply_date ?? -1]) : []));
+	const order = $derived(dateOrder(csv && kind === 'expenses' ? columnCells(csv.rows, ['date', 'supply_date', 'due_date', 'paid_at'].map((f) => mapping[f] ?? -1)) : []));
 	const dateFmt = $derived(order.proven ?? dateAnswer);
-	const undated = $derived(!!order.sample && !dateFmt);
+	const unsaid = $derived(csv && kind === 'expenses' ? csv.rows.filter((r) => paidUnsaid(r.cells, mapping)).length : 0);
+	const unanswered = $derived((!!order.sample && !dateFmt) || (unsaid > 0 && !paidAnswer));
 
 	const fields = $derived(Object.keys(SYNONYMS[kind]));
 	// Columns named cf_<key> or after a custom field's label fill that field (docs/CUSTOMIZATION.md).
@@ -136,7 +140,7 @@
 	};
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(csv?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
 	const rows = $derived(
-		csv ? csv.rows.map((r) => withCustom(kind === 'customers' ? mapCustomer(r.cells, mapping) : mapExpense(r.cells, mapping, dateFmt), r.cells)) : []
+		csv ? csv.rows.map((r) => withCustom(kind === 'customers' ? mapCustomer(r.cells, mapping) : mapExpense(r.cells, mapping, dateFmt, paidAnswer === 'owed'), r.cells)) : []
 	);
 	const preview = $derived(rows.slice(0, 10) as Record<string, any>[]);
 	const lineOf = (row: number) => csv?.rows[row]?.line ?? row + 2;
@@ -160,6 +164,10 @@
 							issue.fields[key] = 'invalid';
 						}
 					}
+					if (row.payments?.[0]?.amount === INVALID_CELL) {
+						delete issue.fields._;
+						issue.fields.paid = 'invalid';
+					}
 				}
 			}
 			csvResult = result;
@@ -181,7 +189,7 @@
 		kind === 'customers'
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
 			: [
-				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment',
+				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment', 'category', 'due_date', 'paid',
 				...['currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
 			]
 	);
@@ -190,6 +198,8 @@
 			if (typeof r.credit_note !== 'boolean') return t('v.invalid');
 			return r.credit_note ? t('exp.credit_note') : r.debit_note ? t('io.field.debit_note') : t('io.purchase');
 		}
+		// Without a due date it was paid when bought.
+		if (k === 'paid') return r.due_date ? (r.payments?.[0]?.amount ?? '0.00') : t('io.paid_full');
 		return k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? '');
 	}
 	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
@@ -288,6 +298,19 @@
 				</div>
 
 				<DateOrder id="io-date" {order} bind:value={dateAnswer} app={tc('io.preset', preset)} usual={PRESET_DATES[preset]} oninput={() => (csvResult = null)} />
+				{#if unsaid}
+					<div aria-live="polite">
+						<Field
+							id="io-paid"
+							label={t('io.paid_label')}
+							bind:value={paidAnswer}
+							options={[{ value: 'paid', label: t('io.paid_yes') }, { value: 'owed', label: t('io.paid_no') }]}
+							placeholder={t('io.date_choose')}
+							error={paidAnswer ? null : t('io.paid_ask', { n: unsaid })}
+							oninput={() => (csvResult = null)}
+						/>
+					</div>
+				{/if}
 
 				<h3 class="section-title">{t('io.preview')}</h3>
 				<div class="table-wrap">
@@ -336,9 +359,9 @@
 					</fieldset>
 				{/if}
 				<div class="row end">
-					<button class="btn" onclick={() => runCsv(true)} disabled={busy || undated}>{t('io.check')}</button>
+					<button class="btn" onclick={() => runCsv(true)} disabled={busy || unanswered}>{t('io.check')}</button>
 					{#if csvResult?.dry_run && toImport}
-						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy || undated}>{t('io.confirm_n', { n: toImport })}</button>
+						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy || unanswered}>{t('io.confirm_n', { n: toImport })}</button>
 					{/if}
 				</div>
 			{/if}
