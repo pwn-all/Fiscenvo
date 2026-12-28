@@ -61,7 +61,9 @@ a document entered here, so it cannot be used to keep a document out of VAT.
   whole bill in its currency; part payments of imported bills are not supported.
 - **Backups.** A backup marks them with `imported_cutover`; restoring a backup skips them
   (`not_restorable`), since without their opening journal they would be booked twice.
-- **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.
+- **VAT.** They are left out of VAT returns here: their VAT belongs to the old app's report. When the cut-over falls
+  within a VAT period, the return of that period takes that report's figures
+  ([TAX-FILING.md](TAX-FILING.md#the-period-you-moved-in)).
 - **E-invoicing.** They are never submitted (`409 imported`) and show a "Brought over" badge.
 - **Numbering.** Our invoice and credit-note sequences continue after the highest imported number. A
   number that already exists here gets the source as a suffix (`INV-0001-XERO`, then `-2`, `-3`… if that
@@ -141,10 +143,16 @@ journal, documents, difference, matches } }`.
 
 ## Choosing the cut-over date
 
-Use the last day the old app is used, usually today, or the end of a VAT period. It cannot be in the
-future. Enter everything up to that day in the old app first; after it, enter new documents here only.
+**The last day of a VAT period is the simplest.** The old app then reports everything up to it, and the first return
+here has documents entered here only. On any other day the period has one return for both apps: it is filed from here and
+asks for the old app's VAT figures from the period's first day to the cut-over, box by box, before it can be approved
+([TAX-FILING.md](TAX-FILING.md#the-period-you-moved-in)). Take the old app's VAT report for those days while you can still
+open it. The wizard and the open items form say so beside the date.
 
-For **Zoho Books** the cut-over is always today: its lists report today's balances without settlement
+The cut-over cannot be in the future. Enter everything up to that day in the old app first; after it, enter new
+documents here only.
+
+For **Zoho Books** the cut-over is always today, so move on the last day of a VAT period to avoid entering figures: its lists report today's balances without settlement
 dates, so an earlier day cannot be reconstructed (`must_be_today`). Xero and QuickBooks can move as of
 an earlier day: payments, applied credits and allocations dated after it are added back to each open
 document's balance. Xero [invoices](https://developer.xero.com/documentation/api/accounting/invoices)

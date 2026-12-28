@@ -3237,6 +3237,28 @@ pub(crate) async fn income_journals(st: &AppState, ctx: &CompanyCtx, from: Date,
         .collect())
 }
 
+/// The day of the company's first opening journal typed by hand and not reversed: equity with receivables, payables, VAT
+/// or earnings of earlier years (3100 in credit), which a new business has none of. `filings::cut_over` asks that nothing of
+/// the company's own comes before it.
+pub(crate) async fn opening_journal(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
+    let all = load_journals(st, ctx).await?;
+    let reversed: std::collections::HashSet<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
+    let opening = |j: &&Journal| {
+        let carried = |l: &JournalLine| match l.account.as_str() {
+            acct::RECEIVABLES | acct::PAYABLES | acct::VAT_INPUT | acct::VAT_OUTPUT => true,
+            acct::RETAINED_EARNINGS => l.credit > Decimal::ZERO,
+            _ => false,
+        };
+        j.data.lines.iter().any(|l| l.account.starts_with('3')) && j.data.lines.iter().any(carried)
+    };
+    Ok(all
+        .iter()
+        .filter(|j| j.data.reverses.is_none() && !reversed.contains(&j.id))
+        .filter(opening)
+        .filter_map(|j| v::parse_date(&j.data.date))
+        .min())
+}
+
 fn journal_posting(j: &Journal) -> Option<Posting> {
     Some(Posting {
         date: v::parse_date(&j.data.date)?,

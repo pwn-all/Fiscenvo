@@ -397,7 +397,8 @@ pub(crate) async fn follow_calendar(
     let (Some(own), Some(joined)) = (filings::settings(&st.db, c.id).await?, v::parse_date(&m.joined)) else {
         return Ok(());
     };
-    let changes = filings::vat_changes_in_group(&own, cal, joined, m.left.as_deref().and_then(v::parse_date));
+    let left = m.left.as_deref().and_then(v::parse_date);
+    let changes = filings::vat_changes_in_group(&own, cal, joined, left, false);
     move_member(st, tx, &c, &own, &changes).await
 }
 
@@ -456,8 +457,11 @@ pub async fn put(
         let joined =
             v::parse_date(&m.joined).ok_or_else(|| AppError::field(format!("{key}.joined"), "invalid_date"))?;
         let last = m.left.as_deref().and_then(v::parse_date);
+        let old = load(&st, &c).await?;
+        let prior = old.as_ref().and_then(|o| o.member(c.id));
+        let leaving = last.is_some() && prior.is_some_and(|p| p.left.is_none());
         let cal = filings::Settings {
-            vat_changes: filings::vat_changes_in_group(&own, &rep_cal, joined, last),
+            vat_changes: filings::vat_changes_in_group(&own, &rep_cal, joined, last, leaving),
             ..own.clone()
         };
         // A day the FTA set (Art. 11(2)(b)) may fall within a period, for a member other than the representative, whose
@@ -503,8 +507,6 @@ pub async fn put(
             return Err(AppError::field(format!("{key}.tin"), "vat_group_tin"));
         }
         m.trn = profile.trn.clone();
-        let old = load(&st, &c).await?;
-        let prior = old.as_ref().and_then(|o| o.member(c.id));
         if old
             .as_ref()
             .is_some_and(|o| o.group_id != id || o.trn != group.trn || o.representative != group.representative)

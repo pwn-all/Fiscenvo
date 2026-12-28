@@ -6,7 +6,11 @@
 
 	let { accounts }: { accounts: NonNullable<Filing['vat_accounts']> } = $props();
 	const opening = $derived([accounts.output, accounts.input].some((x) => Number(x.opening) !== 0));
-	const cols = $derived((['books', 'entered', 'timing', 'return', 'unexplained', 'opening'] as const).filter((c) => c !== 'opening' || opening));
+	// In the period the company moved in: the previous app's figures.
+	const moved = $derived(accounts.output.previous_app !== undefined);
+	const cols = $derived(
+		(['books', 'entered', 'previous_app', 'timing', 'return', 'unexplained', 'opening'] as const).filter((c) => (c !== 'opening' || opening) && (c !== 'previous_app' || moved))
+	);
 </script>
 
 <section class="card stack">
@@ -20,6 +24,7 @@
 	</div>
 	<p class="small muted">{t('vacc.hint')}</p>
 	{#if opening}<p class="small">{t('vacc.opening_hint')}</p>{/if}
+	{#if moved}<p class="small">{t('vacc.previous_app_hint')}</p>{/if}
 	{#if accounts.basis === 'cash'}<p class="small">{t('vacc.cash')}</p>{/if}
 	<div class="table-wrap">
 		<table class="table">
@@ -36,7 +41,7 @@
 						{#each cols as c (c)}
 							<td class="num" class:danger={c === 'unexplained' && Number(row[c]) !== 0}>
 								<span class="label small muted">{t(`vacc.${c}`)}</span>
-								<bdi>{money(row[c])}</bdi>
+								<bdi>{money(row[c] ?? '0')}</bdi>
 							</td>
 						{/each}
 					</tr>

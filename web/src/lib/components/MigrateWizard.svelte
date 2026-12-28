@@ -184,7 +184,7 @@
 			{#if errs.source}<span class="err" role="alert">{tc('v', errs.source)}</span>{/if}
 		</fieldset>
 		<div class="grid c2">
-			<Field id="mig-cutover" label={t('mig.cutover')} type="date" bind:value={form.cutover} error={errs.cutover} />
+			<Field id="mig-cutover" label={t('mig.cutover')} type="date" bind:value={form.cutover} hint={t('mig.cutover_hint')} error={errs.cutover} />
 			{#if form.source === 'zoho'}
 				<Field id="mig-dc" label={t('mig.zoho_dc')} bind:value={form.zoho_dc} options={overview.zoho_dcs.map((d) => ({ value: d, label: `zoho.${d}` }))} />
 			{:else if form.source === 'qbo'}

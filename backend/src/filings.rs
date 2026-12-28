@@ -31,7 +31,7 @@ use crate::{AppState, asp, corporate_tax, excise, ledger, mail, qfzp, recovery, 
 // Calendar
 // ---------------------------------------------------------------------------
 
-fn month_index(d: Date) -> i32 {
+pub(crate) fn month_index(d: Date) -> i32 {
     d.year() * 12 + d.month() as i32 - 1
 }
 
@@ -279,8 +279,15 @@ pub(crate) fn invalid_vat_change(
 
 /// The changes of the VAT calendar of a member (`own`) of a VAT group whose representative's calendar is `rep`, which
 /// files one return for all: the representative's from the day it `joined` to the day it `left`. Its own ones before and
-/// after stay, and a calendar that has the group's periods already gets none.
-pub(crate) fn vat_changes_in_group(own: &Settings, rep: &Settings, joined: Date, left: Option<Date>) -> Vec<VatChange> {
+/// after stay, and a calendar that has the group's periods already gets none. `leaving`: the day it left is recorded
+/// now, so the group's changes after it, which it took as a member, are not its own.
+pub(crate) fn vat_changes_in_group(
+    own: &Settings,
+    rep: &Settings,
+    joined: Date,
+    left: Option<Date>,
+    leaving: bool,
+) -> Vec<VatChange> {
     let until = |s: &Settings, last: Date| Settings {
         vat_changes: s.vat_changes.iter().filter(|c| c.start <= last).cloned().collect(),
         vat_final: None,
@@ -297,7 +304,8 @@ pub(crate) fn vat_changes_in_group(own: &Settings, rep: &Settings, joined: Date,
     }
     let member = |d: Date| d > joined && left.is_none_or(|l| d <= l);
     out.extend(rep.vat_changes.iter().filter(|c| member(c.start)).cloned());
-    out.extend(own.vat_changes.iter().filter(|c| left.is_some_and(|l| c.start > l)).cloned());
+    let after = own.vat_changes.iter().filter(|c| left.is_some_and(|l| c.start > l));
+    out.extend(after.filter(|c| !leaving || !rep.vat_changes.contains(c)).cloned());
     out
 }
 
@@ -709,6 +717,102 @@ pub struct ImportAdjustment {
     pub note: String,
 }
 
+/// What the app a company came from (or its records before it) holds of the return whose period its cut-over falls in: a
+/// period has one return, and the documents brought over are in none here (`in_returns`; docs/MIGRATION.md).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PreviousApp {
+    /// The first day of the return's period and the cut-over.
+    pub from: String,
+    pub to: String,
+    /// Amount and VAT by box (`CORRECTION_BOXES`; `1b_online`: box 1b's e-commerce supplies, on top of `1b`), as its VAT
+    /// report has them for those days. Empty: confirmed that there were none.
+    pub boxes: BTreeMap<String, Prefilled>,
+}
+
+/// The day a company's books were brought over, when it falls in a return's period or the dates of a file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CutOver {
+    company: Uuid,
+    /// The first day of the period.
+    from: Date,
+    pub on: Date,
+    /// Days of the period follow it: the return is this app's, with the figures of the days before (`PreviousApp`).
+    within: bool,
+}
+
+/// The cut-over of `ctx` in `p`: its move's or its opening items' (one a company: `opening::cutover_conflict`); without
+/// one, the day of an opening journal typed by hand (`ledger::opening_journal`), with no document of the company's own
+/// dated on or before it.
+async fn cut_over(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Option<CutOver>> {
+    let marked: Option<Date> = sqlx::query_scalar(
+        "SELECT min(day) FROM ( \
+           SELECT to_date(source_id, 'YYYY-MM-DD') AS day FROM migration_records WHERE company_id = $1 AND kind = 'opening' \
+           UNION ALL SELECT imported_cutover FROM invoices WHERE company_id = $1 \
+           UNION ALL SELECT imported_cutover FROM expenses WHERE company_id = $1) days",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    let inside = |d: &Date| p.start <= *d && *d <= p.end;
+    let on = match marked {
+        Some(day) => Some(day).filter(inside),
+        None => match ledger::opening_journal(st, ctx).await?.filter(inside) {
+            Some(day) => {
+                let bought: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND date <= $2)",
+                )
+                .bind(ctx.id)
+                .bind(day)
+                .fetch_one(&st.db)
+                .await?;
+                let sold = !bought
+                    && invoices::load_all(st, ctx)
+                        .await?
+                        .iter()
+                        .any(|s| s.issued() && v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= day));
+                Some(day).filter(|_| !bought && !sold)
+            }
+            None => None,
+        },
+    };
+    Ok(on.map(|on| CutOver { company: ctx.id, from: p.start, on, within: on < p.end }))
+}
+
+/// The figures of `figures["previous_app"]` as rows of the return's tables and files, named as what they are.
+pub(crate) fn previous_rows(figures: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for x in figures["previous_app"].as_array().into_iter().flatten() {
+        let days = format!(
+            "from the previous app, {} to {}",
+            x["from"].as_str().unwrap_or_default(),
+            x["to"].as_str().unwrap_or_default()
+        );
+        for b in x["boxes"].as_array().into_iter().flatten() {
+            let id = b["box"].as_str().unwrap_or_default();
+            let (of, online) = id.strip_suffix("_online").map_or((id, ""), |b| (b, " (e-commerce)"));
+            let label = format!("Included in box {of}{online}, {days}: {}", vat_label(of));
+            out.push(
+                json!({ "box": format!("previous_{id}"), "label": label, "amount": b["amount"], "vat": b["vat"] }),
+            );
+        }
+        if x["boxes"].as_array().is_some_and(Vec::is_empty) {
+            let label = format!("Confirmed: no figures {days}");
+            out.push(json!({ "box": "previous_none", "label": label }));
+        }
+    }
+    out
+}
+
+/// What the previous app's figures of a return (`previous_app`) add to `column` of the boxes `of` takes.
+pub(crate) fn previous_sum(figures: &Value, column: &str, of: impl Fn(&str) -> bool) -> Decimal {
+    let rows = figures["previous_app"].as_array().into_iter().flatten();
+    rows.flat_map(|x| x["boxes"].as_array().into_iter().flatten())
+        .filter(|b| b["box"].as_str().is_some_and(|b| of(b.trim_end_matches("_online"))))
+        .filter_map(|b| b[column].as_str()?.parse::<Decimal>().ok())
+        .sum()
+}
+
 impl Correction {
     /// The RD's tax code: `IA` for input tax (boxes 9 and 10), `OA` for output figures.
     pub fn code(&self) -> &'static str {
@@ -876,6 +980,10 @@ struct Inputs {
     /// Boxes 2 and 6 as EmaraTax prefills them, and box 7 (VAT returns).
     prefilled: BTreeMap<String, Prefilled>,
     box7: Option<ImportAdjustment>,
+    /// The days the books were brought over within the period (a VAT group's return: its members' too), and the figures
+    /// entered from the apps before it, by company.
+    cutovers: Vec<CutOver>,
+    previous_app: BTreeMap<Uuid, PreviousApp>,
     /// Manual journals dated in the period that credit an income account (`income_outside_documents`).
     income_journals: Vec<Uuid>,
     /// The return's period and the VAT calendar, for the return a correction belongs in.
@@ -915,6 +1023,19 @@ struct Inputs {
     /// A VAT group's return: the days of the period whose input tax changes of each member's purchases it reports, the
     /// member's days in the group (`group_inputs`); its own return reports the others.
     history_days: std::collections::HashMap<Uuid, Period>,
+}
+
+/// The cut-overs in the days the VAT return of `p` reports: the company's own, or each member's of a VAT group's.
+async fn cut_overs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Vec<CutOver>> {
+    let Some((g, members)) = crate::vat_group::participants(st, ctx, p.start, p.end).await? else {
+        return Ok(cut_over(st, ctx, &Box::pin(own_days(st, ctx, p)).await?).await?.into_iter().collect());
+    };
+    let mut out = Vec::new();
+    for c in &members {
+        let days = g.member(c.id).and_then(|m| m.part(p)).unwrap_or(*p);
+        out.extend(cut_over(st, c, &days).await?);
+    }
+    Ok(out)
 }
 
 /// What a VAT group's return reports of the tax year member `company` ended by joining, the day before (Executive
@@ -1020,6 +1141,8 @@ impl Inputs {
             unverified: Vec::new(),
             prefilled: BTreeMap::new(),
             box7: None,
+            cutovers: Vec::new(),
+            previous_app: BTreeMap::new(),
             income_journals: Vec::new(),
             period,
             calendar: None,
@@ -1094,7 +1217,8 @@ struct Deferred {
 ///
 /// `on_at(day)`: checks are required under the setting that day; `filed(day)`: what the filed return reporting `day`
 /// deferred and released (a VAT group member's days in the group follow the representative's setting and returns, the
-/// others its own, also within one period when the FTA set the day); `released`: the day a filed return released it.
+/// others its own, also within one period when the FTA set the day); `released`: the day a filed or approved return
+/// released it, which counts whatever the setting is now; `recovered`: the approved return of `tp` did not defer it.
 #[allow(clippy::too_many_arguments)]
 fn deferral_window<'a>(
     cal: &Settings,
@@ -1106,6 +1230,7 @@ fn deferral_window<'a>(
     on_at: impl Fn(Date) -> bool,
     filed: impl Fn(Date) -> Option<&'a Deferred>,
     released: Option<Date>,
+    recovered: bool,
 ) -> Option<(Date, Option<Date>)> {
     let own = vat_period(cal, tp);
     // The representative keeps the calendar deadline. A standalone return
@@ -1115,7 +1240,8 @@ fn deferral_window<'a>(
     match filed(tp) {
         Some(f) if !f.deferred.contains_key(&id) => return None,
         Some(_) => {}
-        None if !on_at(tp) || verified.is_some_and(|c| c <= due) => return None,
+        // Its later return took it already (`released`): its own, worked out again, does not take it once more.
+        None if released.is_none() && (recovered || !on_at(tp) || verified.is_some_and(|c| c <= due)) => return None,
         None => {}
     }
     // A prior release remains in the books even if it was outside today's window.
@@ -1209,18 +1335,28 @@ async fn deferrals_with(
     }
     // Its own filed returns and, read with its key, the representative's (of the days of the registration read): each
     // for the days it reports.
-    let own = filed_deferrals(st, ctx).await?;
+    let own = recorded_deferrals(st, ctx).await?;
     let rep = match group {
-        Some((representative, ..)) => filed_deferrals(st, representative).await?,
+        Some((representative, ..)) => recorded_deferrals(st, representative).await?,
         None => Default::default(),
     };
     let registered = |d: Date| group.is_some() && membership.as_ref().is_some_and(|(_, m)| m.covers(d));
     let in_group = |d: Date| registered(d) || days.theirs(d);
     let filed = |d: Date| {
         let returns = match (in_group(d), registered(d)) {
-            (false, _) => &own,
-            (true, true) => &rep,
+            (false, _) => &own[0],
+            (true, true) => &rep[0],
             (true, false) => &kept,
+        };
+        returns.get(&vat_period(&cal, d).start)
+    };
+    // A return approved and not filed yet: what it released or recovered is taken once too.
+    // shortcut: a member's own books, read without its representative's key, know the group's filed returns only.
+    let approved = |d: Date| {
+        let returns = match (in_group(d), registered(d)) {
+            (false, _) => &own[1],
+            (true, true) => &rep[1],
+            (true, false) => return None,
         };
         returns.get(&vat_period(&cal, d).start)
     };
@@ -1246,10 +1382,12 @@ async fn deferrals_with(
         let needed = a.need != crate::verification::Level::None && !a.vat.is_zero();
         let on_at = |d: Date| needed && setting_at(d);
         let verified = assessor.verified_on(&a, &e.data);
-        let released =
-            own.values().chain(rep.values()).chain(kept.values()).find_map(|f| f.released.get(&e.id)).copied();
+        let returns = own.iter().chain(&rep).chain([&kept]).flat_map(|r| r.values());
+        let released = returns.filter_map(|f| f.released.get(&e.id)).min().copied();
+        let recovered = approved(tp).is_some_and(|f| !f.deferred.contains_key(&e.id));
         let periods = if rules_from.is_some_and(|first| tp < first) { &calendar } else { &days };
-        if let Some(w) = deferral_window(&cal, periods, received, tp, e.id, verified, on_at, filed, released) {
+        let window = deferral_window(&cal, periods, received, tp, e.id, verified, on_at, filed, released, recovered);
+        if let Some(w) = window {
             // The filed return's amount is the record; until then, what the purchase holds now (`input_vat_changes_with`).
             let amount = filed(tp).and_then(|f| f.deferred.get(&e.id)).copied();
             out.insert(e.id, expenses::Deferral { from: w.0, until: w.1, amount });
@@ -1258,15 +1396,20 @@ async fn deferrals_with(
     Ok(out)
 }
 
-/// What `ctx`'s filed VAT returns deferred and released (`Deferred`), by the first day of each.
-async fn filed_deferrals(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::HashMap<Date, Deferred>> {
+/// What `ctx`'s VAT returns deferred and released (`Deferred`), by the first day of each: those filed, and those
+/// approved and not filed yet.
+async fn recorded_deferrals(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<[std::collections::HashMap<Date, Deferred>; 2]> {
     let rows = sqlx::query(
-        "SELECT period_start, data FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed'",
+        "SELECT period_start, status, data FROM filings \
+         WHERE company_id = $1 AND kind = 'vat' AND status IN ('approved', 'submitted', 'filed')",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    let mut filed = std::collections::HashMap::new();
+    let mut out = [std::collections::HashMap::new(), std::collections::HashMap::new()];
     for r in rows {
         let start: Date = r.get("period_start");
         let aad = filing_aad(ctx.id, "vat", start);
@@ -1274,9 +1417,10 @@ async fn filed_deferrals(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::coll
             .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
         let data: FilingData =
             serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
-        filed.insert(start, data.approved.as_ref().map(|a| deferred_of(&a.figures)).unwrap_or_default());
+        let not_filed = usize::from(r.get::<String, _>("status") != "filed");
+        out[not_filed].insert(start, data.approved.as_ref().map(|a| deferred_of(&a.figures)).unwrap_or_default());
     }
-    Ok(filed)
+    Ok(out)
 }
 
 /// What a VAT return's figures deferred and released (`figures["input_vat"]["changes"]`).
@@ -1374,6 +1518,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
+    inp.cutovers = cut_over(st, ctx, p).await?.into_iter().collect();
     inp.ahead = expenses::dated_after(st, ctx, today()).await?;
     // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
     // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
@@ -1506,6 +1651,8 @@ pub(crate) struct VatSnapshot {
     pub box7: bool,
     /// Bad debts written off and recovered in the dates (the VAT due again on a recovery is a supply row of the FAF).
     pub bad_debts: Vec<BadDebtRow>,
+    /// The cut-overs in the dates: their opening journals are no document of a return (`vat_accounts`).
+    pub(crate) cutovers: Vec<CutOver>,
     pub drafts: usize,
     pub pending: usize,
     pub figures: Value,
@@ -1622,6 +1769,8 @@ pub(crate) async fn snapshot(
             || d.adjustments.get("7").is_some_and(|x| !x.is_zero())
     });
     inp.corrections = corrections.iter().map(|(_, c)| c.clone()).collect();
+    // A company has one cut-over, so one return holds its previous app's figures.
+    inp.previous_app = stored.iter().flat_map(|(_, d)| d.previous_app.clone()).collect();
     let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
     Ok(VatSnapshot {
         residual: inp.residual,
@@ -1634,6 +1783,7 @@ pub(crate) async fn snapshot(
         income: inp.income,
         corrections,
         box7,
+        cutovers: inp.cutovers,
         bad_debts: inp.bad_debts,
         members_adjustment: inp.members_adjustment,
         cuts,
@@ -2074,6 +2224,17 @@ fn vat_figures(
             }
         }
     }
+    // The days of the period before the company's cut-over, from its previous app's VAT report.
+    for (k, x) in inp.previous_app.values().flat_map(|x| &x.boxes) {
+        let id = k.trim_end_matches("_online");
+        let Some(b) = CORRECTION_BOXES.iter().find(|b| **b == id) else { continue };
+        add(b, x.amount, x.vat);
+        if split && id != k.as_str() {
+            let row = online.entry(b).or_insert((zero(), zero(), zero()));
+            row.0 += x.amount;
+            row.1 += x.vat;
+        }
+    }
     // Bad debts in the emirate box of the supply (Decree-Law Art. 64; FTA VATP024): the relief in the adjustment column,
     // VAT only and negative as that column takes it; on a payment after the write-off the VAT is due again, in the VAT
     // column (the adjustment column takes no positive amount: FTA VAT Returns User Guide, boxes 1a-1g).
@@ -2167,6 +2328,14 @@ fn vat_figures(
     // B065): a supply that needs an e-invoice (MD 243/2025 Art. 3, 6(1)). Lines booked before the guard have none.
     check(&mut checks, "bank_income_zero_rated", "warning", inp.zero_missing.clone());
     correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref());
+    // One return covers the whole period (Executive Regulation Art. 62), the days before the cut-over too, whose
+    // documents are not here.
+    let unreported: Vec<&CutOver> =
+        inp.cutovers.iter().filter(|c| c.within && !inp.previous_app.contains_key(&c.company)).collect();
+    check(&mut checks, PREVIOUS_MISSING, "error", unreported.iter().map(|c| c.company.to_string()).collect());
+    if let Some(c) = checks.iter_mut().find(|c| c.code == PREVIOUS_MISSING) {
+        c.detail = Some(cut_over_rows(unreported.into_iter()));
+    }
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     check(&mut checks, "expense_dated_ahead", "warning", inp.ahead.iter().map(Uuid::to_string).collect());
     // Purchases one of whose lines matches.
@@ -2448,6 +2617,13 @@ fn vat_figures(
     if let Some(x) = inp.box7.as_ref().filter(|x| !x.amount.is_zero() || !x.vat.is_zero()) {
         figures["import_adjustment"] = json!({ "reference": x.reference, "note": x.note });
     }
+    if !inp.previous_app.is_empty() {
+        let row = |(company, x): (&Uuid, &PreviousApp)| {
+            let boxes = x.boxes.iter().map(|(b, f)| json!({ "box": b, "amount": f.amount, "vat": f.vat }));
+            json!({ "company": company, "from": x.from, "to": x.to, "boxes": boxes.collect::<Vec<_>>() })
+        };
+        figures["previous_app"] = inp.previous_app.iter().map(row).collect();
+    }
     // Only when there is some: returns approved before keep their figures as they were.
     if !relief.is_empty() {
         figures["bad_debt_relief"] = json!(relief);
@@ -2548,6 +2724,15 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
     check(out, "correction_later_than_required", "warning", late);
 }
 
+/// The return's period holds the company's cut-over and says nothing of the days before it (`PreviousApp`): entered or
+/// confirmed as none before approval; on a return approved or filed without them, `PREVIOUS_UNREPORTED`.
+const PREVIOUS_MISSING: &str = "previous_app_figures_missing";
+const PREVIOUS_UNREPORTED: &str = "previous_app_figures_unreported";
+
+fn cut_over_rows<'a>(rows: impl Iterator<Item = &'a CutOver>) -> Value {
+    rows.map(|c| json!({ "company": c.company, "from": c.from.to_string(), "to": c.on.to_string() })).collect()
+}
+
 /// Checks of a VAT return that stop its approval: what they flag goes to the FTA as a voluntary disclosure instead.
 const DISCLOSURE_CHECKS: [&str; 4] = [
     "correction_needs_voluntary_disclosure",
@@ -2609,12 +2794,14 @@ pub(crate) fn entered(
 
 /// The VAT accounts of the books against boxes 12 and 13 (RD 3.2.3: the returns reconcile with the accounting records).
 /// The books' side (`books`, on the company's basis): what entries dated in `[start, end]` credit to 2100 and debit to
-/// 1300, VAT paid to or refunded by the FTA (bank lines on 2100) and what an opening journal brought over (`opening`: no
-/// return's here) left out; residual input tax moved to 7260 at the period's end stays in, so 1300 holds what is
+/// 1300, VAT paid to or refunded by the FTA (bank lines on 2100) and what an opening journal brought over (`opening`)
+/// left out; residual input tax moved to 7260 at the period's end stays in, so 1300 holds what is
 /// recovered. The difference is split by cause: `entered` (figures of the return that book nothing) and `timing`: the VAT of the return's documents (`in_return`, as the accrual entries carry
 /// it) not in the books of the period (a date of supply in another period; on the cash basis, not paid yet), less
 /// other returns' documents in them, and of a period the dates cut the part of its last day's entry that belongs to the
-/// other side (`cut`: `PeriodCut::timing`). `unexplained` is what is left.
+/// other side (`cut`: `PeriodCut::timing`). `previous_app`, in a period holding a cut-over (`cutovers`): the VAT of the
+/// figures the return has from the previous app; what `opening` holds beyond it is of returns that app filed.
+/// `unexplained` is what is left.
 pub(crate) fn vat_accounts(
     (accrual, books, basis): (&[ledger::Posting], &[ledger::Posting], ledger::Basis),
     (start, end): (Date, Date),
@@ -2622,6 +2809,7 @@ pub(crate) fn vat_accounts(
     figures: &Value,
     entered: (Decimal, Decimal),
     cut: Decimal,
+    cutovers: &[CutOver],
 ) -> Value {
     let vat = |p: &ledger::Posting| -> (Decimal, Decimal) {
         let sum =
@@ -2639,6 +2827,9 @@ pub(crate) fn vat_accounts(
     // Only an opening journal and the reversal of a journal reach the VAT accounts (`ledger::post_journal`).
     let journals = books.iter().filter(|p| p.source == "journal" && start <= p.date && p.date <= end);
     let opening = journals.map(vat).fold((Decimal::ZERO, Decimal::ZERO), |a, x| (a.0 + x.0, a.1 + x.1));
+    let before = |of: fn(&str) -> bool| previous_sum(figures, "vat", of);
+    let previous = (before(|b| !matches!(b, "9" | "10")), before(|b| matches!(b, "9" | "10")));
+    let shown = !cutovers.is_empty() || figures["previous_app"].is_array();
     for p in books.iter().filter(|p| !settlement(p) && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
@@ -2660,14 +2851,22 @@ pub(crate) fn vat_accounts(
     timing.1 += cut;
     // Sums that cancel out can be a negative zero: shown as 0.00.
     let aed = |d: Decimal| if d.is_zero() { zero() } else { round2(d) };
-    let side = |ret: Decimal, books: Decimal, entered: Decimal, timing: Decimal, opening: Decimal| {
-        let left = aed(ret - books - entered - timing);
-        let row = json!({ "books": aed(books), "return": aed(ret), "entered": aed(entered), "timing": aed(timing),
-                          "opening": aed(opening), "unexplained": left });
+    let side = |ret: Decimal,
+                books: Decimal,
+                entered: Decimal,
+                timing: Decimal,
+                previous: Decimal,
+                opening: Decimal| {
+        let left = aed(ret - books - entered - timing - previous);
+        let mut row = json!({ "books": aed(books), "return": aed(ret), "entered": aed(entered), "timing": aed(timing),
+                              "opening": aed(opening), "unexplained": left });
+        if shown {
+            row["previous_app"] = json!(aed(previous));
+        }
         (row, left.is_zero())
     };
-    let (output, out_ok) = side(box_value(figures, "12", "vat"), held.0, entered.0, timing.0, opening.0);
-    let (input, in_ok) = side(box_value(figures, "13", "vat"), held.1, entered.1, timing.1, opening.1);
+    let (output, out_ok) = side(box_value(figures, "12", "vat"), held.0, entered.0, timing.0, previous.0, opening.0);
+    let (input, in_ok) = side(box_value(figures, "13", "vat"), held.1, entered.1, timing.1, previous.1, opening.1);
     json!({ "basis": basis, "output": output, "input": input, "ok": out_ok && in_ok })
 }
 
@@ -2707,7 +2906,7 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
     }
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
     let entered = entered(shown, &f.data.corrections, basis, inp.members_adjustment, mixed.then_some(&accrual_ids));
-    Ok(vat_accounts((&accrual, &held, basis), period, &ids, shown, entered, Decimal::ZERO))
+    Ok(vat_accounts((&accrual, &held, basis), period, &ids, shown, entered, Decimal::ZERO, &inp.cutovers))
 }
 
 /// Corporate Tax for the period from the ledger (both bases), the company CT profile and this
@@ -4357,6 +4556,8 @@ struct FilingData {
     prefilled: BTreeMap<String, Prefilled>,
     /// VAT: box 7 (`ImportAdjustment`); returns stored before it keep their VAT in `adjustments["7"]`.
     box7: Option<ImportAdjustment>,
+    /// VAT: the figures of the days before the cut-over, by company (`PreviousApp`).
+    previous_app: BTreeMap<Uuid, PreviousApp>,
     /// CT: errors of earlier Tax Periods corrected in this return (`CtError`).
     ct_errors: Vec<CtError>,
 }
@@ -4852,6 +5053,7 @@ async fn group_inputs(
         all.drafts.extend(x.drafts);
         all.income.extend(x.income);
         all.income_journals.extend(x.income_journals);
+        all.cutovers.extend(x.cutovers);
         all.late.extend(x.late);
         all.expired.extend(x.expired);
         all.unverified.extend(x.unverified);
@@ -5021,17 +5223,33 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         inp.corrections = f.data.corrections.clone();
         inp.prefilled = f.data.prefilled.clone();
         inp.box7 = f.data.box7.clone();
+        // Only while the period holds the cut-over: a journal reversed since, or a document before it, may end that.
+        let within = |id: &Uuid| inp.cutovers.iter().any(|c| c.within && c.company == *id);
+        inp.previous_app = f.data.previous_app.clone().into_iter().filter(|(id, _)| within(id)).collect();
         inp
     } else {
         inputs(st, ctx, &f.period, if f.kind == "ct" { ct_document } else { in_returns }).await?
     };
-    let (mut fig, checks) = match f.kind.as_str() {
+    let (mut fig, mut checks) = match f.kind.as_str() {
         "vat" => vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested),
         "excise" => {
             excise::figures(st, ctx, &f.period, &f.data.adjustments, &f.data.corrections, &f.data.stockpile).await?
         }
         _ => ct_figures(st, ctx, f, &inp).await?,
     };
+    // Approved or filed without the previous app's figures: it keeps its own, and those are declared by a correction or a
+    // voluntary disclosure of it.
+    if frozen_figures(f).is_some()
+        && let Some(c) = checks.iter_mut().find(|c| c.code == PREVIOUS_MISSING)
+    {
+        (c.code, c.severity) = (PREVIOUS_UNREPORTED.into(), "warning".into());
+    }
+    // An Excise return is a calendar month of the movements recorded here: those before the cut-over are recorded too.
+    if f.kind == "excise"
+        && let Some(c) = cut_over(st, ctx, &f.period).await?.filter(|c| c.within)
+    {
+        check(&mut checks, "excise_cut_over_in_period", "warning", vec![c.on.to_string()]);
+    }
     if let Some((g, members)) = group {
         fig["group_trn"] = json!(g.trn);
         fig["members"] = json!(members.iter().map(|m| m.id).collect::<Vec<_>>())
@@ -5431,6 +5649,9 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "stockpile": f.data.stockpile, "adjustments": f.data.adjustments, "corrections": f.data.corrections, "ct_errors": f.data.ct_errors,
         "notes": f.data.notes,
         "prefilled": f.data.prefilled, "box7": f.data.box7,
+        // The section "From your previous app": whose figures the return needs, and those entered.
+        "previous_app_days": cut_over_rows(inp.cutovers.iter().filter(|c| c.within)),
+        "previous_app": f.data.previous_app,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
         "changed_since_approval": frozen.is_some_and(|a| changed_since(&f.kind, a, &live)),
@@ -5793,8 +6014,10 @@ async fn put_settings(
                     .bind(ctx.id)
                     .fetch_all(&st.db)
                     .await?;
+            // Under the changes it was saved with: the new ones move the returns not approved yet (`move_vat_periods`).
+            let as_saved = Settings { vat_changes: o.vat_changes.clone(), ..new.clone() };
             if saved.iter().any(|&(a, b)| {
-                let p = vat_period(&new, a);
+                let p = vat_period(&as_saved, a);
                 !new.registered(a) || (p.start, p.end) != (a, b)
             }) || locked_until(&st.db, ctx.id)
                 .await?
@@ -6823,6 +7046,9 @@ struct UpdateIn {
     prefilled: Option<BTreeMap<String, Prefilled>>,
     /// VAT: box 7 (left out: unchanged).
     box7: Option<ImportAdjustment>,
+    /// VAT: amount and VAT by box from the previous app for the days before the cut-over, by company, all of them (left
+    /// out: unchanged); a company without boxes had none (`PreviousApp`).
+    previous_app: Option<BTreeMap<Uuid, BTreeMap<String, Prefilled>>>,
     notes: Option<String>,
     sbr_elected: Option<bool>,
     refund_requested: Option<bool>,
@@ -6968,6 +7194,34 @@ async fn update(
         e.decimal("box7.vat", x.vat, -max, max, 2);
         e.opt_text("box7.reference", &x.reference, 50);
         e.text("box7.note", x.note.trim(), if x.amount.is_zero() && x.vat.is_zero() { 0 } else { 1 }, 300);
+    }
+    let mut previous_app = BTreeMap::new();
+    if let Some(all) = req.previous_app.as_ref().filter(|x| !x.is_empty()) {
+        let days = if kind == "vat" { cut_overs(&st, &ctx, &f.period).await? } else { Vec::new() };
+        for (company, boxes) in all {
+            let Some(c) = days.iter().find(|c| c.company == *company && c.within) else {
+                e.add(format!("previous_app.{company}"), "invalid");
+                continue;
+            };
+            for (k, x) in boxes {
+                let field = |name: &str| format!("previous_app.{company}.{k}.{name}");
+                let id = k.strip_suffix("_online").filter(|b| emirate_row(b)).unwrap_or(k);
+                if !CORRECTION_BOXES.contains(&id) {
+                    e.add(format!("previous_app.{company}.{k}"), "invalid");
+                    continue;
+                }
+                e.decimal(&field("amount"), x.amount, -max, max, 2);
+                e.decimal(&field("vat"), x.vat, -max, max, 2);
+                if (id == "4" || id == "5") && !x.vat.is_zero() {
+                    e.add(field("vat"), "out_of_range"); // zero-rated and exempt supplies carry no VAT
+                }
+            }
+            let boxes = boxes.iter().filter(|(_, x)| !(x.amount.is_zero() && x.vat.is_zero()));
+            let round =
+                |(k, x): (&String, &Prefilled)| (k.clone(), Prefilled { amount: round2(x.amount), vat: round2(x.vat) });
+            let row = PreviousApp { from: c.from.to_string(), to: c.on.to_string(), boxes: boxes.map(round).collect() };
+            previous_app.insert(*company, row);
+        }
     }
     e.opt_text("notes", &req.notes, 4000);
     if let Some(t) = req.ct.as_ref().and_then(|c| c.turnover) {
@@ -7115,6 +7369,9 @@ async fn update(
     if let Some(x) = box7 {
         f.data.adjustments.remove("7"); // box 7 as one entry: its net amount and VAT
         f.data.box7 = Some(x).filter(|x| !(x.amount.is_zero() && x.vat.is_zero()));
+    }
+    if req.previous_app.is_some() {
+        f.data.previous_app = previous_app;
     }
     f.data.ct_errors = ct_errors
         .into_iter()
@@ -7304,6 +7561,12 @@ pub async fn approve(
         return Err(AppError::conflict(
             "ct_turnover_required",
             format!("Confirm business turnover before approval: {}", c.refs.join(", ")),
+        ));
+    }
+    if checks.iter().any(|c| c.code == PREVIOUS_MISSING) {
+        return Err(AppError::conflict(
+            "previous_app_required",
+            "The books were brought over within this period: enter the figures of your previous app for the days before, or confirm that there were none",
         ));
     }
     if kind == "ct" {
@@ -9505,23 +9768,33 @@ mod tests {
         let rep = settings(3, date!(2026 - 01 - 01), 12);
         let own = settings(3, date!(2026 - 02 - 01), 12);
         let change = |start: Date, months: i32, end: Option<Date>| VatChange { start, months, end };
-        assert_eq!(vat_changes_in_group(&rep, &rep, date!(2026 - 07 - 01), None), []);
+        assert_eq!(vat_changes_in_group(&rep, &rep, date!(2026 - 07 - 01), None, false), []);
         // Quarters from February (May to July) joining with the group's quarter, or within it on a day the FTA set.
-        let july = vat_changes_in_group(&own, &rep, date!(2026 - 07 - 01), None);
+        let july = vat_changes_in_group(&own, &rep, date!(2026 - 07 - 01), None, false);
         assert_eq!(july, [change(date!(2026 - 07 - 01), 3, None)]);
-        let august = vat_changes_in_group(&own, &rep, date!(2026 - 08 - 01), None);
+        let august = vat_changes_in_group(&own, &rep, date!(2026 - 08 - 01), None, false);
         assert_eq!(august, [change(date!(2026 - 08 - 01), 3, Some(date!(2026 - 09 - 30)))]);
         let joined = Settings { vat_changes: august.clone(), ..own };
         let days = |d: Date| (vat_period(&joined, d).start, vat_period(&joined, d).end);
         assert_eq!(days(date!(2026 - 07 - 31)), (date!(2026 - 05 - 01), date!(2026 - 07 - 31)));
         assert_eq!(days(date!(2026 - 12 - 01)), (date!(2026 - 10 - 01), date!(2026 - 12 - 31)));
         // Registered again, nothing moves; a later change of the group's periods is the member's until it leaves.
-        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None), august);
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None, false), august);
         let monthly = change(date!(2027 - 01 - 01), 1, None);
         let rep = Settings { vat_changes: vec![monthly.clone()], ..rep };
         let both = [august[0].clone(), monthly];
-        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None), both);
-        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), Some(date!(2026 - 12 - 31))), august);
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), None, false), both);
+        let left = Some(date!(2026 - 12 - 31));
+        assert_eq!(vat_changes_in_group(&joined, &rep, date!(2026 - 08 - 01), left, true), august);
+        // It took the group's change as a member; the day it left before it is recorded: the change is not its own. One
+        // of its own after that day stays, also one like the group's recorded once it has left.
+        let member = Settings { vat_changes: both.to_vec(), ..joined.clone() };
+        assert_eq!(vat_changes_in_group(&member, &rep, date!(2026 - 08 - 01), left, true), august);
+        assert_eq!(vat_changes_in_group(&member, &rep, date!(2026 - 08 - 01), left, false), both);
+        let yearly = change(date!(2027 - 04 - 01), 12, None);
+        let own = Settings { vat_changes: vec![august[0].clone(), yearly.clone()], ..joined.clone() };
+        let kept = [august[0].clone(), yearly];
+        assert_eq!(vat_changes_in_group(&own, &rep, date!(2026 - 08 - 01), left, true), kept);
     }
 
     /// `expense_without_einvoice`: a supplier known from its first converted e-invoice is warned of from that day, not
@@ -9763,7 +10036,8 @@ mod tests {
         let (period, none) = ((date!(2026 - 04 - 01), date!(2026 - 06 - 30)), (Decimal::ZERO, Decimal::ZERO));
         let figures =
             |output: &str| json!({ "boxes": [{ "box": "12", "vat": output }, { "box": "13", "vat": "5.00" }] });
-        let ok = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.00"), none, zero());
+        let ok =
+            vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.00"), none, zero(), &[]);
         assert_eq!(
             (&ok["ok"], &ok["output"]["books"], &ok["output"]["timing"], &ok["input"]["books"]),
             (&json!(true), &json!("50.00"), &json!("10.00"), &json!("5.00")),
@@ -9771,7 +10045,8 @@ mod tests {
         );
         assert_eq!((&ok["output"]["opening"], &ok["input"]["opening"]), (&json!("2500.00"), &json!("200.00")), "{ok}");
         // A return that says 0.01 more than its documents book.
-        let off = vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none, zero());
+        let off =
+            vat_accounts((&books, &books, ledger::Basis::Accrual), period, &ids, &figures("60.01"), none, zero(), &[]);
         assert_eq!((&off["ok"], &off["output"]["unexplained"]), (&json!(false), &json!("0.01")), "{off}");
         // The same figure entered in the return (a correction of an earlier one) explains it.
         let entered = vat_accounts(
@@ -9781,8 +10056,57 @@ mod tests {
             &figures("60.01"),
             (d("0.01"), Decimal::ZERO),
             zero(),
+            &[],
         );
         assert_eq!(entered["ok"], true, "{entered}");
+    }
+
+    /// A move on 31 August: the opening journal brings 5,100 of output VAT and 200 of input VAT, of which the previous
+    /// app's report has 5,000 and 200 in this quarter. The return adds them to what was sold here since (100 of VAT); the
+    /// 100 left is VAT of a return that app filed, and none of it is timing.
+    #[test]
+    fn vat_accounts_explain_an_opening_journal_by_the_previous_apps_figures() {
+        use ledger::PostLine as L;
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let sale = Uuid::now_v7();
+        let post = |date: Date, source: &'static str, id: Uuid, lines: Vec<L>| ledger::Posting {
+            date,
+            source,
+            source_id: Some(id),
+            reference: String::new(),
+            memo: String::new(),
+            lines,
+        };
+        let on = date!(2026 - 08 - 31);
+        let opening = vec![L::debit("1000", d("4900")), L::debit("1300", d("200")), L::credit("2100", d("5100"))];
+        let new = vec![L::debit("1100", d("2100")), L::credit("4000", d("2000")), L::credit("2100", d("100"))];
+        let books =
+            vec![post(on, "journal", Uuid::now_v7(), opening), post(date!(2026 - 09 - 10), "invoice", sale, new)];
+        let period = (date!(2026 - 07 - 01), date!(2026 - 09 - 30));
+        let reconciled = |figures: &Value| {
+            let cut = [CutOver { company: Uuid::nil(), from: period.0, on, within: true }];
+            let books = (&books[..], &books[..], ledger::Basis::Accrual);
+            vat_accounts(books, period, &[sale].into(), figures, (Decimal::ZERO, Decimal::ZERO), zero(), &cut)
+        };
+        let boxes = [("1b", "5000.00"), ("4", "0.00"), ("9", "200.00")]
+            .map(|(b, vat)| json!({ "box": b, "amount": "100000.00", "vat": vat }));
+        let r = reconciled(&json!({
+            "boxes": [{ "box": "12", "vat": "5100.00" }, { "box": "13", "vat": "200.00" }],
+            "previous_app": [{ "company": Uuid::nil(), "from": "2026-07-01", "to": "2026-08-31", "boxes": boxes }],
+        }));
+        let row = |books: &str, ret: &str, previous: &str, opening: &str| {
+            json!({ "books": books, "return": ret, "entered": "0.00", "timing": "0.00", "unexplained": "0.00",
+                    "previous_app": previous, "opening": opening })
+        };
+        assert_eq!(
+            (&r["output"], &r["input"]),
+            (&row("100.00", "5100.00", "5000.00", "5100.00"), &row("0.00", "200.00", "200.00", "200.00"))
+        );
+        assert_eq!(r["ok"], true);
+        // Before they are entered.
+        let r = reconciled(&json!({ "boxes": [{ "box": "12", "vat": "100.00" }, { "box": "13", "vat": "0.00" }] }));
+        assert_eq!((&r["output"]["previous_app"], &r["output"]["timing"]), (&json!("0.00"), &json!("0.00")));
+        assert_eq!((&r["output"]["opening"], &r["ok"]), (&json!("5100.00"), &json!(true)));
     }
 
     /// B177: where deferred input tax goes. Quarters from January; Q4 2026 is due 28 January 2027.
@@ -9804,6 +10128,7 @@ mod tests {
                     |_| on,
                     |d| filed.get(&vat_period(&cal, d).start),
                     released,
+                    false,
                 )
             };
         let w = |verified: Option<Date>, on: bool, filed: &std::collections::HashMap<Date, Deferred>| {
@@ -9811,6 +10136,21 @@ mod tests {
         };
         // Not verified: out of box 9 from its tax point, not released yet.
         assert_eq!(w(None, true, &none), Some((tp, None)));
+        // Q1 filed first, releasing it on 1 February: Q4 keeps it out, whatever the setting or the checks say now, or the
+        // two returns together would take it twice.
+        let released = Deferred { released: [(id, date!(2027 - 02 - 01))].into(), ..Default::default() };
+        let q1_first = std::collections::HashMap::from([(date!(2027 - 01 - 01), released)]);
+        for (verified, on) in [(None, false), (None, true), (Some(date!(2027 - 01 - 20)), true)] {
+            assert_eq!(w(verified, on, &q1_first), Some((tp, Some(date!(2027 - 02 - 01)))), "{verified:?} {on}");
+        }
+        // Q4 approved recovering it, not filed yet, then the setting switched on: nothing is left for Q1 to release.
+        let approved = |released, recovered| {
+            let checks = |_| true;
+            deferral_window(&cal, &Default::default(), tp, tp, id, None, checks, |_| None, released, recovered)
+        };
+        assert_eq!(approved(None, true), None);
+        assert_eq!(approved(None, false), Some((tp, None)));
+        assert_eq!(approved(Some(date!(2027 - 02 - 01)), true), Some((tp, Some(date!(2027 - 02 - 01)))));
         // Verified on 20 January 2027, Q4 2026 not filed: in Q4 itself (verified by its due date), never deferred.
         assert_eq!(w(Some(date!(2027 - 01 - 20)), true, &none), None);
         assert_eq!(w(Some(date!(2027 - 01 - 28)), true, &none), None, "on the due date itself");
@@ -9851,11 +10191,12 @@ mod tests {
         let own_q4 = Deferred::default();
         let mine = |d: Date| (d < joined).then_some(&own_q4);
         let member = crate::vat_group::Membership { others: vec![(joined, Date::MAX)], ..Default::default() };
-        let check = |verified| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, |_| None, None);
+        let check =
+            |verified| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, |_| None, None, false);
         assert_eq!(check(date!(2026 - 12 - 14)), None);
         assert_eq!(check(date!(2026 - 12 - 15)), Some((tp, Some(date!(2027 - 01 - 01)))));
         assert_eq!(check(date!(2027 - 01 - 05)), Some((tp, Some(date!(2027 - 01 - 05)))));
-        let window = |day: Date| deferral_window(&cal, &member, day, day, id, None, |d| d >= joined, mine, None);
+        let window = |day: Date| deferral_window(&cal, &member, day, day, id, None, |d| d >= joined, mine, None, false);
         assert_eq!(window(date!(2026 - 11 - 20)), Some((date!(2026 - 11 - 20), None)));
         assert_eq!(window(date!(2026 - 11 - 10)), None);
         // Its next period split on a day the FTA set: released in the part still open, whichever part was filed first.
@@ -9871,7 +10212,8 @@ mod tests {
         let filed = |d: Date| (if d <= cut { &first } else { &second }).get(&vat_period(&cal, d).start);
         let member =
             crate::vat_group::Membership { others: vec![(date!(2027 - 02 - 16), Date::MAX)], ..Default::default() };
-        let split = |verified: Date| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, filed, None);
+        let split =
+            |verified: Date| deferral_window(&cal, &member, tp, tp, id, Some(verified), |_| true, filed, None, false);
         assert_eq!(split(date!(2027 - 03 - 10)), Some((tp, Some(date!(2027 - 03 - 10)))));
         assert_eq!(split(date!(2027 - 02 - 01)), Some((tp, Some(date!(2027 - 02 - 16)))), "from its first day");
         assert_eq!(split(date!(2027 - 04 - 20)), Some((tp, Some(date!(2027 - 03 - 31)))), "by Q1's due date");

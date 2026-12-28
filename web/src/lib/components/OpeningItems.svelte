@@ -145,6 +145,7 @@
 			/>
 			<Field id="ob-cutover" label={t('ob.cutover')} type="date" bind:value={cutover} hint={t('ob.cutover_hint')} />
 		</div>
+		<p class="small muted">{t('mig.cutover_hint')}</p>
 		<p class="small muted">{t('ob.journal_first')}</p>
 		<div class="row end"><button class="btn primary" onclick={() => (step = 2)}>{t('common.next')}</button></div>
 	{:else if step === 2}

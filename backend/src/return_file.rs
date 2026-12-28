@@ -169,8 +169,12 @@ fn text(v: &Value) -> String {
     }
 }
 
-fn boxes(doc: &Value) -> impl Iterator<Item = &Value> {
-    ["boxes", "emirate_split"].into_iter().flat_map(|key| doc["figures"][key].as_array().into_iter().flatten())
+/// The return's rows: its boxes, box 1's split into e-commerce and other supplies, and which of them came from the
+/// previous app (`filings::previous_rows`).
+fn boxes(doc: &Value) -> Vec<Value> {
+    let rows =
+        ["boxes", "emirate_split"].into_iter().flat_map(|key| doc["figures"][key].as_array().into_iter().flatten());
+    rows.cloned().chain(crate::filings::previous_rows(&doc["figures"])).collect()
 }
 
 /// The export document (`filings::export_json`) with its seal over the compact JSON of the rest.
@@ -681,7 +685,7 @@ fn entered(doc: &Value) -> Vec<(&'static str, String)> {
 /// seal, in the last row, covers every part of the workbook but its own text.
 pub fn xlsx_file(key: &SealKey, doc: &Value) -> Vec<u8> {
     let cells = ["box", "label", "amount", "vat", "adjustment"];
-    let rows: Vec<Vec<String>> = boxes(doc).map(|b| cells.iter().map(|k| text(&b[*k])).collect()).collect();
+    let rows: Vec<Vec<String>> = boxes(doc).iter().map(|b| cells.iter().map(|k| text(&b[*k])).collect()).collect();
     let t = &doc["taxpayer"];
     let mut notes = vec![
         format!("{} · TRN {}", text(&t["legal_name"]), text(&t["trn"])),

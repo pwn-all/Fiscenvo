@@ -77,6 +77,10 @@ pub struct Settings {
     /// deregistered: Art. 11(1)(d), 55(4)(a)).
     #[serde(skip)]
     pub as_group: bool,
+    /// Tax years that ended before this day keep the calendar their returns were approved with
+    /// (`ledger::Rules::credited`; `over_year_end`).
+    #[serde(skip)]
+    pub rules_from: Option<Date>,
     /// An FTA approval to recover residual input tax at another percentage.
     pub special: Option<Special>,
     /// Tax years that end early (Art. 55(4)-(5), 58(13)).
@@ -320,15 +324,17 @@ impl Settings {
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_recovery_enc FROM companies WHERE id = $1")
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
+    let (data, rules_from): (Option<Vec<u8>>, Option<Date>) =
+        sqlx::query_as("SELECT vat_recovery_enc, ledger_rules2_from FROM companies WHERE id = $1")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
     let mut s = match data {
         Some(d) => open_doc(&ctx.dek, "vat_recovery", ctx.id, &d)?,
         None => Settings::default(),
     };
     s.membership = crate::vat_group::Membership::load(st, ctx).await?.year_ends();
+    s.rules_from = rules_from;
     Ok(s)
 }
 
@@ -375,6 +381,7 @@ async fn put_settings(
     }
     let before = load(&st, &ctx).await?;
     s.membership = before.membership.clone();
+    s.rules_from = before.rules_from;
     s.validate(cal.as_ref())?;
     // Filed periods and closed books keep the figures they were filed with.
     if let (Some((changed, field)), Some(locked)) =
@@ -419,51 +426,68 @@ pub(crate) fn on_supplies_basis(s: &Settings, cal: &Calendar, d: Date) -> bool {
     tax_year(s, cal, d).0 > supplies_basis_after()
 }
 
-/// The year of Art. 55(1)-(3) holding `d` under the VAT calendar in force on it, as month numbers (`filings::first_of`).
-fn year_months(cal: &Calendar, d: Date) -> (i32, i32) {
+/// The odd first one of the monthly periods in force on `d` (15 November to 31 January) when it runs over 31 December. A
+/// tax year is made of whole periods (Art. 55(3), (10)): this one belongs to the year it ends in, which it starts.
+fn over_year_end(s: &Settings, cal: &Calendar, d: Date) -> Option<(Date, Date)> {
+    let (start, months, first_end) = cal.vat_grid(d);
+    let next = cal.vat_changes.iter().find(|c| start < c.start).and_then(|c| c.start.previous_day());
+    let end = [next, cal.vat_final].into_iter().flatten().filter(|x| start <= *x).fold(first_end?, Date::min);
+    let ended = filings::last_of(start.year() * 12 + 11);
+    (months == 1 && ended < end && s.rules_from.is_none_or(|from| from <= ended)).then_some((start, end))
+}
+
+/// The year of Art. 55(1)-(3) holding `d` under the VAT calendar in force on it.
+fn year_days(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
     let (anchor, months, first_end) = cal.vat_grid(d);
     let end_month = match months {
         1 => 12,
         12 => first_end.map_or_else(|| (anchor.month() as i32 + 10) % 12 + 1, |e| e.month() as i32),
         _ => first_end.map_or_else(|| (anchor.month() as i32 + 1) % 3 + 1, |e| (e.month() as i32 - 1) % 3 + 1),
     };
-    let index = d.year() * 12 + u8::from(d.month()) as i32 - 1;
-    let end = index + (end_month - 1 - index).rem_euclid(12);
-    (end - 11, end)
+    let year = |d: Date| {
+        let index = filings::month_index(d);
+        let end = index + (end_month - 1 - index).rem_euclid(12);
+        (filings::first_of(end - 11), filings::last_of(end))
+    };
+    match over_year_end(s, cal, d) {
+        Some((odd, _)) if d < odd => (year(d).0, year(d).1.min(odd.previous_day().unwrap_or(d))),
+        Some((odd, end)) if year(d.max(end)) == year(end) => (odd, year(end).1),
+        _ => year(d),
+    }
 }
 
-/// `year_months` across the changes of the VAT calendar (`filings::VatChange`). No text says where the year under way
+/// `year_days` across the changes of the VAT calendar (`filings::VatChange`). No text says where the year under way
 /// ends when the FTA changes the periods (Art. 55(5): the FTA specifies it): it runs on to the first year end of the new
 /// periods (Art. 55(1), (3): the periods "making up" the year), or ends with the old periods when that would be more than
 /// 12 months. A year end the FTA names is entered by hand (`year_ends`).
-fn calendar_year(cal: &Calendar, d: Date) -> (Date, Date) {
-    let (first, last) = year_months(cal, d);
-    let (mut start, mut end) = (filings::first_of(first), filings::last_of(last));
+fn calendar_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
+    let (mut start, mut end) = year_days(s, cal, d);
     if let Some(c) = cal.vat_changes.iter().rfind(|c| start < c.start && c.start <= d)
         && let Some(before) = c.start.previous_day()
     {
-        let y = calendar_year(cal, before);
+        let y = calendar_year(s, cal, before);
         if d <= y.1 {
             return y;
         }
         start = y.1.next_day().unwrap_or(d);
     }
-    let first = start.year() * 12 + start.month() as i32 - 1;
     for c in cal.vat_changes.iter().filter(|c| d < c.start) {
         if end < c.start {
             break;
         }
-        let next = year_months(cal, c.start).1;
-        end = if next <= first + 11 { filings::last_of(next) } else { c.start.previous_day().unwrap_or(end) };
+        let next = year_days(s, cal, c.start).1;
+        let within = filings::month_index(next) <= filings::month_index(start) + 11;
+        end = if within { next } else { c.start.previous_day().unwrap_or(end) };
     }
     (start, end)
 }
 
-/// The VAT tax year holding `d` (Art. 55(1)-(3)): the calendar year for monthly periods; for quarterly ones the year
-/// ending with the quarter that ends in January, February or March. A year end of Art. 55(4)-(5) or 58(13) cuts it:
-/// the year ends that day and the next one starts the day after.
+/// The VAT tax year holding `d` (Art. 55(1)-(3)): for monthly periods the calendar year, ending with the last one that
+/// ends by 31 December (`over_year_end`); for quarterly ones the year ending with the quarter that ends in January,
+/// February or March. A year end of Art. 55(4)-(5) or 58(13) cuts it: the year ends that day and the next one starts the
+/// day after.
 pub fn tax_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
-    let (mut start, mut end) = calendar_year(cal, d);
+    let (mut start, mut end) = calendar_year(s, cal, d);
     if cal.vat_first_end.is_some() && d >= cal.vat_anchor {
         start = start.max(cal.vat_anchor)
     }
@@ -1846,6 +1870,85 @@ mod tests {
             tax_year(&Settings::default(), &cal(1, "2026-05-01"), day("2026-05-20")),
             (day("2026-01-01"), day("2026-12-31"))
         );
+    }
+
+    /// An odd first monthly period over 31 December belongs whole to the year it ends in: every tax year is made of
+    /// whole periods, and its correction compares with what their returns recovered.
+    #[test]
+    fn an_odd_monthly_period_over_the_year_end_starts_the_next_tax_year() {
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        // Registered on 15 December 2026, a first period to 31 January, months after it.
+        let registered = Calendar { vat_first_end: Some(day("2027-01-31")), ..cal(1, "2026-12-15") };
+        // Quarters from January; the FTA gives a first period of 15 November to 31 January, then months.
+        let change = |start: &str, months: i32, end: Option<&str>| filings::VatChange {
+            start: day(start),
+            months,
+            end: end.map(day),
+        };
+        let changed =
+            Calendar { vat_changes: vec![change("2026-11-15", 1, Some("2027-01-31"))], ..cal(3, "2026-01-01") };
+        let years = |s: &Settings, c: &Calendar, on: &str| {
+            let (a, b) = tax_year(s, c, day(on));
+            (a.to_string(), b.to_string())
+        };
+        let is = |got: (String, String), a: &str, b: &str| assert_eq!((got.0.as_str(), got.1.as_str()), (a, b));
+        for on in ["2026-12-15", "2026-12-31", "2027-01-31", "2027-12-31"] {
+            is(years(&s, &registered, on), "2026-12-15", "2027-12-31");
+        }
+        for on in ["2026-04-01", "2026-10-05", "2026-11-14"] {
+            is(years(&s, &changed, on), "2026-04-01", "2026-11-14");
+        }
+        for on in ["2026-11-15", "2026-12-31", "2027-02-01"] {
+            is(years(&s, &changed, on), "2026-11-15", "2027-12-31");
+        }
+        is(years(&s, &changed, "2028-01-01"), "2028-01-01", "2028-12-31");
+        // The last day of registration, or another change, ends the odd period by 31 December: it stays in that year.
+        let last = |on: &str| Calendar { vat_final: Some(day(on)), ..changed.clone() };
+        is(years(&s, &last("2026-12-20"), "2026-12-01"), "2026-04-01", "2026-12-20");
+        is(years(&s, &last("2027-01-10"), "2026-12-01"), "2026-11-15", "2027-01-10");
+        let mut twice = changed.clone();
+        twice.vat_changes.push(change("2026-12-01", 1, None));
+        is(years(&s, &twice, "2026-11-20"), "2026-04-01", "2026-12-31");
+        // A year whose correction is in an approved return keeps the calendar it had.
+        let kept = Settings { rules_from: Some(day("2027-02-01")), ..Default::default() };
+        is(years(&kept, &changed, "2026-10-05"), "2026-04-01", "2026-12-31");
+        is(years(&kept, &changed, "2027-01-15"), "2027-01-01", "2027-12-31");
+
+        for c in [&registered, &changed, &twice, &last("2026-12-20"), &last("2027-01-10")] {
+            let mut on = c.vat_anchor;
+            while on < day("2029-01-01") && c.vat_final.is_none_or(|x| on <= x) {
+                let (_, end) = tax_year(&s, c, on);
+                assert_eq!(filings::vat_period(c, end).end, end, "the year of {on} ends with a period");
+                on = end.next_day().unwrap();
+            }
+        }
+
+        // What all the returns to January 2028 recover: each period's own input tax, its share and the corrections.
+        let recovered = |c: &Calendar, expenses: &[StoredExpense], from: &str| -> (Decimal, Decimal) {
+            let docs = Docs { assigned: None, invoices: vec![], expenses, disposals: &[], capital: &[], income: &[] };
+            let returns = for_range(&s, c, &docs, day(from), day("2028-01-31"));
+            let own: Decimal = returns.iter().map(|r| r.period.input_tax.taxable + r.period.recoverable).sum();
+            (own, returns.iter().map(|r| r.adjustment).sum())
+        };
+        // 15 December to 31 January: 100 / (100 + 300) = 25% of 1,000 = 250, and the 100; February the 900. The year:
+        // 1,000 / 1,300 = 77% of 1,000 = 770, so 520 more. In all 1,770.
+        let new_registrant = [
+            expense("2026-12-20", "100", "taxable"),
+            expense("2026-12-20", "1000", "residual"),
+            expense("2027-01-10", "300", "exempt"),
+            expense("2027-02-10", "900", "taxable"),
+        ];
+        assert_eq!(recovered(&registered, &new_registrant, "2026-12-15"), (d("1250"), d("520")));
+        // October: 100% of 1,000 and the 100. 15 November to 31 January: 25% of 1,000 and the 100. Both years as their
+        // returns recovered: nothing to correct. In all 1,450.
+        let quarterly_filer = [
+            expense("2026-10-05", "100", "taxable"),
+            expense("2026-10-05", "1000", "residual"),
+            expense("2026-12-05", "300", "exempt"),
+            expense("2027-01-05", "100", "taxable"),
+            expense("2027-01-06", "1000", "residual"),
+        ];
+        assert_eq!(recovered(&changed, &quarterly_filer, "2026-10-01"), (d("1450"), d("0")));
     }
 
     fn expense(date: &str, vat: &str, attribution: &str) -> StoredExpense {

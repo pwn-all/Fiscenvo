@@ -3285,3 +3285,26 @@ test('A change of pay is offered from the month being prepared, or on the day it
 	assert.deepEqual([payFirstDay(coming, pay('16000')), payFirstDay(coming, pay('15000'))], ['2026-12-16', '2026-12-16']);
 	assert.equal(payFirstDay({ ...coming, coming_pay: null }, pay('18000')), '2026-12-01');
 });
+
+import { previousBody, previousForm, previousRows } from './previousapp.ts';
+test('A return asks for the previous app\'s figures of each company that moved in its period', () => {
+	assert.deepEqual(previousRows(false), ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '6', '9', '10']);
+	assert.deepEqual(previousRows(true).slice(0, 4), ['1a', '1a_online', '1b', '1b_online']);
+	assert.equal(previousRows(true).includes('10_online'), false);
+	const days = ['typed', 'none', 'new'].map((company) => ({ company, from: '2026-07-01', to: '2026-08-31' }));
+	const form = previousForm({
+		previous_app_days: days,
+		previous_app: {
+			typed: { from: '2026-07-01', to: '2026-08-31', boxes: { '1b': { amount: '100000.00', vat: '5000.00' } } },
+			none: { from: '2026-07-01', to: '2026-08-31', boxes: {} }
+		}
+	});
+	assert.deepEqual([form.typed!.none, form.none!.none, form.new!.none], [false, true, false]);
+	// Neither typed nor confirmed: left out, so the return keeps asking.
+	const dec = (v: string) => decimalInput(v.trim() || '0');
+	assert.deepEqual(previousBody(form, dec), { typed: { '1b': { amount: '100000.00', vat: '5000.00' } }, none: {} });
+	form.new!.boxes['9']!.vat = '1,200.50';
+	assert.deepEqual(previousBody(form, dec).new, { '9': { amount: '0', vat: '1200.50' } });
+	form.typed!.none = true;
+	assert.deepEqual(previousBody(form, dec).typed, {}, 'confirmed as none after all');
+});

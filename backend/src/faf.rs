@@ -850,22 +850,44 @@ async fn build_for(
         warnings.push("box7_not_in_faf");
     }
     let return_rc = box_sum(&|b| b == "3" || b == "6", "vat");
-    let reverse_charge =
-        json!({ "listed": round2(rc_vat), "return": round2(return_rc), "ok": round2(rc_vat) == round2(return_rc) });
+    // What the return has from the app before the company's cut-over: in its boxes, with no document here to list.
+    let previous = |column: &str, of: &dyn Fn(&str) -> bool| filings::previous_sum(&snap.figures, column, of);
+    let rc_previous = previous("vat", &|b| b == "3" || b == "6");
+    let reverse_charge = json!({ "listed": round2(rc_vat), "return": round2(return_rc),
+                                 "ok": round2(rc_vat + rc_previous) == round2(return_rc) });
+    let previous_net = previous("amount", &|b| output_box(b) || b == "4" || b == "5");
+    let previous_vat = previous("vat", &output_box);
+    let previous_recoverable = previous("vat", &|b| b == "9" || b == "10");
+    let previous_app = snap.figures["previous_app"].is_array().then(|| {
+        json!({ "supplies_net": round2(previous_net), "supplies_vat": round2(previous_vat),
+                "reverse_charge_vat": round2(rc_previous), "recoverable_vat": round2(previous_recoverable),
+                "rows": snap.figures["previous_app"] })
+    });
+    if previous_app.is_some() {
+        warnings.push("previous_app_not_in_faf");
+    }
     let ids = snap.invoices.iter().map(|s| s.id).chain(snap.expenses.iter().map(|e| e.id)).collect();
     let corrections: Vec<filings::Correction> = snap.corrections.iter().map(|(_, c)| c.clone()).collect();
     let basis = ledger::settings(st, ctx).await?.basis;
     let entered =
         filings::entered(&snap.figures, &corrections, basis, snap.members_adjustment, accrual_expenses.as_ref());
     let cut = snap.cuts.iter().map(|c| c.timing(&accrual, (from, to))).sum();
-    let vat_accounts =
-        filings::vat_accounts((&accrual, &postings, basis), (from, to), &ids, &snap.figures, entered, cut);
+    let vat_accounts = filings::vat_accounts(
+        (&accrual, &postings, basis),
+        (from, to),
+        &ids,
+        &snap.figures,
+        entered,
+        cut,
+        &snap.cutovers,
+    );
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();
-    let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
-    let purchases_ok = round2(p_recoverable) == round2(return_recoverable);
+    let supplies_ok = round2(reported_net + previous_net) == round2(return_net)
+        && round2(reported_vat + previous_vat) == round2(return_vat);
+    let purchases_ok = round2(p_recoverable + previous_recoverable) == round2(return_recoverable);
     let ledger_ok = ledger["ok"] == true;
-    let summary = json!({
+    let mut summary = json!({
         "from": from.to_string(), "to": to.to_string(), "version": FAF_VERSION,
         "supplies": { "lines": s_count, "net": round2(s_net), "vat": round2(s_vat),
                       "reported_net": round2(reported_net), "reported_vat": round2(reported_vat),
@@ -881,6 +903,9 @@ async fn build_for(
         "ok": supplies_ok && purchases_ok && ledger_ok && file_ok && reverse_charge["ok"] == true,
         "warnings": warnings,
     });
+    if let Some(x) = previous_app {
+        summary["previous_app"] = x;
+    }
     Ok(Built { csv: out, summary, snap: Some(snap), rows: listed, postings, members: Vec::new() })
 }
 
