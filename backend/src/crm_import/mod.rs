@@ -856,7 +856,7 @@ pub(crate) fn day(s: &str) -> Option<Date> {
 
 /// Phone numbers to E.164; UAE numbers written the local way (050…, 04…) get +971.
 pub(crate) fn phone(s: &str) -> Option<String> {
-    let mut p: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+    let mut p: String = v::latin_digits(s).chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
     if let Some(rest) = p.strip_prefix("00") {
         p = format!("+{rest}");
     } else if let Some(rest) = p.strip_prefix('0') {
@@ -991,15 +991,19 @@ pub(crate) fn account_customer(a: &Account) -> Option<CustomerData> {
     if name.is_empty() {
         return None;
     }
-    let trn: String = a.trn.chars().filter(char::is_ascii_digit).collect();
+    // A number that is no TRN is kept in the notes, as `finish` keeps an email or phone it cannot use.
+    let (trn, other) =
+        v::trn_in(&a.trn).map_or_else(|text| (None, Some(format!("TRN: {}", cut(&text, 60)))), |t| (t, None));
+    let website = opt(&a.website).map(|w| format!("Website: {}", cut(&w, 200)));
+    let notes: Vec<String> = website.into_iter().chain(other).collect();
     let mut d = CustomerData {
         kind: "business".into(),
         name: name.clone(),
         legal_name: Some(name),
-        trn: Some(trn).filter(|t| v::is_trn(t)),
+        trn,
         email: opt(&a.email),
         phone: opt(&a.phone),
-        notes: opt(&a.website).map(|w| format!("Website: {}", cut(&w, 200))),
+        notes: Some(notes.join("\n")).filter(|n| !n.is_empty()),
         ..Default::default()
     };
     d.address.street = cut(&a.street, 200);

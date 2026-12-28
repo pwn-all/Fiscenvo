@@ -198,6 +198,88 @@ fn vat_share(own: Decimal, left: Decimal, after: Decimal, last: bool) -> Decimal
     own + drift - drift.clamp(-fils.min(after), fils)
 }
 
+/// What the allowance or charge says that a last note settles the roundings of the earlier ones with (`settle_net`).
+const SETTLED: &str = "Rounding of the earlier credit notes";
+
+/// Takes off what `settle_net` put on a note: worked out again as the books stand.
+pub(super) fn unsettle(i: &mut InvoiceInput) {
+    i.adjustments.retain(|a| a.reason.as_deref() != Some(SETTLED));
+}
+
+/// What a line is sold as: units of the same item at one price and discount come back alike.
+type Units = (Option<Uuid>, String, String, Decimal, Option<Decimal>);
+
+fn units(l: &Line) -> Units {
+    let discount = l.discount_percent.filter(|d| !d.is_zero());
+    (l.item_id, l.unit_code.clone(), l.tax_category.clone(), l.unit_price, discount)
+}
+
+/// Every line is rounded, so the notes of a line credited in parts can come to a fils more or less than it: 3 × 10.25
+/// less 5% is 29.21, and one at a time 9.74 each. The note that takes back the last units of a VAT category is for what
+/// is left of it, 9.73, when nothing but those roundings is between them: an allowance (or a charge) of the difference,
+/// which leaves each line and its units as sold.
+fn settle_net(note: &mut Stored, docs: &[Stored], balances: &Balances, debits: &Debits) {
+    let i = &note.doc.input;
+    // A margin-scheme note is priced from its own lines, and an advance or its deduction carries no allowance.
+    if note.doc.raised_by_buyer.is_some() || i.margin() || i.deposit || i.lines.iter().any(|l| l.deposit_id.is_some()) {
+        return;
+    }
+    let ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
+    let sales: Vec<&Stored> = docs.iter().filter(|d| d.issued() && ids.contains(&d.id)).collect();
+    if sales.iter().any(|d| d.doc.fx() != note.doc.fx()) {
+        return;
+    }
+    let earlier = docs.iter().filter(|d| {
+        d.issued() && d.doc.input.credit() && d.id != note.id && references(d).iter().any(|r| ids.contains(r))
+    });
+    let earlier: Vec<&Stored> = earlier.collect();
+    if earlier.is_empty() {
+        return;
+    }
+    let mut change = Vec::new();
+    for b in &note.doc.totals().breakdown {
+        let of = |d: &Stored| {
+            let lines = d.doc.input.lines.iter().filter(|l| l.tax_category == b.category && l.is_supply());
+            lines.cloned().collect::<Vec<Line>>()
+        };
+        let mut held: HashMap<Units, Decimal> = HashMap::new();
+        let mut rounded = 0;
+        let sold = sales.iter().map(|d| (of(d), Decimal::ONE));
+        let back = earlier.iter().copied().chain([&*note]).map(|d| (of(d), Decimal::NEGATIVE_ONE));
+        for (l, sign) in sold.chain(back).flat_map(|(lines, sign)| lines.into_iter().map(move |l| (l, sign))) {
+            *held.entry(units(&l)).or_default() += sign * l.quantity;
+            // The line is rounded to the fils, and its discount once more: half a fils each.
+            rounded += if l.discount_percent.is_some_and(|d| !d.is_zero()) { 2 } else { 1 };
+        }
+        // A percentage of the lines on the whole document is rounded too.
+        let all = sales.iter().chain(&earlier).copied().chain([&*note]);
+        rounded += all.flat_map(|d| &d.doc.input.adjustments).filter(|a| a.tax_category == b.category).count();
+        let left: Decimal = ids
+            .iter()
+            .filter_map(|id| balances.get(id)?.available.get(&Limit::Net(b.category.clone())))
+            .filter(|v| **v > Decimal::ZERO)
+            .sum();
+        let over = b.taxable - left;
+        if over.is_zero() || left.is_zero() || held.values().any(|q| !q.is_zero()) {
+            continue;
+        }
+        if over.abs() > Decimal::new(5, 3) * Decimal::from(rounded) {
+            continue;
+        }
+        let exempt = note.doc.input.lines.iter().filter(|l| l.tax_category == b.category);
+        change.push(calc::Adjustment {
+            charge: over < Decimal::ZERO,
+            reason: Some(SETTLED.into()),
+            amount: Some(over.abs()),
+            tax_category: b.category.clone(),
+            exemption_code: exempt.filter_map(|l| l.exemption_code.clone()).next(),
+            ..Default::default()
+        });
+    }
+    note.doc.allocate_adjustments |= !change.is_empty();
+    note.doc.input.adjustments.extend(change);
+}
+
 /// VAT is rounded per document (Executive Regulation Art. 61), so the notes of an invoice credited in parts can round to
 /// a fils more or less than its VAT: 21.00 with 1.05 credited as 10.50 + 0.53 twice. Each note takes what keeps the
 /// rest right (`vat_share`), and the last what is left. A note the buyer raised keeps the figures it was raised with.
@@ -295,6 +377,38 @@ fn allocate(note: &Stored, balances: &mut Balances, debits: &Debits) -> bool {
             || (*k == standard && note.doc.fx() != Decimal::ONE)
             || (buyer && (*k == Limit::Tax || *k == standard) && *v <= ROUNDING)
     })
+}
+
+/// What can still be credited of the invoices a note names, for the refusal: the net of each VAT category it credits, the
+/// VAT, and the units of goods it takes back too many of. Written with codes: the pages show it in every language.
+fn left_to_credit(note: &Stored, balances: &Balances, debits: &Debits) -> String {
+    let ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
+    let mut ids: Vec<&Uuid> = ids.iter().collect();
+    ids.sort();
+    ids.dedup();
+    let left = |limit: &Limit| -> Decimal {
+        let rooms = ids.iter().filter_map(|id| Some((balances.get(id)?, balances.get(id)?.available.get(limit)?)));
+        let money = matches!(limit, Limit::Net(_) | Limit::Tax);
+        let own =
+            |b: &Balance, v: Decimal| if money && b.fx != note.doc.fx() { round2(v * b.fx / note.doc.fx()) } else { v };
+        rooms.map(|(b, v)| own(b, (*v).max(Decimal::ZERO))).sum()
+    };
+    let i = &note.doc.input;
+    let mut parts: Vec<String> = Vec::new();
+    for b in note.doc.totals().breakdown {
+        parts.push(format!("{}: {} {}", b.category, i.currency, left(&Limit::Net(b.category.clone()))));
+    }
+    parts.push(format!("VAT: {} {}", i.currency, left(&Limit::Tax)));
+    for (limit, asked) in Balance::of(note).available {
+        if let Limit::Goods(item, _, unit) = &limit
+            && left(&limit) < asked
+        {
+            let named = i.lines.iter().find(|l| l.item_id == *item && l.unit_code == *unit);
+            let named = named.map(|l| l.description.as_str()).unwrap_or_default();
+            parts.push(format!("{named}: {} {unit}", left(&limit).normalize()));
+        }
+    }
+    parts.join(" · ")
 }
 
 /// Rebuild from immutable issued documents. An application, refund or undo never frees a supply
@@ -474,7 +588,7 @@ pub(crate) fn margin_changes(docs: &[Stored], to: time::Date) -> HashMap<(Uuid, 
 
 /// Apply earlier credits to the corresponding supplies. Keep the tax of existing credits
 /// unchanged, including notes written before the allocation was saved.
-fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
+fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> bool {
     let mut lines = margin_lines(docs.iter().filter(|n| n.doc.input.customer_id == s.doc.input.customer_id));
     let mut prior: Vec<_> = docs
         .iter()
@@ -489,16 +603,11 @@ fn price_margin_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     for n in prior {
         replay_margin(n, &mut lines);
     }
-    let parts = margin_delta(s, &mut lines).ok_or_else(|| {
-        AppError::conflict(
-            "credit_exceeds_original",
-            "Check the credited item, its price and the units still held by the buyer",
-        )
-    })?;
+    let Some(parts) = margin_delta(s, &mut lines) else { return false };
     for (l, parts) in s.doc.input.lines.iter_mut().zip(parts) {
         l.margin_credit = parts;
     }
-    Ok(())
+    true
 }
 
 /// The VAT a draft note would take as the books stand (`settle_vat`), for the approval rules; issuing settles it under lock.
@@ -508,7 +617,9 @@ pub(super) async fn preview(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> 
     }
     let docs = load_kinds(&st.db, ctx, false).await?;
     let debits = debit_notes(&docs);
-    settle_vat(s, &history(&docs, s.doc.input.customer_id, &debits), &debits);
+    let balances = history(&docs, s.doc.input.customer_id, &debits);
+    settle_net(s, &docs, &balances, &debits);
+    settle_vat(s, &balances, &debits);
     Ok(())
 }
 
@@ -540,18 +651,21 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut
     if s.kind == "credit_note" {
         crate::retention::check_credit(s, &docs)?;
     }
-    if s.doc.input.margin() {
-        price_margin_credit(s, &docs)?;
-    }
     let debits = debit_notes(&docs);
     let mut balances = history(&docs, s.doc.input.customer_id, &debits);
+    let too_much = |left: &str| {
+        let message = format!("The credit exceeds what is left to credit of the referenced invoices: {left}");
+        AppError::conflict("credit_exceeds_original", message)
+    };
+    if s.doc.input.margin() && !price_margin_credit(s, &docs) {
+        return Err(too_much(&left_to_credit(s, &balances, &debits)));
+    }
+    settle_net(s, &docs, &balances, &debits);
     settle_vat(s, &balances, &debits);
+    let left = left_to_credit(s, &balances, &debits);
     let before: Vec<_> = ids.iter().map(|id| supply(&balances, id, &debits)).collect();
     if !allocate(s, &mut balances, &debits) {
-        return Err(AppError::conflict(
-            "credit_exceeds_original",
-            "The credit exceeds the remaining amount, VAT or quantity of the referenced invoices",
-        ));
+        return Err(too_much(&left));
     }
     // Freeze the adjusted values under the same row locks as the credit limit. Reprinting this
     // note must not deduct a later one (Executive Regulation Art. 60(1)(e)).
@@ -630,5 +744,127 @@ mod tests {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         assert_eq!(vat_share(d("0.53"), d("1.05"), d("0.53"), false), d("0.53"));
         assert_eq!(vat_share(d("0.53"), d("0.52"), d("0"), true), d("0.52"));
+    }
+
+    fn doc(id: u128, credits: Option<u128>, lines: Vec<Line>) -> Stored {
+        let input = InvoiceInput {
+            kind: if credits.is_some() { "credit_note" } else { "invoice" }.into(),
+            currency: "AED".into(),
+            transaction_flags: "00000000".into(),
+            credit_note: credits.map(|o| CreditNoteRef {
+                original_invoice_id: Some(Uuid::from_u128(o)),
+                reason_code: "DL8.61.1.D".into(),
+                ..Default::default()
+            }),
+            lines,
+            ..Default::default()
+        };
+        Stored {
+            id: Uuid::from_u128(id),
+            kind: input.kind.clone(),
+            status: "issued".into(),
+            number: Some(format!("N-{id}")),
+            doc: InvoiceDoc { input, issued_at: Some(format!("{id:09}")), ..Default::default() },
+            imported: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn mugs(quantity: Decimal, price: Decimal, discount: Decimal) -> Line {
+        Line {
+            description: "Mug".into(),
+            item_type: "G".into(),
+            hs_code: Some("691110".into()),
+            item_id: Some(Uuid::from_u128(77)),
+            unit_code: "C62".into(),
+            tax_category: "S".into(),
+            quantity,
+            unit_price: price,
+            discount_percent: Some(discount),
+            ..Default::default()
+        }
+    }
+
+    /// Issues the note over `docs` as `check` does: its net and VAT, or what is said to be left.
+    fn credit(docs: &mut Vec<Stored>, mut note: Stored) -> Result<(Decimal, Decimal), String> {
+        let debits = debit_notes(docs);
+        let mut balances = history(docs, None, &debits);
+        settle_net(&mut note, docs, &balances, &debits);
+        settle_vat(&mut note, &balances, &debits);
+        let left = left_to_credit(&note, &balances, &debits);
+        if !allocate(&note, &mut balances, &debits) {
+            return Err(left);
+        }
+        let t = note.doc.totals();
+        docs.push(note);
+        Ok((t.tax_exclusive, t.tax_total))
+    }
+
+    /// 3 mugs at 10.25 less 5% are 30.75 − 1.54 = 29.21 and 1.46 of VAT. One is 10.25 − 0.51 = 9.74, so the third
+    /// takes 29.21 − 19.48 = 9.73, and 1.46 − 0.98 = 0.48. The other way round, 3 at 10.01 less 5% are 30.03 − 1.50 =
+    /// 28.53, one is 10.01 − 0.50 = 9.51: together the same, nothing to settle.
+    #[test]
+    fn the_last_units_take_what_the_roundings_left() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let one = |id: u128, price: &str| doc(id, Some(1), vec![mugs(d("1"), d(price), d("5"))]);
+        let mut docs = vec![doc(1, None, vec![mugs(d("3"), d("10.25"), d("5"))])];
+        assert_eq!(credit(&mut docs, one(2, "10.25")), Ok((d("9.74"), d("0.49"))));
+        assert_eq!(credit(&mut docs, one(3, "10.25")), Ok((d("9.74"), d("0.49"))));
+        // A price nobody agreed is not rounded away: the refusal says what is left.
+        let dearer = credit(&mut docs, one(4, "10.26")).unwrap_err();
+        assert!(dearer == "S: AED 9.73 · VAT: AED 0.48", "{dearer}");
+        assert_eq!(credit(&mut docs, one(4, "10.25")), Ok((d("9.73"), d("0.48"))));
+        let last = &docs[3].doc.input;
+        assert_eq!((last.lines[0].quantity, last.lines[0].unit_price), (d("1"), d("10.25")), "the unit as sold");
+        assert_eq!((last.adjustments[0].charge, last.adjustments[0].amount), (false, Some(d("0.01"))));
+        let none = credit(&mut docs, one(5, "10.25")).unwrap_err();
+        assert!(none.contains("Mug: 0 C62"), "{none}");
+        // Settled again as the books stand, never twice.
+        unsettle(&mut docs[3].doc.input);
+        assert!(docs[3].doc.input.adjustments.is_empty());
+
+        let mut docs = vec![doc(1, None, vec![mugs(d("3"), d("10.01"), d("5"))])];
+        for id in 2..5 {
+            assert_eq!(credit(&mut docs, one(id, "10.01")).unwrap().0, d("9.51"));
+        }
+        assert!(docs[3].doc.input.adjustments.is_empty());
+    }
+
+    /// Two sold lines of any price and discount, credited in any parts: the notes add up to the sale, net and VAT.
+    #[test]
+    fn notes_of_all_units_add_up_to_the_sale() {
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+            seed / 7 % n
+        };
+        for round in 0..2_000 {
+            let line = |item: u128, q: u64, price: u64, off: u64| Line {
+                item_id: Some(Uuid::from_u128(item)),
+                ..mugs(Decimal::from(q), Decimal::new(price as i64 + 1, 3), Decimal::new(off as i64, 2))
+            };
+            let sold: Vec<Line> =
+                (0..2).map(|i| line(50 + i, next(9) + 1, next(200_000) + 10_000, next(5_000))).collect();
+            let mut docs = vec![doc(1, None, sold.clone())];
+            let sale = docs[0].doc.totals();
+            let mut held: Vec<u64> = sold.iter().map(|l| l.quantity.to_string().parse().unwrap()).collect();
+            let (mut net, mut vat, mut id) = (Decimal::ZERO, Decimal::ZERO, 2);
+            while held.iter().any(|q| *q > 0) {
+                let mut lines = Vec::new();
+                for (l, q) in sold.iter().zip(&mut held) {
+                    let part = next(*q + 1);
+                    *q -= part;
+                    lines.extend((part > 0).then(|| Line { quantity: Decimal::from(part), ..l.clone() }));
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                let (n, v) =
+                    credit(&mut docs, doc(id, Some(1), lines)).unwrap_or_else(|e| panic!("{round}: {sold:?} {e}"));
+                (net, vat, id) = (net + n, vat + v, id + 1);
+            }
+            assert_eq!((net, vat), (sale.tax_exclusive, sale.tax_total), "{round}: {sold:?}");
+        }
     }
 }

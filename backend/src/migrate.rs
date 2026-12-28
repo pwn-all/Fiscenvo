@@ -1565,6 +1565,7 @@ pub mod tally {
     fn num(s: &str) -> Decimal {
         // "1500.00", "-1500.00", "100.00/Nos", "2 Nos"; beyond 10^13 (no real ledger) it reads as 0, so the sums
         // below cannot overflow.
+        let s = v::latin_digits(s);
         let s: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
         s.parse().ok().filter(|d: &Decimal| d.abs() <= Decimal::from(10_000_000_000_000_i64)).unwrap_or_default()
     }
@@ -2165,11 +2166,11 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             name: c.name.chars().take(200).collect(),
             legal_name: Some(c.name.chars().take(200).collect()),
             email: c.email.clone(),
-            trn: c
-                .trn
-                .as_ref()
-                .map(|t| t.chars().filter(char::is_ascii_digit).collect())
-                .filter(|t: &String| v::is_trn(t)),
+            // A number that is no TRN is kept in the notes for a person to see.
+            trn: v::trn_in(c.trn.as_deref().unwrap_or_default()).unwrap_or_default(),
+            notes: v::trn_in(c.trn.as_deref().unwrap_or_default())
+                .err()
+                .map(|t| format!("TRN: {t}").chars().take(200).collect()),
             ..Default::default()
         };
         d.address.street = c.street.chars().take(200).collect();
@@ -2396,10 +2397,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     .chars()
                     .take(200)
                     .collect(),
-                supplier_trn: supplier
-                    .and_then(|s| s.trn.as_ref())
-                    .map(|t| t.chars().filter(char::is_ascii_digit).collect())
-                    .filter(|t: &String| v::is_trn(t)),
+                supplier_trn: v::trn_in(supplier.and_then(|s| s.trn.as_deref()).unwrap_or_default())
+                    .unwrap_or_default(),
                 supplier_country: supplier.map(|s| country_code(&s.country)).unwrap_or_else(|| "AE".into()),
                 document_number: Some(d.number.clone()).filter(|n| !n.is_empty()),
                 description: format!(

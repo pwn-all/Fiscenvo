@@ -306,13 +306,21 @@ pub async fn status(
     }
 }
 
-/// A received e-invoice the provider holds (corner 3): its reference there, the XML (`None`: larger than
-/// `INBOX_XML_MAX` or not UTF-8, so it is recorded as not brought in rather than hold every later one up), and when
-/// the provider got it.
+/// A received e-invoice the provider holds (corner 3): its reference there, the XML (or why it is recorded as not brought
+/// in rather than hold every later one up), and when the provider got it.
 pub struct Incoming {
+    /// Blank when the provider named no usable reference: such a document can only be counted.
     pub asp_ref: String,
-    pub xml: Option<String>,
+    pub xml: Result<String, NotBrought>,
     pub received_at: Option<OffsetDateTime>,
+}
+
+/// Why a document the provider lists is not brought in: too large (or not text) for good, or without its XML so far, which
+/// is asked for again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NotBrought {
+    TooLarge,
+    Missing,
 }
 
 /// Pages of a provider's received documents, and new documents, one fetch reads at most (the rest comes next time).
@@ -325,13 +333,18 @@ pub const INBOX_XML_MAX: usize = 10 * 1024 * 1024;
 const INBOX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether a fetch holds all it takes at once: `INBOX_DOCS` documents or `INBOX_BYTES` of XML.
+/// Documents still without XML count for nothing: they are listed again on every fetch.
 fn full(out: &[Incoming]) -> bool {
-    out.len() >= INBOX_DOCS || out.iter().map(|x| x.xml.as_ref().map_or(0, String::len)).sum::<usize>() >= INBOX_BYTES
+    out.iter().filter(|x| x.xml != Err(NotBrought::Missing)).count() >= INBOX_DOCS
+        || out.iter().map(|x| x.xml.as_ref().map_or(0, String::len)).sum::<usize>() >= INBOX_BYTES
 }
 
-/// A received document's XML as the provider serves it: `None` when it is larger than `INBOX_XML_MAX` or not UTF-8;
+/// A received document's XML as the provider serves it: too large above `INBOX_XML_MAX` or when not UTF-8;
 /// an error when the reading broke off, so the document is read again next time.
-async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Option<String>> {
+async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Result<String, NotBrought>> {
+    if res.status() == StatusCode::NOT_FOUND {
+        return Ok(Err(NotBrought::Missing));
+    }
     if crate::web_page(&res) {
         return Err(asp_error("A web page came in place of a received document's XML"));
     }
@@ -339,10 +352,14 @@ async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Option<String>> {
     while let Some(chunk) = res.chunk().await.map_err(offline)? {
         body.extend_from_slice(&chunk);
         if body.len() > INBOX_XML_MAX {
-            return Ok(None);
+            return Ok(Err(NotBrought::TooLarge));
         }
     }
-    Ok(String::from_utf8(body).ok())
+    Ok(match String::from_utf8(body) {
+        Ok(xml) if xml.trim().is_empty() => Err(NotBrought::Missing),
+        Ok(xml) => Ok(xml),
+        Err(_) => Err(NotBrought::TooLarge),
+    })
 }
 
 /// The e-invoices the provider received for the company (docs/E-INVOICING.md "Receiving"), from `cursor` on, with
@@ -365,14 +382,17 @@ pub async fn incoming(
 }
 
 /// The bridge protocol's `GET /inbox?after=<cursor>`: `{ "documents": [{ "id", "xml", "received_at"? }], "next" }`,
-/// oldest first; an empty list means up to date.
+/// oldest first; an empty list means up to date. A page with a document that lacks its XML or a usable reference gives
+/// the others, and the ones after it are read on; the position stays before it, so it is asked for again. Once
+/// `INBOX_PAGES` pages follow it the position moves on: it can hold up nothing.
 async fn bridge_incoming(
     st: &AppState,
     s: &AspSettings,
     cursor: Option<&str>,
     known: &HashSet<String>,
 ) -> AppResult<(Vec<Incoming>, Option<String>)> {
-    let (mut out, mut cursor) = (Vec::new(), cursor.map(str::to_string));
+    let (mut out, mut cursor) = (Vec::<Incoming>::new(), cursor.map(str::to_string));
+    let mut again: Option<Option<String>> = None;
     for _ in 0..INBOX_PAGES {
         let mut url = endpoint(st, s, "/inbox")?;
         if let Some(c) = &cursor {
@@ -382,40 +402,42 @@ async fn bridge_incoming(
         if let Some(key) = &s.api_key {
             req = req.bearer_auth(key);
         }
-        // Only a completely readable page may advance the cursor. Preserve earlier
-        // deliveries even when a later request fails or one sibling has no XML yet.
-        let start = out.len();
-        let page: AppResult<_> = async {
+        let page: AppResult<Value> = async {
             let res = req.send().await.map_err(offline)?;
             let code = res.status();
             let body = crate::json_capped(res, INBOX_BYTES).await;
-            let Some(docs) = body["documents"].as_array().filter(|_| code.is_success()) else {
+            if !code.is_success() || !body["documents"].is_array() {
                 return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
-            };
-            for d in docs {
-                let id = reference(&d["id"]).ok_or_else(|| asp_error("Invalid inbox document reference"))?;
-                let xml = d["xml"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| asp_error("Missing inbox document XML"))?;
-                if !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
-                    let xml = Some(xml.to_string()).filter(|x| x.len() <= INBOX_XML_MAX);
-                    out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
-                }
             }
-            Ok((docs.is_empty(), reference(&body["next"]).map(str::to_string)))
+            Ok(body)
         }
         .await;
-        let (empty, next) = match page {
-            Ok(page) => page,
-            Err(e) if start == 0 => return Err(e),
-            Err(_) => {
-                out.truncate(start);
-                return Ok((out, cursor));
-            }
+        let body = match page {
+            Ok(body) => body,
+            // What was read before a later page failed is kept; the failure is told once there is nothing else to tell.
+            Err(e) if !out.iter().any(|x| x.xml.is_ok()) => return Err(e),
+            Err(_) => return Ok((out, again.unwrap_or(cursor))),
         };
-        if empty || next.is_none() || next == cursor || full(&out) {
-            return Ok((out, next.or(cursor)));
+        let docs = body["documents"].as_array().map_or(&[][..], Vec::as_slice);
+        for d in docs {
+            let id = reference(&d["id"]).unwrap_or_default();
+            if known.contains(id) || (!id.is_empty() && out.iter().any(|x| x.asp_ref == id)) {
+                continue;
+            }
+            // Its bytes as given: they tell the document from others (`InboundDoc::identity`).
+            let xml = match d["xml"].as_str().filter(|x| !x.trim().is_empty() && !id.is_empty()) {
+                None => Err(NotBrought::Missing),
+                Some(x) if x.len() > INBOX_XML_MAX => Err(NotBrought::TooLarge),
+                Some(x) => Ok(x.to_string()),
+            };
+            if xml == Err(NotBrought::Missing) {
+                again.get_or_insert_with(|| cursor.clone());
+            }
+            out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
+        }
+        let next = reference(&body["next"]).map(str::to_string);
+        if docs.is_empty() || next.is_none() || next == cursor || full(&out) {
+            return Ok((out, again.unwrap_or(next.or(cursor))));
         }
         cursor = next;
     }
@@ -868,12 +890,12 @@ mod acube {
                     let res = res.map_err(offline)?;
                     match res.status() {
                         StatusCode::UNAUTHORIZED => return Err(expired()),
-                        StatusCode::NOT_FOUND => continue, // not ready yet: next time
-                        code if !code.is_success() => {
+                        code if !code.is_success() && code != StatusCode::NOT_FOUND => {
                             return Err(asp_error(format!("A-Cube: no source XML (HTTP {code})")));
                         }
                         _ => {}
                     }
+                    // Not ready yet (404): every scan lists it again.
                     out.push(Incoming { asp_ref: id.into(), xml: inbox_xml(res).await?, received_at: None });
                 }
                 if docs.len() < 100 {
@@ -1051,7 +1073,7 @@ mod flick {
     /// The incoming event feed (`GET …/events?direction=incoming`): each `document.received` with its XML
     /// (`GET …/documents/{id}/xml?raw=true`, the document as received). The first page acknowledges `cursor`, what
     /// the last fetch committed (`ack_cursor`); the others only read on (`cursor`), so nothing is acknowledged before
-    /// it is stored.
+    /// it is stored. The position stays before an event whose document has no XML yet, as in `bridge_incoming`.
     pub async fn incoming(
         st: &AppState,
         s: &AspSettings,
@@ -1059,6 +1081,7 @@ mod flick {
         known: &HashSet<String>,
     ) -> AppResult<(Vec<Incoming>, Option<String>)> {
         let (mut out, mut at): (Vec<Incoming>, Option<String>) = (Vec::new(), cursor.map(str::to_string));
+        let mut again: Option<Option<String>> = None;
         for page in 0..INBOX_PAGES {
             let mut feed = url(st, s, "/events")?;
             feed.query_pairs_mut().append_pair("direction", "incoming").append_pair("limit", "100");
@@ -1090,7 +1113,7 @@ mod flick {
                     continue;
                 }
                 if full(&out) {
-                    return Ok((out, at));
+                    return Ok((out, again.unwrap_or(at)));
                 }
                 let mut key = HeaderValue::from_str(s.api_key.as_deref().unwrap_or_default())
                     .map_err(|_| asp_error("The Flick API key is not valid"))?;
@@ -1103,18 +1126,15 @@ mod flick {
                     .send()
                     .await
                     .map_err(offline)?;
-                if res.status() == StatusCode::NOT_FOUND {
-                    return Ok((out, at)); // no XML yet: read from this event next time
-                }
                 let code = res.status();
-                if !code.is_success() {
+                if !code.is_success() && code != StatusCode::NOT_FOUND {
                     return Err(asp_error(format!("Flick: no XML (HTTP {code})")));
                 }
-                out.push(Incoming {
-                    asp_ref: id,
-                    xml: inbox_xml(res).await?,
-                    received_at: super::time(&e["created_at"]),
-                });
+                let xml = inbox_xml(res).await?;
+                if xml == Err(NotBrought::Missing) {
+                    again.get_or_insert_with(|| at.clone());
+                }
+                out.push(Incoming { asp_ref: id, xml, received_at: super::time(&e["created_at"]) });
                 at = done.or(at);
             }
             let p = &b["data"]["pagination"];
@@ -1122,7 +1142,7 @@ mod flick {
                 at = Some(next.to_string());
             }
             if p["has_more"] != true {
-                break;
+                return Ok((out, again.unwrap_or(at)));
             }
         }
         Ok((out, at))

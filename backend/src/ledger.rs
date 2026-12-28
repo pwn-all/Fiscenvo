@@ -6300,12 +6300,20 @@ fn text(input: &Value, key: &str) -> Option<String> {
     input[key].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)
 }
 
-fn dec(v: &Value) -> Decimal {
-    match v {
-        Value::String(s) => s.trim().replace(',', "").parse().unwrap_or_default(),
-        Value::Number(n) => n.to_string().parse().unwrap_or_default(),
-        _ => Decimal::ZERO,
-    }
+/// A journal's lines as a tool gives them: an amount that is no number is refused, never booked as zero.
+fn tool_lines(input: &Value) -> AppResult<Vec<JournalLine>> {
+    let lines = input["lines"].as_array().into_iter().flatten().enumerate();
+    lines
+        .map(|(i, l)| {
+            let amount = |k: &str| crate::agent::tool_decimal(l, k, &format!("lines.{i}.{k}"));
+            Ok(JournalLine {
+                account: text(l, "account").unwrap_or_default(),
+                debit: amount("debit")?.unwrap_or_default(),
+                credit: amount("credit")?.unwrap_or_default(),
+                dims: crate::dimensions::from_json(&l["dims"], &format!("lines.{i}.dims"))?,
+            })
+        })
+        .collect()
 }
 
 fn query_from(input: &Value) -> AppResult<ReportQuery> {
@@ -6353,17 +6361,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let journal = JournalData {
                     memo: text(input, "memo").unwrap_or_default(),
                     reference: text(input, "reference"),
-                    lines: input["lines"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|l| JournalLine {
-                            account: text(l, "account").unwrap_or_default(),
-                            debit: dec(&l["debit"]),
-                            credit: dec(&l["credit"]),
-                            dims: crate::dimensions::from_json(&l["dims"]),
-                        })
-                        .collect(),
+                    lines: tool_lines(input)?,
                     ..Default::default()
                 };
                 let data = crate::sales::RecurringData {
@@ -6395,17 +6393,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     date: text(input, "date").unwrap_or_default(),
                     reference: text(input, "reference"),
                     memo: text(input, "memo").unwrap_or_default(),
-                    lines: input["lines"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|l| JournalLine {
-                            account: text(l, "account").unwrap_or_default(),
-                            debit: dec(&l["debit"]),
-                            credit: dec(&l["credit"]),
-                            dims: crate::dimensions::from_json(&l["dims"]),
-                        })
-                        .collect(),
+                    lines: tool_lines(input)?,
                     reverses: None,
                     auto_reversal: false,
                 };
@@ -6441,8 +6429,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let a = AssetData {
                     name: text(input, "name").unwrap_or_default(),
                     acquired: text(input, "acquired").unwrap_or_default(),
-                    cost: dec(&input["cost"]),
-                    residual: dec(&input["residual"]),
+                    cost: crate::agent::tool_decimal(input, "cost", "cost")?.unwrap_or_default(),
+                    residual: crate::agent::tool_decimal(input, "residual", "residual")?.unwrap_or_default(),
                     useful_life_months: input["useful_life_months"]
                         .as_u64()
                         .or_else(|| text(input, "useful_life_months").and_then(|s| s.parse().ok()))

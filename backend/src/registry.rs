@@ -14,6 +14,7 @@ use crate::agent::ChatAction;
 use crate::company::{CompanyCtx, Role};
 use crate::error::AppResult;
 use crate::ledger::{Basis, Posting};
+use crate::validate::Errors;
 use crate::{
     AppState, agent, attendance, bank, bankfeeds, budgets, claims, consolidation, contracts, corporate_tax, crm,
     excise, faf, inbound, integrations, inventory, items, ledger, migrate, packs, passkeys, payroll, projects,
@@ -115,6 +116,73 @@ pub fn effective_access(tool: &Tool, input: &Value) -> Access {
 
 pub fn find(name: &str) -> Option<&'static Tool> {
     tools().find(|t| t.name == name)
+}
+
+/// What a model sent a tool that writes, read by the tool's schema before anything is saved: a field the tool does not
+/// take or a value it cannot read is an error the model can act on, so no tool answers "done" for something it left
+/// out. Flags and whole numbers sent as text are read as what they are.
+pub(crate) fn read_input(tool: &Tool, input: &mut Value) -> AppResult<()> {
+    let mut e = Errors::default();
+    if tool.access != Access::Read {
+        read_value(&(tool.schema)(), input, "", &mut e);
+    }
+    e.finish()
+}
+
+fn read_value(schema: &Value, value: &mut Value, path: &str, e: &mut Errors) {
+    let field = path.trim_end_matches('.');
+    let text = value.as_str().map(str::trim).map(str::to_string);
+    let read = match schema["type"].as_str() {
+        _ if value.is_null() || text.as_deref() == Some("") => true,
+        Some("object") => match (value.as_object_mut(), schema["properties"].as_object()) {
+            (Some(map), Some(known)) => {
+                for (key, v) in map.iter_mut() {
+                    let at = format!("{path}{key}.");
+                    match known.get(key) {
+                        Some(s) => read_value(s, v, &at, e),
+                        None if v.is_null() || schema["additionalProperties"] == true => {}
+                        None => e.add(format!("{path}{key}"), "unknown_field"),
+                    }
+                }
+                true
+            }
+            (map, _) => map.is_some(),
+        },
+        Some("array") => {
+            if let Some(t) = text.filter(|_| schema["items"]["type"] == "string") {
+                *value = t.split([',', ';', '\n']).map(str::trim).filter(|x| !x.is_empty()).collect();
+            }
+            let list = value.as_array_mut();
+            let read = list.is_some();
+            for (i, v) in list.into_iter().flatten().enumerate() {
+                read_value(&schema["items"], v, &format!("{path}{i}."), e);
+            }
+            read
+        }
+        Some("boolean") => {
+            if let Some(flag) = text.and_then(|t| t.to_ascii_lowercase().parse::<bool>().ok()) {
+                *value = json!(flag);
+            }
+            value.is_boolean()
+        }
+        Some("integer") => {
+            if let Some(n) = text.and_then(|t| t.parse::<u64>().ok()) {
+                *value = json!(n);
+            }
+            value.is_u64() // counts and days: a negative one would be read as left out
+        }
+        Some("number") => value.is_number() || text.is_some_and(|t| t.parse::<rust_decimal::Decimal>().is_ok()),
+        Some("string") => match schema["enum"].as_array() {
+            Some(list) => list
+                .iter()
+                .any(|x| x.as_str() == text.as_deref() || value.to_string() == x.as_str().unwrap_or_default()),
+            None => value.is_string() || value.is_number(),
+        },
+        _ => true,
+    };
+    if !read {
+        e.add(field, "invalid");
+    }
 }
 
 /// Runs a tool by name. Permission checks (role, area, access) are the caller's job: see `tools_for`.
@@ -606,6 +674,49 @@ mod tests {
         for name in critical {
             assert!(agent::Card::of(name).is_some(), "{name}: add its card to agent::Card");
         }
+    }
+
+    /// A field a tool does not take, or a value it cannot read, is refused by name; flags, whole numbers and lists sent
+    /// as text are read.
+    #[test]
+    fn what_a_tool_does_not_take_is_refused() {
+        let read = |name: &str, mut input: Value| read_input(find(name).unwrap(), &mut input).map(|()| input);
+        let refused = |name: &str, input: Value| match read(name, input) {
+            Err(crate::error::AppError::Validation(f)) => f,
+            other => panic!("{other:?}"),
+        };
+        let bad = |path: &str, code: &'static str| vec![(path.to_string(), code)];
+        let draft = |changes: Value| json!({ "invoice": "x", "changes": changes });
+        assert_eq!(
+            refused("update_invoice_draft", draft(json!({ "due": "2027-01-30" }))),
+            bad("changes.due", "unknown_field")
+        );
+        assert_eq!(
+            refused("update_expense", json!({ "expense_id": "x", "changes": { "paid": true, "category": "rent" } })),
+            bad("changes.paid", "unknown_field")
+        );
+        assert_eq!(
+            refused("create_quote", json!({ "customer_id": "x", "lines": [{ "unit_price": "1", "price": "2" }] })),
+            bad("lines.0.price", "unknown_field")
+        );
+        assert_eq!(refused("create_recurring_invoice", json!({ "auto_issue": "sure" })), bad("auto_issue", "invalid"));
+        assert_eq!(refused("create_recurring_invoice", json!({ "max_runs": "six" })), bad("max_runs", "invalid"));
+        assert_eq!(refused("create_invoice_draft", json!({ "kind": "self-billed" })), bad("kind", "invalid"));
+        assert_eq!(
+            read(
+                "create_recurring_invoice",
+                json!({ "auto_issue": "true", "max_runs": "6", "name": null, "extra": null })
+            )
+            .unwrap(),
+            json!({ "auto_issue": true, "max_runs": 6, "name": null, "extra": null })
+        );
+        assert_eq!(
+            read("send_quote_email", json!({ "quote": "QUO-1", "to": "a@x.ae; b@x.ae" })).unwrap()["to"],
+            json!(["a@x.ae", "b@x.ae"])
+        );
+        assert_eq!(read("record_payment", json!({ "invoice": "I", "method": 30 })).unwrap()["method"], 30);
+        // A draft's line comes back with everything `get_invoice` showed of it: the tool itself compares the rest.
+        assert!(read("update_invoice_draft", draft(json!({ "lines": [{ "order_line": { "index": 1 } }] }))).is_ok());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::agent::ChatAction;
+use crate::agent::{ChatAction, tool_decimal};
 use crate::calc::{self, Totals, round2};
 use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
 use crate::custom_fields::{self as cf, Values};
@@ -3544,11 +3544,6 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     let base = format!("/c/{}", ctx.id);
     let card =
         |summary: String, link: String| Some(ChatAction { tool: name.into(), ok: true, summary, link: Some(link) });
-    let dec = |v: &Value| match v {
-        Value::String(s) => s.replace(',', "").trim().parse::<Decimal>().ok(),
-        Value::Number(n) => n.to_string().parse().ok(),
-        _ => None,
-    };
     let result: AppResult<ToolOutput> = async {
         match name {
             "list_sales_orders" => {
@@ -3597,19 +3592,33 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Some(l) => Some(inventory::find_location(st, ctx, &l).await?),
                     None => None,
                 };
-                let lines = input["lines"].as_array().map(|ls| {
-                    ls.iter()
-                        .map(|l| QtyIn {
-                            line: l["line"].as_u64().unwrap_or(0).saturating_sub(1) as u32,
-                            quantity: dec(&l["quantity"]).unwrap_or_default(),
-                            lots: serde_json::from_value(l["lots"].clone()).unwrap_or_default(),
+                let qty = |(i, l): (usize, &Value)| -> AppResult<QtyIn> {
+                    let at = |k: &str| format!("lines.{i}.{k}");
+                    let quantity = |v: &Value, at: &str| {
+                        tool_decimal(v, "quantity", at)?.ok_or_else(|| AppError::field(at, "required"))
+                    };
+                    let lots = l["lots"].as_array().into_iter().flatten().enumerate();
+                    let lots = lots.map(|(n, x)| {
+                        Ok(LotLine {
+                            lot: text(x, "lot"),
+                            bin: text(x, "bin"),
+                            quantity: quantity(x, &at(&format!("lots.{n}.quantity")))?,
+                            expiry: None,
                         })
-                        .collect()
-                });
+                    });
+                    let line = l["line"].as_u64().and_then(|n| u32::try_from(n).ok()?.checked_sub(1));
+                    Ok(QtyIn {
+                        line: line.ok_or_else(|| AppError::field(at("line"), "invalid"))?,
+                        quantity: quantity(l, &at("quantity"))?,
+                        lots: lots.collect::<AppResult<_>>()?,
+                    })
+                };
+                let lines =
+                    input["lines"].as_array().map(|ls| ls.iter().enumerate().map(qty).collect::<AppResult<_>>());
                 let req = DeliverIn {
                     date: text(input, "date"),
                     location_id: location,
-                    lines,
+                    lines: lines.transpose()?,
                     notes: None,
                     deliver: true,
                     custom_fields: custom(input),
@@ -3621,13 +3630,16 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "invoice_sales_order" => {
                 let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
-                let req = ProgressIn { percent: dec(&input["percent"]), ..Default::default() };
+                let req = ProgressIn { percent: tool_decimal(input, "percent", "percent")?, ..Default::default() };
                 let inv = invoice_order(st, ctx, id, req).await?;
                 Ok((json!({ "invoice_draft": { "id": inv } }), card("Invoice draft from the sales order".into(), format!("{base}/invoices/{inv}"))))
             }
             "request_deposit" => {
                 let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
-                let req = DepositIn { percent: dec(&input["percent"]), amount: dec(&input["amount"]) };
+                let req = DepositIn {
+                    percent: tool_decimal(input, "percent", "percent")?,
+                    amount: tool_decimal(input, "amount", "amount")?,
+                };
                 let s = request_deposit(st, ctx, id, req).await?;
                 let t = s.doc.totals();
                 Ok((json!({ "deposit_invoice_draft": { "id": s.id, "total": t.tax_inclusive, "vat": t.tax_total } }),

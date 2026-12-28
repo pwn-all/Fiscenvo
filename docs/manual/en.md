@@ -1045,7 +1045,10 @@ issued elsewhere, enter its value in AED after earlier credits, excluding VAT. T
 the previous value, the corrected value, the difference and the VAT on that difference.
 
 When you credit an invoice in parts, the last credit note takes exactly the VAT that is left, so its VAT can differ
-from 5% by a fils or two and the invoice ends at zero. The note prints it as *VAT rounding difference*.
+from 5% by a fils or two and the invoice ends at zero. The note prints it as *VAT rounding difference*. The note that takes
+back the last units also takes the net that is left, a fils more or less than their price when the lines were rounded: it
+prints the difference as *Rounding of the earlier credit notes*. A note for more than is left is refused, and the message
+says what is left.
 
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
@@ -1642,7 +1645,11 @@ earlier receipts on the claim. Cancel and reject the claim if the employee inclu
 The same check applies to receipts saved from **Documents**, to
 received e-invoices and to purchases imported from a CSV file (**Settings → Import / Export**).
 For imported goods, map the supplier's net and the import VAT base separately. Include the
-customs treatment, permit, supply date and VAT. Enter zero explicitly if no reverse-charge tax is due.
+customs treatment, permit, supply date and VAT. Where the VAT treatment is given and VAT is left empty, Fiscenvo works it
+out as the purchase form does: enter zero explicitly if none is due. For purchases in another currency map the **Exchange
+rate**; where the file has none, the Central Bank's rate of the day is taken and **Check** lists the rate used for each
+line. Numbers, dates and TRNs may be written in Arabic, Persian or other digits; a cell that is filled but gives no number
+is reported with its line.
 **Check**
 lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported. Bills, credit notes and debit
@@ -1776,7 +1783,9 @@ expense. When it matches an open purchase order, Fiscenvo offers to bill that or
 is one of your items' barcodes, or whose supplier item code is one of your SKUs, shows that item and bills the order
 line of that item. When it is the expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
 supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
-provider's portal; the e-invoices after it still arrive.
+provider's portal; the e-invoices after it still arrive. So is one your provider lists without its content: Fiscenvo asks
+for it again at every check and shows it once it comes. When a check fails or something did not come in, this page and the
+bell say so.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
 gross total, check the selection; to book them as they are, give a reason (kept in the notes and the audit trail).

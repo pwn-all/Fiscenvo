@@ -1617,6 +1617,8 @@ export type ImportResult = {
 	skipped: number;
 	/** Purchases whose supplier document is already recorded (`date`) or on an earlier row (`of_row`); counted in `skipped`. */
 	duplicates?: { row: number; date?: string; of_row?: number }[];
+	/** The Central Bank's rate a foreign-currency purchase without one of its own is brought in at. */
+	rates?: { row: number; currency: string; rate: string; date: string }[];
 	errors: { section?: string; row: number; fields: Record<string, string> }[];
 };
 

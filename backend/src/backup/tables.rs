@@ -357,6 +357,11 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
         "transient",
         "Where the provider's feed of received e-invoices was read to: read again from its start",
     ),
+    (
+        "companies.einvoice_inbound_problem",
+        "transient",
+        "What the last fetch of received e-invoices could not bring in: the next fetch says it again",
+    ),
 ];
 
 /// The company's rows of `table` (`$1` = company id).

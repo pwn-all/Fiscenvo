@@ -1242,7 +1242,11 @@ async fn tools_call(st: &AppState, auth: &Auth, token: &TokenInfo, params: &Valu
             token.scope.as_str()
         )));
     }
-    let (value, is_error) = match registry::call(st, ctx, name, &args).await {
+    let answer = match registry::read_input(tool, &mut args) {
+        Ok(()) => registry::call(st, ctx, name, &args).await,
+        Err(e) => Err(e),
+    };
+    let (value, is_error) = match answer {
         Ok((v, _)) => {
             let failed = v.get("error").is_some();
             (v, failed)

@@ -45,7 +45,7 @@ progress and can be closed. The credentials are forgotten as soon as the data is
 
 | From the other app | Here |
 | --- | --- |
-| Company (account, organisation) | A **business customer**: name and legal name, TRN when a column holds one (15 digits, else dropped), email, phone, address. Matched to an existing customer by TRN, then by name. |
+| Company (account, organisation) | A **business customer**: name and legal name, TRN when a column holds one (15 digits in any script; anything else is kept in the notes), email, phone, address. Matched to an existing customer by TRN, then by name. |
 | Person at a company | A **note on the company's timeline** (`Contact: name`, title, email, phone); the first person's email and phone fill a new company's empty ones. Fiscenvo keeps people as customers, not as contacts of a customer. |
 | Person on their own | An **individual customer** (matched by name like any customer). |
 | Deal (opportunity, lead in Kommo) | A **deal**: title, customer (the company, else the person), value and currency, expected close date, owner, stage, description as its notes. A won or lost deal gets `closed_at` (the close date). Its history starts at the source's creation date. |

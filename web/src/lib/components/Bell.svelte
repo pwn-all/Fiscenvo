@@ -13,7 +13,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clock, date, dateTime, today } from '#lib/format.ts';
 	import type { Task } from '#lib/crm.ts';
-	import { dismissedNotices, dismissNotice, expiringNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
+	import { dismissedNotices, dismissNotice, expiringNotice, fetchNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
 	import { becameDue, bellItems, bellMark, type BellItem, type Severity } from '#lib/notify.ts';
 	import { recordHref } from '#lib/custom.ts';
 	import Icon from './Icon.svelte';
@@ -27,6 +27,7 @@
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
 	type Einvoices = { refused: number; queued: number; late?: number };
+	type FetchProblem = { error?: string; incomplete?: number; at: string };
 	type Cheques = { to_deposit: number; to_fund: number; stale: number; bounced: number };
 	let server = $state<{
 		notices: Notice[];
@@ -35,6 +36,7 @@
 		to_invoice?: ToInvoice | null;
 		hr?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 		einvoices?: Einvoices | null;
+		einvoices_in?: FetchProblem | null;
 		cheques?: Cheques | null;
 	}>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
@@ -55,6 +57,7 @@
 				to_invoice?: ToInvoice | null;
 				hr_documents?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 				einvoices?: Einvoices | null;
+				einvoices_in?: FetchProblem | null;
 				cheques?: Cheques | null;
 				alerts?: RuleAlert[];
 			}>(
@@ -78,6 +81,7 @@
 					to_invoice: r.to_invoice,
 					hr: r.hr_documents,
 					einvoices: r.einvoices,
+					einvoices_in: r.einvoices_in,
 					cheques: r.cheques
 				};
 		} catch {
@@ -157,6 +161,8 @@
 						}
 					: null
 			),
+			// Received e-invoices the last fetch could not bring in from the provider (docs/INBOUND.md).
+			fetchNotice(server.einvoices_in, today(), `/c/${cid}/purchases`, t('einv.open')),
 			// Cheques to deposit or fund within a week, stale and bounced ones (docs/BANK.md "Cheques").
 			...(['to_deposit', 'to_fund', 'stale', 'bounced'] as const).map((k): Notice | null =>
 				server.cheques?.[k]

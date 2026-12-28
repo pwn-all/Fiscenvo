@@ -1,0 +1,21 @@
+[
+  { "case": "office, 5% of the net", "net": "1000", "treatment": "standard", "vat": "50.00", "recoverable": "100" },
+  { "case": "half a fils is rounded up: 0.505", "net": "10.10", "treatment": "standard", "vat": "0.51", "recoverable": "100" },
+  { "case": "entertainment is blocked, its VAT is still charged", "net": "1000", "treatment": "standard", "category": "entertainment", "vat": "50.00", "recoverable": "0" },
+  { "case": "a car available for private use", "net": "2000", "treatment": "standard", "category": "vehicles", "vat": "100.00", "recoverable": "0" },
+  { "case": "staff benefit", "net": "400", "treatment": "standard", "category": "employee_benefits", "vat": "20.00", "recoverable": "0" },
+  { "case": "zero-rated", "net": "1000", "treatment": "zero", "vat": "0", "recoverable": "100" },
+  { "case": "exempt", "net": "1000", "treatment": "exempt", "vat": "0", "recoverable": "100" },
+  { "case": "out of scope", "net": "1000", "treatment": "out_of_scope", "vat": "0", "recoverable": "100" },
+  { "case": "margin scheme goods", "net": "1000", "treatment": "margin_goods", "vat": "0", "recoverable": "100" },
+  { "case": "reverse charge in dirhams: 0.505", "net": "10.10", "treatment": "reverse_charge", "vat": "0.51", "recoverable": "100" },
+  { "case": "reverse charge abroad keeps 5% until it is dirhams: 5.0045", "net": "100.09", "treatment": "reverse_charge", "currency": "USD", "vat": "5.0045", "recoverable": "100" },
+  { "case": "reverse charge, blocked", "net": "100.10", "treatment": "reverse_charge", "currency": "USD", "category": "entertainment", "vat": "5.005", "recoverable": "0" },
+  { "case": "a foreign bill with UAE VAT is rounded: 5.0045", "net": "100.09", "treatment": "standard", "currency": "USD", "vat": "5.00", "recoverable": "100" },
+  { "case": "imported goods without a customs value", "net": "10000", "treatment": "import_goods", "vat": "500.00", "recoverable": "100" },
+  { "case": "imported goods on their customs value, freight and duty included", "net": "10000", "treatment": "import_goods", "import_value": "12000", "vat": "600.00", "recoverable": "100" },
+  { "case": "the same, paid at customs", "net": "10000", "treatment": "import_goods", "customs": "paid_at_customs", "import_value": "12000", "vat": "600.00", "recoverable": "100" },
+  { "case": "imported in dollars, in the return", "net": "80.00", "treatment": "import_goods", "currency": "USD", "import_value": "100.10", "vat": "5.005", "recoverable": "100" },
+  { "case": "imported in dollars, paid at customs", "net": "80.00", "treatment": "import_goods", "customs": "paid_at_customs", "currency": "USD", "import_value": "100.10", "vat": "5.01", "recoverable": "100" },
+  { "case": "under a customs suspension", "net": "10000", "treatment": "import_goods", "customs": "suspended", "vat": "0", "recoverable": "100" }
+]

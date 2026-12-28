@@ -691,6 +691,12 @@ that is left (`credited_vat`): 2 × 10.50 with VAT 1.05 is credited as 0.53 and 
 difference stays within the 0.02 PINT AE accepts (aligned-ibrp-s-09). The lines keep their 5% (BTAE-08), and the document
 prints the difference as *VAT rounding difference* (`totals.vat_rounding`) between the category's VAT and the total.
 
+The net of each line is rounded too: 3 × 10.25 less 5% is 29.21, one alone 9.74. The note that takes back the last units
+of a VAT category takes the net that is left, 9.73, when only the roundings of the lines are between them (half a fils for
+each line and each discount): it carries the difference as an allowance or charge, *Rounding of the earlier credit notes*,
+and its lines stay as sold. Anything else beyond what is left is refused, and the refusal says what is left. Margin-scheme
+notes and notes of advances are not adjusted.
+
 In another currency each note's VAT in AED (IBT-111) is its own VAT at the invoice's rate (Decree-Law Art. 69), and the VAT
 on the difference it states (Executive Regulation Art. 60(1)(e)) is the same amount. So the notes of one invoice can add
 up to slightly more or less than its VAT in AED: USD 1.00 of VAT at 3.6725 is AED 3.67, two notes of USD 0.50 are AED 1.84
@@ -1024,8 +1030,9 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "received_at": "optional RFC 3339" }],
 "next": "cursor" }`, oldest first, a page of at most 64 MB, each document at most 10 MB (a larger one is listed as not
 brought in); an empty list means up to date. Fiscenvo
-sends the last `next` it stored, so the bridge may forget what it gave before it. An invalid or missing `id` (including one over 1,024 bytes)
-or absent or blank XML stops the fetch at that page: complete pages before it are stored, and the page is read again next time. A `next` over 1,024 bytes is ignored.
+sends the last `next` it stored, so the bridge may forget what it gave before it. A document with absent or blank
+XML, or an invalid or missing `id` (including one over 1,024 bytes), is not brought in and stops no other: the pages after
+it are read on, and later fetches ask again from the page it is on until it comes or ten more pages follow it. A `next` over 1,024 bytes is ignored.
 
 Submit and status return JSON:
 

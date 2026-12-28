@@ -861,6 +861,9 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     } else {
         None
     };
+    if matches!(name, "create_invoice_draft" | "create_credit_note_draft") {
+        crate::agent::plugin_lines(&mut input);
+    }
     let (value, _) = registry::call_with_creation(&h.st, ctx, name, &input, creation.as_deref()).await?;
     if let Some(key) = own_call {
         note(h, key, &value);

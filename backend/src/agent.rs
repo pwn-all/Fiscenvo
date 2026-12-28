@@ -23,7 +23,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData};
 use crate::invoices::{self, InvoiceInput, PaymentIn};
 use crate::registry::{self, Access, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Input, InputOr};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, filings, payments, rfc3339};
 
 pub const RETENTION_DAYS: i64 = 90;
@@ -216,42 +216,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Record a purchase/expense. treatment: standard (UAE supplier charged 5%), zero, exempt, out_of_scope, reverse_charge (imported services), import_goods. Set paid_at/payment_method when the user says how and when it was paid; service_start/service_end for a cost covering a period (rent, subscriptions); deductibility for Corporate Tax (client entertainment, fines, donations…); project_id (from list_projects) to charge it to a project; credit_note for a supplier credit note, debit_note for a supplier debit note.",
         access: Access::Write,
         min_role: Role::Accountant,
-        schema: || {
-            obj(
-                json!({
-                    "date": { "type": "string" }, "supplier_name": { "type": "string" }, "supplier_trn": { "type": "string" },
-                    "supplier_country": { "type": "string" }, "document_number": { "type": "string" },
-                    "description": { "type": "string" },
-                    "category": { "type": "string", "enum": expenses::CATEGORIES },
-                    "treatment": { "type": "string", "enum": expenses::TREATMENTS },
-                    "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
-                    "net_amount": { "type": "string", "description": "excl. VAT" }, "vat_amount": { "type": "string" },
-                    "recoverable_percent": { "type": "string", "description": "0-100, 0 for entertainment and private vehicles" },
-                    "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
-                    "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
-                    "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
-                    "supply_date": { "type": "string", "description": "YYYY-MM-DD date of supply or customs clearance, when different from the invoice date" },
-                    "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
-                    "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
-                    "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },
-                    "deductibility": { "type": "string", "enum": expenses::DEDUCTIBILITY, "description": "Corporate Tax tag; omit for the category default" },
-                    "private_percent": { "type": "string", "description": "0-100 share of the owner's private use" },
-                    "connected_person": { "type": "boolean", "description": "paid to the owner, a director or their relatives" },
-                    "project_id": { "type": "string", "description": "id from list_projects" },
-                    "dims": crate::dimensions::schema(),
-                    "credit_note": { "type": "boolean", "description": "a supplier credit note: enter amounts as printed" },
-                    "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
-                    "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
-                    "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
-                    "import_value": { "type": "string", "description": "VAT base for import_goods including freight, insurance, duties and import Excise in document currency, defaults to net_amount" },
-                    "customs": { "type": "string", "enum": expenses::CUSTOMS, "description": "import_goods only: reverse_charge (registered importer, VAT in the return), paid_at_customs, suspended (customs warehouse, temporary admission, transit, designated zone: no VAT yet)" },
-                    "customs_release": { "type": "boolean", "description": "import_goods released from a suspension or designated zone: books only the import VAT, the goods were booked on arrival" },
-                    "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS, "description": "what the input tax is used for when the company also makes exempt supplies: taxable (default), exempt, residual (both)" },
-                    "notes": { "type": "string" }
-                }),
-                &["date", "supplier_name", "description", "net_amount"],
-            )
-        },
+        schema: || obj(expense_props(), &["date", "supplier_name", "description"]),
     },
     Tool {
         name: "record_payment",
@@ -309,14 +274,23 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "update_invoice_draft",
-        description: "Change a draft invoice or credit note. `changes` holds only the fields to change: customer_id, issue_date, \
-                      due_date, supply_date, currency, exchange_rate, notes, terms, purchase_order, or lines (replaces all \
-                      lines; same line fields as create_invoice_draft).",
+        description: "Change a draft invoice or credit note. `changes` holds only the fields to change. Send `lines` as they \
+                      shall be, every one of them: each is laid over the draft's line of the same item_id, else the same \
+                      description, else (as many lines as before) the same place, and keeps what it does not name; send \
+                      new: true with a line to add, and leave out a line to remove it. Anything else on a \
+                      draft (delivery, retention, discounts on the whole document, attachments) is changed on its page.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "invoice": { "type": "string", "description": "draft id" }, "changes": { "type": "object" } }),
+                json!({ "invoice": { "type": "string", "description": "draft id" }, "changes": obj(json!({
+                    "customer_id": { "type": "string" },
+                    "issue_date": { "type": "string", "description": "YYYY-MM-DD" },
+                    "due_date": { "type": "string" }, "supply_date": { "type": "string" },
+                    "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
+                    "notes": { "type": "string" }, "terms": { "type": "string" }, "purchase_order": { "type": "string" },
+                    "lines": { "type": "array", "items": changed_line_schema() }
+                }), &[]) }),
                 &["invoice", "changes"],
             )
         },
@@ -332,8 +306,9 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "create_credit_note_draft",
         description: "Create a DRAFT credit note for an issued invoice (never issued by you; the user reviews and issues it). \
-                      Without lines it credits the whole invoice; with lines (same fields as create_invoice_draft, amounts \
-                      excl. VAT) only those. reason_code: DL8.61.1.A supply cancelled, B tax treatment changed, C \
+                      Without lines it credits the whole invoice; with lines only those, each a line of the invoice \
+                      (the same item_id, else the same description) with the quantity or price credited: it keeps \
+                      what it does not name; new: true for an amount that is none of its lines (a rebate). reason_code: DL8.61.1.A supply cancelled, B tax treatment changed, C \
                       consideration altered (default), D goods or services returned, E tax charged in error, VD volume discount.",
         access: Access::Write,
         min_role: Role::Accountant,
@@ -341,7 +316,7 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({
                     "invoice": { "type": "string", "description": "id or number of the issued invoice" },
-                    "lines": { "type": "array", "items": line_schema() },
+                    "lines": { "type": "array", "items": changed_line_schema() },
                     "reason_code": { "type": "string", "enum": invoices::CREDIT_REASONS },
                     "reason": { "type": "string" }
                 }),
@@ -365,13 +340,23 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "update_customer",
-        description: "Change a customer. `changes` holds only the fields to change: name, legal_name, trn, email, phone, \
-                      kind (business, government, individual), address { street, city, emirate, country, region, po_box }.",
+        description: "Change a customer. `changes` holds only the fields to change. Anything else (payment terms, credit \
+                      limit, e-invoicing details, price list) is changed on the customer's page.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "customer_id": { "type": "string" }, "changes": { "type": "object" },
+                json!({ "customer_id": { "type": "string" }, "changes": obj(json!({
+                        "kind": { "type": "string", "enum": ["business", "government", "individual"] },
+                        "name": { "type": "string" }, "legal_name": { "type": "string" }, "trn": { "type": "string" },
+                        "email": { "type": "string" }, "phone": { "type": "string" },
+                        "address": obj(json!({
+                            "street": { "type": "string" }, "city": { "type": "string" },
+                            "emirate": { "type": "string", "enum": crate::validate::EMIRATES }, "region": { "type": "string" },
+                            "country": { "type": "string", "description": "ISO alpha-2" }, "postal_code": { "type": "string" },
+                            "building": { "type": "string" }, "additional": { "type": "string" }, "po_box": { "type": "string" }
+                        }), &[])
+                    }), &[]),
                     "allow_duplicate": { "type": "boolean", "description": "true only after the user confirmed that another customer with this TRN is meant (error duplicate)" } }),
                 &["customer_id", "changes"],
             )
@@ -386,12 +371,12 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "update_expense",
-        description: "Change an expense. `changes` holds only the fields to change (the create_expense fields). Not possible in a filed VAT period.",
+        description: "Change an expense. `changes` holds only the fields to change. VAT and recovery follow a changed amount, treatment or category unless you give them. An expense of several lines (list_expenses shows them) is changed by `lines`. Files, payments, capital assets and anything else are changed on its page. Not possible in a filed VAT period.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "expense_id": { "type": "string" }, "changes": { "type": "object" } }),
+                json!({ "expense_id": { "type": "string" }, "changes": obj(expense_props(), &[]) }),
                 &["expense_id", "changes"],
             )
         },
@@ -440,6 +425,65 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
+/// The fields of a purchase as `create_expense` takes them and `update_expense` changes them.
+fn expense_props() -> Value {
+    json!({
+        "date": { "type": "string" }, "supplier_name": { "type": "string" }, "supplier_trn": { "type": "string" },
+        "supplier_country": { "type": "string" }, "document_number": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": expenses::CATEGORIES },
+        "treatment": { "type": "string", "enum": expenses::TREATMENTS },
+        "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
+        "net_amount": { "type": "string", "description": "excl. VAT" },
+        "vat_amount": { "type": "string", "description": "give what the invoice shows; default 5% where the treatment bears VAT" },
+        "recoverable_percent": { "type": "string", "description": "0-100, default 100, and 0 for entertainment, vehicles and staff benefits" },
+        "lines": { "type": "array", "description": "a document of several lines, each with its own amounts, category, treatment and recovery instead of the document's. On a change, each line is laid over the recorded line of the same description, else (as many lines as before) the same place, and keeps what it does not name; a recorded line left out is removed", "items": expense_line_schema() },
+        "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
+        "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
+        "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
+        "supply_date": { "type": "string", "description": "YYYY-MM-DD date of supply or customs clearance, when different from the invoice date" },
+        "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
+        "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
+        "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },
+        "deductibility": { "type": "string", "enum": expenses::DEDUCTIBILITY, "description": "Corporate Tax tag; omit for the category default" },
+        "private_percent": { "type": "string", "description": "0-100 share of the owner's private use" },
+        "connected_person": { "type": "boolean", "description": "paid to the owner, a director or their relatives" },
+        "project_id": { "type": "string", "description": "id from list_projects" },
+        "dims": crate::dimensions::schema(),
+        "credit_note": { "type": "boolean", "description": "a supplier credit note: enter amounts as printed" },
+        "debit_note": { "type": "boolean", "description": "a supplier debit note (an extra invoice raising an earlier one)" },
+        "original_document": { "type": "string", "description": "the supplier invoice a credit or debit note adjusts" },
+        "permit_no": { "type": "string", "description": "customs declaration number, for import_goods" },
+        "import_value": { "type": "string", "description": "VAT base for import_goods including freight, insurance, duties and import Excise in document currency, defaults to net_amount" },
+        "customs": { "type": "string", "enum": expenses::CUSTOMS, "description": "import_goods only: reverse_charge (registered importer, VAT in the return), paid_at_customs, suspended (customs warehouse, temporary admission, transit, designated zone: no VAT yet)" },
+        "customs_release": { "type": "boolean", "description": "import_goods released from a suspension or designated zone: books only the import VAT, the goods were booked on arrival" },
+        "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS, "description": "what the input tax is used for when the company also makes exempt supplies: taxable (default), exempt, residual (both)" },
+        "notes": { "type": "string" }
+    })
+}
+
+fn expense_line_schema() -> Value {
+    obj(
+        json!({
+            "description": { "type": "string" },
+            "category": { "type": "string", "enum": expenses::CATEGORIES },
+            "account": { "type": "string", "description": "expense account code of the chart instead of the category's" },
+            "net_amount": { "type": "string" },
+            "vat_amount": { "type": "string" },
+            "treatment": { "type": "string", "enum": expenses::TREATMENTS },
+            "customs": { "type": "string", "enum": expenses::CUSTOMS },
+            "import_value": { "type": "string" },
+            "recoverable_percent": { "type": "string" },
+            "attribution": { "type": "string", "enum": expenses::ATTRIBUTIONS },
+            "deductibility": { "type": "string", "enum": expenses::DEDUCTIBILITY },
+            "project_id": { "type": "string" },
+            "dims": crate::dimensions::schema(),
+            "new": { "type": "boolean", "description": "on a change: true for a line that is none of the recorded ones" }
+        }),
+        &[],
+    )
+}
+
 fn tax_period_schema() -> Value {
     obj(
         json!({
@@ -450,30 +494,45 @@ fn tax_period_schema() -> Value {
     )
 }
 
-/// An invoice line from model input, with the same defaults as a new draft.
-/// An invoice line as `create_invoice_draft` and `create_credit_note_draft` take it.
-fn line_schema() -> Value {
-    obj(
-        json!({
-            "description": { "type": "string" },
-            "quantity": { "type": "string" },
-            "unit_price": { "type": "string" },
-            "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O"] },
-            "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services, both; goods need hs_code" },
-            "hs_code": { "type": "string" },
-            "unit_code": { "type": "string", "description": "C62 unit, HUR hour, DAY, H87 piece" },
-            "discount_percent": { "type": "string" },
-            "purchase_price": { "type": "string", "description": "margin scheme only: what one unit cost to buy" },
-            "account": { "type": "string", "description": "income account code (4xxx) of the chart; default sales 4000" },
-            "dims": crate::dimensions::schema()
-        }),
-        &["description", "quantity", "unit_price"],
-    )
+/// An invoice line as the tools that make sales documents take it.
+pub(crate) fn line_schema() -> Value {
+    obj(line_props(), &["description", "unit_price"])
+}
+
+/// A line that changes or credits one there is: whatever else `get_invoice` shows of it may come back unchanged.
+fn changed_line_schema() -> Value {
+    let mut schema = obj(line_props(), &[]);
+    schema["properties"]["new"] =
+        json!({ "type": "boolean", "description": "true for a line that is none of those there are" });
+    schema["additionalProperties"] = json!(true);
+    schema
+}
+
+fn line_props() -> Value {
+    json!({
+        "item_id": { "type": "string", "description": "id of a catalogue item (search_items): it fills what is not given and moves stock when the document is issued" },
+        "description": { "type": "string" },
+        "quantity": { "type": "string", "description": "default 1" },
+        "unit_price": { "type": "string", "description": "excluding VAT" },
+        "tax_category": { "type": "string", "enum": ["S", "Z", "E", "O", "AE", "N"], "description": "S 5% (default when VAT registered), Z zero, E exempt (needs exemption_code), O out of scope, AE domestic reverse charge (needs rc_goods_type), N margin scheme" },
+        "exemption_code": { "type": "string", "enum": invoices::EXEMPTION_CODES, "description": "tax_category E: DL8.46.1 financial services, .2 residential property, .3 bare land, .4 local passenger transport" },
+        "rc_goods_type": { "type": "string", "description": "tax_category AE: the kind of goods, e.g. DL8.48.3.1 precious metals" },
+        "item_type": { "type": "string", "enum": ["G", "S", "B"], "description": "goods, services (default), both; goods need hs_code" },
+        "hs_code": { "type": "string" },
+        "service_code": { "type": "string", "description": "service accounting code; needed only when the company's e-invoices follow the legacy PINT AE release" },
+        "gtin": { "type": "string" },
+        "unit_code": { "type": "string", "description": "C62 unit (default), HUR hour, DAY, H87 piece" },
+        "discount_percent": { "type": "string" },
+        "purchase_price": { "type": "string", "description": "margin scheme only: what one unit cost to buy" },
+        "project_id": { "type": "string", "description": "id from list_projects" },
+        "account": { "type": "string", "description": "income account code (4xxx) of the chart; default the item's, else sales 4000" },
+        "dims": crate::dimensions::schema()
+    })
 }
 
 /// The draft `create_invoice_draft` asks for. A function of its own: the tool dispatcher's frame is deep on
 /// the stack when it issues an invoice, so its temporaries live here.
-fn invoice_draft(input: &Value, vat: bool, today: &str) -> AppResult<InvoiceInput> {
+fn invoice_draft(input: &Value, lines: Vec<invoices::Line>, today: &str) -> AppResult<InvoiceInput> {
     let self_billed = s(input, "kind").as_deref() == Some("self_billed");
     let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
     let mut draft = InvoiceInput {
@@ -481,16 +540,25 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> AppResult<InvoiceInpu
         // A credit transfer (a self-billed invoice pays the IBAN of the supplier's profile, ibr-192-ae).
         payment_means: "30".into(),
         transaction_flags: if margin { "00100000" } else { "00000000" }.into(),
-        principal_id: s(input, "principal_id").and_then(|c| c.parse().ok()),
-        customer_id: s(input, "customer_id").and_then(|c| c.parse().ok()),
+        principal_id: tool_id(input, "principal_id", "principal_id")?,
+        customer_id: tool_id(input, "customer_id", "customer_id")?,
         issue_date: s(input, "issue_date").unwrap_or_else(|| today.to_string()),
         currency: s(input, "currency").unwrap_or_else(|| "AED".into()),
         exchange_rate: tool_decimal(input, "exchange_rate", "exchange_rate")?,
         notes: s(input, "notes"),
-        lines: draft_lines(input["lines"].as_array().map_or(&[], Vec::as_slice), vat)?,
+        lines,
         ..Default::default()
     };
-    if !self_billed && (input["ecommerce"] == true || input["ecommerce"] == "true") {
+    let ecommerce = input["ecommerce"] == true || input["ecommerce"] == "true";
+    for (dropped, field) in [
+        (self_billed && ecommerce, "ecommerce"),
+        (!ecommerce && s(input, "delivery_emirate").is_some(), "delivery_emirate"),
+    ] {
+        if dropped {
+            return Err(AppError::field(field, "not_taken"));
+        }
+    }
+    if ecommerce {
         draft.set_flag(crate::pint_ae::FLAG_ECOMMERCE, true);
         draft.delivery = s(input, "delivery_emirate")
             .map(|emirate| invoices::Delivery { emirate: Some(emirate), ..Default::default() });
@@ -498,45 +566,250 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> AppResult<InvoiceInpu
     Ok(draft)
 }
 
-fn draft_lines(lines: &[Value], vat: bool) -> AppResult<Vec<invoices::Line>> {
-    lines.iter().enumerate().map(|(i, l)| draft_line(l, i, vat)).collect()
+/// The lines of a plugin's request with the fields the operation knows: the others are ignored, as in the rest of its input.
+pub(crate) fn plugin_lines(input: &mut Value) {
+    let known = line_props();
+    let lines = input.get_mut("lines").and_then(Value::as_array_mut);
+    for l in lines.into_iter().flatten().filter_map(Value::as_object_mut) {
+        l.retain(|k, _| known.get(k).is_some());
+        // It says all of a line itself (a refund in one amount): none of the document's is laid under it.
+        l.insert("new".into(), json!(true));
+    }
 }
 
-fn draft_line(l: &Value, i: usize, vat: bool) -> AppResult<invoices::Line> {
-    let num = |key: &str| tool_decimal(l, key, &format!("lines.{i}.{key}"));
-    Ok(invoices::Line {
-        description: s(l, "description").unwrap_or_default(),
-        item_type: s(l, "item_type").unwrap_or_else(|| "S".into()),
-        hs_code: s(l, "hs_code"),
-        quantity: num("quantity")?.unwrap_or(Decimal::ONE),
-        unit_code: s(l, "unit_code").unwrap_or_else(|| "C62".into()),
-        unit_price: num("unit_price")?.unwrap_or_default(),
-        discount_percent: num("discount_percent")?,
-        purchase_price: num("purchase_price")?,
-        tax_category: s(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
-        account: s(l, "account"),
-        dims: crate::dimensions::from_json(&l["dims"]),
+/// Which line of the document each `given` one means: the one with the same `keys`, the most telling first (its item, then
+/// its description), else, `by_place`, the one in its place when as many lines come as there are. `None`: a new line,
+/// which says so (`new`) or names another item. Any other is asked for, not guessed: what a line there holds and no tool
+/// names (the project or order it bills) would be lost or land on another.
+fn matched(given: &[Value], there: &[Value], keys: &[&str], by_place: bool) -> AppResult<Vec<Option<usize>>> {
+    let text = |l: &Value, k: &str| l[k].as_str().map(crate::validate::fold).filter(|t| !t.is_empty());
+    let differs = |a: &Value, b: &Value, k: &str| text(a, k).is_some_and(|a| text(b, k).is_some_and(|b| a != b));
+    let new = |l: &Value| l["new"] == true || l["new"] == "true";
+    let mut used = vec![false; there.len()];
+    let mut out = vec![None; given.len()];
+    for (n, key) in keys.iter().enumerate() {
+        for (i, l) in given.iter().enumerate().filter(|(_, l)| !new(l) && text(l, key).is_some()) {
+            if out[i].is_some() {
+                continue;
+            }
+            let same =
+                |j: usize| text(&there[j], key) == text(l, key) && !keys[..n].iter().any(|k| differs(l, &there[j], k));
+            // Its own place first, then a line no other one took; a line split in two is taken twice.
+            let hit = (i < there.len() && !used[i] && same(i))
+                .then_some(i)
+                .or_else(|| (0..there.len()).find(|&j| !used[j] && same(j)))
+                .or_else(|| (0..there.len()).find(|&j| same(j)));
+            if let Some(j) = hit {
+                (out[i], used[j]) = (Some(j), true);
+            }
+        }
+    }
+    let mut e = Errors::default();
+    for (i, l) in given.iter().enumerate() {
+        let other_item = text(l, "item_id").is_some();
+        if out[i].is_some() || new(l) || other_item || used.iter().all(|u| *u) {
+            continue;
+        }
+        if by_place && given.len() == there.len() && !used[i] {
+            (out[i], used[i]) = (Some(i), true);
+        } else {
+            e.add(format!("lines.{i}.description"), "matches_no_line");
+        }
+    }
+    e.finish()?;
+    Ok(out)
+}
+
+/// Sales lines as a tool gives them, each laid over the line of `there` it means ([`matched`]), a new one over its
+/// catalogue item or the defaults of a new draft; and the descriptions of the lines of `there` that are gone.
+pub(crate) async fn tool_lines(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    given: &Value,
+    there: &[invoices::Line],
+    by_place: bool,
+    currency: &str,
+) -> AppResult<(Vec<invoices::Line>, Vec<String>)> {
+    let vat = ctx.profile(&st.db).await?.vat_registered;
+    let given = given.as_array().map_or(&[][..], Vec::as_slice);
+    let shown: Vec<Value> = there.iter().map(|l| json!(l)).collect();
+    let from = matched(given, &shown, &["item_id", "description"], by_place)?;
+    let mut lines = Vec::with_capacity(given.len());
+    for (i, (l, from)) in given.iter().zip(&from).enumerate() {
+        let base = match (from, tool_id(l, "item_id", &format!("lines.{i}.item_id"))?) {
+            (Some(at), _) => there[*at].clone(),
+            (None, Some(id)) => {
+                let item = crate::items::load_item(st, ctx, id).await?;
+                if !item.data.currency.eq_ignore_ascii_case(currency) && l["unit_price"].is_null() {
+                    return Err(AppError::field(format!("lines.{i}.unit_price"), "required"));
+                }
+                item_line(&item)
+            }
+            (None, None) => new_line(vat),
+        };
+        lines.push(laid(base, l, i)?);
+    }
+    let gone = |(i, _): &(usize, &invoices::Line)| !from.contains(&Some(*i));
+    let gone = there.iter().enumerate().filter(gone).map(|(_, l)| l.description.clone()).collect();
+    Ok((lines, gone))
+}
+
+fn new_line(vat: bool) -> invoices::Line {
+    invoices::Line {
+        item_type: "S".into(),
+        quantity: Decimal::ONE,
+        unit_code: "C62".into(),
+        tax_category: if vat { "S" } else { "O" }.into(),
         ..Default::default()
-    })
+    }
 }
 
-/// Overlays `changes` on `base`: objects merge key by key, anything else replaces.
+/// A new line of a catalogue item, as the page fills it in.
+// shortcut: the item's own price, not the customer's price list; the model gives another one as unit_price.
+fn item_line(item: &crate::items::Item) -> invoices::Line {
+    let d = &item.data;
+    invoices::Line {
+        item_id: Some(item.id),
+        name: Some(d.name.clone()),
+        description: d.description.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| d.name.clone()),
+        item_type: d.item_type.clone(),
+        quantity: Decimal::ONE,
+        unit_code: d.unit_code.clone(),
+        unit_price: d.price,
+        tax_category: d.tax_category.clone(),
+        exemption_code: d.exemption_code.clone(),
+        hs_code: d.hs_code.clone().filter(|_| d.item_type != "S"),
+        service_code: d.service_code.clone().filter(|_| d.item_type != "G"),
+        ..Default::default()
+    }
+}
+
+/// `base` with what `l` names. A field no tool takes may come back as `base` has it (a line read with `get_invoice`), never
+/// with another value.
+fn laid(base: invoices::Line, l: &Value, i: usize) -> AppResult<invoices::Line> {
+    let known = line_props();
+    let mut out = json!(base);
+    let mut e = Errors::default();
+    for (k, v) in l.as_object().into_iter().flatten() {
+        let at = format!("lines.{i}.{k}");
+        if known.get(k).is_none() {
+            if k != "new" && !same(v, &out[k]) {
+                e.add(at, "unknown_field");
+            }
+            continue;
+        }
+        out[k] = match k.as_str() {
+            "quantity" | "unit_price" | "discount_percent" | "purchase_price" => match tool_decimal(l, k, &at) {
+                Ok(Some(n)) => json!(n),
+                // A line that deducts (an advance, retention) comes back as it was.
+                Err(_) if same(v, &out[k]) => continue,
+                Ok(None) if matches!(k.as_str(), "quantity" | "unit_price") => continue,
+                Ok(None) => Value::Null,
+                Err(why) => return Err(why),
+            },
+            "item_id" | "project_id" => json!(tool_id(l, k, &at)?),
+            "dims" => json!(crate::dimensions::from_json(v, &at)?),
+            _ => match s(l, k) {
+                Some(text) => json!(text),
+                // Nothing said of what every line has.
+                None if matches!(k.as_str(), "description" | "item_type" | "unit_code" | "tax_category") => continue,
+                None => Value::Null,
+            },
+        };
+    }
+    e.finish()?;
+    serde_json::from_value(out).map_err(|e| AppError::bad_request(format!("lines.{i}: {e}")))
+}
+
+/// Overlays `changes` on `base`: objects merge key by key, anything else replaces, and so do the shares of dimensions.
 fn merge(base: &mut Value, changes: &Value) {
     match (base, changes) {
         (Value::Object(b), Value::Object(c)) => {
             for (k, v) in c {
-                merge(b.entry(k.clone()).or_insert(Value::Null), v);
+                match b.entry(k.clone()).or_insert(Value::Null) {
+                    b if k == "dims" => *b = v.clone(),
+                    b => merge(b, v),
+                }
             }
         }
         (b, c) => *b = c.clone(),
     }
 }
 
-/// Applies `changes` to a stored record through serde, so unknown fields are ignored.
-fn patched<T: Serialize + serde::de::DeserializeOwned>(current: &T, changes: &Value) -> AppResult<T> {
+/// `current` with `changes` laid over it, read back as the record. What the record does not take is [`taken`]'s to say.
+pub(crate) fn patched<T: Serialize + serde::de::DeserializeOwned>(current: &T, changes: &Value) -> AppResult<T> {
     let mut v = serde_json::to_value(current).map_err(|e| AppError::internal(e.to_string()))?;
     merge(&mut v, changes);
     serde_json::from_value(v).map_err(|e| AppError::bad_request(format!("changes: {e}")))
+}
+
+/// Whether the record (`saved`, as it would be stored) says everything a tool was `asked`: a field its rules drop or
+/// overrule is refused by name before anything is saved, so no tool answers "updated" for what it did not do.
+pub(crate) fn taken(asked: &Value, saved: &impl Serialize) -> AppResult<()> {
+    fn compare(asked: &Value, saved: &Value, path: &str, e: &mut Errors) {
+        match (asked, saved) {
+            (Value::Object(map), _) => {
+                for (k, v) in map {
+                    compare(v, &saved[k], &format!("{path}{k}."), e);
+                }
+            }
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                    compare(a, b, &format!("{path}{i}."), e);
+                }
+            }
+            _ if same(asked, saved) => {}
+            _ => e.add(path.trim_end_matches('.'), "not_taken"),
+        }
+    }
+    let mut e = Errors::default();
+    compare(asked, &serde_json::to_value(saved).map_err(|e| AppError::internal(e.to_string()))?, "", &mut e);
+    e.finish()
+}
+
+/// Two values that say the same in a record: numbers by value, text without case, spaces and separators; nothing, no and
+/// zero are left out of a record alike.
+fn same(a: &Value, b: &Value) -> bool {
+    let text = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => String::new(),
+        Value::String(s) => crate::validate::fold(s),
+        Value::Array(a) if a.is_empty() => String::new(),
+        Value::Object(o) if o.is_empty() => String::new(),
+        v => {
+            let mut v = v.clone();
+            stringify_numbers(&mut v);
+            v.sort_all_objects();
+            v.to_string()
+        }
+    };
+    let number = |t: &str| if t.is_empty() { Some(Decimal::ZERO) } else { t.parse::<Decimal>().ok() };
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (a, b) = (text(a), text(b));
+    a == b
+        || match (number(&a), number(&b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => !a.is_empty() && !b.is_empty() && plain(&a) == plain(&b),
+        }
+}
+
+/// [`taken`] for a purchase: a day that is the document's own needs no saying, so the record leaves it out.
+fn expense_taken(asked: &Value, saved: &ExpenseData) -> AppResult<()> {
+    let mut asked = asked.clone();
+    if let Some(o) = asked.as_object_mut() {
+        for l in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten() {
+            l.as_object_mut().map(|l| l.remove("new"));
+        }
+        o.retain(|k, v| !(matches!(k.as_str(), "received_on" | "supply_date") && *v == saved.date));
+        // A document of one line is stored as its header.
+        if saved.lines.is_empty()
+            && let Some(Value::Array(lines)) = o.remove("lines")
+        {
+            for line in lines {
+                taken(&line, saved)?;
+            }
+        }
+    }
+    taken(&asked, saved)
 }
 
 fn uuid_of(input: &Value, key: &'static str) -> AppResult<Uuid> {
@@ -873,6 +1146,15 @@ pub(crate) fn tool_decimal(input: &Value, key: &str, field: &str) -> AppResult<O
     grouped_decimal(&raw).map(Some).ok_or_else(|| AppError::field(field, "invalid_decimal"))
 }
 
+/// An id a tool sent, for `field`: left out (or blank) is `None`, a name or another text is refused, never dropped.
+pub(crate) fn tool_id(input: &Value, key: &str, field: &str) -> AppResult<Option<Uuid>> {
+    match &input[key] {
+        Value::Null => Ok(None),
+        Value::String(x) if x.trim().is_empty() => Ok(None),
+        v => v.as_str().and_then(|x| x.trim().parse().ok()).map(Some).ok_or_else(|| AppError::field(field, "invalid")),
+    }
+}
+
 /// Only omission requests the default. A present null, empty string or invalid number is an error.
 fn tool_amount(input: &Value) -> AppResult<Option<Decimal>> {
     input
@@ -888,7 +1170,7 @@ pub fn failure(e: AppError) -> Value {
             let fields: serde_json::Map<_, _> =
                 fields.into_iter().map(|(k, c)| (k.trim_start_matches("address.").to_string(), json!(c))).collect();
             json!({ "error": "validation_failed", "fields": fields,
-                    "hint": "Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged." })
+                    "hint": "Nothing was saved. Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged. unknown_field and not_taken: this tool cannot set it, so leave it out and tell the user to change it on the record's page. matches_no_line: name the line's item_id or description as it is now, or send new: true for a line to add." })
         }
         AppError::Api { code: code @ "duplicate", message, .. } => {
             json!({ "error": code, "message": message,
@@ -942,6 +1224,19 @@ fn number_key(n: &str) -> Option<(String, u64)> {
     (letters && !seq.is_empty() && seq.len() <= 18).then(|| (series, seq.parse().unwrap_or(0)))
 }
 
+/// [`taken`] for the lines of a sales document; the lines the app keeps itself (retention) are not the tool's.
+pub(crate) fn lines_taken(asked: &Value, saved: &InvoiceInput) -> AppResult<()> {
+    let known = line_props();
+    let own = |l: &&invoices::Line| !l.retention;
+    let lines: Vec<&invoices::Line> = saved.lines.iter().filter(own).collect();
+    let asked = asked.as_array().into_iter().flatten().filter(|l| l["retention"] != true);
+    let asked: Vec<Value> = asked
+        .map(|l| l.as_object().into_iter().flatten().filter(|(k, _)| known.get(*k).is_some()))
+        .map(|l| l.map(|(k, v)| (k.clone(), v.clone())).collect())
+        .collect();
+    taken(&json!({ "lines": asked }), &json!({ "lines": lines }))
+}
+
 /// `create_credit_note_draft`: the tool's answer, the action card's summary and the new draft's id.
 async fn credit_note_tool(
     st: &AppState,
@@ -952,9 +1247,14 @@ async fn credit_note_tool(
     stringify_numbers(input);
     let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await?;
     let lines = match input["lines"].as_array().filter(|l| !l.is_empty()) {
-        Some(lines) => {
-            let vat = ctx.profile(&st.db).await?.vat_registered;
-            Some(draft_lines(lines, vat)?)
+        Some(_) => {
+            let i = &inv.doc.input;
+            let lines = tool_lines(st, ctx, &input["lines"], &i.lines, false, &i.currency).await?.0;
+            // As the note will carry them (`note_draft`): what a credit note cannot say is refused here.
+            let mut note = invoices::note_input(&inv, false, Some(lines.clone()), None, None);
+            invoices::normalize(&mut note);
+            lines_taken(&input["lines"], &note)?;
+            Some(lines)
         }
         None => None,
     };
@@ -1045,7 +1345,11 @@ pub(crate) async fn call(
                     .take(limit)
                     .map(|e| {
                         let t = e.data.totals();
-                        json!({ "id": e.id, "date": e.data.date, "supplier": e.data.supplier_name, "description": e.data.description,
+                        let lines: Vec<Value> = e.data.lines.iter().map(|l| {
+                            json!({ "description": l.description, "category": l.category, "treatment": l.treatment,
+                                    "net_amount": l.net_amount, "vat_amount": l.vat_amount })
+                        }).collect();
+                        json!({ "id": e.id, "lines": lines, "date": e.data.date, "supplier": e.data.supplier_name, "description": e.data.description,
                                 "category": e.data.category, "treatment": e.data.treatment, "currency": e.data.currency,
                                 "net_aed": t.net_aed, "vat_aed": t.vat_aed, "recoverable_vat_aed": t.recoverable_vat_aed })
                     })
@@ -1081,8 +1385,13 @@ pub(crate) async fn call(
             }
             "create_invoice_draft" => {
                 stringify_numbers(&mut input);
-                let vat = ctx.profile(&st.db).await?.vat_registered;
-                let mut invoice = invoice_draft(&input, vat, &today)?;
+                let currency = s(&input, "currency").map_or("AED".into(), |c| c.to_ascii_uppercase());
+                let lines = Box::pin(tool_lines(st, ctx, &input["lines"], &[], true, &currency)).await?.0;
+                let mut invoice = invoice_draft(&input, lines, &today)?;
+                let mut saved = invoice.clone();
+                invoices::normalize(&mut saved);
+                taken(&json!({ "exchange_rate": input["exchange_rate"] }), &saved)?;
+                lines_taken(&input["lines"], &saved)?;
                 Box::pin(invoices::sales_fields(st, ctx, None, &mut invoice)).await?;
                 let self_billed = invoice.kind == "self_billed";
                 let (inv, customer) = Box::pin(invoices::insert_draft(st, ctx, invoice, true, creation)).await?;
@@ -1097,18 +1406,10 @@ pub(crate) async fn call(
             }
             "create_expense" => {
                 stringify_numbers(&mut input);
-                // Input VAT on entertainment and passenger vehicles is blocked unless said otherwise, as for receipts.
-                if input["category"].as_str().is_some_and(|c| expenses::BLOCKED_CATEGORIES.contains(&c)) && input.get("recoverable_percent").is_none() {
-                    input["recoverable_percent"] = json!("0");
-                }
-                let mut data: ExpenseData = serde_json::from_value(input.clone()).map_err(|_| AppError::field("_", "invalid"))?;
-                if data.currency.is_empty() {
-                    data.currency = "AED".into();
-                }
-                if input.get("vat_amount").is_none() && data.claims_vat() {
-                    data.vat_amount = crate::calc::round2(data.net_amount * Decimal::new(5, 2));
-                }
+                let mut data =
+                    ExpenseData::asked(&input).map_err(|e| AppError::bad_request(format!("Invalid expense: {e}")))?;
                 data.normalize();
+                expense_taken(&input, &data)?;
                 let date = Box::pin(expenses::validate_entry(st, ctx, &mut data)).await?;
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
                 // Never a duplicate: a repeated call records nothing twice.
@@ -1116,7 +1417,7 @@ pub(crate) async fn call(
                 crate::review::consider(st, ctx, "expense", e.id, Some("agent")).await?;
                 let t = e.data.totals();
                 Ok((
-                    json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed } }),
+                    json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed, "recoverable_vat_aed": t.recoverable_vat_aed } }),
                     action(true, format!("Expense {} · AED {}", e.data.supplier_name, t.total_aed), Some(format!("{base}/expenses?open={}", e.id))),
                 ))
             }
@@ -1186,17 +1487,21 @@ pub(crate) async fn call(
                 stringify_numbers(&mut input);
                 let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
                 let mut changes = input["changes"].clone();
-                let lines = changes.as_object_mut().and_then(|c| c.remove("lines"));
+                let lines = changes.as_object_mut().and_then(|c| c.remove("lines")).filter(Value::is_array);
                 let mut draft: InvoiceInput = patched(&inv.doc.input, &changes)?;
-                if let Some(Value::Array(lines)) = lines {
-                    let vat = ctx.profile(&st.db).await?.vat_registered;
-                    draft.lines = draft_lines(&lines, vat)?;
+                let mut gone = Vec::new();
+                if let Some(given) = &lines {
+                    (draft.lines, gone) = Box::pin(tool_lines(st, ctx, given, &draft.lines, true, &draft.currency)).await?;
                 }
+                let mut saved = draft.clone();
+                invoices::normalize(&mut saved);
+                taken(&changes, &saved)?;
+                lines_taken(lines.as_ref().unwrap_or(&Value::Null), &saved)?;
                 // Saved against the version the changes were made to: an edit since is not overwritten (409).
                 let edit = invoices::DraftEdit { input: draft, updated_at: Some(rfc3339(inv.updated_at)) };
                 let v = Box::pin(invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit))).await?.0;
                 Ok((
-                    json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"] } }),
+                    json!({ "updated": { "id": inv.id, "total": v["totals"]["tax_inclusive"], "lines": v["lines"], "removed_lines": gone } }),
                     action(true, "Draft updated".into(), Some(format!("{base}/invoices/{}", inv.id))),
                 ))
             }
@@ -1254,8 +1559,12 @@ pub(crate) async fn call(
                 stringify_numbers(&mut input);
                 let id = uuid_of(&input, "customer_id")?;
                 let c = customers::load(&st.db, ctx, id).await?;
+                let data: CustomerData = patched(&c.data, &input["changes"])?;
+                let mut saved = data.clone();
+                saved.normalize();
+                taken(&input["changes"], &saved)?;
                 let body = customers::CustomerIn {
-                    data: patched(&c.data, &input["changes"])?,
+                    data,
                     updated_at: Some(c.updated_at),
                     allow_duplicate: input["allow_duplicate"] == json!(true),
                 };
@@ -1274,7 +1583,17 @@ pub(crate) async fn call(
                 stringify_numbers(&mut input);
                 let id = uuid_of(&input, "expense_id")?;
                 let e = expenses::load_one(st, ctx, id).await?;
-                let data = patched(&e.data, &input["changes"])?;
+                let changes = &input["changes"];
+                let there: Vec<Value> = e.data.as_lines().iter().map(|l| json!(l)).collect();
+                let given = changes["lines"].as_array().map_or(&[][..], Vec::as_slice);
+                let from = matched(given, &there, &["description"], true)?;
+                let gone = |(i, _): &(usize, &Value)| changes["lines"].is_array() && !from.contains(&Some(*i));
+                let gone: Vec<Value> = there.iter().enumerate().filter(gone).map(|(_, l)| l["description"].clone()).collect();
+                let registered = filings::purchase_registration(st, ctx).await?;
+                let registered = e.data.tax_point().is_none_or(registered);
+                let mut data = e.data.changed(changes, &from, registered)?;
+                data.normalize();
+                expense_taken(changes, &data)?;
                 let body = expenses::ExpenseIn {
                     data,
                     updated_at: Some(rfc3339(e.updated_at)),
@@ -1284,7 +1603,7 @@ pub(crate) async fn call(
                 let v = Box::pin(expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
                 crate::review::consider(st, ctx, "expense", id, Some("agent")).await?;
                 Ok((
-                    json!({ "updated": { "id": id, "totals": v["totals"] } }),
+                    json!({ "updated": { "id": id, "totals": v["totals"], "removed_lines": gone } }),
                     action(true, format!("Expense {} updated", v["supplier_name"].as_str().unwrap_or_default()), Some(format!("{base}/expenses?open={id}"))),
                 ))
             }
@@ -1422,8 +1741,11 @@ async fn execute_once(
     let Some(tool) = available(ctx, autonomy).into_iter().find(|t| t.name == name) else {
         return (json!({ "error": "unknown or not permitted tool" }), None, None);
     };
-    // Settle what is ambiguous or missing before the user sees a Confirm button.
     let mut input = if input.is_object() { input } else { json!({}) };
+    if let Err(e) = registry::read_input(tool, &mut input) {
+        return (failure(e), None, None);
+    }
+    // Settle what is ambiguous or missing before the user sees a Confirm button.
     if let Err(ask) = before_confirm(st, ctx, name, &mut input).await {
         return (ask, None, None);
     }
@@ -2177,25 +2499,22 @@ pub async fn purge(db: &sqlx::PgPool) -> AppResult<u64> {
 mod tests {
     #[test]
     fn sales_channel_drafts_keep_the_delivery_emirate() {
-        let doc =
-            super::invoice_draft(&serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"}), true, "2026-03-15")
-                .unwrap();
+        let draft = |input: serde_json::Value| super::invoice_draft(&input, Vec::new(), "2026-03-15");
+        let doc = draft(serde_json::json!({"ecommerce":true,"delivery_emirate":"SHJ"})).unwrap();
         assert!(doc.flag(crate::pint_ae::FLAG_ECOMMERCE));
         let destination = serde_json::to_value(doc.delivery).unwrap();
         assert_eq!(destination["emirate"], "SHJ");
         assert!(destination["address"].is_null());
+        assert!(draft(serde_json::json!({"delivery_emirate":"SHJ"})).is_err(), "kept for e-commerce sales only");
     }
 
     #[test]
     fn malformed_line_amounts_are_refused_not_defaulted() {
         use serde_json::json;
-        let draft = |line: serde_json::Value| super::invoice_draft(&json!({ "lines": [line] }), true, "2026-03-15");
-        let code = |r: AppResult<InvoiceInput>, field: &str| match r {
-            Err(AppError::Validation(f)) => f.into_iter().find(|(k, _)| k == field).map(|(_, c)| c),
-            _ => None,
-        };
-        let refused = |line: serde_json::Value, field: &str| {
-            assert_eq!(code(draft(line.clone()), field), Some("invalid_decimal"), "{line}");
+        let line = |l: serde_json::Value| super::laid(super::new_line(true), &l, 0);
+        let refused = |l: serde_json::Value, field: &str| match line(l.clone()) {
+            Err(AppError::Validation(f)) => assert_eq!(f, [(field.to_string(), "invalid_decimal")], "{l}"),
+            other => panic!("{l}: {other:?}"),
         };
         refused(json!({ "description": "Seats", "quantity": "3 seats", "unit_price": "100" }), "lines.0.quantity");
         refused(json!({ "description": "Seats", "unit_price": "AED 1,200" }), "lines.0.unit_price");
@@ -2206,15 +2525,106 @@ mod tests {
         );
         refused(json!({ "description": "Car", "unit_price": "100", "purchase_price": "-5" }), "lines.0.purchase_price");
         refused(json!({ "description": "Seats", "unit_price": true }), "lines.0.unit_price");
-        let rate = super::invoice_draft(&json!({ "currency": "USD", "exchange_rate": "3.67 AED" }), true, "2026-03-15");
-        assert_eq!(code(rate, "exchange_rate"), Some("invalid_decimal"));
+        let rate = json!({ "currency": "USD", "exchange_rate": "3.67 AED" });
+        assert!(matches!(super::invoice_draft(&rate, Vec::new(), "2026-03-15"),
+            Err(AppError::Validation(f)) if f == [("exchange_rate".to_string(), "invalid_decimal")]));
         // Grouped thousands, numbers and left-out values are fine; only omission takes the default.
-        let ok =
-            draft(json!({ "description": "Seats", "quantity": 3, "unit_price": "1,200.50", "discount_percent": "" }))
+        let l =
+            line(json!({ "description": "Seats", "quantity": 3, "unit_price": "1,200.50", "discount_percent": "" }))
                 .unwrap();
-        let l = &ok.lines[0];
         assert_eq!((l.quantity, l.unit_price, l.discount_percent), (Decimal::from(3), Decimal::new(120050, 2), None));
-        assert_eq!(draft(json!({ "description": "Seats" })).unwrap().lines[0].quantity, Decimal::ONE);
+        assert_eq!(line(json!({ "description": "Seats" })).unwrap().quantity, Decimal::ONE);
+    }
+
+    /// A line keeps what the change does not name, found by its item, else its description, else its place; a line that
+    /// could be any is asked for, and one a tool cannot set is refused.
+    #[test]
+    fn a_changed_line_keeps_the_rest() {
+        use serde_json::json;
+        let id = uuid::Uuid::from_u128;
+        let paper = crate::invoices::Line {
+            description: "Paper A4".into(),
+            item_type: "G".into(),
+            hs_code: Some("480256".into()),
+            item_id: Some(id(1)),
+            project_id: Some(id(2)),
+            gtin: Some("12345670".into()),
+            quantity: Decimal::from(10),
+            unit_price: Decimal::from(20),
+            exemption_code: None,
+            ..super::new_line(true)
+        };
+        // As the model read it, with another quantity.
+        let mut read = json!(paper);
+        read["quantity"] = json!("5");
+        let l = super::laid(paper.clone(), &read, 0).unwrap();
+        assert_eq!((l.quantity, l.item_id, l.project_id), (Decimal::from(5), Some(id(1)), Some(id(2))));
+        let l = super::laid(paper.clone(), &json!({ "quantity": 5 }), 0).unwrap();
+        assert_eq!(
+            (l.gtin.as_deref(), l.hs_code.as_deref(), l.description.as_str()),
+            (Some("12345670"), Some("480256"), "Paper A4")
+        );
+        assert!(super::laid(paper.clone(), &json!({ "asset_id": id(9) }), 0).is_err(), "no tool sells an asset");
+
+        let there = [
+            json!({ "item_id": id(1), "description": "Paper" }),
+            json!({ "item_id": null, "description": "Delivery" }),
+        ];
+        let find = |given: serde_json::Value, by_place: bool| {
+            super::matched(given.as_array().unwrap(), &there, &["item_id", "description"], by_place).ok()
+        };
+        assert_eq!(
+            find(json!([{ "description": "delivery " }, { "item_id": id(1) }]), true),
+            Some(vec![Some(1), Some(0)])
+        );
+        assert_eq!(
+            find(json!([{ "item_id": id(1) }, { "description": "Transport" }]), true),
+            Some(vec![Some(0), Some(1)]),
+            "renamed"
+        );
+        assert_eq!(find(json!([{ "description": "Transport" }]), true), None, "which of the two?");
+        assert_eq!(
+            find(json!([{ "item_id": id(1) }, { "description": "Transport" }]), false),
+            None,
+            "a credited line is named"
+        );
+        assert_eq!(find(json!([{ "description": "Rebate", "new": true }]), false), Some(vec![None]));
+        assert_eq!(
+            find(json!([{ "description": "Paper", "item_id": id(7) }, { "description": "Delivery" }]), true),
+            Some(vec![None, Some(1)]),
+            "another item"
+        );
+        assert_eq!(
+            find(json!([{ "item_id": id(1) }, { "item_id": id(1) }, { "description": "Delivery" }]), true),
+            Some(vec![Some(0), Some(0), Some(1)]),
+            "split in two"
+        );
+    }
+
+    /// What a record's rules drop is named; numbers, case, separators and what a record leaves out as nothing are not.
+    #[test]
+    fn a_field_the_record_drops_is_not_taken() {
+        use serde_json::json;
+        let check = |asked: serde_json::Value| match super::taken(
+            &asked,
+            &json!({ "net": "300.00", "trn": "100123456700003",
+            "country": "AE", "lines": [{ "net": "100" }, { "net": "200" }] }),
+        ) {
+            Ok(()) => Vec::new(),
+            Err(AppError::Validation(f)) => f.into_iter().map(|(k, _)| k).collect(),
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(check(json!({ "net": 300, "trn": "100-1234-5670-0003", "country": "ae", "notes": null, "paid": false, "rate": "0" })).is_empty());
+        assert!(check(json!({ "lines": [{ "net": "100.0" }, {}] })).is_empty());
+        assert_eq!(
+            check(json!({ "net": "400", "country": "SA", "lines": [{ "net": "1" }, {}], "due": "2027-01-30" })),
+            ["net", "country", "lines.0.net", "due"]
+                .map(String::from)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

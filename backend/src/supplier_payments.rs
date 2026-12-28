@@ -2709,14 +2709,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 Ok((json!({ "batches": list }), None))
             }
             _ => {
-                let ids = input["expense_ids"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect())
-                    .unwrap_or_default();
+                let ids = input["expense_ids"].as_array().into_iter().flatten();
+                let ids: Option<Vec<Uuid>> = ids.map(|x| x.as_str()?.trim().parse().ok()).collect();
                 let req = CreateIn {
-                    account_id: s("account_id").and_then(|a| a.parse().ok()),
+                    account_id: crate::agent::tool_id(input, "account_id", "account_id")?,
                     execution_date: s("execution_date"),
-                    expense_ids: ids,
+                    expense_ids: ids.ok_or_else(|| AppError::field("expense_ids", "invalid"))?,
                     note: s("note"),
                     method: s("method"),
                     biller: None,

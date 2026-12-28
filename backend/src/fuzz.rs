@@ -2921,7 +2921,7 @@ mod dimensions {
     fn target(b: &[u8]) {
         let all = all();
         if let Ok(v) = serde_json::from_slice::<Value>(b) {
-            let d = dims::from_json(&v);
+            let d = dims::from_json(&v, "dims").unwrap_or_default();
             let mut e = crate::validate::Errors::default();
             dims::check(&all, &d, "dims", Some("sales"), &mut e);
             // Whatever a line names, every amount is shared out whole: its values' parts and the unassigned rest.

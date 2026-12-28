@@ -1334,6 +1334,9 @@ async fn notifications(
         // E-invoices the provider refused, and those queued while it did not answer (docs/E-INVOICING.md).
         let sales = staff && ctx.reaches(Area::Sales, false);
         body["einvoices"] = if sales { crate::einvoices::bell(&st, &ctx).await? } else { json!(null) };
+        // Received e-invoices the last fetch could not bring in from the provider (docs/INBOUND.md).
+        let bills = staff && ctx.reaches(Area::Purchases, false);
+        body["einvoices_in"] = if bills { crate::inbound::last_problem(&st, &ctx).await? } else { json!(null) };
         // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
         // Cheques to deposit or fund this week, stale and bounced ones (cheques.rs).
@@ -1693,7 +1696,7 @@ pub(crate) async fn call(
                     Some(c) => Some(find_customer(st, ctx, &c).await?),
                     None => None,
                 };
-                let value = s("value").and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+                let value = crate::agent::tool_decimal(input, "value", "value")?;
                 let req = DealIn {
                     title: s("title").unwrap_or_default(),
                     customer_id,

@@ -23,7 +23,7 @@ use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::access::Area;
-use crate::agent::ChatAction;
+use crate::agent::{ChatAction, tool_decimal, tool_id};
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -2192,14 +2192,6 @@ fn str_arg(input: &Value, key: &str) -> Option<String> {
     input[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn dec_arg(v: &Value) -> Option<Decimal> {
-    match v {
-        Value::String(s) => s.trim().parse().ok(),
-        Value::Number(n) => n.to_string().parse().ok(),
-        _ => None,
-    }
-}
-
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
     if !TOOLS.iter().any(|t| t.name == name) {
         return None;
@@ -2220,26 +2212,28 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 Ok((json!({ "items": items, "summary": summary(&all, today) }), None))
             }
             "record_cheque" => {
-                let uuid = |v: &Value| v.as_str().and_then(|s| s.parse().ok());
+                let links = input["links"].as_array().into_iter().flatten().enumerate();
+                let links = links
+                    .map(|(i, l)| {
+                        let at = |k: &str| format!("links.{i}.{k}");
+                        let id = tool_id(l, "id", &at("id"))?.ok_or_else(|| AppError::field(at("id"), "required"))?;
+                        Ok(LinkIn { kind: None, id, amount: tool_decimal(l, "amount", &at("amount"))? })
+                    })
+                    .collect::<AppResult<_>>()?;
                 let req = ChequeIn {
                     direction: str_arg(input, "direction").unwrap_or_default(),
                     number: str_arg(input, "number"),
                     bank: str_arg(input, "bank"),
                     party: str_arg(input, "party"),
-                    contact_id: uuid(&input["contact_id"]),
-                    amount: dec_arg(&input["amount"]).unwrap_or_default(),
+                    contact_id: tool_id(input, "contact_id", "contact_id")?,
+                    amount: tool_decimal(input, "amount", "amount")?.unwrap_or_default(),
                     currency: str_arg(input, "currency"),
                     date: str_arg(input, "date"),
                     cheque_date: str_arg(input, "cheque_date").unwrap_or_default(),
                     security: input["security"].as_bool().unwrap_or(false),
-                    account_id: uuid(&input["account_id"]),
+                    account_id: tool_id(input, "account_id", "account_id")?,
                     allow_duplicate: input["allow_duplicate"] == json!(true),
-                    links: input["links"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|l| Some(LinkIn { kind: None, id: uuid(&l["id"])?, amount: dec_arg(&l["amount"]) }))
-                        .collect(),
+                    links,
                     ..Default::default()
                 };
                 let c = create_cheque(st, ctx, req).await?;

@@ -7,11 +7,19 @@ type Dec = { v: bigint; s: number };
 
 const DEC_RE = /^-?\d+(\.\d+)?$/;
 
-/** Arabic-Indic and Extended Arabic-Indic digits and separators as ASCII. */
+const isDigit = (code: number) => /\p{Nd}/u.test(String.fromCodePoint(code));
+/** Its value: Unicode puts the decimal digits of every script in runs of ten that begin with its zero. */
+function digitValue(d: string): string {
+	const code = d.codePointAt(0)!;
+	let n = 0;
+	while (isDigit(code - n - 1)) n++;
+	return String(n % 10);
+}
+
+/** The digits of every script, and the Arabic separators, as ASCII (`validate::latin_digits` on the server). */
 export function normalizeDigits(s: string): string {
 	return s
-		.replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x660))
-		.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x6f0))
+		.replace(/(?![0-9])\p{Nd}/gu, digitValue)
 		.replace(/٫/g, '.') // Arabic decimal separator
 		.replace(/٬/g, ','); // Arabic thousands separator
 }

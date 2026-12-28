@@ -184,6 +184,36 @@ async fn exchange_rates() {
     assert_eq!(exp["exchange_rate"], "3.976719", "{exp}");
     assert_eq!(exp["fx_source"], json!({ "provider": "cbuae", "date": "2019-03-15" }), "Sunday: Friday's publication");
 
+    // A file's foreign purchase: its own rate, else the published one, which the check and the import name.
+    let row = |number: &str, rate: Option<&str>| {
+        json!({ "date": "2019-03-17", "supplier_name": "Cloud Inc", "supplier_country": "US", "description": "Hosting",
+                "document_number": number, "currency": "EUR", "net_amount": "100", "treatment": "reverse_charge",
+                "exchange_rate": rate, "fx_source": { "provider": "cbuae", "date": "1999-01-01" } })
+    };
+    let mut unknown = row("F-3", None);
+    unknown["currency"] = json!("XAU");
+    let import = format!("{base}/import/expenses");
+    let used = json!([{ "row": 0, "currency": "EUR", "rate": "3.976719", "date": "2019-03-15" }]);
+    for dry_run in [true, false] {
+        let rows = json!({ "dry_run": dry_run, "rows": [row("F-1", None), row("F-2", Some("4")), unknown.clone()] });
+        let r = owner.ok("POST", &import, Some(rows)).await;
+        assert_eq!((r["created"]["expenses"].as_u64(), &r["rates"]), (Some(2), &used), "{r}");
+        assert_eq!(r["errors"][0]["fields"]["exchange_rate"], "required", "{r}");
+    }
+    let all = owner.ok("GET", &format!("{base}/expenses"), None).await;
+    // 100 at 3.976719 is 397.67 with 19.88 of reverse-charge VAT; at 4 it is 400.00 with 20.00.
+    for (number, net, vat, source) in [
+        ("F-1", "397.67", "19.88", json!({ "provider": "cbuae", "date": "2019-03-15" })),
+        ("F-2", "400.00", "20.00", Value::Null),
+    ] {
+        let e = all.as_array().unwrap().iter().find(|e| e["document_number"] == number).unwrap();
+        assert_eq!((e["totals"]["net_aed"].as_str(), e["totals"]["vat_aed"].as_str()), (Some(net), Some(vat)), "{e}");
+        assert_eq!(e.get("fx_source").cloned().unwrap_or_default(), source, "{e}");
+    }
+    let (_, csv) = owner.call("GET", &format!("{base}/export/expenses.csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert!(csv.lines().next().unwrap().contains("exchange_rate") && csv.contains("3.976719"), "{csv}");
+
     // A domestic purchase uses the supply's rate even when recovery belongs to the next quarter.
     sqlx::query(
         "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES

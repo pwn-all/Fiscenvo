@@ -1156,12 +1156,13 @@ async fn put_asp(
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     // Another provider, URL or account has a feed of its own: read from its start (stored documents are skipped).
     sqlx::query(
-        "UPDATE companies SET asp_enc = $2, einvoice_inbound_cursor = CASE WHEN $3 THEN einvoice_inbound_cursor END \
-         WHERE id = $1",
+        "UPDATE companies SET asp_enc = $2, einvoice_inbound_cursor = CASE WHEN $3 THEN einvoice_inbound_cursor END, \
+         einvoice_inbound_problem = CASE WHEN $3 AND $4 THEN einvoice_inbound_problem END WHERE id = $1",
     )
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "companies-asp", ctx.id, &current))
     .bind(same)
+    .bind(current.fetch_inbound)
     .execute(&mut *tx)
     .await?;
     // The owner's grant for the provider's status webhooks serves this account only: another provider, URL or
