@@ -13031,4 +13031,5 @@ export const zh: Record<string, string> = {
   "sp.bs.partly_paid": "部分付款",
   "sp.payment_on": "{date} 的付款",
   "wf.rec.next": "下次：{date}",
+  "err.mixed_goods": "此发票既包含送货单上的货物，也包含由发票自身出库的货物，因此无法一步重开。请以原因 C 为已送达的货物开具贷项通知单，以原因 A 为其他货物开具贷项通知单，然后重新开票。",
 };

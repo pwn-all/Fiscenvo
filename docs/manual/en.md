@@ -1232,8 +1232,8 @@ AED excluding VAT). On the schedule's page:
 - **Change plan** sets new prices. Select **Bill or credit the rest of this period** to prorate by day and VAT
   category. An upgrade from AED 1,000 to AED 1,500 on 16 January makes January's scheduled invoice AED 1,258.06
   before VAT. If that invoice already exists, review the separate AED 258.06 draft instead. A downgrade credits
-  the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
-  go down. While a change waits for the next invoice, the schedule keeps its currency and start.
+  the issued invoice for that period. If one line goes up and another, on its own account or project, goes down, you
+  get an invoice and a credit note: check both drafts in the plan history. While a change waits for the next invoice, the schedule keeps its currency and start.
   Enter changes in date order, up to the next billing period. Without that tick the next invoice bills the new prices
   for its whole period, so the change starts on its day at the latest: enter a later one once that invoice is made. For a backdated change, review any
   later invoices separately.
@@ -1323,14 +1323,16 @@ read-only REST API key and the customer to bill in the plugin's settings
    invoice, a wrong order number), can be billed again: the order shows it as still to invoice, with the deadline. Use
    **Invoice delivered**, **Bill progress** or **Credit and re-issue** on the invoice. Stock does not move, and the new
    invoice is taxed on its own day, as the credit note was. Goods that came back and a lower price you agreed leave the
-   order as it is. Close the order if nothing more will be billed.
+   order as it is. An advance the invoice deducted, or retention it left off, stays used or held until you credit it too. An
+   invoice of delivered goods and of goods sold directly is credited in two notes (reason C for the delivered goods, A for
+   the others) and billed again. Close the order if nothing more will be billed.
 6. **Cancel order** ends an order with nothing delivered or invoiced. Its draft invoices are named and go to the trash
    with it: an advance of a cancelled order cannot be issued.
 
 A delivery is a supply for VAT: the tax invoice is due within **14 days** (Art. 67(1); on the day itself for
 a consumer's simplified tax invoice). Orders, delivery notes, the notification bell and the report
 *Deliveries not invoiced* show the deadline and warn when it has passed. Delivery notes can also be made on
-their own (**Sales → Deliveries → New**) and invoiced from there. The reports under **Sales orders → Reports**
+their own (**Sales → Deliveries → New**) and invoiced from there, at the customer's prices of the day the goods left. The reports under **Sales orders → Reports**
 list open orders, the backlog and deliveries not invoiced, and download as CSV, Excel or PDF. Details:
 [SALES-ORDERS.md](../SALES-ORDERS.md).
 

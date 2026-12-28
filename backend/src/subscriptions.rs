@@ -77,6 +77,12 @@ impl Subscription {
         !self.pending.is_empty() && next.is_none_or(|n| on.is_some_and(|d| d >= n))
     }
 
+    /// The day of its last change of price, while it runs.
+    pub(crate) fn announced(&self) -> Option<Date> {
+        let day = |c: Option<&Change>| c.and_then(|c| v::parse_date(&c.date));
+        day(self.changes.last()).filter(|d| self.cancelled_on.is_none() && Some(*d) != day(self.changes.first()))
+    }
+
     /// The MRR on `day`: the last change on or before it.
     pub fn mrr_on(&self, day: Date) -> Decimal {
         self.changes.iter().rfind(|c| v::parse_date(&c.date).is_some_and(|d| d <= day)).map_or(Decimal::ZERO, |c| c.mrr)
@@ -244,7 +250,7 @@ async fn change(
         let next = r.next_run == Some(period.0);
         let parts = differences(&r.data.template, &d.template, date, period, next);
         if ended {
-            return Err(unavailable_period(&parts));
+            return Err(unavailable_period(parts.iter().any(|a| !a.charge)));
         }
         if next {
             if sub.pending_on.as_deref().and_then(v::parse_date) != Some(period.0) {
@@ -255,8 +261,8 @@ async fn change(
             let mut first = d.template.clone();
             first.adjustments.extend_from_slice(&sub.pending);
             invoices::validate(&first)?;
-        } else if !parts.is_empty() {
-            documents = prorated(&st, &mut tx, &ctx, id, (&r.data.template, &d.template, &sub), parts, period).await?;
+        } else {
+            documents = prorated(&st, &mut tx, &ctx, id, (&r.data.template, &d.template, &sub), date, period).await?;
         }
     }
     let document = documents.first().copied();
@@ -279,16 +285,8 @@ async fn change(
     Ok((StatusCode::OK, Json(out)).into_response())
 }
 
-/// VAT Decree-Law Arts. 3, 39, 45 and 61. Keep each supply's treatment, including
-/// the old treatment when a line disappears. Round cumulative shares so the
-/// category amounts add up to the prorated net even at half a fils.
-fn differences(
-    old: &InvoiceInput,
-    new: &InvoiceInput,
-    date: Date,
-    period: (Date, Date),
-    next: bool,
-) -> Vec<Adjustment> {
+/// How much a change of plan from `old` to `new` moves the net of a run, by VAT category and exemption code.
+fn deltas(old: &InvoiceInput, new: &InvoiceInput) -> BTreeMap<(String, Option<String>), Decimal> {
     let mut changes = BTreeMap::<(String, Option<String>), Decimal>::new();
     for (t, sign) in [(old, -Decimal::ONE), (new, Decimal::ONE)] {
         let totals = compute_doc(&t.lines, &t.adjustments, &[], Decimal::ONE);
@@ -300,12 +298,29 @@ fn differences(
             *changes.entry((a.tax_category.clone(), a.exemption_code.clone())).or_default() += sign * value;
         }
     }
-    let (start, end) = period;
+    changes
+}
+
+/// What the lines and adjustments of a change on `date` say: the days of its period they are for.
+fn reason(date: Date, (start, end): (Date, Date), next: bool) -> String {
     let days = if next { (date - start).whole_days() } else { (end - date).whole_days() + 1 };
-    let reason = format!("Plan change on {date} ({days} of {} days)", (end - start).whole_days() + 1);
+    format!("Plan change on {date} ({days} of {} days)", (end - start).whole_days() + 1)
+}
+
+/// VAT Decree-Law Arts. 3, 39, 45 and 61. Keep each supply's treatment, including
+/// the old treatment when a line disappears. Round cumulative shares so the
+/// category amounts add up to the prorated net even at half a fils.
+fn differences(
+    old: &InvoiceInput,
+    new: &InvoiceInput,
+    date: Date,
+    period: (Date, Date),
+    next: bool,
+) -> Vec<Adjustment> {
+    let reason = reason(date, period, next);
     let (mut total, mut allocated) = (Decimal::ZERO, Decimal::ZERO);
     let mut parts = Vec::new();
-    for ((tax_category, exemption_code), delta) in changes {
+    for ((tax_category, exemption_code), delta) in deltas(old, new) {
         total += delta;
         let rounded = prorate(total, date, period);
         let mut amount = rounded - allocated;
@@ -344,71 +359,86 @@ async fn booked(st: &AppState, ctx: &CompanyCtx, lines: &[Line]) -> AppResult<Ve
     Ok(lines)
 }
 
-/// How much a change of plan from `old` to `new` moves the net of each VAT treatment, account, project and dimensions: a
-/// bare line of them and the difference.
-fn moved(old: &[Line], new: &[Line]) -> Vec<(Line, Decimal)> {
+/// How much a change of plan from `old` to `new` moves the net of each VAT treatment, account, project and dimensions, with
+/// the percentages on the whole document: a bare line of them and the difference. Those of a treatment come to its `deltas`.
+fn moved(old: &InvoiceInput, new: &InvoiceInput) -> Vec<(Line, Decimal)> {
     let mut out: Vec<(Line, Decimal)> = Vec::new();
-    for (l, sign) in new.iter().map(|l| (l, Decimal::ONE)).chain(old.iter().map(|l| (l, Decimal::NEGATIVE_ONE))) {
-        let net = sign * crate::calc::line_amounts(l, l.quantity).2;
-        let same = |x: &Line| {
-            (&x.tax_category, &x.exemption_code, &x.account, x.project_id, &x.dims)
-                == (&l.tax_category, &l.exemption_code, &l.account, l.project_id, &l.dims)
-        };
-        match out.iter_mut().find(|(x, _)| same(x)) {
-            Some((_, delta)) => *delta += net,
-            None => {
-                let bare = Line {
-                    tax_category: l.tax_category.clone(),
-                    exemption_code: l.exemption_code.clone(),
-                    account: l.account.clone(),
-                    project_id: l.project_id,
-                    dims: l.dims.clone(),
-                    ..Default::default()
-                };
-                out.push((bare, net));
+    let bare = |l: &Line| Line {
+        tax_category: l.tax_category.clone(),
+        exemption_code: l.exemption_code.clone(),
+        account: l.account.clone(),
+        project_id: l.project_id,
+        dims: l.dims.clone(),
+        ..Default::default()
+    };
+    for (t, sign) in [(new, Decimal::ONE), (old, Decimal::NEGATIVE_ONE)] {
+        for l in t.lines.iter().filter(|l| l.is_supply()) {
+            let percentages = t.adjustments.iter().filter(|a| a.tax_category == l.tax_category && a.amount.is_none());
+            let percent: Decimal =
+                percentages.filter_map(|a| if a.charge { a.percent } else { a.percent.map(|p| -p) }).sum();
+            let net = crate::calc::line_amounts(l, l.quantity).2 * (Decimal::ONE_HUNDRED + percent);
+            let net = sign * round2(net / Decimal::ONE_HUNDRED);
+            let same = |x: &Line| {
+                (&x.tax_category, &x.exemption_code, &x.account, x.project_id, &x.dims)
+                    == (&l.tax_category, &l.exemption_code, &l.account, l.project_id, &l.dims)
+            };
+            match out.iter_mut().find(|(x, _)| same(x)) {
+                Some((_, delta)) => *delta += net,
+                None => out.push((bare(l), net)),
             }
         }
+    }
+    // The roundings, and a retention left off, go with what moved most.
+    for ((tax_category, exemption_code), delta) in deltas(old, new) {
+        let of = |l: &Line| (&l.tax_category, &l.exemption_code) == (&tax_category, &exemption_code);
+        let rest = delta - out.iter().filter(|(l, _)| of(l)).map(|(_, d)| *d).sum::<Decimal>();
+        match out.iter_mut().filter(|(l, _)| of(l)).max_by_key(|(_, d)| d.abs()) {
+            Some((_, most)) => *most += rest,
+            None => out.push((Line { tax_category, exemption_code, ..Default::default() }, rest)),
+        }
+    }
+    out.retain(|(_, delta)| !delta.is_zero());
+    out.sort_by(|(a, _), (b, _)| (&a.tax_category, &a.exemption_code).cmp(&(&b.tax_category, &b.exemption_code)));
+    out
+}
+
+/// The lines of a plan change's documents for the rest of `period` from `date`: what each account, project and dimensions
+/// moved, by days (whether up, and the line of its amount). They add up to the prorated net of each treatment
+/// ([`differences`]).
+fn change_lines(plan: &str, moved: Vec<(Line, Decimal)>, date: Date, period: (Date, Date)) -> Vec<(bool, Line)> {
+    let description = format!("{plan} · {}", reason(date, period, false));
+    let (mut total, mut allocated) = (Decimal::ZERO, Decimal::ZERO);
+    let mut out = Vec::new();
+    for (l, delta) in moved {
+        total += delta;
+        let rounded = prorate(total, date, period);
+        let amount = rounded - allocated;
+        allocated = rounded;
+        if amount.is_zero() {
+            continue;
+        }
+        let line = Line {
+            description: description.clone(),
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: amount.abs(),
+            ..l
+        };
+        out.push((amount > Decimal::ZERO, line));
     }
     out
 }
 
-/// The lines of a plan change's document for `amount` of the difference `a`: shared over the accounts, projects and
-/// dimensions of the lines that made it, by how much each moved the same way.
-fn change_lines(plan: &str, moved: &[(Line, Decimal)], a: &Adjustment, amount: Decimal) -> Vec<Line> {
-    let line = |of: Line, amount: Decimal| Line {
-        description: format!("{plan} · {}", a.reason.as_deref().unwrap_or_default()),
-        item_type: "S".into(),
-        quantity: Decimal::ONE,
-        unit_code: "C62".into(),
-        unit_price: amount,
-        ..of
-    };
-    let parts: Vec<&(Line, Decimal)> = moved
-        .iter()
-        .filter(|(l, _)| (&l.tax_category, &l.exemption_code) == (&a.tax_category, &a.exemption_code))
-        .filter(|(_, delta)| !delta.is_zero() && (*delta > Decimal::ZERO) == a.charge)
-        .collect();
-    if parts.is_empty() {
-        let (tax_category, exemption_code) = (a.tax_category.clone(), a.exemption_code.clone());
-        return vec![line(Line { tax_category, exemption_code, ..Default::default() }, amount)];
-    }
-    let mut share = crate::calc::running_shares(amount, parts.iter().map(|(_, delta)| delta.abs()).sum());
-    parts
-        .into_iter()
-        .map(|(l, delta)| line(l.clone(), share(delta.abs())))
-        .filter(|l| !l.unit_price.is_zero())
-        .collect()
-}
-
-fn unavailable_period(parts: &[Adjustment]) -> AppError {
-    if parts.iter().any(|a| !a.charge) {
+fn unavailable_period(credit: bool) -> AppError {
+    if credit {
         AppError::conflict("nothing_to_credit", "This period has no eligible issued invoice to credit")
     } else {
         AppError::field("date", "out_of_range")
     }
 }
 
-/// The credit notes of a decrease (`parts`), its lines written by `lines`: the period's changes were billed on invoices of
+/// The credit notes of a decrease, its lines (`parts`) of quantity one: the period's changes were billed on invoices of
 /// their own, so a credit comes off the latest of them first and the period's own invoice last
 /// (`invoices::credits::spread`). One note names all invoices at one exchange rate (Executive Regulation Art. 60(1)(g)).
 async fn taken_back(
@@ -416,9 +446,8 @@ async fn taken_back(
     ctx: &CompanyCtx,
     sub: &Subscription,
     own: &invoices::Stored,
-    parts: &[Adjustment],
+    parts: &[Line],
     (start, end): (Date, Date),
-    lines: impl Fn(&Adjustment, Decimal) -> Vec<Line>,
 ) -> AppResult<Vec<InvoiceInput>> {
     let mut docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
     let made: Vec<Uuid> = sub.changes.iter().flat_map(Change::documents).collect();
@@ -441,8 +470,7 @@ async fn taken_back(
     let ids = sub.changes.iter().rev().filter(of_period).filter_map(|c| c.document_id);
     let ids: Vec<Uuid> =
         ids.map(|id| crate::einvoices::last_issued(&docs, id)).filter(billed).chain([own.id]).collect();
-    let asked: Vec<(&str, Decimal)> =
-        parts.iter().map(|a| (a.tax_category.as_str(), a.amount.unwrap_or_default())).collect();
+    let asked: Vec<(&str, Decimal)> = parts.iter().map(|l| (l.tax_category.as_str(), l.unit_price)).collect();
     let shares = invoices::credits::spread(&docs, own.doc.input.customer_id, &ids, &asked).ok_or_else(|| {
         AppError::conflict(
             "credit_exceeds_period",
@@ -463,7 +491,8 @@ async fn taken_back(
     }
     let reason = format!("{} · Change of plan for the period starting {start}", sub.plan);
     let note = |(of, amounts): (Vec<&invoices::Stored>, Vec<Decimal>)| {
-        let lines = parts.iter().zip(amounts).filter(|(_, x)| !x.is_zero()).flat_map(|(a, x)| lines(a, x)).collect();
+        let lines = parts.iter().zip(amounts).filter(|(_, x)| !x.is_zero());
+        let lines = lines.map(|(l, x)| Line { unit_price: x, ..l.clone() }).collect();
         let mut input =
             invoices::note_input(of[0], false, Some(lines), Some("DL8.61.1.C".into()), Some(reason.clone()));
         if let Some(note) = &mut input.credit_note {
@@ -474,6 +503,8 @@ async fn taken_back(
             });
             note.references = others.collect();
         }
+        // What the invoice says of the same supply.
+        input.custom_fields = of[0].doc.input.custom_fields.clone();
         input
     };
     Ok(groups.into_iter().map(note).collect())
@@ -487,12 +518,27 @@ async fn prorated(
     ctx: &CompanyCtx,
     id: Uuid,
     (old, t, sub): (&InvoiceInput, &InvoiceInput, &Subscription),
-    parts: Vec<Adjustment>,
+    date: Date,
     period: (Date, Date),
 ) -> AppResult<Vec<Uuid>> {
-    let (plan, start) = (&sub.plan, period.0);
-    let credit = parts.iter().any(|a| !a.charge);
-    let unavailable = || unavailable_period(&parts);
+    // The same lines at the same prices, booked elsewhere: nothing changes for the customer.
+    let sold = |t: &InvoiceInput| -> Vec<_> {
+        let of =
+            |l: &Line| (l.description.clone(), l.quantity, l.unit_price, l.discount_percent, l.tax_category.clone());
+        t.lines.iter().map(of).collect()
+    };
+    if sold(old) == sold(t) {
+        return Ok(Vec::new());
+    }
+    let was = InvoiceInput { lines: booked(st, ctx, &old.lines).await?, ..old.clone() };
+    let will = InvoiceInput { lines: booked(st, ctx, &t.lines).await?, ..t.clone() };
+    let parts = change_lines(&sub.plan, moved(&was, &will), date, period);
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = period.0;
+    let credit = parts.iter().any(|(up, _)| !up);
+    let unavailable = || unavailable_period(credit);
     let invoice = crate::sales::period_invoice(tx, ctx, id, start).await?.ok_or_else(unavailable)?;
     let orig = invoices::load_in(tx, ctx, invoice).await?;
     if (credit && !orig.issued())
@@ -501,12 +547,11 @@ async fn prorated(
     {
         return Err(unavailable());
     }
-    let (more, less): (Vec<Adjustment>, Vec<Adjustment>) = parts.into_iter().partition(|a| a.charge);
-    let moved = moved(&booked(st, ctx, &old.lines).await?, &booked(st, ctx, &t.lines).await?);
-    let lines = |a: &Adjustment, amount: Decimal| change_lines(plan, &moved, a, amount);
+    let lines =
+        |rises: bool| -> Vec<Line> { parts.iter().filter(|(up, _)| *up == rises).map(|(_, l)| l.clone()).collect() };
+    let (more, less) = (lines(true), lines(false));
     let mut inputs = Vec::new();
     if !more.is_empty() {
-        let lines = more.iter().flat_map(|a| lines(a, a.amount.unwrap_or_default())).collect();
         inputs.push(InvoiceInput {
             customer_id: t.customer_id,
             issue_date: invoices::today().to_string(),
@@ -540,12 +585,12 @@ async fn prorated(
             principal_id: t.principal_id,
             einvoice_excluded: t.einvoice_excluded.clone(),
             exclusion_evidence: t.exclusion_evidence.clone(),
-            lines,
+            lines: more,
             ..Default::default()
         });
     }
     if !less.is_empty() {
-        inputs.extend(taken_back(&mut *tx, ctx, sub, &orig, &less, period, lines).await?);
+        inputs.extend(taken_back(&mut *tx, ctx, sub, &orig, &less, period).await?);
     }
     let mut documents = Vec::new();
     for input in inputs {
@@ -709,26 +754,43 @@ mod tests {
         }
     }
 
-    /// Two lines go up by 310 and 620: 480 for 16 of 31 days is 160 for the account of the first and 320 for the second's.
+    /// Two lines go up by 310 and 620: 930 for 16 of 31 days is 480, 160 for the account of the first and 320 for the
+    /// second's. One up by 600 and one down by 200 from 16 April are 300 more and 100 less for half the month, not 200
+    /// more for the first; with 10% off the whole document 270 more and 90 less.
     #[test]
     fn a_plan_change_goes_to_the_accounts_of_its_lines() {
-        let line = |price: &str, account: Option<&str>| Line {
-            quantity: Decimal::ONE,
-            unit_price: d(price),
-            tax_category: "S".into(),
-            account: account.map(Into::into),
+        let plan = |prices: [(&str, Option<&str>); 3], off: Option<&str>| InvoiceInput {
+            lines: prices
+                .into_iter()
+                .map(|(price, account)| Line {
+                    quantity: Decimal::ONE,
+                    unit_price: d(price),
+                    tax_category: "S".into(),
+                    account: account.map(Into::into),
+                    ..Default::default()
+                })
+                .collect(),
+            adjustments: off
+                .into_iter()
+                .map(|p| Adjustment { percent: Some(d(p)), tax_category: "S".into(), ..Default::default() })
+                .collect(),
             ..Default::default()
         };
-        let old = [line("1000", Some("4055")), line("1000", None), line("50", Some("4056"))];
-        let new = [line("1310", Some("4055")), line("1620", None), line("50", Some("4056"))];
-        let moved = moved(&old, &new);
-        let a = Adjustment { charge: true, tax_category: "S".into(), ..Default::default() };
-        let of = |a: &Adjustment, amount: &str| -> Vec<(Option<String>, Decimal)> {
-            change_lines("Pro", &moved, a, d(amount)).into_iter().map(|l| (l.account, l.unit_price)).collect()
+        let of = |a: &str, b: &str, off, date, period| -> Vec<(bool, Option<String>, Decimal)> {
+            let old = plan([("1000", Some("4055")), ("1000", None), ("50", Some("4056"))], off);
+            let new = plan([(a, Some("4055")), (b, None), ("50", Some("4056"))], off);
+            let lines = change_lines("Pro", moved(&old, &new), day(date), period);
+            lines.into_iter().map(|(up, l)| (up, l.account, l.unit_price)).collect()
         };
-        assert_eq!(of(&a, "480.00"), [(Some("4055".into()), d("160.00")), (None, d("320.00"))]);
-        let zero = Adjustment { tax_category: "Z".into(), ..a };
-        assert_eq!(of(&zero, "10"), [(None, d("10"))], "nothing moved there: one line of the category");
+        let october = (day("2026-10-01"), day("2026-10-31"));
+        let up = of("1310", "1620", None, "2026-10-16", october);
+        assert_eq!(up, [(true, Some("4055".into()), d("160.00")), (true, None, d("320.00"))]);
+        let april = (day("2027-04-01"), day("2027-04-30"));
+        let both = of("1600", "800", None, "2027-04-16", april);
+        assert_eq!(both, [(true, Some("4055".into()), d("300.00")), (false, None, d("100.00"))]);
+        let less = of("1600", "800", Some("10"), "2027-04-16", april);
+        assert_eq!(less, [(true, Some("4055".into()), d("270.00")), (false, None, d("90.00"))]);
+        assert!(of("1000", "1000", Some("10"), "2027-04-16", april).is_empty());
     }
 
     #[test]

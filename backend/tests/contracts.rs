@@ -306,11 +306,14 @@ async fn contracts_files_terms_and_reminders() {
     ceo.ok("PUT", &path, Some(json!({ "customer_id": customer, "invoice_ids": [invoice_id] }))).await;
 
     // --- One that renews by itself runs on by its own length, its reminders too -------------------------
-    let year = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).year();
+    let now = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let year = now.year();
     let auto = json!({ "file": data_url, "filename": "care.pdf", "customer_id": customer, "title": "Maintenance",
         "start_date": "2024-01-01", "end_date": "2024-12-31", "renewal": "auto", "notice_days": 60 });
     let auto = ceo.ok("POST", &format!("{base}/contracts"), Some(auto)).await;
-    let (term, notice) = (format!("{year}-12-31"), format!("{year}-11-01"));
+    // From 2 November on, the notice that comes next is of the next year's term.
+    let noticed = if (u8::from(now.month()), now.day()) > (11, 1) { year + 1 } else { year };
+    let (term, notice) = (format!("{year}-12-31"), format!("{noticed}-11-01"));
     assert_eq!(
         (auto["state"].as_str(), auto["end_date"].as_str(), auto["term_end"].as_str(), auto["notice_date"].as_str()),
         (Some("active"), Some("2024-12-31"), Some(&*term), Some(&*notice))

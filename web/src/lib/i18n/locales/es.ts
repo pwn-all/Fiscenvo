@@ -13603,4 +13603,5 @@ export const es: Record<string, string> = {
   "sp.bs.partly_paid": "Pagada parcialmente",
   "sp.payment_on": "Pago del {date}",
   "wf.rec.next": "Próximo: {date}",
+  "err.mixed_goods": "Esta factura incluye mercancías de un albarán y otras que la propia factura sacó del almacén, por lo que no se puede volver a emitir en un solo paso. Abone las mercancías entregadas con el motivo C y las demás con el motivo A, y después vuelva a facturar ambas.",
 };

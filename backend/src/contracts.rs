@@ -421,32 +421,39 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
     Ok(())
 }
 
-/// Plaintext dates the reminders read without a key, of the term running on `today`.
+/// Plaintext dates the reminders read without a key: the end of the term running on `today`, and the notice day that comes
+/// next. A short term's notice falls in the term before it, so while the contract renews by itself the notice is of the
+/// first term whose notice day has not passed.
 fn dates(d: &ContractData, today: Date) -> (Option<Date>, Option<Date>) {
-    let end = term_end(d, today);
-    let notice = end.zip(d.notice_days).map(|(e, n)| e - Duration::days(n.into()));
-    (end, notice)
+    let notice = d.notice_days.and_then(|n| {
+        let days = Duration::days(n.into());
+        Some(term_end(d, today.checked_add(days)?)? - days)
+    });
+    (term_end(d, today), notice)
 }
 
-/// Moves the stored end and notice date of contracts that renewed by themselves on to their running term, so its reminders
-/// go out too (the reminders have no key to read the terms with).
+/// Moves the stored end and notice date of contracts that renew by themselves on to those that come next, so their
+/// reminders go out too (the reminders have no key to read the terms with).
 pub(crate) async fn renew(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     let today = invoices::today();
-    let rows: Vec<(Uuid, Date, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, end_date, data FROM contracts WHERE company_id = $1 AND deleted_at IS NULL AND end_date < $2",
+    let rows: Vec<(Uuid, Option<Date>, Option<Date>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, end_date, notice_date, data FROM contracts WHERE company_id = $1 AND deleted_at IS NULL \
+         AND (end_date < $2 OR notice_date < $2)",
     )
     .bind(ctx.id)
     .bind(today)
     .fetch_all(&st.db)
     .await?;
-    for (id, stored, data) in rows {
+    for (id, stored_end, stored_notice, data) in rows {
         let (end, notice) = dates(&open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?, today);
-        if end == Some(stored) {
+        if (end, notice) == (stored_end, stored_notice) {
             continue;
         }
-        // A contract saved meanwhile has its dates already.
+        // A contract saved meanwhile has its dates already. A new end or a notice due within the week is reminded of
+        // whatever was sent before; a later one waits for its own week.
         sqlx::query(
-            "UPDATE contracts SET end_date = $3, notice_date = $4, reminded_on = NULL \
+            "UPDATE contracts SET end_date = $3, notice_date = $4, \
+             reminded_on = CASE WHEN end_date IS DISTINCT FROM $3 OR $4 <= $6 THEN NULL ELSE reminded_on END \
              WHERE id = $1 AND company_id = $2 AND data = $5",
         )
         .bind(id)
@@ -454,6 +461,7 @@ pub(crate) async fn renew(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
         .bind(end)
         .bind(notice)
         .bind(data)
+        .bind(today + Duration::days(7))
         .execute(&st.db)
         .await?;
     }
@@ -1425,12 +1433,26 @@ mod tests {
         };
         let year = contract("2026-01-01", "2026-12-31");
         for (on, end, notice) in [
-            ("2026-12-31", "2026-12-31", "2026-11-01"),
+            ("2026-11-01", "2026-12-31", "2026-11-01"),
+            ("2026-11-02", "2026-12-31", "2027-11-01"),
+            ("2026-12-31", "2026-12-31", "2027-11-01"),
             ("2027-01-02", "2027-12-31", "2027-11-01"),
             ("2028-01-01", "2028-12-31", "2028-11-01"),
         ] {
             assert_eq!(dates(&year, day(on)), (Some(day(end)), Some(day(notice))), "{on}");
             assert_eq!(state(&year, day(on)), "active");
+        }
+        // Month by month with 30 days' notice: February ends on the 28th, so its notice is due on 29 January.
+        let month = ContractData { notice_days: Some(30), ..contract("2027-01-01", "2027-01-31") };
+        for (on, end, notice) in [
+            ("2027-01-01", "2027-01-31", "2027-01-01"),
+            ("2027-01-02", "2027-01-31", "2027-01-29"),
+            ("2027-01-22", "2027-01-31", "2027-01-29"),
+            ("2027-01-29", "2027-01-31", "2027-01-29"),
+            ("2027-01-30", "2027-01-31", "2027-03-01"),
+            ("2027-02-01", "2027-02-28", "2027-03-01"),
+        ] {
+            assert_eq!(dates(&month, day(on)), (Some(day(end)), Some(day(notice))), "{on}");
         }
         // To the day itself, whole months that end short, and a length in days.
         for (start, end, on, runs_to) in [
